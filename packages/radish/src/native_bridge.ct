@@ -248,6 +248,7 @@ const UI_KEY_NAMED: u32 = 0x40000000
 const UI_WINDOW_UNSUPPORTED: i32 = -1
 const UI_WINDOW_INVALID: i32 = -2
 const UI_ACCESS_INVALID_FIELD: u32 = 16384
+const UI_ACCESS_NOT_MODAL: u32 = 32768
 const AK_PROVIDER_DETAIL: usize = 8192
 const AK_PROVIDER_NOT_PROBED: i32 = 0
 const AK_PROVIDER_AVAILABLE: i32 = 1
@@ -318,7 +319,7 @@ const ACCESSKIT_TOGGLED_FALSE: u8 = 0
 const ACCESSKIT_TOGGLED_TRUE: u8 = 1
 const ACCESSKIT_ROLE_WINDOW: u8 = 133
 
-const AK_ROLES: [u8; 36] = [
+const AK_ROLES: [u8; 37] = [
     78,
     3,
     18,
@@ -355,6 +356,7 @@ const AK_ROLES: [u8; 36] = [
     114,
     94,
     95,
+    116,
 ]
 
 struct DropBatch {
@@ -720,6 +722,8 @@ static mut CURRENT_MAIL: usize = 0
 static mut ACCESS_PROVIDER_STATE: i32 = AK_PROVIDER_NOT_PROBED
 static mut ACCESS_PROVIDER_DETAIL: usize = 0
 static mut AK_API: usize = 0
+// The lookup of an AccessKit linked into the program, or zero.
+static mut AK_LINKED: usize = 0
 static mut NATIVE_ACCESS_HOSTS: usize = 0
 static mut NATIVE_ACCESS_LAST_TOKEN: u64 = 0
 static mut WIN_NOTIFY_API: usize = 0
@@ -2833,9 +2837,14 @@ priv unsafe fn set_provider_detail(text: str) {
     let _ = copy_str_to_c(p, AK_PROVIDER_DETAIL, text)
 }
 
+// A null library means the AccessKit linked into the program.
 priv unsafe fn ak_sym(library: CPtr<CVoid>, name: str): CPtr<CVoid> {
     let full = format("accesskit_{name}")
     let c_name = CString.from(full.as_str())
+    if library.is_null() {
+        let find = AK_LINKED as CPtr<CVoid> as c fn(CPtr<CChar>): CPtr<CVoid>
+        return find(c_name.as_ptr())
+    }
     ui_symbol(library, c_name.as_ptr())
 }
 
@@ -3144,9 +3153,43 @@ priv unsafe fn access_entry_at(entries: CPtr<AccessEntry>, index: usize): CPtr<A
     ((entries as CPtr<u8>) + index * AccessEntry.size()) as CPtr<AccessEntry>
 }
 
+priv unsafe fn load_linked_accesskit(): bool {
+    let api = calloc(1, AccesskitApi.size()) as CPtr<AccesskitApi>
+    if api.is_null() {
+        return false
+    }
+    if let Option.Some(missing) = load_ak_api(api, CPtr.null()) {
+        ACCESS_PROVIDER_STATE = AK_PROVIDER_MISSING_SYMBOL
+        set_provider_detail(format("The linked AccessKit lacks accesskit_{}.", missing).as_str())
+        free(api as CPtr<u8>)
+        return false
+    }
+    AK_API = api as usize
+    ACCESS_PROVIDER_STATE = AK_PROVIDER_AVAILABLE
+    set_provider_detail(
+        "AccessKit provider available: linked into this program (expected C 0.24.0). CARROT_ACCESSKIT_LIBRARY is not used. Native adapter/client and screen-reader behavior are separate checks.",
+    )
+    true
+}
+
+// Use the AccessKit linked into the program from now on. A provider that is
+// already loaded stays, because live adapters call into it.
+c fn carrot_ui_access_link(find: c fn(CPtr<CChar>): CPtr<CVoid>) {
+    unsafe {
+        lock_enter(1)
+        if AK_API == 0 {
+            AK_LINKED = find as CPtr<CVoid> as usize
+        }
+        lock_leave(1)
+    }
+}
+
 priv unsafe fn load_accesskit_locked(): bool {
     if AK_API != 0 {
         return true
+    }
+    if AK_LINKED != 0 {
+        return load_linked_accesskit()
     }
     let library_name = ak_library_name().to_string()
     let mut name = library_name.clone()
@@ -3506,7 +3549,7 @@ priv unsafe fn access_append_projection(
     height: f64,
     level: usize,
 ): bool {
-    if node == 0 || (role as u32) >= 36 {
+    if node == 0 || (role as u32) >= 37 {
         return false
     }
     if (*state).used >= (*state).count || parent >= (*state).used {
@@ -3538,7 +3581,7 @@ priv unsafe fn access_append_projection(
     if *value != 0 && (spin || (flags & 128) == 0) {
         ((*api).node_set_value)(n, value)
     }
-    if role_code == 66 {
+    if role_code == 66 && (flags & UI_ACCESS_NOT_MODAL) == 0 {
         ((*api).node_set_modal)(n)
     }
     if (flags & 1) != 0 {

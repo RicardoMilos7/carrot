@@ -46,9 +46,10 @@ struct BenchCase {
     module: String,
     /// The name written in `bench "name"`.
     name: String,
-    /// The bench's identity inside its package: `<module>.<name>`, or `<name>` for an empty module. A baseline
-    /// is keyed by this, so which packages a run selected does not change a comparison.
-    local: String,
+    /// The bench's identity in a baseline: `<module>.<name>` inside its package, or `<name>` for an empty module, so
+    /// which packages a run selected does not change a comparison. A bench of a `benches/` target has
+    /// [`target_label`] in front, because two targets may have benches of one name.
+    key: String,
     /// The name the report shows: `<name>`, or `<package>::<name>` when more than one package runs.
     display: String,
     /// The full path filters match and `--exact` compares.
@@ -136,6 +137,8 @@ impl Compared {
 /// One compiled package: its bench binary and the benches inside it.
 struct CompiledPackage {
     name: String,
+    /// The [`target_label`] when this is a `benches/` target.
+    target: Option<String>,
     exe: PathBuf,
     benches: Vec<BenchEntry>,
     sites: Vec<Site>,
@@ -153,6 +156,26 @@ struct BaselineBench {
 #[derive(Debug)]
 struct Baseline {
     benches: HashMap<String, BaselineBench>,
+}
+
+/// The `benches/` target a `--bench` run measures. It is built as a generated package that the next run replaces, so
+/// its baselines live with those of the package it belongs to.
+struct OwnedTarget {
+    /// The directory of the owning package's baselines.
+    baselines: PathBuf,
+    /// The target's [`target_label`].
+    label: String,
+}
+
+/// How reports and baseline keys name the `benches/` target `target` of `package`.
+fn target_label(package: &str, target: &str) -> String {
+    format!("{package}::benches::{target}")
+}
+
+/// Where the package in `dir` keeps its baselines: its own target directory, or the workspace root's for a member
+/// (WS11).
+fn baselines_dir(dir: &Path) -> PathBuf {
+    carrot_query::workspace::target_dir(dir).join("carrot").join("bench")
 }
 
 pub(crate) fn run(args: &Args) -> ExitCode {
@@ -189,12 +212,25 @@ pub(crate) fn run(args: &Args) -> ExitCode {
                 return ExitCode::from(1);
             }
         };
+        let package = match carrot_query::package::parse_manifest(&pkg_dir.join("carrot.toml")) {
+            Ok(manifest) => manifest.name,
+            Err(msg) => {
+                eprintln!("error: {msg}");
+                return ExitCode::from(1);
+            }
+        };
+        let owner = OwnedTarget { baselines: baselines_dir(pkg_dir), label: target_label(&package, &target.name) };
         let mut single = args.clone();
         single.target = staged;
         single.bench_target = None;
         single.scope = crate::workspace::Scope::Standalone;
-        return run(&single);
+        return run_packages(&single, Some(&owner));
     }
+    run_packages(args, None)
+}
+
+/// Measures the benches of the selected packages, or of the one target `owned` describes.
+fn run_packages(args: &Args, owned: Option<&OwnedTarget>) -> ExitCode {
     if let Err(code) = crate::sync_dependencies(&args.target, args.locked, args.offline, args.diagnostics.quiet) {
         return code;
     }
@@ -211,10 +247,11 @@ pub(crate) fn run(args: &Args) -> ExitCode {
             return crate::cli::usage_error("bench", &message);
         }
     };
-    // Baselines live under the entry package's target directory, or the workspace root's for members (WS11), so they
-    // need a directory on disk.
-    let package_dir = crate::test_runner::shared_dir(&workspace, args)
-        .map(|dir| carrot_query::workspace::target_dir(&dir).join("carrot").join("bench"));
+    // Baselines need a directory on disk.
+    let package_dir = match owned {
+        Some(target) => Some(target.baselines.clone()),
+        None => crate::test_runner::shared_dir(&workspace, args).map(|dir| baselines_dir(&dir)),
+    };
     if package_dir.is_none() && (args.baseline.is_some() || args.save_baseline.is_some()) {
         return crate::cli::usage_error(
             "bench",
@@ -292,6 +329,7 @@ pub(crate) fn run(args: &Args) -> ExitCode {
         match build(&target, &exe) {
             Ok(built) => compiled.push(CompiledPackage {
                 name: package.name.clone(),
+                target: owned.map(|target| target.label.clone()),
                 exe,
                 benches: built.benches,
                 sites: built.bench_sites,
@@ -315,7 +353,8 @@ pub(crate) fn run(args: &Args) -> ExitCode {
                     .with_extension(std::env::consts::EXE_EXTENSION);
                 match build(&staged, &bench_exe) {
                     Ok(built) => compiled.push(CompiledPackage {
-                        name: format!("{}::benches::{}", package.name, bench_t.name),
+                        name: target_label(&package.name, &bench_t.name),
+                        target: Some(target_label(&package.name, &bench_t.name)),
                         exe: bench_exe,
                         benches: built.benches,
                         sites: built.bench_sites,
@@ -396,7 +435,7 @@ pub(crate) fn run(args: &Args) -> ExitCode {
                 }
             }
         }
-        if let Some(old) = baseline.as_ref().and_then(|b| b.benches.get(&case.local)).and_then(|v| v.metrics)
+        if let Some(old) = baseline.as_ref().and_then(|b| b.benches.get(&case.key)).and_then(|v| v.metrics)
             && let Some(now) = measurement.metrics
         {
             measurement.changes = now.changes(old);
@@ -448,7 +487,7 @@ pub(crate) fn run(args: &Args) -> ExitCode {
                 })
             })
             .collect();
-        if let Err(e) = save_baseline(dir, name, &to_save) {
+        if let Err(e) = save_baseline(dir, name, &to_save, owned.map(|target| target.label.as_str())) {
             eprintln!("error: {e}");
             return ExitCode::from(2);
         }
@@ -491,7 +530,7 @@ fn discover(compiled: &[CompiledPackage]) -> Vec<BenchCase> {
                 package: package.name.clone(),
                 module: bench.module.clone(),
                 name: bench.name.clone(),
-                local,
+                key: package.target.as_ref().map_or(local.clone(), |target| format!("{target}::{local}")),
                 display,
                 path,
                 file,
@@ -679,7 +718,7 @@ fn median(values: &[f64]) -> f64 {
 /// identical (a zero deviation) counts any difference as beyond noise, which is exactly what a stable machine
 /// should report.
 fn compare(baseline: &Baseline, case: &BenchCase, stats: Stats) -> Compared {
-    let Some(old) = baseline.benches.get(&case.local) else { return Compared::New };
+    let Some(old) = baseline.benches.get(&case.key) else { return Compared::New };
     let change = stats.median - old.median;
     if change.abs() <= OUTLIER_MADS * old.mad.max(stats.mad) {
         return Compared::WithinNoise;
@@ -923,16 +962,25 @@ fn baseline_path(dir: &Path, name: &str) -> PathBuf {
 }
 
 /// Writes the measured statistics of a run as one baseline file (`spec/bench.md`, BN11): version 1, one entry
-/// per package-local bench path. The directory is created on first use.
+/// per [`BenchCase::key`]. The directory is created on first use. A run of one `target` replaces only that target's
+/// entries, so the targets of a package can share a baseline name; any other run replaces the whole file.
 type SavedBench<'a> = (&'a BenchCase, u64, &'a [u64], Stats, Option<Metrics>);
-fn save_baseline(dir: &Path, name: &str, measured: &[SavedBench<'_>]) -> Result<(), String> {
+fn save_baseline(dir: &Path, name: &str, measured: &[SavedBench<'_>], target: Option<&str>) -> Result<(), String> {
     if let Err(e) = std::fs::create_dir_all(dir) {
         return Err(format!("cannot create {}: {e}", dir.display()));
     }
     let path = baseline_path(dir, name);
     let mut text = String::from("{\"version\":1,\"benches\":{");
-    for (index, (case, iters, samples, stats, metrics)) in measured.iter().enumerate() {
-        if index > 0 {
+    // A file that cannot be read back has nothing to keep: saving again is how it is replaced.
+    let kept = target.map_or(Vec::new(), |target| other_entries(&path, target));
+    for (key, entry) in &kept {
+        if !text.ends_with('{') {
+            text.push(',');
+        }
+        text.push_str(&format!("{}:{}", json_str(key), render_json(entry)));
+    }
+    for (case, iters, samples, stats, metrics) in measured {
+        if !text.ends_with('{') {
             text.push(',');
         }
         let sample_list: Vec<String> = samples.iter().map(u64::to_string).collect();
@@ -940,7 +988,7 @@ fn save_baseline(dir: &Path, name: &str, measured: &[SavedBench<'_>]) -> Result<
         write!(
             text,
             "{}:{{\"iters\":{iters},\"samples\":[{}],\"median_ns\":{:.3},\"mean_ns\":{:.3},\"ci_low_ns\":{:.3},\"ci_high_ns\":{:.3},\"mad_ns\":{:.3}{counts}}}",
-            json_str(&case.local),
+            json_str(&case.key),
             sample_list.join(","),
             stats.median,
             stats.mean,
@@ -952,6 +1000,22 @@ fn save_baseline(dir: &Path, name: &str, measured: &[SavedBench<'_>]) -> Result<
     }
     text.push_str("}}\n");
     std::fs::write(&path, text).map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
+/// The entries of the baseline file at `path` that do not belong to `target`; none without a readable version 1 file.
+fn other_entries(path: &Path, target: &str) -> Vec<(String, Json)> {
+    let Some(Json::Obj(mut entries)) = std::fs::read_to_string(path).ok().and_then(|text| parse_json(&text).ok())
+    else {
+        return Vec::new();
+    };
+    if !entries.contains(&("version".to_string(), Json::Num(1))) {
+        return Vec::new();
+    }
+    let prefix = format!("{target}::");
+    match entries.iter().position(|(key, _)| key == "benches").map(|at| entries.swap_remove(at).1) {
+        Some(Json::Obj(benches)) => benches.into_iter().filter(|(key, _)| !key.starts_with(&prefix)).collect(),
+        _ => Vec::new(),
+    }
 }
 
 /// Reads one baseline file: version 1, one entry per bench path with the median and the spread a comparison
@@ -1037,6 +1101,23 @@ enum Json {
     Str(String),
     Obj(Vec<(String, Json)>),
     Arr(Vec<Json>),
+}
+
+/// `value` as JSON text, which [`parse_json`] reads back unchanged.
+fn render_json(value: &Json) -> String {
+    match value {
+        Json::Null => "null".to_string(),
+        Json::Num(number) => number.to_string(),
+        // `Debug` keeps the decimal point, which tells the reader this is not an integer.
+        Json::NumF(number) => format!("{number:?}"),
+        Json::Str(text) => json_str(text),
+        Json::Arr(items) => format!("[{}]", items.iter().map(render_json).collect::<Vec<_>>().join(",")),
+        Json::Obj(entries) => {
+            let fields: Vec<String> =
+                entries.iter().map(|(key, value)| format!("{}:{}", json_str(key), render_json(value))).collect();
+            format!("{{{}}}", fields.join(","))
+        }
+    }
 }
 
 /// Parses one JSON document, the subset the driver's own baseline writer emits.
@@ -1259,7 +1340,7 @@ mod tests {
             package: "app".to_string(),
             module: String::new(),
             name: local.to_string(),
-            local: local.to_string(),
+            key: local.to_string(),
             display: local.to_string(),
             path: local.to_string(),
             file: String::new(),
@@ -1313,14 +1394,14 @@ mod tests {
         let stats = Stats { median: 41.5, mean: 41.8, ci_low: 41.1, ci_high: 42.5, mad: 0.4, outliers: 1 };
         let case = BenchCase {
             module: "geometry".to_string(),
-            local: "geometry.sum list".to_string(),
+            key: "geometry.sum list".to_string(),
             file: "app/src/geometry.ct".to_string(),
             line: 3,
             ..case_of("sum list")
         };
         let samples: [u64; 2] = [41_500, 41_800];
         let counts = Some(Metrics { allocs: 0, bytes: 13, copies: 1, instructions: Some(0) });
-        save_baseline(&dir, "nightly", [(&case, 1000u64, &samples[..], stats, counts)].as_slice())
+        save_baseline(&dir, "nightly", [(&case, 1000u64, &samples[..], stats, counts)].as_slice(), None)
             .expect("the baseline saves");
         let loaded = load_baseline(&dir, "nightly").expect("the baseline loads back");
         let bench = loaded.benches.get("geometry.sum list").expect("the bench is keyed by its local path");
@@ -1342,6 +1423,36 @@ mod tests {
     }
 
     #[test]
+    fn saving_one_target_keeps_the_other_entries_of_a_baseline() {
+        let dir = TempDir::new().unwrap();
+        let stats = |median| Stats { median, mean: 2.0, ci_low: 1.0, ci_high: 3.0, mad: 0.25, outliers: 0 };
+        let samples = [10u64, 20];
+        let save = |key: &str, median, target| {
+            save_baseline(&dir.path, "main", &[(&case_of(key), 1, &samples, stats(median), None)], target).unwrap();
+        };
+        let medians = || {
+            let loaded = load_baseline(&dir.path, "main").unwrap();
+            let mut found: Vec<_> = loaded.benches.into_iter().map(|(key, bench)| (key, bench.median)).collect();
+            found.sort_by(|a, b| a.0.cmp(&b.0));
+            found
+        };
+        let entry = |key: &str, median: f64| (key.to_string(), median);
+        save("own", 1.0, None);
+        save("p::benches::a::one", 2.0, Some("p::benches::a"));
+        // `a` is not a prefix of the target `ab`.
+        save("p::benches::ab::one", 3.5, Some("p::benches::ab"));
+        save("p::benches::a::two", 4.0, Some("p::benches::a"));
+        assert_eq!(medians(), [entry("own", 1.0), entry("p::benches::a::two", 4.0), entry("p::benches::ab::one", 3.5)]);
+        // A run of the whole package replaces the file.
+        save("own", 5.0, None);
+        assert_eq!(medians(), [entry("own", 5.0)]);
+        // A file of another version is replaced, not merged.
+        std::fs::write(baseline_path(&dir.path, "main"), "{\"version\":2,\"benches\":{\"x\":{}}}").unwrap();
+        save("p::benches::a::one", 6.0, Some("p::benches::a"));
+        assert_eq!(medians(), [entry("p::benches::a::one", 6.0)]);
+    }
+
+    #[test]
     fn operation_baselines_distinguish_unknown_from_zero_and_read_older_files() {
         let dir = crate::TempDir::new().expect("temporary baseline directory");
         let case = case_of("allocate");
@@ -1349,7 +1460,7 @@ mod tests {
         let samples = [1000u64; 2];
         let counts = Metrics { allocs: 1, bytes: 8, copies: 0, instructions: None };
         let saved = |name| load_baseline(&dir.path, name).unwrap().benches["allocate"].metrics;
-        save_baseline(&dir.path, "probe", &[(&case, 1, &samples, stats, Some(counts))]).unwrap();
+        save_baseline(&dir.path, "probe", &[(&case, 1, &samples, stats, Some(counts))], None).unwrap();
         let file = std::fs::read_to_string(baseline_path(&dir.path, "probe")).unwrap();
         assert!(file.contains(r#""retired_instructions":null"#), "{file}");
         assert_eq!(saved("probe"), Some(counts));
@@ -1362,7 +1473,7 @@ mod tests {
             std::fs::write(baseline_path(&dir.path, name), data).unwrap();
             assert_eq!(saved(name), Some(Metrics { instructions: expected, ..counts }));
         }
-        save_baseline(&dir.path, "timing", &[(&case, 1, &samples, stats, None)]).unwrap();
+        save_baseline(&dir.path, "timing", &[(&case, 1, &samples, stats, None)], None).unwrap();
         assert_eq!(saved("timing"), None);
 
         // Mandatory software counts must still be integers; null is valid only for a
@@ -1450,6 +1561,7 @@ mod tests {
         };
         let one = CompiledPackage {
             name: "app".to_string(),
+            target: None,
             exe: PathBuf::from("app-bin"),
             benches: vec![bench("plain", ""), bench("deep", "geometry.shapes")],
             sites: vec![
@@ -1465,6 +1577,7 @@ mod tests {
         // With more than one package both names carry the package, and the module stays in the path.
         let two = CompiledPackage {
             name: "lib".to_string(),
+            target: Some("lib::benches::b".to_string()),
             exe: PathBuf::from("lib-bin"),
             benches: vec![bench("deep", "geometry")],
             sites: vec![Site { file: "lib/src/geometry.ct".to_string(), line: 2 }],
@@ -1473,11 +1586,15 @@ mod tests {
         let cases = discover(&[plain, two]);
         let paths: Vec<String> = cases.iter().map(|case| format!("{}|{}", case.display, case.path)).collect();
         assert_eq!(paths, ["app::plain|app::plain", "lib::deep|lib::geometry.deep"]);
+        // A baseline knows a bench of a `benches/` target by the target too.
+        let keys: Vec<&str> = cases.iter().map(|case| case.key.as_str()).collect();
+        assert_eq!(keys, ["plain", "lib::benches::b::geometry.deep"]);
     }
 
     fn names(name: &str) -> CompiledPackage {
         CompiledPackage {
             name: name.to_string(),
+            target: None,
             exe: PathBuf::from(format!("{name}-bin")),
             benches: Vec::new(),
             sites: Vec::new(),

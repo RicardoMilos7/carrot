@@ -25,6 +25,11 @@ checkout. Install the resulting shared library on the loader's search path as
 path to that exact library. AccessKit's ABI is release-specific; do not
 substitute other releases. Nothing is downloaded by the compiler.
 
+An application that calls `link_accesskit<24>()` uses that release's static
+library, linked into its own executable, and no dynamic one. `src/linked_access.ct`
+holds the references to its symbols; they stay private so that no other program
+needs the library to link.
+
 The screen reader can request activation while the UI thread is idle.
 The callback posts a token-only wake-up, then the main thread supplies the
 full tree on the next presentation. On Linux, AT-SPI can invoke callbacks

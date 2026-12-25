@@ -44,6 +44,8 @@ enum Role : Copy, Clone, Eq, Debug {
     SpinButton,
     MenuItemCheckbox,
     MenuItemRadio,
+    /// A status bar or other area for advisory text. Add `live` to announce its changes.
+    Status,
 }
 
 priv fn role_for(kind: Kind): Role {
@@ -103,6 +105,20 @@ struct AccessNode : Clone, Debug {
     scroll: Option<(f64, f64, f64, f64)>,
     bounds: Rect,
     clip: Rect,
+}
+
+AccessNode {
+    // A group that says nothing and does nothing.
+    priv fn only_arranges(&self): bool {
+        self.role == Role.Group
+            && self.name.as_str().trim().is_empty()
+            && self.description.is_empty()
+            && self.value.is_empty()
+            && !self.live
+            && !self.can_focus
+            && !self.can_activate
+            && self.scroll.is_none()
+    }
 }
 
 /// A focused control without a name. The key helps find it after reordering.
@@ -331,6 +347,10 @@ Element<M> {
                     expanded = Option.Some(open)
                     Role.Button
                 }
+                Semantic.Role(role, _, active) => {
+                    selected = active
+                    role
+                }
             }
         }
         Projection { role, number, minimum, maximum, step, selected, expanded, level }
@@ -352,14 +372,15 @@ priv fn description_of<M>(element: &Element<M>): String {
     if element.kind == Kind.Input || element.kind == Kind.TextArea {
         if let Option.Some(problem) = element.field_error.clone() {
             let mut detail = problem.get().as_str().to_string()
-            if !element.hint.is_empty() {
+            let more = element.announced_description()
+            if !more.is_empty() {
                 detail.push('\n')
-                detail.push_str(element.hint.as_str())
+                detail.push_str(more)
             }
             return detail
         }
     }
-    element.hint.clone()
+    element.announced_description().to_string()
 }
 
 /// Project the foremost modal subtree, or the whole tree when there is no
@@ -467,9 +488,13 @@ priv fn collect_accessibility<M>(tree: &Tree<M>, collect_invalid: bool): (Access
         } else if let Option.Some(mark) = el.command_mark() {
             mark.checked()
         } else {
-            match el.kind {
+            let default = match el.kind {
                 Kind.Checkbox | Kind.Toggle | Kind.Radio => Option.Some(el.checked),
                 _ => Option.None,
+            }
+            match el.semantic_hint {
+                Semantic.Role(_, given, _) if given.is_some() && !el.secret => given,
+                _ => default,
             }
         }
         let actions = if let Option.Some(info) = custom {
@@ -482,22 +507,24 @@ priv fn collect_accessibility<M>(tree: &Tree<M>, collect_invalid: bool): (Access
                 set_number: numeric,
             }
         } else {
+            // The stepping keys belong to the SpinButton hint, not to the role.
+            let spin = if let Semantic.SpinButton(_, _, _, _) = el.semantic_hint { !el.secret } else { false }
             ActionCapabilities {
                 activate: active
                     && (
                         el.message.is_some()
                             || tree.editor_command_at(i).is_some()
-                            || (el.focusable && role != Role.SpinButton && el.event_handler.is_some())
+                            || (el.focusable && !spin && el.event_handler.is_some())
                             || (el.semantic_hint == Semantic.ComboBox(true) && el.dismiss_message.is_some())
                     ),
                 adjust: focusable
                     && (
-                        (role == Role.SpinButton && el.event_handler.is_some())
+                        (spin && el.event_handler.is_some())
                             || (el.value_handler.is_some() && (el.kind == Kind.Slider || el.kind == Kind.Split))
                     ),
                 set_number: focusable
                     && el.value_handler.is_some()
-                    && (role == Role.SpinButton || el.kind == Kind.Slider || el.kind == Kind.Split),
+                    && (spin || el.kind == Kind.Slider || el.kind == Kind.Split),
             }
         }
         let scroll = if node.scroll_surface() {
@@ -542,6 +569,40 @@ priv fn collect_accessibility<M>(tree: &Tree<M>, collect_invalid: bool): (Access
         i += 1
     }
     (result, invalid)
+}
+
+// The snapshot a platform receives: containers that only arrange other elements
+// are left out, and their children move up to the nearest container that stays.
+// A node with none is a child of the window, and its parent is its own index, as
+// for the root of the headless snapshot, which keeps every node for tests.
+priv fn platform_accessibility<M>(tree: &Tree<M>): (Accessibility, List<usize>) {
+    let (full, invalid) = collect_accessibility(tree, true)
+    let mut kept = Accessibility {
+        nodes: List<AccessNode>.with_capacity(full.nodes.len()),
+        focus: full.focus,
+        indices: Map<usize, usize>.new(),
+    }
+    // Where each node of the full snapshot, or its nearest kept ancestor, went.
+    let mut places = List<Option<usize>>.with_capacity(full.nodes.len())
+    // Snapshot nodes are a subsequence of the tree's, so one walk pairs them.
+    let mut at = tree.modal_index
+    for item in full.nodes.into_iter() {
+        while tree.nodes[at].id != item.id {
+            at += 1
+        }
+        let parent: Option<usize> = if places.is_empty() { Option.None } else { places[item.parent] }
+        if tree.nodes[at].element.semantic_hint == Semantic.Automatic && item.only_arranges() {
+            places.push(parent)
+            continue
+        }
+        let index = kept.nodes.len()
+        let mut node = item
+        node.parent = parent.unwrap_or(index)
+        places.push(Option.Some(index))
+        kept.indices.insert(node.id, index)
+        kept.nodes.push(node)
+    }
+    (kept, invalid)
 }
 
 /// Commands supported by the native adapter. Requests can race with a model

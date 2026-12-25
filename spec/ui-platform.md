@@ -654,6 +654,34 @@ The provider schema remains the existing `file/version/license` staging
 entry; `packages/radish/tools/README.accesskit.md` documents deliberate local
 provisioning with caller-trusted digests and the pinned license/source.
 
+## AccessKit linked into the program (#2100)
+
+`link_accesskit<24>()` makes a program use an AccessKit C library linked into its own executable, so one file works
+with a screen reader. The application calls it before it opens a window, and names the static library of the pinned
+AccessKit C 0.24.0 in its manifest's `[link]` table or with `--link-lib`. The const argument is the minor version of
+that library; any other than the pinned one is a compile-time error. The linked library is used instead of the
+dynamic one, and `CARROT_ACCESSKIT_LIBRARY` is then not read.
+
+A program that does not call `link_accesskit` references no AccessKit symbol, needs no library to link, and keeps the
+dynamic lookup above. A program that calls it without the library fails to link. `probe_accesskit_provider()` reports
+`Available` with a detail that says the library is linked.
+
+`tests/check_accesskit_provider.py` links a controlled mock archive on Linux and opens and retires an adapter through
+it. It runs no upstream library.
+
+## Roles, states, and the platform tree (#2101)
+
+`Element.role(role, checked, selected)` sets the role and the states of any element, containers included. An
+argument that is not given leaves the state the element already has, and the element's name, actions, and focus stay
+as they were. `Role.Status` is a status bar or other area for advisory text; `live_region()` announces
+its changes. `Element.described(text)` gives an
+accessible description and shows no tooltip; it takes precedence over the text of a `tooltip`.
+
+The tree handed to a platform (AccessKit, the browser, and mobile) omits a container that only arranges other
+elements: one that the application gave no role, name, description, or value, and that has no state or action. Its
+children belong to the nearest container that stays, or to the window. `accessibility(tree)` still lists every node,
+so a headless test can find it. The tests are in `packages/radish/src/accessible_role_tests.ct`.
+
 ## Native font diagnostics (#1725)
 
 Native `Runner` and `WindowSet` creation probe the optional system face once per window.

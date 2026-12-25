@@ -415,6 +415,15 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             self.clone_value(d, s, ty)?;
             dst_alloc_addr = Some(d);
         }
+        // A map with no slots has no table (`std/src/map.ct`: `cap == 0` means a null `ptr`, and growing or consuming
+        // the map frees only when `cap > 0`), so its clone allocates nothing either (issue #2099).
+        let empty =
+            self.builder.build_int_compare(IntPredicate::EQ, cap, self.usize_ty.const_zero(), "").map_err(llvm_err)?;
+        let entry_block = self.builder.get_insert_block().expect("a clone is emitted inside a function");
+        let allocate = self.new_block("map.clone.alloc");
+        let done = self.new_block("map.clone.done");
+        self.builder.build_conditional_branch(empty, done, allocate).map_err(llvm_err)?;
+        self.builder.position_at_end(allocate);
         let bytes = self
             .builder
             .build_int_mul(cap, self.usize_ty.const_int(self.map_entry_size(key, value), false), "")
@@ -459,6 +468,11 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         self.builder.build_store(index, next_i).map_err(llvm_err)?;
         self.builder.build_unconditional_branch(header).map_err(llvm_err)?;
         self.builder.position_at_end(end);
+        self.builder.build_unconditional_branch(done).map_err(llvm_err)?;
+        self.builder.position_at_end(done);
+        let table = self.builder.build_phi(ptr_ty, "map.clone.ptr").map_err(llvm_err)?;
+        table.add_incoming(&[(&ptr_ty.const_null(), entry_block), (&new_base, end)]);
+        let new_base = table.as_basic_value().into_pointer_value();
         let dst_ptr_field = field_src(self, dst, 0)?;
         let dst_len_field = field_src(self, dst, 1)?;
         let dst_cap_field = field_src(self, dst, 2)?;

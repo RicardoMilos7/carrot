@@ -118,7 +118,9 @@ requiring each caller to remember a flag. For example, a native zlib package
 can declare `[target.unix.link]` with `libs = ["z"]` if its Unix users have
 zlib installed. Use the actual library name for each platform. A bare name
 becomes a library lookup (`-lz` on Unix, the relevant `.lib` on MSVC);
-an object or archive path names that file directly. `carrot check` checks
+an object or archive path names that file directly, starting in the directory
+where you run `carrot`. On Apple targets, a name that ends in `.framework`,
+such as `AppKit.framework`, links that framework. `carrot check` checks
 the declaration, but only a linking command can tell you whether the symbol
 is actually available.
 
