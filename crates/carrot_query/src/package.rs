@@ -23,6 +23,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
 
 mod browser_sources;
+pub mod executable;
 pub mod foreign;
 pub mod foreign_cache;
 pub mod rust_cache;
@@ -55,6 +56,8 @@ pub struct PackageFiles {
     /// The native libraries the package's manifest links on this host (`[link] libs` and the matching
     /// `[target.<platform>.link]` tables, `spec/packages.md`, PKG34), without duplicates.
     pub link_libs: Vec<String>,
+    /// The `[target.windows.executable]` tables (PKG64). Only the entry package's apply.
+    pub executable: executable::Tables,
     /// The module other packages reach as `use <package>`.
     pub root_module: Option<usize>,
     /// The `[lint]` table of the manifest: `(lint name, level, line)` in file order (`spec/lint.md`, LN3). The
@@ -122,6 +125,7 @@ impl Workspace {
             deps,
             build_allow: Vec::new(),
             link_libs: Vec::new(),
+            executable: Default::default(),
             root_module: None,
             lint: Vec::new(),
             lib: Vec::new(),
@@ -226,6 +230,7 @@ fn empty_manifest(name: &str) -> Manifest {
         build_allow: Vec::new(),
         lint_allow: Vec::new(),
         link: Vec::new(),
+        executable: Default::default(),
         lint: Vec::new(),
         lib: Vec::new(),
         rust: Default::default(),
@@ -457,6 +462,12 @@ fn load_impl(
         loader.texts = texts.clone();
         let root = loader.add_root(&dir)?;
         let bins = discover_bin_targets(&dir, &loader.nodes[root].manifest)?;
+        let names: Vec<&str> = bins.iter().map(|b| b.name.as_str()).collect();
+        loader.nodes[root]
+            .manifest
+            .executable
+            .check_bins(&names)
+            .map_err(|(line, error)| format!("{}:{line}: {error}", source_path_text(&dir.join(workspace::MANIFEST))))?;
         let selected_bin = match bin {
             Some(name) => {
                 let found = bins.iter().find(|b| b.name == name).cloned().ok_or_else(|| {
@@ -560,6 +571,7 @@ fn load_impl(
             build_allow: Vec::new(),
             lint_allow: Vec::new(),
             link: Vec::new(),
+            executable: Default::default(),
             lint: Vec::new(),
             lib: Vec::new(),
             rust: Default::default(),
@@ -645,6 +657,7 @@ fn std_package() -> PackageFiles {
         deps: Vec::new(),
         build_allow: Vec::new(),
         link_libs: Vec::new(),
+        executable: Default::default(),
         root_module,
         lint: Vec::new(),
         lib: Vec::new(),
@@ -1456,6 +1469,7 @@ impl Loader {
                 deps: node.edges.clone(),
                 build_allow: manifest.build_allow.clone(),
                 link_libs: manifest.link_libs_for(Host::current()),
+                executable: manifest.executable.clone(),
                 root_module,
                 lint: manifest.lint.clone(),
                 lib: manifest.lib.clone(),
@@ -1598,6 +1612,8 @@ pub struct Manifest {
     pub lint_allow: Vec<String>,
     /// The `[link]` and `[target.<platform>.link]` entries (PKG34): `(platform, library)` in file order.
     pub link: Vec<(Option<Platform>, String)>,
+    /// The `[target.windows.executable]` tables (PKG64).
+    pub executable: executable::Tables,
     /// The `[lint]` entries: `(name, level, line)`.
     pub lint: Vec<(String, String, usize)>,
     /// The `[lib]` entries: `(key, value, line)`, the value as written (`spec/library.md`, LB1).
@@ -2391,6 +2407,7 @@ pub fn parse_manifest_text(text: &str, path: &Path) -> Result<Manifest, String> 
     let mut build_allow: Vec<String> = Vec::new();
     let mut lint_allow: Vec<String> = Vec::new();
     let mut link: Vec<(Option<Platform>, String)> = Vec::new();
+    let mut executable = executable::Tables::default();
     let mut lint: Vec<(String, String, usize)> = Vec::new();
     let mut lib: Vec<(String, String, usize)> = Vec::new();
     let mut rust = RustConfig::default();
@@ -2478,6 +2495,8 @@ pub fn parse_manifest_text(text: &str, path: &Path) -> Result<Manifest, String> 
             }
             if let Some(table) = foreign::parse_section(&section) {
                 table.map_err(|e| format!("{}: {e}", where_()))?;
+            } else if let Some(table) = executable::parse_section(&section) {
+                table.map_err(|e| format!("{}: {e}", where_()))?;
             } else if let Some(table) = link_table(&section) {
                 table.map_err(|e| format!("{}: {e}", where_()))?;
             } else if let Some(table) = dependency_table(&section) {
@@ -2503,6 +2522,12 @@ pub fn parse_manifest_text(text: &str, path: &Path) -> Result<Manifest, String> 
                 ));
             }
             foreign.push(item);
+            continue;
+        }
+        if let Some(table) = executable::parse_section(&section) {
+            let bin = table.map_err(|e| format!("{}: {e}", where_()))?;
+            let value = executable::parse_value(&section, key, value).map_err(|e| format!("{}: {e}", where_()))?;
+            executable.entries.push(executable::Entry { bin, value, line: index + 1 });
             continue;
         }
         if let Some(table) = link_table(&section) {
@@ -2917,6 +2942,7 @@ pub fn parse_manifest_text(text: &str, path: &Path) -> Result<Manifest, String> 
         build_allow,
         lint_allow,
         link,
+        executable: executable::Tables { package_description: description.clone(), ..executable },
         lint,
         lib,
         rust,
@@ -2998,7 +3024,7 @@ fn target_table(section: &str) -> Option<Result<(Platform, TargetKind), String>>
     if platform_name.is_empty() || kind_name.is_empty() || parts.next().is_some() {
         return Some(Err(format!(
             "a target table is `[target.<platform>.<kind>]` with platform `windows`, `linux`, `macos`, `wasi`, `browser`, `android`, `ios`, or `unix` \
-             and kind `dependencies`, `dev-dependencies`, `link`, or `foreign.<registry>`, found `[{section}]`"
+             and kind `dependencies`, `dev-dependencies`, `link`, `executable` (`windows` only), or `foreign.<registry>`, found `[{section}]`"
         )));
     }
     let kind = match kind_name {
@@ -3007,7 +3033,7 @@ fn target_table(section: &str) -> Option<Result<(Platform, TargetKind), String>>
         "link" => TargetKind::Link,
         other => {
             return Some(Err(format!(
-                "`[{section}]`: a target table kind is `dependencies`, `dev-dependencies`, `link`, or `foreign.<registry>`, found `{other}`"
+                "`[{section}]`: a target table kind is `dependencies`, `dev-dependencies`, `link`, `executable`, or `foreign.<registry>`, found `{other}`"
             )));
         }
     };

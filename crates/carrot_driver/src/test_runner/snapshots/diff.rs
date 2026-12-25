@@ -47,6 +47,7 @@ impl PackageRenderer {
             deps: vec![("std".to_string(), std)],
             build_allow: Vec::new(),
             link_libs: Vec::new(),
+            executable: Default::default(),
             root_module: SOURCES.iter().position(|(name, _)| *name == "diff.ct"),
             lint: Vec::new(),
             lib: Vec::new(),

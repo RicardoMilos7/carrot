@@ -52,8 +52,9 @@ subpath draw a round dot or square for those cap styles and nothing for butt cap
 using premultiplied intermediates and these factors `(Fa, Fb)` for `out = S*Fa + D*Fb`: Clear `(0, 0)`, Copy
 `(1, 0)`, Destination `(0, 1)`, SourceOver `(1, 1-Sa)`, DestinationOver `(1-Da, 1)`, SourceIn `(Da, 0)`,
 DestinationIn `(0, Sa)`, SourceOut `(1-Da, 0)`, DestinationOut `(0, 1-Sa)`, SourceAtop `(Da, 1-Sa)`,
-DestinationAtop `(1-Da, Sa)`, Xor `(1-Da, 1-Sa)`. Raster coverage scales the source alpha before blending. The
-canvas fill and stroke methods default to `SourceOver`.
+DestinationAtop `(1-Da, Sa)`, Xor `(1-Da, 1-Sa)`. A pixel the shape covers only partly is
+`coverage * out + (1 - coverage) * D` in premultiplied alpha, in every mode, so an edge pixel lies between the blended
+color and what was there. The canvas fill and stroke methods default to `SourceOver`.
 
 **GR7. Canvas.** `Canvas.new(width, height)` creates a transparent RGBA8 buffer; zero dimensions are an
 `InvalidCanvas` error. `Canvas.filled` clears it to a color. `pixel`, `set_pixel` (out of bounds ignored), `clear`,

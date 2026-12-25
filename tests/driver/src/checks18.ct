@@ -716,6 +716,23 @@ fn link_package(root: str, name: str, manifest_tail: str, dependencies: &List<St
     write_text(format("{}/{}/src/{}.ct", root, name, name).as_str(), source)
 }
 
+/// The subsystem field of a Windows program's header: 2 is windowed and 3 is the console.
+fn pe_subsystem(bytes: [u8]): i32 {
+    let header = (bytes[60] as usize) | (bytes[61] as usize) << 8 | (bytes[62] as usize) << 16
+    (bytes[header + 92] as i32) | (bytes[header + 93] as i32) << 8
+}
+
+fn has_bytes(bytes: [u8], part: [u8]): bool {
+    let mut at: usize = 0
+    while at + part.len() <= bytes.len() {
+        if bytes[at] == part[0] && bytes[at..at + part.len()].iter().eq(part.iter()) {
+            return true
+        }
+        at = at + 1
+    }
+    false
+}
+
 fn link_app(root: str, manifest_tail: str, dependencies: &List<String>): String {
     let mut deps = String.new()
     let mut uses = String.new()
@@ -958,8 +975,70 @@ fn check_link(_args: &List<String>): i32 {
         ).as_str(),
     )
 
+    // The program's subsystem and resources on Windows (PKG64); the table changes nothing anywhere else.
+    let case = format("{}/executable", work_path)
+    let table = "[target.windows.executable]\nsubsystem = \"windows\"\ndebug-console = true
+manifest = \"app.manifest\"\ncompany = \"Carrot Test\"\n"
+    let directory = link_app(case.as_str(), table.as_str(), &List<String>.new())
+    write_text(format("{}/app.manifest", directory).as_str(), "<!-- carrot application manifest -->")
+    for (profile, subsystem) in [("release", 2), ("dev", 3)] {
+        let program = format("{}/{}.exe", directory, profile)
+        let result = run_command(
+            carrot.as_str(),
+            &List<String>.from(
+                [
+                    "build".to_string(),
+                    ".".to_string(),
+                    "--profile".to_string(),
+                    profile.to_string(),
+                    "-o".to_string(),
+                    program.clone(),
+                ],
+            ),
+            directory.as_str(),
+            &no_envs,
+            "",
+            1800,
+        )
+        checker.check(
+            result.code == Option.Some(0),
+            format(
+                "a program with a `[target.windows.executable]` table failed to build: {}",
+                combined(&result),
+            ).as_str(),
+        )
+        if platform.as_str() != "windows" || result.code != Option.Some(0) {
+            continue
+        }
+        let bytes = fs.read(program.as_str()).unwrap()
+        checker.check(
+            pe_subsystem(bytes.as_slice()) == subsystem,
+            format("the {} build has the subsystem {}", profile, pe_subsystem(bytes.as_slice())).as_str(),
+        )
+        let mut company = List<u8>.new()
+        for b in "Carrot Test".as_bytes() {
+            company.push(b)
+            company.push(0)
+        }
+        checker.check(has_bytes(bytes.as_slice(), company.as_slice()), "the program has no version information")
+        checker.check(
+            has_bytes(bytes.as_slice(), "<!-- carrot application manifest -->".as_bytes()),
+            "the program has no application manifest",
+        )
+    }
+
     // The manifest errors.
     for spec in [
+        (
+            "bad-subsystem",
+            "[target.windows.executable]\nsubsystem = \"gui\"\n",
+            List<String>.from(["carrot.toml:6".to_string(), "`subsystem` is".to_string()]),
+        ),
+        (
+            "unknown-bin",
+            "[target.windows.executable.nope]\nicon = \"a.ico\"\n",
+            List<String>.from(["carrot.toml:6".to_string(), "no binary target `nope`".to_string()]),
+        ),
         (
             "unknown-key",
             "[link]\nsearch = [\"/opt/lib\"]\n",

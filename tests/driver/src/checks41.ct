@@ -283,6 +283,40 @@ fn check_codegen_opt(_args: &List<String>): i32 {
     }
 
     {
+        // A closure that is only called keeps its captures in the function's frame, also when another closure calls it
+        // (issue #2078). One that leaves the function still has a record of its own.
+        let src: str = embed("programs/cg_closures.txt")
+        write_text(format("{}/closures.ct", work_path).as_str(), src)
+        if build41(
+            &mut checker,
+            carrot.as_str(),
+            work_path.as_str(),
+            "closures.ct",
+            "closures.ll",
+            "closures",
+            "closures.ct",
+        ) {
+            let ir = read_text(format("{}/closures.ll", work_path).as_str())
+            let mixed = named_ir_body41(ir.as_str(), "@carrot.mixed(")
+            checker.check(
+                mixed.contains("closure.record") && !mixed.contains("alloc("),
+                "a closure that is only called allocates its captures",
+            )
+            checker.check(
+                !named_ir_body41(ir.as_str(), "@carrot.kept(").contains("closure.record"),
+                "a closure that leaves its function keeps its captures in the frame",
+            )
+            checker.check(
+                run_output41(work_path.as_str(), "closures").as_str() == "431742515\n11\n12\n13",
+                format(
+                    "a closure with its captures in the frame changed the output: {}",
+                    run_output41(work_path.as_str(), "closures"),
+                ).as_str(),
+            )
+        }
+    }
+
+    {
         let src: str = embed("programs/cg_byte_fill.txt")
         write_text(format("{}/fill.ct", work_path).as_str(), src)
         if build41(&mut checker, carrot.as_str(), work_path.as_str(), "fill.ct", "fill.ll", "fill", "fill.ct") {
@@ -325,7 +359,15 @@ fn check_codegen_opt(_args: &List<String>): i32 {
     {
         let src: str = embed("programs/cg_byte_compare.txt")
         write_text(format("{}/compare.ct", work_path).as_str(), src)
-        if build41(&mut checker, carrot.as_str(), work_path.as_str(), "compare.ct", "compare.ll", "compare", "compare.ct") {
+        if build41(
+            &mut checker,
+            carrot.as_str(),
+            work_path.as_str(),
+            "compare.ct",
+            "compare.ll",
+            "compare",
+            "compare.ct",
+        ) {
             let ir = read_text(format("{}/compare.ll", work_path).as_str())
             let fast = named_ir_body41(ir.as_str(), "@carrot.same(")
             checker.check(
@@ -356,13 +398,13 @@ fn check_codegen_opt(_args: &List<String>): i32 {
                 let read = named_ir_body41(ir.as_str(), format("@carrot.load{}(", bits).as_str())
                 let write = named_ir_body41(ir.as_str(), format("@carrot.store{}(", bits).as_str())
                 checker.check(
-                    read.contains(format("le.word = load i{}, ptr %byte.span, align 1", bits).as_str()) &&
-                        !read.contains("for.cond"),
+                    read.contains(format("le.word = load i{}, ptr %byte.span, align 1", bits).as_str())
+                        && !read.contains("for.cond"),
                     "bounded little-endian accumulation retained a loop or overclaimed alignment",
                 )
                 checker.check(
-                    write.contains(format("store i{} %le.acc, ptr %byte.span, align 1", bits).as_str()) &&
-                        !write.contains("for.cond"),
+                    write.contains(format("store i{} %le.acc, ptr %byte.span, align 1", bits).as_str())
+                        && !write.contains("for.cond"),
                     "bounded little-endian scatter retained a loop or overclaimed alignment",
                 )
             }
@@ -371,8 +413,8 @@ fn check_codegen_opt(_args: &List<String>): i32 {
                 checker.check(body.contains("for.cond"), "an unproved loop lost its checks, effects or copy order")
             }
             checker.check(
-                named_ir_body41(ir.as_str(), "@carrot.move_left(").contains("llvm.memmove") &&
-                    named_ir_body41(ir.as_str(), "@carrot.separated(").contains("llvm.memcpy"),
+                named_ir_body41(ir.as_str(), "@carrot.move_left(").contains("llvm.memmove")
+                    && named_ir_body41(ir.as_str(), "@carrot.separated(").contains("llvm.memcpy"),
                 "proved affine byte moves did not use the correct overlap semantics",
             )
             checker.check(
@@ -531,7 +573,8 @@ fn check_codegen_opt(_args: &List<String>): i32 {
                 )
             }
             checker.bump()
-            let bounded = describe.lines().any(|line| line.contains("load i32") && line.contains(", !range "))
+            let bounded =
+                describe.lines().any(|line| line.contains("load i32") && line.contains(", !range "))
                 && ir.contains("= !{{i32 0, i32 64}}")
             if !bounded {
                 checker.problems.push(

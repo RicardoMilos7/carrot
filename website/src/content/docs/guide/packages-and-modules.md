@@ -258,7 +258,7 @@ A target table applies to the selected build target, which need not be the
 compiler host. The platform is a plain name: `windows`, `linux`, `macos`,
 `wasi`, `browser`, `android`, `ios`, or `unix` (Linux, macOS, Android,
 and iOS). The table kind is `dependencies`, `dev-dependencies`, `link`,
-or `foreign.<registry>` (`npm`, `pypi`, `crates`, or `maven`). For example a
+`executable` (Windows only), or `foreign.<registry>` (`npm`, `pypi`, `crates`, or `maven`). For example a
 package can link `advapi32` on Windows and `dl` on Unix:
 
 ```toml
@@ -271,6 +271,23 @@ libs = ["dl"]
 [target.unix.dependencies]
 helper = { path = "../helper" }
 ```
+
+On Windows, `[target.windows.executable]` makes a desktop program of the
+package's binaries. `subsystem = "windows"` opens no console window, and
+`debug-console = true` keeps it in development builds:
+
+```toml
+[target.windows.executable]
+subsystem = "windows"
+debug-console = true
+icon = "assets/app.ico"
+description = "My application"
+company = "Example"
+```
+
+`manifest` embeds an application manifest, and
+`[target.windows.executable.<bin>]` sets the keys of one binary. The version
+shown in Explorer is the one of `[package]`.
 
 A dependency whose platform does not match the host is not loaded. Target tables are additive: `[link]` libraries
 and the matching `[target.<platform>.link]` libraries are all passed to the linker, in file order without duplicates.

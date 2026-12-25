@@ -624,7 +624,7 @@ a value of the wrong type is an error naming the manifest line, with the closest
 (PKG58). The sections are `[package]`, `[dependencies]`, `[dev-dependencies]`, `[features]`, `[build]`, `[link]`,
 `[lint]`, `[lib]`, `[rust]`, `[rust.crates]`, `[fmt]`, `[test]`, `[workspace]`, `[workspace.package]`,
 `[workspace.dependencies]`, `[patch]` (PKG57), `[profile.<name>]` (and its `.package.<pkg>` form), the
-`[target.<platform>.<kind>]` tables of PKG25/PKG27/PKG34, and the `[[bin]]` array. `[package]` has the keys
+`[target.<platform>.<kind>]` tables of PKG25/PKG27/PKG34, `[target.windows.executable]` (PKG64), and the `[[bin]]` array. `[package]` has the keys
 `name`, `version`, `carrot-version`, `edition`, `license`, `authors`, `description`, `repository`, `homepage`, `readme`,
 `keywords`, `categories`, `include`, and `exclude`; `name`, `version`, `carrot-version`, `edition`, `license`, `description`,
 `repository`, `homepage`, and `readme` are quoted strings, the rest arrays of quoted strings. `[build]` has only
@@ -794,6 +794,41 @@ Build metadata is ignored; `0.10.1-nightly.20261219` is older than `0.10.1`, whi
 `0.10.2-nightly.20261219` is newer than `0.10.1`. An explicit prerelease floor is
 allowed. Use the toolchain configuration documented in [Toolchains](toolchain.md)
 to select an installed compiler instead.
+
+**PKG64. Windows executables.** A package says what its programs are on Windows besides their code (issue #2080):
+
+```toml
+[target.windows.executable]
+subsystem = "windows"            # or "console", the default
+debug-console = true
+icon = "assets/app.ico"
+manifest = "assets/app.manifest"
+description = "FastDir - disk usage analyzer"
+company = "FastDir"
+
+[target.windows.executable.fastdir-cli]
+subsystem = "console"
+```
+
+The table applies to every binary target of the package (PKG35), and `[target.windows.executable.<bin>]` sets keys for one
+of them over it. A name that is no binary target is an error, and so is the table of another platform.
+
+- `subsystem = "windows"` links a windowed program: Windows opens no console for it. The entry point is still `main`.
+  Its output goes nowhere unless the parent redirects it, and writing it is not an error. With `debug-console = true` a
+  build whose profile has `debug-assertions` keeps the console, for `carrot run` during development.
+- `icon` is an `.ico` file, or a PNG of at most 256x256 as an icon of one size. An SVG is an error.
+- `manifest` is an application manifest (DPI awareness, long paths, common controls), embedded as it is.
+- `description`, `company`, `product`, and `copyright` go into the version information that Explorer, Task Manager, and
+  UAC prompts show. The version is `[package] version`; `description` defaults to `[package] description` and then the
+  binary's name, and `product` to the package's name. A program with a table always has version information.
+
+Paths are relative to the manifest, and the files are inputs of the build: a change links the program again. Only the
+table of the package being built counts, never a dependency's, and only for `carrot build`, `run`, and `install`, not
+for `test`, `bench`, or `fuzz`. Other targets check the table and ignore it. The compiler writes the resources itself, so a build
+needs no resource compiler, also with `--target`. `carrot new --radish` writes a table with `subsystem` and
+`debug-console`. A program without a table is linked as before.
+Tests: `crates/carrot_query/src/package/executable.rs`, `crates/carrot_driver/src/windows_exe.rs`, and
+`carrot_test_driver check_link` (the header and resources of a built program, on Windows).
 
 ## Foreign registry packages
 

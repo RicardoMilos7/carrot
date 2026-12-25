@@ -131,6 +131,11 @@ const FILE_SHARE_ALL: u64 = 7;
 const OPEN_EXISTING: u64 = 3;
 /// `FILE_FLAG_BACKUP_SEMANTICS`, which lets `CreateFileW` open a directory.
 const FILE_FLAG_BACKUP_SEMANTICS: u64 = 0x0200_0000;
+/// A path with this many UTF-16 units needs the `\\?\` form: `MAX_PATH` is 260 with the NUL, and `CreateDirectoryW`
+/// keeps 12 of them for a file name.
+const LONG_PATH_UNITS: u64 = 248;
+/// The units of `\\?\UNC\`, the longest prefix a long path gets.
+const LONG_PREFIX_UNITS: u64 = 8;
 /// The UTF-16 buffer `GetFinalPathNameByHandleW` fills: the longest path Windows has, in code units.
 const FINAL_PATH_UNITS: u64 = 32768;
 /// The `S_IFMT` mask and the file, directory, and link kinds it selects (`_S_IFMT` and the `_S_IF*` values on
@@ -6069,11 +6074,14 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         let find = libc(self.module, "FindFirstFileW", ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
         let handle_slot = self.b.build_alloca(usize_ty, "find.handle").map_err(llvm_err)?;
         let code_slot = self.b.build_alloca(i32_ty, "find.code").map_err(llvm_err)?;
-        let units = self.b.build_alloca(usize_ty, "find.units").map_err(llvm_err)?;
         self.b.build_store(handle_slot, usize_ty.const_all_ones()).map_err(llvm_err)?;
         let pattern = self.find_pattern(path)?;
         let len = self.call(strlen, &[pattern.into()])?.expect("strlen returns a size").into_int_value();
-        let wide = self.utf8_to_wide_status(pattern, len, units, Some(code_slot))?;
+        let convert = self.module.get_function("carrot_rt_wide_fs_path").expect("Windows path converter exists");
+        let wide = self
+            .call(convert, &[pattern.into(), len.into(), code_slot.into()])?
+            .expect("path conversion returns a pointer")
+            .into_pointer_value();
         self.call_rt_free(pattern)?;
         let search = self.block(f, "find.search");
         let done = self.block(f, "find.done");
@@ -6753,17 +6761,8 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         );
         let close_handle = libc(self.module, "CloseHandle", i32_ty.fn_type(&[i64_ty.into()], false));
 
-        let units = self.b.build_alloca(usize_ty, "canon.units").map_err(llvm_err)?;
         let bytes = self.b.build_alloca(usize_ty, "canon.bytes").map_err(llvm_err)?;
-        let wide = self.utf8_to_wide(path, plen, units)?;
-        let bad_name = self.b.build_is_null(wide, "").map_err(llvm_err)?;
-        let open = self.block(f, "canon.open");
-        let invalid_name = self.block(f, "canon.badname");
-        self.b.build_conditional_branch(bad_name, invalid_name, open).map_err(llvm_err)?;
-        self.b.position_at_end(invalid_name);
-        self.b.build_return(Some(&i32_ty.const_int(u64::from(ERROR_INVALID_NAME), false))).map_err(llvm_err)?;
-
-        self.b.position_at_end(open);
+        let wide = self.fs_path(path, plen, malloc, None, None)?;
         let handle = self
             .call(
                 create_file,
@@ -6928,8 +6927,189 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         self.b.position_at_end(convert);
         let units = self.b.build_alloca(usize_ty, "path.units").map_err(llvm_err)?;
         let wide = self.utf8_to_wide_status(path, len, units, Some(error))?;
+        let converted = self.block(f, "path.converted");
+        let failed = self.block(f, "path.unconverted");
+        let null = self.b.build_is_null(wide, "").map_err(llvm_err)?;
+        self.b.build_conditional_branch(null, failed, converted).map_err(llvm_err)?;
+        self.b.position_at_end(failed);
+        self.b.build_return(Some(&ptr_ty.const_null())).map_err(llvm_err)?;
+        self.b.position_at_end(converted);
+        let count = self.b.build_load(usize_ty, units, "path.count").map_err(llvm_err)?.into_int_value();
+        self.windows_long_path(f, wide, count, error)
+    }
+
+    /// The end of `windows_fs_path`: returns `wide` as it is, or, when the absolute path has `LONG_PATH_UNITS` or
+    /// more, the same path in its `\\?\` form (`\\?\UNC\` for a share), which has no `MAX_PATH` limit (issue #2074).
+    ///
+    /// A path that starts with `\\?\` or `\??\` already has that form. Another short one is changed only when it is
+    /// relative and the current directory makes it long, so `GetFullPathNameW` is asked about relative paths too.
+    /// That function also does what the prefix turns off: `/`, `.`, `..`, and trailing dots and spaces.
+    fn windows_long_path(
+        &mut self,
+        f: FunctionValue<'ctx>,
+        wide: PointerValue<'ctx>,
+        units: IntValue<'ctx>,
+        error: PointerValue<'ctx>,
+    ) -> GenResult<()> {
+        let (ptr_ty, usize_ty, i32_ty) = (self.ptr_ty, self.usize_ty, self.i32());
+        let malloc = libc(self.module, "malloc", ptr_ty.fn_type(&[usize_ty.into()], false));
+        let free = libc(self.module, "free", self.cx.void_type().fn_type(&[ptr_ty.into()], false));
+        let full_path = libc(
+            self.module,
+            "GetFullPathNameW",
+            i32_ty.fn_type(&[ptr_ty.into(), i32_ty.into(), ptr_ty.into(), ptr_ty.into()], false),
+        );
+        let (keep, inspect, measure, build) = (
+            self.block(f, "long.keep"),
+            self.block(f, "long.inspect"),
+            self.block(f, "long.measure"),
+            self.block(f, "long.build"),
+        );
+        let prefixed = self.block(f, "long.prefixed");
+        let short = self.block(f, "long.short");
+        let limit = usize_ty.const_int(LONG_PATH_UNITS, false);
+
+        // Four units are read below; a shorter path cannot be absolute with a name in it, and only a current
+        // directory near the limit could make it long.
+        let four = usize_ty.const_int(4, false);
+        let tiny = self.b.build_int_compare(IntPredicate::ULT, units, four, "").map_err(llvm_err)?;
+        let empty = self.b.build_int_compare(IntPredicate::EQ, units, usize_ty.const_zero(), "").map_err(llvm_err)?;
+        let start = self.block(f, "long.start");
+        self.b.build_conditional_branch(empty, keep, start).map_err(llvm_err)?;
+        self.b.position_at_end(keep);
         self.b.build_return(Some(&wide)).map_err(llvm_err)?;
+        self.b.position_at_end(start);
+        self.b.build_conditional_branch(tiny, measure, inspect).map_err(llvm_err)?;
+
+        self.b.position_at_end(inspect);
+        let verbatim = self.starts_with_units(wide, "\\\\?\\")?;
+        let native = self.starts_with_units(wide, "\\??\\")?;
+        let ready = self.b.build_or(verbatim, native, "").map_err(llvm_err)?;
+        self.b.build_conditional_branch(ready, keep, prefixed).map_err(llvm_err)?;
+
+        self.b.position_at_end(prefixed);
+        let long = self.b.build_int_compare(IntPredicate::UGE, units, limit, "").map_err(llvm_err)?;
+        self.b.build_conditional_branch(long, measure, short).map_err(llvm_err)?;
+        self.b.position_at_end(short);
+        let first = self.is_separator_at(wide, 0)?;
+        let second = self.is_separator_at(wide, 1)?;
+        let third = self.is_separator_at(wide, 2)?;
+        let colon = self.unit_is(wide, 1, ':')?;
+        let share = self.b.build_and(first, second, "").map_err(llvm_err)?;
+        let drive = self.b.build_and(colon, third, "").map_err(llvm_err)?;
+        let absolute = self.b.build_or(share, drive, "").map_err(llvm_err)?;
+        self.b.build_conditional_branch(absolute, keep, measure).map_err(llvm_err)?;
+
+        // The size with the NUL. Zero is a failure, which the file function then reports for the path as written.
+        self.b.position_at_end(measure);
+        let null = ptr_ty.const_null();
+        let needed = self
+            .call(full_path, &[wide.into(), i32_ty.const_zero().into(), null.into(), null.into()])?
+            .expect("GetFullPathNameW returns a count")
+            .into_int_value();
+        let needed = self.b.build_int_z_extend(needed, usize_ty, "long.needed").map_err(llvm_err)?;
+        let fits = self.b.build_int_compare(IntPredicate::ULE, needed, limit, "").map_err(llvm_err)?;
+        self.b.build_conditional_branch(fits, keep, build).map_err(llvm_err)?;
+
+        // The full path is written after room for the longest prefix, and the prefix is then put right before it.
+        self.b.position_at_end(build);
+        let room = usize_ty.const_int(LONG_PREFIX_UNITS, false);
+        let total = self.b.build_int_add(needed, room, "").map_err(llvm_err)?;
+        let bytes = self.b.build_int_mul(total, usize_ty.const_int(2, false), "").map_err(llvm_err)?;
+        let buffer = self.call(malloc, &[bytes.into()])?.expect("malloc returns a pointer").into_pointer_value();
+        let (fill, no_memory) = (self.block(f, "long.fill"), self.block(f, "long.oom"));
+        let missing = self.b.build_is_null(buffer, "").map_err(llvm_err)?;
+        self.b.build_conditional_branch(missing, no_memory, fill).map_err(llvm_err)?;
+        self.b.position_at_end(no_memory);
+        self.call(free, &[wide.into()])?;
+        self.b.build_store(error, i32_ty.const_int(u64::from(ERROR_NOT_ENOUGH_MEMORY), false)).map_err(llvm_err)?;
+        self.b.build_return(Some(&null)).map_err(llvm_err)?;
+        self.b.position_at_end(fill);
+        let full = self.offset(buffer, usize_ty.const_int(LONG_PREFIX_UNITS * 2, false))?;
+        let capacity = self.b.build_int_truncate(needed, i32_ty, "").map_err(llvm_err)?;
+        let written = self
+            .call(full_path, &[wide.into(), capacity.into(), full.into(), null.into()])?
+            .expect("GetFullPathNameW returns a count")
+            .into_int_value();
+        let written = self.b.build_int_z_extend(written, usize_ty, "long.written").map_err(llvm_err)?;
+        // Another thread may change the current directory between the two calls; then the path stays as written.
+        let none = self.b.build_int_compare(IntPredicate::EQ, written, usize_ty.const_zero(), "").map_err(llvm_err)?;
+        let grew = self.b.build_int_compare(IntPredicate::UGE, written, needed, "").map_err(llvm_err)?;
+        let unusable = self.b.build_or(none, grew, "").map_err(llvm_err)?;
+        let (choose, abandon) = (self.block(f, "long.choose"), self.block(f, "long.abandon"));
+        self.b.build_conditional_branch(unusable, abandon, choose).map_err(llvm_err)?;
+        self.b.position_at_end(abandon);
+        self.call(free, &[buffer.into()])?;
+        self.b.build_return(Some(&wide)).map_err(llvm_err)?;
+
+        // `C:\x` gets `\\?\`; `\\.\x` becomes `\\?\x`; `\\server\share` becomes `\\?\UNC\server\share`. Each new
+        // prefix ends where the kept part starts, and the result is moved to the start of the buffer.
+        self.b.position_at_end(choose);
+        let share = {
+            let first = self.unit_is(full, 0, '\\')?;
+            let second = self.unit_is(full, 1, '\\')?;
+            self.b.build_and(first, second, "").map_err(llvm_err)?
+        };
+        let device = {
+            let dot = self.unit_is(full, 2, '.')?;
+            let end = self.unit_is(full, 3, '\\')?;
+            let device = self.b.build_and(dot, end, "").map_err(llvm_err)?;
+            self.b.build_and(share, device, "").map_err(llvm_err)?
+        };
+        let pick = |b: &Builder<'ctx>, device_value: u64, share_value: u64, drive_value: u64| -> GenResult<_> {
+            let constant = |n| usize_ty.const_int(n, false);
+            let other = b.build_select(share, constant(share_value), constant(drive_value), "").map_err(llvm_err)?;
+            let value = b.build_select(device, constant(device_value), other.into_int_value(), "").map_err(llvm_err)?;
+            Ok(value.into_int_value())
+        };
+        let skipped = pick(&self.b, 4, 2, 0)?;
+        let prefix_units = pick(&self.b, 4, 8, 4)?;
+        let unc = self.wide_literal("\\\\?\\UNC\\");
+        let plain = self.wide_literal("\\\\?\\");
+        let is_unc = {
+            let not_device = self.b.build_not(device, "").map_err(llvm_err)?;
+            self.b.build_and(share, not_device, "").map_err(llvm_err)?
+        };
+        let prefix = self.b.build_select(is_unc, unc, plain, "long.prefix").map_err(llvm_err)?.into_pointer_value();
+        let two = usize_ty.const_int(2, false);
+        let prefix_bytes = self.b.build_int_mul(prefix_units, two, "").map_err(llvm_err)?;
+        let kept = self.b.build_int_sub(written, skipped, "").map_err(llvm_err)?;
+        let kept = self.b.build_int_add(kept, usize_ty.const_int(1, false), "").map_err(llvm_err)?;
+        let kept_bytes = self.b.build_int_mul(kept, two, "").map_err(llvm_err)?;
+        let from = self.offset(full, self.b.build_int_mul(skipped, two, "").map_err(llvm_err)?)?;
+        let to = self.offset(buffer, prefix_bytes)?;
+        self.b.build_memmove(to, 1, from, 1, kept_bytes).map_err(|e| format!("LLVM builder error: {e}"))?;
+        self.b.build_memcpy(buffer, 1, prefix, 1, prefix_bytes).map_err(|e| format!("LLVM builder error: {e}"))?;
+        self.call(free, &[wide.into()])?;
+        self.b.build_return(Some(&buffer)).map_err(llvm_err)?;
         Ok(())
+    }
+
+    /// Whether the UTF-16 unit at `index` of `text` is `unit`.
+    fn unit_is(&mut self, text: PointerValue<'ctx>, index: u64, unit: char) -> GenResult<IntValue<'ctx>> {
+        let i16_ty = self.cx.i16_type();
+        let at = self.offset(text, self.usize_ty.const_int(index * 2, false))?;
+        let value = self.b.build_load(i16_ty, at, "").map_err(llvm_err)?.into_int_value();
+        self.b
+            .build_int_compare(IntPredicate::EQ, value, i16_ty.const_int(u64::from(u32::from(unit)), false), "")
+            .map_err(llvm_err)
+    }
+
+    /// Whether the UTF-16 unit at `index` of `text` separates names in a Windows path.
+    fn is_separator_at(&mut self, text: PointerValue<'ctx>, index: u64) -> GenResult<IntValue<'ctx>> {
+        let backslash = self.unit_is(text, index, '\\')?;
+        let slash = self.unit_is(text, index, '/')?;
+        self.b.build_or(backslash, slash, "").map_err(llvm_err)
+    }
+
+    /// Whether `text`, which has at least as many UTF-16 units as `prefix`, starts with it.
+    fn starts_with_units(&mut self, text: PointerValue<'ctx>, prefix: &str) -> GenResult<IntValue<'ctx>> {
+        let mut all = self.cx.bool_type().const_all_ones();
+        for (index, unit) in prefix.chars().enumerate() {
+            let same = self.unit_is(text, index as u64, unit)?;
+            all = self.b.build_and(all, same, "").map_err(llvm_err)?;
+        }
+        Ok(all)
     }
 
     /// The path bytes copied into a `malloc`ed buffer with a terminating NUL.

@@ -6,8 +6,8 @@ version = 1
 name = "crypto"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:b7c1413d967e92462379f252ae2cbcc82d673d297c2f9bb2cb9ca498368f0b1a"
-dependencies = []
+checksum = "sha256:db59eaaa2e25edcbc8768552944ea3997362f5fa12ed2ec06d63e692672fe7ef"
+dependencies = ["simd"]
 
 [[package]]
 name = "db"
@@ -15,6 +15,13 @@ version = "0.1.0"
 source = "official"
 checksum = "sha256:a06e200f6fcf9fc1f2d276906b450f34687edbe9e8990f3f607eece588d2adfb"
 dependencies = ["crypto"]
+
+[[package]]
+name = "simd"
+version = "0.1.0"
+source = "official"
+checksum = "sha256:b655e12a437864c57fa59d898205899e3fa734519bcd52c2cbf63bf854e22c66"
+dependencies = []
 
 [[package]]
 name = "sqlite"

@@ -7,6 +7,7 @@
 // operating system; the builder, the environment merge, the Windows command line, and the error values are
 // Carrot. Every function here is impure: a constant evaluation that reaches one fails with E0224.
 
+use encoding.utf8_error_at
 use io.{IoError, IoErrorKind}
 use mem.replace
 use option.take
@@ -851,7 +852,9 @@ Child {
             Result.Ok(status) => status,
             Result.Err(failure) => return Result.Err(failure),
         }
-        Result.Ok(Output { status, stdout: stdout_text, stderr: stderr_text })
+        let (stdout, raw_stdout) = decode(stdout_text)
+        let (stderr, raw_stderr) = decode(stderr_text)
+        Result.Ok(Output { status, stdout, stderr, raw_stdout, raw_stderr })
     }
 }
 
@@ -971,7 +974,8 @@ struct ChildStdout {
 }
 
 ChildStdout {
-    /// Reads everything left, up to the end of the child's output.
+    /// Reads everything left, up to the end of the child's output. A byte that is not part of valid UTF-8 becomes
+    /// U+FFFD; `read` gives the bytes.
     ///
     /// ```
     /// fn shell(unix: str, windows: str): Command {
@@ -996,7 +1000,7 @@ ChildStdout {
     /// ```
     fn read_to_string(&self): Result<String, IoError> {
         match __pipe_read_to_string(self.handle) {
-            Result.Ok(text) => Result.Ok(text),
+            Result.Ok(text) => Result.Ok(decode(text).0),
             Result.Err(code) => Result.Err(IoError.Read {
                 path: String.from("<stdout>"),
                 kind: failure_kind(code),
@@ -1031,7 +1035,8 @@ ChildStdout {
     /// ```
     fn read_line(&self): Result<Option<String>, IoError> {
         match __pipe_read_line(self.handle) {
-            Result.Ok(line) => Result.Ok(line),
+            Result.Ok(Option.Some(line)) => Result.Ok(Option.Some(decode(line).0)),
+            Result.Ok(Option.None) => Result.Ok(Option.None),
             Result.Err(code) => Result.Err(IoError.Read {
                 path: String.from("<stdout>"),
                 kind: failure_kind(code),
@@ -1173,7 +1178,7 @@ ChildStderr {
     /// ```
     fn read_to_string(&self): Result<String, IoError> {
         match __pipe_read_to_string(self.handle) {
-            Result.Ok(text) => Result.Ok(text),
+            Result.Ok(text) => Result.Ok(decode(text).0),
             Result.Err(code) => Result.Err(IoError.Read {
                 path: String.from("<stderr>"),
                 kind: failure_kind(code),
@@ -1207,7 +1212,8 @@ ChildStderr {
     /// ```
     fn read_line(&self): Result<Option<String>, IoError> {
         match __pipe_read_line(self.handle) {
-            Result.Ok(line) => Result.Ok(line),
+            Result.Ok(Option.Some(line)) => Result.Ok(Option.Some(decode(line).0)),
+            Result.Ok(Option.None) => Result.Ok(Option.None),
             Result.Err(code) => Result.Err(IoError.Read {
                 path: String.from("<stderr>"),
                 kind: failure_kind(code),
@@ -1415,8 +1421,57 @@ ExitStatus {
 /// ```
 struct Output {
     status: ExitStatus,
+    /// Standard output as text. Each byte that is not part of valid UTF-8 is U+FFFD; `stdout_bytes` has them all.
     stdout: String,
+    /// Standard error as text, decoded like `stdout`; `stderr_bytes` has the bytes.
     stderr: String,
+    // What the child wrote, kept only when it was not valid UTF-8. Otherwise the text has the same bytes.
+    priv raw_stdout: Option<List<u8>>,
+    priv raw_stderr: Option<List<u8>>,
+}
+
+Output {
+    /// The bytes the child wrote to standard output. A program that does not write UTF-8 (many Windows console programs
+    /// use the OEM code page) can be decoded from them.
+    ///
+    /// ```
+    /// let mut c = Command.new(if target.os == Os.Windows { "cmd" } else { "sh" })
+    /// c.arg(if target.os == Os.Windows { "/c" } else { "-c" })
+    /// c.arg("echo hi")
+    /// let out = c.output().unwrap()
+    /// assert_eq(out.stdout_bytes().to_list(), out.stdout.as_bytes().to_list())
+    /// ```
+    fn stdout_bytes(&self): [u8] {
+        match self.raw_stdout {
+            Option.Some(bytes) => bytes.as_slice(),
+            Option.None => self.stdout.as_bytes(),
+        }
+    }
+
+    /// The bytes the child wrote to standard error.
+    ///
+    /// ```
+    /// let mut c = Command.new(if target.os == Os.Windows { "cmd" } else { "sh" })
+    /// c.arg(if target.os == Os.Windows { "/c" } else { "-c" })
+    /// c.arg("echo oops 1>&2")
+    /// let out = c.output().unwrap()
+    /// assert_eq(out.stderr_bytes().to_list(), out.stderr.as_bytes().to_list())
+    /// ```
+    fn stderr_bytes(&self): [u8] {
+        match self.raw_stderr {
+            Option.Some(bytes) => bytes.as_slice(),
+            Option.None => self.stderr.as_bytes(),
+        }
+    }
+}
+
+/// What a pipe primitive read, as text, and its bytes when they are not valid UTF-8. The primitives do not check.
+priv fn decode(captured: String): (String, Option<List<u8>>) {
+    if utf8_error_at(captured.as_bytes()).is_none() {
+        return (captured, Option.None)
+    }
+    let bytes = captured.as_bytes().to_list()
+    (String.from_utf8_lossy(bytes.as_slice()), Option.Some(bytes))
 }
 
 c {

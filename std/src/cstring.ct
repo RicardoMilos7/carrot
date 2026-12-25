@@ -1,7 +1,8 @@
 // C strings for calling C (spec/stdlib.md): the borrowed `CStr` and the owned, NUL-terminated `CString`,
 // and `WideCString` for the UTF-16 functions of Windows.
 
-use encoding.to_utf16
+use encoding.{from_utf16, to_utf16}
+use target.{Os, os}
 
 /// A borrowed C string: a pointer to NUL-terminated bytes. `CStr.to_string(ptr)` copies them into a `String`.
 ///
@@ -108,6 +109,24 @@ WideCString {
         WideCString { units: units }
     }
 
+    /// The UTF-16 form of a file path for a Windows function. A path whose absolute form has 248 units or more is made
+    /// absolute and gets the `\\?\` prefix (`\\?\UNC\` for a share), because the functions reject a longer one without
+    /// it. A shorter path, one that has the prefix, and every path on another system is what `from` gives.
+    ///
+    /// ```
+    /// assert_eq(WideCString.from_path("a.txt").len(), 5)
+    /// ```
+    fn from_path(path: str): WideCString {
+        let plain = WideCString.from(path)
+        if os != Os.Windows {
+            return plain
+        }
+        match full_path_name(&plain) {
+            Option.Some(full) if full.len() >= LONG_PATH_UNITS => WideCString { units: verbatim(full.as_slice()) },
+            _ => plain,
+        }
+    }
+
     /// The address of the NUL-terminated code units; the `WideCString` must outlive its use.
     ///
     /// ```
@@ -125,5 +144,94 @@ WideCString {
     /// ```
     fn len(&self): usize {
         self.units.len() - 1
+    }
+}
+
+// A path with this many UTF-16 units needs the `\\?\` prefix. `MAX_PATH` is 260 with the NUL, and `CreateDirectoryW`
+// keeps 12 of them for a file name. The runtime's own file functions use the same limit.
+priv const LONG_PATH_UNITS: usize = 248
+
+c {
+    /// Windows: the absolute form of a path, without looking at the file system. Returns the units written, the
+    /// size needed with the NUL when the buffer is too small, or 0.
+    priv fn GetFullPathNameW(path: CPtr<u16>, size: u32, buffer: CPtr<u16>, file_part: usize): u32
+}
+
+/// The absolute form of `path` by Windows' rules, without the NUL, or `None` when the system gives none.
+priv fn full_path_name(path: &WideCString): Option<List<u16>> {
+    let mut size: u32 = 260
+    loop {
+        let mut units = List<u16>.with_capacity(size as usize)
+        for _ in 0..size {
+            units.push(0)
+        }
+        let count = unsafe { GetFullPathNameW(path.as_ptr(), size, (&mut units[0]) as CPtr<u16>, 0) }
+        if count == 0 {
+            return Option.None
+        }
+        // A count below the size is what was written; any other is the size to try next.
+        if count < size {
+            units.truncate(count as usize)
+            return Option.Some(units)
+        }
+        size = count + 1
+    }
+}
+
+/// Whether `units` start with the ASCII text `prefix`.
+priv fn has_prefix(units: [u16], prefix: str): bool {
+    let bytes = prefix.as_bytes()
+    if units.len() < bytes.len() {
+        return false
+    }
+    for i in 0..bytes.len() {
+        if units[i] != bytes[i] as u16 {
+            return false
+        }
+    }
+    true
+}
+
+/// The `\\?\` form of an absolute path that `GetFullPathNameW` made, with a NUL.
+priv fn verbatim(full: [u16]): List<u16> {
+    let (prefix, skipped): (str, usize) = if has_prefix(full, "\\\\?\\") || has_prefix(full, "\\??\\") {
+        ("", 0)
+    } else if has_prefix(full, "\\\\.\\") {
+        ("\\\\?\\", 4)
+    } else if has_prefix(full, "\\\\") {
+        ("\\\\?\\UNC\\", 2)
+    } else {
+        ("\\\\?\\", 0)
+    }
+    let mut out = to_utf16(prefix)
+    for unit in full[skipped..full.len()] {
+        out.push(unit)
+    }
+    out.push(0)
+    out
+}
+
+test "a long path gets the prefix that lifts the limit" {
+    let show = |path: str|: String { from_utf16(verbatim(to_utf16(path).as_slice()).as_slice()).unwrap() }
+    assert_eq(show("C:\\a").as_str(), "\\\\?\\C:\\a\0")?
+    assert_eq(show("\\\\server\\share\\a").as_str(), "\\\\?\\UNC\\server\\share\\a\0")?
+    assert_eq(show("\\\\.\\pipe\\a").as_str(), "\\\\?\\pipe\\a\0")?
+    assert_eq(show("\\\\?\\C:\\a").as_str(), "\\\\?\\C:\\a\0")?
+}
+
+test "a path is converted as it is unless Windows would reject its length" {
+    let mut long = String.from("C:/")
+    while long.len() < 300 {
+        long.push_str("0123456789/")
+    }
+    let short = WideCString.from_path("a/./b")
+    assert_eq(short.units, WideCString.from("a/./b").units)?
+    let wide = WideCString.from_path(long.as_str())
+    let text = from_utf16(wide.units[0..wide.len()]).unwrap()
+    if os == Os.Windows {
+        assert(text.starts_with("\\\\?\\C:\\0123456789\\"))?
+        assert(text.find_str("/").is_none())?
+    } else {
+        assert_eq(text, long)?
     }
 }

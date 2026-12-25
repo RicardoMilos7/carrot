@@ -150,11 +150,13 @@ See [closures and iterators](/guide/closures-and-iterators/).
   (`walk`, `walk_glob`, and `walk_with`, which runs your visitor — returning `WalkAction.Continue`, `.Skip` to
   prune a directory, or `.Stop` — inside the single offload, with no per-entry path allocation), metadata,
   hard links (`hard_link`), and file handles that read and write text and bytes and can set the modification time
-  (`File.set_modified`). `Path.starts_with` compares whole names. Paths and listed names are UTF-8 on every system;
+  (`File.set_modified`). `Path.starts_with` compares whole names, and
+  `path.absolute` makes a path absolute without needing it to exist. Windows paths longer than 260 characters work. Paths and listed names are UTF-8 on every system;
   a Windows name with an unpaired surrogate is reported as `InvalidData`.
 - **Environment and processes.** `env.get`, `env.set`, the working directory, and the running program's path
   (`env.current_exe`), `process.exit`, and child processes: `Child.try_wait` checks without waiting, `Child.kill`
   ends one, and `Command.creation_flags(process.CREATE_NO_WINDOW)` keeps a console window from opening on Windows.
+  Captured output that is not UTF-8 has U+FFFD in its text, and `Output.stdout_bytes()` has the bytes.
 
 ### Glob patterns and recursive walks
 

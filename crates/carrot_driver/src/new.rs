@@ -296,6 +296,12 @@ icon = "app-icon.svg"
 [tool.radish.assets]
 "greeting.txt" = "assets/greeting.txt"
 "app-icon.svg" = "assets/app-icon.svg"
+
+# A release build opens no console window on Windows. Add `icon = "assets/app.ico"` for the icon of the .exe.
+[target.windows.executable]
+subsystem = "windows"
+debug-console = true
+description = "{title}"
 "#
     )
 }
@@ -410,7 +416,11 @@ mod tests {
         assert!(!text.contains("[dependencies]"));
         assert!(text.contains("identifier = \"org.example.plant-notes\""));
         assert!(text.contains("[tool.radish.assets]"));
-        assert_eq!(crate::package::parse_manifest_text(&text, &dir.join("carrot.toml")).unwrap().name, "plant_notes");
+        let manifest = crate::package::parse_manifest_text(&text, &dir.join("carrot.toml")).unwrap();
+        assert_eq!(manifest.name, "plant_notes");
+        let windows = manifest.executable.of("plant_notes").unwrap();
+        assert!(windows.windowed && windows.debug_console);
+        assert_eq!(windows.description.as_deref(), Some("plant notes"));
         assert!(std::fs::read_to_string(dir.join(".gitignore")).unwrap().contains("/dist/"));
         assert!(create(&dir, Kind::Radish).is_err());
         assert_eq!(std::fs::read_to_string(dir.join("src/main.ct")).unwrap(), main);

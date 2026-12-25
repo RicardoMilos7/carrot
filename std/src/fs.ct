@@ -286,8 +286,8 @@ fn rename(from: str, to: str): Result<(), IoError> {
 fn hard_link(original: str, link: str): Result<(), IoError> {
     let code: i32 = offload(|| {
         if os == Os.Windows {
-            let from = WideCString.from(original)
-            let to = WideCString.from(link)
+            let from = WideCString.from_path(original)
+            let to = WideCString.from_path(link)
             if unsafe { CreateHardLinkW(to.as_ptr(), from.as_ptr(), 0) } != 0 {
                 0
             } else {
@@ -2452,7 +2452,7 @@ fn set_permissions(path: str, mode: u32): Result<(), IoError> {
     let code: i32 = offload(|| {
         let status = if os == Os.Windows {
             let win_mode: i32 = if (mode & 0o200) != 0 { 0x0180 } else { 0x0100 }
-            let wide = WideCString.from(path)
+            let wide = WideCString.from_path(path)
             unsafe { _wchmod(wide.as_ptr(), win_mode) }
         } else {
             let cpath = CString.from(path)

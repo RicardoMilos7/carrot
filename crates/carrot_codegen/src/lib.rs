@@ -193,6 +193,9 @@ pub struct Options {
     /// Split into exactly this many codegen units instead of choosing by size (`CARROT_CODEGEN_UNITS`). Bitcode,
     /// instrumentation, the `--pgo-use` IR, and every inspection output below always use one unit.
     pub units: Option<usize>,
+    /// `units` comes from `CARROT_CODEGEN_UNITS`, which splits the whole program, its libraries' code included, so the
+    /// library archives are not linked. A profile's `codegen-units` leaves them alone.
+    pub forced_units: bool,
     /// Also write the LLVM IR the backend sees, after the profile's optimization pipeline, as text
     /// (`--emit=llvm-ir-opt`, `carrot asm --llvm`).
     pub emit_opt_ir: Option<PathBuf>,
@@ -255,6 +258,7 @@ impl Default for Options {
             instrument: false,
             jobs: 0,
             units: None,
+            forced_units: false,
             emit_opt_ir: None,
             safety_report: None,
             runtime_metrics: false,
@@ -303,7 +307,7 @@ impl Options {
         std::env::var_os("CARROT_NO_LIBRARY_CODE").is_none()
             && program.precompiled.is_some()
             && self.package_flags.is_empty()
-            && self.units.is_none()
+            && !self.forced_units
             && !(self.debug || self.instrument || self.library)
             // The linker optimizes the whole program, so it gets what the program reaches and not whole libraries.
             && !self.bitcode

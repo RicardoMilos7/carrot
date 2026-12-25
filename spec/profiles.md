@@ -62,6 +62,7 @@ A `[profile.<name>]` table accepts exactly these keys:
 | `inherits` | a profile name (custom profiles only) | required for a custom profile |
 | `opt-level` | `0`, `1`, `2`, `3`, `"s"`, `"z"` | inherited |
 | `cold-units` | `true` or `false`: split one-shot initialization and panic-only leaves into a separate O1 unit | inherited; false by default |
+| `codegen-units` | a number from 1 to 256: into how many units the program is split and compiled in parallel | inherited; by the program's size |
 | `target-cpu` | `"generic"` or a supported named baseline (see [SIMD](simd.md)) | inherited; built-ins use `"generic"` |
 | `debug` | `true`, `false` | inherited |
 | `debug-assertions` | `true`, `false` | inherited |
@@ -104,6 +105,9 @@ default; `carrot repl` keeps `--release`. They do not take `--profile` or `-O`.
 A profile changes code generation deterministically:
 
 - `opt-level` sets the target machine's optimization level and the LLVM pass pipeline.
+- `codegen-units` replaces the number of units the compiler picks. `1` lets the optimizer see the whole program at once,
+  for the fastest code and the slowest build. `CARROT_CODEGEN_UNITS` overrides it for one build. A unit no
+  function falls into is left out (issue #2078).
 - `debug` adds DWARF/CodeView metadata, the same as `-g`.
 - `debug-assertions` removes or keeps `debug_assert*` calls and error trace frames.
 - `overflow-checks` emits or removes the overflow checks of arithmetic.
@@ -134,7 +138,7 @@ The directory under `target/carrot/` names the profile's *output*, not its setti
 
 ## BP7. Per-package overrides
 
-The program is compiled and linked as one binary, so `opt-level`, `debug`, and `panic` are properties of the whole
+The program is compiled and linked as one binary, so `opt-level`, `codegen-units`, `debug`, and `panic` are properties of the whole
 build. Two settings can differ per package, because they are decided at each operation:
 
 ```toml
@@ -154,7 +158,7 @@ compile-time result.
 
 ## BP8. What is not a profile setting yet
 
-`lto`, `strip`, `codegen-units`, `incremental`, `panic = "unwind"`, and `s`/`z` optimization are not profile
+`lto`, `strip`, `incremental`, `panic = "unwind"`, and `s`/`z` optimization are not profile
 settings. `--lto`, `--strip`, and `-j` stay command-line options, because they change the link or the build's
 parallelism rather than the meaning of the code.
 
@@ -167,6 +171,7 @@ parallelism rather than the meaning of the code.
 | the default `dev` build panics on overflow, and `--profile release` wraps | BP1, BP5 |
 | a custom profile that inherits `dev` and sets `overflow-checks = false` wraps | BP2, BP3 |
 | `--release` and `--profile release` produce the same outcome | BP4 |
+| `codegen-units = 3` splits a small program, and `0` is an error | BP3, BP5 |
 | `debug-assertions` decides whether `debug_assert` runs in a build and in a test | BP1, BP5 |
 | `[profile.test] overflow-checks = false` changes `carrot test` | BP4 |
 | a per-package override turns checks on for a dependency's function only | BP7 |

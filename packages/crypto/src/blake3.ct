@@ -2,6 +2,8 @@
 // length. The input is cut into chunks of 1024 bytes, each hashed as a chain of 64-byte blocks, and the chunks'
 // chaining values are joined in a binary tree. The stack holds one value for each complete subtree on the left.
 
+use simd.Simd
+
 use errors.CryptoError
 
 priv const CHUNK_LEN: usize = 1024
@@ -185,6 +187,173 @@ priv fn block_words(data: [u8], at: usize): [u32; 16] {
     words
 }
 
+// Four inputs of the compression function side by side: lane `i` of every vector belongs to input `i`. Four lanes of
+// 32 bits are what every supported processor has without a runtime check.
+priv const LANES: usize = 4
+
+priv type Vector = Simd<u32, 4>
+
+priv fn rotate_right(x: Vector, count: u32): Vector {
+    x.shr(&Vector.splat(count)) | x.shl(&Vector.splat(32 - count))
+}
+
+// The chaining values of four compressed blocks. The steps are written out, and each kind runs for four columns (or
+// diagonals) before the next kind, so that nothing is left for the inliner and independent steps are neighbors.
+priv fn compress_wide(cv: [Vector; 8], block: [Vector; 16], counter: u64, step: u64, flags: u32): [Vector; 8] {
+    let mut m = block
+    let mut v0 = cv[0]
+    let mut v1 = cv[1]
+    let mut v2 = cv[2]
+    let mut v3 = cv[3]
+    let mut v4 = cv[4]
+    let mut v5 = cv[5]
+    let mut v6 = cv[6]
+    let mut v7 = cv[7]
+    let mut v8 = Vector.splat(BLAKE3_IV[0])
+    let mut v9 = Vector.splat(BLAKE3_IV[1])
+    let mut v10 = Vector.splat(BLAKE3_IV[2])
+    let mut v11 = Vector.splat(BLAKE3_IV[3])
+    let mut low: [u32; 4] = [0; 4]
+    let mut high: [u32; 4] = [0; 4]
+    for i in 0..LANES {
+        let count = counter + step * (i as u64)
+        low[i] = (count & 0xffffffff) as u32
+        high[i] = (count >> 32) as u32
+    }
+    let mut v12 = Vector.from_array(low)
+    let mut v13 = Vector.from_array(high)
+    let mut v14 = Vector.splat(BLOCK_LEN as u32)
+    let mut v15 = Vector.splat(flags)
+    for round in 0..7 {
+        if round > 0 {
+            m = [m[2], m[6], m[3], m[10], m[7], m[0], m[4], m[13], m[1], m[11], m[12], m[5], m[9], m[14], m[15], m[8]]
+        }
+        // The columns.
+        v0 = v0 + v4 + m[0]
+        v1 = v1 + v5 + m[2]
+        v2 = v2 + v6 + m[4]
+        v3 = v3 + v7 + m[6]
+        v12 = rotate_right(v12 ^ v0, 16)
+        v13 = rotate_right(v13 ^ v1, 16)
+        v14 = rotate_right(v14 ^ v2, 16)
+        v15 = rotate_right(v15 ^ v3, 16)
+        v8 = v8 + v12
+        v9 = v9 + v13
+        v10 = v10 + v14
+        v11 = v11 + v15
+        v4 = rotate_right(v4 ^ v8, 12)
+        v5 = rotate_right(v5 ^ v9, 12)
+        v6 = rotate_right(v6 ^ v10, 12)
+        v7 = rotate_right(v7 ^ v11, 12)
+        v0 = v0 + v4 + m[1]
+        v1 = v1 + v5 + m[3]
+        v2 = v2 + v6 + m[5]
+        v3 = v3 + v7 + m[7]
+        v12 = rotate_right(v12 ^ v0, 8)
+        v13 = rotate_right(v13 ^ v1, 8)
+        v14 = rotate_right(v14 ^ v2, 8)
+        v15 = rotate_right(v15 ^ v3, 8)
+        v8 = v8 + v12
+        v9 = v9 + v13
+        v10 = v10 + v14
+        v11 = v11 + v15
+        v4 = rotate_right(v4 ^ v8, 7)
+        v5 = rotate_right(v5 ^ v9, 7)
+        v6 = rotate_right(v6 ^ v10, 7)
+        v7 = rotate_right(v7 ^ v11, 7)
+        // The diagonals.
+        v0 = v0 + v5 + m[8]
+        v1 = v1 + v6 + m[10]
+        v2 = v2 + v7 + m[12]
+        v3 = v3 + v4 + m[14]
+        v15 = rotate_right(v15 ^ v0, 16)
+        v12 = rotate_right(v12 ^ v1, 16)
+        v13 = rotate_right(v13 ^ v2, 16)
+        v14 = rotate_right(v14 ^ v3, 16)
+        v10 = v10 + v15
+        v11 = v11 + v12
+        v8 = v8 + v13
+        v9 = v9 + v14
+        v5 = rotate_right(v5 ^ v10, 12)
+        v6 = rotate_right(v6 ^ v11, 12)
+        v7 = rotate_right(v7 ^ v8, 12)
+        v4 = rotate_right(v4 ^ v9, 12)
+        v0 = v0 + v5 + m[9]
+        v1 = v1 + v6 + m[11]
+        v2 = v2 + v7 + m[13]
+        v3 = v3 + v4 + m[15]
+        v15 = rotate_right(v15 ^ v0, 8)
+        v12 = rotate_right(v12 ^ v1, 8)
+        v13 = rotate_right(v13 ^ v2, 8)
+        v14 = rotate_right(v14 ^ v3, 8)
+        v10 = v10 + v15
+        v11 = v11 + v12
+        v8 = v8 + v13
+        v9 = v9 + v14
+        v5 = rotate_right(v5 ^ v10, 7)
+        v6 = rotate_right(v6 ^ v11, 7)
+        v7 = rotate_right(v7 ^ v8, 7)
+        v4 = rotate_right(v4 ^ v9, 7)
+    }
+    [v0 ^ v8, v1 ^ v9, v2 ^ v10, v3 ^ v11, v4 ^ v12, v5 ^ v13, v6 ^ v14, v7 ^ v15]
+}
+
+// The chaining value in each lane.
+priv fn lanes(cv: [Vector; 8]): [[u32; 8]; 4] {
+    let mut out: [[u32; 8]; 4] = [[0; 8]; 4]
+    for word in 0..8 as usize {
+        let values = cv[word].to_array()
+        for lane in 0..LANES {
+            out[lane][word] = values[lane]
+        }
+    }
+    out
+}
+
+priv fn splat_key(key: [u32; 8]): [Vector; 8] {
+    let mut cv = [Vector.splat(0); 8]
+    for i in 0..8 as usize {
+        cv[i] = Vector.splat(key[i])
+    }
+    cv
+}
+
+// The chaining values of the four whole chunks in `data`, which are not the end of the input. The first one has the
+// number `counter`.
+priv fn chunks_wide(data: [u8], key: [u32; 8], counter: u64, flags: u32): [[u32; 8]; 4] {
+    let mut cv = splat_key(key)
+    for index in 0..16 as usize {
+        let at = index * BLOCK_LEN
+        let a = block_words(data, at)
+        let b = block_words(data, at + CHUNK_LEN)
+        let c = block_words(data, at + 2 * CHUNK_LEN)
+        let d = block_words(data, at + 3 * CHUNK_LEN)
+        let mut block = [Vector.splat(0); 16]
+        for i in 0..16 as usize {
+            block[i] = Vector.from_array([a[i], b[i], c[i], d[i]])
+        }
+        let role = if index == 0 { CHUNK_START } else if index == 15 { CHUNK_END } else { 0 }
+        cv = compress_wide(cv, block, counter, 1, flags | role)
+    }
+    lanes(cv)
+}
+
+// The chaining values of four parents, whose children are neighbors in `children`.
+priv fn parents_wide(children: [[u32; 8]; 8], key: [u32; 8], flags: u32): [[u32; 8]; 4] {
+    let mut block = [Vector.splat(0); 16]
+    for i in 0..16 as usize {
+        let side = i / 8
+        let word = i % 8
+        block[i] = Vector.from_array([
+            children[side][word],
+            children[2 + side][word],
+            children[4 + side][word],
+            children[6 + side][word],
+        ])
+    }
+    lanes(compress_wide(splat_key(key), block, 0, 0, flags | PARENT))
+}
+
 /// An incremental BLAKE3 hasher. `finish` reads the digest without ending the hash, so more input may follow it.
 ///
 /// ```
@@ -281,11 +450,15 @@ Blake3 {
     /// ```
     fn update(&mut self, data: [u8]) {
         let mut pos: usize = 0
+        if self.chunk_len == 0 {
+            pos = self.whole_chunks(data)
+        }
         while pos < data.len() {
             // A full block or chunk waits for more input, because the last one is compressed with other flags.
             if self.block_len == BLOCK_LEN {
                 if self.chunk_len == CHUNK_LEN {
                     self.end_chunk()
+                    pos = pos + self.whole_chunks(data[pos..data.len()])
                 } else {
                     let words = block_words(self.block[0..64], 0)
                     self.push_block(words)
@@ -306,6 +479,58 @@ Blake3 {
             self.chunk_len = self.chunk_len + take
             pos = pos + take
         }
+    }
+
+    // Hashes chunks from the start of `data` in groups and returns the bytes it took. No chunk is in progress. A group is
+    // a complete subtree only where the number of chunks before it is a multiple of its size, and some input must
+    // follow it, because the root is compressed with other flags.
+    priv fn whole_chunks(&mut self, data: [u8]): usize {
+        let mut pos: usize = 0
+        loop {
+            let left = data.len() - pos
+            if left > 16 * CHUNK_LEN && self.chunks % 16 == 0 {
+                let mut values: [[u32; 8]; 16] = [[0; 8]; 16]
+                for group in 0..LANES {
+                    let at = pos + group * LANES * CHUNK_LEN
+                    let cvs = self.four_chunks(data[at..at + LANES * CHUNK_LEN], (group * LANES) as u64)
+                    for i in 0..LANES {
+                        values[group * LANES + i] = cvs[i]
+                    }
+                }
+                let mut pairs: [[u32; 8]; 8] = [[0; 8]; 8]
+                for half in 0..2 as usize {
+                    let mut children: [[u32; 8]; 8] = [[0; 8]; 8]
+                    for i in 0..8 as usize {
+                        children[i] = values[half * 8 + i]
+                    }
+                    let parents = parents_wide(children, self.key, self.flags)
+                    for i in 0..LANES {
+                        pairs[half * LANES + i] = parents[i]
+                    }
+                }
+                let cv = self.join_four(parents_wide(pairs, self.key, self.flags))
+                self.add_subtree(cv, 4)
+                pos = pos + 16 * CHUNK_LEN
+            } else if left > LANES * CHUNK_LEN && self.chunks % 4 == 0 {
+                let cv = self.join_four(self.four_chunks(data[pos..pos + LANES * CHUNK_LEN], 0))
+                self.add_subtree(cv, 2)
+                pos = pos + LANES * CHUNK_LEN
+            } else {
+                return pos
+            }
+        }
+    }
+
+    // The chaining values of the chunks in `data`, `offset` chunks after the ones already taken.
+    priv fn four_chunks(&self, data: [u8], offset: u64): [[u32; 8]; 4] {
+        chunks_wide(data, self.key, self.chunks + offset, self.flags)
+    }
+
+    // The root of a subtree with four neighbors as its leaves.
+    priv fn join_four(&self, cvs: [[u32; 8]; 4]): [u32; 8] {
+        let left = self.parent_node(cvs[0], cvs[1]).chaining_value()
+        let right = self.parent_node(cvs[2], cvs[3]).chaining_value()
+        self.parent_node(left, right).chaining_value()
     }
 
     // Compresses a block that is not the last of its chunk. The first one of a chunk is the one that starts at the key.
@@ -353,20 +578,26 @@ Blake3 {
         Node { cv: self.key, block, counter: 0, len: BLOCK_LEN as u32, flags: self.flags | PARENT }
     }
 
-    // Joins the finished chunk with every subtree it completes: one for each zero bit at the end of the new count.
     priv fn end_chunk(&mut self) {
-        let mut cv = self.chunk_node().chaining_value()
-        self.chunks = self.chunks + 1
-        let mut count = self.chunks
+        let cv = self.chunk_node().chaining_value()
+        self.add_subtree(cv, 0)
+        self.cv = self.key
+        self.block_len = 0
+        self.chunk_len = 0
+    }
+
+    // Joins a complete subtree of 2^`level` chunks with every subtree it completes: one for each zero bit at the end of
+    // the new count of subtrees of that size.
+    priv fn add_subtree(&mut self, root: [u32; 8], level: u32) {
+        let mut cv = root
+        self.chunks = self.chunks + ((1 as u64) << level)
+        let mut count = self.chunks >> level
         while count & 1 == 0 {
             let left = self.stack.pop().unwrap()
             cv = self.parent_node(left, cv).chaining_value()
             count = count >> 1
         }
         self.stack.push(cv)
-        self.cv = self.key
-        self.block_len = 0
-        self.chunk_len = 0
     }
 
     priv fn root(&self): Node {
@@ -662,6 +893,34 @@ test "an incremental BLAKE3 equals the one-shot digest wherever the input is cut
             at = end
         }
         assert_eq(h.finish(), whole)?
+    }
+}
+
+// The groups of 4 and 16 chunks start wherever the count of chunks allows it, so the cuts put the start at every offset.
+test "groups of chunks give the digest of single chunks" {
+    let data = input(70 * CHUNK_LEN + 5)
+    let cuts: [usize; 5] = [1, 1024, 3 * 1024, 5 * 1024 + 7, 17 * 1024]
+    for chunks in 1..=70 as usize {
+        for extra in 0..2 as usize {
+            let end = chunks * CHUNK_LEN + extra
+            let mut single = Blake3.new()
+            let mut at: usize = 0
+            while at < end {
+                let next = (at + CHUNK_LEN).min(end)
+                single.update(data[at..next])
+                at = next
+            }
+            let expected = single.finish()
+            assert_eq(blake3(data[0..end]), expected)?
+            for cut in cuts {
+                if cut < end {
+                    let mut h = Blake3.new()
+                    h.update(data[0..cut])
+                    h.update(data[cut..end])
+                    assert_eq(h.finish(), expected)?
+                }
+            }
+        }
     }
 }
 

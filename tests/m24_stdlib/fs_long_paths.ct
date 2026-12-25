@@ -1,0 +1,57 @@
+//@ run
+//> made true
+//> exists true true
+//> read long true
+//> listed ["a.txt", "b.txt", "c.txt", "tree"]
+//> entries 4
+//> renamed true
+//> linked true
+//> canonical true
+//> walked 6
+//> relative long
+//> gone false
+
+// Every file system call takes a path longer than Windows' `MAX_PATH` (260), relative or absolute, and the calls that
+// descend by themselves reach the long children of a short root (issue #2074).
+
+use std.fs
+use std.io
+use std.path
+
+fn main() {
+    let sep = Path.new("").separator()
+    let mut deep = "root".to_string()
+    while deep.len() < 400 {
+        deep.push(sep)
+        deep.push_str("0123456789012345678901234567890123456789")
+    }
+    let dir = path.absolute(deep.as_str()).unwrap()
+    fs.create_dir_all(dir.as_str()).unwrap()
+    println("made {fs.metadata(dir.as_str()).unwrap().is_dir()}")
+
+    let a = dir.join("a.txt")
+    fs.write(a.as_str(), "long".as_bytes()).unwrap()
+    println("exists {a.exists()} {fs.exists(a.as_str())}")
+    println("read {io.read_to_string(a.as_str()).unwrap()} {fs.File.open(a.as_str()).is_ok()}")
+
+    let b = dir.join("b.txt")
+    fs.copy_file(a.as_str(), dir.join("moved").as_str()).unwrap()
+    fs.rename(dir.join("moved").as_str(), b.as_str()).unwrap()
+    fs.hard_link(a.as_str(), dir.join("c.txt").as_str()).unwrap()
+    fs.create_dir(dir.join("tree").as_str()).unwrap()
+    fs.write(dir.join("tree").join("x").as_str(), "x".as_bytes()).unwrap()
+    let mut names = fs.read_dir(dir.as_str()).unwrap()
+    names.sort()
+    println("listed {names:?}")
+    println("entries {fs.read_dir_entries(dir.as_str()).unwrap().count()}")
+    println("renamed {b.exists()}")
+    println("linked {fs.read(dir.join("c.txt").as_str()).unwrap() == fs.read(a.as_str()).unwrap()}")
+    let canonical = fs.canonicalize(a.as_str()).unwrap()
+    println("canonical {canonical.ends_with("a.txt") && !canonical.starts_with("\\\\?\\")}")
+    println("walked {fs.walk(dir.as_str()).unwrap().len() + 1}")
+
+    println("relative {io.read_to_string(Path.new(deep.as_str()).join("a.txt").as_str()).unwrap()}")
+    fs.remove_file(a.as_str()).unwrap()
+    fs.remove_dir_all("root").unwrap()
+    println("gone {fs.exists("root")}")
+}

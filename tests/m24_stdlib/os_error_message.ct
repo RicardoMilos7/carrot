@@ -1,0 +1,22 @@
+//@ run
+//> kind NotFound true
+//> message true
+//> same true
+
+// `io.last_os_error` is the error a C call left, with the system's own text and code, and `io.os_message` gives the
+// text for a code (issue #2075).
+
+use std.fs
+use std.io
+
+c fn remove(path: CPtr<CChar>): i32
+
+fn main() {
+    let name = CString.from("no-such-file")
+    assert(unsafe { remove(name.as_ptr()) } != 0)
+    let failure = io.last_os_error()
+    let code = failure.os_code().unwrap()
+    println("kind {failure.kind():?} {code == 2}")
+    println("message {format("{failure}") == format("{io.os_message(code)} (os error {code})")}")
+    println("same {fs.read("no-such-file").unwrap_err().os_code() == Option.Some(code)}")
+}

@@ -210,6 +210,33 @@ fn from_utf16(units: [u16]): Option<String> {
     Option.Some(out)
 }
 
+/// The text that UTF-16 `units` spell, with U+FFFD in place of each surrogate without a partner. Windows allows such a
+/// unit in a file name; `from_utf16` refuses it.
+///
+/// ```
+/// let units: [u16; 3] = [97, 0xD800, 98]
+/// assert_eq(from_utf16_lossy(units[0..3]).as_str(), "a\u{FFFD}b")
+/// assert_eq(from_utf16_lossy(to_utf16("é🥕").as_slice()).as_str(), "é🥕")
+/// ```
+fn from_utf16_lossy(units: [u16]): String {
+    let mut out = String.with_capacity(units.len())
+    let mut i: usize = 0
+    while i < units.len() {
+        let unit = units[i] as u32
+        i = i + 1
+        let mut code = unit
+        if unit >= 0xD800 && unit < 0xE000 {
+            code = 0xFFFD
+            if unit < 0xDC00 && i < units.len() && units[i] >= 0xDC00 && units[i] < 0xE000 {
+                code = 0x10000 + ((unit - 0xD800) << 10) + (units[i] as u32 - 0xDC00)
+                i = i + 1
+            }
+        }
+        out.push(code.to_char().unwrap_or(replacement_char()))
+    }
+    out
+}
+
 /// The text the bytes spell, or `InvalidUtf8` with the offset of the first byte that is not valid UTF-8 (a bad
 /// lead or continuation byte, an overlong form, a surrogate, a value past U+10FFFF, or a cut-off sequence).
 ///

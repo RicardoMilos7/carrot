@@ -162,7 +162,9 @@ Tests: `carrot_test_driver check_target` (the layout; a debug build writes no ob
 `compiler` line), the optimization level, the target triple, and the unit's module as LLVM bitcode, taken after the
 unit has been lowered (or cut out of the whole module) and before the optimizer runs. That module is the whole input of the
 optimizer and the backend, so equal keys give equal objects. It contains the unit's own functions, a declaration of
-everything another unit owns, and in a release build the small functions of other units that may be inlined; it also
+everything another unit owns, and in a release build the small functions of other units that may be inlined: every function of at most 16
+expressions, and one of at most 100 when a loop reaches it within three calls and it calls only such small functions
+itself, so a helper of a hot loop is inlined whatever unit it is in (issue #2078); it also
 carries the panic messages' file names and line numbers. Hashes are of contents, never of modification times.
 Settings that change the code (debug assertions, overflow checks, per-package overrides) are already in the module, and
 the linker and the thread count are not inputs (TG8).

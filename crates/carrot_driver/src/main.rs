@@ -67,6 +67,7 @@ mod timings;
 mod vendor;
 mod wasm;
 mod watch;
+mod windows_exe;
 mod workspace;
 
 use carrot_diag::{Code, DiagnosticFormat, Diagnostics, RenderOptions, Rule, SourceMap, Span, Tool};
@@ -2304,6 +2305,9 @@ fn open_front_end_impl(
     // Build scripts run first: a generated module must exist before the modules are read (`spec/build-scripts.md`,
     // BS3-BS4). A script's own compilation sets this flag to false, so there is no recursion.
     let mut script_inputs = foreign.inputs;
+    if options.mode == EntryMode::Build {
+        script_inputs.extend(windows_exe::inputs(&loaded));
+    }
     let mut rust_libs = foreign.link_libs;
     let link_workspaces = foreign.link_workspaces;
     if options.run_build_scripts {
@@ -3150,7 +3154,12 @@ pub(crate) fn emit_program_cached(
         instrument: options.pgo_generate,
         jobs: options.jobs,
         // One object file is what `--emit obj` promises.
-        units: if emit.is_some_and(|e| e.wants(emit::EmitKind::Obj)) { Some(1) } else { env_codegen_units() },
+        units: if emit.is_some_and(|e| e.wants(emit::EmitKind::Obj)) {
+            Some(1)
+        } else {
+            env_codegen_units().or(options.profile.codegen_units)
+        },
+        forced_units: emit.is_some_and(|e| e.wants(emit::EmitKind::Obj)) || env_codegen_units().is_some(),
         emit_opt_ir: artifact(emit::EmitKind::LlvmIrOpt),
         safety_report: emit.and_then(|e| e.safety_report.clone()),
         runtime_metrics: emit.is_some_and(|e| e.runtime_metrics),
@@ -3263,6 +3272,12 @@ pub(crate) fn emit_program_cached(
         browser_webgpu: platform::browser() && browser_wasm::uses_webgpu(loaded),
         foreign_browser: foreign::browser_modules(loaded).map_err(fail)?,
         version_script,
+        windows_exe: match product {
+            Product::Program if options.mode == EntryMode::Build => {
+                windows_exe::link(loaded, &dir.path, options.profile.debug_assertions).map_err(fail)?
+            }
+            _ => None,
+        },
         ..program_options
     };
     let libs: Vec<String> = options.link_libs.iter().chain(rust_libs).cloned().collect();
@@ -3644,6 +3659,8 @@ struct LinkOptions {
     browser_webgpu: bool,
     /// Target-local npm adapters verified against the foreign dependency index.
     foreign_browser: Vec<PathBuf>,
+    /// The subsystem and resources of a Windows program whose manifest has a table for them.
+    windows_exe: Option<windows_exe::Linked>,
 }
 
 impl LinkOptions {
@@ -3662,6 +3679,7 @@ impl LinkOptions {
             version_script: None,
             browser_webgpu: false,
             foreign_browser: Vec::new(),
+            windows_exe: None,
         }
     }
 }
@@ -4006,6 +4024,11 @@ fn link_args(
             // `/LD` makes a DLL (and its import library) of the `/Fe:` output; it follows `/nologo`.
             args.insert(1, "/LD".into());
         }
+        if let Some(exe) = &opts.windows_exe {
+            // `cl` and `clang-cl` hand a resource file to the linker, like an object.
+            args.insert(1, exe.resources.clone().into());
+            args.extend(windows_exe::linker_options(exe).into_iter().map(OsString::from));
+        }
         args.extend(msvc_debug_args(output, opts));
         if lld {
             args.extend(lld_link_debug_args(opts));
@@ -4035,6 +4058,10 @@ fn clang_link_args(
         // The math functions are in the C runtime on Windows; there is no `libm`.
         args.retain(|arg| arg != "-lm");
         args.extend(["-lkernel32", "-lws2_32"].map(OsString::from));
+        if let Some(exe) = &opts.windows_exe {
+            args.push(exe.resources.clone().into());
+            args.extend(windows_exe::linker_options(exe).into_iter().map(|option| format!("-Wl,{option}").into()));
+        }
     }
     args
 }

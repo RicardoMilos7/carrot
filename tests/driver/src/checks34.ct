@@ -133,6 +133,21 @@ fn check_profiles(_args: &List<String>): i32 {
         format("the custom profile printed {:?}", out34(&custom)).as_str(),
     )
 
+    let units_main: str = embed("programs/prof_units.txt")
+    let split = prof_package(work_path.as_str(), "split", units_main, "\n[profile.release]\ncodegen-units = 3\n")
+    let units = run34(&List<String>.from(["run".to_string(), split, "--release".to_string(), "-v".to_string()]))
+    prof_expect_ok(&mut checker, &units, "`codegen-units = 3`")
+    checker.check(
+        err34(&units).contains("codegen unit 2 of ") && out34(&units).trim() == "29",
+        format("`codegen-units = 3` did not split the program: {}", err34(&units)).as_str(),
+    )
+    let none = prof_package(work_path.as_str(), "none", overflow_main, "\n[profile.release]\ncodegen-units = 0\n")
+    let refused = run34(&List<String>.from(["build".to_string(), none]))
+    checker.check(
+        refused.code != Option.Some(0) && err34(&refused).contains("codegen-units"),
+        format("`codegen-units = 0` was accepted: {}", err34(&refused)).as_str(),
+    )
+
     let profile_main: str = embed("programs/prof_profile_main.txt")
     let named = prof_package(work_path.as_str(), "named", profile_main, "\n[profile.staging]\ninherits = \"release\"\n")
     let staging = run34(

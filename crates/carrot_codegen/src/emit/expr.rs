@@ -314,7 +314,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                 let v = self.method(*m, args, &e.ty, e.span)?;
                 self.conform_opt(v, &e.ty)?
             }
-            K::Closure { closure, captures } => self.closure_value(*closure, captures, e.span)?,
+            K::Closure { closure, captures } => self.closure_value(*closure, captures, false)?,
             K::ClosureCall { callee, args, kind } => self.closure_call(callee, args, *kind)?,
             K::BoxAny { value, vtable } => self.box_any(value, *vtable)?,
             K::AnyView { place, vtable, .. } => Some(self.any_view(place, *vtable)?.into()),

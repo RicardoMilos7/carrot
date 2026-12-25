@@ -36,6 +36,9 @@ pub(crate) enum PanicStrategy {
     Abort,
 }
 
+/// The most units a profile may ask for (`codegen-units`).
+const MAX_CODEGEN_UNITS: usize = 256;
+
 /// Per-package overrides of a profile (`[profile.<name>.package.<package>]`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PackageOverride {
@@ -55,6 +58,8 @@ pub(crate) struct Profile {
     pub(crate) opt_level: OptLevel,
     pub(crate) target_cpu: carrot_codegen::CpuBaseline,
     pub(crate) cold_units: bool,
+    /// Split code generation into this many units instead of choosing by the program's size.
+    pub(crate) codegen_units: Option<usize>,
     /// Emit source-level debug information (`-g`) for this profile.
     pub(crate) debug: bool,
     /// Keep `debug_assert*` and the error trace frames.
@@ -111,6 +116,9 @@ impl Profile {
         }
         if self.cold_units {
             key.push_str(";cold-units=true");
+        }
+        if let Some(units) = self.codegen_units {
+            key.push_str(&format!(";profile-codegen-units={units}"));
         }
         key
     }
@@ -251,6 +259,7 @@ fn builtin(name: &str) -> Option<Profile> {
         opt_level,
         target_cpu: Default::default(),
         cold_units: false,
+        codegen_units: None,
         debug,
         debug_assertions,
         overflow_checks,
@@ -405,7 +414,7 @@ fn apply(
             }
             // The program is linked as one binary, so these are properties of the whole build, not of a package
             // in it (`spec/profiles.md`, BP7).
-            "opt-level" | "target-cpu" | "cold-units" | "debug" | "panic" => {
+            "opt-level" | "target-cpu" | "cold-units" | "codegen-units" | "debug" | "panic" => {
                 return Err(Failure::Manifest(format!(
                     "{}: `{}` is a setting of the whole build; `[{}]` can override only `overflow-checks` and \
                      `debug-assertions`",
@@ -445,6 +454,16 @@ fn apply(
         "cold-units" => {
             profile.cold_units =
                 parse_bool(&entry.value).map_err(|e| Failure::Manifest(format!("{}: {e}", where_())))?;
+        }
+        "codegen-units" => {
+            let raw = entry.value.trim();
+            let units = raw.parse().ok().filter(|n| (1..=MAX_CODEGEN_UNITS).contains(n)).ok_or_else(|| {
+                Failure::Manifest(format!(
+                    "{}: `codegen-units` is a number from 1 to {MAX_CODEGEN_UNITS}; got `{raw}`",
+                    where_()
+                ))
+            })?;
+            profile.codegen_units = Some(units);
         }
         "target-cpu" => {
             let value = parse_string(&entry.value).map_err(|e| Failure::Manifest(format!("{}: {e}", where_())))?;
@@ -486,7 +505,8 @@ fn apply(
         }
         other => {
             return Err(Failure::Manifest(format!(
-                "{}: `{other}` is not a profile setting (`opt-level`, `target-cpu`, `cold-units`, `debug`, `debug-assertions`, \
+                "{}: `{other}` is not a profile setting (`opt-level`, `target-cpu`, `cold-units`, `codegen-units`, `debug`, \
+                 `debug-assertions`, \
                  `overflow-checks`, `panic`)",
                 where_()
             )));
@@ -542,6 +562,21 @@ mod tests {
         assert!(p.cold_units);
         assert_ne!(p.key(), base);
         assert!(apply(&mut p, &entry("profile.release", "cold-units", "1", 1), None, "carrot.toml").is_err());
+    }
+
+    #[test]
+    fn codegen_units_are_a_number_and_part_of_the_profile_key() {
+        let mut p = Profile::release();
+        let base = p.key();
+        assert_eq!(p.codegen_units, None);
+        apply(&mut p, &entry("profile.release", "codegen-units", "1", 1), None, "carrot.toml").unwrap();
+        assert_eq!(p.codegen_units, Some(1));
+        assert_ne!(p.key(), base);
+        for bad in ["0", "257", "-1", "\"1\"", "true"] {
+            assert!(apply(&mut p, &entry("profile.release", "codegen-units", bad, 1), None, "carrot.toml").is_err());
+        }
+        let over = entry("profile.release.package.a", "codegen-units", "1", 1);
+        assert!(apply(&mut p, &over, Some("a"), "carrot.toml").is_err());
     }
 
     #[test]
