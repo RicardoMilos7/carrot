@@ -567,14 +567,14 @@ fn check_docs(_args: &List<String>): i32 {
                 carrot.as_str(),
                 work_path.as_str(),
                 &List<String>.from(
-                    ["run".to_string(), "args.ct".to_string(), "--".to_string(), "x".to_string(), "y".to_string()],
+                    ["run".to_string(), "args.ct".to_string(), "--".to_string(), "é日本".to_string(), "🥕 z".to_string()],
                 ),
                 &no_envs,
             )
             expect_status33(&mut checker, "carrot run -- args", drive_state.code, 0)
             checker.bump()
-            if drive_state.stdout.as_str() != "3" {
-                checker.problems.push(format("carrot run -- args: printed '{}', expected '3'", drive_state.stdout))
+            if drive_state.stdout.as_str() != "3 é日本 🥕 z" {
+                checker.problems.push(format("carrot run -- args: wrong forwarded arguments: {:?}", drive_state.stdout))
             }
 
             let platform = platform_name()

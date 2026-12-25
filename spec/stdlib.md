@@ -2645,6 +2645,10 @@ fn process.exit(code: i32): !               // ends the process immediately
 fn process.run(command: str): Result<i32, IoError>
 ```
 
+On Windows `env.args()` parses the original UTF-16 command line with `CommandLineToArgvW` and returns owned
+UTF-8 strings. Empty and quoted arguments retain their positions; an isolated surrogate becomes U+FFFD.
+The active console and ANSI code pages do not affect the result.
+
 `read_to_string` and `write_file` read and write raw bytes: there is no newline translation on Windows and no UTF-8
 normalization, so a string written and read back is byte-identical (`len` is the byte count). Their path is UTF-8 on every
 system, as in `fs`; on Windows it is opened as UTF-16 (`m24_stdlib/text_file_utf8_path`). `process.run` runs the

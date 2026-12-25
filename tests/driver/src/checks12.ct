@@ -308,7 +308,7 @@ fn check_args(_args: &List<String>): i32 {
         )
         let fine = run_mode_env(
             &mut checker,
-            &List<String>.from(["-v".to_string(), "a".to_string(), "b".to_string()]),
+            &List<String>.from(["-v".to_string(), "é日本".to_string(), "a 🥕 b".to_string()]),
             "env",
         )
         checker.check(
@@ -316,7 +316,7 @@ fn check_args(_args: &List<String>): i32 {
             format("`parse_env` printed {}", head_text(out_text(&fine).as_str(), 60)).as_str(),
         )
         checker.check(
-            out_text(&fine).contains("files: values=[\"a\", \"b\"]"),
+            out_text(&fine).contains("files: values=[\"é日本\", \"a 🥕 b\"]"),
             "`parse_env` did not read the process arguments",
         )
         let cmd_needle: str = embed("programs/args_cmd_needle.txt")

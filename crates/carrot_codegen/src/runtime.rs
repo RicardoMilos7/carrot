@@ -29,6 +29,8 @@
 //!
 //! The functions are internal to the module and keep the names they had as C functions (`carrot_rt_*`).
 
+mod windows_args;
+
 use crate::emit::{GenResult, llvm_err};
 use crate::platform::{self, SysLayout};
 use inkwell::attributes::{Attribute, AttributeLoc};
@@ -1810,7 +1812,7 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
             rename: self.rename()?,
             metadata: self.metadata()?,
             canonicalize: self.canonicalize(&h)?,
-            args: self.args(argc, argv, alloc_string)?,
+            args: if self.windows { self.windows_args(&h)? } else { self.args(argc, argv, alloc_string)? },
             clock,
             entropy: self.entropy(clock)?,
             sleep: self.sleep()?,
