@@ -1,0 +1,710 @@
+//! Opt-in in-app text magnification for read-only Radish reading surfaces (#1904).
+//!
+//! Only the reading pane scales and reflows lines at the magnified font size;
+//! surrounding toolbar controls stay at their normal size. The pane renders a
+//! single selectable, accessible document node so real text selection, anchored
+//! caret position, and focus identity survive every zoom transition.
+
+priv use fonts.Font
+
+priv use button_recipe.{ButtonSize, ButtonVariant}
+priv use events.{Input, Key, Modifiers}
+priv use render_fonts.TextFace
+priv use render_style.Style
+priv use tree.{Align, Element, button, column, row, scroll, text}
+
+/// Minimum supported reading magnification percentage (100%).
+const READING_ZOOM_MIN: i32 = 100
+/// Maximum supported reading magnification percentage (300%).
+const READING_ZOOM_MAX: i32 = 300
+/// Default percentage increment per zoom step (25%).
+const READING_ZOOM_DEFAULT_STEP: i32 = 25
+/// Default unmagnified reading font size in logical pixels.
+const READING_BASE_FONT_SIZE: f64 = 14.0
+
+/// Typed magnification command emitted by reading-pane controls and shortcuts.
+///
+/// ```
+/// # use radish.{ReadingZoom, ReadingZoomAction}
+/// let mut zoom = ReadingZoom.new()
+/// assert(zoom.apply(ReadingZoomAction.ZoomIn))
+/// assert_eq(zoom.percent(), 125)
+/// assert(zoom.apply(ReadingZoomAction.Reset))
+/// assert_eq(zoom.percent(), 100)
+/// ```
+enum ReadingZoomAction : Copy, Clone, Eq, Debug {
+    ZoomIn,
+    ZoomOut,
+    Reset,
+}
+
+/// Measured line-reflow metrics for a read-only document at one magnification level.
+///
+/// ```
+/// # use radish.ReadingZoom
+/// let normal = ReadingZoom.new(100).measure("Radishes germinate quickly in cool soil.", 160.0)
+/// let large = ReadingZoom.new(250).measure("Radishes germinate quickly in cool soil.", 160.0)
+/// assert(large.line_count > normal.line_count)
+/// assert(large.content_height > normal.content_height)
+/// ```
+struct ReadingReflow : Copy, Clone, Eq, Debug {
+    /// Active magnification percentage (100–300).
+    percent: i32,
+    /// Effective logical font size in pixels.
+    font_size: f64,
+    /// Number of wrapped visual lines at the measured pane width.
+    line_count: usize,
+    /// Total logical content height required for all wrapped lines plus padding.
+    content_height: f64,
+}
+
+/// Clamped 100–300% magnification state for a read-only reading pane.
+///
+/// ```
+/// # use radish.ReadingZoom
+/// let mut zoom = ReadingZoom.new()
+/// assert_eq(zoom.percent(), 100)
+/// assert(!zoom.zoom_out())
+/// assert(zoom.zoom_in())
+/// assert_eq(zoom.percent(), 125)
+/// assert(zoom.set_percent(500))
+/// assert_eq(zoom.percent(), 300)
+/// assert(zoom.reset())
+/// assert_eq(zoom.percent(), 100)
+/// ```
+struct ReadingZoom : Copy, Clone, Eq, Debug {
+    priv percent: i32,
+    priv step: i32,
+    priv base_font_size: f64,
+}
+
+priv fn measure_wrapped(document: str, inner_width: f64, face: &Font): (usize, f64) {
+    let width = inner_width.max(1.0)
+    let line_height = face.line_height().ceil().max(1.0)
+    let mut lines: usize = 0
+    let mut total_height = 0.0
+    for raw_line in document.split("\n") {
+        let hard = if raw_line.ends_with("\r") { raw_line[0..raw_line.len() - 1] } else { raw_line }
+        if hard.is_empty() {
+            lines += 1
+            total_height += line_height
+            continue
+        }
+        let mut pos: usize = 0
+        while pos < hard.len() {
+            let fitted = face.fit_line(hard[pos..hard.len()], width)
+            let height = line_height.max((fitted.ascent + fitted.descent).ceil())
+            lines += 1
+            total_height += height
+            if fitted.next == 0 {
+                break
+            }
+            pos += fitted.next
+        }
+    }
+    if lines == 0 {
+        lines = 1
+        total_height = line_height
+    }
+    (lines, total_height)
+}
+
+ReadingZoom {
+    /// Construct a clamped reading zoom state (100–300%), with configurable step
+    /// and unmagnified base font size.
+    ///
+    /// ```
+    /// # use radish.ReadingZoom
+    /// let zoom = ReadingZoom.new(150, 25, 16.0)
+    /// assert_eq(zoom.percent(), 150)
+    /// assert_eq(zoom.font_size(), 24.0)
+    /// ```
+    fn new(
+        percent: i32 = READING_ZOOM_MIN,
+        step: i32 = READING_ZOOM_DEFAULT_STEP,
+        base_font_size: f64 = READING_BASE_FONT_SIZE,
+    ): ReadingZoom {
+        let clamped_percent = percent.max(READING_ZOOM_MIN).min(READING_ZOOM_MAX)
+        let clamped_step = step.max(1).min(READING_ZOOM_MAX - READING_ZOOM_MIN)
+        let valid_base = if base_font_size.is_finite() && base_font_size > 0.0 {
+            base_font_size
+        } else {
+            READING_BASE_FONT_SIZE
+        }
+        ReadingZoom { percent: clamped_percent, step: clamped_step, base_font_size: valid_base }
+    }
+
+    /// Current magnification percentage in 100..=300.
+    ///
+    /// ```
+    /// # use radish.ReadingZoom
+    /// assert_eq(ReadingZoom.new(200).percent(), 200)
+    /// ```
+    fn percent(&self): i32 {
+        self.percent
+    }
+
+    /// Percentage increment applied by `zoom_in` and `zoom_out`.
+    ///
+    /// ```
+    /// # use radish.ReadingZoom
+    /// assert_eq(ReadingZoom.new(100, 50).step(), 50)
+    /// ```
+    fn step(&self): i32 {
+        self.step
+    }
+
+    /// Unmagnified logical font size in pixels.
+    ///
+    /// ```
+    /// # use radish.ReadingZoom
+    /// assert_eq(ReadingZoom.new(100, 25, 16.0).base_font_size(), 16.0)
+    /// ```
+    fn base_font_size(&self): f64 {
+        self.base_font_size
+    }
+
+    /// Effective logical font size for the magnified reading pane.
+    ///
+    /// ```
+    /// # use radish.ReadingZoom
+    /// assert_eq(ReadingZoom.new(200, 25, 14.0).font_size(), 28.0)
+    /// ```
+    fn font_size(&self): f64 {
+        self.base_font_size * (self.percent as f64) / 100.0
+    }
+
+    /// Magnification multiplier in 1.0..=3.0.
+    ///
+    /// ```
+    /// # use radish.ReadingZoom
+    /// assert_eq(ReadingZoom.new(150).scale_factor(), 1.5)
+    /// ```
+    fn scale_factor(&self): f64 {
+        (self.percent as f64) / 100.0
+    }
+
+    /// Whether magnifying further is possible without hitting the 300% cap.
+    ///
+    /// ```
+    /// # use radish.ReadingZoom
+    /// assert(ReadingZoom.new(200).can_zoom_in())
+    /// assert(!ReadingZoom.new(300).can_zoom_in())
+    /// ```
+    fn can_zoom_in(&self): bool {
+        self.percent < READING_ZOOM_MAX
+    }
+
+    /// Whether reducing magnification is possible without hitting the 100% floor.
+    ///
+    /// ```
+    /// # use radish.ReadingZoom
+    /// assert(!ReadingZoom.new(100).can_zoom_out())
+    /// assert(ReadingZoom.new(125).can_zoom_out())
+    /// ```
+    fn can_zoom_out(&self): bool {
+        self.percent > READING_ZOOM_MIN
+    }
+
+    /// Whether the reading pane is currently at its default 100% size.
+    ///
+    /// ```
+    /// # use radish.ReadingZoom
+    /// assert(ReadingZoom.new().is_default())
+    /// assert(!ReadingZoom.new(125).is_default())
+    /// ```
+    fn is_default(&self): bool {
+        self.percent == READING_ZOOM_MIN
+    }
+
+    /// Formatted percentage label such as `"100%"` or `"200%"`.
+    ///
+    /// ```
+    /// # use radish.ReadingZoom
+    /// assert_eq(ReadingZoom.new(200).label().as_str(), "200%")
+    /// ```
+    fn label(&self): String {
+        "{self.percent}%"
+    }
+
+    /// Clamp and set an explicit percentage. Returns true if the level changed.
+    ///
+    /// ```
+    /// # use radish.ReadingZoom
+    /// let mut zoom = ReadingZoom.new()
+    /// assert(zoom.set_percent(225))
+    /// assert(!zoom.set_percent(225))
+    /// assert_eq(zoom.percent(), 225)
+    /// ```
+    fn set_percent(&mut self, percent: i32): bool {
+        let next = percent.max(READING_ZOOM_MIN).min(READING_ZOOM_MAX)
+        if next == self.percent {
+            return false
+        }
+        self.percent = next
+        true
+    }
+
+    /// Increase magnification by one step, clamped at 300%.
+    ///
+    /// ```
+    /// # use radish.ReadingZoom
+    /// let mut zoom = ReadingZoom.new(275)
+    /// assert(zoom.zoom_in())
+    /// assert_eq(zoom.percent(), 300)
+    /// assert(!zoom.zoom_in())
+    /// ```
+    fn zoom_in(&mut self): bool {
+        let next = self.percent.saturating_add(self.step)
+        self.set_percent(next)
+    }
+
+    /// Decrease magnification by one step, clamped at 100%.
+    ///
+    /// ```
+    /// # use radish.ReadingZoom
+    /// let mut zoom = ReadingZoom.new(125)
+    /// assert(zoom.zoom_out())
+    /// assert_eq(zoom.percent(), 100)
+    /// assert(!zoom.zoom_out())
+    /// ```
+    fn zoom_out(&mut self): bool {
+        let next = self.percent.saturating_sub(self.step)
+        self.set_percent(next)
+    }
+
+    /// Reset magnification back to 100%.
+    ///
+    /// ```
+    /// # use radish.ReadingZoom
+    /// let mut zoom = ReadingZoom.new(200)
+    /// assert(zoom.reset())
+    /// assert_eq(zoom.percent(), 100)
+    /// ```
+    fn reset(&mut self): bool {
+        self.set_percent(READING_ZOOM_MIN)
+    }
+
+    /// Apply a `ReadingZoomAction`. Returns true when the percentage changed.
+    ///
+    /// ```
+    /// # use radish.{ReadingZoom, ReadingZoomAction}
+    /// let mut zoom = ReadingZoom.new()
+    /// assert(zoom.apply(ReadingZoomAction.ZoomIn))
+    /// assert_eq(zoom.percent(), 125)
+    /// ```
+    fn apply(&mut self, action: ReadingZoomAction): bool {
+        match action {
+            ReadingZoomAction.ZoomIn => self.zoom_in(),
+            ReadingZoomAction.ZoomOut => self.zoom_out(),
+            ReadingZoomAction.Reset => self.reset(),
+        }
+    }
+
+    /// Map standard keyboard shortcuts (`F7`/`F8`/`F9` and `Ctrl`/`Cmd` with
+    /// `+`, `=`, `-`, `0`, or keypad equivalents) to a `ReadingZoomAction`.
+    ///
+    /// ```
+    /// # use radish.{Input, Key, Modifiers, ReadingZoom, ReadingZoomAction}
+    /// assert_eq(ReadingZoom.key_action(&Input.KeyDown(Key.F8, Modifiers.none())), Option.Some(ReadingZoomAction.ZoomIn))
+    /// assert_eq(ReadingZoom.key_action(&Input.KeyDown(Key.F7, Modifiers.none())), Option.Some(ReadingZoomAction.ZoomOut))
+    /// assert_eq(ReadingZoom.key_action(&Input.KeyDown(Key.F9, Modifiers.none())), Option.Some(ReadingZoomAction.Reset))
+    /// let mut ctrl = Modifiers.none()
+    /// ctrl.ctrl = true
+    /// assert_eq(ReadingZoom.key_action(&Input.KeyDown(Key.Letter('='), ctrl)), Option.Some(ReadingZoomAction.ZoomIn))
+    /// assert_eq(ReadingZoom.key_action(&Input.KeyDown(Key.Letter('-'), ctrl)), Option.Some(ReadingZoomAction.ZoomOut))
+    /// assert_eq(ReadingZoom.key_action(&Input.KeyDown(Key.Letter('0'), ctrl)), Option.Some(ReadingZoomAction.Reset))
+    /// ```
+    fn key_action(input: &Input): Option<ReadingZoomAction> {
+        if let Input.KeyDown(key, mods) = *input {
+            if !mods.alt {
+                if !mods.ctrl && !mods.meta {
+                    match key {
+                        Key.F7 => return Option.Some(ReadingZoomAction.ZoomOut),
+                        Key.F8 => return Option.Some(ReadingZoomAction.ZoomIn),
+                        Key.F9 => return Option.Some(ReadingZoomAction.Reset),
+                        _ => {}
+                    }
+                } else {
+                    match key {
+                        Key.Letter('+') | Key.Letter('=') | Key.KeypadAdd | Key.KeypadEqual => {
+                            return Option.Some(ReadingZoomAction.ZoomIn)
+                        }
+                        Key.Letter('-') | Key.KeypadSubtract => return Option.Some(ReadingZoomAction.ZoomOut),
+                        Key.Letter('0') | Key.Keypad0 => return Option.Some(ReadingZoomAction.Reset),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        Option.None
+    }
+
+    /// Measure wrapped lines and logical content height for `document` at this
+    /// zoom level inside a pane of `pane_width` logical pixels.
+    ///
+    /// ```
+    /// # use radish.ReadingZoom
+    /// let text = "Radishes germinate quickly in cool soil. Thin seedlings to give each root room to grow."
+    /// let a = ReadingZoom.new(100).measure(text, 220.0)
+    /// let b = ReadingZoom.new(200).measure(text, 220.0)
+    /// assert(b.line_count > a.line_count && b.content_height > a.content_height)
+    /// ```
+    fn measure(
+        &self,
+        document: str,
+        pane_width: f64,
+        face: TextFace = TextFace.Embedded,
+        padding: f64 = 8.0,
+    ): ReadingReflow {
+        let size = self.font_size()
+        let pad = if padding.is_finite() && padding >= 0.0 { padding } else { 0.0 }
+        let inner = (pane_width - 2.0 * pad).max(1.0)
+        let font = face.font(size)
+        let (line_count, text_height) = measure_wrapped(document, inner, &font)
+        ReadingReflow {
+            percent: self.percent,
+            font_size: size,
+            line_count,
+            content_height: text_height + 2.0 * pad,
+        }
+    }
+}
+
+/// Reusable opt-in magnifier for a read-only document surface.
+/// Builds non-magnifying chrome controls alongside a single reflowing,
+/// selectable, accessible document pane.
+///
+/// ```
+/// # use radish.{ReadingMagnifier, ReadingZoom, ReadingZoomAction}
+/// let mut reader = ReadingMagnifier.new(400.0, 220.0, ReadingZoom.new(100))
+/// assert(reader.apply(ReadingZoomAction.ZoomIn))
+/// assert_eq(reader.zoom().percent(), 125)
+/// ```
+struct ReadingMagnifier : Copy, Clone, Eq, Debug {
+    priv zoom: ReadingZoom,
+    priv width: f64,
+    priv height: f64,
+    priv padding: f64,
+    priv text_face: TextFace,
+}
+
+ReadingMagnifier {
+    /// Create a magnifier for a reading viewport of `width` by `height` logical pixels.
+    ///
+    /// ```
+    /// # use radish.{ReadingMagnifier, ReadingZoom}
+    /// let magnifier = ReadingMagnifier.new(400.0, 220.0, ReadingZoom.new(200))
+    /// assert_eq(magnifier.zoom().percent(), 200)
+    /// ```
+    fn new(width: f64, height: f64, zoom: ReadingZoom = ReadingZoom.new()): ReadingMagnifier {
+        let w = if width.is_finite() && width > 0.0 { width } else { 400.0 }
+        let h = if height.is_finite() && height > 0.0 { height } else { 220.0 }
+        ReadingMagnifier { zoom, width: w, height: h, padding: 8.0, text_face: TextFace.Embedded }
+    }
+
+    /// Set inner padding in logical pixels around the magnified document text.
+    /// Keeping padding >= 6 leaves space for high-contrast focus outlines.
+    ///
+    /// ```
+    /// # use radish.ReadingMagnifier
+    /// let m = ReadingMagnifier.new(360.0, 200.0).with_padding(10.0)
+    /// assert(m.measure("Hello").content_height >= 20.0)
+    /// ```
+    fn with_padding(self, padding: f64): ReadingMagnifier {
+        let mut out = self
+        out.padding = if padding.is_finite() && padding >= 0.0 { padding } else { 8.0 }
+        out
+    }
+
+    /// Match the typeface used by the host tree when measuring wrapped lines.
+    ///
+    /// ```
+    /// # use radish.{ReadingMagnifier, TextFace}
+    /// let m = ReadingMagnifier.new(360.0, 200.0).with_text_face(TextFace.Sans)
+    /// assert(m.measure("Hello world").line_count >= 1)
+    /// ```
+    fn with_text_face(self, face: TextFace): ReadingMagnifier {
+        let mut out = self
+        out.text_face = face
+        out
+    }
+
+    /// Read the active zoom state.
+    ///
+    /// ```
+    /// # use radish.{ReadingMagnifier, ReadingZoom}
+    /// let m = ReadingMagnifier.new(400.0, 220.0, ReadingZoom.new(175))
+    /// assert_eq(m.zoom().percent(), 175)
+    /// ```
+    fn zoom(&self): ReadingZoom {
+        self.zoom
+    }
+
+    /// Update the zoom state with a `ReadingZoomAction`.
+    ///
+    /// ```
+    /// # use radish.{ReadingMagnifier, ReadingZoomAction}
+    /// let mut m = ReadingMagnifier.new(400.0, 220.0)
+    /// assert(m.apply(ReadingZoomAction.ZoomIn))
+    /// assert_eq(m.zoom().percent(), 125)
+    /// ```
+    fn apply(&mut self, action: ReadingZoomAction): bool {
+        self.zoom.apply(action)
+    }
+
+    /// Measure wrapped lines and content height for `document` at the current zoom.
+    ///
+    /// ```
+    /// # use radish.{ReadingMagnifier, ReadingZoom}
+    /// let m = ReadingMagnifier.new(200.0, 120.0, ReadingZoom.new(200))
+    /// let reflow = m.measure("Radishes germinate quickly in cool soil.")
+    /// assert(reflow.line_count >= 2)
+    /// ```
+    fn measure(&self, document: str): ReadingReflow {
+        self.zoom.measure(document, self.width, self.text_face, self.padding)
+    }
+
+    priv fn controls_with<M: Clone>(&self, on_zoom_out: M, on_zoom_in: M, on_reset: M): Element<M> {
+        row([
+            button("Smaller (F7)")
+                .on_press(on_zoom_out)
+                .key("reading-zoom-out")
+                .button_size(ButtonSize.Small)
+                .variant(ButtonVariant.Outline)
+                .disabled(!self.zoom.can_zoom_out()),
+            button("Larger (F8)")
+                .on_press(on_zoom_in)
+                .key("reading-zoom-in")
+                .button_size(ButtonSize.Small)
+                .variant(ButtonVariant.Primary)
+                .disabled(!self.zoom.can_zoom_in()),
+            button("Reset (F9)")
+                .on_press(on_reset)
+                .key("reading-zoom-reset")
+                .button_size(ButtonSize.Small)
+                .variant(ButtonVariant.Secondary)
+                .disabled(self.zoom.is_default()),
+            text<M>(self.zoom.label().as_str()).key("reading-zoom-percent").padding(4.0),
+        ]).spacing(8.0).align_children(Align.Center)
+    }
+
+    /// Build the non-magnifying toolbar row (`Smaller (F7)`, `Larger (F8)`,
+    /// `Reset (F9)`, and the active zoom readout). Controls stay at normal size.
+    ///
+    /// ```
+    /// # use radish.{ReadingMagnifier, ReadingZoomAction}
+    /// let m = ReadingMagnifier.new(400.0, 220.0)
+    /// let _ = m.controls(|action: ReadingZoomAction| action)
+    /// ```
+    fn controls<M: Clone>(&self, map: Fn(ReadingZoomAction): M): Element<M> {
+        self.controls_with(map(ReadingZoomAction.ZoomOut), map(ReadingZoomAction.ZoomIn), map(ReadingZoomAction.Reset))
+    }
+
+    /// Build the single scrollable, selectable, accessible document pane.
+    /// Only this document scales and reflows at the magnified font size.
+    ///
+    /// ```
+    /// # use radish.{ReadingMagnifier, ReadingZoomAction}
+    /// let m = ReadingMagnifier.new(400.0, 220.0)
+    /// let _ = m.pane<ReadingZoomAction>("Readable text")
+    /// ```
+    fn pane<M: Clone>(&self, document: str, key: str = "reading-document"): Element<M> {
+        let reflow = self.measure(document)
+        let scroll_key = "{key}-scroll"
+        scroll(
+            text<M>(document)
+                .key(key)
+                .named(document)
+                .allow_selection()
+                .padding(self.padding)
+                .styled(Style.new().font_size(reflow.font_size))
+                .width(self.width)
+                .height(reflow.content_height.max(self.height)),
+        )
+            .key(scroll_key.as_str())
+            .width(self.width)
+            .height(self.height)
+    }
+
+    /// Compose the non-magnifying controls, keyboard zoom bindings, and
+    /// magnifying reading pane in a single container.
+    ///
+    /// ```
+    /// # use radish.{ReadingMagnifier, ReadingZoomAction}
+    /// let m = ReadingMagnifier.new(400.0, 220.0)
+    /// let _ = m.view("Readable text", |action: ReadingZoomAction| action)
+    /// ```
+    fn view<M: Clone>(&self, document: str, map: Fn(ReadingZoomAction): M, key: str = "reading-document"): Element<M> {
+        let zoom_out = map(ReadingZoomAction.ZoomOut)
+        let zoom_in = map(ReadingZoomAction.ZoomIn)
+        let reset = map(ReadingZoomAction.Reset)
+        column([self.controls_with(zoom_out, zoom_in, reset), self.pane<M>(document, key)])
+            .padding(14.0)
+            .spacing(12.0)
+            .on_event(|event| match ReadingZoom.key_action(&event) {
+                Option.Some(action) => Option.Some(map(action)),
+                Option.None => Option<M>.None,
+            })
+    }
+}
+
+priv use graphics.compare_images
+
+priv use app.App
+priv use driver.{Driver, DriverOptions}
+priv use platform_access.{Role, check_accessibility}
+priv use render_style.Theme
+
+priv const SAMPLE_DOCUMENT: str = "Roots and leaves\n\nRadishes germinate quickly in cool soil. Thin seedlings to give each root room to grow. Water regularly for a crisp harvest.\n\nTry a small patch first. Mark sowing dates on the plant labels so you can compare varieties next season."
+
+priv struct ReaderModel {
+    magnifier: ReadingMagnifier,
+}
+
+ReaderModel : App<ReadingZoomAction> {
+    fn view(&self): Element<ReadingZoomAction> {
+        self.magnifier.view(SAMPLE_DOCUMENT, |action| action)
+    }
+
+    fn update(&mut self, action: ReadingZoomAction) {
+        let _ = self.magnifier.apply(action)
+    }
+}
+
+test "reading zoom clamps 100 to 300 percent and responds to F7/F8/F9 and Ctrl shortcuts" {
+    let mut driver = Driver<ReaderModel, ReadingZoomAction>.new(
+        ReaderModel { magnifier: ReadingMagnifier.new(400.0, 220.0) },
+        440.0,
+        290.0,
+    )
+    assert_eq(driver.program.model.magnifier.zoom().percent(), 100)?
+    // Zooming out at 100% stays clamped at 100%.
+    let _ = driver.press(Key.F7, Modifiers.none())
+    assert_eq(driver.program.model.magnifier.zoom().percent(), 100)?
+
+    // Repeated F8 clamps cleanly at 300%.
+    for _ in 0..12 {
+        let _ = driver.press(Key.F8, Modifiers.none())
+    }
+    assert_eq(driver.program.model.magnifier.zoom().percent(), 300)?
+
+    // Ctrl+- zooms out, Ctrl+= zooms in, Ctrl+0 resets.
+    let mut ctrl = Modifiers.none()
+    ctrl.ctrl = true
+    let _ = driver.press(Key.Letter('-'), ctrl)
+    assert_eq(driver.program.model.magnifier.zoom().percent(), 275)?
+    let _ = driver.press(Key.Letter('='), ctrl)
+    assert_eq(driver.program.model.magnifier.zoom().percent(), 300)?
+    let _ = driver.press(Key.Letter('0'), ctrl)
+    assert_eq(driver.program.model.magnifier.zoom().percent(), 100)?
+
+    // Button click also zooms in.
+    assert(driver.click("reading-zoom-in"))?
+    assert_eq(driver.program.model.magnifier.zoom().percent(), 125)?
+    let _ = driver.press(Key.F9, Modifiers.none())
+    assert_eq(driver.program.model.magnifier.zoom().percent(), 100)?
+}
+
+test "reading magnifier reflows lines, keeps controls unscaled, and preserves selection, caret, and one semantic node" {
+    let mut driver = Driver<ReaderModel, ReadingZoomAction>.new(
+        ReaderModel { magnifier: ReadingMagnifier.new(400.0, 220.0) },
+        440.0,
+        290.0,
+    )
+    assert(check_accessibility(&driver.program.tree).is_ok())?
+    let doc_id = driver.find_key("reading-document").unwrap()
+    let scroll_id = driver.find_key("reading-document-scroll").unwrap()
+    let btn_id = driver.find_key("reading-zoom-in").unwrap()
+
+    let btn_bounds_100 = driver.bounds(btn_id).unwrap()
+    let reflow_100 = driver.program.model.magnifier.measure(SAMPLE_DOCUMENT)
+    let scroll_idx_100 = driver.program.tree.index_of(scroll_id).unwrap()
+    let content_h_100 = driver.program.tree.nodes[scroll_idx_100].content_height
+
+    // Focus the reading document and create a partial anchored selection.
+    assert(driver.focus("reading-document"))?
+    let idx = driver.program.tree.index_of(doc_id).unwrap()
+    driver.program.tree.nodes[idx].editing[0].select(18, 56)
+    let expected_selection = driver.program.tree.nodes[idx].editor().unwrap().selection()
+    let expected_anchor = driver.program.tree.nodes[idx].editor().unwrap().anchor
+    let expected_cursor = driver.program.tree.nodes[idx].editor().unwrap().cursor
+    assert_eq(expected_selection, (18 as usize, 56 as usize))?
+
+    // Zoom to 200% (4 steps of 25%).
+    for _ in 0..4 {
+        let _ = driver.press(Key.F8, Modifiers.none())
+    }
+    assert_eq(driver.program.model.magnifier.zoom().percent(), 200)?
+    let reflow_200 = driver.program.model.magnifier.measure(SAMPLE_DOCUMENT)
+    let scroll_idx_200 = driver.program.tree.index_of(scroll_id).unwrap()
+    let content_h_200 = driver.program.tree.nodes[scroll_idx_200].content_height
+    assert(reflow_200.line_count > reflow_100.line_count)?
+    assert(reflow_200.content_height > reflow_100.content_height)?
+    assert(content_h_200 > content_h_100)?
+
+    // Toolbar controls did NOT magnify.
+    let btn_bounds_200 = driver.bounds(btn_id).unwrap()
+    assert_eq(btn_bounds_200.height, btn_bounds_100.height)?
+    assert_eq(btn_bounds_200.width, btn_bounds_100.width)?
+
+    // Zoom to 300% (4 more steps).
+    for _ in 0..4 {
+        let _ = driver.press(Key.F8, Modifiers.none())
+    }
+    assert_eq(driver.program.model.magnifier.zoom().percent(), 300)?
+    let reflow_300 = driver.program.model.magnifier.measure(SAMPLE_DOCUMENT)
+    let scroll_idx_300 = driver.program.tree.index_of(scroll_id).unwrap()
+    let content_h_300 = driver.program.tree.nodes[scroll_idx_300].content_height
+    assert(reflow_300.line_count > reflow_200.line_count)?
+    assert(reflow_300.content_height > reflow_200.content_height)?
+    assert(content_h_300 > content_h_200)?
+
+    // Anchored caret, selection, and single semantic node identity are intact.
+    let idx_300 = driver.program.tree.index_of(doc_id).unwrap()
+    let editor = driver.program.tree.nodes[idx_300].editor().unwrap()
+    assert_eq(editor.selection(), expected_selection)?
+    assert_eq(editor.anchor, expected_anchor)?
+    assert_eq(editor.cursor, expected_cursor)?
+
+    let a11y = driver.semantics()
+    assert_eq(a11y.focus, doc_id)?
+    let mut doc_nodes: usize = 0
+    for node in a11y.nodes {
+        if node.name.as_str() == SAMPLE_DOCUMENT {
+            assert_eq(node.role, Role.Label)?
+            doc_nodes += 1
+        }
+    }
+    assert_eq(doc_nodes, 1)?
+}
+
+test "reading magnifier high-contrast rendering at 100, 200, and 300 percent yields distinct images" {
+    let mut options = DriverOptions.new()
+    options.theme = Theme.preferences(true, true, false)
+    let mut d100 = Driver<ReaderModel, ReadingZoomAction>.with_options(
+        ReaderModel { magnifier: ReadingMagnifier.new(400.0, 220.0, ReadingZoom.new(100)) },
+        440.0,
+        290.0,
+        options,
+    )
+    let mut d200 = Driver<ReaderModel, ReadingZoomAction>.with_options(
+        ReaderModel { magnifier: ReadingMagnifier.new(400.0, 220.0, ReadingZoom.new(200)) },
+        440.0,
+        290.0,
+        options,
+    )
+    let mut d300 = Driver<ReaderModel, ReadingZoomAction>.with_options(
+        ReaderModel { magnifier: ReadingMagnifier.new(400.0, 220.0, ReadingZoom.new(300)) },
+        440.0,
+        290.0,
+        options,
+    )
+    let img100 = d100.screenshot().unwrap()
+    let img200 = d200.screenshot().unwrap()
+    let img300 = d300.screenshot().unwrap()
+    assert_eq((img100.width(), img100.height()), (440 as u32, 290 as u32))?
+    assert(!compare_images(&img100, &img200, 0).matches())?
+    assert(!compare_images(&img200, &img300, 0).matches())?
+    assert(!compare_images(&img100, &img300, 0).matches())?
+}

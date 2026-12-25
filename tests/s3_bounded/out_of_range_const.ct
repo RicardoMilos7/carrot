@@ -1,0 +1,13 @@
+//@ compile-fail
+
+use bounded.{Percentage, bounded_i32, channel_index, percentage}
+
+const TOO_HIGH: Percentage = Percentage.checked_const(101) //~ E0222
+const TOO_LOW: Percentage = Percentage.checked_const(-1) //~ E0222
+
+fn main() {
+    let _ = percentage<101>() //~ E0253
+    let _ = bounded_i32<10, 5, 7>() //~ E0253
+    let _ = channel_index<4, 4>() //~ E0253
+    println("{TOO_HIGH} {TOO_LOW}")
+}

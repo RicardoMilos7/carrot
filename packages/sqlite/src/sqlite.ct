@@ -1,4 +1,20 @@
 // SQLite through the C bridge, as a `db.Connection` (spec/databases.md, SQ1-SQ6).
 
+use db.{
+    Classification,
+    ColumnDiff,
+    ColumnRef,
+    ColumnSchema,
+    DataCopyStep,
+    DatabaseSchema,
+    MigrationPreview,
+    MigrationPreviewItem,
+    Reversibility,
+    SchemaDriftReport,
+    TableSchema,
+}
+
 use database
 use database.{Database, Options, open, version}
+use drift
+use drift.{detect_schema_drift, inspect_sqlite_schema, preview_migrations}

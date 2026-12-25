@@ -517,3 +517,114 @@ fn encode_png(img: &Image): Result<List<u8>, ImageError> {
 
     Result.Ok(out)
 }
+
+/// Extracts bounded raw ICC profile bytes from a PNG `iCCP` chunk, returning `Option.None` when absent.
+/// Enforces `max_bytes` during zlib decompression.
+///
+/// ```carrot
+/// use images.{Image, Rgba, encode_png, extract_png_icc_bytes}
+/// let png = encode_png(&Image.filled(1, 1, Rgba.white()).unwrap()).unwrap()
+/// assert(extract_png_icc_bytes(png.as_slice(), 4194304).unwrap().is_none())
+/// ```
+fn extract_png_icc_bytes(data: [u8], max_bytes: usize): Result<Option<List<u8>>, ImageError> {
+    if data.len() < 8
+        || data[0] != 137
+        || data[1] != 80
+        || data[2] != 78
+        || data[3] != 71
+        || data[4] != 13
+        || data[5] != 10
+        || data[6] != 26
+        || data[7] != 10 {
+        return Result.Err(ImageError.InvalidData(String.from("invalid PNG signature")))
+    }
+    let mut pos: usize = 8
+    while pos + 12 <= data.len() {
+        let chunk_len = read_u32_be(data, pos) as usize
+        let c0 = data[pos + 4]
+        let c1 = data[pos + 5]
+        let c2 = data[pos + 6]
+        let c3 = data[pos + 7]
+        let data_start = pos + 8
+        if chunk_len > data.len() - data_start || data.len() - (data_start + chunk_len) < 4 {
+            return Result.Err(ImageError.UnexpectedEof(String.from("truncated PNG chunk")))
+        }
+        let data_end = data_start + chunk_len
+        // "iCCP" = [105, 67, 67, 80]
+        if c0 == 105 && c1 == 67 && c2 == 67 && c3 == 80 {
+            // Profile name (1..=79 bytes) + NUL (1 byte) + compression method (1 byte, must be 0) + zlib stream.
+            let mut nul_pos: Option<usize> = Option.None
+            let mut i = data_start
+            while i < data_end {
+                if data[i] == 0 {
+                    nul_pos = Option.Some(i)
+                    break
+                }
+                i = i + 1
+            }
+            let nul = match nul_pos {
+                Option.Some(p) => p,
+                Option.None => return Result.Err(
+                    ImageError.InvalidData(String.from("PNG iCCP missing NUL terminator")),
+                ),
+            }
+            let name_len = nul - data_start
+            if name_len == 0 || name_len > 79 {
+                return Result.Err(ImageError.InvalidData(String.from("invalid PNG iCCP profile name length")))
+            }
+            if nul + 2 > data_end {
+                return Result.Err(ImageError.InvalidData(String.from("truncated PNG iCCP header")))
+            }
+            let method = data[nul + 1]
+            if method != 0 {
+                return Result.Err(ImageError.InvalidData(format("unsupported PNG iCCP compression method {}", method)))
+            }
+            let compressed = data[nul + 2..data_end]
+            let raw = zlib_decompress(compressed, max_bytes)?
+            return Result.Ok(Option.Some(raw))
+        }
+        // "IEND"
+        if c0 == 73 && c1 == 69 && c2 == 78 && c3 == 68 {
+            break
+        }
+        pos = data_end + 4
+    }
+    Result.Ok(Option.None)
+}
+
+/// Encodes `img` as a PNG with an embedded `iCCP` chunk carrying `icc_bytes`.
+///
+/// ```carrot
+/// use images.{IccProfile, Image, Rgba, encode_png_with_icc, extract_png_icc_bytes}
+/// let img = Image.filled(2, 2, Rgba.rgb(10, 20, 30)).unwrap()
+/// let png = encode_png_with_icc(&img, "sRGB", IccProfile.srgb().as_bytes()).unwrap()
+/// assert_eq(extract_png_icc_bytes(png.as_slice(), 4194304).unwrap().unwrap(), IccProfile.srgb().to_bytes())
+/// ```
+fn encode_png_with_icc(img: &Image, profile_name: str, icc_bytes: [u8]): Result<List<u8>, ImageError> {
+    if profile_name.is_empty() || profile_name.len() > 79 {
+        return Result.Err(ImageError.InvalidParameter(String.from("PNG iCCP profile name must be 1..=79 bytes")))
+    }
+    let base = encode_png(img)?
+    // Base PNG layout starts with 8-byte signature + IHDR chunk (4 + 4 + 13 + 4 = 25 bytes) = offset 33.
+    let mut iccp = List<u8>.new()
+    for b in profile_name.as_bytes() {
+        iccp.push(b)
+    }
+    iccp.push(0) // NUL separator
+    iccp.push(0) // zlib deflate compression method
+    let packed = zlib_compress(icc_bytes)
+    for b in packed.iter() {
+        iccp.push(b)
+    }
+    let mut out = List<u8>.with_capacity(base.len() + iccp.len() + 12)
+    let split_at: usize = 33
+    for i in 0..split_at {
+        out.push(base[i])
+    }
+    let iccp_tag: [u8; 4] = [105, 67, 67, 80]
+    write_png_chunk(&mut out, iccp_tag[0..4], iccp.as_slice())
+    for i in split_at..base.len() {
+        out.push(base[i])
+    }
+    Result.Ok(out)
+}

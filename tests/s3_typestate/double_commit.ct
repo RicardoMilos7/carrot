@@ -1,0 +1,32 @@
+//@ compile-fail
+
+// Calling `commit` twice on a draft writer is rejected by Carrot's move checker (E0100).
+
+struct Draft {}
+struct Committed {}
+
+struct Writer<S> {
+    buffer: String,
+    state: S,
+}
+
+Writer<Draft> {
+    fn new(): Writer<Draft> {
+        Writer<Draft> { buffer: String.new(), state: Draft {} }
+    }
+
+    fn write(&mut self, chunk: str) {
+        self.buffer.push_str(chunk)
+    }
+
+    fn commit(self): Writer<Committed> {
+        Writer<Committed> { buffer: self.buffer, state: Committed {} }
+    }
+}
+
+fn main() {
+    let mut w = Writer<Draft>.new()
+    w.write("payload")
+    let _first = w.commit()
+    let _second = w.commit() //~ E0100
+}

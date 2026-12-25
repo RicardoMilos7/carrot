@@ -1,0 +1,5 @@
+[package]
+name = "dicom"
+version = "0.1.0"
+edition = "2027"
+description = "Read-only local DICOM Part 10 reader for synthetic scientific-imaging fixtures"

@@ -4,6 +4,7 @@
 //! The contract is documented in `README.md` at the repository root (`The driver contract`) and summarized at the
 //! top of tests/driver.
 
+mod abi;
 mod add;
 mod alloc_profile;
 mod artifact;
@@ -67,6 +68,7 @@ mod timings;
 mod vendor;
 mod wasm;
 mod watch;
+mod wit;
 mod workspace;
 
 use carrot_diag::{Code, DiagnosticFormat, Diagnostics, RenderOptions, Rule, SourceMap, Span, Tool};

@@ -248,7 +248,7 @@ from `std.lint` with the same levels and suppressions as the built-in lints. See
 | `install` | Build and install a package's binary targets into `<root>/bin` and add `<root>/bin` to `PATH`. |
 | `uninstall` | Remove a package's installed binaries and install record. |
 | `package` | Write the package's reproducible archive to `target/package`. |
-| `bindgen` | Generate a Carrot module from a C header (`--include-header`, `-I`, `-D`, `--wrappers`) or a Rust crate, or a C header from a package (`--export`). |
+| `bindgen` | Generate a Carrot module from a C header (`--include-header`, `-I`, `-D`, `--wrappers`, `--ownership <manifest.toml>`) or a Rust crate, export a C header (`--export`), emit/diff target ABI reports (`--abi-report`, `--abi-diff`), or generate WebAssembly Component Model WIT + Canonical ABI adapters (`--wit`, `--wit-adapter`). |
 | `interop` | Generate a typed local-process JSON dispatcher, `bindings.json` contract, and client bindings for annotated functions (`--lang python`, `javascript`, `csharp`, `swift`, or `kotlin`; `--module`, `--source`, `--out`). |
 
 ## Documentation and inspection

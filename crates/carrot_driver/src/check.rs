@@ -499,6 +499,8 @@ fn check_one_bin(
         Ok(front) => front,
         Err(code) => return code,
     };
+    // Validate and apply sidecar `.map.json` source-origin maps for generated Carrot files (issue #1893).
+    front.diags.apply_origin_maps(&mut front.sources);
     let stats = CheckStats { files: source_files(&front).count(), started };
     // The JSON format ends with the check summary (CK12), so nothing may follow it on standard error.
     // When `--explain` is passed with `--diagnostic-format json`, attach structured causal ownership traces
@@ -606,10 +608,12 @@ fn check_members(
     let mut files: BTreeSet<PathBuf> = BTreeSet::new();
     for member in &entries {
         // A member that cannot be loaded has printed its error already.
-        let Ok(front) = front_end(&member.dir, &for_target(&member.dir, options, None), &SourceOverrides::new()) else {
+        let Ok(mut front) = front_end(&member.dir, &for_target(&member.dir, options, None), &SourceOverrides::new())
+        else {
             unloaded = true;
             continue;
         };
+        front.diags.apply_origin_maps(&mut front.sources);
         reached = true;
         files.extend(source_files(&front).map(Path::to_path_buf));
         if front.diags.has_errors() {

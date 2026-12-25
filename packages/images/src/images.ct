@@ -13,14 +13,28 @@ use color.{ColorType, Rgb, Rgba, clamp_u8, linear_to_srgb, rgb_to_luma_bt601, rg
 use dds.{DdsBc1Level, decode_dds_bc1, decode_dds_bc1_mips, inspect_dds_bc1_mips}
 use errors.ImageError
 use gif.{GifAnimation, GifFrame, decode_gif, decode_gif_animation, encode_gif, encode_gif_animation}
+use icc.{
+    ColorProvider,
+    IccColorSpace,
+    IccProfile,
+    IccStatus,
+    MAX_ICC_PROFILE_BYTES,
+    Xyz,
+    convert_icc,
+    extract_icc,
+    extract_icc_jpeg,
+    extract_icc_png,
+    extract_icc_tiff,
+    littlecms_available,
+}
 use ico.{IcoEntry, decode_ico, decode_ico_entries, encode_ico}
 use image.{Image, Limits}
-use jpeg.{decode_jpeg, encode_jpeg}
+use jpeg.{decode_jpeg, encode_jpeg, encode_jpeg_with_icc, extract_jpeg_icc_bytes}
 use pdf.{RasterPdfOptions, encode_raster_pdf}
-use png.{decode_png, encode_png}
+use png.{decode_png, encode_png, encode_png_with_icc, extract_png_icc_bytes}
 use pnm.{decode_pnm, encode_pnm}
 use qoi.{decode_qoi, encode_qoi}
-use tiff.{decode_tiff, encode_tiff}
+use tiff.{decode_tiff, encode_tiff, encode_tiff_with_icc, extract_tiff_icc_bytes}
 use webp.{decode_webp, encode_webp}
 
 /// Supported image file formats.

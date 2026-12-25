@@ -1,0 +1,39 @@
+//@ compile-fail
+
+// Calling a Draft-only method on a Committed writer is rejected statically.
+
+struct Draft {}
+struct Committed {}
+
+struct Writer<S> {
+    buffer: String,
+    state: S,
+}
+
+Writer<Draft> {
+    fn new(): Writer<Draft> {
+        Writer<Draft> { buffer: String.new(), state: Draft {} }
+    }
+
+    fn write(&mut self, chunk: str) {
+        self.buffer.push_str(chunk)
+    }
+
+    fn commit(self): Writer<Committed> {
+        Writer<Committed> { buffer: self.buffer, state: Committed {} }
+    }
+}
+
+Writer<Committed> {
+    fn contents(&self): str {
+        self.buffer.as_str()
+    }
+}
+
+fn main() {
+    let mut w = Writer<Draft>.new()
+    w.write("final")
+    let mut committed = w.commit()
+    println(committed.contents())
+    committed.write("forbidden") //~ E0002
+}

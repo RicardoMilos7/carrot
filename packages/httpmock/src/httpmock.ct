@@ -1,11 +1,12 @@
 //! Loopback-only HTTP test double and explicit, bounded response fixtures.
 
+priv use std.atomic.AtomicBool
 priv use std.encoding.{base64_decode, base64_encode}
 priv use std.fs.File
 priv use std.io.IoError
 priv use std.path.Path
 priv use std.thread.{Thread, spawn}
-priv use std.time.Duration
+priv use std.time.{Duration, sleep}
 
 priv use http.{
     Handler,
@@ -28,6 +29,20 @@ priv const MAX_RECORDS: usize = 1024
 priv const MAX_BODY: usize = 1048576
 priv const MAX_FIXTURE: usize = 1410000
 priv const MAX_PATH: usize = 4096
+priv const MAX_DIFFS: usize = 128
+
+priv fn is_sensitive_header(name: str): bool {
+    let lower = name.to_lowercase()
+    let s = lower.as_str()
+    s == "authorization"
+        || s == "proxy-authorization"
+        || s == "cookie"
+        || s == "set-cookie"
+        || s == "x-api-key"
+        || s == "api-key"
+        || s == "x-auth-token"
+        || s == "x-secret"
+}
 
 /// An HTTP fixture, server, or expectation failure.
 /// ```
@@ -87,6 +102,21 @@ RequestMatch {
         self.headers.add(name, value).map_err(|why| MockError.Http(why))
     }
 
+    /// Require a specific sequence of duplicate header values for `name`.
+    /// ```
+    /// # use http
+    /// # use httpmock
+    /// let mut route = httpmock.RequestMatch.new(http.Method.Get, "/dup")
+    /// let vals: [str; 2] = ["a", "b"]
+    /// route.require_header_values("X-Tag", vals[0..2]).unwrap()
+    /// ```
+    fn require_header_values(&mut self, name: str, values: [str]): Result<(), MockError> {
+        for value in values {
+            self.require_header(name, value)?
+        }
+        Result.Ok(())
+    }
+
     /// Require byte-for-byte body equality; an empty body is a real match.
     /// ```
     /// # use http
@@ -102,7 +132,8 @@ RequestMatch {
         Result.Ok(())
     }
 
-    /// Tests a request against all parts of the configured matcher.
+    /// Tests a request against all parts of the configured matcher, preserving
+    /// duplicate header multiplicity.
     /// ```
     /// # use http
     /// # use httpmock
@@ -115,8 +146,23 @@ RequestMatch {
         if self.method != req.method || self.path != req.path {
             return false
         }
+        // Match each required header occurrence 1-to-1 so duplicate headers are enforced accurately.
+        let req_headers = req.headers.as_slice()
+        let mut used = List<bool>.new()
+        for _ in 0..req_headers.len() {
+            used.push(false)
+        }
         for header in self.headers.as_slice() {
-            if !req.headers.get_all(header.name.as_str()).contains(&header.value) {
+            let want_name = header.name.to_lowercase()
+            let mut found = false
+            for j in 0..req_headers.len() {
+                if !used[j] && req_headers[j].name.to_lowercase() == want_name && req_headers[j].value == header.value {
+                    used[j] = true
+                    found = true
+                    break
+                }
+            }
+            if !found {
                 return false
             }
         }
@@ -124,6 +170,74 @@ RequestMatch {
             return bytes == req.body
         }
         true
+    }
+
+    /// Returns a human-readable, credential-redacted diff explaining why `req` did not match.
+    /// Never includes Authorization, Cookie, API-key values, or query strings.
+    /// ```
+    /// # use http
+    /// # use httpmock
+    /// let route = httpmock.RequestMatch.new(http.Method.Post, "/submit")
+    /// let head = http.parse_request_head("GET /other HTTP/1.1\r\nHost: local.example\r\n\r\n".as_bytes(), http.ParseMode.Strict).unwrap()
+    /// let request = http.ServerRequest.from_head(head, List<u8>.new(), "127.0.0.1")
+    /// let diff = route.diff(&request)
+    /// assert(diff.contains("method"))
+    /// assert(diff.contains("path"))
+    /// ```
+    fn diff(&self, req: &ServerRequest): String {
+        let mut parts = List<String>.new()
+        if self.method != req.method {
+            parts.push(format("method expected {:?}, got {:?}", self.method, req.method))
+        }
+        if self.path != req.path {
+            parts.push(format("path expected `{}`, got `{}`", self.path, req.path))
+        }
+        let req_headers = req.headers.as_slice()
+        let mut used = List<bool>.new()
+        for _ in 0..req_headers.len() {
+            used.push(false)
+        }
+        for header in self.headers.as_slice() {
+            let want_name = header.name.to_lowercase()
+            let mut found = false
+            for j in 0..req_headers.len() {
+                if !used[j] && req_headers[j].name.to_lowercase() == want_name && req_headers[j].value == header.value {
+                    used[j] = true
+                    found = true
+                    break
+                }
+            }
+            if !found {
+                if is_sensitive_header(header.name.as_str()) {
+                    parts.push(format("missing required sensitive header `{}` (value redacted)", header.name))
+                } else {
+                    let got = req.headers.get_all(header.name.as_str())
+                    if got.is_empty() {
+                        parts.push(format("missing header `{}: {}`", header.name, header.value))
+                    } else {
+                        parts.push(format("header `{}` expected `{}`, got {:?}", header.name, header.value, got))
+                    }
+                }
+            }
+        }
+        if let Option.Some(expected_body) = self.body {
+            if expected_body != req.body {
+                parts.push(
+                    format("body mismatch: expected {} byte(s), got {} byte(s)", expected_body.len(), req.body.len()),
+                )
+            }
+        }
+        if parts.is_empty() {
+            return "matched".to_string()
+        }
+        let mut out = String.new()
+        for i in 0..parts.len() {
+            if i > 0 {
+                out.push_str("; ")
+            }
+            out.push_str(parts[i].as_str())
+        }
+        out
     }
 }
 
@@ -154,11 +268,13 @@ priv struct Rule {
     response: ServerResponse,
     times: usize,
     seen: usize,
+    delay_ms: u64,
 }
 
 priv struct State {
     rules: List<Rule>,
     calls: List<Call>,
+    diffs: List<String>,
     unexpected: usize,
     dropped_calls: usize,
 }
@@ -171,6 +287,7 @@ priv struct State {
 /// ```
 struct Mock : Clone {
     priv state: Shared<Mutex<State>>,
+    priv cancelled: Shared<AtomicBool>,
 }
 
 Mock {
@@ -180,12 +297,20 @@ Mock {
     /// assert(httpmock.Mock.new().verify().is_ok())
     /// ```
     fn new(): Mock {
-        Mock { state: Shared.new(Mutex.new(State {
-                    rules: List<Rule>.new(),
-                    calls: List<Call>.new(),
-                    unexpected: 0,
-                    dropped_calls: 0,
-                })) }
+        Mock {
+            state: Shared.new(
+                Mutex.new(
+                    State {
+                        rules: List<Rule>.new(),
+                        calls: List<Call>.new(),
+                        diffs: List<String>.new(),
+                        unexpected: 0,
+                        dropped_calls: 0,
+                    },
+                ),
+            ),
+            cancelled: Shared.new(AtomicBool.new(false)),
+        }
     }
 
     /// Adds an exact-count rule, returning its identifier. Rules are tried in
@@ -202,7 +327,63 @@ Mock {
         if times == 0 {
             return Result.Err(MockError.Limit)
         }
-        self.add_rule(matcher, response, times)
+        self.add_rule(matcher, response, times, 0)
+    }
+
+    /// Adds an exact-count rule serving a chunked HTTP/1.1 response body.
+    /// ```
+    /// # use http
+    /// # use httpmock
+    /// let mock = httpmock.Mock.new()
+    /// let rule = httpmock.RequestMatch.new(http.Method.Get, "/stream")
+    /// let parts: [str; 2] = ["part1-", "part2"]
+    /// let _ = mock.expect_chunked(rule, 200, parts[0..2]).unwrap()
+    /// assert(mock.verify().is_err())
+    /// ```
+    fn expect_chunked(
+        &self,
+        matcher: RequestMatch,
+        status: u16,
+        chunks: [str],
+        times: usize = 1,
+    ): Result<usize, MockError> {
+        if times == 0 {
+            return Result.Err(MockError.Limit)
+        }
+        let mut raw_chunks = List<List<u8>>.new()
+        let mut total: usize = 0
+        for chunk in chunks {
+            total += chunk.len()
+            if total > MAX_BODY {
+                return Result.Err(MockError.Limit)
+            }
+            raw_chunks.push(chunk.as_bytes().to_list())
+        }
+        let response = ServerResponse.chunked(status, raw_chunks, Headers.new())
+        self.add_rule(matcher, response, times, 0)
+    }
+
+    /// Adds an exact-count rule that waits `delay_ms` milliseconds (interruptible on server close
+    /// or cancellation) before replying, for testing client timeouts and request cancellation.
+    /// ```
+    /// # use http
+    /// # use httpmock
+    /// let mock = httpmock.Mock.new()
+    /// let rule = httpmock.RequestMatch.new(http.Method.Get, "/slow")
+    /// let _ = mock.expect_delayed(rule, http.ServerResponse.ok("done"), 50).unwrap()
+    /// assert(mock.verify().is_err())
+    /// ```
+    fn expect_delayed(
+        &self,
+        matcher: RequestMatch,
+        response: ServerResponse,
+        delay_ms: u64,
+        times: usize = 1,
+    ): Result<usize, MockError> {
+        if times == 0 {
+            return Result.Err(MockError.Limit)
+        }
+        self.add_rule(matcher, response, times, delay_ms)
     }
 
     /// Requires that no matching request be sent. A forbidden matcher takes
@@ -215,10 +396,16 @@ Mock {
     /// assert(mock.verify().is_ok())
     /// ```
     fn forbid(&self, matcher: RequestMatch): Result<usize, MockError> {
-        self.add_rule(matcher, ServerResponse.text(500, "Forbidden test request"), 0)
+        self.add_rule(matcher, ServerResponse.text(500, "Forbidden test request"), 0, 0)
     }
 
-    priv fn add_rule(&self, matcher: RequestMatch, response: ServerResponse, times: usize): Result<usize, MockError> {
+    priv fn add_rule(
+        &self,
+        matcher: RequestMatch,
+        response: ServerResponse,
+        times: usize,
+        delay_ms: u64,
+    ): Result<usize, MockError> {
         if matcher.path.len() > MAX_PATH {
             return Result.Err(MockError.Limit)
         }
@@ -227,9 +414,18 @@ Mock {
                     return Result.Err(MockError.Limit)
                 }
                 let id = state.rules.len()
-                state.rules.push(Rule { matcher, response, times, seen: 0 })
+                state.rules.push(Rule { matcher, response, times, seen: 0, delay_ms })
                 Result.Ok(id)
             })
+    }
+
+    /// Returns redacted mismatch diffs recorded for unexpected requests.
+    /// ```
+    /// # use httpmock
+    /// assert(httpmock.Mock.new().mismatch_diffs().is_empty())
+    /// ```
+    fn mismatch_diffs(&self): List<String> {
+        self.state.get().lock(|state| state.diffs.clone())
     }
 
     /// Returns a copy of the bounded, privacy-preserving request log.
@@ -279,6 +475,9 @@ Mock {
                 }
                 if state.unexpected > 0 {
                     details.push_str(format("{} unexpected request(s); ", state.unexpected).as_str())
+                    for d in state.diffs.iter() {
+                        details.push_str(format("diff: {d}; ").as_str())
+                    }
                 }
                 if state.dropped_calls > 0 {
                     details.push_str(
@@ -313,8 +512,10 @@ Mock {
         let shutdown = server.shutdown_handle()
         let url = format("http://{}", server.local_addr())
         let mock = (*self).clone()
+        let cancelled = self.cancelled.clone()
+        cancelled.get().store(false)
         let worker = spawn(|| server.serve(mock))
-        Result.Ok(MockServer { url, shutdown, worker: Option.Some(worker) })
+        Result.Ok(MockServer { url, shutdown, cancelled, worker: Option.Some(worker) })
     }
 }
 
@@ -333,7 +534,7 @@ Mock : Handler {
     /// assert_eq(response.status, 200)
     /// ```
     fn handle(&self, req: ServerRequest): Result<ServerResponse, HttpError> {
-        self.state.get().lock(|state|: Result<ServerResponse, HttpError> {
+        let (response, delay_ms) = self.state.get().lock(|state|: (ServerResponse, u64) {
                 let mut matched: Option<usize> = Option.None
                 // Negative assertions must not be hidden by a broad positive rule.
                 for i in 0..state.rules.len() {
@@ -355,18 +556,44 @@ Mock : Handler {
                     }
                 }
                 if state.calls.len() < MAX_RECORDS && req.path.len() <= MAX_PATH {
-                    state.calls.push(Call { method: req.method, path: req.path, matched })
+                    state.calls.push(Call { method: req.method.clone(), path: req.path.clone(), matched })
                 } else {
                     state.dropped_calls = state.dropped_calls.saturating_add(1)
                 }
                 match matched {
-                    Option.Some(i) => Result.Ok(state.rules[i].response.clone()),
+                    Option.Some(i) => (state.rules[i].response.clone(), state.rules[i].delay_ms),
                     Option.None => {
                         state.unexpected = state.unexpected.saturating_add(1)
-                        Result.Ok(ServerResponse.text(500, "Unexpected test request"))
+                        if state.diffs.len() < MAX_DIFFS {
+                            let mut note = format("{:?} {}", req.method, req.path.as_str())
+                            let mut first_unmet: Option<usize> = Option.None
+                            for i in 0..state.rules.len() {
+                                if state.rules[i].seen < state.rules[i].times {
+                                    first_unmet = Option.Some(i)
+                                    break
+                                }
+                            }
+                            if let Option.Some(idx) = first_unmet {
+                                let d = state.rules[idx].matcher.diff(&req)
+                                note = format("{note} (vs rule #{idx}: {d})")
+                            } else if !state.rules.is_empty() {
+                                note = format("{note} (all {} rule(s) already satisfied)", state.rules.len())
+                            }
+                            state.diffs.push(note)
+                        }
+                        (ServerResponse.text(500, "Unexpected test request"), 0)
                     }
                 }
             })
+        if delay_ms > 0 {
+            let mut remaining = delay_ms
+            while remaining > 0 && !self.cancelled.get().load() {
+                let step: u64 = if remaining > 10 { 10 } else { remaining }
+                sleep(Duration.from_millis(step))
+                remaining -= step
+            }
+        }
+        Result.Ok(response)
     }
 }
 
@@ -380,6 +607,7 @@ Mock : Handler {
 struct MockServer {
     url: String,
     priv shutdown: ShutdownHandle,
+    priv cancelled: Shared<AtomicBool>,
     priv worker: Option<Thread<Result<(), HttpError>>>,
 }
 
@@ -392,6 +620,7 @@ MockServer {
     /// server.close().unwrap()
     /// ```
     fn close(&mut self): Result<(), MockError> {
+        self.cancelled.get().store(true)
         if let Option.Some(worker) = self.worker.take() {
             self.shutdown.shutdown()
             return worker.join().map_err(|why| MockError.Http(why))
@@ -690,5 +919,131 @@ test "forbid takes precedence over a previously registered broad rule" {
         assert(!details.as_str().contains("expected 1"))?
     } else {
         panic("forbidden request was not reported")
+    }
+}
+
+test "duplicate request and response headers and chunked bodies work over loopback" {
+    let mock = Mock.new()
+    let mut dup_match = RequestMatch.new(Method.Get, "/dup")
+    let dup_vals: [str; 2] = ["alpha", "alpha"]
+    dup_match.require_header_values("X-Tag", dup_vals[0..2])?
+    let mut dup_resp = ServerResponse.ok("dup-ok")
+    dup_resp.headers.add("X-Out", "one").unwrap()
+    dup_resp.headers.add("X-Out", "two").unwrap()
+    let _ = mock.expect(dup_match, dup_resp)?
+    let chunk_parts: [str; 3] = ["hello ", "chunked ", "world"]
+    let _ = mock.expect_chunked(RequestMatch.new(Method.Get, "/chunked"), 200, chunk_parts[0..3])?
+
+    let mut running = mock.start()?
+    let mut client = Client.new()
+    client.proxy_from_env = false
+
+    // Single X-Tag must not satisfy duplicate multiplicity requirement.
+    let bad_req = Request.get(format("{}/dup", running.url).as_str())?.header("X-Tag", "alpha")
+    let mut bad_resp = client.send(&bad_req)?
+    let _ = bad_resp.text()?
+    assert_eq(bad_resp.status, 500)?
+
+    // Two X-Tag headers satisfy the rule and receive duplicate response headers.
+    let good_req = Request
+        .get(format("{}/dup", running.url).as_str())?
+        .header("X-Tag", "alpha")
+        .header("X-Tag", "alpha")
+    let mut good_resp = client.send(&good_req)?
+    assert_eq(good_resp.status, 200)?
+    assert_eq(good_resp.text()?.as_str(), "dup-ok")?
+    let out_vals = good_resp.headers.get_all("x-out")
+    assert_eq(out_vals.len(), 2)?
+    assert_eq(out_vals[0].as_str(), "one")?
+    assert_eq(out_vals[1].as_str(), "two")?
+
+    // Chunked response reassembles cleanly on the real HTTP client.
+    let mut chunk_resp = client.get(format("{}/chunked", running.url).as_str())?
+    assert_eq(chunk_resp.status, 200)?
+    assert_eq(chunk_resp.text()?.as_str(), "hello chunked world")?
+
+    running.close()?
+    let diffs = mock.mismatch_diffs()
+    assert_eq(diffs.len(), 1)?
+    assert(diffs[0].contains("X-Tag"))?
+}
+
+test "request diffs redact credentials and delayed responses cancel cleanly on close" {
+    let mock = Mock.new()
+    let mut want = RequestMatch.new(Method.Post, "/secret")
+    want.require_header("Authorization", "Bearer top-secret-token")?
+    want.require_header("X-Mode", "strict")?
+    let _ = mock.expect(want, ServerResponse.ok("ok"))?
+
+    let mut running = mock.start()?
+    let mut client = Client.new()
+    client.proxy_from_env = false
+    let req = Request
+        .post(format("{}/secret?token=query-secret", running.url).as_str())?
+        .header("Authorization", "Bearer wrong-credential-xyz")
+        .header("X-Mode", "loose")
+    let mut resp = client.send(&req)?
+    let _ = resp.text()?
+    assert_eq(resp.status, 500)?
+    running.close()?
+
+    let outcome = mock.verify()
+    if let Result.Err(MockError.Expectations(details)) = outcome {
+        assert(details.contains("X-Mode"))?
+        assert(details.contains("value redacted"))?
+        assert(!details.contains("top-secret-token"))?
+        assert(!details.contains("wrong-credential-xyz"))?
+        assert(!details.contains("query-secret"))?
+    } else {
+        panic("expected verification failure with redacted diff")
+    }
+
+    // Delayed response interrupts cleanly when client times out and server closes.
+    let slow_mock = Mock.new()
+    let _ = slow_mock.expect_delayed(RequestMatch.new(Method.Get, "/slow"), ServerResponse.ok("late"), 5000)?
+    let mut slow_server = slow_mock.start()?
+    let mut fast_client = Client.new()
+    fast_client.proxy_from_env = false
+    fast_client.read_timeout = Option.Some(Duration.from_millis(80))
+    fast_client.total_timeout = Option.Some(Duration.from_millis(120))
+    let timed_out = fast_client.get(format("{}/slow", slow_server.url).as_str())
+    assert(timed_out.is_err())?
+    slow_server.close()?
+}
+
+test "parallel mock servers isolate ephemeral loopback ports" {
+    let mut threads = List<Thread<(usize, String, String)>>.new()
+    for i in 0..4 {
+        let label = format("worker-{i}")
+        let idx: usize = i as usize
+        threads.push(
+            spawn(||: (usize, String, String) {
+                let mock = Mock.new()
+                let _ = mock.expect(RequestMatch.new(Method.Get, "/id"), ServerResponse.ok(label.as_str())).unwrap()
+                let mut server = mock.start().unwrap()
+                let url = server.url.clone()
+                let mut client = Client.new()
+                client.proxy_from_env = false
+                let mut resp = client.get(format("{url}/id").as_str()).unwrap()
+                let body = resp.text().unwrap()
+                server.close().unwrap()
+                mock.verify().unwrap()
+                (idx, url, body)
+            }),
+        )
+    }
+    let mut urls = List<String>.new()
+    let mut seen_count: usize = 0
+    while let Option.Some(t) = threads.pop() {
+        let (idx, u, b) = t.join()
+        assert_eq(b.as_str(), format("worker-{idx}").as_str())?
+        urls.push(u)
+        seen_count += 1
+    }
+    assert_eq(seen_count, 4)?
+    for i in 0..4 {
+        for j in (i + 1)..4 {
+            assert(urls[i as usize] != urls[j as usize])?
+        }
     }
 }

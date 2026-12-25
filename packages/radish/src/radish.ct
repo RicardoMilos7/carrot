@@ -93,7 +93,7 @@ use drag.{
     list_insertion,
 }
 use drag_view.{ReorderEvent, ReorderItems, ReorderList}
-use driver.{Driver, DriverOptions}
+use driver.{Driver, DriverOptions, HostPaint}
 use editor.{Editor, Revision}
 use editor_view.{EditorLine, EditorView}
 use editor_widget.{text_area, text_input}
@@ -215,7 +215,18 @@ use platform_system.{
 use platform_windows.{RoutedWindowRetirement, WindowApp, WindowSet}
 use pointer_settings.PointerSettings
 use popover.{Popover, PopoverDismiss, Side, popover}
+use property_sheet.{PropertyDescriptor, PropertyHistory, PropertyState, property_sheet}
 use raster_print.{RasterPrintBlock, RasterPrintError, RasterPrintPage, RasterPrintPlan}
+use reading_magnifier.{
+    READING_BASE_FONT_SIZE,
+    READING_ZOOM_DEFAULT_STEP,
+    READING_ZOOM_MAX,
+    READING_ZOOM_MIN,
+    ReadingMagnifier,
+    ReadingReflow,
+    ReadingZoom,
+    ReadingZoomAction,
+}
 use reconcile_trace.{DuplicateKey, ReconcileDecision, ReconcileOutcome, ReconcileReason, ReconcileTrace}
 use render.{CaptureError, GpuCaptureError, Renderer, SceneCapture}
 use render_canvas.{Widget, WidgetInfo, WidgetState, canvas, custom, custom_local, picture}

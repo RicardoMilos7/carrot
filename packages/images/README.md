@@ -125,6 +125,7 @@ cross-reference table, see the [Adobe PDF reference](https://opensource.adobe.co
 - `flip_horizontal`, `flip_vertical`, `rotate90`, `rotate180`, `rotate270`
 - `fill_rect`, `overlay`, `Image.get_pixel`, `Image.set_pixel`, `Image.blend_pixel`
 - Color conversion: `to_rgba8`, `to_rgb8`, `to_gray8`, `to_gray_alpha8`, `convert`, `srgb_to_linear`, `linear_to_srgb`, `rgb_to_luma_bt709`, `rgb_to_luma_bt601`
+- ICC color management: `IccProfile` (`srgb`, `linear_srgb`, `display_p3`, `adobe_rgb`, `from_bytes`), `IccStatus` (`Missing`, `Valid`, `Unsupported`, `Invalid`), bounded extraction (`extract_icc`, `extract_icc_png`, `extract_icc_jpeg`, `extract_icc_tiff`, up to `MAX_ICC_PROFILE_BYTES` = 4 MiB), `encode_png_with_icc`, `encode_jpeg_with_icc`, `encode_tiff_with_icc`, and explicit `convert_icc(img, src, dst, ColorProvider.BuiltIn | ColorProvider.LittleCms)` (preserving alpha verbatim; optional runtime-loaded `liblcms2` via `ColorProvider.LittleCms`)
 - Format detection and safety limits: `detect_format`, `decode_with_limits`, `Limits`
 
 ## Examples

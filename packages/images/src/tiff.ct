@@ -366,3 +366,149 @@ fn encode_tiff(img: &Image): Result<List<u8>, ImageError> {
 
     Result.Ok(out)
 }
+
+/// Extracts bounded raw ICC profile bytes from TIFF tag `34675` (`InterColorProfile`), returning `Option.None` when
+/// absent. Supports both little-endian (`II`) and big-endian (`MM`) TIFF headers.
+///
+/// ```carrot
+/// use images.{Image, Rgba, encode_tiff, extract_tiff_icc_bytes}
+/// let tiff = encode_tiff(&Image.filled(2, 2, Rgba.white()).unwrap()).unwrap()
+/// assert(extract_tiff_icc_bytes(tiff.as_slice(), 4194304).unwrap().is_none())
+/// ```
+fn extract_tiff_icc_bytes(data: [u8], max_bytes: usize): Result<Option<List<u8>>, ImageError> {
+    if data.len() < 8 {
+        return Result.Err(ImageError.UnexpectedEof(String.from("TIFF too short")))
+    }
+    let le = if data[0] == 73 && data[1] == 73 {
+        true
+    } else if data[0] == 77 && data[1] == 77 {
+        false
+    } else {
+        return Result.Err(ImageError.InvalidData(String.from("invalid TIFF byte-order mark")))
+    }
+    if read_u16(data, 2, le) != 42 {
+        return Result.Err(ImageError.InvalidData(String.from("invalid TIFF magic (expected 42)")))
+    }
+    let ifd_offset = read_u32(data, 4, le) as usize
+    if ifd_offset + 2 > data.len() {
+        return Result.Err(ImageError.UnexpectedEof(String.from("truncated TIFF IFD")))
+    }
+    let num_entries = read_u16(data, ifd_offset, le) as usize
+    if ifd_offset + 2 + num_entries * 12 > data.len() {
+        return Result.Err(ImageError.UnexpectedEof(String.from("truncated TIFF IFD entries")))
+    }
+    let mut i: usize = 0
+    while i < num_entries {
+        let e = ifd_offset + 2 + i * 12
+        let tag = read_u16(data, e, le)
+        if tag == 34675 {
+            let typ = read_u16(data, e + 2, le)
+            if typ != 7 && typ != 1 {
+                return Result.Err(
+                    ImageError.InvalidData(
+                        format("unexpected TIFF tag 34675 type {} (expected UNDEFINED or BYTE)", typ),
+                    ),
+                )
+            }
+            let count = read_u32(data, e + 4, le) as usize
+            if count > max_bytes {
+                return Result.Err(
+                    ImageError.LimitExceeded(format("TIFF ICC profile size {} exceeds limit {}", count, max_bytes)),
+                )
+            }
+            let start: usize = if count <= 4 { e + 8 } else { read_u32(data, e + 8, le) as usize }
+            if start > data.len() || count > data.len() - start {
+                return Result.Err(ImageError.UnexpectedEof(String.from("truncated TIFF tag 34675 payload")))
+            }
+            return Result.Ok(Option.Some(data[start..start + count].to_list()))
+        }
+        i = i + 1
+    }
+    Result.Ok(Option.None)
+}
+
+/// Encodes `img` as a baseline little-endian TIFF with `icc_bytes` embedded in tag `34675` (`InterColorProfile`).
+///
+/// ```carrot
+/// use images.{IccProfile, Image, Rgba, encode_tiff_with_icc, extract_tiff_icc_bytes}
+/// let img = Image.filled(2, 2, Rgba.rgb(20, 40, 60)).unwrap()
+/// let tiff = encode_tiff_with_icc(&img, IccProfile.adobe_rgb().as_bytes()).unwrap()
+/// assert_eq(extract_tiff_icc_bytes(tiff.as_slice(), 4194304).unwrap().unwrap(), IccProfile.adobe_rgb().to_bytes())
+/// ```
+fn encode_tiff_with_icc(img: &Image, icc_bytes: [u8]): Result<List<u8>, ImageError> {
+    let spp = img.color_type.channels() as u32
+    let photometric: u32 = match img.color_type {
+        ColorType.Gray8 => 1,
+        ColorType.GrayAlpha8 => 1,
+        ColorType.Rgb8 => 2,
+        ColorType.Rgba8 => 2,
+    }
+    let has_extra = img.color_type.has_alpha()
+    let has_icc = !icc_bytes.is_empty()
+    let mut num_entries: u16 = if has_extra { 10 } else { 9 }
+    if has_icc {
+        num_entries = num_entries + 1
+    }
+    let ifd_offset: u32 = 8
+    let ifd_size: u32 = 2 + (num_entries as u32) * 12 + 4
+    let bps_offset: u32 = ifd_offset + ifd_size
+    let bps_size: u32 = if spp > 2 { spp * 2 } else { 0 }
+    let pixel_offset: u32 = bps_offset + bps_size
+    let icc_offset: u32 = pixel_offset + (img.data.len() as u32)
+
+    let mut out = List<u8>.with_capacity((icc_offset as usize) + icc_bytes.len())
+    out.push(73)
+    out.push(73)
+    push_u16_le(&mut out, 42)
+    push_u32_le(&mut out, ifd_offset)
+
+    push_u16_le(&mut out, num_entries)
+    write_ifd_entry(&mut out, 256, 4, 1, img.width)
+    write_ifd_entry(&mut out, 257, 4, 1, img.height)
+    if spp == 1 {
+        write_ifd_entry(&mut out, 258, 3, 1, 8)
+    } else if spp == 2 {
+        write_ifd_entry(&mut out, 258, 3, 2, 8 | (8 << 16))
+    } else {
+        write_ifd_entry(&mut out, 258, 3, spp, bps_offset)
+    }
+    write_ifd_entry(&mut out, 259, 3, 1, 1)
+    write_ifd_entry(&mut out, 262, 3, 1, photometric)
+    write_ifd_entry(&mut out, 273, 4, 1, pixel_offset)
+    write_ifd_entry(&mut out, 277, 3, 1, spp)
+    write_ifd_entry(&mut out, 278, 4, 1, img.height)
+    write_ifd_entry(&mut out, 279, 4, 1, img.data.len() as u32)
+    if has_extra {
+        write_ifd_entry(&mut out, 338, 3, 1, 2)
+    }
+    if has_icc {
+        let val_or_off: u32 = if icc_bytes.len() <= 4 {
+            let mut packed: u32 = 0
+            for k in 0..icc_bytes.len() {
+                packed = packed | ((icc_bytes[k] as u32) << ((k * 8) as u32))
+            }
+            packed
+        } else {
+            icc_offset
+        }
+        write_ifd_entry(&mut out, 34675, 7, icc_bytes.len() as u32, val_or_off)
+    }
+    push_u32_le(&mut out, 0)
+
+    if spp > 2 {
+        let mut s: u32 = 0
+        while s < spp {
+            push_u16_le(&mut out, 8)
+            s = s + 1
+        }
+    }
+    for b in img.data.iter() {
+        out.push(b)
+    }
+    if has_icc && icc_bytes.len() > 4 {
+        for b in icc_bytes {
+            out.push(b)
+        }
+    }
+    Result.Ok(out)
+}

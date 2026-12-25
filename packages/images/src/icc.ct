@@ -1,0 +1,1699 @@
+//! ICC color-profile representation, pure-Carrot parsing & conversion, and optional Little CMS provider (issue #1881).
+
+priv use std.dylib.{Library, LibraryError}
+priv use std.target.{Arch, Os, arch, os}
+
+use color.{ColorType, Rgba, clamp_u8}
+use errors.ImageError
+use image.Image
+use jpeg.{encode_jpeg, encode_jpeg_with_icc, extract_jpeg_icc_bytes}
+use png.{encode_png, encode_png_with_icc, extract_png_icc_bytes}
+use tiff.{encode_tiff, encode_tiff_with_icc, extract_tiff_icc_bytes}
+
+/// Maximum accepted ICC profile size in bytes (4 MiB). Profiles larger than this are rejected as `IccStatus.Invalid`.
+const MAX_ICC_PROFILE_BYTES: usize = 4194304
+
+priv const MAX_ICC_TAGS: u32 = 4096
+
+/// Color space declared by an ICC profile header.
+///
+/// ```carrot
+/// use images.IccColorSpace
+/// assert_ne(IccColorSpace.Rgb, IccColorSpace.Gray)
+/// ```
+enum IccColorSpace : Copy, Clone, Eq, Debug {
+    /// Three-channel RGB profile (`"RGB "`).
+    Rgb,
+    /// Single-channel grayscale profile (`"GRAY"`).
+    Gray,
+}
+
+/// Selects the color conversion engine used by `convert_icc`.
+/// Explicit provider selection never silently substitutes a different engine.
+///
+/// ```carrot
+/// use images.ColorProvider
+/// assert_ne(ColorProvider.BuiltIn, ColorProvider.LittleCms)
+/// ```
+enum ColorProvider : Copy, Clone, Eq, Debug {
+    /// Pure-Carrot matrix + TRC + Bradford chromatic adaptation engine.
+    BuiltIn,
+    /// Optional runtime-loaded Little CMS (`lcms2`) shared library. Returns `ImageError.Unsupported` when unavailable.
+    LittleCms,
+}
+
+/// Result of extracting and validating an embedded ICC profile from an image container.
+///
+/// ```carrot
+/// use images.{IccProfile, IccStatus}
+/// let status = IccStatus.Valid(IccProfile.srgb())
+/// assert(status.is_valid())
+/// ```
+enum IccStatus : Clone, Eq, Debug {
+    /// The image container does not embed an ICC profile.
+    Missing,
+    /// A valid, bounded ICC profile was extracted and parsed.
+    Valid(IccProfile),
+    /// A syntactically valid ICC profile uses a color space, PCS, or tag type outside the built-in subset.
+    Unsupported(String),
+    /// The embedded ICC data was malformed, truncated, or exceeded `MAX_ICC_PROFILE_BYTES`.
+    Invalid(String),
+}
+
+IccStatus {
+    /// Returns `true` when the status is `IccStatus.Valid`.
+    ///
+    /// ```carrot
+    /// use images.{IccProfile, IccStatus}
+    /// assert(IccStatus.Valid(IccProfile.srgb()).is_valid())
+    /// assert(!IccStatus.Missing.is_valid())
+    /// ```
+    fn is_valid(&self): bool {
+        match *self {
+            IccStatus.Valid(_) => true,
+            _ => false,
+        }
+    }
+
+    /// Extracts the `IccProfile` when `Valid`, returning `Option.None` otherwise.
+    ///
+    /// ```carrot
+    /// use images.{IccProfile, IccStatus}
+    /// assert(IccStatus.Valid(IccProfile.display_p3()).profile().is_some())
+    /// assert(IccStatus.Missing.profile().is_none())
+    /// ```
+    fn profile(&self): Option<IccProfile> {
+        match *self {
+            IccStatus.Valid(p) => Option.Some(p.clone()),
+            _ => Option.None,
+        }
+    }
+}
+
+/// A 3D CIE XYZ tristimulus coordinate.
+///
+/// ```carrot
+/// use images.Xyz
+/// let d50 = Xyz.d50()
+/// assert((d50.y - 1.0).abs() < 0.0001)
+/// ```
+struct Xyz : Copy, Clone, Debug {
+    x: f64,
+    y: f64,
+    z: f64,
+}
+
+Xyz : Eq {
+    fn eq(&self, other: &Xyz): bool {
+        (self.x - other.x).abs() < 0.000001
+            && (self.y - other.y).abs() < 0.000001
+            && (self.z - other.z).abs() < 0.000001
+    }
+}
+
+Xyz {
+    /// Creates an XYZ tristimulus value.
+    ///
+    /// ```carrot
+    /// use images.Xyz
+    /// let v = Xyz.new(0.5, 0.6, 0.7)
+    /// assert_eq(v.y, 0.6)
+    /// ```
+    fn new(x: f64, y: f64, z: f64): Xyz {
+        Xyz { x, y, z }
+    }
+
+    /// Standard ICC PCS D50 illuminant (`0.9642, 1.0, 0.8249`).
+    ///
+    /// ```carrot
+    /// use images.Xyz
+    /// assert((Xyz.d50().x - 0.9642).abs() < 0.001)
+    /// ```
+    fn d50(): Xyz {
+        Xyz { x: 0.96420288, y: 1.0, z: 0.82490540 }
+    }
+
+    /// Standard D65 illuminant (`0.95047, 1.0, 1.08883`).
+    ///
+    /// ```carrot
+    /// use images.Xyz
+    /// assert((Xyz.d65().z - 1.08883).abs() < 0.001)
+    /// ```
+    fn d65(): Xyz {
+        Xyz { x: 0.9504559270516716, y: 1.0, z: 1.0890577507598784 }
+    }
+}
+
+/// 1D Tone Reproduction Curve (`curv` or `para` tag).
+priv enum ToneCurve : Clone, Debug {
+    Identity,
+    Gamma(f64),
+    Parametric {
+        func_type: u16,
+        g: f64,
+        a: f64,
+        b: f64,
+        c: f64,
+        d: f64,
+        e: f64,
+        f: f64,
+    },
+    Lut(List<u16>),
+}
+
+ToneCurve : Eq {
+    fn eq(&self, other: &ToneCurve): bool {
+        match *self {
+            ToneCurve.Identity => match *other {
+                ToneCurve.Identity => true,
+                _ => false,
+            }
+            ToneCurve.Gamma(a) => match *other {
+                ToneCurve.Gamma(b) => (a - b).abs() < 0.0001,
+                _ => false,
+            }
+            ToneCurve.Parametric { func_type: ft1, g: g1, a: a1, b: b1, c: c1, d: d1, e: e1, f: f1 } => match *other {
+                ToneCurve.Parametric { func_type: ft2, g: g2, a: a2, b: b2, c: c2, d: d2, e: e2, f: f2 } =>
+                    ft1 == ft2
+                    && (g1 - g2).abs() < 0.0001
+                    && (a1 - a2).abs() < 0.0001
+                    && (b1 - b2).abs() < 0.0001
+                    && (c1 - c2).abs() < 0.0001
+                    && (d1 - d2).abs() < 0.0001
+                    && (e1 - e2).abs() < 0.0001
+                    && (f1 - f2).abs() < 0.0001,
+                _ => false,
+            }
+            ToneCurve.Lut(l1) => match *other {
+                ToneCurve.Lut(l2) => l1 == l2,
+                _ => false,
+            }
+        }
+    }
+}
+
+priv fn clamp01(v: f64): f64 {
+    if v < 0.0 {
+        0.0
+    } else if v > 1.0 {
+        1.0
+    } else {
+        v
+    }
+}
+
+ToneCurve {
+    /// Forward transfer function (encoded channel `[0..1]` -> linear light `[0..1]`).
+    fn eval(&self, x_in: f64): f64 {
+        let x = clamp01(x_in)
+        match *self {
+            ToneCurve.Identity => x,
+            ToneCurve.Gamma(g) => if x <= 0.0 { 0.0 } else { x.powf(g) }
+            ToneCurve.Parametric { func_type, g, a, b, c, d, e, f } => {
+                if func_type == 0 {
+                    if x <= 0.0 {
+                        0.0
+                    } else {
+                        x.powf(g)
+                    }
+                } else if func_type == 1 {
+                    let threshold = if a != 0.0 { -b / a } else { 0.0 }
+                    if x >= threshold {
+                        let base = a * x + b
+                        if base <= 0.0 {
+                            0.0
+                        } else {
+                            base.powf(g)
+                        }
+                    } else {
+                        0.0
+                    }
+                } else if func_type == 2 {
+                    let threshold = if a != 0.0 { -b / a } else { 0.0 }
+                    if x >= threshold {
+                        let base = a * x + b
+                        (if base <= 0.0 { 0.0 } else { base.powf(g) }) + c
+                    } else {
+                        c
+                    }
+                } else if func_type == 3 {
+                    if x >= d {
+                        let base = a * x + b
+                        if base <= 0.0 {
+                            0.0
+                        } else {
+                            base.powf(g)
+                        }
+                    } else {
+                        c * x
+                    }
+                } else {
+                    if x >= d {
+                        let base = a * x + b
+                        (if base <= 0.0 { 0.0 } else { base.powf(g) }) + e
+                    } else {
+                        c * x + f
+                    }
+                }
+            }
+            ToneCurve.Lut(table) => {
+                let n = table.len()
+                if n == 0 {
+                    return x
+                }
+                if n == 1 {
+                    return (table[0] as f64) / 65535.0
+                }
+                let scaled = x * ((n - 1) as f64)
+                let lo = scaled.floor() as usize
+                let hi = if lo + 1 < n { lo + 1 } else { n - 1 }
+                let frac = scaled - (lo as f64)
+                let v0 = (table[lo] as f64) / 65535.0
+                let v1 = (table[hi] as f64) / 65535.0
+                v0 + (v1 - v0) * frac
+            }
+        }
+    }
+
+    /// Inverse transfer function (linear light `[0..1]` -> encoded channel `[0..1]`).
+    fn invert(&self, y_in: f64): f64 {
+        let y = clamp01(y_in)
+        match *self {
+            ToneCurve.Identity => y,
+            ToneCurve.Gamma(g) => {
+                if y <= 0.0 {
+                    0.0
+                } else if g == 0.0 {
+                    0.0
+                } else {
+                    clamp01(y.powf(1.0 / g))
+                }
+            }
+            ToneCurve.Parametric { func_type, g, a, b, c, d, e, f } => {
+                if func_type == 0 {
+                    if y <= 0.0 || g == 0.0 {
+                        0.0
+                    } else {
+                        clamp01(y.powf(1.0 / g))
+                    }
+                } else if func_type == 3 {
+                    let y_split = c * d
+                    if y < y_split {
+                        if c == 0.0 {
+                            0.0
+                        } else {
+                            clamp01(y / c)
+                        }
+                    } else {
+                        if a == 0.0 || g == 0.0 {
+                            0.0
+                        } else {
+                            clamp01((y.powf(1.0 / g) - b) / a)
+                        }
+                    }
+                } else if func_type == 4 {
+                    let y_split = c * d + f
+                    if y < y_split {
+                        if c == 0.0 {
+                            0.0
+                        } else {
+                            clamp01((y - f) / c)
+                        }
+                    } else {
+                        let base = y - e
+                        if a == 0.0 || g == 0.0 || base <= 0.0 {
+                            0.0
+                        } else {
+                            clamp01((base.powf(1.0 / g) - b) / a)
+                        }
+                    }
+                } else {
+                    // Monotonic binary search fallback for types 1 and 2.
+                    let mut lo = 0.0
+                    let mut hi = 1.0
+                    let mut iter: usize = 0
+                    while iter < 32 {
+                        let mid = 0.5 * (lo + hi)
+                        if self.eval(mid) < y {
+                            lo = mid
+                        } else {
+                            hi = mid
+                        }
+                        iter = iter + 1
+                    }
+                    0.5 * (lo + hi)
+                }
+            }
+            ToneCurve.Lut(_) => {
+                let mut lo = 0.0
+                let mut hi = 1.0
+                let mut iter: usize = 0
+                while iter < 24 {
+                    let mid = 0.5 * (lo + hi)
+                    if self.eval(mid) < y {
+                        lo = mid
+                    } else {
+                        hi = mid
+                    }
+                    iter = iter + 1
+                }
+                0.5 * (lo + hi)
+            }
+        }
+    }
+}
+
+/// 3x3 row-major matrix helper.
+priv struct Mat3 : Copy, Clone {
+    m: [f64; 9],
+}
+
+Mat3 {
+    fn identity(): Mat3 {
+        Mat3 { m: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0] }
+    }
+
+    fn from_columns(c0: Xyz, c1: Xyz, c2: Xyz): Mat3 {
+        Mat3 { m: [c0.x, c1.x, c2.x, c0.y, c1.y, c2.y, c0.z, c1.z, c2.z] }
+    }
+
+    fn mul_vec(&self, v: Xyz): Xyz {
+        Xyz {
+            x: self.m[0] * v.x + self.m[1] * v.y + self.m[2] * v.z,
+            y: self.m[3] * v.x + self.m[4] * v.y + self.m[5] * v.z,
+            z: self.m[6] * v.x + self.m[7] * v.y + self.m[8] * v.z,
+        }
+    }
+
+    fn mul_mat(&self, o: &Mat3): Mat3 {
+        let mut out: [f64; 9] = [0.0; 9]
+        let mut r: usize = 0
+        while r < 3 {
+            let mut c: usize = 0
+            while c < 3 {
+                out[r * 3 + c] =
+                    self.m[r * 3] * o.m[c] + self.m[r * 3 + 1] * o.m[3 + c] + self.m[r * 3 + 2] * o.m[6 + c]
+                c = c + 1
+            }
+            r = r + 1
+        }
+        Mat3 { m: out }
+    }
+
+    fn invert(&self): Option<Mat3> {
+        let a = self.m[0]
+        let b = self.m[1]
+        let c = self.m[2]
+        let d = self.m[3]
+        let e = self.m[4]
+        let f = self.m[5]
+        let g = self.m[6]
+        let h = self.m[7]
+        let i = self.m[8]
+        let c00 = e * i - f * h
+        let c01 = -(d * i - f * g)
+        let c02 = d * h - e * g
+        let det = a * c00 + b * c01 + c * c02
+        if det.abs() < 0.000000000001 {
+            return Option.None
+        }
+        let inv_det = 1.0 / det
+        let c10 = -(b * i - c * h)
+        let c11 = a * i - c * g
+        let c12 = -(a * h - b * g)
+        let c20 = b * f - c * e
+        let c21 = -(a * f - c * d)
+        let c22 = a * e - b * d
+        Option.Some(
+            Mat3 {
+                m: [
+                    c00 * inv_det,
+                    c10 * inv_det,
+                    c20 * inv_det,
+                    c01 * inv_det,
+                    c11 * inv_det,
+                    c21 * inv_det,
+                    c02 * inv_det,
+                    c12 * inv_det,
+                    c22 * inv_det,
+                ],
+            },
+        )
+    }
+}
+
+/// Bradford chromatic adaptation matrix transforming XYZ from `src_white` to `dst_white`.
+priv fn bradford_matrix(src_white: Xyz, dst_white: Xyz): Mat3 {
+    if (src_white.x - dst_white.x).abs() < 0.00001
+        && (src_white.y - dst_white.y).abs() < 0.00001
+        && (src_white.z - dst_white.z).abs() < 0.00001 {
+        return Mat3.identity()
+    }
+    let m_bfd = Mat3 { m: [0.8951, 0.2664, -0.1614, -0.7502, 1.7135, 0.0367, 0.0389, -0.0685, 1.0296] }
+    let inv_bfd = m_bfd.invert().unwrap()
+    let src_cone = m_bfd.mul_vec(src_white)
+    let dst_cone = m_bfd.mul_vec(dst_white)
+    let scale = Mat3 {
+        m: [
+            if src_cone.x.abs() > 0.0000001 { dst_cone.x / src_cone.x } else { 1.0 },
+            0.0,
+            0.0,
+            0.0,
+            if src_cone.y.abs() > 0.0000001 { dst_cone.y / src_cone.y } else { 1.0 },
+            0.0,
+            0.0,
+            0.0,
+            if src_cone.z.abs() > 0.0000001 { dst_cone.z / src_cone.z } else { 1.0 },
+        ],
+    }
+    inv_bfd.mul_mat(&scale).mul_mat(&m_bfd)
+}
+
+/// Computes the D50-adapted ICC `rXYZ`, `gXYZ`, `bXYZ` matrix columns from chromaticity coordinates `(rx, ry)`,
+/// `(gx, gy)`, `(bx, by)`, and source white point `(wx, wy)`.
+priv fn rgb_primaries_to_d50_columns(
+    rx: f64,
+    ry: f64,
+    gx: f64,
+    gy: f64,
+    bx: f64,
+    by: f64,
+    wx: f64,
+    wy: f64,
+): (Xyz, Xyz, Xyz, Xyz) {
+    let white = Xyz.new(wx / wy, 1.0, (1.0 - wx - wy) / wy)
+    let pr = Xyz.new(rx / ry, 1.0, (1.0 - rx - ry) / ry)
+    let pg = Xyz.new(gx / gy, 1.0, (1.0 - gx - gy) / gy)
+    let pb = Xyz.new(bx / by, 1.0, (1.0 - bx - by) / by)
+    let prim_mat = Mat3.from_columns(pr, pg, pb)
+    let scales = prim_mat.invert().unwrap().mul_vec(white)
+    let native_r = Xyz.new(pr.x * scales.x, pr.y * scales.x, pr.z * scales.x)
+    let native_g = Xyz.new(pg.x * scales.y, pg.y * scales.y, pg.z * scales.y)
+    let native_b = Xyz.new(pb.x * scales.z, pb.y * scales.z, pb.z * scales.z)
+    let adapt = bradford_matrix(white, Xyz.d50())
+    (adapt.mul_vec(native_r), adapt.mul_vec(native_g), adapt.mul_vec(native_b), white)
+}
+
+// --- Binary ICC helpers ---
+
+priv fn read_u16_be(data: [u8], pos: usize): u16 {
+    ((data[pos] as u16) << 8) | (data[pos + 1] as u16)
+}
+
+priv fn read_u32_be(data: [u8], pos: usize): u32 {
+    ((data[pos] as u32) << 24) | ((data[pos + 1] as u32) << 16) | ((data[pos + 2] as u32) << 8) | (data[pos + 3] as u32)
+}
+
+priv fn read_s15fixed16(data: [u8], pos: usize): f64 {
+    let raw = read_u32_be(data, pos) as i32
+    (raw as f64) / 65536.0
+}
+
+priv fn push_u16_be(out: &mut List<u8>, v: u16) {
+    out.push(((v >> 8) & 0xFF) as u8)
+    out.push((v & 0xFF) as u8)
+}
+
+priv fn push_u32_be(out: &mut List<u8>, v: u32) {
+    out.push(((v >> 24) & 0xFF) as u8)
+    out.push(((v >> 16) & 0xFF) as u8)
+    out.push(((v >> 8) & 0xFF) as u8)
+    out.push((v & 0xFF) as u8)
+}
+
+priv fn push_s15fixed16(out: &mut List<u8>, v: f64) {
+    let fixed = (v * 65536.0).round() as i32
+    push_u32_be(out, fixed as u32)
+}
+
+priv fn push_tag4(out: &mut List<u8>, tag: str) {
+    let b = tag.as_bytes()
+    out.push(b[0])
+    out.push(b[1])
+    out.push(b[2])
+    out.push(b[3])
+}
+
+priv fn tag_eq(data: [u8], pos: usize, sig: str): bool {
+    let b = sig.as_bytes()
+    pos + 4 <= data.len()
+        && data[pos] == b[0]
+        && data[pos + 1] == b[1]
+        && data[pos + 2] == b[2]
+        && data[pos + 3] == b[3]
+}
+
+priv fn encode_xyz_tag(v: Xyz): List<u8> {
+    let mut out = List<u8>.with_capacity(20)
+    push_tag4(&mut out, "XYZ ")
+    push_u32_be(&mut out, 0)
+    push_s15fixed16(&mut out, v.x)
+    push_s15fixed16(&mut out, v.y)
+    push_s15fixed16(&mut out, v.z)
+    out
+}
+
+priv fn encode_trc_tag(trc: &ToneCurve): List<u8> {
+    let mut out = List<u8>.new()
+    match *trc {
+        ToneCurve.Identity => {
+            push_tag4(&mut out, "curv")
+            push_u32_be(&mut out, 0)
+            push_u32_be(&mut out, 0)
+        }
+        ToneCurve.Gamma(g) => {
+            push_tag4(&mut out, "curv")
+            push_u32_be(&mut out, 0)
+            push_u32_be(&mut out, 1)
+            push_u16_be(&mut out, (g * 256.0).round() as u16)
+        }
+        ToneCurve.Parametric { func_type, g, a, b, c, d, e, f } => {
+            push_tag4(&mut out, "para")
+            push_u32_be(&mut out, 0)
+            push_u16_be(&mut out, func_type)
+            push_u16_be(&mut out, 0)
+            push_s15fixed16(&mut out, g)
+            if func_type >= 1 {
+                push_s15fixed16(&mut out, a)
+                push_s15fixed16(&mut out, b)
+            }
+            if func_type == 2 {
+                push_s15fixed16(&mut out, c)
+            } else if func_type >= 3 {
+                push_s15fixed16(&mut out, c)
+                push_s15fixed16(&mut out, d)
+            }
+            if func_type >= 4 {
+                push_s15fixed16(&mut out, e)
+                push_s15fixed16(&mut out, f)
+            }
+        }
+        ToneCurve.Lut(entries) => {
+            push_tag4(&mut out, "curv")
+            push_u32_be(&mut out, 0)
+            push_u32_be(&mut out, entries.len() as u32)
+            for v in entries.iter() {
+                push_u16_be(&mut out, v)
+            }
+        }
+    }
+    out
+}
+
+priv fn encode_desc_tag(name: str): List<u8> {
+    let mut out = List<u8>.new()
+    push_tag4(&mut out, "desc")
+    push_u32_be(&mut out, 0)
+    let len = name.len() + 1
+    push_u32_be(&mut out, len as u32)
+    for b in name.as_bytes() {
+        out.push(b)
+    }
+    out.push(0)
+    // Unicode language code (4) + Unicode count (4) + ScriptCode (2) + count (1) + 67 bytes = 78 zero bytes.
+    for _ in 0..78 {
+        out.push(0)
+    }
+    out
+}
+
+/// Serializes an RGB matrix+TRC ICC profile into a valid ICC binary byte stream.
+priv fn serialize_rgb_icc(
+    description: str,
+    white_point: Xyz,
+    r_xyz: Xyz,
+    g_xyz: Xyz,
+    b_xyz: Xyz,
+    r_trc: &ToneCurve,
+    g_trc: &ToneCurve,
+    b_trc: &ToneCurve,
+): List<u8> {
+    let desc_bytes = encode_desc_tag(description)
+    let wtpt_bytes = encode_xyz_tag(white_point)
+    let rxyz_bytes = encode_xyz_tag(r_xyz)
+    let gxyz_bytes = encode_xyz_tag(g_xyz)
+    let bxyz_bytes = encode_xyz_tag(b_xyz)
+    let rtrc_bytes = encode_trc_tag(r_trc)
+    let gtrc_bytes = encode_trc_tag(g_trc)
+    let btrc_bytes = encode_trc_tag(b_trc)
+
+    let tag_sigs = ["desc", "wtpt", "rXYZ", "gXYZ", "bXYZ", "rTRC", "gTRC", "bTRC"]
+    let payloads = List.from([
+        desc_bytes,
+        wtpt_bytes,
+        rxyz_bytes,
+        gxyz_bytes,
+        bxyz_bytes,
+        rtrc_bytes,
+        gtrc_bytes,
+        btrc_bytes,
+    ])
+    let tag_count = payloads.len()
+    let header_and_table: usize = 128 + 4 + tag_count * 12
+
+    let mut offsets = List<usize>.with_capacity(tag_count)
+    let mut cur = header_and_table
+    for p in payloads.iter() {
+        offsets.push(cur)
+        let padded = (p.len() + 3) & (!3 as usize)
+        cur = cur + padded
+    }
+    let total_size = cur
+
+    let mut out = List<u8>.with_capacity(total_size)
+    // 128-byte header
+    push_u32_be(&mut out, total_size as u32) // 0..4: profile size
+    push_tag4(&mut out, "CRRT") // 4..8: CMM type
+    push_u32_be(&mut out, 0x04300000) // 8..12: version 4.3.0
+    push_tag4(&mut out, "mntr") // 12..16: display device class
+    push_tag4(&mut out, "RGB ") // 16..20: data color space
+    push_tag4(&mut out, "XYZ ") // 20..24: PCS
+    for _ in 0..12 {
+        out.push(0) // 24..36: date/time
+    }
+    push_tag4(&mut out, "acsp") // 36..40: profile file signature
+    for _ in 0..28 {
+        out.push(0) // 40..68: platform, flags, manufacturer, model, attributes, intent
+    }
+    let d50 = Xyz.d50()
+    push_s15fixed16(&mut out, d50.x) // 68..72
+    push_s15fixed16(&mut out, d50.y) // 72..76
+    push_s15fixed16(&mut out, d50.z) // 76..80
+    for _ in 0..48 {
+        out.push(0) // 80..128: creator, profile ID, reserved
+    }
+
+    // Tag table
+    push_u32_be(&mut out, tag_count as u32)
+    for i in 0..tag_count {
+        push_tag4(&mut out, tag_sigs[i])
+        push_u32_be(&mut out, offsets[i] as u32)
+        push_u32_be(&mut out, payloads[i].len() as u32)
+    }
+
+    // Tag payloads (4-byte aligned)
+    for p in payloads.iter() {
+        for b in p.iter() {
+            out.push(b)
+        }
+        while out.len() % 4 != 0 {
+            out.push(0)
+        }
+    }
+    out
+}
+
+priv fn parse_xyz_tag(data: [u8], offset: usize, size: usize): Result<Xyz, String> {
+    if size < 20 || offset + 20 > data.len() {
+        return Result.Err("truncated ICC XYZ tag".to_string())
+    }
+    if !tag_eq(data, offset, "XYZ ") {
+        return Result.Err("expected 'XYZ ' tag type".to_string())
+    }
+    Result.Ok(
+        Xyz.new(
+            read_s15fixed16(data, offset + 8),
+            read_s15fixed16(data, offset + 12),
+            read_s15fixed16(data, offset + 16),
+        ),
+    )
+}
+
+priv fn parse_trc_tag(data: [u8], offset: usize, size: usize): Result<ToneCurve, String> {
+    if size < 12 || offset + 12 > data.len() {
+        return Result.Err("truncated ICC TRC tag".to_string())
+    }
+    if tag_eq(data, offset, "curv") {
+        let count = read_u32_be(data, offset + 8) as usize
+        if count == 0 {
+            return Result.Ok(ToneCurve.Identity)
+        }
+        if count == 1 {
+            if size < 14 || offset + 14 > data.len() {
+                return Result.Err("truncated ICC gamma curve tag".to_string())
+            }
+            let raw = read_u16_be(data, offset + 12) as f64
+            return Result.Ok(ToneCurve.Gamma(raw / 256.0))
+        }
+        if count > 65536 || size < 12 + count * 2 || offset + 12 + count * 2 > data.len() {
+            return Result.Err("invalid or truncated ICC LUT curve tag".to_string())
+        }
+        let mut lut = List<u16>.with_capacity(count)
+        for i in 0..count {
+            lut.push(read_u16_be(data, offset + 12 + i * 2))
+        }
+        return Result.Ok(ToneCurve.Lut(lut))
+    }
+    if tag_eq(data, offset, "para") {
+        let func_type = read_u16_be(data, offset + 8)
+        let param_count: usize = if func_type == 0 {
+            1
+        } else if func_type == 1 {
+            3
+        } else if func_type == 2 {
+            4
+        } else if func_type == 3 {
+            5
+        } else if func_type == 4 {
+            7
+        } else {
+            return Result.Err(format("unsupported ICC parametric curve type {}", func_type))
+        }
+        let needed = 12 + param_count * 4
+        if size < needed || offset + needed > data.len() {
+            return Result.Err("truncated ICC parametric curve tag".to_string())
+        }
+        let g = read_s15fixed16(data, offset + 12)
+        let a = if param_count >= 3 { read_s15fixed16(data, offset + 16) } else { 1.0 }
+        let b = if param_count >= 3 { read_s15fixed16(data, offset + 20) } else { 0.0 }
+        let c = if param_count >= 4 { read_s15fixed16(data, offset + 24) } else { 0.0 }
+        let d = if param_count >= 5 { read_s15fixed16(data, offset + 28) } else { 0.0 }
+        let e = if param_count >= 7 { read_s15fixed16(data, offset + 32) } else { 0.0 }
+        let f = if param_count >= 7 { read_s15fixed16(data, offset + 36) } else { 0.0 }
+        return Result.Ok(ToneCurve.Parametric { func_type, g, a, b, c, d, e, f })
+    }
+    Result.Err("unsupported ICC TRC tag type".to_string())
+}
+
+priv fn parse_desc_tag(data: [u8], offset: usize, size: usize): Option<String> {
+    if size < 12 || offset + size > data.len() {
+        return Option.None
+    }
+    if tag_eq(data, offset, "desc") {
+        let ascii_len = read_u32_be(data, offset + 8) as usize
+        if ascii_len == 0 || 12 + ascii_len > size {
+            return Option.None
+        }
+        let mut out = List<u8>.new()
+        for i in 0..ascii_len {
+            let b = data[offset + 12 + i]
+            if b == 0 {
+                break
+            }
+            out.push(b)
+        }
+        return String.from_utf8(out).ok()
+    }
+    if tag_eq(data, offset, "mluc") && size >= 28 {
+        let count = read_u32_be(data, offset + 8) as usize
+        if count == 0 {
+            return Option.None
+        }
+        let str_len = read_u32_be(data, offset + 20) as usize
+        let str_off = read_u32_be(data, offset + 24) as usize
+        if str_off + str_len > size || str_len % 2 != 0 {
+            return Option.None
+        }
+        let mut out = String.new()
+        let mut i: usize = 0
+        while i + 1 < str_len {
+            let code = read_u16_be(data, offset + str_off + i) as u32
+            if code == 0 {
+                break
+            }
+            if code < 128 {
+                if let Option.Some(ch) = code.to_char() {
+                    out.push(ch)
+                }
+            }
+            i = i + 2
+        }
+        if !out.is_empty() {
+            return Option.Some(out)
+        }
+    }
+    Option.None
+}
+
+/// Validated ICC color profile carrying parsed header, primaries/curves, white points, and raw ICC bytes.
+///
+/// ```carrot
+/// use images.IccProfile
+/// let srgb = IccProfile.srgb()
+/// assert_eq(srgb.description(), "sRGB IEC61966-2.1")
+/// assert(IccProfile.from_bytes(srgb.as_bytes()).is_valid())
+/// ```
+struct IccProfile : Clone, Debug {
+    priv desc: String,
+    priv color_space: IccColorSpace,
+    priv pcs_white: Xyz,
+    priv media_white: Xyz,
+    priv r_xyz: Xyz,
+    priv g_xyz: Xyz,
+    priv b_xyz: Xyz,
+    priv r_trc: ToneCurve,
+    priv g_trc: ToneCurve,
+    priv b_trc: ToneCurve,
+    priv raw: List<u8>,
+}
+
+IccProfile : Eq {
+    fn eq(&self, other: &IccProfile): bool {
+        self.color_space == other.color_space
+            && self.pcs_white == other.pcs_white
+            && self.media_white == other.media_white
+            && self.r_xyz == other.r_xyz
+            && self.g_xyz == other.g_xyz
+            && self.b_xyz == other.b_xyz
+            && self.r_trc == other.r_trc
+            && self.g_trc == other.g_trc
+            && self.b_trc == other.b_trc
+    }
+}
+
+IccProfile {
+    /// Parses and validates raw ICC profile bytes, enforcing `MAX_ICC_PROFILE_BYTES` and `'acsp'` header signature.
+    ///
+    /// ```carrot
+    /// use images.{IccProfile, IccStatus}
+    /// let p3 = IccProfile.display_p3()
+    /// let parsed = IccProfile.from_bytes(p3.as_bytes())
+    /// assert(parsed.is_valid())
+    /// assert(match IccProfile.from_bytes("short".as_bytes()) { IccStatus.Invalid(_) => true, _ => false })
+    /// ```
+    fn from_bytes(data: [u8]): IccStatus {
+        if data.len() > MAX_ICC_PROFILE_BYTES {
+            return IccStatus.Invalid(
+                format("ICC profile size {} exceeds {} byte limit", data.len(), MAX_ICC_PROFILE_BYTES),
+            )
+        }
+        if data.len() < 132 {
+            return IccStatus.Invalid("ICC profile shorter than 132-byte header and tag count".to_string())
+        }
+        let declared_size = read_u32_be(data, 0) as usize
+        if declared_size < 132 || declared_size > MAX_ICC_PROFILE_BYTES || declared_size > data.len() {
+            return IccStatus.Invalid(
+                format("invalid ICC profile declared size {} for {} available bytes", declared_size, data.len()),
+            )
+        }
+        if !tag_eq(data, 36, "acsp") {
+            return IccStatus.Invalid("missing ICC 'acsp' header signature".to_string())
+        }
+        let color_space = if tag_eq(data, 16, "RGB ") {
+            IccColorSpace.Rgb
+        } else if tag_eq(data, 16, "GRAY") {
+            IccColorSpace.Gray
+        } else {
+            return IccStatus.Unsupported(
+                "unsupported ICC data color space (only RGB and GRAY are supported)".to_string(),
+            )
+        }
+        if !tag_eq(data, 20, "XYZ ") {
+            return IccStatus.Unsupported("unsupported ICC PCS (only 'XYZ ' PCS is supported)".to_string())
+        }
+        let pcs_white = Xyz.new(read_s15fixed16(data, 68), read_s15fixed16(data, 72), read_s15fixed16(data, 76))
+        if pcs_white.y <= 0.0 {
+            return IccStatus.Invalid("ICC header PCS illuminant has non-positive Y".to_string())
+        }
+        let tag_count = read_u32_be(data, 128)
+        if tag_count > MAX_ICC_TAGS {
+            return IccStatus.Invalid(format("ICC tag count {} exceeds limit {}", tag_count, MAX_ICC_TAGS))
+        }
+        let table_end = 132 + (tag_count as usize) * 12
+        if table_end > declared_size {
+            return IccStatus.Invalid("ICC tag table extends past profile size".to_string())
+        }
+
+        let mut desc = String.new()
+        let mut media_white: Option<Xyz> = Option.None
+        let mut r_xyz: Option<Xyz> = Option.None
+        let mut g_xyz: Option<Xyz> = Option.None
+        let mut b_xyz: Option<Xyz> = Option.None
+        let mut r_trc: Option<ToneCurve> = Option.None
+        let mut g_trc: Option<ToneCurve> = Option.None
+        let mut b_trc: Option<ToneCurve> = Option.None
+        let mut k_trc: Option<ToneCurve> = Option.None
+
+        let mut i: usize = 0
+        while i < (tag_count as usize) {
+            let entry = 132 + i * 12
+            let offset = read_u32_be(data, entry + 4) as usize
+            let size = read_u32_be(data, entry + 8) as usize
+            if offset > declared_size || size > declared_size - offset {
+                return IccStatus.Invalid("ICC tag entry points outside profile bounds".to_string())
+            }
+            if tag_eq(data, entry, "desc") {
+                if let Option.Some(text) = parse_desc_tag(data, offset, size) {
+                    desc = text
+                }
+            } else if tag_eq(data, entry, "wtpt") {
+                match parse_xyz_tag(data, offset, size) {
+                    Result.Ok(v) => media_white = Option.Some(v),
+                    Result.Err(msg) => return IccStatus.Invalid(msg),
+                }
+            } else if tag_eq(data, entry, "rXYZ") {
+                match parse_xyz_tag(data, offset, size) {
+                    Result.Ok(v) => r_xyz = Option.Some(v),
+                    Result.Err(msg) => return IccStatus.Invalid(msg),
+                }
+            } else if tag_eq(data, entry, "gXYZ") {
+                match parse_xyz_tag(data, offset, size) {
+                    Result.Ok(v) => g_xyz = Option.Some(v),
+                    Result.Err(msg) => return IccStatus.Invalid(msg),
+                }
+            } else if tag_eq(data, entry, "bXYZ") {
+                match parse_xyz_tag(data, offset, size) {
+                    Result.Ok(v) => b_xyz = Option.Some(v),
+                    Result.Err(msg) => return IccStatus.Invalid(msg),
+                }
+            } else if tag_eq(data, entry, "rTRC") {
+                match parse_trc_tag(data, offset, size) {
+                    Result.Ok(v) => r_trc = Option.Some(v),
+                    Result.Err(msg) => return IccStatus.Invalid(msg),
+                }
+            } else if tag_eq(data, entry, "gTRC") {
+                match parse_trc_tag(data, offset, size) {
+                    Result.Ok(v) => g_trc = Option.Some(v),
+                    Result.Err(msg) => return IccStatus.Invalid(msg),
+                }
+            } else if tag_eq(data, entry, "bTRC") {
+                match parse_trc_tag(data, offset, size) {
+                    Result.Ok(v) => b_trc = Option.Some(v),
+                    Result.Err(msg) => return IccStatus.Invalid(msg),
+                }
+            } else if tag_eq(data, entry, "kTRC") {
+                match parse_trc_tag(data, offset, size) {
+                    Result.Ok(v) => k_trc = Option.Some(v),
+                    Result.Err(msg) => return IccStatus.Invalid(msg),
+                }
+            }
+            i = i + 1
+        }
+
+        let wtpt = media_white orelse pcs_white
+        let raw = data[0..declared_size].to_list()
+
+        if color_space == IccColorSpace.Gray {
+            let kt = match k_trc {
+                Option.Some(c) => c,
+                Option.None => return IccStatus.Unsupported("GRAY ICC profile missing kTRC tag".to_string()),
+            }
+            return IccStatus.Valid(IccProfile {
+                desc,
+                color_space,
+                pcs_white,
+                media_white: wtpt,
+                r_xyz: pcs_white,
+                g_xyz: pcs_white,
+                b_xyz: pcs_white,
+                r_trc: kt.clone(),
+                g_trc: kt.clone(),
+                b_trc: kt,
+                raw,
+            })
+        }
+
+        let (rx, gx, bx) = match (r_xyz, g_xyz, b_xyz) {
+            (Option.Some(r), Option.Some(g), Option.Some(b)) => (r, g, b),
+            _ => return IccStatus.Unsupported(
+                "RGB ICC profile missing rXYZ/gXYZ/bXYZ matrix tags (LUT-only profiles require Little CMS)".to_string(),
+            ),
+        }
+        let (rt, gt, bt) = match (r_trc, g_trc, b_trc) {
+            (Option.Some(r), Option.Some(g), Option.Some(b)) => (r, g, b),
+            _ => return IccStatus.Unsupported("RGB ICC profile missing rTRC/gTRC/bTRC tags".to_string()),
+        }
+        let check_mat = Mat3.from_columns(rx, gx, bx)
+        if check_mat.invert().is_none() {
+            return IccStatus.Invalid("ICC RGB primary matrix is singular".to_string())
+        }
+        IccStatus.Valid(IccProfile {
+            desc,
+            color_space,
+            pcs_white,
+            media_white: wtpt,
+            r_xyz: rx,
+            g_xyz: gx,
+            b_xyz: bx,
+            r_trc: rt,
+            g_trc: gt,
+            b_trc: bt,
+            raw,
+        })
+    }
+
+    priv fn build_rgb(
+        name: str,
+        rx: f64,
+        ry: f64,
+        gx: f64,
+        gy: f64,
+        bx: f64,
+        by: f64,
+        wx: f64,
+        wy: f64,
+        trc: ToneCurve,
+    ): IccProfile {
+        let (r_xyz, g_xyz, b_xyz, media_white) = rgb_primaries_to_d50_columns(rx, ry, gx, gy, bx, by, wx, wy)
+        let raw = serialize_rgb_icc(name, media_white, r_xyz, g_xyz, b_xyz, &trc, &trc, &trc)
+        IccProfile {
+            desc: name.to_string(),
+            color_space: IccColorSpace.Rgb,
+            pcs_white: Xyz.d50(),
+            media_white,
+            r_xyz,
+            g_xyz,
+            b_xyz,
+            r_trc: trc.clone(),
+            g_trc: trc.clone(),
+            b_trc: trc,
+            raw,
+        }
+    }
+
+    /// Built-in sRGB IEC61966-2.1 profile (D65 adapted to D50 PCS, sRGB parametric TRC).
+    ///
+    /// ```carrot
+    /// use images.IccProfile
+    /// let p = IccProfile.srgb()
+    /// assert_eq(p.color_space(), images.IccColorSpace.Rgb)
+    /// ```
+    fn srgb(): IccProfile {
+        let trc = ToneCurve.Parametric {
+            func_type: 3,
+            g: 2.4,
+            a: 1.0 / 1.055,
+            b: 0.055 / 1.055,
+            c: 1.0 / 12.92,
+            d: 0.04045,
+            e: 0.0,
+            f: 0.0,
+        }
+        IccProfile.build_rgb("sRGB IEC61966-2.1", 0.64, 0.33, 0.30, 0.60, 0.15, 0.06, 0.3127, 0.3290, trc)
+    }
+
+    /// Built-in Linear sRGB profile (sRGB primaries, identity gamma 1.0 TRC).
+    ///
+    /// ```carrot
+    /// use images.IccProfile
+    /// let p = IccProfile.linear_srgb()
+    /// assert_eq(p.description(), "Linear sRGB")
+    /// ```
+    fn linear_srgb(): IccProfile {
+        IccProfile.build_rgb("Linear sRGB", 0.64, 0.33, 0.30, 0.60, 0.15, 0.06, 0.3127, 0.3290, ToneCurve.Identity)
+    }
+
+    /// Built-in Display P3 profile (SMPTE RP 431-2 wide-gamut primaries, D65, sRGB TRC).
+    ///
+    /// ```carrot
+    /// use images.IccProfile
+    /// let p = IccProfile.display_p3()
+    /// assert_eq(p.description(), "Display P3")
+    /// ```
+    fn display_p3(): IccProfile {
+        let trc = ToneCurve.Parametric {
+            func_type: 3,
+            g: 2.4,
+            a: 1.0 / 1.055,
+            b: 0.055 / 1.055,
+            c: 1.0 / 12.92,
+            d: 0.04045,
+            e: 0.0,
+            f: 0.0,
+        }
+        IccProfile.build_rgb("Display P3", 0.680, 0.320, 0.265, 0.690, 0.150, 0.060, 0.3127, 0.3290, trc)
+    }
+
+    /// Built-in Adobe RGB (1998) profile (Adobe primaries, D65, pure gamma 563/256).
+    ///
+    /// ```carrot
+    /// use images.IccProfile
+    /// let p = IccProfile.adobe_rgb()
+    /// assert_eq(p.description(), "Adobe RGB (1998)")
+    /// ```
+    fn adobe_rgb(): IccProfile {
+        IccProfile.build_rgb(
+            "Adobe RGB (1998)",
+            0.6400,
+            0.3300,
+            0.2100,
+            0.7100,
+            0.1500,
+            0.0600,
+            0.3127,
+            0.3290,
+            ToneCurve.Gamma(563.0 / 256.0),
+        )
+    }
+
+    /// Profile description string (`desc` or `mluc` tag), or empty if absent.
+    ///
+    /// ```carrot
+    /// use images.IccProfile
+    /// assert_eq(IccProfile.display_p3().description(), "Display P3")
+    /// ```
+    fn description(&self): str {
+        self.desc.as_str()
+    }
+
+    /// Data color space of this profile.
+    ///
+    /// ```carrot
+    /// use images.{IccColorSpace, IccProfile}
+    /// assert_eq(IccProfile.srgb().color_space(), IccColorSpace.Rgb)
+    /// ```
+    fn color_space(&self): IccColorSpace {
+        self.color_space
+    }
+
+    /// Media white point (`wtpt` tag) in CIE XYZ.
+    ///
+    /// ```carrot
+    /// use images.IccProfile
+    /// assert((IccProfile.srgb().media_white().y - 1.0).abs() < 0.001)
+    /// ```
+    fn media_white(&self): Xyz {
+        self.media_white
+    }
+
+    /// PCS illuminant declared in the ICC header (normally D50).
+    ///
+    /// ```carrot
+    /// use images.IccProfile
+    /// assert((IccProfile.srgb().pcs_white().x - 0.9642).abs() < 0.001)
+    /// ```
+    fn pcs_white(&self): Xyz {
+        self.pcs_white
+    }
+
+    /// Raw validated ICC profile bytes (suitable for embedding into PNG, JPEG, or TIFF).
+    ///
+    /// ```carrot
+    /// use images.IccProfile
+    /// assert(IccProfile.srgb().as_bytes().len() >= 132)
+    /// ```
+    fn as_bytes(&self): [u8] {
+        self.raw.as_slice()
+    }
+
+    /// Returns an owned copy of the raw ICC profile bytes.
+    ///
+    /// ```carrot
+    /// use images.IccProfile
+    /// assert(IccProfile.adobe_rgb().to_bytes().len() >= 132)
+    /// ```
+    fn to_bytes(&self): List<u8> {
+        self.raw.clone()
+    }
+
+    priv fn rgb_to_pcs_matrix(&self): Mat3 {
+        Mat3.from_columns(self.r_xyz, self.g_xyz, self.b_xyz)
+    }
+}
+
+// --- Optional Little CMS (lcms2) runtime-loaded provider ---
+
+priv const LCMS_TYPE_GRAY_8: u32 = 196617
+priv const LCMS_TYPE_RGB_8: u32 = 262169
+priv const LCMS_TYPE_RGBA_8: u32 = 262297
+priv const LCMS_INTENT_RELATIVE_COLORIMETRIC: u32 = 1
+
+priv fn open_lcms2(): Result<Library, LibraryError> {
+    if os == Os.MacOs {
+        let brew = if arch == Arch.Aarch64 {
+            "/opt/homebrew/lib/liblcms2.2.dylib"
+        } else {
+            "/usr/local/lib/liblcms2.2.dylib"
+        }
+        match Library.open(brew) {
+            Result.Ok(lib) => Result.Ok(lib),
+            Result.Err(_) => Library.open_system("liblcms2.2.dylib"),
+        }
+    } else if os == Os.Windows {
+        match Library.open_system("lcms2.dll") {
+            Result.Ok(lib) => Result.Ok(lib),
+            Result.Err(_) => Library.open_system("liblcms2-2.dll"),
+        }
+    } else {
+        Library.open_system("liblcms2.so.2")
+    }
+}
+
+/// Reports whether the optional Little CMS (`liblcms2`) shared library can be loaded on this host.
+///
+/// ```carrot
+/// use images.littlecms_available
+/// let _avail: bool = littlecms_available()
+/// ```
+fn littlecms_available(): bool {
+    open_lcms2().is_ok()
+}
+
+priv fn convert_via_littlecms(img: &Image, src: &IccProfile, dst: &IccProfile): Result<Image, ImageError> {
+    let lib = match open_lcms2() {
+        Result.Ok(l) => l,
+        Result.Err(_) => return Result.Err(
+            ImageError.Unsupported(
+                "Little CMS (liblcms2) is not installed on this host; use ColorProvider.BuiltIn or install lcms2".to_string(),
+            ),
+        ),
+    }
+    unsafe {
+        let open_mem = lib
+            .symbol("cmsOpenProfileFromMem")
+            .map_err(|e| ImageError.Unsupported(format("lcms2 symbol error: {}", e)))? as c fn(
+            CPtr<u8>,
+            u32,
+        ): CPtr<CVoid>
+        let create_xform = lib
+            .symbol("cmsCreateTransform")
+            .map_err(|e| ImageError.Unsupported(format("lcms2 symbol error: {}", e)))? as c fn(
+            CPtr<CVoid>,
+            u32,
+            CPtr<CVoid>,
+            u32,
+            u32,
+            u32,
+        ): CPtr<CVoid>
+        let do_xform = lib
+            .symbol("cmsDoTransform")
+            .map_err(|e| ImageError.Unsupported(format("lcms2 symbol error: {}", e)))? as c fn(
+            CPtr<CVoid>,
+            CPtr<u8>,
+            CPtr<u8>,
+            u32,
+        )
+        let del_xform = lib
+            .symbol("cmsDeleteTransform")
+            .map_err(|e| ImageError.Unsupported(format("lcms2 symbol error: {}", e)))? as c fn(CPtr<CVoid>)
+        let close_prof = lib
+            .symbol("cmsCloseProfile")
+            .map_err(|e| ImageError.Unsupported(format("lcms2 symbol error: {}", e)))? as c fn(CPtr<CVoid>): i32
+
+        let src_h = open_mem((&src.raw[0]) as CPtr<u8>, src.raw.len() as u32)
+        if src_h.is_null() {
+            return Result.Err(ImageError.InvalidData("lcms2 rejected source ICC profile".to_string()))
+        }
+        let dst_h = open_mem((&dst.raw[0]) as CPtr<u8>, dst.raw.len() as u32)
+        if dst_h.is_null() {
+            let _ = close_prof(src_h)
+            return Result.Err(ImageError.InvalidData("lcms2 rejected destination ICC profile".to_string()))
+        }
+
+        let fmt: u32 = match img.color_type {
+            ColorType.Gray8 => LCMS_TYPE_GRAY_8,
+            ColorType.Rgb8 => LCMS_TYPE_RGB_8,
+            ColorType.Rgba8 => LCMS_TYPE_RGBA_8,
+            ColorType.GrayAlpha8 => LCMS_TYPE_GRAY_8,
+        }
+
+        let xform = create_xform(src_h, fmt, dst_h, fmt, LCMS_INTENT_RELATIVE_COLORIMETRIC, 0)
+        if xform.is_null() {
+            let _ = close_prof(dst_h)
+            let _ = close_prof(src_h)
+            return Result.Err(ImageError.Unsupported("lcms2 could not create color transform".to_string()))
+        }
+
+        let pixels = (img.width as usize) * (img.height as usize)
+        let mut out_data = img.data.clone()
+        if img.color_type == ColorType.GrayAlpha8 {
+            let mut gray_in = List<u8>.with_capacity(pixels)
+            let mut gray_out = List<u8>.with_capacity(pixels)
+            for p in 0..pixels {
+                gray_in.push(img.data[p * 2])
+                gray_out.push(0)
+            }
+            do_xform(xform, (&gray_in[0]) as CPtr<u8>, (&mut gray_out[0]) as CPtr<u8>, pixels as u32)
+            for p in 0..pixels {
+                out_data[p * 2] = gray_out[p]
+                out_data[p * 2 + 1] = img.data[p * 2 + 1]
+            }
+        } else {
+            do_xform(xform, (&img.data[0]) as CPtr<u8>, (&mut out_data[0]) as CPtr<u8>, pixels as u32)
+            // Guarantee verbatim alpha preservation regardless of lcms2 flags.
+            if img.color_type == ColorType.Rgba8 {
+                for p in 0..pixels {
+                    out_data[p * 4 + 3] = img.data[p * 4 + 3]
+                }
+            }
+        }
+
+        del_xform(xform)
+        let _ = close_prof(dst_h)
+        let _ = close_prof(src_h)
+        Result.Ok(Image { width: img.width, height: img.height, color_type: img.color_type, data: out_data })
+    }
+}
+
+/// Converts `img` from explicit source profile `src` to destination profile `dst` using `provider`,
+/// preserving the image's `ColorType` and any alpha channel byte verbatim.
+///
+/// ```carrot
+/// use images.{ColorProvider, IccProfile, Image, Rgba, convert_icc}
+/// let img = Image.filled(2, 2, Rgba.new(128, 128, 128, 128)).unwrap()
+/// let linear = convert_icc(&img, &IccProfile.srgb(), &IccProfile.linear_srgb(), ColorProvider.BuiltIn).unwrap()
+/// let px = linear.get_pixel(0, 0).unwrap()
+/// assert_eq(px.a, 128)
+/// assert(px.r >= 54 && px.r <= 56)
+/// ```
+fn convert_icc(
+    img: &Image,
+    src: &IccProfile,
+    dst: &IccProfile,
+    provider: ColorProvider = ColorProvider.BuiltIn,
+): Result<Image, ImageError> {
+    if provider == ColorProvider.LittleCms {
+        return convert_via_littlecms(img, src, dst)
+    }
+
+    let is_gray_img = img.color_type == ColorType.Gray8 || img.color_type == ColorType.GrayAlpha8
+    if is_gray_img {
+        if src.color_space != IccColorSpace.Gray || dst.color_space != IccColorSpace.Gray {
+            return Result.Err(
+                ImageError.InvalidParameter(
+                    "grayscale image conversion requires GRAY source and destination profiles".to_string(),
+                ),
+            )
+        }
+        let pixels = (img.width as usize) * (img.height as usize)
+        let bpp = img.color_type.bytes_per_pixel()
+        let mut out = List<u8>.with_capacity(pixels * bpp)
+        for p in 0..pixels {
+            let v = (img.data[p * bpp] as f64) / 255.0
+            let lin = src.r_trc.eval(v)
+            let enc = dst.r_trc.invert(lin)
+            out.push(clamp_u8(enc * 255.0))
+            if bpp == 2 {
+                out.push(img.data[p * bpp + 1])
+            }
+        }
+        return Result.Ok(Image { width: img.width, height: img.height, color_type: img.color_type, data: out })
+    }
+
+    if src.color_space != IccColorSpace.Rgb || dst.color_space != IccColorSpace.Rgb {
+        return Result.Err(
+            ImageError.InvalidParameter(
+                "RGB/RGBA image conversion requires RGB source and destination profiles".to_string(),
+            ),
+        )
+    }
+
+    let src_to_pcs = src.rgb_to_pcs_matrix()
+    let adapt = bradford_matrix(src.pcs_white, dst.pcs_white)
+    let pcs_to_dst = match dst.rgb_to_pcs_matrix().invert() {
+        Option.Some(inv) => inv,
+        Option.None => return Result.Err(
+            ImageError.InvalidData("destination ICC primary matrix is singular".to_string()),
+        ),
+    }
+    let combined = pcs_to_dst.mul_mat(&adapt).mul_mat(&src_to_pcs)
+
+    let pixels = (img.width as usize) * (img.height as usize)
+    let has_alpha = img.color_type == ColorType.Rgba8
+    let bpp: usize = if has_alpha { 4 } else { 3 }
+    let mut out = List<u8>.with_capacity(pixels * bpp)
+
+    for p in 0..pixels {
+        let base = p * bpp
+        let lr = src.r_trc.eval((img.data[base] as f64) / 255.0)
+        let lg = src.g_trc.eval((img.data[base + 1] as f64) / 255.0)
+        let lb = src.b_trc.eval((img.data[base + 2] as f64) / 255.0)
+        let dst_lin = combined.mul_vec(Xyz.new(lr, lg, lb))
+        let dr = clamp_u8(dst.r_trc.invert(dst_lin.x) * 255.0)
+        let dg = clamp_u8(dst.g_trc.invert(dst_lin.y) * 255.0)
+        let db = clamp_u8(dst.b_trc.invert(dst_lin.z) * 255.0)
+        out.push(dr)
+        out.push(dg)
+        out.push(db)
+        if has_alpha {
+            // Alpha is always preserved verbatim.
+            out.push(img.data[base + 3])
+        }
+    }
+
+    Result.Ok(Image { width: img.width, height: img.height, color_type: img.color_type, data: out })
+}
+
+priv fn bytes_to_icc_status(res: Result<Option<List<u8>>, ImageError>): IccStatus {
+    match res {
+        Result.Ok(Option.None) => IccStatus.Missing,
+        Result.Ok(Option.Some(bytes)) => IccProfile.from_bytes(bytes.as_slice()),
+        Result.Err(err) => IccStatus.Invalid(err.to_string()),
+    }
+}
+
+/// Extracts and validates an embedded ICC profile from PNG bytes (`iCCP` chunk) under `MAX_ICC_PROFILE_BYTES`.
+///
+/// ```carrot
+/// use images.{IccProfile, Image, Rgba, encode_png_with_icc, extract_icc_png}
+/// let img = Image.filled(2, 2, Rgba.white()).unwrap()
+/// let png = encode_png_with_icc(&img, "sRGB", IccProfile.srgb().as_bytes()).unwrap()
+/// assert(extract_icc_png(png.as_slice()).is_valid())
+/// ```
+fn extract_icc_png(data: [u8]): IccStatus {
+    bytes_to_icc_status(extract_png_icc_bytes(data, MAX_ICC_PROFILE_BYTES))
+}
+
+/// Extracts and validates an embedded ICC profile from JPEG bytes (`APP2` `ICC_PROFILE\0` segments) under
+/// `MAX_ICC_PROFILE_BYTES`.
+///
+/// ```carrot
+/// use images.{IccProfile, Image, Rgba, encode_jpeg_with_icc, extract_icc_jpeg}
+/// let img = Image.filled(4, 4, Rgba.white()).unwrap()
+/// let jpg = encode_jpeg_with_icc(&img, 85, IccProfile.display_p3().as_bytes()).unwrap()
+/// assert(extract_icc_jpeg(jpg.as_slice()).is_valid())
+/// ```
+fn extract_icc_jpeg(data: [u8]): IccStatus {
+    bytes_to_icc_status(extract_jpeg_icc_bytes(data, MAX_ICC_PROFILE_BYTES))
+}
+
+/// Extracts and validates an embedded ICC profile from TIFF bytes (tag `34675` `InterColorProfile`) under
+/// `MAX_ICC_PROFILE_BYTES`.
+///
+/// ```carrot
+/// use images.{IccProfile, Image, Rgba, encode_tiff_with_icc, extract_icc_tiff}
+/// let img = Image.filled(2, 2, Rgba.white()).unwrap()
+/// let tiff = encode_tiff_with_icc(&img, IccProfile.adobe_rgb().as_bytes()).unwrap()
+/// assert(extract_icc_tiff(tiff.as_slice()).is_valid())
+/// ```
+fn extract_icc_tiff(data: [u8]): IccStatus {
+    bytes_to_icc_status(extract_tiff_icc_bytes(data, MAX_ICC_PROFILE_BYTES))
+}
+
+/// Auto-detects PNG, JPEG, or TIFF container magic bytes and extracts any embedded ICC profile under
+/// `MAX_ICC_PROFILE_BYTES`. Returns `IccStatus.Missing` for formats without ICC support or when no profile is embedded.
+///
+/// ```carrot
+/// use images.{IccProfile, Image, Rgba, encode_png_with_icc, extract_icc}
+/// let img = Image.filled(2, 2, Rgba.white()).unwrap()
+/// let png = encode_png_with_icc(&img, "Display P3", IccProfile.display_p3().as_bytes()).unwrap()
+/// assert_eq(extract_icc(png.as_slice()).profile().unwrap().description(), "Display P3")
+/// ```
+fn extract_icc(data: [u8]): IccStatus {
+    if data.len() >= 8
+        && data[0] == 137
+        && data[1] == 80
+        && data[2] == 78
+        && data[3] == 71
+        && data[4] == 13
+        && data[5] == 10
+        && data[6] == 26
+        && data[7] == 10 {
+        return extract_icc_png(data)
+    }
+    if data.len() >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF {
+        return extract_icc_jpeg(data)
+    }
+    if data.len() >= 4
+        && (
+            (data[0] == 73 && data[1] == 73 && data[2] == 42 && data[3] == 0)
+                || (data[0] == 77 && data[1] == 77 && data[2] == 0 && data[3] == 42)
+        ) {
+        return extract_icc_tiff(data)
+    }
+    IccStatus.Missing
+}
+
+// Tests (issue #1881).
+
+priv fn abs_diff_u8(a: u8, b: u8): u8 {
+    if a >= b {
+        a - b
+    } else {
+        b - a
+    }
+}
+
+test "bounded ICC extraction works for PNG iCCP, JPEG single/multi-chunk APP2, and TIFF tag 34675" {
+    let img = Image.filled(4, 4, Rgba.new(120, 80, 200, 128))?
+    let p3 = IccProfile.display_p3()
+    let adobe = IccProfile.adobe_rgb()
+    let srgb = IccProfile.srgb()
+
+    // PNG without ICC -> Missing; PNG with iCCP -> Valid
+    let plain_png = encode_png(&img)?
+    assert_eq(extract_icc(plain_png.as_slice()), IccStatus.Missing)?
+    let icc_png = encode_png_with_icc(&img, "Display P3", p3.as_bytes())?
+    match extract_icc(icc_png.as_slice()) {
+        IccStatus.Valid(parsed) => {
+            assert_eq(parsed.description(), "Display P3")?
+            assert_eq(parsed.as_bytes().to_list(), p3.as_bytes().to_list())?
+        }
+        other => panic("expected Valid PNG ICC, got {other:?}"),
+    }
+
+    // JPEG single-chunk APP2 and multi-chunk APP2 (split at 100 bytes/segment)
+    let plain_jpg = encode_jpeg(&img, 90)?
+    assert_eq(extract_icc(plain_jpg.as_slice()), IccStatus.Missing)?
+    let single_jpg = encode_jpeg_with_icc(&img, 90, srgb.as_bytes(), 65519)?
+    match extract_icc(single_jpg.as_slice()) {
+        IccStatus.Valid(parsed) => assert_eq(parsed.as_bytes().to_list(), srgb.as_bytes().to_list())?,
+        other => panic("expected Valid single-chunk JPEG ICC, got {other:?}"),
+    }
+    let multi_jpg = encode_jpeg_with_icc(&img, 90, p3.as_bytes(), 96)?
+    match extract_icc(multi_jpg.as_slice()) {
+        IccStatus.Valid(parsed) => assert_eq(parsed.as_bytes().to_list(), p3.as_bytes().to_list())?,
+        other => panic("expected Valid multi-chunk JPEG ICC, got {other:?}"),
+    }
+
+    // TIFF tag 34675
+    let plain_tiff = encode_tiff(&img)?
+    assert_eq(extract_icc(plain_tiff.as_slice()), IccStatus.Missing)?
+    let icc_tiff = encode_tiff_with_icc(&img, adobe.as_bytes())?
+    match extract_icc(icc_tiff.as_slice()) {
+        IccStatus.Valid(parsed) => {
+            assert_eq(parsed.description(), "Adobe RGB (1998)")?
+            assert_eq(parsed.as_bytes().to_list(), adobe.as_bytes().to_list())?
+        }
+        other => panic("expected Valid TIFF ICC, got {other:?}"),
+    }
+}
+
+test "oversized and corrupt ICC profiles are rejected cleanly as Invalid" {
+    // Oversized raw profile (> 4 MiB)
+    let mut big = List<u8>.with_capacity(MAX_ICC_PROFILE_BYTES + 16)
+    for _ in 0..(MAX_ICC_PROFILE_BYTES + 16) {
+        big.push(0)
+    }
+    assert(
+        match IccProfile.from_bytes(big.as_slice()) {
+            IccStatus.Invalid(_) => true,
+            _ => false,
+        },
+    )?
+
+    // Corrupt signature in PNG iCCP
+    let img = Image.filled(2, 2, Rgba.white())?
+    let mut bad_bytes = IccProfile.srgb().to_bytes()
+    bad_bytes[36] = 0 // break 'acsp' magic
+    let bad_png = encode_png_with_icc(&img, "corrupt", bad_bytes.as_slice())?
+    assert(
+        match extract_icc(bad_png.as_slice()) {
+            IccStatus.Invalid(_) => true,
+            _ => false,
+        },
+    )?
+
+    // Corrupt JPEG APP2 missing chunk 2/2
+    let mut bad_jpg = encode_jpeg_with_icc(&img, 85, IccProfile.srgb().as_bytes(), 120)?
+    // Corrupt the total count byte of the first APP2 segment so reassembly fails cleanly
+    // Layout: SOI(2) + 0xFF 0xE2 (2) + len(2) + "ICC_PROFILE\0"(12) + seq(1) + total(1) => index 19
+    bad_jpg[19] = 99
+    assert(
+        match extract_icc(bad_jpg.as_slice()) {
+            IccStatus.Invalid(_) => true,
+            _ => false,
+        },
+    )?
+
+    // Corrupt TIFF tag 34675 pointing out of bounds
+    let mut bad_tiff = encode_tiff_with_icc(&img, IccProfile.srgb().as_bytes())?
+    let truncated = bad_tiff[0..bad_tiff.len() - 40]
+    assert(
+        match extract_icc(truncated) {
+            IccStatus.Invalid(_) => true,
+            _ => false,
+        },
+    )?
+}
+
+test "explicit sRGB, Display-P3, Linear-sRGB, and AdobeRGB conversions match CIE XYZ references and preserve alpha" {
+    let srgb = IccProfile.srgb()
+    let lin = IccProfile.linear_srgb()
+    let p3 = IccProfile.display_p3()
+    let adobe = IccProfile.adobe_rgb()
+
+    // Test fixture with 4 pixels carrying distinct non-opaque alpha values (128, 64, 200, 0).
+    let mut img = Image.new(4, 1, ColorType.Rgba8)?
+    img.set_pixel(0, 0, Rgba.new(255, 0, 0, 128)) // pure sRGB red
+    img.set_pixel(1, 0, Rgba.new(0, 255, 0, 64)) // pure sRGB green
+    img.set_pixel(2, 0, Rgba.new(128, 128, 128, 200)) // mid-gray
+    img.set_pixel(3, 0, Rgba.new(0, 0, 255, 0)) // pure sRGB blue with alpha=0
+
+    // 1. sRGB -> Linear sRGB -> sRGB
+    // Reference: sRGB 128/255 -> linear ((128/255 + 0.055)/1.055)^2.4 = 0.2158605 -> 55/255
+    let to_lin = convert_icc(&img, &srgb, &lin, ColorProvider.BuiltIn)?
+    let lin_gray = to_lin.get_pixel(2, 0).unwrap()
+    assert(abs_diff_u8(lin_gray.r, 55) <= 1)?
+    assert(abs_diff_u8(lin_gray.g, 55) <= 1)?
+    assert(abs_diff_u8(lin_gray.b, 55) <= 1)?
+    assert_eq(lin_gray.a, 200)?
+    assert_eq(to_lin.get_pixel(0, 0).unwrap().a, 128)?
+    assert_eq(to_lin.get_pixel(1, 0).unwrap().a, 64)?
+    assert_eq(to_lin.get_pixel(3, 0).unwrap().a, 0)?
+
+    let back_from_lin = convert_icc(&to_lin, &lin, &srgb, ColorProvider.BuiltIn)?
+    for x in 0..4 {
+        let orig = img.get_pixel(x as u32, 0).unwrap()
+        let rt = back_from_lin.get_pixel(x as u32, 0).unwrap()
+        assert(abs_diff_u8(orig.r, rt.r) <= 1)?
+        assert(abs_diff_u8(orig.g, rt.g) <= 1)?
+        assert(abs_diff_u8(orig.b, rt.b) <= 1)?
+        assert_eq(orig.a, rt.a)?
+    }
+
+    // 2. sRGB -> Display P3 -> sRGB
+    // Reference CIE XYZ D65->D50 exact value for sRGB (255, 0, 0) in Display P3 is approx (234, 51, 35)
+    let to_p3 = convert_icc(&img, &srgb, &p3, ColorProvider.BuiltIn)?
+    let p3_red = to_p3.get_pixel(0, 0).unwrap()
+    assert(abs_diff_u8(p3_red.r, 234) <= 1)?
+    assert(abs_diff_u8(p3_red.g, 51) <= 1)?
+    assert(abs_diff_u8(p3_red.b, 35) <= 1)?
+    assert_eq(p3_red.a, 128)?
+
+    let back_from_p3 = convert_icc(&to_p3, &p3, &srgb, ColorProvider.BuiltIn)?
+    for x in 0..4 {
+        let orig = img.get_pixel(x as u32, 0).unwrap()
+        let rt = back_from_p3.get_pixel(x as u32, 0).unwrap()
+        // 8-bit quantization across a wide-gamut round-trip can differ by up to 3/255.
+        assert(abs_diff_u8(orig.r, rt.r) <= 3)?
+        assert(abs_diff_u8(orig.g, rt.g) <= 3)?
+        assert(abs_diff_u8(orig.b, rt.b) <= 3)?
+        assert_eq(orig.a, rt.a)?
+    }
+
+    // 3. sRGB -> Adobe RGB (1998) -> sRGB
+    // Reference CIE XYZ exact value for sRGB (0, 255, 0) in Adobe RGB is (144, 255, 60)
+    let to_adobe = convert_icc(&img, &srgb, &adobe, ColorProvider.BuiltIn)?
+    let adobe_green = to_adobe.get_pixel(1, 0).unwrap()
+    assert(abs_diff_u8(adobe_green.r, 144) <= 1)?
+    assert(abs_diff_u8(adobe_green.g, 255) <= 1)?
+    assert(abs_diff_u8(adobe_green.b, 60) <= 1)?
+    assert_eq(adobe_green.a, 64)?
+
+    let back_from_adobe = convert_icc(&to_adobe, &adobe, &srgb, ColorProvider.BuiltIn)?
+    for x in 0..4 {
+        let orig = img.get_pixel(x as u32, 0).unwrap()
+        let rt = back_from_adobe.get_pixel(x as u32, 0).unwrap()
+        assert(abs_diff_u8(orig.r, rt.r) <= 3)?
+        assert(abs_diff_u8(orig.g, rt.g) <= 3)?
+        assert(abs_diff_u8(orig.b, rt.b) <= 3)?
+        assert_eq(orig.a, rt.a)?
+    }
+}
+
+test "LittleCms provider either runs through liblcms2 or returns explicit Unsupported error" {
+    let img = Image.filled(2, 2, Rgba.new(255, 0, 0, 128))?
+    let res = convert_icc(&img, &IccProfile.srgb(), &IccProfile.display_p3(), ColorProvider.LittleCms)
+    if littlecms_available() {
+        let out = res?
+        assert_eq(out.get_pixel(0, 0).unwrap().a, 128)?
+    } else {
+        assert(
+            match res {
+                Result.Err(ImageError.Unsupported(_)) => true,
+                _ => false,
+            },
+        )?
+    }
+}

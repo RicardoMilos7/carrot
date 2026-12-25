@@ -2,13 +2,14 @@
 //! is used. Each operation runs the real Program dispatch and frame paths.
 
 priv use gpu.{Device, GpuError, Texture}
+priv use graphics.Image
 
 priv use app.{App, Program, WindowRequest}
 priv use assets.Assets
 priv use editor_menu.EditorMenuClipboard
 priv use events.{Input, Key, Modifiers}
 priv use platform_access.{Accessibility, Role, accessibility}
-priv use render.Renderer
+priv use render.{CaptureError, Renderer}
 priv use render_cpu.RendererStats
 priv use render_fonts.TextFace
 priv use render_list.DisplayList
@@ -82,6 +83,35 @@ DriverOptions {
     fn desktop(scale: f64, theme: Theme): DriverOptions {
         DriverOptions { scale, text_face: TextFace.System, theme, physical_pixels: false }
     }
+}
+
+/// Per-frame result returned by windowless host painting on either CPU or GPU.
+/// `repainted` is false when the host surface already matches the committed
+/// scene, letting pull-driven hosts skip redundant copies or submissions.
+///
+/// ```
+/// # use radish.{App, Driver, Element, text}
+/// # struct Ready {}
+/// # Ready : App<i32> { fn view(&self): Element<i32> { text<i32>("Ready") } }
+/// let mut driver = Driver<Ready, i32>.new(Ready {}, 80.0, 40.0)
+/// let first = driver.paint_host_cpu().unwrap()
+/// assert(first.repainted && first.width == 80 && first.height == 40)
+/// let idle = driver.paint_host_cpu().unwrap()
+/// assert(!idle.repainted && idle.stats.submissions == 0)
+/// ```
+struct HostPaint : Copy, Clone {
+    /// Committed program frame revision.
+    revision: u64,
+    /// Physical pixel width of the painted surface.
+    width: i32,
+    /// Physical pixel height of the painted surface.
+    height: i32,
+    /// Device pixel scale used for this frame.
+    scale: f64,
+    /// True when any physical pixels were cleared or recomposited.
+    repainted: bool,
+    /// Per-frame renderer measurements in physical pixels.
+    stats: RendererStats,
 }
 
 /// A headless window. Queries return stable widget IDs, never transient indices.
@@ -380,6 +410,133 @@ where
         let _ = self.program.frame()
     }
 
+    /// Advance the deterministic host clock, poll ready nonblocking sources, and
+    /// commit a frame if anything changed. Returns true when a new frame committed.
+    ///
+    /// ```
+    /// # use radish.{App, Driver, Effect, Element, text}
+    /// struct Delayed { done: bool }
+    /// Delayed : App<bool> {
+    ///     fn view(&self): Element<bool> { text<bool>(if self.done { "Done" } else { "Wait" }) }
+    ///     fn update(&mut self, value: bool) { self.done = value }
+    /// }
+    /// let mut driver = Driver<Delayed, bool>.new(Delayed { done: false }, 100.0, 40.0)
+    /// driver.program.submit(Effect<bool>.after(50, true))
+    /// assert_eq(driver.host_wake_delay(), Option.Some(50 as u64))
+    /// assert(!driver.advance_time(20))
+    /// assert_eq(driver.host_wake_delay(), Option.Some(30 as u64))
+    /// assert(driver.advance_time(30))
+    /// assert(driver.program.model.done && driver.host_wake_delay().is_none())
+    /// ```
+    fn advance_time(&mut self, milliseconds: u64): bool {
+        self.program.advance(milliseconds)
+        self.program.poll_sources(64)
+        self.program.frame()
+    }
+
+    /// Pull-driven host tick: advances the clock by `milliseconds`, polls ready
+    /// sources, and commits a frame if dirty. Alias for `advance_time`.
+    ///
+    /// ```
+    /// # use radish.{App, Driver, Effect, Element, text}
+    /// struct Counter { count: i32 }
+    /// Counter : App<i32> {
+    ///     fn view(&self): Element<i32> { text<i32>("{self.count}") }
+    ///     fn update(&mut self, delta: i32) { self.count += delta }
+    /// }
+    /// let mut driver = Driver<Counter, i32>.new(Counter { count: 0 }, 80.0, 40.0)
+    /// driver.program.submit(Effect<i32>.after(25, 1))
+    /// assert(driver.host_tick(25))
+    /// assert_eq(driver.program.model.count, 1)
+    /// ```
+    fn host_tick(&mut self, milliseconds: u64): bool {
+        self.advance_time(milliseconds)
+    }
+
+    /// Current device pixel scale of the windowless host viewport.
+    ///
+    /// ```
+    /// # use radish.{App, Driver, Element, text}
+    /// # struct Blank {}
+    /// # Blank : App<i32> { fn view(&self): Element<i32> { text<i32>("OK") } }
+    /// let mut driver = Driver<Blank, i32>.new(Blank {}, 80.0, 40.0)
+    /// driver.set_scale(2.0)
+    /// assert_eq(driver.host_scale(), 2.0)
+    /// ```
+    fn host_scale(&self): f64 {
+        self.program.tree.scale
+    }
+
+    /// Update the host's device pixel scale without changing logical dimensions
+    /// or resetting model or focus state. Non-positive or non-finite values are ignored.
+    ///
+    /// ```
+    /// # use radish.{App, Driver, Element, text}
+    /// # struct Blank {}
+    /// # Blank : App<i32> { fn view(&self): Element<i32> { text<i32>("OK") } }
+    /// let mut driver = Driver<Blank, i32>.new(Blank {}, 60.0, 30.0)
+    /// driver.set_scale(1.5)
+    /// assert_eq(driver.host_extent(), Option.Some((90, 45)))
+    /// ```
+    fn set_scale(&mut self, scale: f64) {
+        self.program.tree.set_scale(scale)
+        let _ = self.program.frame()
+    }
+
+    /// Whether the windowless host currently reports window focus.
+    ///
+    /// ```
+    /// # use radish.{App, Driver, Element, button}
+    /// # struct Blank {}
+    /// # Blank : App<i32> { fn view(&self): Element<i32> { button("Go").on_press(1).key("go") } }
+    /// let mut driver = Driver<Blank, i32>.new(Blank {}, 100.0, 40.0)
+    /// assert(driver.host_focused())
+    /// assert(driver.set_window_focused(false))
+    /// assert(!driver.host_focused())
+    /// ```
+    fn host_focused(&self): bool {
+        self.program.tree.host_focused
+    }
+
+    /// Deliver a host window-focus transition without opening a native window.
+    /// Losing focus blurs the active control (remembering its stable ID), cancels
+    /// transient hover/popovers, and marks the tree dirty. Regaining focus restores
+    /// that control through the normal enabled and modal checks. Repeated identical
+    /// states return false without triggering a repaint.
+    ///
+    /// ```
+    /// # use radish.{App, Driver, Element, button}
+    /// # struct Blank {}
+    /// # Blank : App<i32> { fn view(&self): Element<i32> { button("Go").on_press(1).key("go") } }
+    /// let mut driver = Driver<Blank, i32>.new(Blank {}, 100.0, 40.0)
+    /// assert(driver.focus("go"))
+    /// assert(driver.set_window_focused(false))
+    /// assert(driver.focused_key().is_none())
+    /// assert(!driver.set_window_focused(false))
+    /// assert(driver.set_window_focused(true))
+    /// assert_eq(driver.focused_key(), Option.Some("go"))
+    /// ```
+    fn set_window_focused(&mut self, focused: bool): bool {
+        if self.program.tree.host_focused == focused {
+            return false
+        }
+        self.program.tree.host_focused = focused
+        if !focused {
+            self.program.tree.saved_focus_id = self.program.tree.focus_id
+            let _ = self.program.dispatch(Input.Blur)
+            self.program.tree.dirty = true
+        } else {
+            let restore = self.program.tree.saved_focus_id
+            self.program.tree.saved_focus_id = 0
+            if restore != 0 {
+                let _ = self.program.tree.focus(restore)
+            }
+            self.program.tree.dirty = true
+        }
+        let _ = self.program.frame()
+        true
+    }
+
     /// The delay before another host turn. None lets the host stop polling until
     /// it delivers input, resizes the viewport, or explicitly requests work.
     fn host_wake_delay(&self): Option<u64> {
@@ -422,6 +579,104 @@ where
         Option.Some((width as i32, height as i32))
     }
 
+    /// Paint into the retained windowless CPU (software) surface without native
+    /// window or GPU dependencies. An idle unchanged scene performs zero draws
+    /// and reports `repainted == false` and `stats.submissions == 0`. Read the
+    /// committed pixels with `host_cpu_image` or `host_cpu_bytes`.
+    ///
+    /// ```
+    /// # use radish.{App, Driver, Element, button}
+    /// struct Counter { count: i32 }
+    /// Counter : App<i32> {
+    ///     fn view(&self): Element<i32> { button("Count: {self.count}").on_press(1).key("inc") }
+    ///     fn update(&mut self, delta: i32) { self.count += delta }
+    /// }
+    /// let mut driver = Driver<Counter, i32>.new(Counter { count: 0 }, 120.0, 60.0)
+    /// let first = driver.paint_host_cpu().unwrap()
+    /// assert(first.repainted && first.stats.submissions == 1)
+    /// let idle = driver.paint_host_cpu().unwrap()
+    /// assert(!idle.repainted && idle.stats.submissions == 0)
+    /// ```
+    fn paint_host_cpu(&mut self): Result<HostPaint, CaptureError> {
+        let _ = self.program.frame()
+        let tree = &self.program.tree
+        if !tree.scale.is_finite() || tree.scale < 0.0001 || tree.scale > 16384.0 {
+            return Result.Err(CaptureError.InvalidScale)
+        }
+        let width_f = (tree.width * tree.scale).ceil()
+        let height_f = (tree.height * tree.scale).ceil()
+        if !width_f.is_finite() || !height_f.is_finite() || width_f <= 0.0 || height_f <= 0.0 {
+            return Result.Err(CaptureError.Empty)
+        }
+        if width_f > 16384.0 || height_f > 16384.0 || (width_f as u64) * (height_f as u64) > 16777216 {
+            return Result.Err(CaptureError.TooLarge)
+        }
+        let width = width_f as i32
+        let height = height_f as i32
+        self.renderer.paint(tree, width, height, tree.scale)
+        let mut stats = self.renderer.stats
+        let repainted = !stats.damage.empty()
+        stats.submissions = if repainted { 1 } else { 0 }
+        Result.Ok(
+            HostPaint {
+                revision: self.program.frames,
+                width,
+                height,
+                scale: tree.scale,
+                repainted,
+                stats,
+            },
+        )
+    }
+
+    /// Drop the retained software framebuffer without losing the model, focus,
+    /// or layout. The next `paint_host_cpu` call repaints the full surface.
+    ///
+    /// ```
+    /// # use radish.{App, Driver, Element, text}
+    /// # struct Blank {}
+    /// # Blank : App<i32> { fn view(&self): Element<i32> { text<i32>("OK") } }
+    /// let mut driver = Driver<Blank, i32>.new(Blank {}, 80.0, 40.0)
+    /// let _ = driver.paint_host_cpu().unwrap()
+    /// driver.release_host_cpu()
+    /// assert(driver.host_cpu_image().is_none())
+    /// assert(driver.paint_host_cpu().unwrap().repainted)
+    /// ```
+    fn release_host_cpu(&mut self) {
+        self.renderer.release_cpu()
+    }
+
+    /// Borrow the straight-alpha RGBA8 bytes from the most recent `paint_host_cpu`
+    /// without triggering another repaint.
+    ///
+    /// ```
+    /// # use radish.{App, Driver, Element, text}
+    /// # struct Blank {}
+    /// # Blank : App<i32> { fn view(&self): Element<i32> { text<i32>("OK") } }
+    /// let mut driver = Driver<Blank, i32>.new(Blank {}, 10.0, 8.0)
+    /// let _ = driver.paint_host_cpu().unwrap()
+    /// assert_eq(driver.host_cpu_bytes().len(), 10 * 8 * 4)
+    /// ```
+    fn host_cpu_bytes(&self): [u8] {
+        self.renderer.bytes()
+    }
+
+    /// Copy the image from the most recent `paint_host_cpu` without repainting.
+    /// Returns None before the first CPU host paint or after `release_host_cpu`.
+    ///
+    /// ```
+    /// # use radish.{App, Driver, Element, text}
+    /// # struct Blank {}
+    /// # Blank : App<i32> { fn view(&self): Element<i32> { text<i32>("OK") } }
+    /// let mut driver = Driver<Blank, i32>.new(Blank {}, 20.0, 12.0)
+    /// assert(driver.host_cpu_image().is_none())
+    /// let _ = driver.paint_host_cpu().unwrap()
+    /// assert_eq(driver.host_cpu_image().unwrap().width(), 20)
+    /// ```
+    fn host_cpu_image(&self): Option<Image> {
+        self.renderer.image()
+    }
+
     /// Present into an in-process host-owned GPU texture. The returned damage
     /// is in physical pixels. An idle unchanged target makes no submission.
     /// Use a renderable texture created by this device. While Radish owns the
@@ -443,6 +698,37 @@ where
             return Result.Err(err)
         }
         Result.Ok(self.renderer.stats)
+    }
+
+    /// Present into a host-owned GPU texture and return the same `HostPaint`
+    /// summary used by `paint_host_cpu` for backend-neutral host parity.
+    ///
+    /// ```
+    /// # use gpu.Device
+    /// # use radish.{App, Driver, Element, text}
+    /// # struct Blank {}
+    /// # Blank : App<i32> { fn view(&self): Element<i32> { text<i32>("OK") } }
+    /// fn present(device: &mut Device): Result<()> {
+    ///     let mut driver = Driver<Blank, i32>.new(Blank {}, 40.0, 20.0)
+    ///     let target = device.render_target(40, 20)?
+    ///     let paint = driver.paint_host_gpu_frame(device, &target)?
+    ///     assert(paint.repainted && paint.width == 40 && paint.height == 20)
+    ///     Result.Ok(())
+    /// }
+    /// ```
+    fn paint_host_gpu_frame(&mut self, device: &mut Device, target: &Texture): Result<HostPaint, GpuError> {
+        let stats = self.paint_host_gpu(device, target)?
+        let (width, height) = self.host_extent().unwrap()
+        Result.Ok(
+            HostPaint {
+                revision: self.program.frames,
+                width,
+                height,
+                scale: self.program.tree.scale,
+                repainted: stats.submissions > 0,
+                stats,
+            },
+        )
     }
 
     /// Drop GPU cache ownership without losing the model, focus, or layout.

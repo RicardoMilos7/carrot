@@ -1,0 +1,487 @@
+//! Shared schema introspection, migration preview, and schema-drift report types (issue #1919).
+//!
+//! These types represent read-only schema snapshots, pending migration previews, and live-vs-expected
+//! schema drift reports. Arbitrary SQL cannot in general be automatically classified or reversed, so
+//! preview items explicitly surface `Classification.Unclassified` and `Reversibility.Unknown` rather
+//! than guessing.
+
+/// Introspected column metadata for one table column.
+///
+/// ```carrot
+/// use db.ColumnSchema
+/// let col = ColumnSchema {
+///     name: "id".to_string(),
+///     col_type: "INTEGER".to_string(),
+///     not_null: true,
+///     default_value: Option.None,
+///     primary_key: 1,
+/// }
+/// assert_eq(col.name.as_str(), "id")
+/// ```
+struct ColumnSchema : Clone, Debug, Eq {
+    name: String,
+    col_type: String,
+    not_null: bool,
+    default_value: Option<String>,
+    primary_key: i64,
+}
+
+ColumnSchema {
+    /// Returns a canonical single-line summary of this column's type and constraints for diffing.
+    ///
+    /// ```carrot
+    /// use db.ColumnSchema
+    /// let col = ColumnSchema {
+    ///     name: "email".to_string(),
+    ///     col_type: "TEXT".to_string(),
+    ///     not_null: true,
+    ///     default_value: Option.None,
+    ///     primary_key: 0,
+    /// }
+    /// assert_eq(col.signature().as_str(), "TEXT NOT NULL")
+    /// ```
+    fn signature(&self): String {
+        let mut out = self.col_type.trim().to_uppercase()
+        if out.is_empty() {
+            out = "ANY".to_string()
+        }
+        if self.not_null {
+            out.push_str(" NOT NULL")
+        }
+        if self.primary_key > 0 {
+            out.push_str(format(" PK({})", self.primary_key).as_str())
+        }
+        if let Option.Some(def) = self.default_value {
+            out.push_str(format(" DEFAULT {}", def).as_str())
+        }
+        out
+    }
+}
+
+/// Introspected schema of one database table.
+///
+/// ```carrot
+/// use db.{ColumnSchema, TableSchema}
+/// let tbl = TableSchema {
+///     name: "users".to_string(),
+///     columns: List.from([
+///         ColumnSchema {
+///             name: "id".to_string(),
+///             col_type: "INTEGER".to_string(),
+///             not_null: false,
+///             default_value: Option.None,
+///             primary_key: 1,
+///         },
+///     ]),
+///     sql: "CREATE TABLE users (id INTEGER PRIMARY KEY)".to_string(),
+/// }
+/// assert(tbl.column("id").is_some())
+/// ```
+struct TableSchema : Clone, Debug, Eq {
+    name: String,
+    columns: List<ColumnSchema>,
+    sql: String,
+}
+
+TableSchema {
+    /// Looks up a column by name, returning `Option.None` if absent.
+    ///
+    /// ```carrot
+    /// use db.{ColumnSchema, TableSchema}
+    /// let tbl = TableSchema { name: "items".to_string(), columns: List<ColumnSchema>.new(), sql: String.new() }
+    /// assert(tbl.column("missing").is_none())
+    /// ```
+    fn column(&self, name: str): Option<ColumnSchema> {
+        for col in self.columns.iter() {
+            if col.name.as_str() == name {
+                return Option.Some(col.clone())
+            }
+        }
+        Option.None
+    }
+}
+
+/// Introspected read-only schema of a database (excluding internal catalog and migration-tracking tables).
+///
+/// ```carrot
+/// use db.{DatabaseSchema, TableSchema}
+/// let schema = DatabaseSchema { tables: List<TableSchema>.new() }
+/// assert(schema.table_names().is_empty())
+/// ```
+struct DatabaseSchema : Clone, Debug, Eq {
+    tables: List<TableSchema>,
+}
+
+DatabaseSchema {
+    /// Looks up a table by name.
+    ///
+    /// ```carrot
+    /// use db.{DatabaseSchema, TableSchema}
+    /// let schema = DatabaseSchema { tables: List<TableSchema>.new() }
+    /// assert(schema.table("users").is_none())
+    /// ```
+    fn table(&self, name: str): Option<TableSchema> {
+        for tbl in self.tables.iter() {
+            if tbl.name.as_str() == name {
+                return Option.Some(tbl.clone())
+            }
+        }
+        Option.None
+    }
+
+    /// Returns all table names in deterministic sorted order.
+    ///
+    /// ```carrot
+    /// use db.{ColumnSchema, DatabaseSchema, TableSchema}
+    /// let schema = DatabaseSchema {
+    ///     tables: List.from([
+    ///         TableSchema { name: "b".to_string(), columns: List<ColumnSchema>.new(), sql: String.new() },
+    ///         TableSchema { name: "a".to_string(), columns: List<ColumnSchema>.new(), sql: String.new() },
+    ///     ]),
+    /// }
+    /// assert_eq(schema.table_names(), List.from(["a".to_string(), "b".to_string()]))
+    /// ```
+    fn table_names(&self): List<String> {
+        let mut names = List<String>.with_capacity(self.tables.len())
+        for tbl in self.tables.iter() {
+            names.push(tbl.name.clone())
+        }
+        names.sort()
+        names
+    }
+}
+
+/// Reference to one column inside a named table.
+///
+/// ```carrot
+/// use db.ColumnRef
+/// let cref = ColumnRef { table: "users".to_string(), column: "email".to_string() }
+/// assert_eq(cref.table.as_str(), "users")
+/// ```
+struct ColumnRef : Clone, Debug, Eq {
+    table: String,
+    column: String,
+}
+
+/// Difference in column type, nullability, default, or primary-key constraint between expected and live schemas.
+///
+/// ```carrot
+/// use db.ColumnDiff
+/// let diff = ColumnDiff {
+///     table: "users".to_string(),
+///     column: "age".to_string(),
+///     expected: "INTEGER NOT NULL".to_string(),
+///     actual: "TEXT".to_string(),
+/// }
+/// assert_eq(diff.column.as_str(), "age")
+/// ```
+struct ColumnDiff : Clone, Debug, Eq {
+    table: String,
+    column: String,
+    expected: String,
+    actual: String,
+}
+
+/// High-level classification of a migration script.
+/// Arbitrary SQL that does not fit a known safe pattern is explicitly reported as `Unclassified`.
+///
+/// ```carrot
+/// use db.Classification
+/// assert_ne(Classification.Additive, Classification.Unclassified)
+/// ```
+enum Classification : Copy, Clone, Eq, Debug {
+    /// Only adds tables, columns, or indexes without dropping or rebuilding existing objects.
+    Additive,
+    /// Drops tables, columns, or other schema objects.
+    Destructive,
+    /// Rebuilds one or more tables via an explicit create/copy/drop/rename sequence.
+    TableRebuild,
+    /// Executes DML without changing table or column definitions.
+    DataOnly,
+    /// Contains arbitrary SQL whose full effect cannot be classified automatically.
+    Unclassified,
+}
+
+Classification {
+    /// Short stable label used in formatted reports.
+    ///
+    /// ```carrot
+    /// use db.Classification
+    /// assert_eq(Classification.TableRebuild.label(), "table-rebuild")
+    /// ```
+    fn label(self): str {
+        match self {
+            Classification.Additive => "additive",
+            Classification.Destructive => "destructive",
+            Classification.TableRebuild => "table-rebuild",
+            Classification.DataOnly => "data-only",
+            Classification.Unclassified => "unclassified",
+        }
+    }
+}
+
+/// Best-effort assessment of whether a migration's schema effect can be reversed without data loss.
+/// Arbitrary SQL is reported as `Unknown`.
+///
+/// ```carrot
+/// use db.Reversibility
+/// assert_eq(Reversibility.Unknown.label(), "unknown")
+/// ```
+enum Reversibility : Copy, Clone, Eq, Debug {
+    /// Simple additive schema change paired with a non-empty `down` script.
+    Reversible,
+    /// Destructive schema change that drops data or objects.
+    Irreversible,
+    /// Reversibility cannot be determined automatically (arbitrary SQL, data copy, or missing `down` script).
+    Unknown,
+}
+
+Reversibility {
+    /// Short stable label used in formatted reports.
+    ///
+    /// ```carrot
+    /// use db.Reversibility
+    /// assert_eq(Reversibility.Irreversible.label(), "irreversible")
+    /// ```
+    fn label(self): str {
+        match self {
+            Reversibility.Reversible => "reversible",
+            Reversibility.Irreversible => "irreversible",
+            Reversibility.Unknown => "unknown",
+        }
+    }
+}
+
+/// An explicit table-rebuild or data-copy step observed in a migration or required to reconcile SQLite drift.
+///
+/// ```carrot
+/// use db.DataCopyStep
+/// let step = DataCopyStep {
+///     migration_version: 2,
+///     migration_name: "rebuild_users".to_string(),
+///     table: "users".to_string(),
+///     reason: "explicit CREATE/INSERT-SELECT/DROP/RENAME table rebuild".to_string(),
+/// }
+/// assert_eq(step.table.as_str(), "users")
+/// ```
+struct DataCopyStep : Clone, Debug, Eq {
+    migration_version: i64,
+    migration_name: String,
+    table: String,
+    reason: String,
+}
+
+/// Preview of a single migration evaluated without modifying the target database.
+///
+/// ```carrot
+/// use db.{Classification, ColumnRef, DataCopyStep, MigrationPreviewItem, Reversibility}
+/// let item = MigrationPreviewItem {
+///     version: 1,
+///     name: "init".to_string(),
+///     already_applied: false,
+///     classification: Classification.Additive,
+///     reversibility: Reversibility.Reversible,
+///     tables_added: List.from(["users".to_string()]),
+///     tables_dropped: List<String>.new(),
+///     tables_rebuilt: List<String>.new(),
+///     columns_added: List<ColumnRef>.new(),
+///     columns_removed: List<ColumnRef>.new(),
+///     data_copy_steps: List<DataCopyStep>.new(),
+///     notes: List<String>.new(),
+/// }
+/// assert_eq(item.version, 1)
+/// ```
+struct MigrationPreviewItem : Clone, Debug, Eq {
+    version: i64,
+    name: String,
+    already_applied: bool,
+    classification: Classification,
+    reversibility: Reversibility,
+    tables_added: List<String>,
+    tables_dropped: List<String>,
+    tables_rebuilt: List<String>,
+    columns_added: List<ColumnRef>,
+    columns_removed: List<ColumnRef>,
+    data_copy_steps: List<DataCopyStep>,
+    notes: List<String>,
+}
+
+/// Result of previewing a migration history against a database without modifying the target.
+///
+/// ```carrot
+/// use db.{DataCopyStep, MigrationPreview, MigrationPreviewItem}
+/// let preview = MigrationPreview {
+///     applied_count: 1,
+///     pending_count: 0,
+///     items: List<MigrationPreviewItem>.new(),
+///     data_copy_steps: List<DataCopyStep>.new(),
+/// }
+/// assert(preview.format_report().contains("applied=1, pending=0"))
+/// ```
+struct MigrationPreview : Clone, Debug, Eq {
+    applied_count: usize,
+    pending_count: usize,
+    items: List<MigrationPreviewItem>,
+    data_copy_steps: List<DataCopyStep>,
+}
+
+MigrationPreview {
+    /// Formats a deterministic human-readable preview report.
+    ///
+    /// ```carrot
+    /// use db.{DataCopyStep, MigrationPreview, MigrationPreviewItem}
+    /// let preview = MigrationPreview {
+    ///     applied_count: 0,
+    ///     pending_count: 0,
+    ///     items: List<MigrationPreviewItem>.new(),
+    ///     data_copy_steps: List<DataCopyStep>.new(),
+    /// }
+    /// assert(preview.format_report().starts_with("Migration preview"))
+    /// ```
+    fn format_report(&self): String {
+        let mut out = format(
+            "Migration preview (applied={}, pending={}, data_copy_steps={}):\n",
+            self.applied_count,
+            self.pending_count,
+            self.data_copy_steps.len(),
+        )
+        for item in self.items.iter() {
+            let status = if item.already_applied { "applied" } else { "pending" }
+            out.push_str(
+                format(
+                    "  - {}_{} [{}] class={} reversibility={}\n",
+                    item.version,
+                    item.name,
+                    status,
+                    item.classification.label(),
+                    item.reversibility.label(),
+                ).as_str(),
+            )
+            for t in item.tables_added.iter() {
+                out.push_str(format("      + table {}\n", t).as_str())
+            }
+            for t in item.tables_dropped.iter() {
+                out.push_str(format("      - table {}\n", t).as_str())
+            }
+            for t in item.tables_rebuilt.iter() {
+                out.push_str(format("      ~ rebuild table {}\n", t).as_str())
+            }
+            for c in item.columns_added.iter() {
+                out.push_str(format("      + column {}.{}\n", c.table, c.column).as_str())
+            }
+            for c in item.columns_removed.iter() {
+                out.push_str(format("      - column {}.{}\n", c.table, c.column).as_str())
+            }
+            for step in item.data_copy_steps.iter() {
+                out.push_str(format("      ! data-copy step on {}: {}\n", step.table, step.reason).as_str())
+            }
+            for note in item.notes.iter() {
+                out.push_str(format("      note: {}\n", note).as_str())
+            }
+        }
+        out
+    }
+}
+
+/// Comparison between a live database schema and the expected schema produced by a migration history.
+///
+/// ```carrot
+/// use db.{ColumnDiff, ColumnRef, DataCopyStep, SchemaDriftReport}
+/// let report = SchemaDriftReport {
+///     unknown_tables: List<String>.new(),
+///     missing_tables: List<String>.new(),
+///     missing_columns: List<ColumnRef>.new(),
+///     extra_columns: List<ColumnRef>.new(),
+///     type_or_constraint_diffs: List<ColumnDiff>.new(),
+///     data_copy_steps: List<DataCopyStep>.new(),
+/// }
+/// assert(!report.has_drift())
+/// ```
+struct SchemaDriftReport : Clone, Debug, Eq {
+    unknown_tables: List<String>,
+    missing_tables: List<String>,
+    missing_columns: List<ColumnRef>,
+    extra_columns: List<ColumnRef>,
+    type_or_constraint_diffs: List<ColumnDiff>,
+    data_copy_steps: List<DataCopyStep>,
+}
+
+SchemaDriftReport {
+    /// Returns `true` if any table, column, or constraint differs between the live database and expected history.
+    ///
+    /// ```carrot
+    /// use db.{ColumnDiff, ColumnRef, DataCopyStep, SchemaDriftReport}
+    /// let report = SchemaDriftReport {
+    ///     unknown_tables: List.from(["rogue".to_string()]),
+    ///     missing_tables: List<String>.new(),
+    ///     missing_columns: List<ColumnRef>.new(),
+    ///     extra_columns: List<ColumnRef>.new(),
+    ///     type_or_constraint_diffs: List<ColumnDiff>.new(),
+    ///     data_copy_steps: List<DataCopyStep>.new(),
+    /// }
+    /// assert(report.has_drift())
+    /// ```
+    fn has_drift(&self): bool {
+        !self.unknown_tables.is_empty()
+            || !self.missing_tables.is_empty()
+            || !self.missing_columns.is_empty()
+            || !self.extra_columns.is_empty()
+            || !self.type_or_constraint_diffs.is_empty()
+    }
+
+    /// Formats a deterministic human-readable schema drift report.
+    ///
+    /// ```carrot
+    /// use db.{ColumnDiff, ColumnRef, DataCopyStep, SchemaDriftReport}
+    /// let report = SchemaDriftReport {
+    ///     unknown_tables: List<String>.new(),
+    ///     missing_tables: List<String>.new(),
+    ///     missing_columns: List<ColumnRef>.new(),
+    ///     extra_columns: List<ColumnRef>.new(),
+    ///     type_or_constraint_diffs: List<ColumnDiff>.new(),
+    ///     data_copy_steps: List<DataCopyStep>.new(),
+    /// }
+    /// assert(report.format_report().contains("No schema drift detected"))
+    /// ```
+    fn format_report(&self): String {
+        if !self.has_drift() && self.data_copy_steps.is_empty() {
+            return "Schema drift report: No schema drift detected.\n".to_string()
+        }
+        let mut out = String.from("Schema drift report:\n")
+        for t in self.unknown_tables.iter() {
+            out.push_str(format("  unknown table: {}\n", t).as_str())
+        }
+        for t in self.missing_tables.iter() {
+            out.push_str(format("  missing table: {}\n", t).as_str())
+        }
+        for c in self.missing_columns.iter() {
+            out.push_str(format("  missing column: {}.{}\n", c.table, c.column).as_str())
+        }
+        for c in self.extra_columns.iter() {
+            out.push_str(format("  extra column: {}.{}\n", c.table, c.column).as_str())
+        }
+        for d in self.type_or_constraint_diffs.iter() {
+            out.push_str(
+                format(
+                    "  column diff: {}.{} (expected {}, actual {})\n",
+                    d.table,
+                    d.column,
+                    d.expected,
+                    d.actual,
+                ).as_str(),
+            )
+        }
+        for s in self.data_copy_steps.iter() {
+            out.push_str(
+                format(
+                    "  data-copy step (v{} {} on {}): {}\n",
+                    s.migration_version,
+                    s.migration_name,
+                    s.table,
+                    s.reason,
+                ).as_str(),
+            )
+        }
+        out
+    }
+}

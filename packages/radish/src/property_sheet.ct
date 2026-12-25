@@ -1,0 +1,744 @@
+//! Typed property sheets for single- and multi-selection in Radish (#1882).
+//!
+//! Applications own their typed property descriptors and state aggregation—no
+//! reflection and no automatic model mutation. Multi-object edits commit through
+//! `PropertyHistory` as a single typed undoable action.
+
+priv use std.mem
+
+priv use button_recipe.{BadgeVariant, badge}
+priv use tree.{Align, Element, column, column_of, row, row_of, text}
+
+/// Aggregated state of one typed property across zero, one, or many selected objects.
+///
+/// ```
+/// # use radish.PropertyState
+/// assert_eq(PropertyState<i32>.aggregate([]), PropertyState.Unavailable)
+/// assert_eq(PropertyState<i32>.aggregate([40, 40]), PropertyState.Uniform(40))
+/// assert_eq(PropertyState<i32>.aggregate([40, 75]), PropertyState.Mixed)
+/// ```
+enum PropertyState<T> : Copy, Clone, Eq, Debug {
+    /// No selected object provides this property.
+    Unavailable,
+    /// Two or more selected objects hold differing values for this property.
+    Mixed,
+    /// Every selected object shares the same typed value.
+    Uniform(T),
+}
+
+PropertyState<T> where T: Copy + Eq {
+    /// Aggregate property values from the current selection:
+    /// empty -> `Unavailable`, all equal -> `Uniform(v)`, differing -> `Mixed`.
+    ///
+    /// ```
+    /// # use radish.PropertyState
+    /// let uniform = PropertyState<i32>.aggregate([12, 12, 12])
+    /// assert_eq(uniform, PropertyState.Uniform(12))
+    /// let mixed = PropertyState<i32>.aggregate([12, 16])
+    /// assert_eq(mixed, PropertyState.Mixed)
+    /// let empty = PropertyState<i32>.aggregate([])
+    /// assert_eq(empty, PropertyState.Unavailable)
+    /// ```
+    fn aggregate(values: [T]): PropertyState<T> {
+        if values.is_empty() {
+            return PropertyState.Unavailable
+        }
+        let first = values[0]
+        for i in 1..values.len() {
+            if values[i] != first {
+                return PropertyState.Mixed
+            }
+        }
+        PropertyState.Uniform(first)
+    }
+
+    /// True when no selected object exposes this property.
+    ///
+    /// ```
+    /// # use radish.PropertyState
+    /// assert(PropertyState<i32>.Unavailable.is_unavailable())
+    /// ```
+    fn is_unavailable(&self): bool {
+        match *self {
+            PropertyState.Unavailable => true,
+            _ => false,
+        }
+    }
+
+    /// True when selected objects disagree on this property's value.
+    ///
+    /// ```
+    /// # use radish.PropertyState
+    /// assert(PropertyState<i32>.Mixed.is_mixed())
+    /// ```
+    fn is_mixed(&self): bool {
+        match *self {
+            PropertyState.Mixed => true,
+            _ => false,
+        }
+    }
+
+    /// True when every selected object shares one value.
+    ///
+    /// ```
+    /// # use radish.PropertyState
+    /// assert(PropertyState<i32>.Uniform(40).is_uniform())
+    /// ```
+    fn is_uniform(&self): bool {
+        match *self {
+            PropertyState.Uniform(_) => true,
+            _ => false,
+        }
+    }
+
+    /// Extract the shared value when `Uniform`, or `None` for `Mixed`/`Unavailable`.
+    ///
+    /// ```
+    /// # use radish.PropertyState
+    /// assert_eq(PropertyState<i32>.Uniform(40).uniform(), Option.Some(40))
+    /// assert(PropertyState<i32>.Mixed.uniform().is_none())
+    /// ```
+    fn uniform(&self): Option<T> {
+        match *self {
+            PropertyState.Uniform(value) => Option.Some(value),
+            _ => Option.None,
+        }
+    }
+
+    /// Format the value portion alone for badges or captions.
+    ///
+    /// ```
+    /// # use radish.PropertyState
+    /// let s = PropertyState<i32>.Uniform(40).display(|v| "{v}px")
+    /// assert_eq(s.as_str(), "40px")
+    /// assert_eq(PropertyState<i32>.Mixed.display(|v| "{v}px").as_str(), "Mixed")
+    /// ```
+    fn display(&self, format_value: Fn(T): String, mixed: str = "Mixed", unavailable: str = "Unavailable"): String {
+        match *self {
+            PropertyState.Unavailable => unavailable.to_string(),
+            PropertyState.Mixed => mixed.to_string(),
+            PropertyState.Uniform(value) => format_value(value),
+        }
+    }
+
+    /// Format a combined `"Label: value"` summary string for a property row.
+    ///
+    /// ```
+    /// # use radish.PropertyState
+    /// assert_eq(PropertyState<i32>.Uniform(40).summary("Width", |v| "{v}").as_str(), "Width: 40")
+    /// assert_eq(PropertyState<i32>.Mixed.summary("Width", |v| "{v}").as_str(), "Width: mixed")
+    /// assert_eq(PropertyState<i32>.Unavailable.summary("Width", |v| "{v}").as_str(), "Width: unavailable")
+    /// ```
+    fn summary(
+        &self,
+        label: str,
+        format_value: Fn(T): String,
+        mixed: str = "mixed",
+        unavailable: str = "unavailable",
+    ): String {
+        let value = self.display(format_value, mixed, unavailable)
+        "{label}: {value}"
+    }
+}
+
+/// App-owned typed descriptor for one row in a property sheet.
+/// Holds the row's key, label, aggregated `PropertyState`, and display text
+/// without inspecting or mutating the application model.
+///
+/// ```
+/// # use radish.{PropertyDescriptor, PropertyState}
+/// let desc = PropertyDescriptor<i32>.from_values("width", "Width", [40, 75], |v| "{v}")
+/// assert_eq(desc.state, PropertyState.Mixed)
+/// assert_eq(desc.summary.as_str(), "Width: mixed")
+/// assert(desc.is_editable())
+/// ```
+struct PropertyDescriptor<T: Copy + Eq> : Clone, Debug {
+    /// Stable key prefix for the rendered row and status labels.
+    key: String,
+    /// Human-readable property name.
+    label: String,
+    /// Aggregated state across the current selection.
+    state: PropertyState<T>,
+    /// Short formatted value text (`"40"`, `"Mixed"`, or `"Unavailable"`).
+    value_label: String,
+    /// Combined summary (`"Width: 40"`, `"Width: mixed"`, `"Width: unavailable"`).
+    summary: String,
+}
+
+PropertyDescriptor<T> where T: Copy + Eq {
+    /// Build a descriptor from an already aggregated `PropertyState`.
+    ///
+    /// ```
+    /// # use radish.{PropertyDescriptor, PropertyState}
+    /// let desc = PropertyDescriptor<i32>.new("width", "Width", PropertyState.Uniform(40), |v| "{v}")
+    /// assert_eq(desc.summary.as_str(), "Width: 40")
+    /// ```
+    fn new(key: str, label: str, state: PropertyState<T>, format_value: Fn(T): String): PropertyDescriptor<T> {
+        let value_label = state.display(format_value)
+        let summary = match state {
+            PropertyState.Unavailable => "{label}: unavailable",
+            PropertyState.Mixed => "{label}: mixed",
+            PropertyState.Uniform(_) => "{label}: {value_label}",
+        }
+        PropertyDescriptor<T> {
+            key: key.to_string(),
+            label: label.to_string(),
+            state,
+            value_label,
+            summary,
+        }
+    }
+
+    /// Aggregate values from the current selection and build a typed descriptor.
+    ///
+    /// ```
+    /// # use radish.{PropertyDescriptor, PropertyState}
+    /// let empty = PropertyDescriptor<i32>.from_values("width", "Width", [], |v| "{v}")
+    /// assert(!empty.is_editable())
+    /// assert_eq(empty.state, PropertyState.Unavailable)
+    /// ```
+    fn from_values(key: str, label: str, values: [T], format_value: Fn(T): String): PropertyDescriptor<T> {
+        PropertyDescriptor<T>.new(key, label, PropertyState<T>.aggregate(values), format_value)
+    }
+
+    /// True unless the property is `Unavailable` (no selected objects).
+    ///
+    /// ```
+    /// # use radish.{PropertyDescriptor, PropertyState}
+    /// assert(PropertyDescriptor<i32>.new("w", "Width", PropertyState.Mixed, |v| "{v}").is_editable())
+    /// assert(!PropertyDescriptor<i32>.new("w", "Width", PropertyState.Unavailable, |v| "{v}").is_editable())
+    /// ```
+    fn is_editable(&self): bool {
+        !self.state.is_unavailable()
+    }
+
+    /// Render a labeled property row showing the `Uniform`, `Mixed`, or
+    /// `Unavailable` state badge alongside caller-supplied typed controls.
+    /// Controls emit typed application messages; when `Unavailable`, each
+    /// control is disabled automatically.
+    ///
+    /// ```
+    /// # use radish.{PropertyDescriptor, PropertyState, button}
+    /// let desc = PropertyDescriptor<i32>.new("width", "Width", PropertyState.Mixed, |v| "{v}")
+    /// let _ = desc.row(List.from([button("40").on_press(40), button("75").on_press(75)]))
+    /// ```
+    fn row<M: Clone>(&self, controls: List<Element<M>>): Element<M> {
+        let badge_variant = match self.state {
+            PropertyState.Uniform(_) => BadgeVariant.Default,
+            PropertyState.Mixed => BadgeVariant.Secondary,
+            PropertyState.Unavailable => BadgeVariant.Outline,
+        }
+        let header_key = "{self.key}-summary"
+        let badge_key = "{self.key}-state"
+        let row_key = "{self.key}-row"
+        let header = row([
+            text<M>(self.summary.as_str()).key(header_key.as_str()),
+            badge<M>(self.value_label.as_str(), badge_variant).key(badge_key.as_str()),
+        ]).spacing(8.0).align_children(Align.Center)
+        let editable = self.is_editable()
+        let mut items = List<Element<M>>.with_capacity(controls.len())
+        for control in controls.into_iter() {
+            if editable {
+                items.push(control)
+            } else {
+                items.push(control.disabled(true))
+            }
+        }
+        column([header, row_of(items).spacing(8.0)]).key(row_key.as_str()).spacing(6.0)
+    }
+}
+
+/// Arrange typed property rows in a vertical property sheet container with
+/// consistent spacing.
+///
+/// ```
+/// # use radish.{PropertyDescriptor, PropertyState, button, property_sheet}
+/// let width = PropertyDescriptor<i32>.new("width", "Width", PropertyState.Uniform(40), |v| "{v}")
+/// let _ = property_sheet(List.from([width.row(List.from([button("40").on_press(40)]))]))
+/// ```
+fn property_sheet<M: Clone>(rows: List<Element<M>>): Element<M> {
+    column_of(rows).spacing(10.0)
+}
+
+/// Typed snapshot history for atomic multi-object property edits.
+/// Committing a multi-object edit pushes a single undo entry; no-op edits are
+/// ignored without growing the stack; a single `undo` restores every affected
+/// object together.
+///
+/// ```
+/// # use radish.PropertyHistory
+/// let mut history = PropertyHistory<[i32; 2]>.new([40, 75])
+/// assert(!history.commit([40, 75]))
+/// assert_eq(history.undo_depth(), 0)
+/// assert(history.commit([60, 60]))
+/// assert_eq(*history.current(), [60, 60])
+/// assert(history.undo())
+/// assert_eq(*history.current(), [40, 75])
+/// assert(history.redo())
+/// assert_eq(*history.current(), [60, 60])
+/// ```
+struct PropertyHistory<S> {
+    priv state: S,
+    priv past: List<S>,
+    priv future: List<S>,
+    priv limit: usize,
+}
+
+PropertyHistory<S> {
+    /// Create a clean property history starting at `initial` with an entry cap.
+    ///
+    /// ```
+    /// # use radish.PropertyHistory
+    /// let history = PropertyHistory<i32>.new(10)
+    /// assert_eq(*history.current(), 10)
+    /// assert(!history.can_undo() && !history.can_redo())
+    /// ```
+    fn new(initial: S, limit: usize = 128): PropertyHistory<S> {
+        PropertyHistory<S> {
+            state: initial,
+            past: List<S>.new(),
+            future: List<S>.new(),
+            limit: limit.min(4096),
+        }
+    }
+
+    /// Borrow the current committed state.
+    ///
+    /// ```
+    /// # use radish.PropertyHistory
+    /// let history = PropertyHistory<i32>.new(42)
+    /// assert_eq(*history.current(), 42)
+    /// ```
+    fn current(&self): &S {
+        &self.state
+    }
+
+    /// True when at least one committed edit can be undone.
+    ///
+    /// ```
+    /// # use radish.PropertyHistory
+    /// let mut history = PropertyHistory<i32>.new(1)
+    /// assert(!history.can_undo())
+    /// assert(history.commit(2))
+    /// assert(history.can_undo())
+    /// ```
+    fn can_undo(&self): bool {
+        !self.past.is_empty()
+    }
+
+    /// True when at least one undone edit can be reapplied.
+    ///
+    /// ```
+    /// # use radish.PropertyHistory
+    /// let mut history = PropertyHistory<i32>.new(1)
+    /// assert(history.commit(2))
+    /// assert(history.undo())
+    /// assert(history.can_redo())
+    /// ```
+    fn can_redo(&self): bool {
+        !self.future.is_empty()
+    }
+
+    /// Number of undo steps currently retained.
+    ///
+    /// ```
+    /// # use radish.PropertyHistory
+    /// let mut history = PropertyHistory<i32>.new(1)
+    /// assert(history.commit(2))
+    /// assert_eq(history.undo_depth(), 1)
+    /// ```
+    fn undo_depth(&self): usize {
+        self.past.len()
+    }
+
+    /// Number of redo steps currently retained.
+    ///
+    /// ```
+    /// # use radish.PropertyHistory
+    /// let mut history = PropertyHistory<i32>.new(1)
+    /// assert(history.commit(2))
+    /// assert(history.undo())
+    /// assert_eq(history.redo_depth(), 1)
+    /// ```
+    fn redo_depth(&self): usize {
+        self.future.len()
+    }
+
+    /// Discard both undo and redo stacks while keeping the current state.
+    ///
+    /// ```
+    /// # use radish.PropertyHistory
+    /// let mut history = PropertyHistory<i32>.new(1)
+    /// assert(history.commit(2))
+    /// history.clear()
+    /// assert(!history.can_undo() && *history.current() == 2)
+    /// ```
+    fn clear(&mut self) {
+        self.past.clear()
+        self.future.clear()
+    }
+
+    /// Undo one aggregate edit atomically, returning true if restored.
+    ///
+    /// ```
+    /// # use radish.PropertyHistory
+    /// let mut history = PropertyHistory<i32>.new(10)
+    /// assert(history.commit(20))
+    /// assert(history.undo())
+    /// assert_eq(*history.current(), 10)
+    /// ```
+    fn undo(&mut self): bool {
+        let prior = self.past.pop() orelse return false
+        let current = mem.replace(&mut self.state, prior)
+        self.future.push(current)
+        true
+    }
+
+    /// Redo one previously undone aggregate edit atomically.
+    ///
+    /// ```
+    /// # use radish.PropertyHistory
+    /// let mut history = PropertyHistory<i32>.new(10)
+    /// assert(history.commit(20))
+    /// assert(history.undo())
+    /// assert(history.redo())
+    /// assert_eq(*history.current(), 20)
+    /// ```
+    fn redo(&mut self): bool {
+        let next = self.future.pop() orelse return false
+        let current = mem.replace(&mut self.state, next)
+        self.past.push(current)
+        true
+    }
+}
+
+PropertyHistory<S> where S: Eq {
+    /// Commit `next` as one atomic undoable edit if it differs from the current
+    /// state. Identical (no-op) commits return false without pushing history.
+    ///
+    /// ```
+    /// # use radish.PropertyHistory
+    /// let mut history = PropertyHistory<i32>.new(5)
+    /// assert(!history.commit(5))
+    /// assert(history.commit(8))
+    /// assert_eq(history.undo_depth(), 1)
+    /// ```
+    fn commit(&mut self, next: S): bool {
+        if next == self.state {
+            return false
+        }
+        self.future.clear()
+        let prior = mem.replace(&mut self.state, next)
+        if self.limit > 0 {
+            if self.past.len() >= self.limit {
+                let _ = self.past.remove(0)
+            }
+            self.past.push(prior)
+        }
+        true
+    }
+
+    /// Derive the next state from `&self.state` and commit it as one atomic edit.
+    ///
+    /// ```
+    /// # use radish.PropertyHistory
+    /// let mut history = PropertyHistory<[i32; 2]>.new([40, 75])
+    /// assert(history.commit_edit(|shapes| [shapes[0] + 10, shapes[1] + 10]))
+    /// assert_eq(*history.current(), [50, 85])
+    /// ```
+    fn commit_edit(&mut self, edit: Fn(&S): S): bool {
+        let next = edit(&self.state)
+        self.commit(next)
+    }
+}
+
+priv use graphics.compare_images
+
+priv use app.App
+priv use button_recipe.{ButtonSize, ButtonVariant}
+priv use driver.Driver
+priv use events.{Input, Key, Modifiers}
+priv use platform_access.check_accessibility
+priv use render_style.Style
+priv use tree.button
+
+priv struct TestShape : Copy, Clone, Eq, Debug {
+    width: i32,
+    color: u32,
+}
+
+priv enum TestEdit : Copy, Clone, Eq, Debug {
+    Width(i32),
+    Color(u32),
+}
+
+priv enum TestAction : Copy, Clone, Eq, Debug {
+    Select(usize),
+    Set(TestEdit),
+    Undo,
+    Redo,
+}
+
+priv struct TestDocument {
+    history: PropertyHistory<[TestShape; 2]>,
+    selected: [bool; 2],
+}
+
+priv fn color_name(rgba: u32): String {
+    if rgba == 0xb32653ff {
+        "Berry".to_string()
+    } else {
+        "Navy".to_string()
+    }
+}
+
+TestDocument {
+    priv fn new(): TestDocument {
+        TestDocument {
+            history: PropertyHistory<[TestShape; 2]>.new([
+                TestShape { width: 40, color: 0xb32653ff },
+                TestShape { width: 75, color: 0x225d99ff },
+            ]),
+            selected: [true, true],
+        }
+    }
+
+    priv fn selected_widths(&self): List<i32> {
+        let mut out = List<i32>.new()
+        let shapes = self.history.current()
+        for i in 0..self.selected.len() {
+            if self.selected[i] {
+                out.push(shapes[i].width)
+            }
+        }
+        out
+    }
+
+    priv fn selected_colors(&self): List<u32> {
+        let mut out = List<u32>.new()
+        let shapes = self.history.current()
+        for i in 0..self.selected.len() {
+            if self.selected[i] {
+                out.push(shapes[i].color)
+            }
+        }
+        out
+    }
+
+    priv fn width_descriptor(&self): PropertyDescriptor<i32> {
+        let values = self.selected_widths()
+        PropertyDescriptor<i32>.from_values("width", "Width", values.as_slice(), |w| "{w}px")
+    }
+
+    priv fn color_descriptor(&self): PropertyDescriptor<u32> {
+        let values = self.selected_colors()
+        PropertyDescriptor<u32>.from_values("color", "Color", values.as_slice(), color_name)
+    }
+}
+
+TestDocument : App<TestAction> {
+    fn view(&self): Element<TestAction> {
+        let shapes = *self.history.current()
+        let width = self.width_descriptor()
+        let color = self.color_descriptor()
+        let sheet = property_sheet(
+            List.from([
+                width.row(
+                    List.from([
+                        button("40px")
+                            .on_press(TestAction.Set(TestEdit.Width(40)))
+                            .key("width-40")
+                            .button_size(ButtonSize.Small),
+                        button("75px")
+                            .on_press(TestAction.Set(TestEdit.Width(75)))
+                            .key("width-75")
+                            .button_size(ButtonSize.Small),
+                    ]),
+                ),
+                color.row(
+                    List.from([
+                        button("Berry")
+                            .on_press(TestAction.Set(TestEdit.Color(0xb32653ff)))
+                            .key("color-berry")
+                            .button_size(ButtonSize.Small),
+                        button("Navy")
+                            .on_press(TestAction.Set(TestEdit.Color(0x225d99ff)))
+                            .key("color-navy")
+                            .button_size(ButtonSize.Small),
+                    ]),
+                ),
+            ]),
+        )
+        column([
+            row([
+                button(if self.selected[0] { "A selected" } else { "Select A" })
+                    .on_press(TestAction.Select(0))
+                    .key("select-a")
+                    .button_size(ButtonSize.Small)
+                    .variant(if self.selected[0] { ButtonVariant.Primary } else { ButtonVariant.Outline }),
+                button(if self.selected[1] { "B selected" } else { "Select B" })
+                    .on_press(TestAction.Select(1))
+                    .key("select-b")
+                    .button_size(ButtonSize.Small)
+                    .variant(if self.selected[1] { ButtonVariant.Primary } else { ButtonVariant.Outline }),
+            ]).spacing(8.0),
+            row([
+                text<TestAction>("A")
+                    .styled(Style.new().background(shapes[0].color).foreground(0xffffffff))
+                    .width(shapes[0].width as f64)
+                    .padding(5.0),
+                text<TestAction>("B")
+                    .styled(Style.new().background(shapes[1].color).foreground(0xffffffff))
+                    .width(shapes[1].width as f64)
+                    .padding(5.0),
+            ]).spacing(8.0),
+            sheet,
+            row([
+                button("Undo (Ctrl+Z)")
+                    .on_press(TestAction.Undo)
+                    .key("undo")
+                    .button_size(ButtonSize.Small)
+                    .variant(ButtonVariant.Secondary)
+                    .disabled(!self.history.can_undo()),
+                button("Redo (Ctrl+Y)")
+                    .on_press(TestAction.Redo)
+                    .key("redo")
+                    .button_size(ButtonSize.Small)
+                    .variant(ButtonVariant.Secondary)
+                    .disabled(!self.history.can_redo()),
+            ]).spacing(8.0),
+        ]).padding(12.0).spacing(10.0).on_event(|event| match event {
+                Input.KeyDown(Key.F9, _) => Option.Some(TestAction.Undo),
+                Input.KeyDown(Key.Letter('z'), mods) if (mods.ctrl || mods.meta) && mods.shift => { Option.Some(TestAction.Redo) }
+                Input.KeyDown(Key.Letter('z'), mods) if mods.ctrl || mods.meta => Option.Some(TestAction.Undo),
+                Input.KeyDown(Key.Letter('y'), mods) if mods.ctrl || mods.meta => Option.Some(TestAction.Redo),
+                _ => Option.None,
+            })
+    }
+
+    fn update(&mut self, action: TestAction) {
+        match action {
+            TestAction.Select(i) if i < self.selected.len() => self.selected[i] = !self.selected[i],
+            TestAction.Undo => {
+                let _ = self.history.undo()
+            }
+            TestAction.Redo => {
+                let _ = self.history.redo()
+            }
+            TestAction.Set(edit) => {
+                let selected = self.selected
+                let _ = self.history.commit_edit(|current| {
+                    let mut next = *current
+                    for i in 0..next.len() {
+                        if selected[i] {
+                            match edit {
+                                TestEdit.Width(width) => next[i].width = width,
+                                TestEdit.Color(color) => next[i].color = color,
+                            }
+                        }
+                    }
+                    next
+                })
+            }
+            _ => {}
+        }
+    }
+}
+
+test "property sheet aggregates single, multi, and empty selection and undoes multi-edits atomically" {
+    let mut doc = TestDocument.new()
+    let initial = *doc.history.current()
+
+    // Multi-selection with differing shapes reports Mixed.
+    assert_eq(doc.width_descriptor().state, PropertyState.Mixed)?
+    assert_eq(doc.color_descriptor().state, PropertyState.Mixed)?
+
+    // Applying a multi-selection width edit commits one atomic undo entry.
+    doc.update(TestAction.Set(TestEdit.Width(40)))
+    assert_eq(doc.width_descriptor().state, PropertyState.Uniform(40))?
+    assert_eq(doc.history.undo_depth(), 1)?
+
+    // No-op edit does not push a duplicate undo entry.
+    doc.update(TestAction.Set(TestEdit.Width(40)))
+    assert_eq(doc.history.undo_depth(), 1)?
+
+    // Second multi-edit changes color for both objects as one undo step.
+    doc.update(TestAction.Set(TestEdit.Color(0x225d99ff)))
+    assert_eq(doc.color_descriptor().state, PropertyState<u32>.Uniform(0x225d99ff))?
+    assert_eq(doc.history.undo_depth(), 2)?
+
+    // Single undo restores both colors to Mixed; second undo restores original widths.
+    doc.update(TestAction.Undo)
+    assert_eq(doc.color_descriptor().state, PropertyState.Mixed)?
+    assert_eq(doc.width_descriptor().state, PropertyState.Uniform(40))?
+    doc.update(TestAction.Undo)
+    assert(*doc.history.current() == initial)?
+    assert(!doc.history.can_undo())?
+    assert(doc.history.can_redo())?
+
+    // Single selection shows Uniform for the one selected shape.
+    doc.update(TestAction.Select(1))
+    assert_eq(doc.width_descriptor().state, PropertyState.Uniform(40))?
+    assert_eq(doc.color_descriptor().state, PropertyState<u32>.Uniform(0xb32653ff))?
+
+    // Empty selection shows Unavailable and ignores edits without adding history.
+    doc.update(TestAction.Select(0))
+    assert_eq(doc.width_descriptor().state, PropertyState.Unavailable)?
+    assert_eq(doc.color_descriptor().state, PropertyState.Unavailable)?
+    doc.update(TestAction.Set(TestEdit.Width(75)))
+    assert(*doc.history.current() == initial)?
+    assert_eq(doc.history.undo_depth(), 0)?
+}
+
+test "property sheet supports full keyboard traversal, activation, undo shortcuts, and visual rendering" {
+    let mut driver = Driver<TestDocument, TestAction>.new(TestDocument.new(), 440.0, 340.0)
+    assert(check_accessibility(&driver.program.tree).is_ok())?
+    let before_img = driver.screenshot().unwrap()
+
+    // Tab traversal reaches controls in document order: select-a -> select-b -> width-40.
+    let _ = driver.press(Key.Tab, Modifiers.none())
+    assert_eq(driver.focused_key(), Option.Some("select-a"))?
+    let _ = driver.press(Key.Tab, Modifiers.none())
+    assert_eq(driver.focused_key(), Option.Some("select-b"))?
+    let _ = driver.press(Key.Tab, Modifiers.none())
+    assert_eq(driver.focused_key(), Option.Some("width-40"))?
+
+    // Enter activates the focused property control for both selected objects.
+    let _ = driver.press(Key.Enter, Modifiers.none())
+    assert_eq(driver.program.model.width_descriptor().state, PropertyState.Uniform(40))?
+    assert_eq(driver.program.model.history.undo_depth(), 1)?
+    let after_edit_img = driver.screenshot().unwrap()
+    assert(!compare_images(&before_img, &after_edit_img, 0).matches())?
+
+    // Tab forward to color-navy and activate via Space.
+    let _ = driver.press(Key.Tab, Modifiers.none())
+    assert_eq(driver.focused_key(), Option.Some("width-75"))?
+    let _ = driver.press(Key.Tab, Modifiers.none())
+    assert_eq(driver.focused_key(), Option.Some("color-berry"))?
+    let _ = driver.press(Key.Tab, Modifiers.none())
+    assert_eq(driver.focused_key(), Option.Some("color-navy"))?
+    let _ = driver.press(Key.Space, Modifiers.none())
+    assert_eq(driver.program.model.color_descriptor().state, PropertyState<u32>.Uniform(0x225d99ff))?
+
+    // Keyboard Undo via Ctrl+Z undoes color; F9 undoes width.
+    let mut ctrl = Modifiers.none()
+    ctrl.ctrl = true
+    let _ = driver.press(Key.Letter('z'), ctrl)
+    assert_eq(driver.program.model.color_descriptor().state, PropertyState.Mixed)?
+    let _ = driver.press(Key.F9, Modifiers.none())
+    assert_eq(driver.program.model.width_descriptor().state, PropertyState.Mixed)?
+
+    // Redo via Ctrl+Y reapplies width atomically.
+    let _ = driver.press(Key.Letter('y'), ctrl)
+    assert_eq(driver.program.model.width_descriptor().state, PropertyState.Uniform(40))?
+
+    // Deselecting both via keyboard disables property controls cleanly.
+    assert(driver.focus("select-a"))?
+    let _ = driver.press(Key.Space, Modifiers.none())
+    assert(driver.focus("select-b"))?
+    let _ = driver.press(Key.Space, Modifiers.none())
+    assert_eq(driver.program.model.width_descriptor().state, PropertyState.Unavailable)?
+    assert(!driver.click("width-40"))?
+    let empty_img = driver.screenshot().unwrap()
+    assert(!compare_images(&after_edit_img, &empty_img, 0).matches())?
+}

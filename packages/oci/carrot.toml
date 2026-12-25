@@ -1,0 +1,5 @@
+[package]
+name = "oci"
+version = "0.1.0"
+edition = "2027"
+description = "Local OCI Image Layout v1.0 deterministic writer, inspector, and verifier"

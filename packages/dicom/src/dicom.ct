@@ -1,0 +1,1270 @@
+//! Read-only local DICOM Part 10 reader for synthetic scientific-imaging fixtures (issue #1914).
+//!
+//! Strictly non-clinical: intended for synthetic scientific-imaging test fixtures, local image
+//! inspection, and uncompressed single-frame pixel extraction under explicit resource bounds.
+
+use std.fs
+
+/// Implicit VR Little Endian Transfer Syntax UID (`1.2.840.10008.1.2`).
+const UID_IMPLICIT_VR_LE: str = "1.2.840.10008.1.2"
+
+/// Explicit VR Little Endian Transfer Syntax UID (`1.2.840.10008.1.2.1`).
+const UID_EXPLICIT_VR_LE: str = "1.2.840.10008.1.2.1"
+
+/// Errors returned while opening, parsing, or extracting pixels from a DICOM dataset.
+///
+/// ```
+/// use dicom
+/// let bad: [u8; 4] = [0, 1, 2, 3]
+/// assert_eq(dicom.DicomDataset.from_bytes(bad[0..4]).unwrap_err(), dicom.DicomError.InvalidMagic)
+/// ```
+error enum DicomError : Clone, Eq, Debug {
+    InvalidMagic "input does not start with a 128-byte preamble followed by DICM",
+    Truncated "unexpected end of DICOM data",
+    InvalidHeader(String) "malformed DICOM header: {0}",
+    MissingTransferSyntax "missing Transfer Syntax UID (0002,0010) in File Meta Information",
+    UnsupportedTransferSyntax(String) "unsupported DICOM Transfer Syntax UID: {0}",
+    UnsupportedFeature(String) "unsupported DICOM feature: {0}",
+    EncapsulatedPixelData "encapsulated or compressed pixel data is not supported",
+    MultiFrameUnsupported(u32) "multi-frame DICOM datasets ({0} frames) are not supported",
+    MissingMetadata(String) "missing required DICOM metadata tag: {0}",
+    InvalidValue(String) "invalid DICOM element value: {0}",
+    PixelLengthMismatch {
+        expected: usize,
+        actual: usize,
+    } "pixel payload length {actual} does not match expected {expected} bytes",
+    LimitExceeded(String) "DICOM input exceeds configured limit: {0}",
+    Io(String) "I/O error reading DICOM file: {0}",
+}
+
+/// Supported uncompressed little-endian DICOM transfer syntaxes.
+///
+/// ```
+/// use dicom
+/// assert_eq(dicom.TransferSyntax.ExplicitVrLittleEndian.uid(), "1.2.840.10008.1.2.1")
+/// assert_eq(dicom.TransferSyntax.ImplicitVrLittleEndian.uid(), "1.2.840.10008.1.2")
+/// ```
+enum TransferSyntax : Copy, Clone, Eq, Debug {
+    ImplicitVrLittleEndian,
+    ExplicitVrLittleEndian,
+}
+
+TransferSyntax {
+    /// Returns the canonical DICOM UID string for this transfer syntax.
+    ///
+    /// ```
+    /// use dicom
+    /// assert_eq(dicom.TransferSyntax.ExplicitVrLittleEndian.uid(), "1.2.840.10008.1.2.1")
+    /// ```
+    fn uid(&self): str {
+        match *self {
+            TransferSyntax.ImplicitVrLittleEndian => UID_IMPLICIT_VR_LE,
+            TransferSyntax.ExplicitVrLittleEndian => UID_EXPLICIT_VR_LE,
+        }
+    }
+}
+
+/// Configurable safety bounds enforced when reading DICOM datasets and extracting pixels.
+///
+/// ```
+/// use dicom
+/// let limits = dicom.DicomLimits.default()
+/// assert_eq(limits.max_elements, 8192)
+/// assert_eq(limits.max_rows, 8192)
+/// ```
+struct DicomLimits : Copy, Clone, Eq, Debug {
+    max_file_bytes: usize,
+    max_elements: usize,
+    max_rows: u16,
+    max_cols: u16,
+    max_pixel_bytes: usize,
+}
+
+DicomLimits {
+    /// Default bounds: 64 MiB file size, 8,192 elements, 8,192x8,192 image dimensions, and 32 MiB pixel payload.
+    ///
+    /// ```
+    /// use dicom
+    /// let limits = dicom.DicomLimits.default()
+    /// assert_eq(limits.max_file_bytes, 67108864)
+    /// assert_eq(limits.max_pixel_bytes, 33554432)
+    /// ```
+    fn default(): DicomLimits {
+        DicomLimits {
+            max_file_bytes: 64 * 1024 * 1024,
+            max_elements: 8192,
+            max_rows: 8192,
+            max_cols: 8192,
+            max_pixel_bytes: 32 * 1024 * 1024,
+        }
+    }
+}
+
+/// A DICOM `(group, element)` data element tag.
+///
+/// ```
+/// use dicom
+/// let tag = dicom.DicomTag.new(0x0028, 0x0010)
+/// assert_eq(tag.format_hex().as_str(), "(0028,0010)")
+/// ```
+struct DicomTag : Copy, Clone, Eq, Debug {
+    group: u16,
+    element: u16,
+}
+
+priv const HEX_DIGITS: str = "0123456789ABCDEF"
+
+priv fn push_hex_u16(out: &mut String, v: u16) {
+    let n = v as usize
+    let d3 = (n >> 12) & 0xF
+    let d2 = (n >> 8) & 0xF
+    let d1 = (n >> 4) & 0xF
+    let d0 = n & 0xF
+    out.push_str(HEX_DIGITS.get(d3, d3 + 1).unwrap())
+    out.push_str(HEX_DIGITS.get(d2, d2 + 1).unwrap())
+    out.push_str(HEX_DIGITS.get(d1, d1 + 1).unwrap())
+    out.push_str(HEX_DIGITS.get(d0, d0 + 1).unwrap())
+}
+
+DicomTag {
+    /// Creates a new DICOM tag from its 16-bit group and element numbers.
+    ///
+    /// ```
+    /// use dicom
+    /// let tag = dicom.DicomTag.new(0x7FE0, 0x0010)
+    /// assert_eq(tag.group, 0x7FE0)
+    /// assert_eq(tag.element, 0x0010)
+    /// ```
+    fn new(group: u16, element: u16): DicomTag {
+        DicomTag { group: group, element: element }
+    }
+
+    /// Formats this tag in standard `(GGGG,EEEE)` uppercase hexadecimal notation.
+    ///
+    /// ```
+    /// use dicom
+    /// assert_eq(dicom.DicomTag.new(0x0002, 0x0010).format_hex().as_str(), "(0002,0010)")
+    /// ```
+    fn format_hex(&self): String {
+        let mut out = String.from("(")
+        push_hex_u16(&mut out, self.group)
+        out.push(',')
+        push_hex_u16(&mut out, self.element)
+        out.push(')')
+        out
+    }
+}
+
+/// One parsed DICOM data element with its tag, Value Representation (when explicit or inferred), and raw payload bytes.
+///
+/// ```
+/// use dicom
+/// let elem = dicom.DicomElement {
+///     tag: dicom.DicomTag.new(0x0028, 0x0010),
+///     vr: String.from("US"),
+///     value: List.from([64 as u8, 0 as u8]),
+/// }
+/// assert_eq(elem.as_u16().unwrap(), 64)
+/// ```
+struct DicomElement : Clone, Eq, Debug {
+    tag: DicomTag,
+    vr: String,
+    value: List<u8>,
+}
+
+DicomElement {
+    /// Returns the raw payload bytes of this element.
+    ///
+    /// ```
+    /// use dicom
+    /// let elem = dicom.DicomElement {
+    ///     tag: dicom.DicomTag.new(0x0008, 0x0060),
+    ///     vr: String.from("CS"),
+    ///     value: List.from([67 as u8, 84 as u8]),
+    /// }
+    /// assert_eq(elem.raw_bytes().len(), 2)
+    /// ```
+    fn raw_bytes(&self): [u8] {
+        self.value.as_slice()
+    }
+
+    /// Decodes the element payload as a trimmed UTF-8/ASCII string, stripping DICOM trailing NUL and space padding.
+    ///
+    /// ```
+    /// use dicom
+    /// let elem = dicom.DicomElement {
+    ///     tag: dicom.DicomTag.new(0x0008, 0x0060),
+    ///     vr: String.from("CS"),
+    ///     value: List.from([77 as u8, 82 as u8, 32 as u8, 0 as u8]),
+    /// }
+    /// assert_eq(elem.as_string().unwrap().as_str(), "MR")
+    /// ```
+    fn as_string(&self): Result<String, DicomError> {
+        let mut end = self.value.len()
+        while end > 0 && (self.value[end - 1] == 0 || self.value[end - 1] == 32) {
+            end = end - 1
+        }
+        let mut start: usize = 0
+        while start < end && self.value[start] == 32 {
+            start = start + 1
+        }
+        let mut slice = List<u8>.with_capacity(end - start)
+        let mut i = start
+        while i < end {
+            slice.push(self.value[i])
+            i = i + 1
+        }
+        match String.from_utf8(slice) {
+            Result.Ok(s) => Result.Ok(s),
+            Result.Err(_) => Result.Err(DicomError.InvalidValue(format("non-UTF-8 text in {}", self.tag.format_hex()))),
+        }
+    }
+
+    /// Decodes a 2-byte little-endian unsigned 16-bit integer (VR `US` or implicit 2-byte integer).
+    ///
+    /// ```
+    /// use dicom
+    /// let elem = dicom.DicomElement {
+    ///     tag: dicom.DicomTag.new(0x0028, 0x0011),
+    ///     vr: String.from("US"),
+    ///     value: List.from([0x00 as u8, 0x01 as u8]),
+    /// }
+    /// assert_eq(elem.as_u16().unwrap(), 256)
+    /// ```
+    fn as_u16(&self): Result<u16, DicomError> {
+        if self.value.len() != 2 {
+            return Result.Err(
+                DicomError.InvalidValue(
+                    format(
+                        "expected 2 bytes for u16 in {}, found {}",
+                        self.tag.format_hex(),
+                        self.value.len(),
+                    ),
+                ),
+            )
+        }
+        Result.Ok((self.value[0] as u16) | ((self.value[1] as u16) << 8))
+    }
+
+    /// Decodes a 4-byte (or 2-byte) little-endian unsigned 32-bit integer (VR `UL` or `US`).
+    ///
+    /// ```
+    /// use dicom
+    /// let elem = dicom.DicomElement {
+    ///     tag: dicom.DicomTag.new(0x0002, 0x0000),
+    ///     vr: String.from("UL"),
+    ///     value: List.from([0x10 as u8, 0x00, 0x00, 0x00]),
+    /// }
+    /// assert_eq(elem.as_u32().unwrap(), 16)
+    /// ```
+    fn as_u32(&self): Result<u32, DicomError> {
+        if self.value.len() == 2 {
+            return Result.Ok(self.as_u16()? as u32)
+        }
+        if self.value.len() != 4 {
+            return Result.Err(
+                DicomError.InvalidValue(
+                    format(
+                        "expected 4 bytes for u32 in {}, found {}",
+                        self.tag.format_hex(),
+                        self.value.len(),
+                    ),
+                ),
+            )
+        }
+        let v =
+            (self.value[0] as u32) |
+            ((self.value[1] as u32) << 8) |
+            ((self.value[2] as u32) << 16) |
+            ((self.value[3] as u32) << 24)
+        Result.Ok(v)
+    }
+
+    /// Parses a DICOM Integer String (`IS`) element as a signed 64-bit integer.
+    ///
+    /// ```
+    /// use dicom
+    /// let elem = dicom.DicomElement {
+    ///     tag: dicom.DicomTag.new(0x0028, 0x0008),
+    ///     vr: String.from("IS"),
+    ///     value: List.from([49 as u8, 32 as u8]),
+    /// }
+    /// assert_eq(elem.as_int_string().unwrap(), 1)
+    /// ```
+    fn as_int_string(&self): Result<i64, DicomError> {
+        let s = self.as_string()?
+        if s.is_empty() {
+            return Result.Err(DicomError.InvalidValue(format("empty integer string in {}", self.tag.format_hex())))
+        }
+        match i64.parse(s.as_str()) {
+            Result.Ok(n) => Result.Ok(n),
+            Result.Err(_) => Result.Err(
+                DicomError.InvalidValue(format("invalid integer '{}' in {}", s, self.tag.format_hex())),
+            ),
+        }
+    }
+}
+
+/// Decoded single-frame uncompressed pixel sample buffer.
+///
+/// ```
+/// use dicom
+/// let samples = dicom.PixelSamples.Gray8(List.from([0 as u8, 128, 255]))
+/// assert_eq(samples.len(), 3)
+/// ```
+enum PixelSamples : Clone, Eq, Debug {
+    Gray8(List<u8>),
+    Gray16(List<u16>),
+    Gray16Signed(List<i16>),
+    Rgb8(List<u8>),
+}
+
+PixelSamples {
+    /// Returns the number of scalar samples in the buffer (`rows * columns * samples_per_pixel`).
+    ///
+    /// ```
+    /// use dicom
+    /// let samples = dicom.PixelSamples.Gray16(List.from([10 as u16, 20]))
+    /// assert_eq(samples.len(), 2)
+    /// ```
+    fn len(&self): usize {
+        match *self {
+            PixelSamples.Gray8(xs) => xs.len(),
+            PixelSamples.Gray16(xs) => xs.len(),
+            PixelSamples.Gray16Signed(xs) => xs.len(),
+            PixelSamples.Rgb8(xs) => xs.len(),
+        }
+    }
+}
+
+/// Extracted single-frame uncompressed pixel data together with image geometry and bit-depth metadata.
+///
+/// ```
+/// use dicom
+/// let px = dicom.PixelData {
+///     rows: 1,
+///     columns: 2,
+///     bits_allocated: 8,
+///     bits_stored: 8,
+///     samples_per_pixel: 1,
+///     pixel_representation: 0,
+///     photometric_interpretation: String.from("MONOCHROME2"),
+///     samples: dicom.PixelSamples.Gray8(List.from([10 as u8, 20])),
+/// }
+/// assert_eq(px.samples.len(), 2)
+/// ```
+struct PixelData : Clone, Eq, Debug {
+    rows: u16,
+    columns: u16,
+    bits_allocated: u16,
+    bits_stored: u16,
+    samples_per_pixel: u16,
+    pixel_representation: u16,
+    photometric_interpretation: String,
+    samples: PixelSamples,
+}
+
+/// A parsed local DICOM Part 10 dataset.
+///
+/// ```
+/// use dicom
+/// let short: [u8; 4] = [68, 73, 67, 77]
+/// assert_eq(dicom.DicomDataset.from_bytes(short[0..4]).unwrap_err(), dicom.DicomError.InvalidMagic)
+/// ```
+struct DicomDataset : Clone, Debug {
+    priv transfer_syntax_uid: String,
+    priv transfer_syntax: TransferSyntax,
+    priv elements: List<DicomElement>,
+}
+
+priv fn read_u16_le(buf: [u8], pos: &mut usize): Result<u16, DicomError> {
+    let p = *pos
+    if p + 2 > buf.len() {
+        return Result.Err(DicomError.Truncated)
+    }
+    let v = (buf[p] as u16) | ((buf[p + 1] as u16) << 8)
+    *pos = p + 2
+    Result.Ok(v)
+}
+
+priv fn read_u32_le(buf: [u8], pos: &mut usize): Result<u32, DicomError> {
+    let p = *pos
+    if p + 4 > buf.len() {
+        return Result.Err(DicomError.Truncated)
+    }
+    let v = (buf[p] as u32) | ((buf[p + 1] as u32) << 8) | ((buf[p + 2] as u32) << 16) | ((buf[p + 3] as u32) << 24)
+    *pos = p + 4
+    Result.Ok(v)
+}
+
+priv fn is_long_explicit_vr(vr: str): bool {
+    vr == "OB"
+        || vr == "OD"
+        || vr == "OF"
+        || vr == "OL"
+        || vr == "OV"
+        || vr == "OW"
+        || vr == "SQ"
+        || vr == "SV"
+        || vr == "UC"
+        || vr == "UN"
+        || vr == "UR"
+        || vr == "UT"
+        || vr == "UV"
+}
+
+priv fn is_ascii_upper_vr(b0: u8, b1: u8): bool {
+    b0 >= 65 && b0 <= 90 && b1 >= 65 && b1 <= 90
+}
+
+priv fn infer_implicit_vr(tag: DicomTag): str {
+    if tag.group == 0x0008 && tag.element == 0x0060 {
+        return "CS"
+    }
+    if tag.group == 0x0028 {
+        if tag.element == 0x0002
+            || tag.element == 0x0010
+            || tag.element == 0x0011
+            || tag.element == 0x0100
+            || tag.element == 0x0101
+            || tag.element == 0x0102
+            || tag.element == 0x0103 {
+            return "US"
+        }
+        if tag.element == 0x0004 {
+            return "CS"
+        }
+        if tag.element == 0x0008 {
+            return "IS"
+        }
+    }
+    if tag.group == 0x7FE0 && tag.element == 0x0010 {
+        return "OW"
+    }
+    "UN"
+}
+
+priv fn parse_transfer_syntax(uid: str): Result<TransferSyntax, DicomError> {
+    if uid == UID_IMPLICIT_VR_LE {
+        return Result.Ok(TransferSyntax.ImplicitVrLittleEndian)
+    }
+    if uid == UID_EXPLICIT_VR_LE {
+        return Result.Ok(TransferSyntax.ExplicitVrLittleEndian)
+    }
+    Result.Err(DicomError.UnsupportedTransferSyntax(uid.to_string()))
+}
+
+priv fn read_element(
+    buf: [u8],
+    pos: &mut usize,
+    explicit_vr: bool,
+    limits: DicomLimits,
+): Result<DicomElement, DicomError> {
+    let group = read_u16_le(buf, pos)?
+    let element = read_u16_le(buf, pos)?
+    let tag = DicomTag.new(group, element)
+
+    let mut vr = String.new()
+    let mut value_len_u32: u32 = 0
+
+    if explicit_vr {
+        let p = *pos
+        if p + 2 > buf.len() {
+            return Result.Err(DicomError.Truncated)
+        }
+        let b0 = buf[p]
+        let b1 = buf[p + 1]
+        if !is_ascii_upper_vr(b0, b1) {
+            return Result.Err(DicomError.InvalidHeader(format("invalid explicit VR bytes at {}", tag.format_hex())))
+        }
+        let mut vr_s = String.new()
+        vr_s.push((b0 as u32).to_char().unwrap_or('?'))
+        vr_s.push((b1 as u32).to_char().unwrap_or('?'))
+        *pos = p + 2
+        if is_long_explicit_vr(vr_s.as_str()) {
+            let _reserved = read_u16_le(buf, pos)?
+            value_len_u32 = read_u32_le(buf, pos)?
+        } else {
+            value_len_u32 = read_u16_le(buf, pos)? as u32
+        }
+        vr = vr_s
+    } else {
+        value_len_u32 = read_u32_le(buf, pos)?
+        vr = String.from(infer_implicit_vr(tag))
+    }
+
+    if value_len_u32 == 0xFFFFFFFF {
+        if tag.group == 0x7FE0 && tag.element == 0x0010 {
+            return Result.Err(DicomError.EncapsulatedPixelData)
+        }
+        return Result.Err(DicomError.UnsupportedFeature(format("undefined-length element {}", tag.format_hex())))
+    }
+
+    let value_len = value_len_u32 as usize
+    if tag.group == 0x7FE0 && tag.element == 0x0010 && value_len > limits.max_pixel_bytes {
+        return Result.Err(
+            DicomError.LimitExceeded(
+                format(
+                    "pixel data length {value_len} exceeds max_pixel_bytes {}",
+                    limits.max_pixel_bytes,
+                ),
+            ),
+        )
+    }
+    let start = *pos
+    if start + value_len > buf.len() {
+        return Result.Err(DicomError.Truncated)
+    }
+    let mut payload = List<u8>.with_capacity(value_len)
+    let mut i: usize = 0
+    while i < value_len {
+        payload.push(buf[start + i])
+        i = i + 1
+    }
+    *pos = start + value_len
+    Result.Ok(DicomElement { tag: tag, vr: vr, value: payload })
+}
+
+DicomDataset {
+    /// Parses a DICOM Part 10 byte buffer under the configured resource limits.
+    ///
+    /// Rejects non-DICOM inputs, truncated streams, compressed or big-endian transfer syntaxes,
+    /// encapsulated pixel data, and datasets exceeding `limits`.
+    ///
+    /// ```
+    /// use dicom
+    /// let empty: List<u8> = List<u8>.new()
+    /// assert_eq(dicom.DicomDataset.from_bytes(empty.as_slice()).unwrap_err(), dicom.DicomError.InvalidMagic)
+    /// ```
+    fn from_bytes(bytes: [u8], limits: DicomLimits = DicomLimits.default()): Result<DicomDataset, DicomError> {
+        if bytes.len() > limits.max_file_bytes {
+            return Result.Err(
+                DicomError.LimitExceeded(
+                    format(
+                        "file length {} exceeds max_file_bytes {}",
+                        bytes.len(),
+                        limits.max_file_bytes,
+                    ),
+                ),
+            )
+        }
+        if bytes.len() < 132 {
+            return Result.Err(DicomError.InvalidMagic)
+        }
+        if bytes[128] != 68 || bytes[129] != 73 || bytes[130] != 67 || bytes[131] != 77 {
+            return Result.Err(DicomError.InvalidMagic)
+        }
+
+        let mut pos: usize = 132
+        let mut elements = List<DicomElement>.new()
+        let mut meta_end: Option<usize> = Option.None
+        let mut transfer_syntax_uid: Option<String> = Option.None
+
+        // Group 0002 File Meta Information is always encoded in Explicit VR Little Endian.
+        while pos < bytes.len() {
+            match meta_end {
+                Option.Some(limit_pos) => {
+                    if pos >= limit_pos {
+                        break
+                    }
+                }
+                Option.None => {}
+            }
+            if pos + 2 > bytes.len() {
+                return Result.Err(DicomError.Truncated)
+            }
+            let next_group = (bytes[pos] as u16) | ((bytes[pos + 1] as u16) << 8)
+            if next_group != 0x0002 {
+                break
+            }
+            if elements.len() >= limits.max_elements {
+                return Result.Err(
+                    DicomError.LimitExceeded(format("element count exceeds max_elements {}", limits.max_elements)),
+                )
+            }
+            let elem = read_element(bytes, &mut pos, true, limits)?
+            if elem.tag.group == 0x0002 && elem.tag.element == 0x0000 {
+                let group_len = elem.as_u32()? as usize
+                let end_pos = pos + group_len
+                if end_pos > bytes.len() {
+                    return Result.Err(DicomError.Truncated)
+                }
+                meta_end = Option.Some(end_pos)
+            } else if elem.tag.group == 0x0002 && elem.tag.element == 0x0010 {
+                let uid = elem.as_string()?
+                transfer_syntax_uid = Option.Some(uid)
+            }
+            elements.push(elem)
+        }
+
+        let ts_uid = match transfer_syntax_uid {
+            Option.Some(u) => u,
+            Option.None => return Result.Err(DicomError.MissingTransferSyntax),
+        }
+        let transfer_syntax = parse_transfer_syntax(ts_uid.as_str())?
+        let explicit_dataset = transfer_syntax == TransferSyntax.ExplicitVrLittleEndian
+
+        // Parse remaining dataset elements according to the negotiated transfer syntax.
+        while pos < bytes.len() {
+            if elements.len() >= limits.max_elements {
+                return Result.Err(
+                    DicomError.LimitExceeded(format("element count exceeds max_elements {}", limits.max_elements)),
+                )
+            }
+            let elem = read_element(bytes, &mut pos, explicit_dataset, limits)?
+            if elem.tag.group == 0x0028 && elem.tag.element == 0x0010 {
+                let r = elem.as_u16()?
+                if r > limits.max_rows {
+                    return Result.Err(DicomError.LimitExceeded(format("Rows {r} exceeds max_rows {}", limits.max_rows)))
+                }
+            } else if elem.tag.group == 0x0028 && elem.tag.element == 0x0011 {
+                let c = elem.as_u16()?
+                if c > limits.max_cols {
+                    return Result.Err(
+                        DicomError.LimitExceeded(format("Columns {c} exceeds max_cols {}", limits.max_cols)),
+                    )
+                }
+            }
+            elements.push(elem)
+        }
+
+        Result.Ok(DicomDataset {
+            transfer_syntax_uid: ts_uid,
+            transfer_syntax: transfer_syntax,
+            elements: elements,
+        })
+    }
+
+    /// Reads and parses a local DICOM Part 10 file from disk under `limits`.
+    ///
+    /// ```
+    /// use dicom
+    /// assert(dicom.DicomDataset.open("nonexistent-dicom-fixture.dcm").is_err())
+    /// ```
+    fn open(path: str, limits: DicomLimits = DicomLimits.default()): Result<DicomDataset, DicomError> {
+        let bytes = match fs.read(path) {
+            Result.Ok(b) => b,
+            Result.Err(e) => return Result.Err(DicomError.Io(e.to_string())),
+        }
+        DicomDataset.from_bytes(bytes.as_slice(), limits)
+    }
+
+    /// Returns the Transfer Syntax UID string from `(0002,0010)`.
+    ///
+    /// ```
+    /// use dicom
+    /// assert_eq(dicom.TransferSyntax.ExplicitVrLittleEndian.uid(), "1.2.840.10008.1.2.1")
+    /// ```
+    fn transfer_syntax_uid(&self): str {
+        self.transfer_syntax_uid.as_str()
+    }
+
+    /// Returns the parsed uncompressed `TransferSyntax` variant.
+    ///
+    /// ```
+    /// use dicom
+    /// assert_eq(dicom.TransferSyntax.ImplicitVrLittleEndian, dicom.TransferSyntax.ImplicitVrLittleEndian)
+    /// ```
+    fn transfer_syntax(&self): TransferSyntax {
+        self.transfer_syntax
+    }
+
+    /// Returns all parsed DICOM elements in file order.
+    ///
+    /// ```
+    /// use dicom
+    /// assert_eq(dicom.DicomLimits.default().max_elements, 8192)
+    /// ```
+    fn elements(&self): [DicomElement] {
+        self.elements.as_slice()
+    }
+
+    /// Looks up the first element matching `(group, element)`.
+    ///
+    /// ```
+    /// use dicom
+    /// assert_eq(dicom.DicomTag.new(0x0028, 0x0010).group, 0x0028)
+    /// ```
+    fn element(&self, group: u16, element: u16): Option<DicomElement> {
+        for e in self.elements.iter() {
+            if e.tag.group == group && e.tag.element == element {
+                return Option.Some(e.clone())
+            }
+        }
+        Option.None
+    }
+
+    /// Returns `Rows` `(0028,0010)` when present and valid.
+    ///
+    /// ```
+    /// use dicom
+    /// assert_eq(dicom.DicomTag.new(0x0028, 0x0010).element, 0x0010)
+    /// ```
+    fn rows(&self): Option<u16> {
+        match self.element(0x0028, 0x0010) {
+            Option.Some(e) => e.as_u16().ok(),
+            Option.None => Option.None,
+        }
+    }
+
+    /// Returns `Columns` `(0028,0011)` when present and valid.
+    ///
+    /// ```
+    /// use dicom
+    /// assert_eq(dicom.DicomTag.new(0x0028, 0x0011).element, 0x0011)
+    /// ```
+    fn columns(&self): Option<u16> {
+        match self.element(0x0028, 0x0011) {
+            Option.Some(e) => e.as_u16().ok(),
+            Option.None => Option.None,
+        }
+    }
+
+    /// Returns `BitsAllocated` `(0028,0100)` when present and valid.
+    ///
+    /// ```
+    /// use dicom
+    /// assert_eq(dicom.DicomTag.new(0x0028, 0x0100).element, 0x0100)
+    /// ```
+    fn bits_allocated(&self): Option<u16> {
+        match self.element(0x0028, 0x0100) {
+            Option.Some(e) => e.as_u16().ok(),
+            Option.None => Option.None,
+        }
+    }
+
+    /// Returns `BitsStored` `(0028,0101)` when present and valid.
+    ///
+    /// ```
+    /// use dicom
+    /// assert_eq(dicom.DicomTag.new(0x0028, 0x0101).element, 0x0101)
+    /// ```
+    fn bits_stored(&self): Option<u16> {
+        match self.element(0x0028, 0x0101) {
+            Option.Some(e) => e.as_u16().ok(),
+            Option.None => Option.None,
+        }
+    }
+
+    /// Returns `SamplesPerPixel` `(0028,0002)` when present and valid.
+    ///
+    /// ```
+    /// use dicom
+    /// assert_eq(dicom.DicomTag.new(0x0028, 0x0002).element, 0x0002)
+    /// ```
+    fn samples_per_pixel(&self): Option<u16> {
+        match self.element(0x0028, 0x0002) {
+            Option.Some(e) => e.as_u16().ok(),
+            Option.None => Option.None,
+        }
+    }
+
+    /// Returns `PhotometricInterpretation` `(0028,0004)` when present.
+    ///
+    /// ```
+    /// use dicom
+    /// assert_eq(dicom.DicomTag.new(0x0028, 0x0004).element, 0x0004)
+    /// ```
+    fn photometric_interpretation(&self): Option<String> {
+        match self.element(0x0028, 0x0004) {
+            Option.Some(e) => e.as_string().ok(),
+            Option.None => Option.None,
+        }
+    }
+
+    /// Returns `PixelRepresentation` `(0028,0103)` (`0` = unsigned, `1` = signed two's complement) when present.
+    ///
+    /// ```
+    /// use dicom
+    /// assert_eq(dicom.DicomTag.new(0x0028, 0x0103).element, 0x0103)
+    /// ```
+    fn pixel_representation(&self): Option<u16> {
+        match self.element(0x0028, 0x0103) {
+            Option.Some(e) => e.as_u16().ok(),
+            Option.None => Option.None,
+        }
+    }
+
+    /// Returns `NumberOfFrames` `(0028,0008)` parsed from its DICOM Integer String (`IS`) when present.
+    ///
+    /// ```
+    /// use dicom
+    /// assert_eq(dicom.DicomTag.new(0x0028, 0x0008).element, 0x0008)
+    /// ```
+    fn number_of_frames(&self): Option<u32> {
+        match self.element(0x0028, 0x0008) {
+            Option.Some(e) => {
+                match e.as_int_string() {
+                    Result.Ok(n) if n >= 0 => Option.Some(n as u32),
+                    _ => Option.None,
+                }
+            }
+            Option.None => Option.None,
+        }
+    }
+
+    /// Returns `Modality` `(0008,0060)` when present.
+    ///
+    /// ```
+    /// use dicom
+    /// assert_eq(dicom.DicomTag.new(0x0008, 0x0060).element, 0x0060)
+    /// ```
+    fn modality(&self): Option<String> {
+        match self.element(0x0008, 0x0060) {
+            Option.Some(e) => e.as_string().ok(),
+            Option.None => Option.None,
+        }
+    }
+
+    /// Extracts uncompressed single-frame pixel data from `(7FE0,0010)`.
+    ///
+    /// Enforces `limits`, rejects multi-frame datasets (`NumberOfFrames > 1`), supports 8-bit grayscale,
+    /// 16-bit unsigned/signed grayscale, and 8-bit RGB, and verifies that
+    /// `rows * columns * samples_per_pixel * (bits_allocated / 8) == pixel_payload.len()`.
+    ///
+    /// ```
+    /// use dicom
+    /// let limits = dicom.DicomLimits.default()
+    /// assert(limits.max_pixel_bytes > 0)
+    /// ```
+    fn extract_pixels(&self, limits: DicomLimits = DicomLimits.default()): Result<PixelData, DicomError> {
+        match self.element(0x0028, 0x0008) {
+            Option.Some(frames_elem) => {
+                let n = frames_elem.as_int_string()?
+                if n <= 0 {
+                    return Result.Err(DicomError.InvalidValue(format("NumberOfFrames must be >= 1, found {n}")))
+                }
+                if n > 1 {
+                    return Result.Err(DicomError.MultiFrameUnsupported(n as u32))
+                }
+            }
+            Option.None => {}
+        }
+
+        let rows = match self.rows() {
+            Option.Some(r) if r > 0 => r,
+            _ => return Result.Err(DicomError.MissingMetadata(String.from("Rows (0028,0010)"))),
+        }
+        let cols = match self.columns() {
+            Option.Some(c) if c > 0 => c,
+            _ => return Result.Err(DicomError.MissingMetadata(String.from("Columns (0028,0011)"))),
+        }
+        if rows > limits.max_rows {
+            return Result.Err(DicomError.LimitExceeded(format("Rows {rows} exceeds max_rows {}", limits.max_rows)))
+        }
+        if cols > limits.max_cols {
+            return Result.Err(DicomError.LimitExceeded(format("Columns {cols} exceeds max_cols {}", limits.max_cols)))
+        }
+
+        let bits_allocated = match self.bits_allocated() {
+            Option.Some(b) => b,
+            Option.None => return Result.Err(DicomError.MissingMetadata(String.from("BitsAllocated (0028,0100)"))),
+        }
+        if bits_allocated != 8 && bits_allocated != 16 {
+            return Result.Err(DicomError.UnsupportedFeature(format("BitsAllocated={bits_allocated}")))
+        }
+        let bits_stored = self.bits_stored() orelse bits_allocated
+        if bits_stored == 0 || bits_stored > bits_allocated {
+            return Result.Err(
+                DicomError.InvalidValue(
+                    format(
+                        "BitsStored {bits_stored} out of range for BitsAllocated {bits_allocated}",
+                    ),
+                ),
+            )
+        }
+
+        let samples_per_pixel = self.samples_per_pixel() orelse 1
+        if samples_per_pixel != 1 && !(samples_per_pixel == 3 && bits_allocated == 8) {
+            return Result.Err(
+                DicomError.UnsupportedFeature(
+                    format(
+                        "SamplesPerPixel={samples_per_pixel} with BitsAllocated={bits_allocated}",
+                    ),
+                ),
+            )
+        }
+
+        let pixel_representation = self.pixel_representation() orelse 0
+        if pixel_representation != 0 && pixel_representation != 1 {
+            return Result.Err(DicomError.InvalidValue(format("PixelRepresentation={pixel_representation}")))
+        }
+        if samples_per_pixel == 3 && pixel_representation != 0 {
+            return Result.Err(DicomError.UnsupportedFeature(String.from("signed RGB pixel representation")))
+        }
+
+        let photometric =
+            self.photometric_interpretation()
+            orelse if samples_per_pixel == 3 { String.from("RGB") } else { String.from("MONOCHROME2") }
+
+        let pixel_elem = match self.element(0x7FE0, 0x0010) {
+            Option.Some(e) => e,
+            Option.None => return Result.Err(DicomError.MissingMetadata(String.from("PixelData (7FE0,0010)"))),
+        }
+
+        let bytes_per_sample: u64 = (bits_allocated / 8) as u64
+        let expected_u64 = (rows as u64) * (cols as u64) * (samples_per_pixel as u64) * bytes_per_sample
+        if expected_u64 > (limits.max_pixel_bytes as u64) {
+            return Result.Err(
+                DicomError.LimitExceeded(
+                    format(
+                        "expected pixel payload {expected_u64} exceeds max_pixel_bytes {}",
+                        limits.max_pixel_bytes,
+                    ),
+                ),
+            )
+        }
+        let expected = expected_u64 as usize
+        let raw = pixel_elem.raw_bytes()
+        if raw.len() != expected {
+            return Result.Err(DicomError.PixelLengthMismatch { expected: expected, actual: raw.len() })
+        }
+
+        let samples = if samples_per_pixel == 3 && bits_allocated == 8 {
+            let mut out = List<u8>.with_capacity(expected)
+            for b in raw {
+                out.push(b)
+            }
+            PixelSamples.Rgb8(out)
+        } else if bits_allocated == 8 {
+            let mut out = List<u8>.with_capacity(expected)
+            for b in raw {
+                out.push(b)
+            }
+            PixelSamples.Gray8(out)
+        } else if pixel_representation == 0 {
+            let count = expected / 2
+            let mut out = List<u16>.with_capacity(count)
+            let mut i: usize = 0
+            while i < count {
+                let v = (raw[i * 2] as u16) | ((raw[i * 2 + 1] as u16) << 8)
+                out.push(v)
+                i = i + 1
+            }
+            PixelSamples.Gray16(out)
+        } else {
+            let count = expected / 2
+            let mut out = List<i16>.with_capacity(count)
+            let mut i: usize = 0
+            while i < count {
+                let v = (raw[i * 2] as u16) | ((raw[i * 2 + 1] as u16) << 8)
+                out.push(v as i16)
+                i = i + 1
+            }
+            PixelSamples.Gray16Signed(out)
+        }
+
+        Result.Ok(PixelData {
+            rows: rows,
+            columns: cols,
+            bits_allocated: bits_allocated,
+            bits_stored: bits_stored,
+            samples_per_pixel: samples_per_pixel,
+            pixel_representation: pixel_representation,
+            photometric_interpretation: photometric,
+            samples: samples,
+        })
+    }
+}
+
+// ----- synthetic DICOM fixture builders (test helpers) -----
+
+priv fn push_u16_le(out: &mut List<u8>, v: u16) {
+    out.push((v & 0xFF) as u8)
+    out.push(((v >> 8) & 0xFF) as u8)
+}
+
+priv fn push_u32_le(out: &mut List<u8>, v: u32) {
+    out.push((v & 0xFF) as u8)
+    out.push(((v >> 8) & 0xFF) as u8)
+    out.push(((v >> 16) & 0xFF) as u8)
+    out.push(((v >> 24) & 0xFF) as u8)
+}
+
+priv fn push_explicit_elem(out: &mut List<u8>, group: u16, element: u16, vr: str, payload: [u8], pad_byte: u8) {
+    push_u16_le(out, group)
+    push_u16_le(out, element)
+    let vr_bytes = vr.as_bytes()
+    out.push(vr_bytes[0])
+    out.push(vr_bytes[1])
+    let padded_len = if payload.len() % 2 == 1 { payload.len() + 1 } else { payload.len() }
+    if is_long_explicit_vr(vr) {
+        push_u16_le(out, 0)
+        push_u32_le(out, padded_len as u32)
+    } else {
+        push_u16_le(out, padded_len as u16)
+    }
+    for b in payload {
+        out.push(b)
+    }
+    if payload.len() % 2 == 1 {
+        out.push(pad_byte)
+    }
+}
+
+priv fn push_implicit_elem(out: &mut List<u8>, group: u16, element: u16, payload: [u8], pad_byte: u8) {
+    push_u16_le(out, group)
+    push_u16_le(out, element)
+    let padded_len = if payload.len() % 2 == 1 { payload.len() + 1 } else { payload.len() }
+    push_u32_le(out, padded_len as u32)
+    for b in payload {
+        out.push(b)
+    }
+    if payload.len() % 2 == 1 {
+        out.push(pad_byte)
+    }
+}
+
+priv fn make_part10_header(transfer_syntax_uid: str): List<u8> {
+    let mut out = List<u8>.new()
+    let mut i: usize = 0
+    while i < 128 {
+        out.push(0)
+        i = i + 1
+    }
+    // "DICM"
+    out.push(68)
+    out.push(73)
+    out.push(67)
+    out.push(77)
+
+    let mut meta_body = List<u8>.new()
+    push_explicit_elem(&mut meta_body, 0x0002, 0x0010, "UI", transfer_syntax_uid.as_bytes(), 0)
+
+    let mut len_bytes = List<u8>.new()
+    push_u32_le(&mut len_bytes, meta_body.len() as u32)
+    push_explicit_elem(&mut out, 0x0002, 0x0000, "UL", len_bytes.as_slice(), 0)
+    for b in meta_body {
+        out.push(b)
+    }
+    out
+}
+
+priv fn u16_bytes(v: u16): [u8; 2] {
+    [(v & 0xFF) as u8, ((v >> 8) & 0xFF) as u8]
+}
+
+test "Explicit VR Little Endian 8-bit grayscale synthetic fixture" {
+    let mut bytes = make_part10_header(UID_EXPLICIT_VR_LE)
+    push_explicit_elem(&mut bytes, 0x0008, 0x0060, "CS", "CT".as_bytes(), 32)
+    let spp = u16_bytes(1)
+    push_explicit_elem(&mut bytes, 0x0028, 0x0002, "US", spp[0..2], 0)
+    push_explicit_elem(&mut bytes, 0x0028, 0x0004, "CS", "MONOCHROME2".as_bytes(), 32)
+    let rows = u16_bytes(2)
+    push_explicit_elem(&mut bytes, 0x0028, 0x0010, "US", rows[0..2], 0)
+    let cols = u16_bytes(3)
+    push_explicit_elem(&mut bytes, 0x0028, 0x0011, "US", cols[0..2], 0)
+    let ba = u16_bytes(8)
+    push_explicit_elem(&mut bytes, 0x0028, 0x0100, "US", ba[0..2], 0)
+    let bs = u16_bytes(8)
+    push_explicit_elem(&mut bytes, 0x0028, 0x0101, "US", bs[0..2], 0)
+    let pr = u16_bytes(0)
+    push_explicit_elem(&mut bytes, 0x0028, 0x0103, "US", pr[0..2], 0)
+    let pixels: [u8; 6] = [10, 20, 30, 40, 50, 255]
+    push_explicit_elem(&mut bytes, 0x7FE0, 0x0010, "OB", pixels[0..6], 0)
+
+    let ds = DicomDataset.from_bytes(bytes.as_slice()).unwrap()
+    assert_eq(ds.transfer_syntax(), TransferSyntax.ExplicitVrLittleEndian)?
+    assert_eq(ds.transfer_syntax_uid(), UID_EXPLICIT_VR_LE)?
+    assert_eq(ds.modality().unwrap().as_str(), "CT")?
+    assert_eq(ds.rows(), Option.Some(2 as u16))?
+    assert_eq(ds.columns(), Option.Some(3 as u16))?
+    assert_eq(ds.bits_allocated(), Option.Some(8 as u16))?
+    assert_eq(ds.bits_stored(), Option.Some(8 as u16))?
+    assert_eq(ds.samples_per_pixel(), Option.Some(1 as u16))?
+    assert_eq(ds.photometric_interpretation().unwrap().as_str(), "MONOCHROME2")?
+
+    let px = ds.extract_pixels().unwrap()
+    assert_eq(px.rows, 2)?
+    assert_eq(px.columns, 3)?
+    match px.samples {
+        PixelSamples.Gray8(xs) => {
+            assert_eq(xs.len(), 6)?
+            assert_eq(xs[0], 10)?
+            assert_eq(xs[5], 255)?
+        }
+        _ => assert(false)?,
+    }
+}
+
+test "Explicit VR Little Endian 16-bit grayscale (unsigned and signed) and 8-bit RGB" {
+    let mut bytes = make_part10_header(UID_EXPLICIT_VR_LE)
+    push_explicit_elem(&mut bytes, 0x0008, 0x0060, "CS", "MR".as_bytes(), 32)
+    let spp = u16_bytes(1)
+    push_explicit_elem(&mut bytes, 0x0028, 0x0002, "US", spp[0..2], 0)
+    let rows = u16_bytes(2)
+    push_explicit_elem(&mut bytes, 0x0028, 0x0010, "US", rows[0..2], 0)
+    let cols = u16_bytes(2)
+    push_explicit_elem(&mut bytes, 0x0028, 0x0011, "US", cols[0..2], 0)
+    let ba = u16_bytes(16)
+    push_explicit_elem(&mut bytes, 0x0028, 0x0100, "US", ba[0..2], 0)
+    let bs = u16_bytes(12)
+    push_explicit_elem(&mut bytes, 0x0028, 0x0101, "US", bs[0..2], 0)
+    let pr = u16_bytes(0)
+    push_explicit_elem(&mut bytes, 0x0028, 0x0103, "US", pr[0..2], 0)
+    let mut raw16 = List<u8>.new()
+    push_u16_le(&mut raw16, 0)
+    push_u16_le(&mut raw16, 1024)
+    push_u16_le(&mut raw16, 2048)
+    push_u16_le(&mut raw16, 4095)
+    push_explicit_elem(&mut bytes, 0x7FE0, 0x0010, "OW", raw16.as_slice(), 0)
+
+    let ds = DicomDataset.from_bytes(bytes.as_slice()).unwrap()
+    let px = ds.extract_pixels().unwrap()
+    assert_eq(px.bits_allocated, 16)?
+    assert_eq(px.bits_stored, 12)?
+    match px.samples {
+        PixelSamples.Gray16(xs) => {
+            assert_eq(xs.len(), 4)?
+            assert_eq(xs[1], 1024)?
+            assert_eq(xs[3], 4095)?
+        }
+        _ => assert(false)?,
+    }
+
+    // 8-bit RGB synthetic fixture
+    let mut rgb = make_part10_header(UID_EXPLICIT_VR_LE)
+    let spp3 = u16_bytes(3)
+    push_explicit_elem(&mut rgb, 0x0028, 0x0002, "US", spp3[0..2], 0)
+    push_explicit_elem(&mut rgb, 0x0028, 0x0004, "CS", "RGB".as_bytes(), 32)
+    let r1 = u16_bytes(1)
+    push_explicit_elem(&mut rgb, 0x0028, 0x0010, "US", r1[0..2], 0)
+    let c2 = u16_bytes(2)
+    push_explicit_elem(&mut rgb, 0x0028, 0x0011, "US", c2[0..2], 0)
+    let ba8 = u16_bytes(8)
+    push_explicit_elem(&mut rgb, 0x0028, 0x0100, "US", ba8[0..2], 0)
+    let rgb_px: [u8; 6] = [255, 0, 0, 0, 255, 128]
+    push_explicit_elem(&mut rgb, 0x7FE0, 0x0010, "OB", rgb_px[0..6], 0)
+
+    let rgb_ds = DicomDataset.from_bytes(rgb.as_slice()).unwrap()
+    let rgb_data = rgb_ds.extract_pixels().unwrap()
+    assert_eq(rgb_data.samples_per_pixel, 3)?
+    match rgb_data.samples {
+        PixelSamples.Rgb8(xs) => {
+            assert_eq(xs.len(), 6)?
+            assert_eq(xs[0], 255)?
+            assert_eq(xs[4], 255)?
+            assert_eq(xs[5], 128)?
+        }
+        _ => assert(false)?,
+    }
+}
+
+test "Implicit VR Little Endian synthetic fixture and file open" {
+    let mut bytes = make_part10_header(UID_IMPLICIT_VR_LE)
+    push_implicit_elem(&mut bytes, 0x0008, 0x0060, "US".as_bytes(), 32)
+    let rows = u16_bytes(2)
+    push_implicit_elem(&mut bytes, 0x0028, 0x0010, rows[0..2], 0)
+    let cols = u16_bytes(2)
+    push_implicit_elem(&mut bytes, 0x0028, 0x0011, cols[0..2], 0)
+    let ba = u16_bytes(16)
+    push_implicit_elem(&mut bytes, 0x0028, 0x0100, ba[0..2], 0)
+    let pr = u16_bytes(1)
+    push_implicit_elem(&mut bytes, 0x0028, 0x0103, pr[0..2], 0)
+    let mut raw16 = List<u8>.new()
+    push_u16_le(&mut raw16, (-1000 as i16) as u16)
+    push_u16_le(&mut raw16, 0)
+    push_u16_le(&mut raw16, 500)
+    push_u16_le(&mut raw16, (-1 as i16) as u16)
+    push_implicit_elem(&mut bytes, 0x7FE0, 0x0010, raw16.as_slice(), 0)
+
+    fs.write("synthetic_implicit.dcm", bytes.as_slice()).unwrap()
+    let ds = DicomDataset.open("synthetic_implicit.dcm").unwrap()
+    assert_eq(ds.transfer_syntax(), TransferSyntax.ImplicitVrLittleEndian)?
+    assert_eq(ds.modality().unwrap().as_str(), "US")?
+    let px = ds.extract_pixels().unwrap()
+    match px.samples {
+        PixelSamples.Gray16Signed(xs) => {
+            assert_eq(xs.len(), 4)?
+            assert_eq(xs[0], -1000)?
+            assert_eq(xs[2], 500)?
+            assert_eq(xs[3], -1)?
+        }
+        _ => assert(false)?,
+    }
+    fs.remove_file("synthetic_implicit.dcm").unwrap()
+}
+
+test "Rejects compressed transfer syntaxes, multi-frame, encapsulated pixels, bounds, and truncation" {
+    // JPEG Baseline (Process 1) compressed syntax
+    let jpeg = make_part10_header("1.2.840.10008.1.2.4.50")
+    assert_eq(
+        DicomDataset.from_bytes(jpeg.as_slice()).unwrap_err(),
+        DicomError.UnsupportedTransferSyntax(String.from("1.2.840.10008.1.2.4.50")),
+    )?
+
+    // JPEG 2000 Lossless
+    let j2k = make_part10_header("1.2.840.10008.1.2.4.90")
+    assert_eq(
+        DicomDataset.from_bytes(j2k.as_slice()).unwrap_err(),
+        DicomError.UnsupportedTransferSyntax(String.from("1.2.840.10008.1.2.4.90")),
+    )?
+
+    // RLE Lossless & Deflated & Big Endian
+    let rle = make_part10_header("1.2.840.10008.1.2.5")
+    assert_eq(
+        DicomDataset.from_bytes(rle.as_slice()).unwrap_err(),
+        DicomError.UnsupportedTransferSyntax(String.from("1.2.840.10008.1.2.5")),
+    )?
+    let deflated = make_part10_header("1.2.840.10008.1.2.1.99")
+    assert_eq(
+        DicomDataset.from_bytes(deflated.as_slice()).unwrap_err(),
+        DicomError.UnsupportedTransferSyntax(String.from("1.2.840.10008.1.2.1.99")),
+    )?
+    let be = make_part10_header("1.2.840.10008.1.2.2")
+    assert_eq(
+        DicomDataset.from_bytes(be.as_slice()).unwrap_err(),
+        DicomError.UnsupportedTransferSyntax(String.from("1.2.840.10008.1.2.2")),
+    )?
+
+    // Encapsulated pixel data (undefined length 0xFFFFFFFF)
+    let mut enc = make_part10_header(UID_EXPLICIT_VR_LE)
+    push_u16_le(&mut enc, 0x7FE0)
+    push_u16_le(&mut enc, 0x0010)
+    enc.push(79)
+    enc.push(66)
+    push_u16_le(&mut enc, 0)
+    push_u32_le(&mut enc, 0xFFFFFFFF)
+    assert_eq(DicomDataset.from_bytes(enc.as_slice()).unwrap_err(), DicomError.EncapsulatedPixelData)?
+
+    // Multi-frame rejection
+    let mut mf = make_part10_header(UID_EXPLICIT_VR_LE)
+    push_explicit_elem(&mut mf, 0x0028, 0x0008, "IS", "4".as_bytes(), 32)
+    let r2 = u16_bytes(2)
+    push_explicit_elem(&mut mf, 0x0028, 0x0010, "US", r2[0..2], 0)
+    push_explicit_elem(&mut mf, 0x0028, 0x0011, "US", r2[0..2], 0)
+    let b8 = u16_bytes(8)
+    push_explicit_elem(&mut mf, 0x0028, 0x0100, "US", b8[0..2], 0)
+    let p4: [u8; 4] = [1, 2, 3, 4]
+    push_explicit_elem(&mut mf, 0x7FE0, 0x0010, "OB", p4[0..4], 0)
+    let mf_ds = DicomDataset.from_bytes(mf.as_slice()).unwrap()
+    assert_eq(mf_ds.number_of_frames(), Option.Some(4 as u32))?
+    assert_eq(mf_ds.extract_pixels().unwrap_err(), DicomError.MultiFrameUnsupported(4))?
+
+    // Pixel length mismatch (2x3 = 6 bytes expected, only 4 provided)
+    let mut mis = make_part10_header(UID_EXPLICIT_VR_LE)
+    let c3 = u16_bytes(3)
+    push_explicit_elem(&mut mis, 0x0028, 0x0010, "US", r2[0..2], 0)
+    push_explicit_elem(&mut mis, 0x0028, 0x0011, "US", c3[0..2], 0)
+    push_explicit_elem(&mut mis, 0x0028, 0x0100, "US", b8[0..2], 0)
+    push_explicit_elem(&mut mis, 0x7FE0, 0x0010, "OB", p4[0..4], 0)
+    let mis_ds = DicomDataset.from_bytes(mis.as_slice()).unwrap()
+    assert_eq(
+        mis_ds.extract_pixels().unwrap_err(),
+        DicomError.PixelLengthMismatch { expected: 6, actual: 4 },
+    )?
+
+    // Bounds enforcement (max_rows, max_elements, max_file_bytes, max_pixel_bytes)
+    let tight = DicomLimits {
+        max_file_bytes: 512,
+        max_elements: 3,
+        max_rows: 1,
+        max_cols: 1,
+        max_pixel_bytes: 2,
+    }
+    assert(DicomDataset.from_bytes(mis.as_slice(), tight).is_err())?
+
+    // Truncated stream
+    let truncated = mis.as_slice()[0..mis.len() - 2]
+    assert_eq(DicomDataset.from_bytes(truncated).unwrap_err(), DicomError.Truncated)?
+}

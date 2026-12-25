@@ -719,7 +719,7 @@ impl Globals {
                 return Ty::Error;
             }
         }
-        self.adt_instance_ty(g, resolved)
+        self.adt_instance_ty_at(g, resolved, span)
     }
 
     pub(crate) fn defs(&self) -> TypeDefs<'_> {

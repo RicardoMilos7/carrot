@@ -76,7 +76,7 @@ dependencies = []
 name = "images"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:0b0d5cd61bcf3060008c4ded3a8a73895e347b14161286cec277e223c227c3d3"
+checksum = "sha256:de7587bb9d992aca3f9acbb7216e19eef73191a98284c3679af0066a75627f02"
 dependencies = ["compress"]
 
 [[package]]
