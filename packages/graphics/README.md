@@ -1,6 +1,6 @@
 # `graphics`
 
-Two-dimensional vector graphics and anti-aliased rasterization in pure Carrot (issue #619).
+Two-dimensional vector graphics and anti-aliased rasterization in Carrot (issue #619).
 
 ```carrot
 use graphics
@@ -44,6 +44,13 @@ fn main() {
   opacity, transforms, gradient inheritance/focal points, and every `preserveAspectRatio` mode.
 - **Fixtures.** Tolerance-based image comparison (`compare_images`, `ImageDiff.matches`, `images_within_tolerance`)
   for reference PNG fixtures.
+
+## Speed and the GPU
+
+Fills and strokes use every core. `canvas.use_accelerator(Accelerator.Gpu)` makes a canvas collect its draws and run them
+together on the GPU when its pixels are read. A canvas starts with the choice of `images.set_accelerator` or
+`CARROT_ACCELERATOR`; under `Auto`, the default, canvases of a million pixels and more use the GPU when their draws are
+worth the transfers. Results on the GPU may differ by a few values per channel (GR11).
 
 ## Verification
 

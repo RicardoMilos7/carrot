@@ -1,0 +1,64 @@
+//! Work split over rows, and the raw buffers the kernels write.
+
+priv use std.atomic.AtomicUsize
+priv use std.target.{Arch, arch}
+
+/// Below this many units (about one byte operation each) a kernel runs on the calling thread.
+priv const PARALLEL_WORK: usize = 262144
+
+/// Runs `f(first, end)` over `0..rows` in bands, on the task scheduler when `work` units per row make it worth it.
+priv fn par_rows<F: Fn(usize, usize) + Send + Sync>(rows: usize, work: usize, f: F) {
+    // A condition of the target alone, so that WebAssembly builds hold no tasks.
+    if arch != Arch.Wasm32 {
+        if rows > 1 && rows * work >= PARALLEL_WORK {
+            in_tasks(rows, work, f)
+            return
+        }
+    }
+    f(0, rows)
+}
+
+priv fn in_tasks<F: Fn(usize, usize) + Send + Sync>(rows: usize, work: usize, f: F) {
+    let workers = task.workers()
+    let mut bands = rows * work / (PARALLEL_WORK / 4) + 1
+    if bands > workers * 3 {
+        bands = workers * 3
+    }
+    if bands > rows {
+        bands = rows
+    }
+    let next = AtomicUsize.new(0)
+    let run = &f
+    let take = || {
+        let mut band = next.fetch_add(1)
+        while band < bands {
+            run(rows * band / bands, rows * (band + 1) / bands)
+            band = next.fetch_add(1)
+        }
+    }
+    task.scope(|s| {
+        for _ in 1..workers {
+            s.spawn(|| { take() })
+        }
+        take()
+    })
+}
+
+/// A list of `len` elements whose contents the caller must write before anything reads them.
+priv unsafe fn unwritten<T: Copy>(len: usize): List<T> {
+    let mut out = List<T>.with_capacity(len)
+    out.len = len
+    out
+}
+
+/// The address of a list's first element. Kernels pass addresses to workers, which write disjoint rows.
+priv fn address<T>(list: &List<T>): usize {
+    slice_address(list.as_slice())
+}
+
+priv fn slice_address<T>(items: [T]): usize {
+    if items.is_empty() {
+        return 0
+    }
+    unsafe { (&items[0]) as CPtr<T> as usize }
+}

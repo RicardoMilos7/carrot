@@ -1,0 +1,641 @@
+//! Files and streams to write.
+priv use std.rw.{Seek, Write}
+priv use std.time.Duration
+
+priv use encoder.{AudioSettings, Encoder, VideoSettings, is_stable}
+priv use errors.VideoError
+priv use hardware.Hardware
+priv use input.{Chapter, Parameters, Stream}
+priv use library
+priv use memory.{allocated, at, c_text, check, text}
+priv use options.{Dictionary, Options}
+priv use packet.Packet
+priv use raw
+priv use streams
+priv use streams.{Bridge, Cancel, Interrupt, Memory, Storage}
+priv use values.{MediaKind, Rational, rational}
+
+/// How to open an output.
+///
+/// ```
+/// use video.{Options, OutputOptions}
+/// // An MP4 file that starts to play before all of it has arrived.
+/// let web = OutputOptions { options: Options.new().with("movflags", "+faststart"), ..OutputOptions.default() }
+/// assert_eq(web.options.len(), 1)
+/// ```
+struct OutputOptions : Clone, Default {
+    /// The name of the format; without one, the end of the file's name tells it.
+    format: Option<String>,
+    /// Options of the format and of the protocol.
+    options: Options,
+    /// The longest time that opening or one write may take.
+    timeout: Option<Duration>,
+    /// Stops the writing from another task.
+    cancel: Option<Cancel>,
+}
+
+/// A file or a network stream that is written packet by packet. Add the streams first; the first packet writes the
+/// start of the file, and `finish` its end.
+///
+/// ```
+/// use video.{Frame, Output, OutputOptions, PixelFormat, Rational, VideoSettings, is_available}
+/// if is_available() {
+///     let mut output = Output.to_memory("matroska", OutputOptions.default()).unwrap()
+///     let mut encoder = output.add_video("mpeg4", &VideoSettings.new(64, 48, Rational.new(25, 1))).unwrap()
+///     for _ in 0..25 {
+///         let frame = Frame.video(64, 48, PixelFormat.yuv420p()).unwrap()
+///         output.write_all(encoder.encode(&frame).unwrap()).unwrap()
+///     }
+///     output.write_all(encoder.finish().unwrap()).unwrap()
+///     assert(output.finish().unwrap().len() > 100)
+/// }
+/// ```
+struct Output {
+    priv raw: CPtr<raw.AVFormatContext>,
+    priv bridge: Option<Bridge>,
+    priv interrupt: Heap<Interrupt>,
+    priv options: Options,
+    priv owns_file: bool,
+    priv started: bool,
+}
+
+unsafe Output : Send {}
+
+Output : Drop {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.raw.is_null() {
+                if self.owns_file {
+                    let _ = raw.avio_closep(at(&mut (*self.raw).pb))
+                }
+                raw.avformat_free_context(self.raw)
+            }
+        }
+    }
+}
+
+Output {
+    /// Creates a file, or replaces it, in the format that the end of its name tells.
+    ///
+    /// ```
+    /// use video.{Output, is_available}
+    /// if is_available() {
+    ///     let output = Output.create("movie.mp4").unwrap()
+    ///     assert(output.format() == "mp4")
+    /// }
+    /// ```
+    fn create(url: str): Result<Output, VideoError> {
+        Output.create_with(url, OutputOptions.default())
+    }
+
+    /// Creates a file or connects to a URL (`rtmp`, `srt`, `udp`, `http`) with options.
+    ///
+    /// ```
+    /// use video.{Output, OutputOptions, is_available}
+    /// if is_available() {
+    ///     let raw = OutputOptions { format: Option.Some(String.from("rawvideo")), ..OutputOptions.default() }
+    ///     assert(Output.create_with("pixels.bin", raw).unwrap().format() == "rawvideo")
+    /// }
+    /// ```
+    fn create_with(url: str, options: OutputOptions): Result<Output, VideoError> {
+        Output.begin(url, Option.None, options)
+    }
+
+    /// Writes to memory in a format, such as `mp4`, `matroska`, or `gif`. `finish` gives the bytes.
+    ///
+    /// ```
+    /// use video.{Output, OutputOptions, is_available}
+    /// if is_available() {
+    ///     assert(Output.to_memory("no such format", OutputOptions.default()).is_err())
+    /// }
+    /// ```
+    fn to_memory(format: str, options: OutputOptions): Result<Output, VideoError> {
+        library.load()?
+        let bridge = Bridge.new(Storage.InMemory(Memory { data: .new(), position: 0 }), true)?
+        let mut options = options
+        options.format = Option.Some(format.to_string())
+        Output.begin("", Option.Some(bridge), options)
+    }
+
+    /// Writes through Carrot code in a format.
+    ///
+    /// ```
+    /// use std.rw.Cursor
+    /// use video.{Output, OutputOptions, is_available}
+    /// if is_available() {
+    ///     assert(Output.to_writer(Cursor.empty(), "mp4", OutputOptions.default()).is_ok())
+    /// }
+    /// ```
+    fn to_writer<W: Write + Seek + Send>(writer: W, format: str, options: OutputOptions): Result<Output, VideoError> {
+        library.load()?
+        let bridge = Bridge.new(Storage.Custom(streams.Writer { inner: writer }), true)?
+        let mut options = options
+        options.format = Option.Some(format.to_string())
+        Output.begin("", Option.Some(bridge), options)
+    }
+
+    priv fn begin(url: str, bridge: Option<Bridge>, options: OutputOptions): Result<Output, VideoError> {
+        library.load()?
+        let c_url = c_text(url, "address")?
+        unsafe {
+            let mut context: CPtr<raw.AVFormatContext> = CPtr.null()
+            let format = options.format.clone()
+            let code = match format {
+                Option.Some(name) => {
+                    let c_name = c_text(name, "format")?
+                    raw.avformat_alloc_output_context2(
+                        at(&mut context),
+                        CPtr.null(),
+                        c_name.as_ptr(),
+                        c_url.as_ptr(),
+                    )
+                }
+                Option.None => {
+                    raw.avformat_alloc_output_context2(at(&mut context), CPtr.null(), CPtr.null(), c_url.as_ptr())
+                }
+            }
+            if code < 0 || context.is_null() {
+                return match options.format.clone() {
+                    Option.Some(name) => errors.unsupported("the output format {name}"),
+                    Option.None => errors.unsupported("the end of the name {url}: no format has it"),
+                }
+            }
+            let mut output = Output {
+                raw: context,
+                bridge: Option.None,
+                interrupt: Interrupt.new(options.cancel.clone(), options.timeout),
+                options: options.options.clone(),
+                owns_file: false,
+                started: false,
+            }
+            (*context).interrupt_callback = (*output.interrupt).callback()
+            if let Option.Some(bridge) = bridge {
+                (*context).pb = bridge.context
+                (*context).flags |= raw.AVFMT_FLAG_CUSTOM_IO
+                output.bridge = Option.Some(bridge)
+            } else if (*(*context).oformat).flags & raw.AVFMT_NOFILE == 0 {
+                let mut dictionary = Dictionary.from(&output.options)?
+                (*output.interrupt).begin()
+                let code = raw.avio_open2(
+                    at(&mut (*context).pb),
+                    c_url.as_ptr(),
+                    raw.AVIO_FLAG_WRITE,
+                    at(&mut (*context).interrupt_callback),
+                    dictionary.place(),
+                )
+                let _ = check(code, "create {url}")?
+                output.owns_file = true
+                // What the protocol did not take is for the format.
+                output.options = Options.read(dictionary.pointer)
+            }
+            Result.Ok(output)
+        }
+    }
+
+    priv fn checked(&mut self, code: i32, action: str): Result<i32, VideoError> {
+        match check(code, action) {
+            Result.Ok(code) => Result.Ok(code),
+            Result.Err(e) => {
+                match self.bridge {
+                    Option.Some(mut bridge) => Result.Err(bridge.explain(e)),
+                    Option.None => Result.Err(e),
+                }
+            }
+        }
+    }
+
+    /// FFmpeg's name of the format.
+    ///
+    /// ```
+    /// use video.{Output, OutputOptions, is_available}
+    /// if is_available() {
+    ///     assert(Output.to_memory("webm", OutputOptions.default()).unwrap().format() == "webm")
+    /// }
+    /// ```
+    fn format(&self): String {
+        unsafe { text((*(*self.raw).oformat).name) }
+    }
+
+    /// The codec that the format usually has for a kind of stream, if it has any.
+    ///
+    /// ```
+    /// use video.{MediaKind, Output, OutputOptions, is_available}
+    /// if is_available() {
+    ///     let ogg = Output.to_memory("ogg", OutputOptions.default()).unwrap()
+    ///     assert(ogg.default_codec(MediaKind.Audio).is_some())
+    ///     assert_eq(ogg.default_codec(MediaKind.Data), Option.None)
+    /// }
+    /// ```
+    fn default_codec(&self, kind: MediaKind): Option<String> {
+        unsafe {
+            let format = (*self.raw).oformat
+            let id = match kind {
+                MediaKind.Video | MediaKind.Audio | MediaKind.Subtitle => {
+                    raw.av_guess_codec(format, CPtr.null(), (*self.raw).url, CPtr.null(), kind.to_raw())
+                }
+                _ => 0,
+            }
+            if id == 0 {
+                return Option.None
+            }
+            if id == raw.AV_CODEC_ID_MPEG4 || !is_stable(raw.avcodec_find_encoder(id)) {
+                // This FFmpeg has no encoder for it, so take another codec that the format can hold. It names the old
+                // MPEG-4 for MP4 files if x264 is missing, although it may have another encoder of H.264.
+                let others = match kind {
+                    MediaKind.Video => ["h264", "vp9", "av1", "mpeg4"],
+                    MediaKind.Audio => ["aac", "opus", "flac", "mp3"],
+                    _ => ["", "", "", ""],
+                }
+                for name in others {
+                    let c_name = CString.from(name)
+                    let descriptor = raw.avcodec_descriptor_get_by_name(c_name.as_ptr())
+                    if !descriptor.is_null() && raw.avformat_query_codec(format, (*descriptor).id, 0) == 1 {
+                        if is_stable(raw.avcodec_find_encoder((*descriptor).id)) {
+                            return Option.Some(name.to_string())
+                        }
+                    }
+                }
+            }
+            Option.Some(text(raw.avcodec_get_name(id)))
+        }
+    }
+
+    priv fn global_header(&self): bool {
+        unsafe { (*(*self.raw).oformat).flags & raw.AVFMT_GLOBALHEADER != 0 }
+    }
+
+    /// Adds a stream of video, and gives the encoder that makes its packets on the processor.
+    ///
+    /// ```
+    /// use video.{Output, OutputOptions, Rational, VideoSettings, is_available}
+    /// if is_available() {
+    ///     let mut output = Output.to_memory("avi", OutputOptions.default()).unwrap()
+    ///     let encoder = output.add_video("mpeg4", &VideoSettings.new(64, 48, Rational.new(25, 1))).unwrap()
+    ///     assert_eq(encoder.stream(), 0)
+    /// }
+    /// ```
+    fn add_video(&mut self, codec: str, settings: &VideoSettings): Result<Encoder, VideoError> {
+        self.add_video_on(codec, settings, Hardware.Cpu)
+    }
+
+    /// Adds a stream of video that a graphics card encodes if `hardware` says so.
+    ///
+    /// ```
+    /// use video.{Hardware, Output, OutputOptions, Rational, VideoSettings, is_available}
+    /// if is_available() {
+    ///     let mut output = Output.to_memory("mp4", OutputOptions.default()).unwrap()
+    ///     let settings = VideoSettings.new(1280, 720, Rational.new(30, 1))
+    ///     println("{output.add_video_on("h264", &settings, Hardware.Auto).is_ok()}")
+    /// }
+    /// ```
+    fn add_video_on(
+        &mut self,
+        codec: str,
+        settings: &VideoSettings,
+        hardware: Hardware,
+    ): Result<Encoder, VideoError> {
+        self.not_started()?
+        let mut encoder = Encoder.open_video(codec, settings, &hardware, self.global_header())?
+        encoder.stream = self.add_encoder(&encoder)?
+        Result.Ok(encoder)
+    }
+
+    /// Adds a stream of audio, and gives the encoder that makes its packets.
+    ///
+    /// ```
+    /// use video.{AudioSettings, Output, OutputOptions, is_available}
+    /// if is_available() {
+    ///     let mut output = Output.to_memory("mp4", OutputOptions.default()).unwrap()
+    ///     assert(output.add_audio("aac", &AudioSettings.new(48000, 2).unwrap()).is_ok())
+    /// }
+    /// ```
+    fn add_audio(&mut self, codec: str, settings: &AudioSettings): Result<Encoder, VideoError> {
+        self.not_started()?
+        let mut encoder = Encoder.open_audio(codec, settings, self.global_header())?
+        encoder.stream = self.add_encoder(&encoder)?
+        Result.Ok(encoder)
+    }
+
+    priv fn add_encoder(&mut self, encoder: &Encoder): Result<usize, VideoError> {
+        let index = self.add_stream(encoder.parameters(), encoder.time_base())?
+        unsafe {
+            let stream = *((*self.raw).streams + index)
+            (*stream).avg_frame_rate = encoder.frame_rate.to_raw()
+            (*stream).sample_aspect_ratio = (*encoder.raw).sample_aspect_ratio
+        }
+        Result.Ok(index)
+    }
+
+    /// Adds a stream for packets made elsewhere, and gives its number, which its packets must have. `time_base` is a
+    /// wish; the packets are written with the times of their own.
+    ///
+    /// ```
+    /// use video.{AudioSettings, Encoder, Output, OutputOptions, is_available}
+    /// if is_available() {
+    ///     let encoder = Encoder.audio("flac", &AudioSettings.new(48000, 2).unwrap()).unwrap()
+    ///     let mut output = Output.to_memory("matroska", OutputOptions.default()).unwrap()
+    ///     assert_eq(output.add_stream(encoder.parameters(), encoder.time_base()).unwrap(), 0)
+    /// }
+    /// ```
+    fn add_stream(&mut self, parameters: &Parameters, time_base: Rational): Result<usize, VideoError> {
+        self.not_started()?
+        unsafe {
+            let stream = allocated(raw.avformat_new_stream(self.raw, CPtr.null()), "add a stream")?
+            let _ = check(raw.avcodec_parameters_copy((*stream).codecpar, parameters.raw), "add a stream")?
+            // The tag of the codec depends on the format, so that of another file may be wrong.
+            (*(*stream).codecpar).codec_tag = 0
+            (*stream).time_base = time_base.to_raw()
+            Result.Ok((*stream).index as usize)
+        }
+    }
+
+    /// Adds a stream like one of an input, with its tags and roles, to copy its packets without decoding them.
+    ///
+    /// ```
+    /// use video.{Input, Output}
+    /// fn copy(from: str, to: str): Result<()> {
+    ///     let mut input = Input.open(from)?
+    ///     let mut output = Output.create(to)?
+    ///     for stream in input.streams() {
+    ///         let _ = output.add_copy(&stream)?
+    ///     }
+    ///     while let Option.Some(packet) = input.read()? {
+    ///         output.write(&packet)?
+    ///     }
+    ///     let _ = output.finish()?
+    ///     Result.Ok(())
+    /// }
+    /// assert(copy("missing.mkv", "copy.mp4").is_err())
+    /// ```
+    fn add_copy(&mut self, from: &Stream): Result<usize, VideoError> {
+        let index = self.add_stream(from.parameters(), from.time_base())?
+        unsafe {
+            let stream = *((*self.raw).streams + index)
+            (*stream).avg_frame_rate = from.frame_rate().to_raw()
+            (*stream).disposition = from.disposition
+            (*stream).sample_aspect_ratio = (*(*stream).codecpar).sample_aspect_ratio
+            from.metadata().write(at(&mut (*stream).metadata))?
+        }
+        Result.Ok(index)
+    }
+
+    /// Puts a file into the output, such as a font for the subtitles. Matroska can hold them.
+    ///
+    /// ```
+    /// use video.{Output, OutputOptions, is_available}
+    /// if is_available() {
+    ///     let mut output = Output.to_memory("matroska", OutputOptions.default()).unwrap()
+    ///     output.add_attachment("notes.txt", "text/plain", "hello".as_bytes()).unwrap()
+    /// }
+    /// ```
+    fn add_attachment(&mut self, name: str, mime: str, data: [u8]): Result<(), VideoError> {
+        self.not_started()?
+        if data.is_empty() || data.len() > 1000000000 {
+            return errors.invalid("an attachment of {data.len()} bytes")
+        }
+        unsafe {
+            let stream = allocated(raw.avformat_new_stream(self.raw, CPtr.null()), "add an attachment")?
+            let parameters = (*stream).codecpar
+            (*parameters).codec_type = raw.AVMEDIA_TYPE_ATTACHMENT
+            (*parameters).codec_id = raw.AV_CODEC_ID_NONE
+            // FFmpeg reads a few bytes past the end.
+            let copy = allocated(raw.av_mallocz(data.len() + 64), "add an attachment")? as CPtr<u8>
+            let _ = memcpy(copy, &data[0] as CPtr<u8>, data.len())
+            (*parameters).extradata = copy
+            (*parameters).extradata_size = data.len() as i32
+            Options.new().with("filename", name).with("mimetype", mime).write(at(&mut (*stream).metadata))
+        }
+    }
+
+    priv fn not_started(&self): Result<(), VideoError> {
+        if self.started {
+            return errors.invalid("the first packet is written, so nothing can be added to the start of the file")
+        }
+        Result.Ok(())
+    }
+
+    /// Sets the tags of the file, such as `title` and `artist`.
+    ///
+    /// ```
+    /// use video.{Options, Output, OutputOptions, is_available}
+    /// if is_available() {
+    ///     let mut output = Output.to_memory("mp4", OutputOptions.default()).unwrap()
+    ///     output.set_metadata(&Options.new().with("title", "Holidays")).unwrap()
+    /// }
+    /// ```
+    fn set_metadata(&mut self, metadata: &Options): Result<(), VideoError> {
+        self.not_started()?
+        unsafe { metadata.write(at(&mut (*self.raw).metadata)) }
+    }
+
+    /// Sets the tags of a stream, such as `language`.
+    ///
+    /// ```
+    /// use video.{AudioSettings, Options, Output, OutputOptions, is_available}
+    /// if is_available() {
+    ///     let mut output = Output.to_memory("mp4", OutputOptions.default()).unwrap()
+    ///     let sound = output.add_audio("aac", &AudioSettings.new(48000, 2).unwrap()).unwrap()
+    ///     output.set_stream_metadata(sound.stream(), &Options.new().with("language", "spa")).unwrap()
+    /// }
+    /// ```
+    fn set_stream_metadata(&mut self, stream: usize, metadata: &Options): Result<(), VideoError> {
+        self.not_started()?
+        unsafe { metadata.write(at(&mut (*self.stream(stream)?).metadata)) }
+    }
+
+    /// Sets the roles of a stream, by the names that `Stream.roles` gives.
+    ///
+    /// ```
+    /// use video.{AudioSettings, Output, OutputOptions, is_available}
+    /// if is_available() {
+    ///     let mut output = Output.to_memory("mp4", OutputOptions.default()).unwrap()
+    ///     let sound = output.add_audio("aac", &AudioSettings.new(48000, 2).unwrap()).unwrap()
+    ///     output.set_roles(sound.stream(), List.from(["default"])).unwrap()
+    ///     assert(output.set_roles(sound.stream(), List.from(["no such role"])).is_err())
+    /// }
+    /// ```
+    fn set_roles(&mut self, stream: usize, roles: List<str>): Result<(), VideoError> {
+        self.not_started()?
+        let mut bits: i32 = 0
+        for role in roles.iter() {
+            let c_name = c_text(role, "role")?
+            let bit = unsafe { raw.av_disposition_from_string(c_name.as_ptr()) }
+            if bit <= 0 {
+                return errors.unsupported("the role {role}")
+            }
+            bits |= bit
+        }
+        unsafe { (*self.stream(stream)?).disposition = bits }
+        Result.Ok(())
+    }
+
+    /// Sets the chapters of the file, in place of those it has.
+    ///
+    /// ```
+    /// use video.{Chapter, Output, OutputOptions, is_available}
+    /// if is_available() {
+    ///     let mut output = Output.to_memory("matroska", OutputOptions.default()).unwrap()
+    ///     let chapters = List.from([Chapter.new("One", 0.0, 10.0), Chapter.new("Two", 10.0, 25.0)])
+    ///     output.set_chapters(chapters).unwrap()
+    /// }
+    /// ```
+    fn set_chapters(&mut self, chapters: List<Chapter>): Result<(), VideoError> {
+        self.not_started()?
+        for chapter in chapters.iter() {
+            if !(chapter.start >= 0.0 && chapter.end >= chapter.start) {
+                return errors.invalid("a chapter from {chapter.start} to {chapter.end}")
+            }
+        }
+        let milliseconds = Rational.new(1, 1000)
+        unsafe {
+            for i in 0..(*self.raw).nb_chapters as usize {
+                let chapter = *((*self.raw).chapters + i)
+                raw.av_dict_free(at(&mut (*chapter).metadata))
+                raw.av_free(chapter as CPtr<CVoid>)
+            }
+            (*self.raw).nb_chapters = 0
+            raw.av_freep(at(&mut (*self.raw).chapters) as CPtr<CVoid>)
+            if chapters.is_empty() {
+                return Result.Ok(())
+            }
+            let list = allocated(raw.av_malloc_array(chapters.len(), 8), "set the chapters")?
+            (*self.raw).chapters = list as CPtr<CPtr<raw.AVChapter>>
+            for (i, chapter) in chapters.iter().enumerate() {
+                let place = allocated(raw.av_mallocz(raw.AVChapter.size()), "set the chapters")? as CPtr<raw.AVChapter>
+                *((*self.raw).chapters + i) = place
+                (*self.raw).nb_chapters += 1
+                (*place).id = i as i64 + 1
+                (*place).time_base = milliseconds.to_raw()
+                (*place).start = milliseconds.ticks(chapter.start)
+                (*place).end = milliseconds.ticks(chapter.end)
+                chapter.metadata.write(at(&mut (*place).metadata))?
+            }
+        }
+        Result.Ok(())
+    }
+
+    priv unsafe fn stream(&self, index: usize): Result<CPtr<raw.AVStream>, VideoError> {
+        if index >= (*self.raw).nb_streams as usize {
+            return errors.invalid("there is no stream {index}")
+        }
+        Result.Ok(*((*self.raw).streams + index))
+    }
+
+    /// Writes the start of the file. The first packet does this by itself.
+    ///
+    /// ```
+    /// use video.{AudioSettings, Output, OutputOptions, is_available}
+    /// if is_available() {
+    ///     let mut output = Output.to_memory("wav", OutputOptions.default()).unwrap()
+    ///     let _ = output.add_audio("pcm_s16le", &AudioSettings.new(8000, 1).unwrap()).unwrap()
+    ///     output.start().unwrap()
+    /// }
+    /// ```
+    fn start(&mut self): Result<(), VideoError> {
+        if self.started {
+            return Result.Ok(())
+        }
+        let mut dictionary = Dictionary.from(&self.options)?
+        (*self.interrupt).begin()
+        let code = unsafe { raw.avformat_write_header(self.raw, dictionary.place()) }
+        self.checked(code, "write the start of the file")?
+        self.started = true
+        dictionary.all_used("the output")
+    }
+
+    /// Writes a packet to the stream of its number. The packets of the streams may come in any order that does not
+    /// let one get far ahead: FFmpeg keeps them until it knows which is next.
+    ///
+    /// ```
+    /// use video.{Output, OutputOptions, Packet, is_available}
+    /// if is_available() {
+    ///     let mut output = Output.to_memory("mp4", OutputOptions.default()).unwrap()
+    ///     assert(output.write(&Packet.new("x".as_bytes()).unwrap()).is_err())
+    /// }
+    /// ```
+    fn write(&mut self, packet: &Packet): Result<(), VideoError> {
+        unsafe {
+            let stream = self.stream(packet.stream())?
+            self.start()?
+            let mut copy = (*packet).clone()
+            if packet.time_base().num == 0 {
+                copy.set_time_base(rational((*stream).time_base))
+            }
+            copy.rescale(rational((*stream).time_base))
+            (*copy.raw).pos = -1
+            (*self.interrupt).begin()
+            // This takes the data out of the copy.
+            let code = raw.av_interleaved_write_frame(self.raw, copy.raw)
+            self.checked(code, "write a packet")?
+        }
+        Result.Ok(())
+    }
+
+    /// Writes packets one after the other.
+    ///
+    /// ```
+    /// use video.{Output, OutputOptions, is_available}
+    /// if is_available() {
+    ///     let mut output = Output.to_memory("mp4", OutputOptions.default()).unwrap()
+    ///     output.write_all(List.new()).unwrap()
+    /// }
+    /// ```
+    fn write_all(&mut self, packets: List<Packet>): Result<(), VideoError> {
+        for packet in packets {
+            self.write(&packet)?
+        }
+        Result.Ok(())
+    }
+
+    /// Writes the end of the file and closes it. Gives the bytes of an output in memory, and an empty list
+    /// otherwise. An output that is dropped without this is not complete, and most formats cannot be read then.
+    ///
+    /// ```
+    /// use video.{AudioSettings, ChannelLayout, Frame, Output, OutputOptions, is_available}
+    /// if is_available() {
+    ///     let mut output = Output.to_memory("wav", OutputOptions.default()).unwrap()
+    ///     let mut encoder = output.add_audio("pcm_s16le", &AudioSettings.new(8000, 1).unwrap()).unwrap()
+    ///     let tone = Frame.from_f32([0.5 as f32, -0.5][0..2], 8000, &ChannelLayout.mono()).unwrap()
+    ///     output.write_all(encoder.encode(&tone).unwrap()).unwrap()
+    ///     output.write_all(encoder.finish().unwrap()).unwrap()
+    ///     assert(output.finish().unwrap().as_slice().starts_with("RIFF".as_bytes()))
+    /// }
+    /// ```
+    fn finish(self): Result<List<u8>, VideoError> {
+        let mut output = self
+        output.start()?
+        (*output.interrupt).begin()
+        let code = unsafe { raw.av_write_trailer(output.raw) }
+        output.checked(code, "write the end of the file")?
+        if output.owns_file {
+            output.owns_file = false
+            // The last bytes go to the disk here, so a full disk shows here.
+            let code = unsafe { raw.avio_closep(at(&mut (*output.raw).pb)) }
+            let _ = check(code, "close the file")?
+        }
+        match output.bridge.take() {
+            Option.Some(mut bridge) => {
+                unsafe { raw.avio_flush(bridge.context) }
+                Result.Ok(bridge.take_memory())
+            }
+            Option.None => Result.Ok(.new()),
+        }
+    }
+
+    /// FFmpeg's structure, for the functions of `raw`. The output keeps owning it.
+    ///
+    /// ```
+    /// use video.{Output, OutputOptions, is_available}
+    /// if is_available() {
+    ///     let output = Output.to_memory("mp4", OutputOptions.default()).unwrap()
+    ///     unsafe { assert_eq((*output.raw_context()).nb_streams, 0) }
+    /// }
+    /// ```
+    unsafe fn raw_context(&self): CPtr<raw.AVFormatContext> {
+        self.raw
+    }
+}
+
+c {
+    priv fn memcpy(to: CPtr<u8>, from: CPtr<u8>, size: usize): CPtr<u8>
+}

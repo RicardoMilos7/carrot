@@ -1,0 +1,891 @@
+//! Pictures and sound to compressed data.
+priv use std.cstring.CString
+
+priv use errors.{END, VideoError}
+priv use frame.Frame
+priv use hardware.{Hardware, check_codec}
+priv use input.Parameters
+priv use library
+priv use memory.{again, allocated, at, c_text, check, text}
+priv use options.{Dictionary, Options}
+priv use packet.Packet
+priv use raw
+priv use scaler.{Resampler, ScaleQuality, Scaler}
+priv use values.{AudioSpec, ChannelLayout, ColorInfo, MediaKind, PixelFormat, Rational, SampleFormat, rational, size}
+
+/// How to compress video.
+///
+/// ```
+/// use video.{Options, Rational, VideoSettings}
+/// let settings = VideoSettings {
+///     quality: Option.Some(20),
+///     options: Options.new().with("preset", "slow"),
+///     ..VideoSettings.new(1920, 1080, Rational.new(30, 1))
+/// }
+/// assert_eq(settings.height, 1080)
+/// ```
+struct VideoSettings : Clone, Debug {
+    width: u32,
+    height: u32,
+    frame_rate: Rational,
+    /// The unit of the frames' times. By default one frame; choose a smaller one, such as 1/1000, for frames that
+    /// do not come at a steady rate.
+    time_base: Rational,
+    /// The pixel format, or the first one that the encoder takes, which is `yuv420p` for most.
+    format: Option<PixelFormat>,
+    /// Bits in a second, 0 to leave it to `quality` or to the encoder.
+    bit_rate: u64,
+    /// The quality, in the scale of the encoder: lower is better, and 18 to 28 is usual for H.264 and HEVC and 20 to
+    /// 40 for AV1 and VP9.
+    quality: Option<u32>,
+    /// The most frames from one that players can start at to the next, or the encoder's own choice.
+    key_interval: Option<u32>,
+    /// The most B-frames in a row, or the encoder's own choice.
+    b_frames: Option<u32>,
+    /// The shape of a pixel.
+    pixel_aspect: Rational,
+    /// How the numbers stand for colors. Frames converted from RGB have BT.709 from 720 lines up, and BT.601 below.
+    color: ColorInfo,
+    /// How many threads encode, 0 for the encoder's own choice.
+    threads: u32,
+    /// The method for frames of another size.
+    scaling: ScaleQuality,
+    /// Options of the encoder, such as `preset`, `tune`, or `profile` (`registry.encoder_options`).
+    options: Options,
+}
+
+VideoSettings {
+    /// The encoder's own choices for a size and a rate.
+    ///
+    /// ```
+    /// use video.{Rational, VideoSettings}
+    /// assert_eq(VideoSettings.new(640, 480, Rational.new(25, 1)).time_base, Rational.new(1, 25))
+    /// ```
+    fn new(width: u32, height: u32, frame_rate: Rational): VideoSettings {
+        VideoSettings {
+            width,
+            height,
+            frame_rate,
+            time_base: frame_rate.inverse(),
+            format: Option.None,
+            bit_rate: 0,
+            quality: Option.None,
+            key_interval: Option.None,
+            b_frames: Option.None,
+            pixel_aspect: Rational.new(1, 1),
+            color: ColorInfo.default(),
+            threads: 0,
+            scaling: ScaleQuality.Bicubic,
+            options: Options.new(),
+        }
+    }
+}
+
+/// How to compress audio.
+///
+/// ```
+/// use video.AudioSettings
+/// let settings = AudioSettings { bit_rate: 192000, ..AudioSettings.new(48000, 2).unwrap() }
+/// assert_eq(settings.layout.name(), "stereo")
+/// ```
+struct AudioSettings : Clone, Debug {
+    /// Samples in a second. An encoder that does not have the rate takes the nearest one above it, or its highest.
+    rate: u32,
+    layout: ChannelLayout,
+    /// The sample format, or the first one that the encoder takes.
+    format: Option<SampleFormat>,
+    /// Bits in a second, 0 for the encoder's own choice.
+    bit_rate: u64,
+    /// Options of the encoder.
+    options: Options,
+}
+
+AudioSettings {
+    /// The encoder's own choices for a rate and a number of channels.
+    ///
+    /// ```
+    /// use video.AudioSettings
+    /// assert_eq(AudioSettings.new(44100, 1).unwrap().rate, 44100)
+    /// ```
+    fn new(rate: u32, channels: u32): Result<AudioSettings, VideoError> {
+        Result.Ok(
+            AudioSettings {
+                rate,
+                layout: ChannelLayout.of(channels)?,
+                format: Option.None,
+                bit_rate: 0,
+                options: Options.new(),
+            },
+        )
+    }
+}
+
+/// Makes packets of frames. Frames of another size, pixel format, rate, or sample format than the encoder's are
+/// converted.
+///
+/// ```
+/// use video.{Encoder, Frame, PixelFormat, Rational, VideoSettings, is_available}
+/// if is_available() {
+///     let mut encoder = Encoder.video("mpeg4", &VideoSettings.new(64, 48, Rational.new(25, 1))).unwrap()
+///     let mut bytes: usize = 0
+///     for i in 0..10 {
+///         let mut frame = Frame.video(64, 48, PixelFormat.gray8()).unwrap()
+///         frame.set_pts(i as i64)
+///         for packet in encoder.encode(&frame).unwrap() {
+///             bytes += packet.data().len()
+///         }
+///     }
+///     for packet in encoder.finish().unwrap() {
+///         bytes += packet.data().len()
+///     }
+///     assert(bytes > 0)
+/// }
+/// ```
+struct Encoder {
+    priv raw: CPtr<raw.AVCodecContext>,
+    priv parameters: Parameters,
+    priv time_base: Rational,
+    priv frame_rate: Rational,
+    priv convert: Convert,
+    // The stream of the output that made the encoder, which its packets get.
+    priv stream: usize,
+    // The time after the last frame, for those without one.
+    priv next: i64,
+}
+
+priv enum Convert {
+    Pictures(Scaler),
+    Sound(SoundQueue),
+}
+
+// Audio in the form of the encoder, cut into the frames it wants.
+priv struct SoundQueue {
+    resampler: Resampler,
+    spec: AudioSpec,
+    fifo: CPtr<raw.AVAudioFifo>,
+    // The time of the first sample in the queue.
+    start: i64,
+}
+
+SoundQueue : Drop {
+    fn drop(&mut self) {
+        unsafe { raw.av_audio_fifo_free(self.fifo) }
+    }
+}
+
+unsafe Encoder : Send {}
+
+Encoder : Drop {
+    fn drop(&mut self) {
+        unsafe { raw.avcodec_free_context(at(&mut self.raw)) }
+    }
+}
+
+// What a graphics card can encode, by codec: the encoders to try, the best first.
+priv const GPU_ENCODERS: [(str, [str; 6]); 5] = [
+    ("h264", ["h264_nvenc", "h264_amf", "h264_qsv", "h264_videotoolbox", "h264_mf", ""]),
+    ("hevc", ["hevc_nvenc", "hevc_amf", "hevc_qsv", "hevc_videotoolbox", "hevc_mf", ""]),
+    ("av1", ["av1_nvenc", "av1_amf", "av1_qsv", "av1_mf", "", ""]),
+    ("vp9", ["vp9_qsv", "", "", "", "", ""]),
+    ("mjpeg", ["mjpeg_qsv", "mjpeg_videotoolbox", "", "", "", ""]),
+]
+
+// The encoders of the processor to prefer to the first in FFmpeg's list.
+priv const CPU_ENCODERS: [(str, [str; 3]); 6] = [
+    ("h264", ["libx264", "libopenh264", ""]),
+    ("hevc", ["libx265", "libkvazaar", ""]),
+    ("av1", ["libsvtav1", "libaom-av1", "librav1e"]),
+    ("vp9", ["libvpx-vp9", "", ""]),
+    ("opus", ["libopus", "", ""]),
+    ("mp3", ["libmp3lame", "", ""]),
+]
+
+priv fn find(name: str): Result<CPtr<raw.AVCodec>, VideoError> {
+    let c_name = c_text(name, "encoder")?
+    unsafe { Result.Ok(raw.avcodec_find_encoder_by_name(c_name.as_ptr())) }
+}
+
+// FFmpeg has unfinished encoders, such as its own one for Vorbis, that it only opens on demand.
+priv unsafe fn is_stable(codec: CPtr<raw.AVCodec>): bool {
+    !codec.is_null() && (*codec).capabilities & raw.AV_CODEC_CAP_EXPERIMENTAL == 0
+}
+
+// The encoders for a codec or the one of that name, in the order to try them.
+priv fn candidates(codec: str, hardware: &Hardware): Result<List<CPtr<raw.AVCodec>>, VideoError> {
+    let mut found = List<CPtr<raw.AVCodec>>.new()
+    unsafe {
+        let mut add = |name: str|: Result<(), VideoError> {
+            if !name.is_empty() {
+                let encoder = find(name)?
+                if !encoder.is_null() {
+                    found.push(encoder)
+                }
+            }
+            Result.Ok(())
+        }
+        let mut is_codec = false
+        if *hardware != Hardware.Cpu {
+            for (name, encoders) in GPU_ENCODERS {
+                if name == codec {
+                    is_codec = true
+                    for encoder in encoders {
+                        // `cuda`, `amf`, `qsv`, and the others are in the names of their encoders.
+                        let right = match *hardware {
+                            Hardware.Named(kind) => {
+                                encoder.ends_with("_{if kind == "cuda" { "nvenc" } else { kind.as_str() }}")
+                            }
+                            _ => true,
+                        }
+                        if right {
+                            add(encoder)?
+                        }
+                    }
+                }
+            }
+        }
+        if *hardware == Hardware.Cpu || *hardware == Hardware.Auto {
+            for (name, encoders) in CPU_ENCODERS {
+                if name == codec {
+                    for encoder in encoders {
+                        add(encoder)?
+                    }
+                }
+            }
+        }
+        let c_name = c_text(codec, "codec")?
+        let exact = raw.avcodec_find_encoder_by_name(c_name.as_ptr())
+        let on_cpu = *hardware == Hardware.Auto || *hardware == Hardware.Cpu
+        if is_stable(exact) {
+            if !is_codec || on_cpu {
+                found.push(exact)
+            }
+        } else if on_cpu {
+            let descriptor = raw.avcodec_descriptor_get_by_name(c_name.as_ptr())
+            if !descriptor.is_null() {
+                let first = raw.avcodec_find_encoder((*descriptor).id)
+                if !first.is_null() {
+                    found.push(first)
+                }
+            }
+            if found.is_empty() && !exact.is_null() {
+                found.push(exact)
+            }
+        }
+    }
+    if found.is_empty() {
+        return errors.unsupported("encoding {codec} with this FFmpeg and this choice of hardware")
+    }
+    Result.Ok(found)
+}
+
+// The values of one kind that an encoder takes, or an empty list if it takes all.
+priv unsafe fn supported<T: Copy>(codec: CPtr<raw.AVCodec>, kind: i32): List<T> {
+    let mut values: CPtr<CVoid> = CPtr.null()
+    let mut count: i32 = 0
+    let mut out = List<T>.new()
+    let code = raw.avcodec_get_supported_config(CPtr.null(), codec, kind, 0, at(&mut values), at(&mut count))
+    if code >= 0 && !values.is_null() {
+        for i in 0..count as usize {
+            out.push(*(values as CPtr<T> + i))
+        }
+    }
+    out
+}
+
+priv unsafe fn has_option(object: CPtr<CVoid>, name: str): bool {
+    let c_name = CString.from(name)
+    !object.is_null() && !raw.av_opt_find(object, c_name.as_ptr(), CPtr.null(), 0, 0).is_null()
+}
+
+Encoder {
+    /// An encoder of video, by the name of a codec (`h264`, `hevc`, `av1`, `vp9`, `mpeg4`, `ffv1`, `gif`) or of one
+    /// encoder (`libx264`, `h264_nvenc`). For a codec, the processor encodes; see `video_on` for graphics cards.
+    ///
+    /// ```
+    /// use video.{Encoder, Rational, VideoSettings}
+    /// assert(Encoder.video("no such codec", &VideoSettings.new(64, 48, Rational.new(25, 1))).is_err())
+    /// ```
+    fn video(codec: str, settings: &VideoSettings): Result<Encoder, VideoError> {
+        Encoder.video_on(codec, settings, Hardware.Cpu)
+    }
+
+    /// An encoder of video on a graphics card if `hardware` says so. The names of its kinds here are those of the
+    /// encoders: `nvenc` or `cuda`, `amf`, `qsv`, `videotoolbox`, and `mf`.
+    ///
+    /// ```
+    /// use video.{Encoder, Hardware, Rational, VideoSettings, is_available}
+    /// if is_available() {
+    ///     let settings = VideoSettings.new(1280, 720, Rational.new(30, 1))
+    ///     match Encoder.video_on("h264", &settings, Hardware.Auto) {
+    ///         Result.Ok(encoder) => println(encoder.name()),
+    ///         Result.Err(e) => println("{e}"),
+    ///     }
+    /// }
+    /// ```
+    fn video_on(codec: str, settings: &VideoSettings, hardware: Hardware): Result<Encoder, VideoError> {
+        Encoder.open_video(codec, settings, &hardware, false)
+    }
+
+    priv fn open_video(
+        codec: str,
+        settings: &VideoSettings,
+        hardware: &Hardware,
+        global_header: bool,
+    ): Result<Encoder, VideoError> {
+        library.load()?
+        let _ = size(settings.width, settings.height)?
+        for value in [settings.frame_rate, settings.time_base] {
+            if value.num <= 0 || value.den <= 0 {
+                return errors.invalid("a rate or a time base of {value}")
+            }
+        }
+        let mut failure = Option<VideoError>.None
+        for encoder in candidates(codec, hardware)? {
+            match Encoder.try_video(unsafe { encoder }, settings, global_header) {
+                Result.Ok(encoder) => return Result.Ok(encoder),
+                Result.Err(e) => {
+                    if failure.is_none() || *hardware == Hardware.Auto {
+                        failure = Option.Some(e)
+                    }
+                }
+            }
+        }
+        match failure {
+            Option.Some(e) => Result.Err(e),
+            Option.None => errors.unsupported("encoding {codec}"),
+        }
+    }
+
+    priv fn try_video(
+        codec: CPtr<raw.AVCodec>,
+        settings: &VideoSettings,
+        global_header: bool,
+    ): Result<Encoder, VideoError> {
+        unsafe {
+            let name = text((*codec).name)
+            if (*codec).type_ != MediaKind.Video.to_raw() {
+                return errors.invalid("{name} does not encode video")
+            }
+            check_codec(name)?
+            let formats: List<i32> = supported(codec, raw.AV_CODEC_CONFIG_PIX_FORMAT)
+            let format = match settings.format {
+                Option.Some(format) => {
+                    if !formats.is_empty() && !formats.contains(&format.id) {
+                        return errors.unsupported("{format} pictures for the encoder {name}")
+                    }
+                    format
+                }
+                Option.None => {
+                    let mut format = PixelFormat { id: raw.AV_PIX_FMT_YUV420P }
+                    if !formats.is_empty() && !formats.contains(&format.id) {
+                        for id in formats.iter() {
+                            if !(PixelFormat { id }).is_hardware() {
+                                format = PixelFormat { id }
+                                break
+                            }
+                        }
+                    }
+                    format
+                }
+            }
+            let scaler = Scaler.unchecked(settings.width, settings.height, format, settings.scaling)?
+            let mut encoder = Encoder {
+                raw: allocated(raw.avcodec_alloc_context3(codec), "allocate an encoder")?,
+                parameters: Parameters.empty()?,
+                time_base: settings.time_base,
+                frame_rate: settings.frame_rate,
+                convert: Convert.Pictures(scaler),
+                stream: 0,
+                next: 0,
+            }
+            let context = encoder.raw
+            (*context).width = settings.width as i32
+            (*context).height = settings.height as i32
+            (*context).pix_fmt = format.id
+            (*context).time_base = settings.time_base.to_raw()
+            (*context).framerate = settings.frame_rate.to_raw()
+            (*context).sample_aspect_ratio = settings.pixel_aspect.to_raw()
+            (*context).thread_count = settings.threads.min(1024) as i32
+            if let Option.Some(interval) = settings.key_interval {
+                (*context).gop_size = interval as i32
+            }
+            if let Option.Some(frames) = settings.b_frames {
+                (*context).max_b_frames = frames as i32
+            }
+            let mut color = settings.color.clone()
+            let is_rgb = format.flags() & raw.AV_PIX_FMT_FLAG_RGB as u64 != 0
+            if color == ColorInfo.default() && !is_rgb {
+                // The scaler makes this of RGB.
+                color.matrix = String.from(if settings.height >= 720 { "bt709" } else { "smpte170m" })
+                color.range = String.from(if format.name().starts_with("yuvj") { "pc" } else { "tv" })
+            }
+            let (range, matrix, primaries, transfer) = color.to_raw()?
+            (*context).color_range = range
+            (*context).colorspace = matrix
+            (*context).color_primaries = primaries
+            (*context).color_trc = transfer
+            if name == "mjpeg" {
+                // JPEG has the full range, and FFmpeg takes the other one only if it is asked to be lenient.
+                (*context).strict_std_compliance = raw.FF_COMPLIANCE_UNOFFICIAL
+            }
+            if global_header {
+                (*context).flags |= raw.AV_CODEC_FLAG_GLOBAL_HEADER
+            }
+            let mut options = settings.options.clone()
+            encoder.rate_control(settings, &name, &mut options)
+            if name == "libvpx-vp9" || name == "libaom-av1" {
+                // Their own choice is one thread and minutes for seconds of video.
+                for (option, value) in [("cpu-used", if name == "libvpx-vp9" { "4" } else { "6" }), ("row-mt", "1")] {
+                    if options.get(option).is_none() {
+                        options.set(option, value)
+                    }
+                }
+            }
+            encoder.open(codec, &options)?
+            Result.Ok(encoder)
+        }
+    }
+
+    // The bit rate or the quality, which every family of encoders names differently.
+    priv unsafe fn rate_control(&mut self, settings: &VideoSettings, name: &String, options: &mut Options) {
+        let context = self.raw
+        if settings.bit_rate > 0 {
+            (*context).bit_rate = settings.bit_rate as i64
+        }
+        if settings.bit_rate == 0 && settings.quality.is_none() {
+            let of_card = ["_nvenc", "_amf", "_qsv", "_mf", "_videotoolbox", "_vaapi", "openh264"]
+            if of_card.iter().any(|end| name.ends_with(end)) {
+                // These start from a fixed bit rate, whatever the size is.
+                let pixels = settings.width as f64 * settings.height as f64 * settings.frame_rate.value()
+                let bits = if name.contains("264") { 0.1 } else { 0.06 }
+                (*context).bit_rate = (pixels * bits).max(200000.0).min(200000000.0) as i64
+            } else if ["mpeg4", "mpeg2video", "mpeg1video", "flv", "msmpeg4"].iter().any(|old| *name == old) {
+                (*context).flags |= raw.AV_CODEC_FLAG_QSCALE
+                (*context).global_quality = 4 * raw.FF_QP2LAMBDA
+            }
+        }
+        if let Option.Some(quality) = settings.quality {
+            let mut set = |option: str, value: str| {
+                if options.get(option).is_none() {
+                    options.set(option, value)
+                }
+            }
+            let value = "{quality}"
+            if name.ends_with("_nvenc") {
+                set("rc", "vbr")
+                set("cq", value)
+            } else if name.ends_with("_amf") {
+                // AV1 has its own scale there, four times as fine.
+                let value = if name.starts_with("av1") { "{(quality * 4).min(255)}" } else { value.clone() }
+                set("rc", "cqp")
+                set("qp_i", value)
+                set("qp_p", value)
+                if name.starts_with("h264") {
+                    set("qp_b", value)
+                }
+            } else if name.ends_with("openh264") {
+                set("rc_mode", "quality")
+                (*context).qmin = quality as i32
+                (*context).qmax = quality as i32
+            } else if name.ends_with("_mf") {
+                // Media Foundation counts from 0 to 100, where more is better.
+                set("rate_control", "quality")
+                set("quality", "{100 - (quality * 100 / 51).min(100)}")
+            } else if name.ends_with("_qsv") || name.ends_with("_videotoolbox") || name.ends_with("_vaapi") {
+                (*context).global_quality = if name.ends_with("_videotoolbox") {
+                    (100 - (quality * 100 / 51).min(100)) as i32 * raw.FF_QP2LAMBDA
+                } else {
+                    quality as i32
+                }
+                if name.ends_with("_videotoolbox") {
+                    (*context).flags |= raw.AV_CODEC_FLAG_QSCALE
+                }
+            } else if has_option((*context).priv_data, "crf") {
+                set("crf", value)
+            } else {
+                (*context).flags |= raw.AV_CODEC_FLAG_QSCALE
+                (*context).global_quality = quality as i32 * raw.FF_QP2LAMBDA
+            }
+        }
+    }
+
+    /// An encoder of audio, by the name of a codec (`aac`, `opus`, `mp3`, `flac`, `pcm_s16le`) or of one encoder.
+    ///
+    /// ```
+    /// use video.{AudioSettings, Encoder, is_available}
+    /// if is_available() {
+    ///     let encoder = Encoder.audio("aac", &AudioSettings.new(48000, 2).unwrap()).unwrap()
+    ///     assert_eq(encoder.frame_samples(), 1024)
+    /// }
+    /// ```
+    fn audio(codec: str, settings: &AudioSettings): Result<Encoder, VideoError> {
+        Encoder.open_audio(codec, settings, false)
+    }
+
+    priv fn open_audio(codec: str, settings: &AudioSettings, global_header: bool): Result<Encoder, VideoError> {
+        library.load()?
+        if settings.rate == 0 || settings.rate > 100000000 {
+            return errors.invalid("a sample rate of {settings.rate}")
+        }
+        unsafe {
+            let codec = candidates(codec, &Hardware.Cpu)?[0]
+            let name = text((*codec).name)
+            if (*codec).type_ != MediaKind.Audio.to_raw() {
+                return errors.invalid("{name} does not encode audio")
+            }
+            let formats: List<i32> = supported(codec, raw.AV_CODEC_CONFIG_SAMPLE_FORMAT)
+            let format = match settings.format {
+                Option.Some(format) => {
+                    if !formats.is_empty() && !formats.contains(&format.to_raw()) {
+                        return errors.unsupported("{format} samples for the encoder {name}")
+                    }
+                    format
+                }
+                Option.None => {
+                    if formats.is_empty() {
+                        SampleFormat.S16
+                    } else {
+                        SampleFormat.from_raw(formats[0]) orelse SampleFormat.S16
+                    }
+                }
+            }
+            let rates: List<i32> = supported(codec, raw.AV_CODEC_CONFIG_SAMPLE_RATE)
+            let mut rate = settings.rate as i32
+            if !rates.is_empty() && !rates.contains(&rate) {
+                let mut above = i32.MAX
+                let mut highest: i32 = 0
+                for one in rates.iter() {
+                    highest = highest.max(one)
+                    if one > rate {
+                        above = above.min(one)
+                    }
+                }
+                rate = if above == i32.MAX { highest } else { above }
+            }
+            let spec = AudioSpec { rate: rate as u32, layout: settings.layout.clone(), format }
+            let channels = spec.layout.channels() as i32
+            let queue = SoundQueue {
+                resampler: Resampler.new(&spec)?,
+                fifo: allocated(raw.av_audio_fifo_alloc(format.to_raw(), channels, 4096), "allocate a queue of audio")?,
+                spec: spec.clone(),
+                start: raw.AV_NOPTS_VALUE,
+            }
+            let mut encoder = Encoder {
+                raw: allocated(raw.avcodec_alloc_context3(codec), "allocate an encoder")?,
+                parameters: Parameters.empty()?,
+                time_base: Rational.new(1, rate),
+                frame_rate: Rational.new(0, 1),
+                convert: Convert.Sound(queue),
+                stream: 0,
+                next: 0,
+            }
+            let context = encoder.raw
+            (*context).sample_rate = rate
+            (*context).sample_fmt = format.to_raw()
+            spec.layout.write(at(&mut (*context).ch_layout))?
+            (*context).time_base = encoder.time_base.to_raw()
+            if settings.bit_rate > 0 {
+                (*context).bit_rate = settings.bit_rate as i64
+            }
+            if global_header {
+                (*context).flags |= raw.AV_CODEC_FLAG_GLOBAL_HEADER
+            }
+            encoder.open(codec, &settings.options)?
+            Result.Ok(encoder)
+        }
+    }
+
+    priv unsafe fn open(&mut self, codec: CPtr<raw.AVCodec>, options: &Options): Result<(), VideoError> {
+        let name = text((*codec).name)
+        let mut dictionary = Dictionary.from(options)?
+        let _ = check(raw.avcodec_open2(self.raw, codec, dictionary.place()), "open the {name} encoder")?
+        dictionary.all_used("the {name} encoder")?
+        let _ = check(raw.avcodec_parameters_from_context(self.parameters.raw, self.raw), "describe the {name} stream")?
+        self.time_base = rational((*self.raw).time_base)
+        Result.Ok(())
+    }
+
+    /// The packets that a frame completes. An encoder keeps some frames back to choose better, so there may be none.
+    ///
+    /// Frames are placed by their times, in their own unit or, without one, in the encoder's; a frame without a time
+    /// follows the one before.
+    ///
+    /// ```
+    /// use video.{AudioSettings, ChannelLayout, Encoder, Frame, is_available}
+    /// if is_available() {
+    ///     let mut wav = Encoder.audio("pcm_s16le", &AudioSettings.new(8000, 1).unwrap()).unwrap()
+    ///     let frame = Frame.from_f32([0.0 as f32, 1.0, -1.0][0..3], 8000, &ChannelLayout.mono()).unwrap()
+    ///     assert_eq(wav.encode(&frame).unwrap()[0].data().len(), 6)
+    /// }
+    /// ```
+    fn encode(&mut self, frame: &Frame): Result<List<Packet>, VideoError> {
+        let mut packets = List<Packet>.new()
+        match self.convert {
+            Convert.Pictures(mut scaler) => {
+                let mut picture = scaler.scale(frame)?
+                if self.convert_time(&mut picture, frame) {
+                    self.encode_frame(&picture, &mut packets)?
+                }
+            }
+            Convert.Sound(mut queue) => {
+                if let Option.Some(sound) = queue.resampler.convert(frame)? {
+                    queue.add(&sound)?
+                }
+                self.encode_queue(false, &mut packets)?
+            }
+        }
+        Result.Ok(packets)
+    }
+
+    // The time of a picture in the encoder's unit. False for one that would come before the last: it is dropped, as
+    // encoders take only times that grow.
+    priv fn convert_time(&mut self, picture: &mut Frame, from: &Frame): bool {
+        let time = match from.pts() {
+            Option.Some(pts) => {
+                if from.time_base().num == 0 {
+                    pts
+                } else {
+                    self.time_base.rescale(pts, from.time_base())
+                }
+            }
+            Option.None => self.next,
+        }
+        if time < self.next && self.next != 0 {
+            return false
+        }
+        picture.set_pts(time)
+        picture.set_time_base(self.time_base)
+        let step = self.time_base.rescale(1, self.frame_rate.inverse()).max(1)
+        unsafe {
+            (*picture.raw).duration = step
+            // What the decoder said of the picture is not a wish for the encoder, but `request_key` is.
+            if (*picture.raw).flags & raw.AV_FRAME_FLAG_KEY != 0 || (*picture.raw).pict_type != raw.AV_PICTURE_TYPE_I {
+                (*picture.raw).pict_type = raw.AV_PICTURE_TYPE_NONE
+            }
+        }
+        self.next = time + 1
+        true
+    }
+
+    // Encodes the whole frames of the queue, and at the end what is left.
+    priv fn encode_queue(&mut self, all: bool, packets: &mut List<Packet>): Result<(), VideoError> {
+        let wanted = unsafe { (*self.raw).frame_size }
+        let varies = unsafe { (*(*self.raw).codec).capabilities } & raw.AV_CODEC_CAP_VARIABLE_FRAME_SIZE != 0
+        let short = unsafe { (*(*self.raw).codec).capabilities } & raw.AV_CODEC_CAP_SMALL_LAST_FRAME != 0
+        loop {
+            let frame = match self.convert {
+                Convert.Sound(mut queue) => {
+                    let waiting = unsafe { raw.av_audio_fifo_size(queue.fifo) }
+                    let take = if waiting == 0 {
+                        0
+                    } else if wanted == 0 || varies {
+                        waiting
+                    } else if waiting >= wanted {
+                        wanted
+                    } else if all {
+                        waiting
+                    } else {
+                        0
+                    }
+                    if take == 0 {
+                        return Result.Ok(())
+                    }
+                    // An encoder that only takes whole frames gets silence after the end.
+                    let room = if wanted == 0 || varies || short { take } else { wanted }
+                    queue.take(take, room)?
+                }
+                Convert.Pictures(_) => return Result.Ok(()),
+            }
+            self.encode_frame(&frame, packets)?
+        }
+    }
+
+    priv fn encode_frame(&mut self, frame: &Frame, packets: &mut List<Packet>): Result<(), VideoError> {
+        while !self.send(unsafe { frame.raw })? {
+            match self.receive()? {
+                Option.Some(packet) => packets.push(packet),
+                Option.None => break,
+            }
+        }
+        while let Option.Some(packet) = self.receive()? {
+            packets.push(packet)
+        }
+        Result.Ok(())
+    }
+
+    priv fn send(&mut self, frame: CPtr<raw.AVFrame>): Result<bool, VideoError> {
+        let code = unsafe { raw.avcodec_send_frame(self.raw, frame) }
+        if code == again() {
+            return Result.Ok(false)
+        }
+        let _ = check(code, "encode a frame")?
+        Result.Ok(true)
+    }
+
+    priv fn receive(&mut self): Result<Option<Packet>, VideoError> {
+        let packet = Packet.empty()?
+        unsafe {
+            let code = raw.avcodec_receive_packet(self.raw, packet.raw)
+            if code == again() || code == END {
+                return Result.Ok(Option.None)
+            }
+            let _ = check(code, "encode a packet")?
+            (*packet.raw).time_base = self.time_base.to_raw()
+            (*packet.raw).stream_index = self.stream as i32
+            if (*packet.raw).duration == 0 && self.frame_rate.num != 0 {
+                (*packet.raw).duration = self.time_base.rescale(1, self.frame_rate.inverse())
+            }
+        }
+        Result.Ok(Option.Some(packet))
+    }
+
+    /// The packets that are left at the end. The encoder takes no more frames afterwards.
+    ///
+    /// ```
+    /// use video.{Encoder, Rational, VideoSettings, is_available}
+    /// if is_available() {
+    ///     let mut encoder = Encoder.video("mpeg4", &VideoSettings.new(64, 48, Rational.new(25, 1))).unwrap()
+    ///     assert(encoder.finish().unwrap().is_empty())
+    /// }
+    /// ```
+    fn finish(&mut self): Result<List<Packet>, VideoError> {
+        let mut packets = List<Packet>.new()
+        if let Convert.Sound(mut queue) = self.convert {
+            if let Option.Some(rest) = queue.resampler.finish()? {
+                queue.add(&rest)?
+            }
+        }
+        self.encode_queue(true, &mut packets)?
+        let code = unsafe { raw.avcodec_send_frame(self.raw, CPtr.null()) }
+        if code != END {
+            let _ = check(code, "finish encoding")?
+        }
+        while let Option.Some(packet) = self.receive()? {
+            packets.push(packet)
+        }
+        Result.Ok(packets)
+    }
+
+    /// FFmpeg's name of the encoder.
+    ///
+    /// ```
+    /// use video.{Encoder, Rational, VideoSettings, is_available}
+    /// if is_available() {
+    ///     let encoder = Encoder.video("mpeg4", &VideoSettings.new(64, 48, Rational.new(25, 1))).unwrap()
+    ///     assert(encoder.name() == "mpeg4")
+    /// }
+    /// ```
+    fn name(&self): String {
+        unsafe { text((*(*self.raw).codec).name) }
+    }
+
+    /// Whether it encodes pictures or sound.
+    ///
+    /// ```
+    /// use video.{AudioSettings, Encoder, MediaKind, is_available}
+    /// if is_available() {
+    ///     let encoder = Encoder.audio("flac", &AudioSettings.new(48000, 2).unwrap()).unwrap()
+    ///     assert_eq(encoder.kind(), MediaKind.Audio)
+    /// }
+    /// ```
+    fn kind(&self): MediaKind {
+        self.parameters.kind()
+    }
+
+    /// What a decoder or an output must know of the packets.
+    ///
+    /// ```
+    /// use video.{AudioSettings, Encoder, is_available}
+    /// if is_available() {
+    ///     let encoder = Encoder.audio("flac", &AudioSettings.new(48000, 2).unwrap()).unwrap()
+    ///     assert(encoder.parameters().codec() == "flac")
+    /// }
+    /// ```
+    fn parameters(&self): &Parameters {
+        &self.parameters
+    }
+
+    /// The unit of the times of the packets.
+    ///
+    /// ```
+    /// use video.{AudioSettings, Encoder, Rational, is_available}
+    /// if is_available() {
+    ///     let encoder = Encoder.audio("flac", &AudioSettings.new(48000, 2).unwrap()).unwrap()
+    ///     assert_eq(encoder.time_base(), Rational.new(1, 48000))
+    /// }
+    /// ```
+    fn time_base(&self): Rational {
+        self.time_base
+    }
+
+    /// The number of the output's stream that the encoder makes (`Output.add_video`), or 0.
+    ///
+    /// ```
+    /// use video.{AudioSettings, Encoder, is_available}
+    /// if is_available() {
+    ///     assert_eq(Encoder.audio("flac", &AudioSettings.new(48000, 2).unwrap()).unwrap().stream(), 0)
+    /// }
+    /// ```
+    fn stream(&self): usize {
+        self.stream
+    }
+
+    /// How many samples of each channel a packet of audio has, or 0 if any number will do.
+    ///
+    /// ```
+    /// use video.{AudioSettings, Encoder, is_available}
+    /// if is_available() {
+    ///     let wav = Encoder.audio("pcm_s16le", &AudioSettings.new(48000, 2).unwrap()).unwrap()
+    ///     assert_eq(wav.frame_samples(), 0)
+    /// }
+    /// ```
+    fn frame_samples(&self): usize {
+        unsafe { (*self.raw).frame_size as usize }
+    }
+
+    /// FFmpeg's structure, for the functions of `raw`. The encoder keeps owning it.
+    ///
+    /// ```
+    /// use video.{AudioSettings, Encoder, is_available}
+    /// if is_available() {
+    ///     let encoder = Encoder.audio("flac", &AudioSettings.new(48000, 2).unwrap()).unwrap()
+    ///     unsafe { assert_eq((*encoder.raw_context()).sample_rate, 48000) }
+    /// }
+    /// ```
+    unsafe fn raw_context(&self): CPtr<raw.AVCodecContext> {
+        self.raw
+    }
+}
+
+SoundQueue {
+    fn add(&mut self, sound: &Frame): Result<(), VideoError> {
+        if sound.samples() == 0 {
+            return Result.Ok(())
+        }
+        unsafe {
+            if self.start == raw.AV_NOPTS_VALUE {
+                self.start = sound.pts() orelse 0
+            }
+            let count = (*sound.raw).nb_samples
+            let _ = check(
+                raw.av_audio_fifo_write(self.fifo, (*sound.raw).extended_data as CPtr<CPtr<CVoid>>, count),
+                "queue audio",
+            )?
+        }
+        Result.Ok(())
+    }
+
+    fn take(&mut self, count: i32, room: i32): Result<Frame, VideoError> {
+        let mut frame = Frame.audio(room as usize, &self.spec)?
+        unsafe {
+            let _ = check(
+                raw.av_audio_fifo_read(self.fifo, (*frame.raw).extended_data as CPtr<CPtr<CVoid>>, count),
+                "take audio from the queue",
+            )?
+        }
+        frame.set_pts(self.start)
+        frame.set_time_base(Rational.new(1, self.spec.rate as i32))
+        self.start += count as i64
+        Result.Ok(frame)
+    }
+}

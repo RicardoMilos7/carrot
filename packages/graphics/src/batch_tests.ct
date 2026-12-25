@@ -1,0 +1,194 @@
+priv use std.atomic.AtomicU32
+
+priv use images.{Accelerator, Image, Rgba}
+
+priv use errors.GraphicsError
+priv use geometry.{Path, Transform}
+priv use paint.{LinearGradient, Paint, Pattern, PatternFilter, RadialGradient, Spread}
+priv use raster.{BlendMode, Canvas, FillRule}
+priv use stroke.Stroke
+
+priv fn star(cx: f64, cy: f64, r: f64, points: i32): Path {
+    let mut path = Path.new()
+    for i in 0..points {
+        let angle = i as f64 * 2.53
+        let (x, y) = (cx + r * angle.cos(), cy + r * angle.sin())
+        if i == 0 {
+            path.move_to(x, y)
+        } else {
+            path.line_to(x, y)
+        }
+    }
+    path.close()
+    path
+}
+
+priv fn tile(): Image {
+    let mut out = Image.filled(8, 6, Rgba.new(0, 200, 120, 120)).unwrap()
+    for i in 0..6 {
+        out.set_pixel(i as u32, i as u32, Rgba.white())
+        out.set_pixel(i as u32, 3, Rgba.new(9, 9, 9, 40))
+    }
+    out
+}
+
+/// Every kind of paint, spread, and mode, both rules, strokes, and clips.
+priv fn draw_everything(canvas: &mut Canvas) {
+    let spreads = [Spread.Pad, Spread.Repeat, Spread.Reflect]
+    canvas.fill(
+        &Path.rect(-5.0, -5.0, 400.0, 400.0),
+        &Paint.linear(
+            LinearGradient
+                .new(0.0, 0.0, 200.0, 150.0)
+                .stop(0.1, Rgba.rgb(10, 20, 90))
+                .stop(0.5, Rgba.new(200, 80, 90, 180))
+                .stop(0.9, Rgba.rgb(250, 230, 120)),
+        ),
+    )
+    for i in 0..3 as usize {
+        let x = 20.0 + 60.0 * i as f64
+        let near = RadialGradient
+            .new(x, 30.0, 9.0)
+            .stop(0.0, Rgba.white())
+            .stop(1.0, Rgba.new(255, 0, 0, 60))
+            .spread(
+                spreads[i],
+            )
+        canvas.fill(&Path.circle(x, 30.0, 25.0), &Paint.radial(near.clone()))
+        canvas.fill(&Path.circle(x, 60.0, 14.0), &Paint.radial(near.focal(x + 4.0, 33.0)))
+        let line = LinearGradient.new(x, 80.0, x + 9.0, 84.0).stop(0.0, Rgba.black()).stop(1.0, Rgba.rgb(0, 255, 90))
+        canvas.fill(&Path.rounded_rect(x - 9.5, 75.3, 40.0, 20.0, 6.0, 4.0), &Paint.linear(line.spread(spreads[i])))
+        let pattern = Pattern
+            .new(tile())
+            .spread(spreads[i])
+            .transform(Transform.rotate(0.4).mul(&Transform.scale(1.7, 2.3)))
+        canvas.fill(&star(x, 110.0, 20.0, 9), &Paint.pattern(pattern.clone()))
+        canvas.fill(&star(x + 20.0, 130.0, 17.0, 7), &Paint.pattern(pattern.filter(PatternFilter.Nearest)))
+    }
+    // Paints with nothing to show.
+    canvas.fill(&star(90.0, 70.0, 60.0, 5), &Paint.linear(LinearGradient.new(0.0, 0.0, 1.0, 0.0)))
+    canvas.fill(
+        &Path.rect(1.0, 1.0, 9.0, 9.0),
+        &Paint.radial(RadialGradient.new(0.0, 0.0, 0.0).stop(0.5, Rgba.white())),
+    )
+    let modes = [
+        BlendMode.Clear,
+        BlendMode.Copy,
+        BlendMode.Destination,
+        BlendMode.SourceOver,
+        BlendMode.DestinationOver,
+        BlendMode.SourceIn,
+        BlendMode.DestinationIn,
+        BlendMode.SourceOut,
+        BlendMode.DestinationOut,
+        BlendMode.SourceAtop,
+        BlendMode.DestinationAtop,
+        BlendMode.Xor,
+    ]
+    let mut i = 0
+    for mode in modes {
+        let x = 10.0 + 15.0 * i as f64
+        let rule = if i % 2 == 0 { FillRule.EvenOdd } else { FillRule.NonZero }
+        canvas.fill_with(&star(x, 50.0, 14.0, 7), &Paint.solid(Rgba.new(255, 40, (i * 20) as u8, 150)), rule, mode)
+        canvas.stroke(&star(x, 100.0, 12.0, 5), &Paint.rgb(20, (i * 20) as u8, 200), &Stroke.new(1.3))
+        i = i + 1
+    }
+    canvas.save()
+    canvas.clip_path(&star(100.0, 75.0, 70.0, 25), FillRule.EvenOdd)
+    canvas.transform(&Transform.rotate(0.2))
+    canvas.fill(&Path.rect(0.0, 0.0, 300.0, 200.0), &Paint.solid(Rgba.new(90, 0, 200, 120)))
+    canvas.clip_rect(20.3, 10.7, 50.0, 90.0)
+    canvas.fill(&Path.rect(0.0, 0.0, 300.0, 200.0), &Paint.solid(Rgba.new(0, 255, 200, 99)))
+    canvas.clip_rect(0.0, 0.0, 0.0, 0.0)
+    canvas.fill(&Path.rect(0.0, 0.0, 300.0, 200.0), &Paint.rgb(255, 255, 255))
+    canvas.restore()
+    canvas.set_pixel(3, 4, Rgba.rgb(1, 2, 3))
+    canvas.fill(&Path.rect(190.2, 140.6, 90.0, 90.0), &Paint.solid(Rgba.new(0, 0, 0, 200)))
+}
+
+#[pass_env("CARROT_WGPU_LIBRARY"), pass_env("LD_LIBRARY_PATH"), pass_env("LIBGL_ALWAYS_SOFTWARE")]
+test "a canvas on the GPU looks like one on the CPU" {
+    let mut plain = Canvas.filled(203, 151, Rgba.new(240, 240, 250, 210)).unwrap()
+    plain.use_accelerator(Accelerator.Cpu).unwrap()
+    let mut fast = Canvas.filled(203, 151, Rgba.new(240, 240, 250, 210)).unwrap()
+    match fast.use_accelerator(Accelerator.Gpu) {
+        Result.Ok(_) => {}
+        // Nothing to compare: the other tests cover the CPU.
+        Result.Err(GraphicsError.Accelerator(_)) => skip("no GPU"),
+        Result.Err(other) => panic("{other}"),
+    }
+    draw_everything(&mut plain)
+    draw_everything(&mut fast)
+    let (a, b) = (plain.into_image(), fast.into_image())
+    let (mut far, mut worst) = (0, 0.0)
+    for y in 0..151 as u32 {
+        for x in 0..203 as u32 {
+            let (p, q) = (a.get_pixel(x, y).unwrap(), b.get_pixel(x, y).unwrap())
+            let (pa, qa) = (p.a as f64 / 255.0, q.a as f64 / 255.0)
+            let mut off = (pa - qa).abs() * 255.0
+            for (c, d) in [(p.r, q.r), (p.g, q.g), (p.b, q.b)] {
+                off = off.max((c as f64 * pa - d as f64 * qa).abs())
+            }
+            worst = worst.max(off)
+            if off > 3.0 {
+                far = far + 1
+            }
+        }
+    }
+    // A nearest sample exactly between two pixels, or a repeated gradient's seam, may fall on the other side.
+    assert(far <= 30, "{far} pixels differ, by up to {worst}")?
+    images.release_gpu()
+}
+
+#[pass_env("CARROT_WGPU_LIBRARY"), pass_env("LD_LIBRARY_PATH"), pass_env("LIBGL_ALWAYS_SOFTWARE")]
+test "reading and writing a canvas on the GPU sees every earlier draw" {
+    let mut canvas = Canvas.new(40, 30).unwrap()
+    if canvas.use_accelerator(Accelerator.Gpu).is_err() {
+        skip("no GPU")
+    }
+    let red = Paint.rgb(255, 0, 0)
+    canvas.fill(&Path.rect(0.0, 0.0, 10.0, 10.0), &red)
+    assert_eq(canvas.pixel(5, 5).unwrap(), Rgba.rgb(255, 0, 0))?
+    canvas.set_pixel(5, 5, Rgba.rgb(0, 0, 9))
+    canvas.fill(&Path.rect(20.0, 20.0, 10.0, 10.0), &red)
+    assert_eq(canvas.to_image().get_pixel(25, 25).unwrap(), Rgba.rgb(255, 0, 0))?
+    assert_eq(canvas.pixel(5, 5).unwrap(), Rgba.rgb(0, 0, 9))?
+    canvas.fill(&Path.rect(0.0, 0.0, 40.0, 30.0), &red)
+    canvas.clear(Rgba.white())
+    canvas.fill(&Path.rect(0.0, 29.0, 1.0, 1.0), &red)
+    canvas.use_accelerator(Accelerator.Cpu).unwrap()
+    let image = canvas.into_image()
+    assert_eq(image.get_pixel(5, 5).unwrap(), Rgba.white())?
+    assert_eq(image.get_pixel(0, 29).unwrap(), Rgba.rgb(255, 0, 0))?
+    images.release_gpu()
+}
+
+test "a large canvas on Auto is right wherever it runs" {
+    let mut canvas = Canvas.filled(1100, 1000, Rgba.white()).unwrap()
+    canvas.use_accelerator(Accelerator.Auto).unwrap()
+    canvas.fill(&Path.rect(100.0, 100.0, 50.0, 50.0), &Paint.rgb(1, 2, 3))
+    canvas.fill(&Path.rect(120.0, 100.0, 50.0, 50.0), &Paint.rgb(4, 5, 6))
+    assert_eq(canvas.pixel(110, 110).unwrap(), Rgba.rgb(1, 2, 3))?
+    assert_eq(canvas.pixel(130, 110).unwrap(), Rgba.rgb(4, 5, 6))?
+    assert_eq(canvas.pixel(99, 110).unwrap(), Rgba.white())?
+}
+
+test "tasks can read one canvas together" {
+    let mut canvas = Canvas.filled(1100, 1000, Rgba.white()).unwrap()
+    canvas.use_accelerator(Accelerator.Auto).unwrap()
+    canvas.fill(&Path.rect(0.0, 0.0, 1100.0, 1000.0), &Paint.rgb(1, 2, 3))
+    let shared = &canvas
+    let seen = AtomicU32.new(0)
+    let look = || {
+        if shared.pixel(500, 500).unwrap() == Rgba.rgb(1, 2, 3) {
+            let _ = seen.fetch_add(1)
+        }
+    }
+    task.scope(|s| {
+        for _ in 0..8 {
+            s.spawn(|| { look() })
+        }
+        look()
+    })
+    assert_eq(seen.load(), 9)?
+}

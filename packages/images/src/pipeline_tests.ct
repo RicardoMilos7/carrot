@@ -1,0 +1,408 @@
+priv use ops.{Filter, fill_rect, flip_horizontal, flip_vertical, overlay, resize, rotate180, rotate270, rotate90}
+
+priv use accelerator.{Accelerator, accelerator, gpu_name, release_gpu, set_accelerator, with_gpu_device}
+priv use color.{ColorType, Rgba}
+priv use errors.ImageError
+priv use histogram.{Histogram, auto_contrast, equalize}
+priv use image.Image
+priv use pipeline.{Blend, Pipeline}
+
+priv fn photo(w: u32, h: u32, seed: u32): Image {
+    let mut data = List<u8>.new()
+    let mut n = seed
+    for y in 0..h {
+        for x in 0..w {
+            n = n.wrapping_mul(1664525).wrapping_add(1013904223)
+            let j = n >> 28
+            data.push((x * 255 / w / 2 + j * 4) as u8)
+            data.push((y * 200 / h + j) as u8)
+            data.push((((x / 9 + y / 7) % 2) * 180 + j) as u8)
+            data.push(if (x / 16) % 3 == 0 { (j * 17) as u8 } else { 255 })
+        }
+    }
+    Image.from_raw(w, h, ColorType.Rgba8, data).unwrap()
+}
+
+priv fn cpu(p: Pipeline, image: &Image): Image {
+    p.on(Accelerator.Cpu).run(image).unwrap()
+}
+
+priv fn at(image: &Image, x: u32, y: u32): Rgba {
+    image.get_pixel(x, y).unwrap()
+}
+
+/// Every operation, with parameters that reach its branches.
+priv fn all_operations(top: &Image): List<(String, Pipeline)> {
+    let p = || Pipeline.new()
+    let corners = [(10.0, 5.0), (80.0, 12.0), (90.0, 66.0), (4.0, 60.0)]
+    let mut out = List<(String, Pipeline)>.new()
+    let mut add = |name: str, pipeline: Pipeline| { out.push((name.to_string(), pipeline)) }
+    add("nearest", p().resize(50, 130, Filter.Nearest))
+    add("bilinear", p().resize(50, 130, Filter.Bilinear))
+    add("bicubic", p().resize(150, 30, Filter.Bicubic))
+    add("lanczos", p().resize(31, 30, Filter.Lanczos3, premultiply: false))
+    add("box", p().resize(31, 30, Filter.Box))
+    add("mitchell", p().resize(200, 200, Filter.Mitchell))
+    add("fit", p().fit(40, 40))
+    add("cover", p().cover(40, 40))
+    add("crop", p().crop(3, 5, 20, 11))
+    add("pad", p().pad(3, 5, 7, 11, Rgba.new(9, 8, 7, 200)))
+    add("flip_horizontal", p().flip_horizontal())
+    add("flip_vertical", p().flip_vertical())
+    add("rotate90", p().rotate90())
+    add("rotate180", p().rotate180())
+    add("rotate270", p().rotate270())
+    add("rotate", p().rotate(17.0, Filter.Bicubic, Rgba.rgb(4, 5, 6)))
+    add("perspective", p().perspective(corners, 60, 50, background: Rgba.white()))
+    add("swirl", p().swirl(2.0, 40.0))
+    add("bulge", p().bulge(0.6, 40.0))
+    add("pinch", p().bulge(-0.6, 40.0))
+    add("wave", p().wave(6.0, 40.0))
+    add("blur", p().blur(2.0))
+    add("wide blur", p().blur(60.0))
+    add("box_blur", p().box_blur(5))
+    add("motion_blur", p().motion_blur(9, 30.0))
+    add("sharpen", p().sharpen())
+    add("unsharp_mask", p().unsharp_mask(3.0, 1.5, 4))
+    add("emboss", p().emboss())
+    add("edges", p().edges())
+    add("median", p().median(3))
+    add("dilate", p().dilate(3))
+    add("erode", p().erode(3))
+    add("open", p().open(1))
+    add("close", p().close(1))
+    add("bilateral", p().bilateral(2.0, 30.0))
+    add("hue_rotate", p().hue_rotate(77.0))
+    add("gamma", p().gamma(1.7))
+    add("vibrance", p().vibrance(0.7))
+    add("vignette", p().vignette())
+    add("noise", p().noise(30, 5))
+    add("gray noise", p().noise(30, 5, true))
+    add("chroma_key", p().chroma_key(Rgba.rgb(60, 100, 180)))
+    add("pixelate", p().pixelate(13))
+    add("mask", p().mask(top))
+    add("drop_shadow", p().drop_shadow(-4, 6, 3.0))
+    let modes = [
+        Blend.Normal,
+        Blend.Multiply,
+        Blend.Screen,
+        Blend.Overlay,
+        Blend.Darken,
+        Blend.Lighten,
+        Blend.ColorDodge,
+        Blend.ColorBurn,
+        Blend.HardLight,
+        Blend.SoftLight,
+        Blend.Difference,
+        Blend.Exclusion,
+        Blend.Add,
+        Blend.Subtract,
+        Blend.Divide,
+    ]
+    for mode in modes {
+        add("{mode:?}", p().blend(top, -7, 10, mode, 0.8))
+    }
+    for color_type in [ColorType.Gray8, ColorType.GrayAlpha8, ColorType.Rgb8] {
+        add("{color_type:?}", p().crop(0, 0, 97, 71).invert().convert(color_type))
+    }
+    add("chain", p().resize(64, 64, Filter.Bilinear).blur(2.0).sharpen().saturation(1.3).rotate90())
+    out
+}
+
+// Colors count by how visible they are: a pixel with an alpha of 1 has a color of almost arbitrary rounding.
+priv fn difference(a: &Image, b: &Image): f64 {
+    let mut worst = 0.0
+    for y in 0..a.height() {
+        for x in 0..a.width() {
+            let (p, q) = (at(a, x, y), at(b, x, y))
+            let (pa, qa) = (p.a as f64 / 255.0, q.a as f64 / 255.0)
+            for d in [
+                p.a as f64 - q.a as f64,
+                p.r as f64 * pa - q.r as f64 * qa,
+                p.g as f64 * pa - q.g as f64 * qa,
+                p.b as f64 * pa - q.b as f64 * qa,
+            ] {
+                worst = worst.max(d.abs())
+            }
+        }
+    }
+    worst
+}
+
+#[pass_env("CARROT_WGPU_LIBRARY"), pass_env("LD_LIBRARY_PATH"), pass_env("LIBGL_ALWAYS_SOFTWARE")]
+test "the GPU agrees with the CPU on every operation" {
+    // Without a GPU there is nothing to compare; the known answers below cover the CPU.
+    if gpu_name().is_none() {
+        skip("no GPU")
+    }
+    let image = photo(97, 71, 7)
+    let top = photo(40, 50, 3)
+    for (name, pipeline) in all_operations(&top) {
+        let a = cpu(pipeline.clone(), &image)
+        let b = pipeline.clone().on(Accelerator.Gpu).run(&image).unwrap()
+        assert_eq((a.width(), a.height(), a.color_type()), (b.width(), b.height(), b.color_type()))?
+        // The chain rounds seven times.
+        let allowed = if name == "chain" { 4.0 } else { 2.01 }
+        assert(difference(&a, &b) <= allowed, "{name}: off by {difference(&a, &b)}")?
+    }
+    release_gpu()
+}
+
+#[pass_env("CARROT_WGPU_LIBRARY"), pass_env("LD_LIBRARY_PATH"), pass_env("LIBGL_ALWAYS_SOFTWARE")]
+test "every color type and awkward size goes through the GPU" {
+    if gpu_name().is_none() {
+        skip("no GPU")
+    }
+    for (w, h) in [(1, 1), (3, 1), (1, 5), (7, 3), (257, 2)] {
+        for color_type in [ColorType.Gray8, ColorType.GrayAlpha8, ColorType.Rgb8, ColorType.Rgba8] {
+            let image = photo(w as u32, h as u32, 5).convert(color_type)
+            let p = Pipeline.new().invert().flip_horizontal()
+            assert_eq(cpu(p.clone(), &image), p.on(Accelerator.Gpu).run(&image).unwrap())?
+        }
+    }
+    release_gpu()
+}
+
+test "pipelines on the CPU: sizes" {
+    let image = photo(40, 20, 1)
+    let p = || Pipeline.new()
+    let size = |p: Pipeline|: (u32, u32) {
+        let out = cpu(p, &image)
+        (out.width(), out.height())
+    }
+    assert_eq(size(p().fit(20, 20)), (20, 10))?
+    assert_eq(size(p().fit(100, 100)), (40, 20))?
+    assert_eq(size(p().cover(10, 10)), (10, 10))?
+    assert_eq(size(p().cover(80, 80)), (80, 80))?
+    assert_eq(size(p().pad(1, 2, 3, 4)), (44, 26))?
+    assert_eq(size(p().rotate90()), (20, 40))?
+    assert_eq(size(p().rotate(90.0)), (20, 40))?
+    assert_eq(size(p().rotate(45.0)), (43, 43))?
+}
+
+test "a pipeline's moves are the functions' moves" {
+    let image = photo(13, 9, 1)
+    let p = || Pipeline.new()
+    assert_eq(cpu(p().flip_horizontal(), &image), flip_horizontal(&image))?
+    assert_eq(cpu(p().flip_vertical(), &image), flip_vertical(&image))?
+    assert_eq(cpu(p().rotate90(), &image), rotate90(&image))?
+    assert_eq(cpu(p().rotate180(), &image), rotate180(&image))?
+    assert_eq(cpu(p().rotate270(), &image), rotate270(&image))?
+    // A quarter turn by interpolation reads exact pixel centers.
+    let opaque = image.to_rgb8()
+    assert_eq(cpu(p().rotate(90.0), &opaque), rotate90(&opaque))?
+}
+
+test "blurs keep flat areas and the total" {
+    let flat = Image.filled(30, 20, Rgba.rgb(10, 200, 77)).unwrap()
+    let p = || Pipeline.new()
+    for pipeline in [p().blur(3.0), p().blur(100.0), p().box_blur(50), p().motion_blur(7, 45.0), p().sharpen()] {
+        assert_eq(cpu(pipeline.clone(), &flat), flat)?
+    }
+    assert_eq(cpu(p().median(2).dilate(2).erode(2).bilateral(1.0, 9.0).pixelate(7), &flat), flat)?
+    let mut dot = Image.filled(9, 9, Rgba.black()).unwrap()
+    dot.set_pixel(4, 4, Rgba.white())
+    let soft = cpu(p().box_blur(1), &dot)
+    assert_eq((at(&soft, 3, 3).r, at(&soft, 4, 4).r, at(&soft, 6, 4).r), (28, 28, 0))?
+    let soft = cpu(p().blur(1.0), &dot)
+    assert_eq(at(&soft, 3, 4), at(&soft, 4, 5))?
+    assert(at(&soft, 4, 4).r > at(&soft, 3, 4).r && at(&soft, 3, 4).r > at(&soft, 3, 3).r)?
+}
+
+test "a transparent pixel does not bleed its color" {
+    let mut image = Image.filled(8, 1, Rgba.new(255, 0, 0, 0)).unwrap()
+    for x in 0..4 {
+        image.set_pixel(x as u32, 0, Rgba.rgb(0, 0, 255))
+    }
+    for out in [cpu(Pipeline.new().blur(1.0), &image), cpu(Pipeline.new().resize(5, 1, Filter.Bicubic), &image)] {
+        for x in 0..out.width() {
+            assert_eq(at(&out, x, 0).r, 0)?
+        }
+    }
+}
+
+test "neighborhood operations: known answers" {
+    let mut dot = Image.filled(5, 5, Rgba.black()).unwrap()
+    dot.set_pixel(2, 2, Rgba.rgb(255, 100, 0))
+    let p = || Pipeline.new()
+    assert_eq(at(&cpu(p().median(1), &dot), 2, 2), Rgba.black())?
+    let grown = cpu(p().dilate(1), &dot)
+    assert_eq((at(&grown, 1, 1), at(&grown, 0, 0)), (Rgba.rgb(255, 100, 0), Rgba.black()))?
+    assert_eq(cpu(p().open(1), &dot), Image.filled(5, 5, Rgba.black()).unwrap())?
+    assert_eq(cpu(p().close(1), &dot), dot)?
+    let left = List<f32>.from([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+    assert_eq(at(&cpu(p().convolve(left, bias: 5.0), &dot), 3, 2), Rgba.rgb(255, 105, 5))?
+    // A vertical edge from 0 to 100: the Sobel gradient is 4 * 100.
+    let mut step = Image.filled(6, 3, Rgba.black()).unwrap()
+    fill_rect(&mut step, 3, 0, 3, 3, Rgba.rgb(100, 100, 100))
+    let lines = cpu(p().edges(0.25), &step)
+    assert_eq((at(&lines, 0, 1).r, at(&lines, 2, 1).r, at(&lines, 3, 1).r), (0, 100, 100))?
+    let blocks = cpu(p().pixelate(3), &step)
+    assert_eq((at(&blocks, 2, 0).r, at(&blocks, 3, 0).r), (0, 100))?
+}
+
+test "colors: known answers" {
+    let c = Rgba.new(200, 100, 50, 128)
+    let one = Image.filled(1, 1, c).unwrap()
+    let p = || Pipeline.new()
+    let color = |p: Pipeline|: Rgba { at(&cpu(p, &one), 0, 0) }
+    assert_eq(color(p().invert()), Rgba.new(55, 155, 205, 128))?
+    assert_eq(color(p().brightness(0.2)), Rgba.new(251, 151, 101, 128))?
+    assert_eq(color(p().contrast(-1.0)), Rgba.new(128, 128, 128, 128))?
+    assert_eq(color(p().grayscale()), Rgba.new(118, 118, 118, 128))?
+    assert_eq(color(p().threshold(118)), Rgba.new(255, 255, 255, 128))?
+    assert_eq(color(p().threshold(119)), Rgba.new(0, 0, 0, 128))?
+    assert_eq(color(p().opacity(0.5)), Rgba.new(200, 100, 50, 64))?
+    assert_eq(color(p().tint(Rgba.rgb(0, 0, 250), 1.0)), Rgba.new(0, 0, 250, 128))?
+    assert_eq(color(p().posterize(2)), Rgba.new(255, 0, 0, 128))?
+    assert_eq(color(p().solarize()), Rgba.new(55, 100, 50, 128))?
+    assert_eq(color(p().levels(50, 200)), Rgba.new(255, 85, 0, 128))?
+    assert_eq(color(p().exposure(0.0)), c)?
+    assert_eq(color(p().hue_rotate(360.0)), c)?
+    assert_eq(color(p().saturation(1.0).gamma(1.0).temperature(0.0).sepia(0.0)), c)?
+    assert_eq(color(p().curve(List.from([(50, 0), (100, 200)]))), Rgba.new(200, 200, 0, 128))?
+    assert_eq(color(p().chroma_key(Rgba.rgb(200, 100, 50))).a, 0)?
+    assert_eq(color(p().chroma_key(Rgba.rgb(0, 100, 250))), c)?
+}
+
+test "blend modes: known answers" {
+    let below = Image.filled(1, 1, Rgba.rgb(200, 100, 50)).unwrap()
+    let top = Image.filled(1, 1, Rgba.rgb(100, 100, 255)).unwrap()
+    let expected = [
+        (Blend.Normal, Rgba.rgb(100, 100, 255)),
+        (Blend.Multiply, Rgba.rgb(78, 39, 50)),
+        (Blend.Screen, Rgba.rgb(222, 161, 255)),
+        (Blend.Overlay, Rgba.rgb(188, 78, 100)),
+        (Blend.Darken, Rgba.rgb(100, 100, 50)),
+        (Blend.Lighten, Rgba.rgb(200, 100, 255)),
+        (Blend.ColorDodge, Rgba.rgb(255, 165, 255)),
+        (Blend.ColorBurn, Rgba.rgb(115, 0, 50)),
+        (Blend.HardLight, Rgba.rgb(157, 78, 255)),
+        (Blend.Difference, Rgba.rgb(100, 0, 205)),
+        (Blend.Exclusion, Rgba.rgb(143, 122, 205)),
+        (Blend.Add, Rgba.rgb(255, 200, 255)),
+        (Blend.Subtract, Rgba.rgb(100, 0, 0)),
+        (Blend.Divide, Rgba.rgb(255, 255, 50)),
+    ]
+    for (mode, wanted) in expected {
+        let out = at(&cpu(Pipeline.new().blend(&top, 0, 0, mode), &below), 0, 0)
+        assert(out == wanted, "{mode:?}: {out:?}, not {wanted:?}")?
+    }
+}
+
+test "overlay and fill_rect agree with pixel by pixel blending" {
+    let below = photo(30, 20, 1)
+    let top = photo(17, 25, 2)
+    for color_type in [ColorType.Rgba8, ColorType.Rgb8, ColorType.Gray8] {
+        for (x, y) in [(3, 4), (-5, -6), (20, 10), (-17, 0), (30, 0), (2147483647, -2147483648)] {
+            let mut fast = below.convert(color_type)
+            let mut slow = fast.clone()
+            overlay(&mut fast, &top, x, y)
+            for ty in 0..25 {
+                for tx in 0..17 {
+                    let (bx, by) = (x as i64 + tx as i64, y as i64 + ty as i64)
+                    if bx >= 0 && by >= 0 {
+                        slow.blend_pixel(bx.min(4000) as u32, by.min(4000) as u32, at(&top, tx as u32, ty as u32))
+                    }
+                }
+            }
+            assert_eq(fast, slow)?
+        }
+        let mut fast = below.convert(color_type)
+        let mut slow = fast.clone()
+        fill_rect(&mut fast, 25, 3, 4294967295, 4, Rgba.new(9, 80, 200, 100))
+        for y in 3..7 {
+            for x in 25..30 {
+                slow.blend_pixel(x as u32, y as u32, Rgba.new(9, 80, 200, 100))
+            }
+        }
+        assert_eq(fast, slow)?
+    }
+}
+
+test "histograms" {
+    let mut image = Image.filled(10, 10, Rgba.rgb(60, 60, 60)).unwrap()
+    fill_rect(&mut image, 0, 0, 10, 3, Rgba.rgb(180, 180, 180))
+    let histogram = Histogram.of(&image)
+    assert_eq((histogram.luma[60], histogram.green[180], histogram.alpha[255]), (70, 30, 100))?
+    assert_eq(histogram.mean(), 96.0)?
+    assert_eq((histogram.percentile(0.7), histogram.percentile(0.71)), (60, 180))?
+    assert(histogram.split() > 60 && histogram.split() <= 180)?
+    let stretched = auto_contrast(&image, 0.0).unwrap()
+    assert_eq((at(&stretched, 0, 0).r, at(&stretched, 0, 9).r), (255, 0))?
+    let even = equalize(&image).unwrap()
+    assert_eq((at(&even, 0, 0).r, at(&even, 0, 9).r), (255, 0))?
+    assert(auto_contrast(&image, 0.5).is_err())?
+}
+
+test "bad parameters are errors, not panics" {
+    let image = photo(20, 20, 1)
+    let p = || Pipeline.new()
+    let flat = [(0.0, 0.0), (1.0, 1.0), (2.0, 2.0), (3.0, 3.0)]
+    let nan = 0.0 / 0.0
+    let all = [
+        p().resize(0, 5, Filter.Box),
+        p().resize(70000, 5, Filter.Box),
+        p().crop(10, 10, 11, 1),
+        p().crop(4294967295, 0, 4294967295, 1),
+        p().crop(0, 0, 0, 1),
+        p().pad(4294967295, 0, 0, 0),
+        p().perspective(flat, 5, 5),
+        p().rotate(nan),
+        p().swirl(1.0, 0.0),
+        p().bulge(2.0, 5.0),
+        p().wave(1.0, 0.0),
+        p().blur(-1.0),
+        p().blur(nan),
+        p().box_blur(5000),
+        p().motion_blur(500),
+        p().convolve(List.from([1.0, 1.0, 1.0, 1.0])),
+        p().convolve(List.new()),
+        p().median(65),
+        p().bilateral(0.0, 1.0),
+        p().curve(List.from([(5, 0), (5, 1)])),
+        p().vibrance(nan),
+        p().vignette(2.0),
+        p().pixelate(0),
+        p().blend(&image, 0, 0, Blend.Add, 1.5),
+    ]
+    let mut i = 0
+    for pipeline in all {
+        let result = pipeline.clone().on(Accelerator.Cpu).run(&image)
+        let refused = match result {
+            Result.Err(ImageError.InvalidParameter(_)) => true,
+            _ => false,
+        }
+        assert(refused, "case {i}")?
+        i = i + 1
+    }
+}
+
+#[pass_env("CARROT_WGPU_LIBRARY"), pass_env("LD_LIBRARY_PATH"), pass_env("LIBGL_ALWAYS_SOFTWARE")]
+test "choosing where to run" {
+    let before = accelerator()
+    set_accelerator(Accelerator.Cpu)
+    assert_eq(accelerator(), Accelerator.Cpu)?
+    let image = photo(20, 20, 1)
+    assert(resize(&image, 5, 5, Filter.Lanczos3).is_ok())?
+    // Nothing on a small image is worth a GPU, so `Auto` gives exactly the CPU's result.
+    let p = Pipeline.new().blur(2.0)
+    assert_eq(p.clone().on(Accelerator.Auto).run(&image).unwrap(), cpu(p.clone(), &image))?
+    set_accelerator(before)
+    match p.on(Accelerator.Gpu).run(&image) {
+        Result.Ok(_) => assert(gpu_name().is_some())?,
+        Result.Err(ImageError.Accelerator(_)) => assert(gpu_name().is_none())?,
+        Result.Err(other) => panic("{other}"),
+    }
+    assert_eq(with_gpu_device(|_device, _queue| 5).is_ok(), gpu_name().is_some())?
+    release_gpu()
+}
+
+test "warps continue the edge" {
+    let image = photo(60, 40, 3)
+    let opaque = Pipeline.new().convert(ColorType.Rgb8).run(&image)?
+    for p in [Pipeline.new().swirl(3.0, 200.0), Pipeline.new().bulge(-0.9, 80.0), Pipeline.new().wave(30.0, 25.0)] {
+        let out = cpu(p.clone().convert(ColorType.Rgba8), &opaque)
+        assert(out.as_bytes().iter().enumerate().all(|(i, value)| i % 4 != 3 || value == 255))?
+    }
+}

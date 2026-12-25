@@ -1,9 +1,10 @@
 ---
 title: Graphics, audio, and windows
-description: Decode and process images and audio, render two-dimensional graphics, run GPU workloads, and control native windows.
+description: Decode and process images, video, and audio, render two-dimensional graphics, run GPU workloads, and control native windows.
 ---
 
-Choose the layer that matches the job. `images` and `graphics` can make pixels without a window or GPU.
+Choose the layer that matches the job. `images` and `graphics` can make pixels without a window or GPU, and use a GPU
+by themselves where it is faster.
 `gpu` is for device-backed drawing and compute. `window` is the native shell that reports input and provides
 surface handles, not a layout system. If you need application widgets and state management, start with
 [Radish](/radish/) and its [separate handbook](/radish/docs/).
@@ -26,11 +27,64 @@ fn main(): Result<()> {
 }
 ```
 
+## Apply effects
+
+A `Pipeline` chains some 60 operations — blurs, sharpening, color, blending, warps, and more — and runs them together:
+
+```carrot
+use images.{Accelerator, Image, Pipeline, Rgba}
+
+fn main(): Result<()> {
+    let photo = Image.filled(640, 480, Rgba.rgb(90, 120, 200))?
+    let look = Pipeline.new().fit(320, 320).blur(1.5).sharpen(0.8).saturation(1.2).vignette()
+    let automatic = look.clone().run(&photo)?
+    let on_the_processor = look.on(Accelerator.Cpu).run(&photo)?
+    println("{automatic.width()}x{automatic.height()}, {on_the_processor.width()}x{on_the_processor.height()}")
+    Result.Ok(())
+}
+```
+
+By default the package finds the GPU, uses it for work that gains from it, and falls back to the CPU. Choose for the
+whole program with `images.set_accelerator(Accelerator.Gpu)` or `Cpu`, or from outside it with the environment variable
+`CARROT_ACCELERATOR` (`auto`, `cpu`, `gpu`). The `graphics` canvas follows the same choice. The GPU needs the wgpu library
+that the [GPU guide](/packages/gpu/) describes; without it, everything runs on the CPU.
+
+## Convert and make video
+
+[`video`](/api/video/index.html) reads and writes almost every video and audio format through
+[FFmpeg](https://ffmpeg.org). It loads FFmpeg 9 or 8 when the program runs, so install its shared libraries or set
+`CARROT_FFMPEG_DIR` to their directory; `video.version()` tells what was found.
+
+```carrot
+use video.{Hardware, TranscodeOptions, VideoReader, transcode}
+
+fn main() {
+    let options = TranscodeOptions {
+        max_height: Option.Some(720),
+        hardware: Hardware.Auto,
+        ..TranscodeOptions.default()
+    }
+    if let Result.Err(e) = transcode("holiday.mov", "holiday.mp4", options) {
+        println("{e}")
+    }
+    if let Result.Ok(reader) = VideoReader.open("holiday.mp4") {
+        for picture in reader {
+            println("{picture.unwrap().seconds}")
+        }
+    }
+}
+```
+
+Each picture is an `images.Image`, so it goes straight into a `Pipeline`. The package also writes videos of images and
+samples (`VideoWriter`), makes thumbnails and GIFs, copies streams between containers, and has decoders, encoders, filter
+graphs, subtitles, and FFmpeg's C API (`video.raw`) for the rest. FFmpeg has its own license, the LGPL or the GPL, which
+applies if you ship its libraries.
+
 ## Decode and draw
 
 - [`images`](/api/images/index.html) — decode, resize, and encode images. Check the package's format matrix for
   encoder, decoder, and animation coverage.
-- [`graphics`](/api/graphics/index.html) — rasterize paths, shapes, fills, and strokes with a CPU renderer.
+- [`graphics`](/api/graphics/index.html) — rasterize paths, shapes, fills, and strokes on the CPU or the GPU.
   See the [graphics guide](/packages/graphics/) for coordinate conventions and examples.
 - [`fonts`](/api/fonts/index.html) — inspect fonts and work with glyphs, shaping, and text rasterization.
   See the [fonts guide](/packages/fonts/) for the available providers and supported fonts.

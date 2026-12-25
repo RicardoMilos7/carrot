@@ -1,0 +1,767 @@
+//! Decoded pictures and audio.
+priv use images.{ColorType, Image}
+
+priv use errors.VideoError
+priv use library
+priv use memory.{allocated, at, check}
+priv use options.Options
+priv use raw
+priv use scaler.{ScaleQuality, Scaler}
+priv use values.{AudioSpec, ChannelLayout, ColorInfo, MediaKind, PixelFormat, Rational, SampleFormat, rational, size}
+
+/// One decoded picture, or a run of audio samples. The memory is shared by the clones of a frame until one of them is
+/// changed, so a clone is cheap.
+///
+/// ```
+/// use video.{Frame, PixelFormat, is_available}
+/// if is_available() {
+///     let frame = Frame.video(64, 48, PixelFormat.yuv420p()).unwrap()
+///     assert_eq((frame.width(), frame.height()), (64, 48))
+/// }
+/// ```
+struct Frame {
+    priv raw: CPtr<raw.AVFrame>,
+    priv kind: MediaKind,
+}
+
+// FFmpeg counts the owners of a buffer atomically, and a method that changes a frame borrows it alone.
+unsafe Frame : Send {}
+unsafe Frame : Sync {}
+
+Frame : Drop {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.raw.is_null() {
+                raw.av_frame_free(at(&mut self.raw))
+            }
+        }
+    }
+}
+
+Frame : Clone {
+    fn clone(&self): Frame {
+        unsafe {
+            let copy = raw.av_frame_clone(self.raw)
+            if copy.is_null() {
+                panic("out of memory for a frame")
+            }
+            Frame { raw: copy, kind: self.kind }
+        }
+    }
+}
+
+Frame : Debug {
+    fn debug(&self, f: &mut Formatter) {
+        match self.kind {
+            MediaKind.Audio => {
+                f.write_str("Frame({self.samples()} samples, {self.sample_rate()} Hz, {self.channels()} channels)")
+            }
+            _ => f.write_str("Frame({self.width()}x{self.height()} {self.pixel_format()})"),
+        }
+    }
+}
+
+Frame {
+    // A frame with nothing in it.
+    priv fn empty(kind: MediaKind): Result<Frame, VideoError> {
+        library.load()?
+        unsafe { Result.Ok(Frame { raw: allocated(raw.av_frame_alloc(), "allocate a frame")?, kind }) }
+    }
+
+    /// A picture with memory of its own, whose contents are not defined until they are written.
+    ///
+    /// ```
+    /// use video.{Frame, PixelFormat, is_available}
+    /// if is_available() {
+    ///     let mut frame = Frame.video(2, 1, PixelFormat.rgb24()).unwrap()
+    ///     frame.write_row(0, 0, [255 as u8, 0, 0, 0, 0, 255][0..6]).unwrap()
+    ///     assert_eq(frame.row(0, 0).unwrap()[5], 255)
+    /// }
+    /// ```
+    fn video(width: u32, height: u32, format: PixelFormat): Result<Frame, VideoError> {
+        let (w, h) = size(width, height)?
+        let frame = Frame.empty(MediaKind.Video)?
+        unsafe {
+            (*frame.raw).width = w
+            (*frame.raw).height = h
+            (*frame.raw).format = format.id
+            let _ = check(raw.av_frame_get_buffer(frame.raw, 0), "allocate a {width}x{height} {format} picture")?
+        }
+        Result.Ok(frame)
+    }
+
+    /// Silence of a number of samples for each channel.
+    ///
+    /// ```
+    /// use video.{AudioSpec, Frame, SampleFormat, is_available}
+    /// if is_available() {
+    ///     let silence = Frame.audio(480, &AudioSpec.new(48000, 2, SampleFormat.F32).unwrap()).unwrap()
+    ///     assert_eq(silence.to_f32().unwrap().len(), 960)
+    /// }
+    /// ```
+    fn audio(samples: usize, spec: &AudioSpec): Result<Frame, VideoError> {
+        if samples == 0 || samples > 100000000 {
+            return errors.invalid("{samples} samples in a frame")
+        }
+        let frame = Frame.empty(MediaKind.Audio)?
+        unsafe {
+            (*frame.raw).nb_samples = samples as i32
+            (*frame.raw).format = spec.format.to_raw()
+            (*frame.raw).sample_rate = spec.rate as i32
+            spec.layout.write(at(&mut (*frame.raw).ch_layout))?
+            let _ = check(raw.av_frame_get_buffer(frame.raw, 0), "allocate {samples} samples")?
+            let _ = raw.av_samples_set_silence(
+                (*frame.raw).extended_data,
+                0,
+                samples as i32,
+                spec.layout.channels() as i32,
+                spec.format.to_raw(),
+            )
+        }
+        Result.Ok(frame)
+    }
+
+    /// Audio from numbers between -1 and 1, with the channels of each moment next to each other.
+    ///
+    /// ```
+    /// use video.{ChannelLayout, Frame, is_available}
+    /// if is_available() {
+    ///     let tone: List<f32> = (0..480).map(|i| (i as f32 * 0.05).sin()).collect()
+    ///     let frame = Frame.from_f32(tone.as_slice(), 48000, &ChannelLayout.mono()).unwrap()
+    ///     assert_eq(frame.samples(), 480)
+    /// }
+    /// ```
+    fn from_f32(data: [f32], rate: u32, layout: &ChannelLayout): Result<Frame, VideoError> {
+        let channels = layout.channels() as usize
+        if channels == 0 || data.len() % channels != 0 {
+            return errors.invalid("{data.len()} numbers for {channels} channels")
+        }
+        let spec = AudioSpec { rate, layout: (*layout).clone(), format: SampleFormat.F32 }
+        let frame = Frame.audio(data.len() / channels, &spec)?
+        unsafe {
+            let _ = memcpy((*frame.raw).data[0], &data[0] as CPtr<f32> as CPtr<u8>, data.len() * 4)
+        }
+        Result.Ok(frame)
+    }
+
+    /// A picture from an image, in the format closest to it: `rgba`, `rgb24`, `gray`, or `ya8`.
+    ///
+    /// ```
+    /// use images.{Image, Rgba}
+    /// use video.{Frame, is_available}
+    /// if is_available() {
+    ///     let red = Image.filled(8, 8, Rgba.rgb(255, 0, 0)).unwrap()
+    ///     assert(Frame.from_image(&red).unwrap().pixel_format().name() == "rgba")
+    /// }
+    /// ```
+    fn from_image(image: &Image): Result<Frame, VideoError> {
+        let format = match image.color_type() {
+            ColorType.Rgba8 => PixelFormat.rgba(),
+            ColorType.Rgb8 => PixelFormat.rgb24(),
+            ColorType.Gray8 => PixelFormat.gray8(),
+            ColorType.GrayAlpha8 => PixelFormat.named("ya8")?,
+        }
+        let frame = Frame.video(image.width(), image.height(), format)?
+        let stride = image.stride()
+        let bytes = image.as_bytes()
+        unsafe {
+            for y in 0..image.height() as usize {
+                let _ = memcpy(frame.line(0, y), &bytes[y * stride] as CPtr<u8>, stride)
+            }
+        }
+        Result.Ok(frame)
+    }
+
+    /// The picture as an image: `rgba`, `rgb24`, `gray`, and `ya8` keep their form, and the others become RGBA. A frame
+    /// in the memory of a graphics card is copied from there first. For many frames of one size, keep a `Scaler`.
+    ///
+    /// ```
+    /// use video.{Frame, PixelFormat, is_available}
+    /// if is_available() {
+    ///     let image = Frame.video(16, 9, PixelFormat.nv12()).unwrap().to_image().unwrap()
+    ///     assert_eq(image.width(), 16)
+    /// }
+    /// ```
+    fn to_image(&self): Result<Image, VideoError> {
+        if self.pixel_format().is_hardware() {
+            return self.download()?.to_image()
+        }
+        let (color, bytes) = match self.pixel_format().name().as_str() {
+            "rgba" => (ColorType.Rgba8, 4 as usize),
+            "rgb24" => (ColorType.Rgb8, 3),
+            "gray" => (ColorType.Gray8, 1),
+            "ya8" => (ColorType.GrayAlpha8, 2),
+            _ => {
+                let mut scaler = Scaler.new(self.width(), self.height(), PixelFormat.rgba(), ScaleQuality.Bicubic)?
+                return scaler.scale(self)?.to_image()
+            }
+        }
+        let (width, height) = (self.width() as usize, self.height() as usize)
+        let mut data = List<u8>.with_capacity(width * height * bytes)
+        for y in 0..height {
+            match self.row(0, y) {
+                Option.Some(row) => data.extend_from_slice(row),
+                Option.None => return errors.invalid("the frame has no pixels"),
+            }
+        }
+        Image.from_raw(self.width(), self.height(), color, data).map_err(|e| VideoError.Invalid("{e}"))
+    }
+
+    /// Whether this is a picture or audio.
+    ///
+    /// ```
+    /// use video.{Frame, MediaKind, PixelFormat, is_available}
+    /// if is_available() {
+    ///     assert_eq(Frame.video(4, 4, PixelFormat.rgba()).unwrap().kind(), MediaKind.Video)
+    /// }
+    /// ```
+    fn kind(&self): MediaKind {
+        self.kind
+    }
+
+    /// The width in pixels, 0 for audio.
+    ///
+    /// ```
+    /// use video.{Frame, PixelFormat, is_available}
+    /// if is_available() {
+    ///     assert_eq(Frame.video(4, 2, PixelFormat.rgba()).unwrap().width(), 4)
+    /// }
+    /// ```
+    fn width(&self): u32 {
+        unsafe { (*self.raw).width as u32 }
+    }
+
+    /// The height in pixels, 0 for audio.
+    ///
+    /// ```
+    /// use video.{Frame, PixelFormat, is_available}
+    /// if is_available() {
+    ///     assert_eq(Frame.video(4, 2, PixelFormat.rgba()).unwrap().height(), 2)
+    /// }
+    /// ```
+    fn height(&self): u32 {
+        unsafe { (*self.raw).height as u32 }
+    }
+
+    /// The format of a picture; its name is `none` for audio.
+    ///
+    /// ```
+    /// use video.{Frame, PixelFormat, is_available}
+    /// if is_available() {
+    ///     let frame = Frame.video(4, 2, PixelFormat.nv12()).unwrap()
+    ///     assert_eq(frame.pixel_format(), PixelFormat.nv12())
+    /// }
+    /// ```
+    fn pixel_format(&self): PixelFormat {
+        PixelFormat { id: if self.kind == MediaKind.Audio { -1 } else { unsafe { (*self.raw).format } } }
+    }
+
+    /// How many samples each channel has, 0 for a picture.
+    ///
+    /// ```
+    /// use video.{ChannelLayout, Frame, is_available}
+    /// if is_available() {
+    ///     let frame = Frame.from_f32([0.0 as f32, 0.5][0..2], 8000, &ChannelLayout.stereo()).unwrap()
+    ///     assert_eq(frame.samples(), 1)
+    /// }
+    /// ```
+    fn samples(&self): usize {
+        unsafe { (*self.raw).nb_samples as usize }
+    }
+
+    /// Samples in a second, 0 for a picture.
+    ///
+    /// ```
+    /// use video.{ChannelLayout, Frame, is_available}
+    /// if is_available() {
+    ///     let frame = Frame.from_f32([0.0 as f32][0..1], 8000, &ChannelLayout.mono()).unwrap()
+    ///     assert_eq(frame.sample_rate(), 8000)
+    /// }
+    /// ```
+    fn sample_rate(&self): u32 {
+        unsafe { (*self.raw).sample_rate as u32 }
+    }
+
+    /// How many channels the audio has, 0 for a picture.
+    ///
+    /// ```
+    /// use video.{ChannelLayout, Frame, is_available}
+    /// if is_available() {
+    ///     let frame = Frame.from_f32([0.0 as f32, 0.0][0..2], 8000, &ChannelLayout.stereo()).unwrap()
+    ///     assert_eq(frame.channels(), 2)
+    /// }
+    /// ```
+    fn channels(&self): usize {
+        unsafe { (*self.raw).ch_layout.nb_channels as usize }
+    }
+
+    /// The form of the audio, or none for a picture.
+    ///
+    /// ```
+    /// use video.{ChannelLayout, Frame, SampleFormat, is_available}
+    /// if is_available() {
+    ///     let frame = Frame.from_f32([0.0 as f32][0..1], 8000, &ChannelLayout.mono()).unwrap()
+    ///     assert_eq(frame.audio_spec().unwrap().format, SampleFormat.F32)
+    /// }
+    /// ```
+    fn audio_spec(&self): Option<AudioSpec> {
+        if self.kind != MediaKind.Audio {
+            return Option.None
+        }
+        unsafe {
+            Option.Some(
+                AudioSpec {
+                    rate: self.sample_rate(),
+                    layout: ChannelLayout.from_raw(at(&mut (*self.raw).ch_layout)),
+                    format: SampleFormat.from_raw((*self.raw).format)?,
+                },
+            )
+        }
+    }
+
+    // How many rows a plane has: the chroma planes of most formats have fewer.
+    priv fn rows(&self, plane: usize): usize {
+        let height = self.height() as usize
+        if plane != 1 && plane != 2 {
+            return height
+        }
+        unsafe {
+            let description = raw.av_pix_fmt_desc_get((*self.raw).format)
+            if description.is_null() {
+                return 0
+            }
+            let shift = (*description).log2_chroma_h as usize
+            (height + (1 << shift) - 1) >> shift
+        }
+    }
+
+    priv unsafe fn line(&self, plane: usize, y: usize): CPtr<u8> {
+        (*self.raw).data[plane] + y as isize * (*self.raw).linesize[plane] as isize
+    }
+
+    priv fn has_pixels(&self, plane: usize): bool {
+        plane < 4
+            && self.kind == MediaKind.Video
+            && !self.pixel_format().is_hardware()
+            && unsafe { !(*self.raw).data[plane].is_null() && (*self.raw).linesize[plane] != 0 }
+    }
+
+    priv fn row_bytes(&self, plane: usize): usize {
+        let bytes = unsafe { raw.av_image_get_linesize((*self.raw).format, (*self.raw).width, plane as i32) }
+        if bytes < 0 {
+            0
+        } else {
+            bytes as usize
+        }
+    }
+
+    /// The bytes of one row of a plane, without the padding after it. None for a row or a plane that is not there,
+    /// and for a frame in the memory of a graphics card.
+    ///
+    /// ```
+    /// use video.{Frame, PixelFormat, is_available}
+    /// if is_available() {
+    ///     let frame = Frame.video(6, 4, PixelFormat.yuv420p()).unwrap()
+    ///     assert_eq(frame.row(0, 3).unwrap().len(), 6)
+    ///     assert_eq(frame.row(1, 1).unwrap().len(), 3)
+    ///     assert(frame.row(1, 2).is_none())
+    /// }
+    /// ```
+    fn row(&self, plane: usize, y: usize): Option<[u8]> {
+        if !self.has_pixels(plane) || y >= self.rows(plane) {
+            return Option.None
+        }
+        let length = self.row_bytes(plane)
+        unsafe {
+            Option.Some(
+                __slice_raw(
+                    (*self.raw).data[plane] + y as isize * (*self.raw).linesize[plane] as isize,
+                    length,
+                ),
+            )
+        }
+    }
+
+    /// Replaces the first bytes of one row of a plane. If other frames share the memory, this one gets its own first.
+    ///
+    /// ```
+    /// use video.{Frame, PixelFormat, is_available}
+    /// if is_available() {
+    ///     let mut frame = Frame.video(4, 1, PixelFormat.gray8()).unwrap()
+    ///     let before = frame.clone()
+    ///     frame.write_row(0, 0, "gray".as_bytes()).unwrap()
+    ///     assert_eq(frame.row(0, 0).unwrap()[3], 121)
+    ///     assert(frame.write_row(0, 1, "x".as_bytes()).is_err())
+    ///     drop(before)
+    /// }
+    /// ```
+    fn write_row(&mut self, plane: usize, y: usize, bytes: [u8]): Result<(), VideoError> {
+        if !self.has_pixels(plane) || y >= self.rows(plane) || bytes.len() > self.row_bytes(plane) {
+            return errors.invalid("{bytes.len()} bytes for row {y} of plane {plane} of {self:?}")
+        }
+        self.make_writable()?
+        if !bytes.is_empty() {
+            unsafe {
+                let _ = memcpy(self.line(plane, y), &bytes[0] as CPtr<u8>, bytes.len())
+            }
+        }
+        Result.Ok(())
+    }
+
+    /// The bytes of the audio of a plane: of one channel if the format is planar, or of all of them.
+    ///
+    /// ```
+    /// use video.{ChannelLayout, Frame, is_available}
+    /// if is_available() {
+    ///     let frame = Frame.from_f32([0.0 as f32, 1.0][0..2], 8000, &ChannelLayout.stereo()).unwrap()
+    ///     assert_eq(frame.sample_bytes(0).unwrap().len(), 8)
+    ///     assert(frame.sample_bytes(1).is_none())
+    /// }
+    /// ```
+    fn sample_bytes(&self, plane: usize): Option<[u8]> {
+        if self.kind != MediaKind.Audio {
+            return Option.None
+        }
+        let format = unsafe { SampleFormat.from_raw((*self.raw).format)? }
+        let planar = format.is_planar()
+        let planes = if planar { self.channels() } else { 1 }
+        let together: usize = if planar { 1 } else { self.channels() }
+        if plane >= planes || unsafe { (*self.raw).extended_data.is_null() } {
+            return Option.None
+        }
+        let length = self.samples() * format.bytes() * together
+        unsafe { Option.Some(__slice_raw(*((*self.raw).extended_data + plane), length)) }
+    }
+
+    /// The audio as numbers between -1 and 1, with the channels of each moment next to each other.
+    ///
+    /// ```
+    /// use video.{ChannelLayout, Frame, is_available}
+    /// if is_available() {
+    ///     let frame = Frame.from_f32([0.25 as f32, -0.5][0..2], 8000, &ChannelLayout.stereo()).unwrap()
+    ///     assert_eq(frame.to_f32().unwrap()[1], -0.5)
+    /// }
+    /// ```
+    fn to_f32(&self): Result<List<f32>, VideoError> {
+        let mut out = List<f32>.new()
+        self.append_f32(&mut out)?
+        Result.Ok(out)
+    }
+
+    /// Adds the audio, as `to_f32` gives it, to the end of a list.
+    ///
+    /// ```
+    /// use video.{ChannelLayout, Frame, is_available}
+    /// if is_available() {
+    ///     let frame = Frame.from_f32([0.25 as f32][0..1], 8000, &ChannelLayout.mono()).unwrap()
+    ///     let mut all = List<f32>.new()
+    ///     frame.append_f32(&mut all).unwrap()
+    ///     frame.append_f32(&mut all).unwrap()
+    ///     assert_eq(all.len(), 2)
+    /// }
+    /// ```
+    fn append_f32(&self, out: &mut List<f32>): Result<(), VideoError> {
+        if self.kind != MediaKind.Audio {
+            return errors.invalid("a picture has no samples")
+        }
+        let format = match unsafe { SampleFormat.from_raw((*self.raw).format) } {
+            Option.Some(format) => format,
+            Option.None => return errors.unsupported("the sample format of the frame"),
+        }
+        let (channels, samples) = (self.channels(), self.samples())
+        out.reserve(channels * samples)
+        unsafe {
+            for i in 0..samples {
+                for channel in 0..channels {
+                    let (plane, index) = if format.is_planar() { (channel, i) } else { (0, i * channels + channel) }
+                    let start = *((*self.raw).extended_data + plane)
+                    out.push(
+                        match format {
+                            SampleFormat.F32 | SampleFormat.F32Planar => *(start as CPtr<f32> + index),
+                            SampleFormat.S16 | SampleFormat.S16Planar => {
+                                *(start as CPtr<i16> + index) as f32 / 32768.0
+                            }
+                            SampleFormat.S32 | SampleFormat.S32Planar => {
+                                (*(start as CPtr<i32> + index) as f64 / 2147483648.0) as f32
+                            }
+                            SampleFormat.F64 | SampleFormat.F64Planar => *(start as CPtr<f64> + index) as f32,
+                            SampleFormat.U8 | SampleFormat.U8Planar => (*(start + index) as f32 - 128.0) / 128.0,
+                            SampleFormat.S64 | SampleFormat.S64Planar => {
+                                (*(start as CPtr<i64> + index) as f64 / 9223372036854775808.0) as f32
+                            }
+                        },
+                    )
+                }
+            }
+        }
+        Result.Ok(())
+    }
+
+    /// The time to show the frame, in units of `time_base`.
+    ///
+    /// ```
+    /// use video.{Frame, PixelFormat, is_available}
+    /// if is_available() {
+    ///     let mut frame = Frame.video(4, 4, PixelFormat.rgba()).unwrap()
+    ///     assert_eq(frame.pts(), Option.None)
+    ///     frame.set_pts(3)
+    ///     assert_eq(frame.pts(), Option.Some(3))
+    /// }
+    /// ```
+    fn pts(&self): Option<i64> {
+        let pts = unsafe { (*self.raw).pts }
+        if pts == raw.AV_NOPTS_VALUE {
+            Option.None
+        } else {
+            Option.Some(pts)
+        }
+    }
+
+    /// Sets the time to show the frame.
+    ///
+    /// ```
+    /// use video.{Frame, PixelFormat, Rational, is_available}
+    /// if is_available() {
+    ///     let mut frame = Frame.video(4, 4, PixelFormat.rgba()).unwrap()
+    ///     frame.set_time_base(Rational.new(1, 30))
+    ///     frame.set_pts(45)
+    ///     assert_eq(frame.seconds(), Option.Some(1.5))
+    /// }
+    /// ```
+    fn set_pts(&mut self, pts: i64) {
+        unsafe { (*self.raw).pts = pts }
+    }
+
+    /// The unit of `pts` and `duration`, 0/1 if it is not known.
+    ///
+    /// ```
+    /// use video.{Frame, PixelFormat, is_available}
+    /// if is_available() {
+    ///     assert_eq(Frame.video(4, 4, PixelFormat.rgba()).unwrap().time_base().value(), 0.0)
+    /// }
+    /// ```
+    fn time_base(&self): Rational {
+        unsafe { rational((*self.raw).time_base) }
+    }
+
+    /// Sets the unit of the times. The times themselves stay as they are.
+    ///
+    /// ```
+    /// use video.{Frame, PixelFormat, Rational, is_available}
+    /// if is_available() {
+    ///     let mut frame = Frame.video(4, 4, PixelFormat.rgba()).unwrap()
+    ///     frame.set_time_base(Rational.new(1, 25))
+    ///     assert_eq(frame.time_base().den, 25)
+    /// }
+    /// ```
+    fn set_time_base(&mut self, base: Rational) {
+        unsafe { (*self.raw).time_base = base.to_raw() }
+    }
+
+    /// The time to show the frame, in seconds from the start of the stream's clock.
+    ///
+    /// ```
+    /// use video.{Frame, PixelFormat, is_available}
+    /// if is_available() {
+    ///     assert_eq(Frame.video(4, 4, PixelFormat.rgba()).unwrap().seconds(), Option.None)
+    /// }
+    /// ```
+    fn seconds(&self): Option<f64> {
+        let base = self.time_base()
+        if base.num == 0 {
+            Option.None
+        } else {
+            self.pts().map(|pts| base.seconds(pts))
+        }
+    }
+
+    /// How long the frame lasts, in units of `time_base`, or 0 if it is not known.
+    ///
+    /// ```
+    /// use video.{Frame, PixelFormat, is_available}
+    /// if is_available() {
+    ///     assert_eq(Frame.video(4, 4, PixelFormat.rgba()).unwrap().duration(), 0)
+    /// }
+    /// ```
+    fn duration(&self): i64 {
+        unsafe { (*self.raw).duration }
+    }
+
+    /// True if the frame was decoded without others.
+    ///
+    /// ```
+    /// use video.{Frame, PixelFormat, is_available}
+    /// if is_available() {
+    ///     assert(!Frame.video(4, 4, PixelFormat.rgba()).unwrap().is_key())
+    /// }
+    /// ```
+    fn is_key(&self): bool {
+        unsafe { (*self.raw).flags & raw.AV_FRAME_FLAG_KEY != 0 }
+    }
+
+    /// Asks an encoder to make this a frame that players can start at.
+    ///
+    /// ```
+    /// use video.{Frame, PixelFormat, is_available}
+    /// if is_available() {
+    ///     Frame.video(4, 4, PixelFormat.rgba()).unwrap().request_key()
+    /// }
+    /// ```
+    fn request_key(&mut self) {
+        unsafe { (*self.raw).pict_type = raw.AV_PICTURE_TYPE_I }
+    }
+
+    /// True if the picture is made of two half pictures of different moments.
+    ///
+    /// ```
+    /// use video.{Frame, PixelFormat, is_available}
+    /// if is_available() {
+    ///     assert(!Frame.video(4, 4, PixelFormat.rgba()).unwrap().is_interlaced())
+    /// }
+    /// ```
+    fn is_interlaced(&self): bool {
+        unsafe { (*self.raw).flags & raw.AV_FRAME_FLAG_INTERLACED != 0 }
+    }
+
+    /// True if errors in the file damaged the frame.
+    ///
+    /// ```
+    /// use video.{Frame, PixelFormat, is_available}
+    /// if is_available() {
+    ///     assert(!Frame.video(4, 4, PixelFormat.rgba()).unwrap().is_corrupt())
+    /// }
+    /// ```
+    fn is_corrupt(&self): bool {
+        unsafe { (*self.raw).flags & raw.AV_FRAME_FLAG_CORRUPT != 0 }
+    }
+
+    /// How the picture was compressed: `I`, `P`, or `B`, and `?` if it was not.
+    ///
+    /// ```
+    /// use video.{Frame, PixelFormat, is_available}
+    /// if is_available() {
+    ///     assert_eq(Frame.video(4, 4, PixelFormat.rgba()).unwrap().picture_type(), '?')
+    /// }
+    /// ```
+    fn picture_type(&self): char {
+        unsafe { (raw.av_get_picture_type_char((*self.raw).pict_type) as u8) as char }
+    }
+
+    /// The shape of a pixel: 1/1 for square, 0/1 if it is not known.
+    ///
+    /// ```
+    /// use video.{Frame, PixelFormat, is_available}
+    /// if is_available() {
+    ///     assert_eq(Frame.video(4, 4, PixelFormat.rgba()).unwrap().pixel_aspect().num, 0)
+    /// }
+    /// ```
+    fn pixel_aspect(&self): Rational {
+        unsafe { rational((*self.raw).sample_aspect_ratio) }
+    }
+
+    /// Sets the shape of a pixel.
+    ///
+    /// ```
+    /// use video.{Frame, PixelFormat, Rational, is_available}
+    /// if is_available() {
+    ///     Frame.video(4, 4, PixelFormat.rgba()).unwrap().set_pixel_aspect(Rational.new(1, 1))
+    /// }
+    /// ```
+    fn set_pixel_aspect(&mut self, aspect: Rational) {
+        unsafe { (*self.raw).sample_aspect_ratio = aspect.to_raw() }
+    }
+
+    /// How the numbers of the picture stand for colors.
+    ///
+    /// ```
+    /// use video.{ColorInfo, Frame, PixelFormat, is_available}
+    /// if is_available() {
+    ///     let mut frame = Frame.video(4, 4, PixelFormat.yuv420p()).unwrap()
+    ///     frame.set_color(&ColorInfo.bt709()).unwrap()
+    ///     assert_eq(frame.color(), ColorInfo.bt709())
+    /// }
+    /// ```
+    fn color(&self): ColorInfo {
+        unsafe {
+            let frame = self.raw
+            ColorInfo.from_raw((*frame).color_range, (*frame).colorspace, (*frame).color_primaries, (*frame).color_trc)
+        }
+    }
+
+    /// Says how the numbers stand for colors, without changing them.
+    ///
+    /// ```
+    /// use video.{ColorInfo, Frame, PixelFormat, is_available}
+    /// if is_available() {
+    ///     let mut frame = Frame.video(4, 4, PixelFormat.yuv420p()).unwrap()
+    ///     let odd = ColorInfo { matrix: String.from("no such matrix"), ..ColorInfo.default() }
+    ///     assert(frame.set_color(&odd).is_err())
+    /// }
+    /// ```
+    fn set_color(&mut self, color: &ColorInfo): Result<(), VideoError> {
+        let (range, matrix, primaries, transfer) = color.to_raw()?
+        unsafe {
+            (*self.raw).color_range = range
+            (*self.raw).colorspace = matrix
+            (*self.raw).color_primaries = primaries
+            (*self.raw).color_trc = transfer
+        }
+        Result.Ok(())
+    }
+
+    /// What decoders and filters said about the frame: the filter `signalstats` puts its results here.
+    ///
+    /// ```
+    /// use video.{Frame, PixelFormat, is_available}
+    /// if is_available() {
+    ///     assert(Frame.video(4, 4, PixelFormat.rgba()).unwrap().metadata().is_empty())
+    /// }
+    /// ```
+    fn metadata(&self): Options {
+        unsafe { Options.read((*self.raw).metadata) }
+    }
+
+    /// A copy in the program's memory of a frame that a graphics card has. Other frames are cloned.
+    ///
+    /// ```
+    /// use video.{Frame, PixelFormat, is_available}
+    /// if is_available() {
+    ///     let frame = Frame.video(4, 4, PixelFormat.rgba()).unwrap()
+    ///     assert_eq(frame.download().unwrap().pixel_format(), PixelFormat.rgba())
+    /// }
+    /// ```
+    fn download(&self): Result<Frame, VideoError> {
+        if !self.pixel_format().is_hardware() {
+            return Result.Ok((*self).clone())
+        }
+        let copy = Frame.empty(self.kind)?
+        unsafe {
+            let _ = check(raw.av_hwframe_transfer_data(copy.raw, self.raw, 0), "copy a frame from the graphics card")?
+            let _ = check(raw.av_frame_copy_props(copy.raw, self.raw), "copy the properties of a frame")?
+        }
+        Result.Ok(copy)
+    }
+
+    // Gives the frame memory of its own if it shares it.
+    priv fn make_writable(&mut self): Result<(), VideoError> {
+        let _ = check(unsafe { raw.av_frame_make_writable(self.raw) }, "copy a shared frame")?
+        Result.Ok(())
+    }
+
+    /// FFmpeg's structure, for the functions of `raw`. The frame keeps owning it.
+    ///
+    /// ```
+    /// use video.{Frame, PixelFormat, is_available}
+    /// if is_available() {
+    ///     let frame = Frame.video(4, 4, PixelFormat.rgba()).unwrap()
+    ///     unsafe { assert_eq((*frame.raw_frame()).width, 4) }
+    /// }
+    /// ```
+    unsafe fn raw_frame(&self): CPtr<raw.AVFrame> {
+        self.raw
+    }
+}
+
+c {
+    priv fn memcpy(to: CPtr<u8>, from: CPtr<u8>, size: usize): CPtr<u8>
+}

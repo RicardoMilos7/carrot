@@ -1,0 +1,1465 @@
+//! Chains of image operations that run together, on the CPU or the GPU.
+
+priv use ops.{Filter, kernel_radius, kernel_weight}
+priv use std.target.{Arch, arch}
+
+priv use accelerator.{Accelerator, accelerator, give_up, prefers_gpu}
+priv use color.{ColorType, Rgba, clamp_u8}
+priv use engine
+priv use errors.ImageError
+priv use image.Image
+priv use kernels.{Pixels, View, Warp, Weights}
+priv use steps
+priv use steps.Step
+
+/// How `blend` combines the color on top with the one below it, as in W3C Compositing and Blending Level 1.
+///
+/// ```
+/// use images.{Blend, Image, Pipeline, Rgba}
+/// let gray = Image.filled(2, 2, Rgba.rgb(128, 128, 128)).unwrap()
+/// let dark = Pipeline.new().blend(&gray, 0, 0, Blend.Multiply).run(&gray).unwrap()
+/// assert_eq(dark.get_pixel(0, 0).unwrap(), Rgba.rgb(64, 64, 64))
+/// ```
+enum Blend : Copy, Clone, Eq, Debug {
+    /// The color on top.
+    Normal,
+    /// The product; white changes nothing.
+    Multiply,
+    /// The inverse product of the inverses; black changes nothing.
+    Screen,
+    /// `HardLight` with the two colors swapped.
+    Overlay,
+    /// The smaller channel.
+    Darken,
+    /// The larger channel.
+    Lighten,
+    /// Brightens the color below by the one on top.
+    ColorDodge,
+    /// Darkens the color below by the one on top.
+    ColorBurn,
+    /// Multiplies or screens, by the color on top.
+    HardLight,
+    /// A softer `HardLight`.
+    SoftLight,
+    /// The absolute difference.
+    Difference,
+    /// Like `Difference`, with less contrast.
+    Exclusion,
+    /// The sum.
+    Add,
+    /// The color below minus the one on top.
+    Subtract,
+    /// The color below divided by the one on top.
+    Divide,
+}
+
+priv fn blend_number(mode: Blend): u32 {
+    match mode {
+        Blend.Normal => 0,
+        Blend.Multiply => 1,
+        Blend.Screen => 2,
+        Blend.Overlay => 3,
+        Blend.Darken => 4,
+        Blend.Lighten => 5,
+        Blend.ColorDodge => 6,
+        Blend.ColorBurn => 7,
+        Blend.HardLight => 8,
+        Blend.SoftLight => 9,
+        Blend.Difference => 10,
+        Blend.Exclusion => 11,
+        Blend.Add => 12,
+        Blend.Subtract => 13,
+        Blend.Divide => 14,
+    }
+}
+
+priv const MASK: u32 = 15
+
+/// The largest radius of a neighborhood operation, and of a blur's kernel.
+priv const MAX_RADIUS: usize = 4096
+priv const MAX_SIDE: usize = 65535
+
+priv enum Op : Clone {
+    Resize { w: u32, h: u32, filter: Filter, premultiply: bool },
+    Fit { w: u32, h: u32, filter: Filter },
+    Cover { w: u32, h: u32, filter: Filter },
+    Crop { x: u32, y: u32, w: u32, h: u32 },
+    Pad { left: u32, top: u32, right: u32, bottom: u32, color: Rgba },
+    /// Quarter turns clockwise, after an optional left-right mirror.
+    Turn { quarters: u32, mirror: bool },
+    Rotate { degrees: f64, filter: Filter, background: Rgba },
+    Perspective { corners: [(f64, f64); 4], w: u32, h: u32, filter: Filter, background: Rgba },
+    Swirl { radians: f64, radius: f64 },
+    Bulge { strength: f64, radius: f64 },
+    Wave { amplitude: f64, wavelength: f64 },
+    Gaussian(f64),
+    BoxBlur(u32),
+    MotionBlur { length: u32, degrees: f64 },
+    Unsharp { sigma: f64, amount: f64, threshold: u8 },
+    Convolve { weights: List<f32>, bias: f64 },
+    Edges(f64),
+    Median(u32),
+    Extreme { radius: u32, maximum: bool },
+    Bilateral { space: f64, color: f64 },
+    Matrix([f32; 20]),
+    Table(List<u8>),
+    Curve(List<(u8, u8)>),
+    Vibrance(f64),
+    Vignette { amount: f64, start: f64 },
+    Noise { amount: u8, seed: u32, monochrome: bool },
+    ChromaKey { key: Rgba, tolerance: f64, softness: f64 },
+    Pixelate(u32),
+    Shadow { x: i32, y: i32, sigma: f64, color: Rgba },
+    Composite { top: Image, x: i32, y: i32, mode: u32, opacity: f64 },
+}
+
+/// A chain of operations on an image, run in order. Building one does no work: `run` does, and may run it any number
+/// of times. The CPU uses every core. On the GPU the whole chain needs one upload and one download, so a longer chain
+/// gains more.
+///
+/// The operations compute in RGBA8 and round to a byte after each one; the result has the input's color type. The CPU
+/// and the GPU use the same formulas, and their results differ by at most a few values per channel.
+///
+/// ```
+/// use images.{Filter, Image, Pipeline, Rgba}
+/// let photo = Image.filled(64, 48, Rgba.rgb(90, 120, 200)).unwrap()
+/// let small = Pipeline.new().resize(32, 24, Filter.Lanczos3).blur(1.5).brightness(0.1).run(&photo).unwrap()
+/// assert_eq((small.width(), small.height()), (32, 24))
+/// ```
+struct Pipeline : Clone {
+    priv ops: List<Op>,
+    priv accelerator: Option<Accelerator>,
+    priv output: Option<ColorType>,
+}
+
+priv fn packed(color: Rgba): u32 {
+    color.r as u32 | ((color.g as u32) << 8) | ((color.b as u32) << 16) | ((color.a as u32) << 24)
+}
+
+priv fn bad(message: String): ImageError {
+    ImageError.InvalidParameter(message)
+}
+
+priv fn checked(value: f64, low: f64, high: f64, name: str): Result<f32, ImageError> {
+    if value >= low && value <= high {
+        return Result.Ok(value as f32)
+    }
+    Result.Err(bad("{name} must be from {low} to {high}, not {value}"))
+}
+
+priv fn checked_size(w: usize, h: usize): Result<(usize, usize), ImageError> {
+    if w == 0 || h == 0 || w > MAX_SIDE || h > MAX_SIDE {
+        return Result.Err(bad("an image must be from 1x1 to {MAX_SIDE}x{MAX_SIDE}, not {w}x{h}"))
+    }
+    Result.Ok((w, h))
+}
+
+priv fn checked_radius(radius: u32): Result<usize, ImageError> {
+    if radius as usize > MAX_RADIUS {
+        return Result.Err(bad("a radius must be at most {MAX_RADIUS}, not {radius}"))
+    }
+    Result.Ok(radius as usize)
+}
+
+/// The weights that scale `from` positions to `to`, normalized, and widened by the ratio when shrinking.
+priv fn scale_weights(from: usize, to: usize, filter: Filter): Weights {
+    let ratio = from as f64 / to as f64
+    let scale = ratio.max(1.0)
+    let support = kernel_radius(filter) * scale
+    let mut taps = (support.ceil() as usize + 1) * 2
+    if taps > from {
+        taps = from
+    }
+    let mut first = List<u32>.with_capacity(to)
+    let mut values = List<f32>.with_capacity(to * taps)
+    let mut line = List<f64>.with_capacity(taps)
+    for i in 0..to {
+        let center = (i as f64 + 0.5) * ratio - 0.5
+        let mut left = (center - support).floor().max(0.0) as usize
+        if left > from - taps {
+            left = from - taps
+        }
+        line.clear()
+        let mut sum = 0.0
+        for k in 0..taps {
+            let weight = kernel_weight(filter, ((left + k) as f64 - center) / scale)
+            line.push(weight)
+            sum = sum + weight
+        }
+        first.push(left as u32)
+        for k in 0..taps {
+            values.push((if sum != 0.0 { line[k] / sum } else { 0.0 }) as f32)
+        }
+    }
+    Weights { first, taps, values }
+}
+
+/// The weights of a symmetric blur; `half[d]` is the weight at distance `d`. Positions past an edge read the edge.
+priv fn blur_weights(len: usize, half: &List<f64>): Weights {
+    let radius = half.len() - 1
+    let mut taps = radius * 2 + 1
+    if taps > len {
+        taps = len
+    }
+    let mut total = half[0]
+    for d in 1..radius + 1 {
+        total = total + 2.0 * half[d]
+    }
+    let mut first = List<u32>.with_capacity(len)
+    let mut values = List<f32>.with_capacity(len * taps)
+    let mut line = List<f64>.new()
+    for i in 0..len {
+        let mut left = if i > radius { i - radius } else { 0 }
+        if left > len - taps {
+            left = len - taps
+        }
+        line.clear()
+        line.resize(taps, 0.0)
+        for k in 0..radius * 2 + 1 {
+            let at = (i + k) as isize - radius as isize
+            let inside: usize = if at < 0 { 0 } else if at as usize >= len { len - 1 } else { at as usize }
+            let d = if k > radius { k - radius } else { radius - k }
+            line[inside - left] = line[inside - left] + half[d]
+        }
+        first.push(left as u32)
+        for k in 0..taps {
+            values.push((line[k] / total) as f32)
+        }
+    }
+    Weights { first, taps, values }
+}
+
+priv fn gaussian(sigma: f64): Result<List<f64>, ImageError> {
+    let _ = checked(sigma, 0.0, 1000.0, "sigma")?
+    let mut half = List.from([1.0])
+    if sigma > 0.0 {
+        for d in 1..(sigma * 3.0).ceil() as usize + 1 {
+            half.push((-((d * d) as f64) / (2.0 * sigma * sigma)).exp())
+        }
+    }
+    Result.Ok(half)
+}
+
+/// Averages over blocks of `size`, and the reverse: every position of a block reads its average.
+priv fn block_weights(len: usize, size: usize): (Weights, Weights) {
+    let blocks = (len + size - 1) / size
+    let taps = if size < len { size } else { len }
+    let mut first = List<u32>.new()
+    let mut values = List<f32>.new()
+    for block in 0..blocks {
+        let start = block * size
+        let count = if len - start < size { len - start } else { size }
+        let left = if start > len - taps { len - taps } else { start }
+        first.push(left as u32)
+        for k in 0..taps {
+            let at = left + k
+            values.push(if at >= start && at < start + count { 1.0 / count as f32 } else { 0.0 })
+        }
+    }
+    let mut back = List<u32>.new()
+    let mut ones = List<f32>.new()
+    for i in 0..len {
+        back.push((i / size) as u32)
+        ones.push(1.0)
+    }
+    (Weights { first, taps, values }, Weights { first: back, taps: 1, values: ones })
+}
+
+priv fn warp_filter(filter: Filter): u32 {
+    match filter {
+        Filter.Nearest => 0,
+        Filter.Box => 0,
+        Filter.Bilinear => 1,
+        _ => 2,
+    }
+}
+
+/// The projective map that takes the output rectangle's corners to `corners` in the source, clockwise from top left.
+priv fn projection(corners: [(f64, f64); 4], w: f64, h: f64): Result<[f32; 12], ImageError> {
+    let (x0, y0) = corners[0]
+    let (x1, y1) = corners[1]
+    let (x2, y2) = corners[2]
+    let (x3, y3) = corners[3]
+    let sx = x0 - x1 + x2 - x3
+    let sy = y0 - y1 + y2 - y3
+    let (dx1, dx2) = (x1 - x2, x3 - x2)
+    let (dy1, dy2) = (y1 - y2, y3 - y2)
+    let det = dx1 * dy2 - dx2 * dy1
+    if !(det.abs() > 1e-9) {
+        return Result.Err(bad(String.from("the corners must form a quadrilateral")))
+    }
+    let g = (sx * dy2 - dx2 * sy) / det
+    let k = (dx1 * sy - sx * dy1) / det
+    let mut f: [f32; 12] = [0.0; 12]
+    f[0] = ((x1 - x0 + g * x1) / w) as f32
+    f[1] = ((x3 - x0 + k * x3) / h) as f32
+    f[2] = x0 as f32
+    f[4] = ((y1 - y0 + g * y1) / w) as f32
+    f[5] = ((y3 - y0 + k * y3) / h) as f32
+    f[6] = y0 as f32
+    f[8] = (g / w) as f32
+    f[9] = (k / h) as f32
+    f[10] = 1.0
+    Result.Ok(f)
+}
+
+priv fn pixels(image: &Image): Pixels {
+    Pixels { w: image.width as usize, h: image.height as usize, data: image.to_rgba8().data }
+}
+
+priv fn scaled(from: (usize, usize), w: usize, h: usize, filter: Filter, premultiply: bool, out: &mut List<Step>) {
+    if from == (w, h) {
+        return
+    }
+    if filter == Filter.Nearest {
+        out.push(Step.Nearest { w, h })
+        return
+    }
+    let x = scale_weights(from.0, w, filter)
+    let y = scale_weights(from.1, h, filter)
+    out.push(Step.Separable { w, h, x, y, premultiply })
+}
+
+priv fn relocate(w: usize, h: usize, m: [i32; 6]): Step {
+    Step.Relocate { w, h, m }
+}
+
+/// Appends the steps of one operation on a `w` by `h` image.
+priv fn lower(op: &Op, w: usize, h: usize, out: &mut List<Step>): Result<(), ImageError> {
+    match *op {
+        Op.Resize { w: to_w, h: to_h, filter, premultiply } => {
+            let (nw, nh) = checked_size(to_w as usize, to_h as usize)?
+            scaled((w, h), nw, nh, filter, premultiply, out)
+        }
+        Op.Fit { w: to_w, h: to_h, filter } => {
+            let (mw, mh) = checked_size(to_w as usize, to_h as usize)?
+            let k = (mw as f64 / w as f64).min(mh as f64 / h as f64)
+            if k < 1.0 {
+                let nw = (w as f64 * k).round().max(1.0) as usize
+                let nh = (h as f64 * k).round().max(1.0) as usize
+                scaled((w, h), nw, nh, filter, true, out)
+            }
+        }
+        Op.Cover { w: to_w, h: to_h, filter } => {
+            let (nw, nh) = checked_size(to_w as usize, to_h as usize)?
+            let k = (nw as f64 / w as f64).max(nh as f64 / h as f64)
+            let mw = ((w as f64 * k).round() as usize).max(nw)
+            let mh = ((h as f64 * k).round() as usize).max(nh)
+            let _ = checked_size(mw, mh)?
+            scaled((w, h), mw, mh, filter, true, out)
+            if (mw, mh) != (nw, nh) {
+                out.push(relocate(nw, nh, [1, 0, ((mw - nw) / 2) as i32, 0, 1, ((mh - nh) / 2) as i32]))
+            }
+        }
+        Op.Crop { x, y, w: to_w, h: to_h } => {
+            let inside = x as u64 + to_w as u64 <= w as u64 && y as u64 + to_h as u64 <= h as u64
+            if to_w == 0 || to_h == 0 || !inside {
+                return Result.Err(bad("crop region ({x}, {y}, {to_w}x{to_h}) out of bounds for {w}x{h} image"))
+            }
+            out.push(relocate(to_w as usize, to_h as usize, [1, 0, x as i32, 0, 1, y as i32]))
+        }
+        Op.Pad { left, top, right, bottom, color } => {
+            let nw = w + left as usize + right as usize
+            let nh = h + top as usize + bottom as usize
+            let _ = checked_size(nw, nh)?
+            let mut f: [f32; 12] = [0.0; 12]
+            f[0] = 1.0
+            f[2] = -(left as f32)
+            f[5] = 1.0
+            f[6] = -(top as f32)
+            f[10] = 1.0
+            out.push(Step.Warp { w: nw, h: nh, warp: Warp { kind: 0, filter: 0, background: packed(color), f } })
+        }
+        Op.Turn { quarters, mirror } => {
+            let (r, b) = (w as i32 - 1, h as i32 - 1)
+            if mirror {
+                out.push(relocate(w, h, [-1, 0, r, 0, 1, 0]))
+            }
+            match quarters % 4 {
+                1 => out.push(relocate(h, w, [0, 1, 0, -1, 0, b])),
+                2 => out.push(relocate(w, h, [-1, 0, r, 0, -1, b])),
+                3 => out.push(relocate(h, w, [0, -1, r, 1, 0, 0])),
+                _ => {}
+            }
+        }
+        Op.Rotate { degrees, filter, background } => {
+            let _ = checked(degrees, -1e6, 1e6, "the angle")?
+            let angle = degrees * 3.14159265358979323846 / 180.0
+            let (sin, cos) = (angle.sin(), angle.cos())
+            let nw = (w as f64 * cos.abs() + h as f64 * sin.abs() - 1e-6).ceil().max(1.0)
+            let nh = (w as f64 * sin.abs() + h as f64 * cos.abs() - 1e-6).ceil().max(1.0)
+            let _ = checked_size(nw as usize, nh as usize)?
+            let mut f: [f32; 12] = [0.0; 12]
+            f[0] = cos as f32
+            f[1] = sin as f32
+            f[2] = (w as f64 / 2.0 - cos * nw / 2.0 - sin * nh / 2.0) as f32
+            f[4] = -sin as f32
+            f[5] = cos as f32
+            f[6] = (h as f64 / 2.0 + sin * nw / 2.0 - cos * nh / 2.0) as f32
+            f[10] = 1.0
+            let warp = Warp { kind: 0, filter: warp_filter(filter), background: packed(background), f }
+            out.push(Step.Warp { w: nw as usize, h: nh as usize, warp })
+        }
+        Op.Perspective { corners, w: to_w, h: to_h, filter, background } => {
+            let (nw, nh) = checked_size(to_w as usize, to_h as usize)?
+            let f = projection(corners, nw as f64, nh as f64)?
+            let warp = Warp { kind: 0, filter: warp_filter(filter), background: packed(background), f }
+            out.push(Step.Warp { w: nw, h: nh, warp })
+        }
+        Op.Swirl { radians, radius } => {
+            let mut f: [f32; 12] = [0.0; 12]
+            f[0] = w as f32 / 2.0
+            f[1] = h as f32 / 2.0
+            f[2] = checked(radius, 1.0, 1e6, "the radius")?
+            f[3] = checked(radians, -1000.0, 1000.0, "the angle")?
+            out.push(Step.Warp { w, h, warp: Warp { kind: 1, filter: 1, background: 0, f } })
+        }
+        Op.Bulge { strength, radius } => {
+            let mut f: [f32; 12] = [0.0; 12]
+            f[0] = w as f32 / 2.0
+            f[1] = h as f32 / 2.0
+            f[2] = checked(radius, 1.0, 1e6, "the radius")?
+            f[3] = checked(strength, -1.0, 1.0, "the strength")?
+            out.push(Step.Warp { w, h, warp: Warp { kind: 2, filter: 1, background: 0, f } })
+        }
+        Op.Wave { amplitude, wavelength } => {
+            let mut f: [f32; 12] = [0.0; 12]
+            f[0] = checked(amplitude, -10000.0, 10000.0, "the amplitude")?
+            f[1] = 6.2831855 / checked(wavelength, 1.0, 1e6, "the wavelength")?
+            f[4] = f[0]
+            f[5] = f[1]
+            out.push(Step.Warp { w, h, warp: Warp { kind: 3, filter: 1, background: 0, f } })
+        }
+        Op.Gaussian(sigma) => {
+            let half = gaussian(sigma)?
+            if half.len() > 1 {
+                let x = blur_weights(w, &half)
+                let y = blur_weights(h, &half)
+                out.push(Step.Separable { w, h, x, y, premultiply: true })
+            }
+        }
+        Op.BoxBlur(radius) => {
+            let mut half = List<f64>.new()
+            half.resize(checked_radius(radius)? + 1, 1.0)
+            if radius > 0 {
+                let x = blur_weights(w, &half)
+                let y = blur_weights(h, &half)
+                out.push(Step.Separable { w, h, x, y, premultiply: true })
+            }
+        }
+        Op.MotionBlur { length, degrees } => {
+            let _ = checked(degrees, -1e6, 1e6, "the angle")?
+            if length > 129 {
+                return Result.Err(bad("the length of a motion blur must be at most 129, not {length}"))
+            }
+            if length > 1 {
+                let radius = (length / 2) as usize
+                let side = radius * 2 + 1
+                let angle = degrees * 3.14159265358979323846 / 180.0
+                let mut weights = List<f32>.new()
+                weights.resize(side * side, 0.0)
+                for i in 0..side {
+                    let along = i as f64 - radius as f64
+                    let x = (radius as f64 + along * angle.cos()).round() as usize
+                    let y = (radius as f64 + along * angle.sin()).round() as usize
+                    weights[y * side + x] = weights[y * side + x] + 1.0 / side as f32
+                }
+                out.push(Step.Convolve { radius, weights, bias: 0.0 })
+            }
+        }
+        Op.Unsharp { sigma, amount, threshold } => {
+            let half = gaussian(sigma)?
+            let amount = checked(amount, -100.0, 100.0, "the amount")?
+            if half.len() > 1 {
+                let x = blur_weights(w, &half)
+                let y = blur_weights(h, &half)
+                out.push(Step.Unsharp { x, y, amount, threshold: threshold as f32 })
+            }
+        }
+        Op.Convolve { weights, bias } => {
+            let side = (weights.len() as f64).sqrt().round() as usize
+            if side % 2 == 0 || side > 63 || weights.len() != side * side {
+                return Result.Err(
+                    bad(
+                        "a kernel needs the weights of a square with an odd side of at most 63, not {weights.len()}",
+                    ),
+                )
+            }
+            let bias = checked(bias, -255.0, 255.0, "the bias")?
+            out.push(Step.Convolve { radius: side / 2, weights: weights.clone(), bias })
+        }
+        Op.Edges(strength) => { out.push(Step.Sobel(checked(strength, 0.0, 1000.0, "the strength")?)) }
+        Op.Median(radius) => {
+            if radius > 64 {
+                return Result.Err(bad("the radius of a median must be at most 64, not {radius}"))
+            }
+            if radius > 0 {
+                out.push(Step.Median(radius as usize))
+            }
+        }
+        Op.Extreme { radius, maximum } => {
+            let radius = checked_radius(radius)?
+            if radius > 0 {
+                out.push(Step.Extreme { radius, maximum })
+            }
+        }
+        Op.Bilateral { space, color } => {
+            let _ = checked(space, 0.1, 40.0, "the spatial sigma")?
+            let _ = checked(color, 0.1, 1000.0, "the color sigma")?
+            let radius = (space * 2.0).ceil() as usize
+            let near = (1.0 / (2.0 * space * space)) as f32
+            out.push(Step.Bilateral { radius, space: near, color: (1.0 / (2.0 * color * color)) as f32 })
+        }
+        Op.Matrix(m) => {
+            for value in m {
+                let _ = checked(value as f64, -1e6, 1e6, "a color matrix value")?
+            }
+            out.push(Step.Matrix(m))
+        }
+        Op.Table(table) => { out.push(Step.Table(table.clone())) }
+        Op.Curve(points) => {
+            let mut rising = !points.is_empty()
+            for i in 1..points.len() {
+                rising = rising && points[i].0 > points[i - 1].0
+            }
+            if !rising {
+                return Result.Err(bad(String.from("a curve needs points with rising inputs")))
+            }
+            out.push(Step.Table(spread_table(curve_table(&points))))
+        }
+        Op.Vibrance(amount) => { out.push(Step.Vibrance(checked(amount, -1.0, 10.0, "the amount")?)) }
+        Op.Vignette { amount, start } => {
+            let amount = checked(amount, 0.0, 1.0, "the amount")?
+            out.push(Step.Vignette { amount, start: checked(start, 0.0, 1.0, "the start")? })
+        }
+        Op.Noise { amount, seed, monochrome } => { out.push(Step.Noise { amount: amount as u32, seed, monochrome }) }
+        Op.ChromaKey { key, tolerance, softness } => {
+            let tolerance = checked(tolerance, 0.0, 255.0, "the tolerance")?
+            let softness = checked(softness, 0.0, 255.0, "the softness")?
+            out.push(Step.ChromaKey { key: [key.r as f32, key.g as f32, key.b as f32], tolerance, softness })
+        }
+        Op.Pixelate(size) => {
+            if size == 0 {
+                return Result.Err(bad(String.from("a block must be at least one pixel")))
+            }
+            let size = (size as usize).min(MAX_SIDE)
+            if size > 1 {
+                let (x, back_x) = block_weights(w, size)
+                let (y, back_y) = block_weights(h, size)
+                out.push(Step.Separable { w: x.first.len(), h: y.first.len(), x, y, premultiply: true })
+                out.push(Step.Separable { w, h, x: back_x, y: back_y, premultiply: false })
+            }
+        }
+        Op.Shadow { x, y, sigma, color } => {
+            let half = gaussian(sigma)?
+            let color = [color.r as f32, color.g as f32, color.b as f32, color.a as f32]
+            out.push(Step.Shadow { x: blur_weights(w, &half), y: blur_weights(h, &half), dx: x, dy: y, color })
+        }
+        Op.Composite { top, x, y, mode, opacity } => {
+            let opacity = checked(opacity, 0.0, 1.0, "the opacity")?
+            out.push(Step.Blend { top: pixels(&top), x, y, mode, opacity })
+        }
+    }
+    Result.Ok(())
+}
+
+/// Microseconds the steps take on the CPU and on the GPU, transfers included, measured on a desktop of each kind. Only
+/// their ratio matters, and only near the point where the two are equal.
+priv fn estimate(all: &List<Step>, width: usize, height: usize): (u64, u64) {
+    let (mut w, mut h) = (width, height)
+    let workers = if arch != Arch.Wasm32 { task.workers().max(1) } else { 1 }
+    let mut cpu: usize = 0
+    let mut gpu: usize = 0
+    let mut moved = w * h
+    for step in all.iter() {
+        let (ow, oh) = steps.output_size(&step, w, h)
+        let area = (w * h).max(ow * oh)
+        let (on_cpu, on_gpu) = steps.work(&step)
+        cpu = cpu + area / 1000 * on_cpu
+        gpu = gpu + area / 1000 * on_gpu
+        w = ow
+        h = oh
+    }
+    moved = moved + w * h
+    // About 1 ns per sample on one core; 0.02 ns on the GPU, plus 0.6 ns to move a pixel and 1.5 ms to start.
+    ((cpu / workers.min(12)) as u64, (gpu / 50 + moved / 1600 + 1500 + all.len() * 50) as u64)
+}
+
+Pipeline {
+    /// An empty pipeline, which copies its image.
+    ///
+    /// ```
+    /// use images.{Image, Pipeline, Rgba}
+    /// let image = Image.filled(2, 2, Rgba.white()).unwrap()
+    /// assert_eq(Pipeline.new().run(&image).unwrap(), image)
+    /// ```
+    fn new(): Pipeline {
+        Pipeline { ops: List<Op>.new(), accelerator: Option.None, output: Option.None }
+    }
+
+    priv fn then(self, op: Op): Pipeline {
+        let mut next = self
+        next.ops.push(op)
+        next
+    }
+
+    /// Runs this pipeline where `choice` says instead of where `set_accelerator` does.
+    ///
+    /// ```
+    /// use images.{Accelerator, Image, Pipeline, Rgba}
+    /// let image = Image.filled(8, 8, Rgba.white()).unwrap()
+    /// let out = Pipeline.new().on(Accelerator.Cpu).invert().run(&image).unwrap()
+    /// assert_eq(out.get_pixel(0, 0).unwrap(), Rgba.black())
+    /// ```
+    fn on(self, choice: Accelerator): Pipeline {
+        let mut next = self
+        next.accelerator = Option.Some(choice)
+        next
+    }
+
+    /// Gives the result this color type instead of the input's.
+    ///
+    /// ```
+    /// use images.{ColorType, Image, Pipeline, Rgba}
+    /// let image = Image.filled(8, 8, Rgba.white()).unwrap()
+    /// let out = Pipeline.new().convert(ColorType.Gray8).run(&image).unwrap()
+    /// assert_eq(out.color_type(), ColorType.Gray8)
+    /// ```
+    fn convert(self, color_type: ColorType): Pipeline {
+        let mut next = self
+        next.output = Option.Some(color_type)
+        next
+    }
+
+    /// Runs the operations on `image` and returns the result. Fails with `ImageError.InvalidParameter` for a value out
+    /// of range, and with `ImageError.Accelerator` when `Accelerator.Gpu` was chosen and the GPU cannot do it.
+    ///
+    /// ```
+    /// use images.{Image, Pipeline, Rgba}
+    /// let image = Image.filled(8, 8, Rgba.black()).unwrap()
+    /// assert(Pipeline.new().crop(4, 4, 8, 8).run(&image).is_err())
+    /// ```
+    fn run(&self, image: &Image): Result<Image, ImageError> {
+        let (width, height) = (image.width as usize, image.height as usize)
+        let _ = checked_size(width, height)?
+        let mut all = List<Step>.new()
+        let (mut w, mut h) = (width, height)
+        for op in self.ops.iter() {
+            let before = all.len()
+            lower(&op, w, h, &mut all)?
+            for i in before..all.len() {
+                let (nw, nh) = steps.output_size(&all[i], w, h)
+                w = nw
+                h = nh
+            }
+        }
+        let output = self.output orelse image.color_type
+        if all.is_empty() {
+            return Result.Ok(image.convert(output))
+        }
+        let choice = self.accelerator orelse accelerator()
+        let automatic = choice == Accelerator.Auto
+        let mut wants_gpu = choice == Accelerator.Gpu
+        if automatic {
+            let (cpu, gpu) = estimate(&all, width, height)
+            wants_gpu = prefers_gpu(cpu, gpu)
+        }
+        if wants_gpu {
+            let channels = image.color_type.channels()
+            match engine.run(image.as_bytes(), channels, width, height, &all, output.channels()) {
+                Result.Ok(done) => return Image.from_raw(done.w as u32, done.h as u32, output, done.data),
+                Result.Err(problem) => {
+                    if !automatic {
+                        return Result.Err(ImageError.Accelerator("{problem}"))
+                    }
+                    if !engine.is_size_problem(&problem) {
+                        give_up()
+                    }
+                }
+            }
+        }
+        let mut current = if image.color_type == ColorType.Rgba8 {
+            steps.execute(&all[0], View { w: width, h: height, data: image.as_bytes() })
+        } else {
+            let wide = image.to_rgba8()
+            steps.execute(&all[0], View { w: width, h: height, data: wide.as_bytes() })
+        }
+        for i in 1..all.len() {
+            current = steps.execute(&all[i], current.view())
+        }
+        let done = Image.from_raw(current.w as u32, current.h as u32, ColorType.Rgba8, current.data)?
+        if output == ColorType.Rgba8 {
+            return Result.Ok(done)
+        }
+        Result.Ok(done.convert(output))
+    }
+
+    /// Scales to `width` by `height`. With `premultiply`, transparent pixels do not bleed their color into the edges
+    /// of opaque ones.
+    ///
+    /// ```
+    /// use images.{Image, Pipeline, Rgba}
+    /// let image = Image.filled(8, 8, Rgba.rgb(200, 100, 50)).unwrap()
+    /// assert(Pipeline.new().resize(4, 4, images.Filter.Bicubic).run(&image).is_ok())
+    /// ```
+    fn resize(self, width: u32, height: u32, filter: Filter, premultiply: bool = true): Pipeline {
+        self.then(Op.Resize { w: width, h: height, filter, premultiply })
+    }
+
+    /// Shrinks to fit inside `width` by `height`, keeping the proportions. A smaller image stays as it is.
+    ///
+    /// ```
+    /// use images.{Image, Pipeline, Rgba}
+    /// let image = Image.filled(8, 8, Rgba.rgb(200, 100, 50)).unwrap()
+    /// assert(Pipeline.new().fit(4, 4).run(&image).is_ok())
+    /// ```
+    fn fit(self, width: u32, height: u32, filter: Filter = Filter.Lanczos3): Pipeline {
+        self.then(Op.Fit { w: width, h: height, filter })
+    }
+
+    /// Scales and center-crops to exactly `width` by `height`, keeping the proportions.
+    ///
+    /// ```
+    /// use images.{Image, Pipeline, Rgba}
+    /// let image = Image.filled(8, 8, Rgba.rgb(200, 100, 50)).unwrap()
+    /// assert(Pipeline.new().cover(6, 3).run(&image).is_ok())
+    /// ```
+    fn cover(self, width: u32, height: u32, filter: Filter = Filter.Lanczos3): Pipeline {
+        self.then(Op.Cover { w: width, h: height, filter })
+    }
+
+    /// Keeps the `width` by `height` rectangle at `(x, y)`, which must be inside the image.
+    ///
+    /// ```
+    /// use images.{Image, Pipeline, Rgba}
+    /// let image = Image.filled(8, 8, Rgba.rgb(200, 100, 50)).unwrap()
+    /// assert(Pipeline.new().crop(1, 1, 4, 4).run(&image).is_ok())
+    /// ```
+    fn crop(self, x: u32, y: u32, width: u32, height: u32): Pipeline {
+        self.then(Op.Crop { x, y, w: width, h: height })
+    }
+
+    /// Adds a border of `color`.
+    ///
+    /// ```
+    /// use images.{Image, Pipeline, Rgba}
+    /// let image = Image.filled(8, 8, Rgba.rgb(200, 100, 50)).unwrap()
+    /// assert(Pipeline.new().pad(2, 2, 2, 2).run(&image).is_ok())
+    /// ```
+    fn pad(self, left: u32, top: u32, right: u32, bottom: u32, color: Rgba = Rgba.transparent()): Pipeline {
+        self.then(Op.Pad { left, top, right, bottom, color })
+    }
+
+    /// Mirrors left to right.
+    ///
+    /// ```
+    /// use images.{Image, Pipeline, Rgba}
+    /// let image = Image.filled(8, 8, Rgba.rgb(200, 100, 50)).unwrap()
+    /// assert(Pipeline.new().flip_horizontal().run(&image).is_ok())
+    /// ```
+    fn flip_horizontal(self): Pipeline {
+        self.then(Op.Turn { quarters: 0, mirror: true })
+    }
+
+    /// Mirrors top to bottom.
+    ///
+    /// ```
+    /// use images.{Image, Pipeline, Rgba}
+    /// let image = Image.filled(8, 8, Rgba.rgb(200, 100, 50)).unwrap()
+    /// assert(Pipeline.new().flip_vertical().run(&image).is_ok())
+    /// ```
+    fn flip_vertical(self): Pipeline {
+        self.then(Op.Turn { quarters: 2, mirror: true })
+    }
+
+    /// Turns a quarter clockwise.
+    ///
+    /// ```
+    /// use images.{Image, Pipeline, Rgba}
+    /// let image = Image.filled(8, 8, Rgba.rgb(200, 100, 50)).unwrap()
+    /// assert(Pipeline.new().rotate90().run(&image).is_ok())
+    /// ```
+    fn rotate90(self): Pipeline {
+        self.then(Op.Turn { quarters: 1, mirror: false })
+    }
+
+    /// Turns by half.
+    ///
+    /// ```
+    /// use images.{Image, Pipeline, Rgba}
+    /// let image = Image.filled(8, 8, Rgba.rgb(200, 100, 50)).unwrap()
+    /// assert(Pipeline.new().rotate180().run(&image).is_ok())
+    /// ```
+    fn rotate180(self): Pipeline {
+        self.then(Op.Turn { quarters: 2, mirror: false })
+    }
+
+    /// Turns a quarter counterclockwise.
+    ///
+    /// ```
+    /// use images.{Image, Pipeline, Rgba}
+    /// let image = Image.filled(8, 8, Rgba.rgb(200, 100, 50)).unwrap()
+    /// assert(Pipeline.new().rotate270().run(&image).is_ok())
+    /// ```
+    fn rotate270(self): Pipeline {
+        self.then(Op.Turn { quarters: 3, mirror: false })
+    }
+
+    /// Turns clockwise by any angle. The image grows to hold the result, and `background` fills the corners.
+    ///
+    /// ```
+    /// use images.{Image, Pipeline, Rgba}
+    /// let image = Image.filled(8, 8, Rgba.rgb(200, 100, 50)).unwrap()
+    /// assert(Pipeline.new().rotate(30.0).run(&image).is_ok())
+    /// ```
+    fn rotate(self, degrees: f64, filter: Filter = Filter.Bilinear, background: Rgba = Rgba.transparent()): Pipeline {
+        self.then(Op.Rotate { degrees, filter, background })
+    }
+
+    /// Straightens the quadrilateral with these corners, clockwise from the top left, into a `width` by `height`
+    /// image: a photographed page, for example.
+    ///
+    /// ```
+    /// use images.{Image, Pipeline, Rgba}
+    /// let image = Image.filled(8, 8, Rgba.rgb(200, 100, 50)).unwrap()
+    /// assert(Pipeline.new().perspective([(1.0, 1.0), (7.0, 2.0), (6.0, 7.0), (2.0, 6.0)], 8, 8).run(&image).is_ok())
+    /// ```
+    fn perspective(
+        self,
+        corners: [(f64, f64); 4],
+        width: u32,
+        height: u32,
+        filter: Filter = Filter.Bilinear,
+        background: Rgba = Rgba.transparent(),
+    ): Pipeline {
+        self.then(Op.Perspective { corners, w: width, h: height, filter, background })
+    }
+
+    /// Twists the image around its center: by `radians` there, and by nothing at `radius` pixels.
+    ///
+    /// ```
+    /// use images.{Image, Pipeline, Rgba}
+    /// let image = Image.filled(8, 8, Rgba.rgb(200, 100, 50)).unwrap()
+    /// assert(Pipeline.new().swirl(1.0, 4.0).run(&image).is_ok())
+    /// ```
+    fn swirl(self, radians: f64, radius: f64): Pipeline {
+        self.then(Op.Swirl { radians, radius })
+    }
+
+    /// Magnifies the center (`strength` up to 1) or pinches it (down to -1), within `radius` pixels.
+    ///
+    /// ```
+    /// use images.{Image, Pipeline, Rgba}
+    /// let image = Image.filled(8, 8, Rgba.rgb(200, 100, 50)).unwrap()
+    /// assert(Pipeline.new().bulge(0.5, 4.0).run(&image).is_ok())
+    /// ```
+    fn bulge(self, strength: f64, radius: f64): Pipeline {
+        self.then(Op.Bulge { strength, radius })
+    }
+
+    /// Displaces rows and columns by a sine of `amplitude` pixels.
+    ///
+    /// ```
+    /// use images.{Image, Pipeline, Rgba}
+    /// let image = Image.filled(8, 8, Rgba.rgb(200, 100, 50)).unwrap()
+    /// assert(Pipeline.new().wave(2.0, 8.0).run(&image).is_ok())
+    /// ```
+    fn wave(self, amplitude: f64, wavelength: f64): Pipeline {
+        self.then(Op.Wave { amplitude, wavelength })
+    }
+
+    /// Gaussian blur with standard deviation `sigma`, 0 to 1000 pixels.
+    ///
+    /// ```
+    /// use images.{Image, Pipeline, Rgba}
+    /// let image = Image.filled(8, 8, Rgba.rgb(200, 100, 50)).unwrap()
+    /// assert(Pipeline.new().blur(2.0).run(&image).is_ok())
+    /// ```
+    fn blur(self, sigma: f64): Pipeline {
+        self.then(Op.Gaussian(sigma))
+    }
+
+    /// Averages the square of `2 * radius + 1` pixels around each one.
+    ///
+    /// ```
+    /// use images.{Image, Pipeline, Rgba}
+    /// let image = Image.filled(8, 8, Rgba.rgb(200, 100, 50)).unwrap()
+    /// assert(Pipeline.new().box_blur(2).run(&image).is_ok())
+    /// ```
+    fn box_blur(self, radius: u32): Pipeline {
+        self.then(Op.BoxBlur(radius))
+    }
+
+    /// Blurs along a line of `length` pixels, up to 129, at an angle clockwise from horizontal.
+    ///
+    /// ```
+    /// use images.{Image, Pipeline, Rgba}
+    /// let image = Image.filled(8, 8, Rgba.rgb(200, 100, 50)).unwrap()
+    /// assert(Pipeline.new().motion_blur(5, 45.0).run(&image).is_ok())
+    /// ```
+    fn motion_blur(self, length: u32, degrees: f64 = 0.0): Pipeline {
+        self.then(Op.MotionBlur { length, degrees })
+    }
+
+    /// Sharpens fine detail: `unsharp_mask` with a sigma of 1.
+    ///
+    /// ```
+    /// use images.{Image, Pipeline, Rgba}
+    /// let image = Image.filled(8, 8, Rgba.rgb(200, 100, 50)).unwrap()
+    /// assert(Pipeline.new().sharpen().run(&image).is_ok())
+    /// ```
+    fn sharpen(self, amount: f64 = 1.0): Pipeline {
+        self.then(Op.Unsharp { sigma: 1.0, amount, threshold: 0 })
+    }
+
+    /// Adds `amount` times the difference from a blurred copy, where that difference is at least `threshold`.
+    ///
+    /// ```
+    /// use images.{Image, Pipeline, Rgba}
+    /// let image = Image.filled(8, 8, Rgba.rgb(200, 100, 50)).unwrap()
+    /// assert(Pipeline.new().unsharp_mask(1.5, 0.8, 2).run(&image).is_ok())
+    /// ```
+    fn unsharp_mask(self, sigma: f64, amount: f64, threshold: u8 = 0): Pipeline {
+        self.then(Op.Unsharp { sigma, amount, threshold })
+    }
+
+    /// Applies your own square kernel to the color channels and adds `bias`. The weights go row by row, and a side has an
+    /// odd number of them, at most 63.
+    ///
+    /// ```
+    /// use images.{Image, Pipeline, Rgba}
+    /// let image = Image.filled(8, 8, Rgba.rgb(200, 100, 50)).unwrap()
+    /// assert(Pipeline.new().convolve(List.from([0.0, 0.2, 0.0, 0.2, 0.2, 0.2, 0.0, 0.2, 0.0])).run(&image).is_ok())
+    /// ```
+    fn convolve(self, weights: List<f32>, bias: f64 = 0.0): Pipeline {
+        self.then(Op.Convolve { weights, bias })
+    }
+
+    /// Makes the image look pressed into gray metal.
+    ///
+    /// ```
+    /// use images.{Image, Pipeline, Rgba}
+    /// let image = Image.filled(8, 8, Rgba.rgb(200, 100, 50)).unwrap()
+    /// assert(Pipeline.new().emboss().run(&image).is_ok())
+    /// ```
+    fn emboss(self): Pipeline {
+        self.then(
+            Op.Convolve { weights: List.from([-1.0, -1.0, 0.0, -1.0, 0.0, 1.0, 0.0, 1.0, 1.0]), bias: 128.0 },
+        )
+    }
+
+    /// Gray edges on black: the Sobel gradient of the luma times `strength`.
+    ///
+    /// ```
+    /// use images.{Image, Pipeline, Rgba}
+    /// let image = Image.filled(8, 8, Rgba.rgb(200, 100, 50)).unwrap()
+    /// assert(Pipeline.new().edges().run(&image).is_ok())
+    /// ```
+    fn edges(self, strength: f64 = 1.0): Pipeline {
+        self.then(Op.Edges(strength))
+    }
+
+    /// Replaces each channel by the middle value around it, which removes specks and keeps edges. Up to 64.
+    ///
+    /// ```
+    /// use images.{Image, Pipeline, Rgba}
+    /// let image = Image.filled(8, 8, Rgba.rgb(200, 100, 50)).unwrap()
+    /// assert(Pipeline.new().median(1).run(&image).is_ok())
+    /// ```
+    fn median(self, radius: u32): Pipeline {
+        self.then(Op.Median(radius))
+    }
+
+    /// The largest value of each channel in the square around it: light areas grow.
+    ///
+    /// ```
+    /// use images.{Image, Pipeline, Rgba}
+    /// let image = Image.filled(8, 8, Rgba.rgb(200, 100, 50)).unwrap()
+    /// assert(Pipeline.new().dilate(1).run(&image).is_ok())
+    /// ```
+    fn dilate(self, radius: u32): Pipeline {
+        self.then(Op.Extreme { radius, maximum: true })
+    }
+
+    /// The smallest value of each channel in the square around it: dark areas grow.
+    ///
+    /// ```
+    /// use images.{Image, Pipeline, Rgba}
+    /// let image = Image.filled(8, 8, Rgba.rgb(200, 100, 50)).unwrap()
+    /// assert(Pipeline.new().erode(1).run(&image).is_ok())
+    /// ```
+    fn erode(self, radius: u32): Pipeline {
+        self.then(Op.Extreme { radius, maximum: false })
+    }
+
+    /// Smooths noise and keeps edges: a Gaussian blur of `space` pixels (0.1 to 40) that ignores pixels whose color
+    /// differs by much more than `color` values.
+    ///
+    /// ```
+    /// use images.{Image, Pipeline, Rgba}
+    /// let image = Image.filled(8, 8, Rgba.rgb(200, 100, 50)).unwrap()
+    /// assert(Pipeline.new().bilateral(2.0, 25.0).run(&image).is_ok())
+    /// ```
+    fn bilateral(self, space: f64, color: f64): Pipeline {
+        self.then(Op.Bilateral { space, color })
+    }
+
+    /// Applies four rows of five numbers: the weights of red, green, blue, and alpha, then an offset in 0..255.
+    ///
+    /// ```
+    /// use images.{Image, Pipeline, Rgba}
+    /// let image = Image.filled(8, 8, Rgba.rgb(200, 100, 50)).unwrap()
+    /// assert(Pipeline.new().color_matrix([
+    ///     0.0, 0.0, 1.0, 0.0, 0.0,
+    ///     0.0, 1.0, 0.0, 0.0, 0.0,
+    ///     1.0, 0.0, 0.0, 0.0, 0.0,
+    ///     0.0, 0.0, 0.0, 1.0, 0.0,
+    /// ]).run(&image).is_ok())
+    /// ```
+    fn color_matrix(self, matrix: [f32; 20]): Pipeline {
+        self.then(Op.Matrix(matrix))
+    }
+
+    /// Replaces each red, green, and blue value `v` by `table[v]`; one table serves the three.
+    ///
+    /// ```
+    /// use images.{Image, Pipeline, Rgba}
+    /// let mut table: [u8; 256] = [0; 256]
+    /// table[200] = 9
+    /// let image = Image.filled(8, 8, Rgba.rgb(200, 100, 50)).unwrap()
+    /// let out = Pipeline.new().lookup(table).run(&image).unwrap()
+    /// assert_eq(out.get_pixel(0, 0).unwrap(), Rgba.rgb(9, 0, 0))
+    /// ```
+    fn lookup(self, table: [u8; 256]): Pipeline {
+        self.then(Op.Table(spread_table(table)))
+    }
+
+    /// Saturates dull colors more than vivid ones. Negative values mute them.
+    ///
+    /// ```
+    /// use images.{Image, Pipeline, Rgba}
+    /// let image = Image.filled(8, 8, Rgba.rgb(200, 100, 50)).unwrap()
+    /// assert(Pipeline.new().vibrance(0.5).run(&image).is_ok())
+    /// ```
+    fn vibrance(self, amount: f64): Pipeline {
+        self.then(Op.Vibrance(amount))
+    }
+
+    /// Darkens toward the corners by `amount`, from `start` of the way out.
+    ///
+    /// ```
+    /// use images.{Image, Pipeline, Rgba}
+    /// let image = Image.filled(8, 8, Rgba.rgb(200, 100, 50)).unwrap()
+    /// assert(Pipeline.new().vignette().run(&image).is_ok())
+    /// ```
+    fn vignette(self, amount: f64 = 0.5, start: f64 = 0.4): Pipeline {
+        self.then(Op.Vignette { amount, start })
+    }
+
+    /// Adds up to `amount` to or from each channel, or the same to all three. The same seed gives the same noise.
+    ///
+    /// ```
+    /// use images.{Image, Pipeline, Rgba}
+    /// let image = Image.filled(8, 8, Rgba.rgb(200, 100, 50)).unwrap()
+    /// assert(Pipeline.new().noise(12, seed: 7).run(&image).is_ok())
+    /// ```
+    fn noise(self, amount: u8, seed: u32 = 0, monochrome: bool = false): Pipeline {
+        self.then(Op.Noise { amount, seed, monochrome })
+    }
+
+    /// Makes the color `key` transparent, whatever its brightness: a green screen. Colors within `tolerance` go
+    /// completely, and those up to `softness` farther partly.
+    ///
+    /// ```
+    /// use images.{Image, Pipeline, Rgba}
+    /// let image = Image.filled(8, 8, Rgba.rgb(200, 100, 50)).unwrap()
+    /// assert(Pipeline.new().chroma_key(images.Rgba.rgb(0, 255, 0)).run(&image).is_ok())
+    /// ```
+    fn chroma_key(self, key: Rgba, tolerance: f64 = 40.0, softness: f64 = 20.0): Pipeline {
+        self.then(Op.ChromaKey { key, tolerance, softness })
+    }
+
+    /// Replaces each block of `size` pixels by its average.
+    ///
+    /// ```
+    /// use images.{Image, Pipeline, Rgba}
+    /// let image = Image.filled(8, 8, Rgba.rgb(200, 100, 50)).unwrap()
+    /// assert(Pipeline.new().pixelate(4).run(&image).is_ok())
+    /// ```
+    fn pixelate(self, size: u32): Pipeline {
+        self.then(Op.Pixelate(size))
+    }
+
+    /// Erodes, then dilates: removes light specks smaller than the square.
+    ///
+    /// ```
+    /// use images.{Image, Pipeline, Rgba}
+    /// let image = Image.filled(8, 8, Rgba.rgb(200, 100, 50)).unwrap()
+    /// assert(Pipeline.new().open(1).run(&image).is_ok())
+    /// ```
+    fn open(self, radius: u32): Pipeline {
+        self.erode(radius).dilate(radius)
+    }
+
+    /// Dilates, then erodes: fills dark specks smaller than the square.
+    ///
+    /// ```
+    /// use images.{Image, Pipeline, Rgba}
+    /// let image = Image.filled(8, 8, Rgba.rgb(200, 100, 50)).unwrap()
+    /// assert(Pipeline.new().close(1).run(&image).is_ok())
+    /// ```
+    fn close(self, radius: u32): Pipeline {
+        self.dilate(radius).erode(radius)
+    }
+
+    /// Adds `amount` of the full range to every color channel: 0.1 is 10% brighter, -0.1 darker.
+    ///
+    /// ```
+    /// use images.{Image, Pipeline, Rgba}
+    /// let image = Image.filled(8, 8, Rgba.rgb(200, 100, 50)).unwrap()
+    /// assert(Pipeline.new().brightness(0.2).run(&image).is_ok())
+    /// ```
+    fn brightness(self, amount: f64): Pipeline {
+        self.channel_curve(|v| v + amount)
+    }
+
+    /// Moves colors away from middle gray for a positive `amount`, or toward it down to -1.
+    ///
+    /// ```
+    /// use images.{Image, Pipeline, Rgba}
+    /// let image = Image.filled(8, 8, Rgba.rgb(200, 100, 50)).unwrap()
+    /// assert(Pipeline.new().contrast(0.3).run(&image).is_ok())
+    /// ```
+    fn contrast(self, amount: f64): Pipeline {
+        self.channel_curve(|v| (v - 0.5) * (1.0 + amount) + 0.5)
+    }
+
+    /// Multiplies the light by `2^stops`, in linear light.
+    ///
+    /// ```
+    /// use images.{Image, Pipeline, Rgba}
+    /// let image = Image.filled(8, 8, Rgba.rgb(200, 100, 50)).unwrap()
+    /// assert(Pipeline.new().exposure(1.0).run(&image).is_ok())
+    /// ```
+    fn exposure(self, stops: f64): Pipeline {
+        self.channel_curve(|v| encode_srgb(decode_srgb(v) * (2.0).powf(stops)))
+    }
+
+    /// Raises each channel to `1 / gamma`: above 1 lightens the middle tones.
+    ///
+    /// ```
+    /// use images.{Image, Pipeline, Rgba}
+    /// let image = Image.filled(8, 8, Rgba.rgb(200, 100, 50)).unwrap()
+    /// assert(Pipeline.new().gamma(1.4).run(&image).is_ok())
+    /// ```
+    fn gamma(self, gamma: f64): Pipeline {
+        self.channel_curve(|v| v.powf(1.0 / gamma))
+    }
+
+    /// Stretches `black..=white` to the full range, with a `gamma` for the middle tones.
+    ///
+    /// ```
+    /// use images.{Image, Pipeline, Rgba}
+    /// let image = Image.filled(8, 8, Rgba.rgb(200, 100, 50)).unwrap()
+    /// assert(Pipeline.new().levels(20, 230).run(&image).is_ok())
+    /// ```
+    fn levels(self, black: u8, white: u8, gamma: f64 = 1.0): Pipeline {
+        let span = (white as f64 - black as f64).max(1.0)
+        self.channel_curve(|v| ((v * 255.0 - black as f64) / span).clamp(0.0, 1.0).powf(1.0 / gamma))
+    }
+
+    /// A tone curve through `points`, `(input, output)` pairs with rising inputs, joined by straight lines.
+    ///
+    /// ```
+    /// use images.{Image, Pipeline, Rgba}
+    /// let image = Image.filled(8, 8, Rgba.rgb(200, 100, 50)).unwrap()
+    /// assert(Pipeline.new().curve(List.from([(0, 0), (128, 160), (255, 255)])).run(&image).is_ok())
+    /// ```
+    fn curve(self, points: List<(u8, u8)>): Pipeline {
+        self.then(Op.Curve(points))
+    }
+
+    /// Keeps only `levels` values per channel, at least 2.
+    ///
+    /// ```
+    /// use images.{Image, Pipeline, Rgba}
+    /// let image = Image.filled(8, 8, Rgba.rgb(200, 100, 50)).unwrap()
+    /// assert(Pipeline.new().posterize(4).run(&image).is_ok())
+    /// ```
+    fn posterize(self, levels: u32): Pipeline {
+        let steps = (levels as f64).clamp(2.0, 256.0) - 1.0
+        self.channel_curve(|v| (v * steps).round() / steps)
+    }
+
+    /// Inverts the values from `above` up.
+    ///
+    /// ```
+    /// use images.{Image, Pipeline, Rgba}
+    /// let image = Image.filled(8, 8, Rgba.rgb(200, 100, 50)).unwrap()
+    /// assert(Pipeline.new().solarize().run(&image).is_ok())
+    /// ```
+    fn solarize(self, above: u8 = 128): Pipeline {
+        self.channel_curve(|v| if v * 255.0 >= above as f64 { 1.0 - v } else { v })
+    }
+
+    /// Turns each color into its opposite.
+    ///
+    /// ```
+    /// use images.{Image, Pipeline, Rgba}
+    /// let image = Image.filled(8, 8, Rgba.rgb(200, 100, 50)).unwrap()
+    /// assert(Pipeline.new().invert().run(&image).is_ok())
+    /// ```
+    fn invert(self): Pipeline {
+        self.channel_curve(|v| 1.0 - v)
+    }
+
+    /// Scales the distance from gray: 0 is gray, 1 changes nothing, 2 is twice as vivid.
+    ///
+    /// ```
+    /// use images.{Image, Pipeline, Rgba}
+    /// let image = Image.filled(8, 8, Rgba.rgb(200, 100, 50)).unwrap()
+    /// assert(Pipeline.new().saturation(1.5).run(&image).is_ok())
+    /// ```
+    fn saturation(self, amount: f64): Pipeline {
+        self.color_matrix(saturation_matrix(amount))
+    }
+
+    /// Replaces each color by its BT.709 luma.
+    ///
+    /// ```
+    /// use images.{Image, Pipeline, Rgba}
+    /// let image = Image.filled(8, 8, Rgba.rgb(200, 100, 50)).unwrap()
+    /// assert(Pipeline.new().grayscale().run(&image).is_ok())
+    /// ```
+    fn grayscale(self): Pipeline {
+        self.color_matrix(saturation_matrix(0.0))
+    }
+
+    /// Black below `level` of luma and white from it up.
+    ///
+    /// ```
+    /// use images.{Image, Pipeline, Rgba}
+    /// let image = Image.filled(8, 8, Rgba.rgb(200, 100, 50)).unwrap()
+    /// assert(Pipeline.new().threshold().run(&image).is_ok())
+    /// ```
+    fn threshold(self, level: u8 = 128): Pipeline {
+        self.grayscale().channel_curve(|v| if v * 255.0 + 0.001 >= level as f64 { 1.0 } else { 0.0 })
+    }
+
+    /// Turns every hue around the color wheel, keeping the luma.
+    ///
+    /// ```
+    /// use images.{Image, Pipeline, Rgba}
+    /// let image = Image.filled(8, 8, Rgba.rgb(200, 100, 50)).unwrap()
+    /// assert(Pipeline.new().hue_rotate(90.0).run(&image).is_ok())
+    /// ```
+    fn hue_rotate(self, degrees: f64): Pipeline {
+        self.color_matrix(hue_matrix(degrees))
+    }
+
+    /// The brown of an old photograph, mixed in by `amount`.
+    ///
+    /// ```
+    /// use images.{Image, Pipeline, Rgba}
+    /// let image = Image.filled(8, 8, Rgba.rgb(200, 100, 50)).unwrap()
+    /// assert(Pipeline.new().sepia().run(&image).is_ok())
+    /// ```
+    fn sepia(self, amount: f64 = 1.0): Pipeline {
+        self.color_matrix(sepia_matrix(amount))
+    }
+
+    /// Mixes `amount` of `color` into every pixel.
+    ///
+    /// ```
+    /// use images.{Image, Pipeline, Rgba}
+    /// let image = Image.filled(8, 8, Rgba.rgb(200, 100, 50)).unwrap()
+    /// assert(Pipeline.new().tint(images.Rgba.rgb(255, 0, 0)).run(&image).is_ok())
+    /// ```
+    fn tint(self, color: Rgba, amount: f64 = 0.5): Pipeline {
+        self.color_matrix(tint_matrix(color, amount))
+    }
+
+    /// Warms (up to 1) or cools (down to -1) the colors.
+    ///
+    /// ```
+    /// use images.{Image, Pipeline, Rgba}
+    /// let image = Image.filled(8, 8, Rgba.rgb(200, 100, 50)).unwrap()
+    /// assert(Pipeline.new().temperature(0.4).run(&image).is_ok())
+    /// ```
+    fn temperature(self, amount: f64): Pipeline {
+        self.color_matrix(scale_matrix(1.0 + 0.25 * amount, 1.0, 1.0 - 0.25 * amount, 1.0))
+    }
+
+    /// Multiplies the alpha by `amount`. Use an RGBA image, or `convert` to one, to keep it.
+    ///
+    /// ```
+    /// use images.{Image, Pipeline, Rgba}
+    /// let image = Image.filled(8, 8, Rgba.rgb(200, 100, 50)).unwrap()
+    /// assert(Pipeline.new().opacity(0.5).run(&image).is_ok())
+    /// ```
+    fn opacity(self, amount: f64): Pipeline {
+        self.color_matrix(scale_matrix(1.0, 1.0, 1.0, amount))
+    }
+
+    /// Composites `top` over the image with its top left corner at `(x, y)`, which may be outside.
+    ///
+    /// ```
+    /// use images.{Blend, Image, Pipeline, Rgba}
+    /// let below = Image.filled(8, 8, Rgba.rgb(200, 100, 50)).unwrap()
+    /// let top = Image.filled(4, 4, Rgba.rgb(255, 255, 255)).unwrap()
+    /// let out = Pipeline.new().blend(&top, 2, 2, Blend.Difference, opacity: 1.0).run(&below).unwrap()
+    /// assert_eq(out.get_pixel(3, 3).unwrap(), Rgba.rgb(55, 155, 205))
+    /// ```
+    fn blend(self, top: &Image, x: i32, y: i32, mode: Blend = Blend.Normal, opacity: f64 = 1.0): Pipeline {
+        self.then(Op.Composite { top: (*top).clone(), x, y, mode: blend_number(mode), opacity })
+    }
+
+    /// Puts the image over a blurred copy of its shape in `color`, moved by `(x, y)`. The size stays; `pad` first to make
+    /// room.
+    ///
+    /// ```
+    /// use images.{Image, Pipeline, Rgba}
+    /// let card = Image.filled(8, 8, Rgba.white()).unwrap()
+    /// let out = Pipeline.new().pad(8, 8, 8, 8).drop_shadow(2, 2, 2.0).run(&card).unwrap()
+    /// assert(out.get_pixel(17, 17).unwrap().a > 0)
+    /// ```
+    fn drop_shadow(self, x: i32, y: i32, sigma: f64, color: Rgba = Rgba.new(0, 0, 0, 128)): Pipeline {
+        self.then(Op.Shadow { x, y, sigma, color })
+    }
+
+    /// Multiplies the alpha by the luma and alpha of `mask`, whose top left corner is the image's: black hides.
+    ///
+    /// ```
+    /// use images.{Image, Pipeline, Rgba}
+    /// let image = Image.filled(8, 8, Rgba.white()).unwrap()
+    /// let mask = Image.filled(4, 8, Rgba.black()).unwrap()
+    /// let out = Pipeline.new().mask(&mask).run(&image).unwrap()
+    /// assert_eq((out.get_pixel(0, 0).unwrap().a, out.get_pixel(5, 0).unwrap().a), (0, 255))
+    /// ```
+    fn mask(self, mask: &Image): Pipeline {
+        self.then(Op.Composite { top: (*mask).clone(), x: 0, y: 0, mode: MASK, opacity: 1.0 })
+    }
+
+    /// Maps every color channel, as 0 to 1, through `f`.
+    ///
+    /// ```
+    /// use images.{Image, Pipeline, Rgba}
+    /// let image = Image.filled(8, 8, Rgba.rgb(255, 51, 0)).unwrap()
+    /// let out = Pipeline.new().channel_curve(|v| v * v).run(&image).unwrap()
+    /// assert_eq(out.get_pixel(0, 0).unwrap(), Rgba.rgb(255, 10, 0))
+    /// ```
+    fn channel_curve<F: Fn(f64): f64>(self, f: F): Pipeline {
+        let mut table: [u8; 256] = [0; 256]
+        for i in 0..256 as usize {
+            table[i] = clamp_u8(f(i as f64 / 255.0) * 255.0)
+        }
+        self.lookup(table)
+    }
+}
+
+/// The same table for red, green, and blue, and alpha unchanged.
+priv fn spread_table(table: [u8; 256]): List<u8> {
+    let mut out = List<u8>.new()
+    for _ in 0..3 {
+        out.extend_from_slice(table[0..256])
+    }
+    for i in 0..256 {
+        out.push(i as u8)
+    }
+    out
+}
+
+priv fn curve_table(points: &List<(u8, u8)>): [u8; 256] {
+    let mut out: [u8; 256] = [0; 256]
+    let mut next: usize = 0
+    for v in 0..256 as usize {
+        while next < points.len() && (points[next].0 as usize) < v {
+            next = next + 1
+        }
+        if next == 0 {
+            out[v] = points[0].1
+        } else if next == points.len() {
+            out[v] = points[next - 1].1
+        } else {
+            let (x0, y0) = points[next - 1]
+            let (x1, y1) = points[next]
+            let t = (v as f64 - x0 as f64) / (x1 as f64 - x0 as f64)
+            out[v] = clamp_u8(y0 as f64 + (y1 as f64 - y0 as f64) * t)
+        }
+    }
+    out
+}
+
+priv fn decode_srgb(v: f64): f64 {
+    if v <= 0.04045 {
+        v / 12.92
+    } else {
+        ((v + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+priv fn encode_srgb(v: f64): f64 {
+    if v <= 0.0031308 {
+        v * 12.92
+    } else {
+        1.055 * v.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+priv fn scale_matrix(r: f64, g: f64, b: f64, a: f64): [f32; 20] {
+    let mut m: [f32; 20] = [0.0; 20]
+    m[0] = r as f32
+    m[6] = g as f32
+    m[12] = b as f32
+    m[18] = a as f32
+    m
+}
+
+/// Mixes each channel with the luma: `amount` of the color and the rest gray.
+priv fn saturation_matrix(amount: f64): [f32; 20] {
+    let luma = [0.2126, 0.7152, 0.0722]
+    let mut m = scale_matrix(amount, amount, amount, 1.0)
+    for row in 0..3 as usize {
+        for i in 0..3 as usize {
+            m[row * 5 + i] = m[row * 5 + i] + (luma[i] * (1.0 - amount)) as f32
+        }
+    }
+    m
+}
+
+// The rotation about the gray axis that CSS filters use, with the BT.709 weights.
+priv fn hue_matrix(degrees: f64): [f32; 20] {
+    let angle = degrees * 3.14159265358979323846 / 180.0
+    let (s, c) = (angle.sin(), angle.cos())
+    let rows = [
+        [0.213 + c * 0.787 - s * 0.213, 0.715 - c * 0.715 - s * 0.715, 0.072 - c * 0.072 + s * 0.928],
+        [0.213 - c * 0.213 + s * 0.143, 0.715 + c * 0.285 + s * 0.140, 0.072 - c * 0.072 - s * 0.283],
+        [0.213 - c * 0.213 - s * 0.787, 0.715 - c * 0.715 + s * 0.715, 0.072 + c * 0.928 + s * 0.072],
+    ]
+    let mut m = scale_matrix(0.0, 0.0, 0.0, 1.0)
+    for row in 0..3 as usize {
+        for i in 0..3 as usize {
+            m[row * 5 + i] = rows[row][i] as f32
+        }
+    }
+    m
+}
+
+priv fn sepia_matrix(amount: f64): [f32; 20] {
+    let rows = [[0.393, 0.769, 0.189], [0.349, 0.686, 0.168], [0.272, 0.534, 0.131]]
+    let mut m = scale_matrix(1.0 - amount, 1.0 - amount, 1.0 - amount, 1.0)
+    for row in 0..3 as usize {
+        for i in 0..3 as usize {
+            m[row * 5 + i] = m[row * 5 + i] + (rows[row][i] * amount) as f32
+        }
+    }
+    m
+}
+
+priv fn tint_matrix(color: Rgba, amount: f64): [f32; 20] {
+    let mut m = scale_matrix(1.0 - amount, 1.0 - amount, 1.0 - amount, 1.0)
+    m[4] = (color.r as f64 * amount) as f32
+    m[9] = (color.g as f64 * amount) as f32
+    m[14] = (color.b as f64 * amount) as f32
+    m
+}

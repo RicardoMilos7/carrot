@@ -301,7 +301,7 @@ needs to do as well as by the API name you expect.
 | numerics, big numbers, tables of data, charts | `math`, `bignum`, `simd`, `blas`, `dataframe`, `charts` |
 | other data structures, graphs, state machines | `collections`, `graph`, `probabilistic`, `state_machine` |
 | temporary files, locks, memory maps, file watching, child processes | `tempfile`, `filelock`, `mmap`, `watch`, `subprocess` |
-| images, audio, fonts, windows, GPU, game libraries | `images`, `audio`, `fonts`, `window`, `gpu`, `graphics`, `raylib`, `sdl3`, `glfw`, `box2d` |
+| images, video (FFmpeg), audio, fonts, windows, GPU, game libraries | `images`, `video`, `audio`, `fonts`, `window`, `gpu`, `graphics`, `raylib`, `sdl3`, `glfw`, `box2d` |
 | calling other languages | `python`, `javascript`, `csharp`, `swift`, `kotlin`, `lua` |
 
 If what you need is close but missing (a variant, an option, a function the

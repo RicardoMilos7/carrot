@@ -1,0 +1,390 @@
+//! Compressed data to pictures and sound.
+priv use std.target.{Arch, arch}
+
+priv use errors.{END, VideoError}
+priv use frame.Frame
+priv use hardware
+priv use hardware.{Device, Hardware}
+priv use input.{Parameters, Stream}
+priv use library
+priv use memory.{again, allocated, at, c_text, check, text}
+priv use options.{Dictionary, Options}
+priv use packet.Packet
+priv use raw
+priv use values.{MediaKind, Rational}
+
+// Below this many pixels, copying the pictures from the graphics card takes longer than decoding them.
+priv const GPU_PIXELS: u64 = 1920 * 1080
+
+/// How to decode.
+///
+/// ```
+/// use video.{DecoderOptions, Hardware}
+/// let on_the_processor = DecoderOptions { hardware: Hardware.Cpu, threads: 2, ..DecoderOptions.default() }
+/// assert_eq(on_the_processor.threads, 2)
+/// ```
+struct DecoderOptions : Clone, Default {
+    /// The name of a decoder, such as `libdav1d`, instead of the usual one of the codec.
+    decoder: Option<String>,
+    hardware: Hardware,
+    /// Leaves the frames of a graphics card in its memory, for a filter or an encoder that works there.
+    keep_on_gpu: bool,
+    /// How many threads decode, 0 for one per processor.
+    threads: u32,
+    /// Options of the decoder.
+    options: Options,
+}
+
+/// Makes frames of the packets of one stream.
+///
+/// ```
+/// use video.{Decoder, Input, MediaKind}
+/// if let Result.Ok(mut input) = Input.open("movie.mkv") {
+///     let stream = input.best(MediaKind.Video).unwrap()
+///     let mut decoder = Decoder.new(&stream).unwrap()
+///     while let Option.Some(packet) = input.read().unwrap() {
+///         if packet.stream() == stream.index() {
+///             for frame in decoder.decode(&packet).unwrap() {
+///                 println("{frame.seconds():?}")
+///             }
+///         }
+///     }
+/// }
+/// ```
+struct Decoder {
+    priv raw: CPtr<raw.AVCodecContext>,
+    priv kind: MediaKind,
+    priv time_base: Rational,
+    priv device: Option<Device>,
+    priv keep_on_gpu: bool,
+}
+
+unsafe Decoder : Send {}
+
+Decoder : Drop {
+    fn drop(&mut self) {
+        unsafe { raw.avcodec_free_context(at(&mut self.raw)) }
+    }
+}
+
+// Chooses the format of the hardware, which `opaque` holds, if the stream can be decoded there.
+priv c fn choose_format(context: CPtr<raw.AVCodecContext>, formats: CPtr<i32>): i32 {
+    unsafe {
+        let wanted = (*context).opaque as usize as i32
+        let mut i: usize = 0
+        while *(formats + i) != -1 {
+            if *(formats + i) == wanted {
+                return wanted
+            }
+            i += 1
+        }
+        (*context).opaque = CPtr.null()
+        raw.avcodec_default_get_format(context, formats)
+    }
+}
+
+Decoder {
+    /// A decoder for a stream, with the default options.
+    ///
+    /// ```
+    /// use video.{Decoder, Input}
+    /// if let Result.Ok(input) = Input.open("movie.mkv") {
+    ///     println("{Decoder.new(&input.streams()[0]).unwrap().name()}")
+    /// }
+    /// ```
+    fn new(stream: &Stream): Result<Decoder, VideoError> {
+        Decoder.open(stream.parameters(), stream.time_base(), DecoderOptions.default())
+    }
+
+    /// A decoder for a stream, with options.
+    ///
+    /// ```
+    /// use video.{Decoder, DecoderOptions, Hardware, Input}
+    /// if let Result.Ok(input) = Input.open("movie.mkv") {
+    ///     let options = DecoderOptions { hardware: Hardware.Gpu, ..DecoderOptions.default() }
+    ///     match Decoder.with_options(&input.streams()[0], options) {
+    ///         Result.Ok(decoder) => println(decoder.hardware() orelse "?"),
+    ///         Result.Err(e) => println("the graphics card cannot: {e}"),
+    ///     }
+    /// }
+    /// ```
+    fn with_options(stream: &Stream, options: DecoderOptions): Result<Decoder, VideoError> {
+        Decoder.open(stream.parameters(), stream.time_base(), options)
+    }
+
+    /// A decoder for packets that do not come from an `Input`, such as those of an `Encoder`.
+    ///
+    /// ```
+    /// use video.{Decoder, DecoderOptions, Encoder, PixelFormat, Rational, VideoSettings, is_available}
+    /// if is_available() {
+    ///     let settings = VideoSettings.new(64, 48, Rational.new(25, 1))
+    ///     let encoder = Encoder.video("mpeg4", &settings).unwrap()
+    ///     let decoder = Decoder.open(encoder.parameters(), encoder.time_base(), DecoderOptions.default())
+    ///     assert(decoder.is_ok())
+    /// }
+    /// ```
+    fn open(
+        parameters: &Parameters,
+        time_base: Rational,
+        options: DecoderOptions,
+    ): Result<Decoder, VideoError> {
+        library.load()?
+        let name = parameters.codec()
+        unsafe {
+            let named = options.decoder.clone()
+            let codec = match named {
+                Option.Some(decoder) => {
+                    let c_name = c_text(decoder, "decoder")?
+                    let found = raw.avcodec_find_decoder_by_name(c_name.as_ptr())
+                    if found.is_null() {
+                        return errors.unsupported("the decoder {decoder}")
+                    }
+                    found
+                }
+                Option.None => raw.avcodec_find_decoder((*parameters.raw).codec_id),
+            }
+            if codec.is_null() {
+                return errors.unsupported("decoding {name}")
+            }
+            // FFmpeg's own AV1 decoder only works with hardware, and may be the first in the list. Whether the card can
+            // decode AV1 only shows with the first packet, so only an explicit choice takes the risk.
+            let software = Decoder.software(codec, parameters)
+            let pixels = (*parameters.raw).width as u64 * (*parameters.raw).height as u64
+            let wanted = if parameters.kind() != MediaKind.Video {
+                Hardware.Cpu
+            } else if options.hardware == Hardware.Auto && (pixels < GPU_PIXELS || software != codec) {
+                Hardware.Cpu
+            } else {
+                options.hardware.clone()
+            }
+            let found = hardware.for_decoder(codec, &wanted)?
+            let chosen = if found.is_none() && options.decoder.is_none() { software } else { codec }
+            hardware.check_codec(text((*chosen).name))?
+            let mut decoder = Decoder {
+                raw: allocated(raw.avcodec_alloc_context3(chosen), "allocate a decoder")?,
+                kind: parameters.kind(),
+                time_base,
+                device: Option.None,
+                keep_on_gpu: options.keep_on_gpu,
+            }
+            let context = decoder.raw
+            let _ = check(raw.avcodec_parameters_to_context(context, parameters.raw), "set up the {name} decoder")?
+            (*context).pkt_timebase = time_base.to_raw()
+            (*context).thread_count = options.threads.min(1024) as i32
+            if let Option.Some((device, format)) = found {
+                (*context).opaque = format as usize as CPtr<CVoid>
+                // WebAssembly has no C callbacks, and `library.load` has failed there before.
+                if arch != Arch.Wasm32 {
+                    (*context).get_format = choose_format
+                }
+                (*context).hw_device_ctx = raw.av_buffer_ref(device.raw)
+                // The hardware does the work, and every thread would hold pictures of its memory.
+                (*context).thread_count = 1
+                if options.keep_on_gpu {
+                    (*context).extra_hw_frames = 16
+                }
+                decoder.device = Option.Some(device)
+            }
+            let mut dictionary = Dictionary.from(&options.options)?
+            let _ = check(raw.avcodec_open2(context, chosen, dictionary.place()), "open the {name} decoder")?
+            dictionary.all_used("the {name} decoder")?
+            Result.Ok(decoder)
+        }
+    }
+
+    // The first decoder of the same codec that does not need hardware.
+    priv unsafe fn software(codec: CPtr<raw.AVCodec>, parameters: &Parameters): CPtr<raw.AVCodec> {
+        if (*parameters.raw).codec_id != raw.AV_CODEC_ID_AV1 {
+            return codec
+        }
+        for name in ["libdav1d", "libaom-av1"] {
+            if let Result.Ok(c_name) = c_text(name, "decoder") {
+                let found = raw.avcodec_find_decoder_by_name(c_name.as_ptr())
+                if !found.is_null() {
+                    return found
+                }
+            }
+        }
+        codec
+    }
+
+    /// The frames that a packet completes: none, one, or for audio more. Frames come out in the order they are shown,
+    /// so those of a packet may only come after later packets.
+    ///
+    /// ```
+    /// use video.{Decoder, Input}
+    /// if let Result.Ok(mut input) = Input.open("song.mp3") {
+    ///     let mut decoder = Decoder.new(&input.streams()[0]).unwrap()
+    ///     if let Option.Some(packet) = input.read().unwrap() {
+    ///         println("{decoder.decode(&packet).unwrap().len()}")
+    ///     }
+    /// }
+    /// ```
+    fn decode(&mut self, packet: &Packet): Result<List<Frame>, VideoError> {
+        let mut frames = List<Frame>.new()
+        while !self.send(packet)? {
+            match self.receive()? {
+                Option.Some(frame) => frames.push(frame),
+                Option.None => break,
+            }
+        }
+        while let Option.Some(frame) = self.receive()? {
+            frames.push(frame)
+        }
+        Result.Ok(frames)
+    }
+
+    /// The frames that are left at the end of the stream. `reset` makes the decoder ready for more.
+    ///
+    /// ```
+    /// use video.{Decoder, Input}
+    /// if let Result.Ok(input) = Input.open("movie.mkv") {
+    ///     let mut decoder = Decoder.new(&input.streams()[0]).unwrap()
+    ///     assert(decoder.finish().unwrap().is_empty())
+    /// }
+    /// ```
+    fn finish(&mut self): Result<List<Frame>, VideoError> {
+        self.end()?
+        let mut frames = List<Frame>.new()
+        while let Option.Some(frame) = self.receive()? {
+            frames.push(frame)
+        }
+        Result.Ok(frames)
+    }
+
+    /// Gives the decoder a packet, for programs that call `receive` themselves. False if it takes no more until
+    /// frames are received; the packet must then be given again.
+    ///
+    /// ```
+    /// use video.{Decoder, Input}
+    /// if let Result.Ok(mut input) = Input.open("movie.mkv") {
+    ///     let mut decoder = Decoder.new(&input.streams()[0]).unwrap()
+    ///     if let Option.Some(packet) = input.read().unwrap() {
+    ///         assert(decoder.send(&packet).unwrap())
+    ///     }
+    /// }
+    /// ```
+    fn send(&mut self, packet: &Packet): Result<bool, VideoError> {
+        // An empty packet would end the stream.
+        if packet.data().is_empty() && unsafe { (*packet.raw).side_data_elems } == 0 {
+            return Result.Ok(true)
+        }
+        let code = unsafe { raw.avcodec_send_packet(self.raw, packet.raw) }
+        if code == again() {
+            return Result.Ok(false)
+        }
+        // A damaged packet is not the end of the stream: players skip it.
+        if code == raw.AVERROR_INVALIDDATA {
+            return Result.Ok(true)
+        }
+        let _ = check(code, "decode a packet")?
+        Result.Ok(true)
+    }
+
+    /// Says that no packets follow.
+    ///
+    /// ```
+    /// use video.{Decoder, Input}
+    /// if let Result.Ok(input) = Input.open("movie.mkv") {
+    ///     let mut decoder = Decoder.new(&input.streams()[0]).unwrap()
+    ///     decoder.end().unwrap()
+    ///     assert(decoder.receive().unwrap().is_none())
+    /// }
+    /// ```
+    fn end(&mut self): Result<(), VideoError> {
+        let code = unsafe { raw.avcodec_send_packet(self.raw, CPtr.null()) }
+        if code != END {
+            let _ = check(code, "finish decoding")?
+        }
+        Result.Ok(())
+    }
+
+    /// The next frame, or none if the decoder needs more packets or has come to the end.
+    ///
+    /// ```
+    /// use video.{Decoder, Input}
+    /// if let Result.Ok(input) = Input.open("movie.mkv") {
+    ///     assert(Decoder.new(&input.streams()[0]).unwrap().receive().unwrap().is_none())
+    /// }
+    /// ```
+    fn receive(&mut self): Result<Option<Frame>, VideoError> {
+        let mut frame = Frame.empty(self.kind)?
+        unsafe {
+            loop {
+                let code = raw.avcodec_receive_frame(self.raw, frame.raw)
+                if code == again() || code == END {
+                    return Result.Ok(Option.None)
+                }
+                if code == raw.AVERROR_INVALIDDATA {
+                    continue
+                }
+                let _ = check(code, "decode a frame")?
+                break
+            }
+            (*frame.raw).pts = (*frame.raw).best_effort_timestamp
+            (*frame.raw).time_base = self.time_base.to_raw()
+        }
+        if !self.keep_on_gpu && frame.pixel_format().is_hardware() {
+            frame = frame.download()?
+        }
+        Result.Ok(Option.Some(frame))
+    }
+
+    /// Forgets what was decoded, after the input went to another place.
+    ///
+    /// ```
+    /// use video.{Decoder, Input, SeekTo}
+    /// if let Result.Ok(mut input) = Input.open("movie.mkv") {
+    ///     let mut decoder = Decoder.new(&input.streams()[0]).unwrap()
+    ///     input.seek(10.0, SeekTo.Before).unwrap()
+    ///     decoder.reset()
+    /// }
+    /// ```
+    fn reset(&mut self) {
+        unsafe { raw.avcodec_flush_buffers(self.raw) }
+    }
+
+    /// FFmpeg's name of the decoder, such as `h264` or `libdav1d`.
+    ///
+    /// ```
+    /// use video.{Decoder, Input}
+    /// if let Result.Ok(input) = Input.open("movie.mkv") {
+    ///     println(Decoder.new(&input.streams()[0]).unwrap().name())
+    /// }
+    /// ```
+    fn name(&self): String {
+        unsafe { text((*(*self.raw).codec).name) }
+    }
+
+    /// The kind of hardware that decodes, such as `d3d11va`, or none for the processor. A stream may turn out not to
+    /// suit the hardware with its first packet, and the processor takes over then.
+    ///
+    /// ```
+    /// use video.{Decoder, Input}
+    /// if let Result.Ok(input) = Input.open("movie.mkv") {
+    ///     println(Decoder.new(&input.streams()[0]).unwrap().hardware() orelse "the processor")
+    /// }
+    /// ```
+    fn hardware(&self): Option<str> {
+        if unsafe { (*self.raw).opaque.is_null() } {
+            return Option.None
+        }
+        match self.device {
+            Option.Some(device) => Option.Some(device.name.as_str()),
+            Option.None => Option.None,
+        }
+    }
+
+    /// FFmpeg's structure, for the functions of `raw`. The decoder keeps owning it.
+    ///
+    /// ```
+    /// use video.{Decoder, Input}
+    /// if let Result.Ok(input) = Input.open("movie.mkv") {
+    ///     let decoder = Decoder.new(&input.streams()[0]).unwrap()
+    ///     unsafe { println("{(*decoder.raw_context()).has_b_frames}") }
+    /// }
+    /// ```
+    unsafe fn raw_context(&self): CPtr<raw.AVCodecContext> {
+        self.raw
+    }
+}

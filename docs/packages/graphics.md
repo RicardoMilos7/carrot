@@ -6,7 +6,7 @@ Version `0.1.0`. Use it with `use graphics`; it is an official package, so `carr
 
 ## Requirements
 
-Nothing beyond the compiler. The package uses the official `images` package for raster images and PNG fixtures, `math` for numeric tolerances, and `xml` for SVG documents.
+Nothing beyond the compiler. The package uses the official `images` package for raster images and PNG fixtures, `gpu` for drawing on a graphics card where there is one, `math` for numeric tolerances, and `xml` for SVG documents.
 
 ## Worked example
 
@@ -147,6 +147,7 @@ Every public item and public method, in source order. Names are shown as `carrot
 | `raster.Canvas` | `struct Canvas` | A two-dimensional RGBA8 drawing surface: paths filled and stroked with anti-aliasing, gradients, patterns, and Porter-Duff blending. |
 | `raster.Canvas.new` | `fn new(width: u32, height: u32): Result<Canvas, GraphicsError>` | A transparent `width` by `height` RGBA8 canvas. |
 | `raster.Canvas.filled` | `fn filled(width: u32, height: u32, color: Rgba): Result<Canvas, GraphicsError>` | A `width` by `height` canvas filled with `color`. |
+| `raster.Canvas.use_accelerator` | `fn use_accelerator(&mut self, choice: Accelerator): Result<(), GraphicsError>` | Chooses where this canvas draws, instead of `images.set_accelerator`'s choice when it was made. |
 | `raster.Canvas.width` | `fn width(&self): u32` | The canvas width in pixels. |
 | `raster.Canvas.height` | `fn height(&self): u32` | The canvas height in pixels. |
 | `raster.Canvas.to_image` | `fn to_image(&self): Image` | The canvas as an `images.Image` with `ColorType.Rgba8`. |

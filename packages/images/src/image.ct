@@ -1,4 +1,5 @@
 use color.{ColorType, Rgba, rgb_to_luma_bt709}
+priv use convert.converted
 use errors.ImageError
 
 /// Dimension and memory limits enforced by all image decoders before allocating pixel buffers.
@@ -198,43 +199,8 @@ Image {
         if self.color_type == ColorType.Rgba8 {
             return (*self).clone()
         }
-        let pixels = (self.width as usize) * (self.height as usize)
-        let mut out = List<u8>.with_capacity(pixels * 4)
-        let mut i: usize = 0
-        match self.color_type {
-            ColorType.Gray8 => {
-                while i < pixels {
-                    let v = self.data[i]
-                    out.push(v)
-                    out.push(v)
-                    out.push(v)
-                    out.push(255)
-                    i = i + 1
-                }
-            }
-            ColorType.GrayAlpha8 => {
-                while i < pixels {
-                    let v = self.data[i * 2]
-                    let a = self.data[i * 2 + 1]
-                    out.push(v)
-                    out.push(v)
-                    out.push(v)
-                    out.push(a)
-                    i = i + 1
-                }
-            }
-            ColorType.Rgb8 => {
-                while i < pixels {
-                    out.push(self.data[i * 3])
-                    out.push(self.data[i * 3 + 1])
-                    out.push(self.data[i * 3 + 2])
-                    out.push(255)
-                    i = i + 1
-                }
-            }
-            ColorType.Rgba8 => {}
-        }
-        Image { width: self.width, height: self.height, color_type: ColorType.Rgba8, data: out }
+        let data = converted(self.data.as_slice(), self.color_type.channels(), 4)
+        Image { width: self.width, height: self.height, color_type: ColorType.Rgba8, data }
     }
 
     /// Convert this image to `ColorType.Rgb8` (dropping alpha if present).
@@ -242,39 +208,8 @@ Image {
         if self.color_type == ColorType.Rgb8 {
             return (*self).clone()
         }
-        let pixels = (self.width as usize) * (self.height as usize)
-        let mut out = List<u8>.with_capacity(pixels * 3)
-        let mut i: usize = 0
-        match self.color_type {
-            ColorType.Gray8 => {
-                while i < pixels {
-                    let v = self.data[i]
-                    out.push(v)
-                    out.push(v)
-                    out.push(v)
-                    i = i + 1
-                }
-            }
-            ColorType.GrayAlpha8 => {
-                while i < pixels {
-                    let v = self.data[i * 2]
-                    out.push(v)
-                    out.push(v)
-                    out.push(v)
-                    i = i + 1
-                }
-            }
-            ColorType.Rgba8 => {
-                while i < pixels {
-                    out.push(self.data[i * 4])
-                    out.push(self.data[i * 4 + 1])
-                    out.push(self.data[i * 4 + 2])
-                    i = i + 1
-                }
-            }
-            ColorType.Rgb8 => {}
-        }
-        Image { width: self.width, height: self.height, color_type: ColorType.Rgb8, data: out }
+        let data = converted(self.data.as_slice(), self.color_type.channels(), 3)
+        Image { width: self.width, height: self.height, color_type: ColorType.Rgb8, data }
     }
 
     /// Convert this image to `ColorType.Gray8` using ITU-R BT.709 luminance.
@@ -282,31 +217,8 @@ Image {
         if self.color_type == ColorType.Gray8 {
             return (*self).clone()
         }
-        let pixels = (self.width as usize) * (self.height as usize)
-        let mut out = List<u8>.with_capacity(pixels)
-        let mut i: usize = 0
-        match self.color_type {
-            ColorType.GrayAlpha8 => {
-                while i < pixels {
-                    out.push(self.data[i * 2])
-                    i = i + 1
-                }
-            }
-            ColorType.Rgb8 => {
-                while i < pixels {
-                    out.push(rgb_to_luma_bt709(self.data[i * 3], self.data[i * 3 + 1], self.data[i * 3 + 2]))
-                    i = i + 1
-                }
-            }
-            ColorType.Rgba8 => {
-                while i < pixels {
-                    out.push(rgb_to_luma_bt709(self.data[i * 4], self.data[i * 4 + 1], self.data[i * 4 + 2]))
-                    i = i + 1
-                }
-            }
-            ColorType.Gray8 => {}
-        }
-        Image { width: self.width, height: self.height, color_type: ColorType.Gray8, data: out }
+        let data = converted(self.data.as_slice(), self.color_type.channels(), 1)
+        Image { width: self.width, height: self.height, color_type: ColorType.Gray8, data }
     }
 
     /// Convert this image to `ColorType.GrayAlpha8` using ITU-R BT.709 luminance.
@@ -314,34 +226,8 @@ Image {
         if self.color_type == ColorType.GrayAlpha8 {
             return (*self).clone()
         }
-        let pixels = (self.width as usize) * (self.height as usize)
-        let mut out = List<u8>.with_capacity(pixels * 2)
-        let mut i: usize = 0
-        match self.color_type {
-            ColorType.Gray8 => {
-                while i < pixels {
-                    out.push(self.data[i])
-                    out.push(255)
-                    i = i + 1
-                }
-            }
-            ColorType.Rgb8 => {
-                while i < pixels {
-                    out.push(rgb_to_luma_bt709(self.data[i * 3], self.data[i * 3 + 1], self.data[i * 3 + 2]))
-                    out.push(255)
-                    i = i + 1
-                }
-            }
-            ColorType.Rgba8 => {
-                while i < pixels {
-                    out.push(rgb_to_luma_bt709(self.data[i * 4], self.data[i * 4 + 1], self.data[i * 4 + 2]))
-                    out.push(self.data[i * 4 + 3])
-                    i = i + 1
-                }
-            }
-            ColorType.GrayAlpha8 => {}
-        }
-        Image { width: self.width, height: self.height, color_type: ColorType.GrayAlpha8, data: out }
+        let data = converted(self.data.as_slice(), self.color_type.channels(), 2)
+        Image { width: self.width, height: self.height, color_type: ColorType.GrayAlpha8, data }
     }
 
     /// Convert this image to the requested `ColorType`.

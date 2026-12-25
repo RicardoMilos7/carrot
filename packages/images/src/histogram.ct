@@ -1,0 +1,164 @@
+//! What an image's values are, and corrections that depend on it.
+
+priv use errors.ImageError
+priv use image.Image
+priv use pipeline.Pipeline
+
+/// How many pixels have each value, for every channel and for the BT.709 luma.
+///
+/// ```
+/// use images.{Histogram, Image, Rgba}
+/// let histogram = Histogram.of(&Image.filled(4, 4, Rgba.rgb(9, 0, 255)).unwrap())
+/// assert_eq((histogram.red[9], histogram.blue[255], histogram.pixels), (16, 16, 16))
+/// ```
+struct Histogram : Clone {
+    red: [u32; 256],
+    green: [u32; 256],
+    blue: [u32; 256],
+    alpha: [u32; 256],
+    luma: [u32; 256],
+    /// The number of pixels counted.
+    pixels: usize,
+}
+
+Histogram {
+    /// Counts the pixels of `image`. A gray image has the same counts in every color channel.
+    ///
+    /// ```
+    /// use images.{Histogram, Image, Rgba}
+    /// assert_eq(Histogram.of(&Image.filled(3, 2, Rgba.white()).unwrap()).luma[255], 6)
+    /// ```
+    fn of(image: &Image): Histogram {
+        let mut out = Histogram {
+            red: [0; 256],
+            green: [0; 256],
+            blue: [0; 256],
+            alpha: [0; 256],
+            luma: [0; 256],
+            pixels: image.width as usize * image.height as usize,
+        }
+        let wide = image.to_rgba8()
+        let luma = image.to_gray8()
+        for i in 0..out.pixels {
+            let (r, g) = (wide.data[i * 4] as usize, wide.data[i * 4 + 1] as usize)
+            let (b, a) = (wide.data[i * 4 + 2] as usize, wide.data[i * 4 + 3] as usize)
+            let y = luma.data[i] as usize
+            out.red[r] = out.red[r] + 1
+            out.green[g] = out.green[g] + 1
+            out.blue[b] = out.blue[b] + 1
+            out.alpha[a] = out.alpha[a] + 1
+            out.luma[y] = out.luma[y] + 1
+        }
+        out
+    }
+
+    /// The mean luma.
+    ///
+    /// ```
+    /// use images.{Histogram, Image, Rgba}
+    /// assert_eq(Histogram.of(&Image.filled(3, 2, Rgba.rgb(7, 7, 7)).unwrap()).mean(), 7.0)
+    /// ```
+    fn mean(&self): f64 {
+        let mut sum = 0.0
+        for v in 0..256 as usize {
+            sum = sum + v as f64 * self.luma[v] as f64
+        }
+        sum / self.pixels as f64
+    }
+
+    /// The smallest luma that at least `share` (0 to 1) of the pixels do not exceed; 0.5 gives the median.
+    ///
+    /// ```
+    /// use images.{Histogram, Image, Rgba}
+    /// assert_eq(Histogram.of(&Image.filled(3, 2, Rgba.rgb(7, 7, 7)).unwrap()).percentile(0.5), 7)
+    /// ```
+    fn percentile(&self, share: f64): u8 {
+        let wanted = (share.clamp(0.0, 1.0) * self.pixels as f64).max(1.0)
+        let mut seen = 0.0
+        for v in 0..256 as usize {
+            seen = seen + self.luma[v] as f64
+            if seen >= wanted {
+                return v as u8
+            }
+        }
+        255
+    }
+
+    /// The luma that best splits the image into dark and light, by Otsu's method: a level for `Pipeline.threshold`.
+    ///
+    /// ```
+    /// use images.{Histogram, Image, Rgba, fill_rect}
+    /// let mut page = Image.filled(8, 8, Rgba.white()).unwrap()
+    /// fill_rect(&mut page, 0, 0, 8, 2, Rgba.black())
+    /// assert(Histogram.of(&page).split() > 0)
+    /// ```
+    fn split(&self): u8 {
+        let total = self.pixels as f64
+        let sum = self.mean() * total
+        let mut dark = 0.0
+        let mut dark_sum = 0.0
+        let mut best = -1.0
+        let mut level: u8 = 128
+        for v in 0..255 as usize {
+            dark = dark + self.luma[v] as f64
+            dark_sum = dark_sum + v as f64 * self.luma[v] as f64
+            let light = total - dark
+            if dark > 0.0 && light > 0.0 {
+                let apart = dark_sum / dark - (sum - dark_sum) / light
+                let between = dark * light * apart * apart
+                if between > best {
+                    best = between
+                    level = (v + 1) as u8
+                }
+            }
+        }
+        level
+    }
+}
+
+/// Stretches the levels so that `clip` of the pixels (0 to 0.49) become black and as many white.
+///
+/// ```
+/// use images.{Image, Rgba, auto_contrast, fill_rect}
+/// let mut flat = Image.filled(8, 8, Rgba.rgb(100, 100, 100)).unwrap()
+/// fill_rect(&mut flat, 0, 0, 8, 4, Rgba.rgb(150, 150, 150))
+/// let out = auto_contrast(&flat).unwrap()
+/// assert_eq((out.get_pixel(0, 0).unwrap(), out.get_pixel(0, 7).unwrap()), (Rgba.white(), Rgba.black()))
+/// ```
+fn auto_contrast(image: &Image, clip: f64 = 0.005): Result<Image, ImageError> {
+    if !(clip >= 0.0 && clip < 0.5) {
+        return Result.Err(ImageError.InvalidParameter("clip must be from 0 to 0.49, not {clip}"))
+    }
+    let histogram = Histogram.of(image)
+    let (black, white) = (histogram.percentile(clip), histogram.percentile(1.0 - clip))
+    if white <= black {
+        return Result.Ok((*image).clone())
+    }
+    Pipeline.new().levels(black, white).run(image)
+}
+
+/// Spreads the values so that every luma is about as common, which brings out detail in flat images.
+///
+/// ```
+/// use images.{Image, Rgba, equalize}
+/// assert(equalize(&Image.filled(8, 8, Rgba.rgb(100, 100, 100)).unwrap()).is_ok())
+/// ```
+fn equalize(image: &Image): Result<Image, ImageError> {
+    let histogram = Histogram.of(image)
+    let mut first: usize = 0
+    while first < 255 && histogram.luma[first] == 0 {
+        first = first + 1
+    }
+    let base = histogram.luma[first] as f64
+    let span = histogram.pixels as f64 - base
+    if span <= 0.0 {
+        return Result.Ok((*image).clone())
+    }
+    let mut table: [u8; 256] = [0; 256]
+    let mut seen = 0.0
+    for v in 0..256 as usize {
+        seen = seen + histogram.luma[v] as f64
+        table[v] = ((seen - base).max(0.0) / span * 255.0 + 0.5) as u8
+    }
+    Pipeline.new().lookup(table).run(image)
+}

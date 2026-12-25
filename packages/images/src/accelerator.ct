@@ -1,0 +1,374 @@
+//! Where image processing runs: the process-wide choice and the shared GPU device.
+
+priv use std.atomic.{AtomicBool, AtomicU32, AtomicU64}
+priv use std.target.{Arch, arch}
+
+priv use gpu.{
+    Binding,
+    BindingType,
+    Buffer,
+    BufferUsage,
+    ComputePipeline,
+    Device,
+    Features,
+    GpuError,
+    Instance,
+    PipelineLayout,
+    Queue,
+    ShaderStage,
+}
+
+priv use errors.ImageError
+
+/// Where a `Pipeline` and the functions built on it run.
+///
+/// ```
+/// use images.Accelerator
+/// assert(Accelerator.Auto != Accelerator.Gpu)
+/// ```
+enum Accelerator : Copy, Clone, Eq, Debug {
+    /// The GPU when there is a hardware adapter and the work is large enough to gain from it, else the CPU.
+    Auto,
+    /// Always the CPU, on every core.
+    Cpu,
+    /// Always the GPU. An operation fails with `ImageError.Accelerator` when it cannot run there.
+    Gpu,
+}
+
+// 0 reads the environment first; then 1 Auto, 2 Cpu, 3 Gpu.
+priv static CHOICE: AtomicU32 = AtomicU32.new(0)
+priv static LOCKED: AtomicBool = AtomicBool.new(false)
+// Set when `Auto` found no usable GPU, or lost it, so that it does not try again.
+priv static UNUSABLE: AtomicBool = AtomicBool.new(false)
+priv static OPENED: AtomicBool = AtomicBool.new(false)
+// CPU time, in microseconds, that `Auto` has spent on work the GPU would do faster.
+priv static WAITED: AtomicU64 = AtomicU64.new(0)
+priv static mut ENGINE: usize = 0
+
+/// Opening a device takes a few hundred milliseconds, so `Auto` opens one only after that much work could have used it.
+priv const OPEN_COST: u64 = 400000
+
+/// Chooses where image processing runs from now on, in the whole process. The start value is `Accelerator.Auto`, or
+/// what the environment variable `CARROT_ACCELERATOR` (`auto`, `cpu`, or `gpu`) says.
+///
+/// ```
+/// use images.{Accelerator, accelerator, set_accelerator}
+/// set_accelerator(Accelerator.Cpu)
+/// assert_eq(accelerator(), Accelerator.Cpu)
+/// ```
+fn set_accelerator(choice: Accelerator) {
+    CHOICE.store(
+        match choice {
+            Accelerator.Auto => 1,
+            Accelerator.Cpu => 2,
+            Accelerator.Gpu => 3,
+        },
+    )
+}
+
+/// The process-wide choice that `set_accelerator` or `CARROT_ACCELERATOR` made.
+///
+/// ```
+/// use images.{Accelerator, accelerator, set_accelerator}
+/// set_accelerator(Accelerator.Auto)
+/// assert_eq(accelerator(), Accelerator.Auto)
+/// ```
+fn accelerator(): Accelerator {
+    let mut choice = CHOICE.load()
+    if choice == 0 {
+        choice = 1
+        if arch != Arch.Wasm32 {
+            let name = env.get("CARROT_ACCELERATOR") orelse String.new()
+            choice = match name.to_lowercase().as_str() {
+                "cpu" => 2,
+                "gpu" => 3,
+                _ => 1,
+            }
+        }
+        CHOICE.store(choice)
+    }
+    match choice {
+        2 => Accelerator.Cpu,
+        3 => Accelerator.Gpu,
+        _ => Accelerator.Auto,
+    }
+}
+
+/// The name of the GPU that image processing can use, opening it if needed. `None` when there is no hardware adapter,
+/// no wgpu library (see the `gpu` package), or no native GPU support on the target.
+///
+/// ```
+/// match images.gpu_name() {
+///     Option.Some(name) => println("processing on {name}"),
+///     Option.None => println("processing on the CPU"),
+/// }
+/// images.release_gpu()
+/// ```
+fn gpu_name(): Option<String> {
+    with_gpu_device(|device, _queue| device.info().name).ok()
+}
+
+/// Closes the shared GPU device and frees its memory. It opens again when an operation next needs it.
+///
+/// ```
+/// images.release_gpu()
+/// ```
+fn release_gpu() {
+    if arch == Arch.Wasm32 {
+        return
+    }
+    lock()
+    close()
+    unlock()
+}
+
+/// Runs `f` with the device and queue that image processing uses, for your own shaders. Only one thread uses the device
+/// at a time, and `f` must not call an image operation. Fails with `ImageError.Accelerator` without a hardware GPU.
+///
+/// ```
+/// let limit = images.with_gpu_device(|device, _queue| device.limits().max_buffer_size)
+/// assert(limit.is_err() || limit.unwrap() > 0)
+/// images.release_gpu()
+/// ```
+fn with_gpu_device<R, F: FnOnce(&Device, &Queue): R>(f: F): Result<R, ImageError> {
+    lock()
+    let result: Result<R, ImageError> = match engine() {
+        Result.Ok(at) => Result.Ok(unsafe { f(&(*at).device, &(*at).queue) }),
+        Result.Err(problem) => Result.Err(ImageError.Accelerator("{problem}")),
+    }
+    unlock()
+    result
+}
+
+/// Like `with_gpu_device`, with the compute pipeline of the WGSL `source`'s entry point `entry`, which is compiled once
+/// and kept with the device.
+///
+/// ```
+/// const DOUBLE: str = r"
+/// @group(0) @binding(0) var<storage, read_write> v: array<u32>;
+/// @compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id: vec3u) { v[id.x] *= 2u; }
+/// "
+/// let built = images.with_gpu_pipeline(DOUBLE, "main", |_device, _queue, _pipeline| true)
+/// assert(built.is_err() || built.unwrap())
+/// images.release_gpu()
+/// ```
+fn with_gpu_pipeline<R, F: FnOnce(&Device, &Queue, &ComputePipeline): R>(
+    source: str,
+    entry: str,
+    f: F,
+): Result<R, ImageError> {
+    lock()
+    let result: Result<R, GpuError> = with_pipeline(source, entry, f)
+    unlock()
+    match result {
+        Result.Ok(value) => Result.Ok(value),
+        Result.Err(problem) => Result.Err(ImageError.Accelerator("{problem}")),
+    }
+}
+
+priv fn with_pipeline<R, F: FnOnce(&Device, &Queue, &ComputePipeline): R>(
+    source: str,
+    entry: str,
+    f: F,
+): Result<R, GpuError> {
+    let opened = unsafe { engine()? }
+    let at = unsafe { &mut *opened }
+    let mut key: u64 = 14695981039346656037
+    for part in [entry, source] {
+        for byte in part.as_bytes() {
+            key = (key ^ byte as u64).wrapping_mul(1099511628211)
+        }
+    }
+    let mut slot = CUSTOM
+    for i in 0..CUSTOM {
+        if at.custom_keys[i] == key && at.custom[i].is_some() {
+            slot = i
+        }
+    }
+    if slot == CUSTOM {
+        slot = at.next_custom
+        at.next_custom = (slot + 1) % CUSTOM
+        let shader = at.device.shader(source)?
+        at.custom[slot] = Option.Some(at.device.compute_pipeline(&shader, entry)?)
+        at.custom_keys[slot] = key
+    }
+    match at.custom[slot] {
+        Option.Some(pipeline) => Result.Ok(f(&at.device, &at.queue, &pipeline)),
+        Option.None => Result.Err(GpuError { operation: String.from("slot"), message: String.from("empty") }),
+    }
+}
+
+/// Whether `Accelerator.Auto` would send work to the GPU that takes about these many microseconds on each side, with
+/// the transfers counted on the GPU's. Opening the device takes some 0.4 s, so that waits until the work seen so far
+/// would have gained as much.
+///
+/// ```
+/// assert(!images.prefers_gpu(cpu_micros: 50, gpu_micros: 2000))
+/// ```
+fn prefers_gpu(cpu_micros: u64, gpu_micros: u64): bool {
+    if arch == Arch.Wasm32 || UNUSABLE.load() || cpu_micros <= gpu_micros {
+        return false
+    }
+    if OPENED.load() {
+        return true
+    }
+    WAITED.fetch_add(cpu_micros - gpu_micros) + (cpu_micros - gpu_micros) >= OPEN_COST
+}
+
+priv fn give_up() {
+    UNUSABLE.store(true)
+}
+
+// The wgpu objects are safe to use from any thread, one at a time. A GPU wait can park the calling task, so the lock
+// yields instead of blocking a worker.
+priv fn lock() {
+    while LOCKED.swap(true) {
+        if arch != Arch.Wasm32 {
+            task.yield()
+        }
+    }
+}
+
+priv fn unlock() {
+    LOCKED.store(false)
+}
+
+priv const KERNELS: usize = 17
+priv const BUFFERS: usize = 6
+// Pipelines of `with_gpu_pipeline`; the oldest makes room.
+priv const CUSTOM: usize = 8
+
+// Lives in C memory for the rest of the process (or until `release_gpu`), like the provider library itself, and owns
+// nothing on the Carrot heap.
+priv struct Engine {
+    device: Device,
+    queue: Queue,
+    layout: PipelineLayout,
+    params: Buffer,
+    limit: u64,
+    pipelines: [Option<ComputePipeline>; KERNELS],
+    buffers: [Option<Buffer>; BUFFERS],
+    custom: [Option<ComputePipeline>; CUSTOM],
+    custom_keys: [u64; CUSTOM],
+    next_custom: usize,
+}
+
+c {
+    priv fn calloc(count: usize, size: usize): CPtr<u8>
+    priv fn free(pointer: CPtr<u8>)
+}
+
+priv fn engine(): Result<CPtr<Engine>, GpuError> {
+    if arch != Arch.Wasm32 {
+        native_engine()
+    } else {
+        Result.Err(GpuError { operation: String.from("open"), message: String.from("needs a native target") })
+    }
+}
+
+priv fn native_engine(): Result<CPtr<Engine>, GpuError> {
+    unsafe {
+        if ENGINE != 0 {
+            return Result.Ok(ENGINE as CPtr<Engine>)
+        }
+        let instance = Instance.new(validation: false)?
+        let adapter = instance.request_adapter()?
+        if adapter.info().software {
+            return Result.Err(
+                GpuError { operation: String.from("open"), message: String.from("the only adapter is a software one") },
+            )
+        }
+        let device = adapter.request_device(Features.none(), adapter.limits().max_buffer_size)?
+        let queue = device.queue()?
+        let slots = [
+            Binding.new(0, BindingType.Uniform, ShaderStage.Compute),
+            Binding.new(1, BindingType.ReadOnlyStorage, ShaderStage.Compute),
+            Binding.new(2, BindingType.Storage, ShaderStage.Compute),
+            Binding.new(3, BindingType.ReadOnlyStorage, ShaderStage.Compute),
+        ]
+        let groups = [device.bind_group_layout(slots[0..4])?]
+        let layout = device.pipeline_layout(groups[0..1])?
+        let params = device.buffer(128, BufferUsage.uniform())?
+        let limits = device.limits()
+        let limit = if limits.max_buffer_size < limits.max_storage_buffer_binding_size {
+            limits.max_buffer_size
+        } else {
+            limits.max_storage_buffer_binding_size
+        }
+        let pipelines: [Option<ComputePipeline>; KERNELS] = [
+            Option.None,
+            Option.None,
+            Option.None,
+            Option.None,
+            Option.None,
+            Option.None,
+            Option.None,
+            Option.None,
+            Option.None,
+            Option.None,
+            Option.None,
+            Option.None,
+            Option.None,
+            Option.None,
+            Option.None,
+            Option.None,
+            Option.None,
+        ]
+        let buffers: [Option<Buffer>; BUFFERS] = [
+            Option.None,
+            Option.None,
+            Option.None,
+            Option.None,
+            Option.None,
+            Option.None,
+        ]
+        let custom: [Option<ComputePipeline>; CUSTOM] = [
+            Option.None,
+            Option.None,
+            Option.None,
+            Option.None,
+            Option.None,
+            Option.None,
+            Option.None,
+            Option.None,
+        ]
+        let at = calloc(1, Engine.size()) as CPtr<Engine>
+        __write(
+            at,
+            Engine {
+                device,
+                queue,
+                layout,
+                params,
+                limit,
+                pipelines,
+                buffers,
+                custom,
+                custom_keys: [0; CUSTOM],
+                next_custom: 0,
+            },
+        )
+        ENGINE = at as usize
+        OPENED.store(true)
+        Result.Ok(at)
+    }
+}
+
+priv fn close() {
+    if arch != Arch.Wasm32 {
+        native_close()
+    }
+}
+
+priv fn native_close() {
+    unsafe {
+        if ENGINE == 0 {
+            return
+        }
+        let at = ENGINE as CPtr<Engine>
+        ENGINE = 0
+        OPENED.store(false)
+        drop(__read(at))
+        free(at as CPtr<u8>)
+    }
+}

@@ -1,0 +1,350 @@
+//! Conversion of the size and the format of pictures, and of the form of audio.
+
+priv use errors.VideoError
+priv use frame.Frame
+priv use library
+priv use memory.{allocated, at, check}
+priv use raw
+priv use values.{AudioSpec, MediaKind, PixelFormat, Rational, size}
+
+/// How the pixels of a picture of another size are made.
+///
+/// ```
+/// use video.ScaleQuality
+/// assert(ScaleQuality.Lanczos != ScaleQuality.Nearest)
+/// ```
+enum ScaleQuality : Copy, Clone, Eq, Debug {
+    /// The nearest pixel: the fastest, and right for pixel art.
+    Nearest,
+    /// Fast and soft.
+    Bilinear,
+    /// The usual choice.
+    Bicubic,
+    /// The average of the pixels, for much smaller pictures.
+    Area,
+    /// The sharpest and slowest.
+    Lanczos,
+}
+
+/// Changes the size and the pixel format of pictures, on all the processors. One converts pictures of any size and
+/// format to one size and format, and is quickest while those it gets stay the same.
+///
+/// ```
+/// use video.{Frame, PixelFormat, ScaleQuality, Scaler, is_available}
+/// if is_available() {
+///     let mut small = Scaler.new(320, 180, PixelFormat.rgba(), ScaleQuality.Bicubic).unwrap()
+///     let frame = Frame.video(1920, 1080, PixelFormat.yuv420p()).unwrap()
+///     assert_eq(small.scale(&frame).unwrap().width(), 320)
+/// }
+/// ```
+struct Scaler {
+    priv raw: CPtr<raw.SwsContext>,
+    priv width: u32,
+    priv height: u32,
+    priv format: PixelFormat,
+}
+
+unsafe Scaler : Send {}
+
+Scaler : Drop {
+    fn drop(&mut self) {
+        unsafe { raw.sws_free_context(at(&mut self.raw)) }
+    }
+}
+
+Scaler {
+    /// A converter to a size and a format.
+    ///
+    /// ```
+    /// use video.{PixelFormat, ScaleQuality, Scaler, is_available}
+    /// if is_available() {
+    ///     assert(Scaler.new(0, 10, PixelFormat.rgba(), ScaleQuality.Area).is_err())
+    /// }
+    /// ```
+    fn new(width: u32, height: u32, format: PixelFormat, quality: ScaleQuality): Result<Scaler, VideoError> {
+        library.load()?
+        if unsafe { raw.sws_isSupportedOutput(format.id) } == 0 {
+            return errors.unsupported("conversion to {format}")
+        }
+        Scaler.unchecked(width, height, format, quality)
+    }
+
+    // A scaler to a format that FFmpeg may not convert to, such as one with a palette, for pictures that have it.
+    priv fn unchecked(
+        width: u32,
+        height: u32,
+        format: PixelFormat,
+        quality: ScaleQuality,
+    ): Result<Scaler, VideoError> {
+        library.load()?
+        let _ = size(width, height)?
+        unsafe {
+            let context = allocated(raw.sws_alloc_context(), "allocate a scaler")?
+            let scaler = Scaler { raw: context, width, height, format }
+            (*context).flags = (
+                match quality {
+                    ScaleQuality.Nearest => raw.SWS_POINT,
+                    ScaleQuality.Bilinear => raw.SWS_BILINEAR,
+                    ScaleQuality.Bicubic => raw.SWS_BICUBIC,
+                    ScaleQuality.Area => raw.SWS_AREA,
+                    ScaleQuality.Lanczos => raw.SWS_LANCZOS,
+                } |
+                    raw.SWS_ACCURATE_RND |
+                    raw.SWS_FULL_CHR_H_INT
+            ) as u32
+            (*context).threads = 0
+            Result.Ok(scaler)
+        }
+    }
+
+    /// The picture in the size and the format of the scaler, with the same times. It is a clone if it has them
+    /// already. A frame in the memory of a graphics card is copied from there first.
+    ///
+    /// ```
+    /// use video.{Frame, PixelFormat, ScaleQuality, Scaler, is_available}
+    /// if is_available() {
+    ///     let mut scaler = Scaler.new(8, 8, PixelFormat.gray8(), ScaleQuality.Area).unwrap()
+    ///     let mut frame = Frame.video(16, 16, PixelFormat.rgba()).unwrap()
+    ///     frame.set_pts(7)
+    ///     assert_eq(scaler.scale(&frame).unwrap().pts(), Option.Some(7))
+    /// }
+    /// ```
+    fn scale(&mut self, frame: &Frame): Result<Frame, VideoError> {
+        if frame.kind() != MediaKind.Video {
+            return errors.invalid("a scaler takes pictures, not {frame:?}")
+        }
+        if frame.pixel_format().is_hardware() {
+            return self.scale(&frame.download()?)
+        }
+        if frame.width() == self.width && frame.height() == self.height && frame.pixel_format() == self.format {
+            return Result.Ok((*frame).clone())
+        }
+        let out = Frame.video(self.width, self.height, self.format)?
+        unsafe {
+            let _ = check(raw.av_frame_copy_props(out.raw, frame.raw), "copy the properties of a frame")?
+            // The numbers of RGB always cover the whole range, and FFmpeg takes the matrix from the frame.
+            if self.format.flags() & raw.AV_PIX_FMT_FLAG_RGB as u64 != 0 {
+                (*out.raw).color_range = raw.AVCOL_RANGE_JPEG
+                (*out.raw).colorspace = raw.AVCOL_SPC_RGB
+            } else if frame.pixel_format().flags() & raw.AV_PIX_FMT_FLAG_RGB as u64 != 0 {
+                // High-definition video has the matrix of BT.709, and older sizes that of BT.601.
+                (*out.raw).color_range = raw.AVCOL_RANGE_MPEG
+                (*out.raw).colorspace = if self.height >= 720 { raw.AVCOL_SPC_BT709 } else { raw.AVCOL_SPC_SMPTE170M }
+            }
+            let _ = check(raw.sws_scale_frame(self.raw, out.raw, frame.raw), "convert a picture")?
+            // The pixels change their shape when the picture does.
+            if (*frame.raw).sample_aspect_ratio.num != 0 {
+                let (num, den) = (
+                    (*frame.raw).sample_aspect_ratio.num as i64 * frame.width() as i64 * self.height as i64,
+                    (*frame.raw).sample_aspect_ratio.den as i64 * frame.height() as i64 * self.width as i64,
+                )
+                let _ = raw.av_reduce(
+                    at(&mut (*out.raw).sample_aspect_ratio.num),
+                    at(&mut (*out.raw).sample_aspect_ratio.den),
+                    num,
+                    den,
+                    65535,
+                )
+            }
+        }
+        Result.Ok(out)
+    }
+}
+
+/// Changes the rate, the channels, and the sample format of audio.
+///
+/// ```
+/// use video.{AudioSpec, ChannelLayout, Frame, Resampler, SampleFormat, is_available}
+/// if is_available() {
+///     let mut to_cd = Resampler.new(&AudioSpec.new(44100, 2, SampleFormat.S16).unwrap()).unwrap()
+///     let one_second: List<f32> = (0..48000).map(|_| 0.0 as f32).collect()
+///     let frame = Frame.from_f32(one_second.as_slice(), 48000, &ChannelLayout.mono()).unwrap()
+///     let mut samples: usize = 0
+///     if let Option.Some(out) = to_cd.convert(&frame).unwrap() {
+///         samples += out.samples()
+///     }
+///     if let Option.Some(rest) = to_cd.finish().unwrap() {
+///         samples += rest.samples()
+///     }
+///     assert_eq(samples, 44100)
+/// }
+/// ```
+struct Resampler {
+    priv raw: CPtr<raw.SwrContext>,
+    priv from: Option<AudioSpec>,
+    priv to: AudioSpec,
+    // The time of the next output sample, in samples.
+    priv next: i64,
+}
+
+unsafe Resampler : Send {}
+
+Resampler : Drop {
+    fn drop(&mut self) {
+        unsafe { raw.swr_free(at(&mut self.raw)) }
+    }
+}
+
+Resampler {
+    /// A converter to a form. The form it converts from is that of the frames it gets.
+    ///
+    /// ```
+    /// use video.{AudioSpec, Resampler, SampleFormat, is_available}
+    /// if is_available() {
+    ///     assert(Resampler.new(&AudioSpec.new(48000, 2, SampleFormat.F32).unwrap()).is_ok())
+    /// }
+    /// ```
+    fn new(to: &AudioSpec): Result<Resampler, VideoError> {
+        library.load()?
+        unsafe {
+            let context = allocated(raw.swr_alloc(), "allocate a resampler")?
+            Result.Ok(Resampler { raw: context, from: Option.None, to: (*to).clone(), next: raw.AV_NOPTS_VALUE })
+        }
+    }
+
+    /// The audio in the other form, whose times count samples. The filter keeps back the last few samples until more
+    /// follow, so there may be none yet. A frame of another form than those before ends what came before it.
+    ///
+    /// ```
+    /// use video.{AudioSpec, ChannelLayout, Frame, Resampler, SampleFormat, is_available}
+    /// if is_available() {
+    ///     let mut stereo = Resampler.new(&AudioSpec.new(8000, 2, SampleFormat.F32).unwrap()).unwrap()
+    ///     let frame = Frame.from_f32([0.5 as f32, 0.5][0..2], 8000, &ChannelLayout.mono()).unwrap()
+    ///     assert_eq(stereo.convert(&frame).unwrap().unwrap().channels(), 2)
+    /// }
+    /// ```
+    fn convert(&mut self, frame: &Frame): Result<Option<Frame>, VideoError> {
+        let spec = match frame.audio_spec() {
+            Option.Some(spec) => spec,
+            Option.None => return errors.invalid("a resampler takes audio, not {frame:?}"),
+        }
+        let mut before = Option<Frame>.None
+        let same = match self.from {
+            Option.Some(from) => from == spec,
+            Option.None => false,
+        }
+        if !same {
+            before = self.finish()?
+            self.set_up(&spec)?
+        }
+        if self.next == raw.AV_NOPTS_VALUE {
+            let unit = Rational.new(1, self.to.rate as i32)
+            self.next = match frame.pts() {
+                Option.Some(pts) => {
+                    if frame.time_base().num == 0 {
+                        unit.rescale(pts, Rational.new(1, spec.rate as i32))
+                    } else {
+                        unit.rescale(pts, frame.time_base())
+                    }
+                }
+                Option.None => 0,
+            }
+        }
+        let after = self.run(frame.samples() as i32, unsafe { (*frame.raw).extended_data })?
+        match (before, after) {
+            (Option.Some(first), Option.Some(second)) => Result.Ok(Option.Some(join(&first, &second)?)),
+            (Option.Some(first), Option.None) => Result.Ok(Option.Some(first)),
+            (Option.None, second) => Result.Ok(second),
+        }
+    }
+
+    /// The samples that the filter kept back. The resampler can be used again afterwards.
+    ///
+    /// ```
+    /// use video.{AudioSpec, Resampler, SampleFormat, is_available}
+    /// if is_available() {
+    ///     let mut unused = Resampler.new(&AudioSpec.new(8000, 1, SampleFormat.F32).unwrap()).unwrap()
+    ///     assert(unused.finish().unwrap().is_none())
+    /// }
+    /// ```
+    fn finish(&mut self): Result<Option<Frame>, VideoError> {
+        if self.from.is_none() {
+            return Result.Ok(Option.None)
+        }
+        let rest = self.run(0, unsafe { CPtr.null() })?
+        self.from = Option.None
+        Result.Ok(rest)
+    }
+
+    priv fn set_up(&mut self, from: &AudioSpec): Result<(), VideoError> {
+        unsafe {
+            let mut input = values.no_layout()
+            let mut output = values.no_layout()
+            from.layout.write(at(&mut input))?
+            self.to.layout.write(at(&mut output))?
+            let mut code = raw.swr_alloc_set_opts2(
+                at(&mut self.raw),
+                at(&mut output),
+                self.to.format.to_raw(),
+                self.to.rate as i32,
+                at(&mut input),
+                from.format.to_raw(),
+                from.rate as i32,
+                0,
+                CPtr.null(),
+            )
+            if code >= 0 {
+                code = raw.swr_init(self.raw)
+            }
+            raw.av_channel_layout_uninit(at(&mut input))
+            raw.av_channel_layout_uninit(at(&mut output))
+            let _ = check(code, "set up a resampler")?
+        }
+        self.from = Option.Some((*from).clone())
+        Result.Ok(())
+    }
+
+    priv fn run(&mut self, count: i32, data: CPtr<CPtr<u8>>): Result<Option<Frame>, VideoError> {
+        unsafe {
+            let room = check(raw.swr_get_out_samples(self.raw, count), "resample audio")?
+            if room == 0 {
+                return Result.Ok(Option.None)
+            }
+            let mut out = Frame.audio(room as usize, &self.to)?
+            let made = check(
+                raw.swr_convert(self.raw, (*out.raw).extended_data, room, data, count),
+                "resample audio",
+            )?
+            if made == 0 {
+                return Result.Ok(Option.None)
+            }
+            (*out.raw).nb_samples = made
+            out.set_pts(self.next)
+            out.set_time_base(Rational.new(1, self.to.rate as i32))
+            self.next += made as i64
+            Result.Ok(Option.Some(out))
+        }
+    }
+}
+
+// Two frames of the same form as one.
+priv fn join(first: &Frame, second: &Frame): Result<Frame, VideoError> {
+    let spec = match first.audio_spec() {
+        Option.Some(spec) => spec,
+        Option.None => return errors.invalid("joining pictures"),
+    }
+    let mut out = Frame.audio(first.samples() + second.samples(), &spec)?
+    unsafe {
+        let mut offset: i32 = 0
+        for part in [first, second] {
+            let _ = check(
+                raw.av_samples_copy(
+                    (*out.raw).extended_data,
+                    (*part.raw).extended_data,
+                    offset,
+                    0,
+                    (*part.raw).nb_samples,
+                    spec.layout.channels() as i32,
+                    spec.format.to_raw(),
+                ),
+                "join audio",
+            )?
+            offset += (*part.raw).nb_samples
+        }
+        if let Option.Some(pts) = first.pts() {
+            out.set_pts(pts)
+        }
+        out.set_time_base(first.time_base())
+    }
+    Result.Ok(out)
+}

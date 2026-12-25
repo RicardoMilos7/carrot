@@ -12,4 +12,6 @@ error enum ImageError : Clone, Eq, Debug {
     InvalidParameter(String) "invalid parameter: {0}",
     /// Reading or writing an image file failed.
     Io(String) "image I/O error: {0}",
+    /// The GPU was required (`Accelerator.Gpu`) and is unavailable, too small for the image, or failed.
+    Accelerator(String) "GPU image processing: {0}",
 }
