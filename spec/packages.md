@@ -496,7 +496,8 @@ libs = ["libssl", "libcrypto"]
 
 `[link]` has one key, `libs`, an array of strings; any other key is an error that names it and its line. A name is a
 library as `--link-lib` takes it: `ssl` becomes `-lssl` on Unix and `ssl.lib` with MSVC, and a value with a path
-separator or a library or object file extension names that file as it is. A name that is empty, starts with `-`, or
+separator or a library or object file extension names that file as it is, a relative path from the directory the build
+runs in. On macOS and iOS, `AppKit.framework` links that system framework (`-framework AppKit`). A name that is empty, starts with `-`, or
 contains a space is an error (`write ssl, not -lssl or a command line`). `[target.<platform>.link]` takes the plain
 platform names of PKG27 (a bad platform is an error with its line) and applies on the platform the compiler builds for.
 The tables are **additive**: a package's libraries on a platform are `[link]`'s followed by the matching target tables',
@@ -509,7 +510,8 @@ without duplicates, into the list `--link-lib` makes, after the command line's a
 links them in `carrot build`, `run`, `test` (its doc tests and `--mutate`'s mutants included), `bench`, and `fuzz`. They are part of the build's cache fingerprint, so
 changing a list relinks. `carrot check` and the other commands that do not link ignore the table. A package with no
 `[link]` table is unchanged. A missing library is the linker's error, which names it. Tests: the loader's unit tests
-(`link_tables_select_libraries_by_host`), `carrot_test_driver check_link` (a dependency's libraries reach the link and fail it by
+(`link_tables_select_libraries_by_host`), the driver's unit tests
+(`a_link_lib_that_names_a_framework_is_one_on_apple_targets`), `carrot_test_driver check_link` (a dependency's libraries reach the link and fail it by
 name, a table for another platform does not, and the manifest errors), `tests/s3_tls/link` (the `tls` package builds and
 runs against the system OpenSSL with no `--link-lib`).
 

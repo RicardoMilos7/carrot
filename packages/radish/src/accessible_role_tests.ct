@@ -1,0 +1,187 @@
+//! Roles, states and descriptions an application gives its own controls, and
+//! the containers a platform's tree leaves out (issue #2101).
+priv use platform_access.{AccessAction, AccessNode, Role, access_action, accessibility, platform_accessibility}
+priv use render_canvas.{Widget, WidgetInfo, WidgetState, custom}
+priv use render_list.DisplayList
+priv use retained.Tree
+priv use tree.{Element, Kind, Limits, Rect, Semantic, button, checkbox, column, column_of, row, scroll, stack, text}
+priv use widgets.dialog
+
+priv fn scene(view: Element<i32>): Tree<i32> {
+    let mut tree = Tree<i32>.new(300.0, 200.0)
+    tree.rebuild(view)
+    tree
+}
+
+priv fn first(tree: &Tree<i32>): AccessNode {
+    accessibility(tree).nodes[0].clone()
+}
+
+test "a painted container takes a control's role and state and stays pressable" {
+    let mut tree = scene(
+        column([
+            row([text<i32>("Wi-Fi")])
+                .key("switch")
+                .named("Wi-Fi")
+                .on_press(4)
+                .role(
+                    Role.Switch,
+                    checked: Option.Some(true),
+                ),
+            stack([text<i32>("Files")]).key("tab").named("Files").role(Role.Tab, selected: Option.Some(false)),
+        ]),
+    )
+    let snap = accessibility(&tree)
+    let wifi = snap.get(tree.nodes[tree.find_key("switch").unwrap()].id).unwrap()
+    assert_eq((wifi.role, wifi.checked, wifi.selected), (Role.Switch, Option.Some(true), Option.None))?
+    assert(wifi.can_activate)?
+    let tab = snap.get(tree.nodes[tree.find_key("tab").unwrap()].id).unwrap()
+    assert_eq((tab.role, tab.checked, tab.selected), (Role.Tab, Option.None, Option.Some(false)))?
+    let id = wifi.id
+    assert_eq(access_action(&mut tree, id, AccessAction.Activate), Option.Some(4))?
+}
+
+test "every container kind takes a container role" {
+    for role in [Role.Dialog, Role.TabList, Role.Status, Role.Menu] {
+        let views = [row([text<i32>("a")]), stack([text<i32>("a")]), column([text<i32>("a")])]
+        for view in views.into_iter() {
+            let tree = scene(view.role(role))
+            assert_eq(first(&tree).role, role)?
+        }
+    }
+}
+
+test "a role keeps the element's own state unless one is given" {
+    let kept = scene(checkbox("Sync", true).on_press(1).role(Role.Switch))
+    let node = first(&kept)
+    assert_eq((node.role, node.checked), (Role.Switch, Option.Some(true)))?
+    let given = scene(checkbox("Sync", true).on_press(1).role(Role.Switch, checked: Option.Some(false)))
+    assert_eq(first(&given).checked, Option.Some(false))?
+}
+
+test "a role never reveals a password field" {
+    let mut field = Element<i32>.new(Kind.Input, "hunter2").named("Password")
+    field.secret = true
+    let tree = scene(field.role(Role.TextInput, checked: Option.Some(true)))
+    let node = first(&tree)
+    assert_eq((node.role, node.value.as_str(), node.checked), (Role.PasswordInput, "", Option.None))?
+}
+
+test "a spin button role alone does not promise stepping" {
+    let mut view = row([text<i32>("3")]).role(Role.SpinButton)
+    view.focusable = true
+    let tree = scene(view)
+    let node = first(&tree)
+    assert(node.role == Role.SpinButton && !node.can_adjust && !node.can_set_number)?
+}
+
+priv struct Dial {}
+
+Dial : Widget<i32> {
+    fn measure(&self, _limits: Limits): (f64, f64) {
+        (40.0, 40.0)
+    }
+    fn layout(&self, available: Rect): Rect {
+        available
+    }
+    fn paint(&self, _frame: &mut DisplayList, _area: Rect, _state: WidgetState) {}
+    fn accessibility(&self): WidgetInfo {
+        let mut info = WidgetInfo.new("Dial").numeric_range(3.0, 0.0, 10.0, 1.0)
+        info.role = Role.Slider
+        info.checked = Option.Some(true)
+        info
+    }
+}
+
+test "a custom widget keeps its range when it takes another role" {
+    let tree = scene(
+        custom<Dial, i32>(Dial {}, Limits.new(0.0, 0.0, 40.0, 40.0)).role(
+            Role.Progress,
+            checked: Option.Some(false),
+            selected: Option.Some(true),
+        ),
+    )
+    let node = first(&tree)
+    assert_eq((node.role, node.number, node.maximum), (Role.Progress, Option.Some(3.0), Option.Some(10.0)))?
+    assert_eq((node.checked, node.selected), (Option.Some(false), Option.Some(true)))?
+}
+
+test "a description is announced without a tooltip" {
+    let tree = scene(column([
+            button("Delete").on_press(1).described("Removes the file for good"),
+            button("Copy").on_press(2).tooltip("Ctrl+C").described("Copies the path"),
+            button("Move").on_press(3).tooltip("Ctrl+M"),
+        ]))
+    let snap = accessibility(&tree)
+    assert_eq(snap.nodes[1].description.as_str(), "Removes the file for good")?
+    assert(tree.nodes[1].element.hint.is_empty())?
+    assert_eq(snap.nodes[2].description.as_str(), "Copies the path")?
+    assert_eq(tree.nodes[2].element.hint.as_str(), "Ctrl+C")?
+    assert_eq(snap.nodes[3].description.as_str(), "Ctrl+M")?
+}
+
+test "a field announces its problem before its description" {
+    let tree = scene(
+        Element<i32>.new(Kind.Input).named("Port").described("1 to 65535").validation_error("Not a number"),
+    )
+    assert_eq(first(&tree).description.as_str(), "Not a number\n1 to 65535")?
+}
+
+test "mapping messages keeps a role and a description" {
+    let inner = row([text<i32>("Wi-Fi")]).role(Role.Switch, checked: Option.Some(false)).described("Wireless")
+    let tree = scene(inner.map(|n: i32| n + 1))
+    let node = first(&tree)
+    assert_eq((node.role, node.description.as_str()), (Role.Switch, "Wireless"))?
+}
+
+test "a platform tree leaves out containers that only arrange" {
+    let tree = scene(column([
+            row([stack([button("Save").on_press(1).key("save")])]),
+            row([text<i32>("Ready")]).key("bar").role(Role.Status),
+            row([text<i32>("Named")]).key("named").named("Toolbar"),
+            row([text<i32>("Group")]).key("group").role(Role.Group),
+            row([text<i32>("Told")]).key("told").described("Told"),
+            row([text<i32>("Live")]).key("live").live_region(),
+            scroll(column([text<i32>("Scrolled")])).key("scroll"),
+        ]))
+    let full = accessibility(&tree)
+    let (kept, _) = platform_accessibility(&tree)
+    // The root, two containers around Save, and the column in the scroll view.
+    assert_eq(full.nodes.len() - kept.nodes.len(), 4)?
+    for name in ["bar", "named", "group", "told", "live", "scroll"] {
+        let id = tree.nodes[tree.find_key(name).unwrap()].id
+        assert_eq((name, kept.get(id).is_some()), (name, true))?
+    }
+    for i in 0..kept.nodes.len() {
+        let node = &kept.nodes[i]
+        assert(node.parent <= i)?
+        assert_eq(kept.get(node.id).unwrap().name.as_str(), node.name.as_str())?
+    }
+    // Without a container above it a node belongs to the window; a child of a
+    // container that stays remains with it.
+    assert_eq((kept.nodes[0].name.as_str(), kept.nodes[0].parent), ("Save", 0))?
+    assert_eq((kept.nodes[1].role, kept.nodes[1].parent), (Role.Status, 1))?
+    assert_eq((kept.nodes[2].name.as_str(), kept.nodes[2].parent), ("Ready", 1))?
+}
+
+test "a view that only arranges leaves a platform tree empty" {
+    let (kept, _) = platform_accessibility(&scene(column([row([stack([column_of(List<Element<i32>>.new())])])])))
+    assert(kept.nodes.is_empty())?
+}
+
+test "a platform tree starts at the open dialog and skips hidden content" {
+    let tree = scene(stack([
+            column([button("Behind").on_press(1)]),
+            dialog("Confirm", column([button("Yes").on_press(2)]), 0),
+        ]))
+    let (kept, _) = platform_accessibility(&tree)
+    // The dialog, its title and the button; not the columns that arrange them.
+    assert_eq(kept.nodes.len(), 3)?
+    assert_eq((kept.nodes[0].role, kept.nodes[2].name.as_str(), kept.nodes[2].parent), (Role.Dialog, "Yes", 0))?
+}
+
+test "a plain semantic hint still replaces a role" {
+    let tree = scene(text<i32>("Row").role(Role.Button).semantic(Semantic.ListItem(true)))
+    let node = first(&tree)
+    assert_eq((node.role, node.selected), (Role.ListItem, Option.Some(true)))?
+}

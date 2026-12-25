@@ -25,7 +25,7 @@ priv use app.{App, Program}
 priv use driver.Driver
 priv use events.{Input, Key, Modifiers, PointerButton}
 priv use javascript.{request_browser_bytes, request_browser_text}
-priv use platform_access.{AccessAction, AccessNode, Role, access_action}
+priv use platform_access.{AccessAction, AccessNode, Role, access_action, platform_accessibility}
 priv use render.Renderer
 priv use render_style.Theme
 
@@ -276,6 +276,7 @@ priv fn aria_role(role: Role): str {
         Role.SpinButton => "spinbutton",
         Role.MenuItemCheckbox => "menuitemcheckbox",
         Role.MenuItemRadio => "menuitemradio",
+        Role.Status => "status",
     }
 }
 
@@ -392,7 +393,7 @@ where
     M: Clone,
 {
     priv fn sync_accessibility(&self) {
-        let view = self.driver.semantics()
+        let (view, _) = platform_accessibility(&self.driver.program.tree)
         let mut nodes = List<BrowserAccessNode>.new()
         let mut editing = false
         for i in 0..view.nodes.len() {

@@ -135,9 +135,13 @@ one human line, whatever `--format` says.
 
 **BN11. Baselines.** `--save-baseline <name>` writes the statistics of every measured bench to
 `<package>/target/carrot/bench/<name>.json`, a version 1 JSON object keyed by each bench's package-local path
-(`<module>.<name>`), so a comparison does not depend on which packages a run selected. The file records the
-iteration count, the sample totals, and the computed statistics. `--baseline <name>` loads that file and compares
-each measured bench with its entry:
+(`<module>.<name>`), so a comparison does not depend on which packages a run selected. A bench of a target under
+`benches/` is keyed `<package>::benches::<target>::<path>` instead, the same whether the run measured the whole
+package or that one target with `--bench <target>`, so two targets may hold benches of the same name. The file is in
+the target directory of the package that declares the target, and in the workspace root's for a member. The file
+records the iteration count, the sample totals, and the computed statistics. Saving replaces the file, except that a
+`--bench` run replaces only its own target's entries and keeps the others. `--baseline <name>` loads that file and
+compares each measured bench with its entry:
 
 - A change is **beyond noise** when the medians differ by more than `3 · max(mad_baseline, mad_new)`. When both
   deviations are zero — every sample identical — any difference counts, which is what a stable machine should

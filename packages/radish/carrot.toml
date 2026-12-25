@@ -7,4 +7,5 @@ edition = "2027"
 libs = ["dl", "pthread"]
 
 [target.windows.link]
-libs = ["user32", "shell32"]
+# The last two are for an AccessKit linked with `link_accesskit`; a program without it imports nothing from them.
+libs = ["user32", "shell32", "synchronization", "ntdll"]

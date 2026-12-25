@@ -338,6 +338,54 @@ ancestor. `Input.local_to(bounds)` is also available for custom hosts that alrea
 have window-space bounds. Paint still uses the full local allocation; a widget's
 `layout` can choose a smaller region inside it.
 
+## Give an element a role and a state
+
+Radish's own controls already tell assistive technology what they are. When you
+build a control out of other elements, say what it is with `role`. Pass
+`checked` or `selected` when the control has that state:
+
+```carrot
+use radish.{Element, Role, Tree, accessibility, button, column, row, text}
+
+fn settings(wifi: bool): Element<i32> {
+    column([
+        button("Wi-Fi")
+            .on_press(1)
+            .role(Role.Switch, checked: Option.Some(wifi))
+            .described("Turns the radio on"),
+        row([text<i32>("Connected").live_region()]).named("Network").role(Role.Status),
+    ])
+}
+
+fn main() {
+    let mut tree = Tree<i32>.new(320.0, 200.0)
+    tree.rebuild(settings(true))
+    let view = accessibility(&tree)
+    let mut found = 0
+    for node in view.nodes.iter() {
+        if node.role == Role.Switch {
+            assert_eq(node.checked, Option.Some(true))
+            assert_eq(node.description.as_str(), "Turns the radio on")
+            found += 1
+        }
+        if node.role == Role.Status {
+            found += 1
+        }
+    }
+    assert_eq(found, 2)
+}
+```
+
+`role` works on containers too. Use `Role.Status` for a status bar or a save
+message, and add `live_region()` to the text inside that should be announced
+when it changes. `described` adds an explanation that isn't shown on
+screen; `tooltip` shows one.
+
+You don't need to hide layout from a screen reader. A row, column or stack with
+no name, role or action is left out of the tree the platform receives, and its
+children take its place. `accessibility(&tree)` still lists every node, so your
+tests can find them.
+
 ## Give a custom widget real accessibility semantics
 
 `WidgetInfo.new` starts with a passive `Role.Group`. Set a descriptive name,

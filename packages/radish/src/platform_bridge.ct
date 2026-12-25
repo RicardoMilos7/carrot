@@ -1,12 +1,16 @@
 //! AccessKit C adapters for UI Automation, NSAccessibility and AT-SPI.
 priv use std.cstring.CString
+priv use std.target.{Os, os}
 
+priv use linked_access.linked_accesskit_symbol
 priv use platform.Desktop
-priv use platform_access.{AccessNode, Role, accessibility_with_invalid_fields}
+priv use platform_access.{AccessNode, Role, platform_accessibility}
 priv use retained.Tree
+priv use tree.Kind
 
 c {
     priv fn carrot_ui_access_status(id: u32): i32
+    priv fn carrot_ui_access_link(find: c fn(CPtr<CChar>): CPtr<CVoid>)
     priv fn carrot_ui_access_provider_info(probe: i32, out: CPtr<u8>, capacity: usize): i32
     priv fn carrot_ui_access_begin(id: u32, count: usize, focus: u64): i32
     priv fn carrot_ui_access_node(
@@ -160,6 +164,44 @@ fn probe_accesskit_provider(): AccessProviderInfo {
     provider_info(true)
 }
 
+/// Use an AccessKit C that is linked into the program, so one executable works
+/// with screen readers and no library has to be shipped beside it.
+///
+/// Call it first in `main`, before a window opens. `MINOR` is the 0.x release
+/// of the library you link. It must be the one this Radish is written for,
+/// 24 (AccessKit C 0.24.0), because each release has its own ABI; after an
+/// upgrade of Radish that needs another library, the call stops compiling.
+///
+/// The call makes the program refer to AccessKit's functions, so the link needs
+/// the static library of the upstream release: name it in the application's
+/// `carrot.toml`, as in `[target.windows.link] libs = ["native/accesskit.lib"]`,
+/// or with `--link-lib`. A relative path starts at the directory the build runs
+/// in. A program without this call needs no library and still looks for the
+/// dynamic one. With it, `CARROT_ACCESSKIT_LIBRARY` is ignored. A provider that
+/// was already loaded is kept. On targets other than Windows, macOS and Linux
+/// the call does nothing.
+///
+/// ```no_run
+/// use radish.link_accesskit
+/// fn main() {
+///     link_accesskit<24>()
+///     // then radish.run(...)
+/// }
+/// ```
+// Generic so that the calling program compiles it, and with it the references
+// to AccessKit. In Radish's own archive they would break the link of every
+// program (spec/ctlib.md, CL14 and CL15).
+fn link_accesskit<const MINOR: usize>() {
+    const assert(MINOR == 24, "this Radish needs AccessKit C 0.24.0: link that release and call link_accesskit<24>()")
+    if os == Os.Windows || os == Os.MacOs || os == Os.Linux {
+        unsafe { carrot_ui_access_link(find_linked_symbol) }
+    }
+}
+
+priv c fn find_linked_symbol(name: CPtr<CChar>): CPtr<CVoid> {
+    unsafe { linked_accesskit_symbol(CStr.to_string(name).as_str()) }
+}
+
 /// Explain a Desktop adapter and its provider without another load attempt.
 ///
 /// ```
@@ -224,6 +266,7 @@ priv fn role_number(role: Role): i32 {
         Role.SpinButton => 33,
         Role.MenuItemCheckbox => 34,
         Role.MenuItemRadio => 35,
+        Role.Status => 36,
     }
 }
 
@@ -292,14 +335,16 @@ AccessProjection {
         }
     }
 
-    priv fn node(self, n: &AccessNode, parent: usize, scale: f64, invalid: bool): bool {
+    priv fn node(self, n: &AccessNode, parent: usize, scale: f64, invalid: bool, modal: bool): bool {
         let label = CString.from(n.name.as_str())
         let description = CString.from(n.description.as_str())
         let value = CString.from(n.value.as_str())
         let bounds = n.bounds
         let role = role_number(n.role)
-        // Bit 14 is the matching optional field state in native_bridge.ct.
-        let flags = properties(n) | (if invalid { 16384 } else { 0 })
+        // Bits 14 and 15 match the optional field state and the panel that only
+        // has a dialog's role in native_bridge.ct.
+        let not_modal = n.role == Role.Dialog && !modal
+        let flags = properties(n) | (if invalid { 16384 } else { 0 }) | (if not_modal { 32768 } else { 0 })
         let number = n.number.unwrap_or(0.0)
         let level = n.level.unwrap_or(0)
         unsafe {
@@ -379,7 +424,7 @@ AccessProjection {
 }
 
 priv fn project_accessibility<M>(target: AccessProjection, tree: &Tree<M>, scale: f64): bool {
-    let (snapshot, invalid_fields) = accessibility_with_invalid_fields(tree)
+    let (snapshot, invalid_fields) = platform_accessibility(tree)
     if !target.begin(snapshot.nodes.len(), snapshot.focus as u64) {
         return false
     }
@@ -387,12 +432,15 @@ priv fn project_accessibility<M>(target: AccessProjection, tree: &Tree<M>, scale
     let mut invalid_index: usize = 0
     while i < snapshot.nodes.len() {
         let n = &snapshot.nodes[i]
-        let parent: usize = if i == 0 { 0 } else { n.parent + 1 }
+        // Zero is the window, the parent of every node without another one.
+        let parent: usize = if n.parent == i { 0 } else { n.parent + 1 }
         let invalid = invalid_index < invalid_fields.len() && invalid_fields[invalid_index] == n.id
         if invalid {
             invalid_index += 1
         }
-        if !target.node(n, parent, scale, invalid) {
+        // Only a modal surface is a Kind.Dialog; it is then the root of the snapshot.
+        let modal = i == 0 && tree.nodes[tree.modal_index].element.kind == Kind.Dialog
+        if !target.node(n, parent, scale, invalid, modal) {
             target.abort()
             return false
         }
