@@ -1,1 +1,4 @@
-fn main() { println(env.args().len().to_string()) }
+fn main() {
+    let args = env.args()
+    println("{} {} {}", args.len(), args[1], args[2])
+}

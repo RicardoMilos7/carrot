@@ -48,6 +48,10 @@ allocator in place.
   target, and the checking allocator's header is a multiple of 16, so `Global` meets every request.
   `tests/m23_allocators/unit/src/wide_alignment.ct` checks the requested alignment through a recording allocator,
   and that `List`, `Map`, and `Heap` storage of `u128` is 16-aligned from `Global` and from an `Arena`.
+* A reserved `List<T>` requests `max(1, capacity * T.size())` bytes: all zero-sized elements together
+  occupy one backing byte, regardless of length or capacity. An unreserved list has no allocation.
+  Cloning, resizing and dropping (including through an owning iterator) use the same size and alignment.
+  Zero-sized elements still count toward length and retain their normal clone/drop behavior.
 * `allocate` returns a block of at least `size` bytes, aligned to `align`, for the caller to write. The contents
   are unspecified; nothing is zeroed.
 * `reallocate` returns a block of at least `new_size` bytes, copies `min(old_size, new_size)` bytes from `ptr`
@@ -167,7 +171,7 @@ as handed out. A new block comes from the C heap and is 16-aligned, so it never 
 
 `reallocate` allocates a fresh block and copies the smaller of the two sizes; the old memory stays part of its
 block. `deallocate` does nothing: arena memory is released in blocks, not individually. `reset` frees the
-current block and every full block, clears the list, and leaves the arena usable and empty. `Arena: Drop` calls
+current block and every full block with their original allocation sizes (including oversized requests), clears the list, and leaves the arena usable and empty. `Arena: Drop` calls
 `reset`, so dropping the last container that stores an arena frees everything the arena handed out.
 
 An arena is a first-class ordinary value, not a second-class type: it can be created, moved, stored in a

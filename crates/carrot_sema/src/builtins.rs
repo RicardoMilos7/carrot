@@ -306,8 +306,9 @@ pub(crate) fn builtin_sig(b: Builtin, globals: &Globals) -> Signature {
         | Builtin::SetCurrentDirBytes
         | Builtin::PipeWrite
         | Builtin::ProcessPipe
+        | Builtin::StdoutFlush
         | Builtin::ProcessFork => Ty::Int(IntTy::I32),
-        Builtin::ProcessWait => Ty::Int(IntTy::I64),
+        Builtin::StdoutWriteBytes | Builtin::StderrWriteBytes | Builtin::ProcessWait => Ty::Int(IntTy::I64),
         // `(pid: i32, process: usize, stdin: usize, stdout: usize, stderr: usize)`: the child's identity and the
         // pipe ends `std` wraps. `process` is the Windows process handle and 0 on Unix.
         Builtin::ProcessSpawn => globals.result_ty(
@@ -1138,7 +1139,7 @@ mod tests {
         let bytes = builtin_sig(Builtin::StderrWriteBytes, &globals);
         assert_eq!(bytes.params.len(), 1);
         assert_eq!(bytes.params[0].ty, Ty::Slice(Box::new(Ty::Int(IntTy::U8))));
-        assert_eq!(bytes.ret, Ty::Unit);
+        assert_eq!(bytes.ret, Ty::Int(IntTy::I64));
 
         assert_eq!(builtin("__stdin_read"), Some(Builtin::StdinRead));
         assert_eq!(builtin("__stdin_read_until"), Some(Builtin::StdinReadUntil));

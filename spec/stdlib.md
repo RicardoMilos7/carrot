@@ -168,8 +168,14 @@ Stdin  { fn is_terminal(self): bool }
   wrote. The other flush points are the ones in "Output" above.
 - `Stderr.write` is unbuffered: the bytes reach the operating system during the call, so they are already out when a
   later panic message is written. `Stderr.flush` does nothing and returns `Result.Ok(())`.
-- A write error is ignored, exactly as `print` ignores one, so a stream's `write` always takes all of `data` and
-  returns `Result.Ok(data.len())`.
+- Checked writes report `IoError.Write` with `<stdout>` or `<stderr>`, a portable kind (for example
+  `BrokenPipe`), and the native error code. A buffered stdout write can first report the error at
+  `flush`. A partial physical write leaves only the unwritten suffix in the stdout buffer for the next
+  flush; a handle that accepts a prefix returns the count, so retrying does not duplicate it.
+  The convenience functions `print`/`println`/`eprint`/`eprintln` remain best effort.
+- Windows console output is decoded from UTF-8 and written as UTF-16 using `WriteConsoleW`;
+  no code page is changed. Invalid UTF-8 is an error for a console. Redirected streams are
+  binary: bytes (including invalid UTF-8, NUL and LF) are not converted.
 - `Stdin.read` appends up to `max` bytes the runtime has buffered, reading one block from the operating system only
   when the buffer is empty, so it returns as soon as some input is available and never waits for `max` bytes;
   `Result.Ok(0)` is the end of the input. `read_exact`, `read_to_end`, and `read_until` keep reading. `read_line` returns one
@@ -2644,6 +2650,10 @@ fn env.args(): List<String>                 // program name first
 fn process.exit(code: i32): !               // ends the process immediately
 fn process.run(command: str): Result<i32, IoError>
 ```
+
+On Windows `env.args()` parses the original UTF-16 command line with `CommandLineToArgvW` and returns owned
+UTF-8 strings. Empty and quoted arguments retain their positions; an isolated surrogate becomes U+FFFD.
+The active console and ANSI code pages do not affect the result.
 
 `read_to_string` and `write_file` read and write raw bytes: there is no newline translation on Windows and no UTF-8
 normalization, so a string written and read back is byte-identical (`len` is the byte count). Their path is UTF-8 on every

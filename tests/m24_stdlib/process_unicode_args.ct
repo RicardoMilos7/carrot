@@ -1,0 +1,38 @@
+//@ run
+//@ keep-run: The process starts another copy of itself to check OS argument boundaries and encoding.
+//> unicode arguments round-tripped
+
+// Exercise both sides of CreateProcessW on Windows: no shell or current code page participates.
+// Repeated calls to env.args() own their returned strings independently (including long ones).
+use std.io.{read_to_string, write_file}
+use std.process.Command
+
+fn main() {
+    let args = env.args()
+    let path = "argument é日本🥕.txt"
+    if args.len() > 1 {
+        assert_eq(args.len(), 6)
+        assert(args[0].len() > 0)
+        assert_eq(args[1].as_str(), path)
+        assert_eq(read_to_string(args[1].as_str()).unwrap().as_str(), "round trip")
+        assert_eq(args[2].as_str(), "")
+        assert_eq(args[3].as_str(), "日本 \"x\"\\")
+        assert_eq(args[4].as_str(), "🥕")
+        assert_eq(args[5].as_str(), "é日".repeat(128).as_str())
+        let again = env.args()
+        assert_eq(again[1], args[1])
+        println("ok")
+        return
+    }
+    write_file(path, "round trip").unwrap()
+    let mut child = Command.new(env.current_exe().unwrap())
+    child.arg(path)
+    child.arg("")
+    child.arg("日本 \"x\"\\")
+    child.arg("🥕")
+    child.arg("é日".repeat(128))
+    let out = child.output().unwrap()
+    assert(out.status.success())
+    assert_eq(out.stdout.trim(), "ok")
+    println("unicode arguments round-tripped")
+}

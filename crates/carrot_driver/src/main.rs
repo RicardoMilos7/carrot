@@ -4057,7 +4057,7 @@ fn clang_link_args(
     if platform::windows() {
         // The math functions are in the C runtime on Windows; there is no `libm`.
         args.retain(|arg| arg != "-lm");
-        args.extend(["-lkernel32", "-lws2_32"].map(OsString::from));
+        args.extend(["-lkernel32", "-lws2_32", "-lshell32"].map(OsString::from));
         if let Some(exe) = &opts.windows_exe {
             args.push(exe.resources.clone().into());
             args.extend(windows_exe::linker_options(exe).into_iter().map(|option| format!("-Wl,{option}").into()));
@@ -4098,6 +4098,8 @@ fn msvc_link_args(objects: &[PathBuf], output: &Path, libs: &[String], llvm_libd
             // them for a bare object.
             "kernel32.lib",
             "ws2_32.lib",
+            // CommandLineToArgvW parses the original Unicode command line for env.args().
+            "shell32.lib",
         ]
         .map(OsString::from),
     );
@@ -4413,6 +4415,7 @@ mod tests {
         assert!(args.contains(&"libvcruntime.lib".to_string()));
         assert!(args.contains(&"kernel32.lib".to_string()));
         assert!(args.contains(&"ws2_32.lib".to_string()));
+        assert!(args.contains(&"shell32.lib".to_string()));
         assert!(args.contains(&"LLVM-C.lib".to_string()));
         assert!(!args.iter().any(|arg| arg.starts_with("/LIBPATH:")));
     }

@@ -138,9 +138,10 @@ than a hang, and `undefined` — the checks Carrot generates itself — still ru
   Windows status through after truncation (a non-zero status stays non-zero); the `//@ run-abort` tests assert an
   abnormal end on every platform rather than a particular status, because POSIX's SIGABRT status has no Windows
   equivalent.
-- **The terminal path of the output buffer is not exercised.** Standard output is block buffered, and line
-  buffered when fd 1 is a terminal. CI always redirects stdout to a pipe or a file, so the `_isatty(1)` decision
-  and the line-buffered path are untested everywhere.
+- **Console output is Unicode; redirection is byte-exact.** The Windows standard-stream test writes to real
+  console screen buffers under code page 437 and reads back UTF-16 characters. Separate file and pipe checks
+  preserve all bytes, including NUL and LF. Standard output is line buffered on a terminal and otherwise
+  block buffered; these tests check contents and errors, not interactive flush latency.
 - **MinGW and clang-cl are untested in CI.** The driver recognizes an MSVC-style driver by its name (`cl` or `cl.exe`)
   and passes MSVC arguments; another Windows toolchain is neither supported nor tested.
 - **Binary mode is implemented and checked.** The runtime switches fds 0-2 with `_setmode` and opens files with

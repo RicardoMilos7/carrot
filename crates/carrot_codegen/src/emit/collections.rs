@@ -67,9 +67,17 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         Ok(())
     }
 
-    /// The byte size of one element, at least one so that growing always allocates.
-    pub(super) fn elem_size(&self, elem: &Ty) -> u64 {
-        self.llvm_ty(elem).map(|t| self.target_data.get_abi_size(&t)).unwrap_or(0).max(1)
+    /// Bytes requested for a list buffer with storage (zero capacity means no allocation). Match
+    /// `list_bytes(cap, T.size())` in std/src/list.ct: a zero-sized element takes no payload
+    /// bytes, but a reserved list owns one byte, independent of capacity. Never use that byte
+    /// as an element stride or include it in a payload copy.
+    pub(super) fn list_buffer_bytes(&self, elem: &Ty, cap: IntValue<'ctx>) -> GenResult<IntValue<'ctx>> {
+        let stride = self.layout_size(elem, false);
+        if stride == 0 {
+            Ok(self.usize_ty.const_int(1, false))
+        } else {
+            self.builder.build_int_mul(cap, self.usize_ty.const_int(stride, false), "list.bytes").map_err(llvm_err)
+        }
     }
 
     fn usize_zero(&self) -> IntValue<'ctx> {
@@ -133,12 +141,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         self.builder.build_conditional_branch(empty, end, alloc_bb).map_err(llvm_err)?;
 
         self.builder.position_at_end(alloc_bb);
-        let size = self.usize_ty.const_int(self.elem_size(&elem), false);
-        let bytes = if elem_ty.is_some() {
-            self.builder.build_int_mul(len, size, "to_list.bytes").map_err(llvm_err)?
-        } else {
-            self.usize_ty.const_int(1, false)
-        };
+        let bytes = self.list_buffer_bytes(&elem, len)?;
         let align = self.value_align(&elem);
         let mut seq = self.seq_load_at(slot, &alloc)?;
         let buf = self.alloc_in(&alloc, seq.alloc_addr, bytes, align, Some(span))?;
@@ -148,7 +151,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         self.seq_store(&seq)?;
 
         if self.is_copy(&elem) {
-            if elem_ty.is_some() {
+            if self.layout_size(&elem, false) != 0 {
                 self.builder.build_memcpy(buf, 1, ptr, 1, bytes).map_err(llvm_err)?;
             }
             self.builder.build_unconditional_branch(end).map_err(llvm_err)?;
@@ -186,7 +189,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
     }
 
     fn map_entry_size(&self, key: &Ty, value: &Ty) -> u64 {
-        self.elem_size(&Self::map_entry_ty(key, value))
+        self.layout_size(&Self::map_entry_ty(key, value), false)
     }
 
     /// A field of a map entry slot.
@@ -318,8 +321,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             Some(_) => Some(field(self, 4, "iter.alloc")?),
             None => None,
         };
-        let size = self.usize_ty.const_int(self.elem_size(elem), false);
-        let bytes = self.builder.build_int_mul(cap, size, "").map_err(llvm_err)?;
+        let bytes = self.list_buffer_bytes(elem, cap)?;
         let align = self.value_align(elem);
         self.dealloc_in(alloc, alloc_addr, data, bytes, align)?;
         self.drop_stored_allocator(alloc, alloc_addr)

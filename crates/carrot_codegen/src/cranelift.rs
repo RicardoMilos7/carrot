@@ -20,6 +20,9 @@ use cranelift_object::{ObjectBuilder, ObjectModule};
 use std::collections::{BTreeSet, VecDeque};
 use std::path::Path;
 
+mod windows_stdio;
+use windows_stdio::windows_literal_writer;
+
 #[derive(Clone, Copy, Debug)]
 pub struct CraneliftOptions {
     pub overflow_checks: bool,
@@ -1011,16 +1014,17 @@ fn compile<M: Module>(
             bounds: import_procedure(module, &PANIC_BOUNDS)?,
         }
     } else {
-        // Linux and Darwin use the same POSIX int/ptr/size_t -> ssize_t signature. Use the host
-        // C convention and the unmangled spelling; the Mach-O object writer prefixes global names.
         let windows = msvc_x64(module);
-        let raw_count = if windows { types::I32 } else { ptr };
-        let mut write_sig = module.make_signature();
-        write_sig.params = vec![AbiParam::new(types::I32), AbiParam::new(ptr), AbiParam::new(raw_count)];
-        write_sig.returns.push(AbiParam::new(raw_count));
-        let symbol = if windows { "_write" } else { "write" };
-        let raw_write = module.declare_function(symbol, Linkage::Import, &write_sig).map_err(|e| e.to_string())?;
-        let write = define_write_all(module, raw_write)?;
+        let write = if windows {
+            windows_literal_writer(module)?
+        } else {
+            // Linux and Darwin use the same POSIX int/ptr/size_t -> ssize_t signature.
+            let mut sig = module.make_signature();
+            sig.params = vec![AbiParam::new(types::I32), AbiParam::new(ptr), AbiParam::new(ptr)];
+            sig.returns.push(AbiParam::new(ptr));
+            let raw = module.declare_function("write", Linkage::Import, &sig).map_err(|e| e.to_string())?;
+            define_write_all(module, raw)?
+        };
         let abort =
             module.declare_function("abort", Linkage::Import, &module.make_signature()).map_err(|e| e.to_string())?;
         let abort = if windows { define_windows_abort(module, abort)? } else { abort };
@@ -1119,11 +1123,8 @@ fn define_write_all<M: Module>(module: &mut M, raw_write: FuncId) -> Result<Func
     let too_large = b.ins().icmp(ir::condcodes::IntCC::UnsignedGreaterThan, remaining, maximum);
     let count = b.ins().select(too_large, maximum, remaining);
     let raw = module.declare_func_in_func(raw_write, b.func);
-    // MSVC _write takes a 32-bit count and returns signed 32-bit progress, not ssize_t.
-    let argument = if msvc_x64(module) { b.ins().ireduce(types::I32, count) } else { count };
-    let call = b.ins().call(raw, &[fd, address, argument]);
+    let call = b.ins().call(raw, &[fd, address, count]);
     let written = b.inst_results(call)[0];
-    let written = if msvc_x64(module) { b.ins().sextend(ptr, written) } else { written };
     let progress = b.ins().icmp_imm(ir::condcodes::IntCC::SignedGreaterThan, written, 0);
     b.ins().brif(progress, next, &[], done, &[]);
     b.switch_to_block(next);
@@ -1721,7 +1722,7 @@ impl<M: Module> Emitter<'_, '_, M> {
             _ => return Err("unsupported Cranelift integer operation".into()),
         })
     }
-    fn bytes(&mut self, bytes: &[u8]) -> Result<Value, String> {
+    fn bytes(&mut self, bytes: &[u8], alignment: u64) -> Result<Value, String> {
         let id = self
             .module
             .declare_data(&format!("carrot.cranelift.literal.{}", self.data_index), Linkage::Local, false, false)
@@ -1729,13 +1730,14 @@ impl<M: Module> Emitter<'_, '_, M> {
         *self.data_index += 1;
         let mut data = DataDescription::new();
         data.define(bytes.to_vec().into_boxed_slice());
+        data.set_align(alignment);
         self.module.define_data(id, &data).map_err(|e| e.to_string())?;
         let gv = self.module.declare_data_in_func(id, self.builder.func);
         Ok(self.builder.ins().global_value(self.module.target_config().pointer_type(), gv))
     }
     fn byte_slice(&mut self, bytes: &[u8]) -> Result<[Value; 2], String> {
         // Give the runtime a valid address even for zero-length writes and snippets.
-        let ptr = self.bytes(if bytes.is_empty() { &[0] } else { bytes })?;
+        let ptr = self.bytes(if bytes.is_empty() { &[0] } else { bytes }, 1)?;
         let ty = self.module.target_config().pointer_type();
         let len = self.builder.ins().iconst(ty, bytes.len() as i64);
         Ok([ptr, len])
@@ -1761,22 +1763,31 @@ impl<M: Module> Emitter<'_, '_, M> {
         self.builder.ins().call(print, &[fd, ptr, len, newline]);
     }
 
-    fn write_scalar_literal(&mut self, fd: i64, bytes: &[u8], newline: bool) -> Result<(), String> {
+    fn write_scalar_literal(&mut self, fd: i64, text: &str, newline: bool) -> Result<(), String> {
         let RuntimeCalls::Scalar { write, .. } = self.runtime else {
             return Err("no scalar output in this runtime".into());
         };
         let line;
-        let bytes = if newline {
-            line = [bytes, b"\n"].concat();
-            line.as_slice()
+        let text = if newline {
+            line = format!("{text}\n");
+            line.as_str()
         } else {
-            bytes
+            text
         };
-        if !bytes.is_empty() {
-            let [ptr, len] = self.byte_slice(bytes)?;
+        if !text.is_empty() {
+            let [ptr, len] = self.byte_slice(text.as_bytes())?;
             let fd = self.builder.ins().iconst(types::I32, fd);
             let write = self.module.declare_func_in_func(write, self.builder.func);
-            self.builder.ins().call(write, &[fd, ptr, len]);
+            if msvc_x64(self.module) {
+                // Bare AOT admits only literals; pre-encode them rather than converting or allocating
+                // inside the generated process. The API lengths include embedded NUL, not a terminator.
+                let wide: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+                let wide_len = self.builder.ins().iconst(types::I64, (wide.len() / 2) as i64);
+                let wide_ptr = self.bytes(&wide, 2)?;
+                self.builder.ins().call(write, &[fd, ptr, len, wide_ptr, wide_len]);
+            } else {
+                self.builder.ins().call(write, &[fd, ptr, len]);
+            }
         }
         Ok(())
     }
@@ -1801,11 +1812,7 @@ impl<M: Module> Emitter<'_, '_, M> {
                     .call(panic, &[message, message_len, snippet, snippet_len, file, file_len, line, col]);
             }
             RuntimeCalls::Scalar { abort, .. } => {
-                self.write_scalar_literal(
-                    2,
-                    format!("{}:{line}:{col}: panic: {message}\n", source.path).as_bytes(),
-                    false,
-                )?;
+                self.write_scalar_literal(2, &format!("{}:{line}:{col}: panic: {message}\n", source.path), false)?;
                 let abort = self.module.declare_func_in_func(abort, self.builder.func);
                 self.builder.ins().call(abort, &[]);
             }
@@ -1840,7 +1847,7 @@ impl<M: Module> Emitter<'_, '_, M> {
                     self.print_view(print, fd, view, newline);
                 } else {
                     let K::Str(text) = &args[0].kind else { unreachable!() };
-                    self.write_scalar_literal(fd, text.as_bytes(), newline)?;
+                    self.write_scalar_literal(fd, text, newline)?;
                 }
             }
             Builtin::Panic => {
@@ -1946,10 +1953,22 @@ mod tests {
                 symbols.insert(name.to_string_lossy().into_owned());
             }
         }
-        for name in ["main", "_write", "_setmode", "_set_abort_behavior", "abort", "memcpy"] {
+        for name in [
+            "main",
+            "GetStdHandle",
+            "GetConsoleMode",
+            "WriteConsoleW",
+            "WriteFile",
+            "_setmode",
+            "_set_abort_behavior",
+            "abort",
+            "memcpy",
+        ] {
             assert!(symbols.contains(name), "missing {name}: {symbols:?}");
         }
-        assert!(!symbols.contains("write") && !symbols.contains("__cranelift_probestack"));
+        assert!(
+            !symbols.contains("_write") && !symbols.contains("write") && !symbols.contains("__cranelift_probestack")
+        );
         let mut relocations = Vec::new();
         let mut sections = binary.get_sections().unwrap();
         while let Some(section) = sections.next_section() {

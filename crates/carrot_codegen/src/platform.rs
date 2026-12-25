@@ -134,6 +134,45 @@ pub(crate) fn isatty<'ctx>(cx: &'ctx Context, module: &Module<'ctx>, windows: bo
     Ok(f)
 }
 
+/// Physical writes to the native standard handles. Keep these out of the Wasm
+/// runtime: a browser has no libc signals and WASI has no Windows console.
+pub(crate) fn native_stream_writer<'ctx>(
+    cx: &'ctx Context,
+    module: &Module<'ctx>,
+    windows: bool,
+    darwin: bool,
+    android: bool,
+) -> GenResult<FunctionValue<'ctx>> {
+    let source = if windows {
+        include_str!("stdio/windows.ll").to_owned()
+    } else {
+        include_str!("stdio/unix.ll")
+            .replace(
+                "@ERRNO@",
+                if darwin {
+                    "@__error"
+                } else if android {
+                    "@__errno"
+                } else {
+                    "@__errno_location"
+                },
+            )
+            .replace("@BLOCK@", if darwin { "1" } else { "0" })
+            .replace("@SETMASK@", if darwin { "3" } else { "2" })
+    };
+    let buffer = inkwell::memory_buffer::MemoryBuffer::create_from_memory_range_copy(source.as_bytes(), "stdio");
+    let part = cx.create_module_from_ir(buffer).map_err(|e| format!("invalid native stdio IR: {e}"))?;
+    part.set_triple(&module.get_triple());
+    part.set_data_layout(&module.get_data_layout());
+    module.link_in_module(part).map_err(|e| format!("linking native stdio: {e}"))?;
+    if let Some(prefix) = module.get_function("carrot_rt_utf8_prefix") {
+        prefix.set_linkage(Linkage::Internal);
+    }
+    let writer = module.get_function("carrot_rt_write_progress").ok_or("missing native stdio writer")?;
+    writer.set_linkage(Linkage::Internal);
+    Ok(writer)
+}
+
 /// `carrot_plat_write(fd: i32, buf: ptr, len: usize) -> isize`: writes up to `len` bytes to `fd`.
 /// On Windows truncates `len` to 32-bit `unsigned int` for `_write` and sign-extends the `int` result to `usize_ty`;
 /// on browser Wasm imports the host `write` function; on Unix/WASI calls POSIX `write`.

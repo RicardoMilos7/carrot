@@ -113,7 +113,9 @@ fn main() {
 `List`, `Map`, `Set`, and `Heap` use `Global` by default. Pass an allocator to `new_in` to store it with the
 container. Each container frees its storage through its own allocator, including when several allocator types
 are used for the same element type in one program. A clone uses a clone of its allocator; an owning iterator
-keeps the allocator until it is dropped.
+keeps the allocator until it is dropped. A reserved list of zero-sized values, such as `List<()>`, requests
+one backing byte regardless of its capacity. Its length still counts elements, and a custom allocator
+receives the same size and alignment when that buffer is released.
 
 ```carrot
 use std.alloc.Arena

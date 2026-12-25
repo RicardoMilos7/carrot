@@ -93,8 +93,8 @@ Global : Allocator {
 /// assert_eq(xs.len(), 2)
 /// ```
 struct Arena {
-    /// The blocks that are already full of handed-out memory.
-    blocks: List<CPtr<u8>>,
+    /// Completed backing blocks and their actual allocation sizes (a large request exceeds 4096).
+    blocks: List<(CPtr<u8>, usize)>,
     /// The start of the current block, which `reset` and `drop` free.
     block: CPtr<u8>,
     /// The next byte of the current block.
@@ -103,8 +103,8 @@ struct Arena {
     remaining: usize,
     /// How many bytes this arena has handed out since its last reset, for tests and diagnostics.
     used: usize,
-    /// The size of a new block when the request fits the default.
-    chunk: usize,
+    /// The exact number of bytes owned by the current backing block; zero when there is none.
+    block_size: usize,
 }
 
 Arena {
@@ -117,12 +117,12 @@ Arena {
     fn new(): Arena {
         unsafe {
             Arena {
-                blocks: List<CPtr<u8>>.new(),
+                blocks: List<(CPtr<u8>, usize)>.new(),
                 block: CPtr.null(),
                 current: CPtr.null(),
                 remaining: 0,
                 used: 0,
-                chunk: 4096,
+                block_size: 0,
             }
         }
     }
@@ -148,14 +148,15 @@ Arena {
     fn reset(&mut self) {
         unsafe {
             if !self.block.is_null() {
-                __dealloc(self.block, self.chunk, 8)
+                __dealloc(self.block, self.block_size, 16)
             }
             while self.blocks.len() > 0 {
-                let block = self.blocks.pop().unwrap()
-                __dealloc(block, self.chunk, 8)
+                let (ptr, size) = self.blocks.pop().unwrap()
+                __dealloc(ptr, size, 16)
             }
             self.block = CPtr.null()
             self.current = CPtr.null()
+            self.block_size = 0
         }
         self.remaining = 0
         self.used = 0
@@ -192,18 +193,19 @@ Arena : Allocator {
                 }
             }
             if self.remaining < need {
-                let mut block_size = self.chunk
+                let mut block_size: usize = 4096
                 if block_size < need {
                     block_size = need
                 }
-                let block = __try_alloc(block_size, align)
+                let block = __try_alloc(block_size, 16)
                 if block.is_null() {
                     return CPtr.null()
                 }
                 if !self.block.is_null() {
-                    self.blocks.push(self.block)
+                    self.blocks.push((self.block, self.block_size))
                 }
                 self.block = block
+                self.block_size = block_size
                 self.current = block
                 self.remaining = block_size
             }
@@ -266,6 +268,26 @@ error enum AllocError : Eq, Debug {
 }
 
 // Tests moved from tests/m24_stdlib (issue #1145).
+
+// A backing block is sized for its largest request, not always 4096. Both the current block and
+// every retired block must keep the original layout for `reset` and `Drop`.
+test "arena preserves the allocation size of each backing block" {
+    let mut arena = Arena.new()
+    unsafe {
+        assert(!arena.allocate(6000, 8).is_null())?
+        assert(!arena.allocate(32, 1).is_null())?
+        assert(!arena.allocate(9000, 16).is_null())?
+    }
+    assert_eq(arena.blocks.len(), 2)?
+    assert_eq(arena.blocks[0].1, 6000)?
+    assert_eq(arena.blocks[1].1, 4096)?
+    assert_eq(arena.block_size, 9000)?
+    arena.reset()
+    assert_eq(arena.blocks.len(), 0)?
+    assert_eq(arena.block_size, 0)?
+    unsafe { assert(!arena.allocate(1, 1).is_null())? }
+    assert_eq(arena.block_size, 4096)?
+}
 
 // `Arena.allocate` and `Global.allocate` return null, and change nothing, when the heap has no block to give
 // (spec/allocators.md, AL11). A container with an arena stored in it reports the refusal through `try_` as

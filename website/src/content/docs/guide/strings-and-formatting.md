@@ -188,6 +188,24 @@ fn main() {
 }
 ```
 
+## Reporting output errors
+
+Use `stdout()` when the caller needs to know whether a report reached its destination.
+`print` and `println` are best effort. A buffered write may succeed and the final
+`flush` may report `IoErrorKind.BrokenPipe` (for example, when a pipeline's reader exits).
+
+```carrot
+fn write_report(): Result<(), IoError> {
+    let mut out = stdout()
+    out.write_all("Résultat: 日本語\n".as_bytes())?
+    out.flush()
+}
+```
+
+A Windows console displays UTF-8 text without changing its code page. Redirection to
+a file or pipe preserves the original bytes, including NUL and non-UTF-8 binary data.
+Standard error follows the same console/redirection rule but is unbuffered.
+
 ## Inspecting strings in a Windows debug build
 
 Build with `carrot build -g` on MSVC. In Visual Studio or WinDbg, the embedded Natvis formatter

@@ -321,6 +321,11 @@ fn main() {
 The nearest element that declares a shape wins, and a drag keeps the shape it
 began with. Where nothing declares one, the shape is the default arrow.
 
+A window leave clears hover, not pointer capture. Use `Input.Leave` to remove a
+hover highlight; your drag handler receives no position for that event. A
+subsequent real `Input.Drag(x, y)` can have negative coordinates outside the
+window, so don't treat `(-1, -1)` as a special value.
+
 ### App icon and custom frame
 
 `set_icon(size, rgba)` accepts a square 1–512 pixel straight RGBA8 image from
