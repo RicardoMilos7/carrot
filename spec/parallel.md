@@ -23,7 +23,7 @@ rewritten.
 | Part | Names |
 | --- | --- |
 | Sources | `[T].par_iter()` and `List<T>.par_iter()` (items `&T`), `par_iter_mut()` (items `&mut T`, PR6), `List<T>.par_into_iter()` (items `T`, moved out), `par_range(start, end)` (items `i64`), `par_producer(producer)` (PR16) |
-| Adapters | `map`, `try_map`, `filter`, `filter_map`, `flat_map`, `enumerate`, `take`, `skip`, `on_threads` |
+| Adapters | `map`, `try_map`, `filter`, `filter_map`, `flat_map`, `enumerate`, `take`, `skip`, `on_threads`, `with_min_len`, `with_max_len` |
 | Consumers | `for_each`, `try_for_each`, `count`, `fold`, `any`, `all` on every shared or owned pipeline. Owned items (PR3) also support `reduce`, `find`, `min_by`, `max_by`, `min_by_key`, `max_by_key`, `collect`, `collect_sorted_by`, and `collect_into`. Pipelines of owned results support `try_collect` (PR8). |
 
 Differences from the first cut in the issue, each forced by the language as it is:
@@ -86,6 +86,13 @@ parks the caller when it is already a task (PR7).
 The OS-thread backend (PR14) uses the same grain calculation but hands out consecutive chunks by atomic ticket. It
 creates at most one thread per requested worker and per chunk. Both backends merge by the start of each chunk.
 `task.set_workers` still takes effect before the first task starts.
+
+Call `with_min_len(n)` or `with_max_len(n)` on any parallel iterator or `par_iter_mut()` pipeline to override the
+default chunk bounds (issue #2093). Both require `n >= 1` (passing `0` panics). `with_min_len(n)` sets the minimum
+items per leaf chunk; `with_max_len(n)` caps each chunk at `n` items and lowers the default 32-item floor to `1` so
+pipelines with fewer than 64 expensive items can still run in parallel (for example, `strips.par_iter_mut().with_max_len(1)`).
+When both are set and `min_len > max_len`, `min_len` takes precedence. Both adapters preserve indexed pipelines and
+compose in any order with `on_threads`. For `par_producer`, they adjust the requested `next_batch` size.
 
 Tests: `std/src/parallel.ct`, `s3_parallel/extended`, `s3_parallel/stress`.
 
