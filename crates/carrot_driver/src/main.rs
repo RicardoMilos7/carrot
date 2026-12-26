@@ -1478,6 +1478,13 @@ fn build_inner(args: &Args, options: &CompileOptions) -> ExitCode {
     };
     // `--bin` and `--lib` name one kind of target in every selected member (BT11).
     if args.bin_target.is_some() || args.lib_only {
+        let one_file = args.output.is_some() || args.emit_ir.is_some() || args.emit_deps.is_some();
+        if one_file && members.len() > 1 {
+            return cli::usage_error(
+                "build",
+                "`-o`, `--emit-ir`, and `--emit-deps` name one file: select one package with `-p` (this build selects several)",
+            );
+        }
         let profile = &options.profile.dir;
         set_one_shot(members.len() == 1);
         for member in members {
@@ -1487,11 +1494,11 @@ fn build_inner(args: &Args, options: &CompileOptions) -> ExitCode {
                 return ExitCode::from(1);
             }
             let result = if let Some(ref bin_name) = args.bin_target {
-                compile_binary(&member.dir, &out_dir, None, options, Some(bin_name)).map(|_| ())
+                compile_binary(&member.dir, &out_dir, args.output.as_deref(), options, Some(bin_name)).map(|_| ())
             } else if library::dir_is_library(&member.dir) {
-                compile(&member.dir, &out_dir, None, options).map(|_| ())
+                compile(&member.dir, &out_dir, args.output.as_deref(), options).map(|_| ())
             } else if package::is_source_library(&member.dir) {
-                source_library::build(&member.dir, &out_dir, None, options)
+                source_library::build(&member.dir, &out_dir, args.output.as_deref(), options)
             } else {
                 eprintln!(
                     "error: `{}` has no library target to build with `--lib`: `--lib` builds a library \
