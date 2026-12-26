@@ -8,6 +8,11 @@ priv use render.{Compare, compare_id}
 
 /// Portable two-dimensional color and depth formats.
 ///
+/// `Rgba16Float` stores linear half-float channels that are not clamped to 0..1, for
+/// an HDR pass that a later pass samples. It can be a render attachment, a sampled
+/// texture, or both. It has no copies, CPU readback, storage access, multisampling
+/// or presentation: tone-map it into an 8-bit color texture first.
+///
 /// ```
 /// use gpu.TextureFormat
 /// assert(TextureFormat.Rgba8Unorm != TextureFormat.Depth24Plus)
@@ -15,6 +20,7 @@ priv use render.{Compare, compare_id}
 enum TextureFormat : Copy, Clone, Eq, Debug {
     Rgba8Unorm,
     Bgra8Unorm,
+    Rgba16Float,
     Depth24Plus,
     Depth24PlusStencil8,
 }
@@ -22,6 +28,7 @@ enum TextureFormat : Copy, Clone, Eq, Debug {
 priv fn texture_format_id(format: TextureFormat): u32 {
     match format {
         TextureFormat.Rgba8Unorm => 0,
+        TextureFormat.Rgba16Float => 1,
         TextureFormat.Bgra8Unorm => 2,
         TextureFormat.Depth24Plus => 3,
         TextureFormat.Depth24PlusStencil8 => 4,
@@ -414,6 +421,12 @@ Device {
         alpha: TextureAlpha,
         operation: str,
     ): Result<Texture, GpuError> {
+        let float_usage = TextureUsage.render_attachment().combine(TextureUsage.texture_binding())
+        if format == TextureFormat.Rgba16Float && !float_usage.contains(usage) {
+            return Result.Err(
+                invalid(operation, "Rgba16Float supports only render attachment and texture binding usage"),
+            )
+        }
         let encoding: u32 = match alpha {
             TextureAlpha.Premultiplied => 0,
             TextureAlpha.Straight => 1,
@@ -446,6 +459,7 @@ Device {
 
     /// Create a sampleable, premultiplied color render target with both
     /// copy capabilities, or a render-only depth/stencil attachment.
+    /// An Rgba16Float target is sampleable but has no copy capabilities.
     ///
     /// ```
     /// use gpu.{Device, TextureFormat}
@@ -458,6 +472,7 @@ Device {
         let render = TextureUsage.render_attachment()
         let usage = match format {
             TextureFormat.Rgba8Unorm | TextureFormat.Bgra8Unorm => render.combine(image_usage()),
+            TextureFormat.Rgba16Float => render.combine(TextureUsage.texture_binding()),
             TextureFormat.Depth24Plus | TextureFormat.Depth24PlusStencil8 => render,
         }
         self.allocate_texture(width, height, format, usage, TextureAlpha.Premultiplied, "Device.texture")
@@ -466,6 +481,7 @@ Device {
     /// Create a texture with exactly the supplied usages and color encoding.
     /// Choose Straight if uploads and custom passes will store unassociated
     /// RGB. Depth24Plus can also be sampled; Depth24PlusStencil8 is render-only.
+    /// Rgba16Float allows only render attachment and texture binding usage.
     /// Storage usage is limited to RGBA8Unorm, one mip and sample, and may only
     /// combine with copies. It requires a device storage slot, and is capped
     /// at 16,384 pixels per axis and 16 Mi texels, within device limits.
@@ -500,6 +516,11 @@ Device {
         format: TextureFormat = TextureFormat.Rgba8Unorm,
         alpha: TextureAlpha = TextureAlpha.Premultiplied,
     ): Result<MultisampledColor, GpuError> {
+        if format == TextureFormat.Rgba16Float {
+            return Result.Err(
+                invalid("Device.multisampled_color", "expected RGBA8 or BGRA8; Rgba16Float is single-sample"),
+            )
+        }
         let encoding: u32 = if alpha == TextureAlpha.Straight { 1 } else { 0 }
         let native = unsafe {
             handle(

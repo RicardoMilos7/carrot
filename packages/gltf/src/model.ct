@@ -1,0 +1,675 @@
+//! Meshes with normals and texture coordinates, materials, textures and images, all still in glTF's own terms.
+priv use document.{Opened, find_asset, open}
+priv use document.Image as ImageJson
+priv use document.Material as MaterialJson
+priv use document.Primitive as PrimitiveJson
+priv use document.Sampler as SamplerJson
+priv use geometry.{Slot, Span, component, index_at, span, walk}
+priv use gltf.{Asset, GltfError, invalid}
+
+priv const MAX_TRIANGLES: usize = 100000
+priv const MAX_VERTICES: usize = 300000
+priv const MAX_IMAGES: usize = 128
+priv const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024
+priv const MAX_TEXCOORD_SETS: usize = 8
+
+/// A loaded glTF scene. The lists keep the file's order, so an index here is the index in the file.
+///
+/// Mesh data is in local coordinates and is stored once. Each `Instance` places a mesh in the
+/// scene with its transforms. Material, texture, sampler and image indices are checked.
+struct Model {
+    meshes: List<Mesh>,
+    /// The selected scene's nodes that have a mesh, parents first.
+    instances: List<Instance>,
+    materials: List<Material>,
+    textures: List<Texture>,
+    samplers: List<Sampler>,
+    images: List<Image>,
+}
+
+/// One glTF mesh: a list of primitives, each with its own material.
+struct Mesh {
+    name: Option<String>,
+    primitives: List<Primitive>,
+}
+
+/// A triangle list in the mesh's local coordinates.
+///
+/// Vertex `i` of every attribute is element `i` of the file's accessors. Attributes that are
+/// present all have the same length as `positions`.
+struct Primitive {
+    /// An index into `Model.materials`. None means glTF's default material: `Material.new()`.
+    material: Option<usize>,
+    positions: List<[f32; 3]>,
+    /// None when the file has no NORMAL. glTF then asks for flat normals; the loader does not make them.
+    normals: Option<List<[f32; 3]>>,
+    /// XYZ and a handedness of 1 or -1. None when the file has no TANGENT.
+    tangents: Option<List<[f32; 4]>>,
+    /// TEXCOORD_0, TEXCOORD_1 and so on. Empty when the file has none. The origin is the image's top left.
+    texcoords: List<List<[f32; 2]>>,
+    /// Three vertex indices per triangle. A file without indices gives 0, 1, 2 and so on.
+    indices: List<u32>,
+    /// Whether the file had indices.
+    indexed: bool,
+}
+
+/// A mesh placed in the scene.
+struct Instance : Copy, Clone {
+    /// The node's index in the file.
+    node: usize,
+    /// An index into `Model.meshes`.
+    mesh: usize,
+    /// Local to scene coordinates, column by column, as glTF and WGSL store a 4x4 matrix.
+    world: [f32; 16],
+}
+
+/// How a material's alpha is used.
+enum AlphaMode : Copy, Clone, Eq, Debug {
+    /// Ignore alpha.
+    Opaque,
+    /// Drop fragments with an alpha below the material's `alpha_cutoff`.
+    Mask,
+    Blend,
+}
+
+/// A texture used by a material, and the texture coordinate set that it samples.
+struct TextureRef : Copy, Clone, Eq, Debug {
+    /// An index into `Model.textures`.
+    texture: usize,
+    /// An index into `Primitive.texcoords`. Every primitive with the material has this set.
+    texcoord: usize,
+}
+
+/// A metallic-roughness material. Each texture multiplies its factor.
+struct Material : Clone {
+    name: Option<String>,
+    /// Linear RGBA.
+    base_color: [f32; 4],
+    metallic: f32,
+    roughness: f32,
+    /// Linear RGB.
+    emissive: [f32; 3],
+    alpha_mode: AlphaMode,
+    /// Used only by `AlphaMode.Mask`.
+    alpha_cutoff: f32,
+    double_sided: bool,
+    /// sRGB color with linear alpha.
+    base_color_texture: Option<TextureRef>,
+    /// Linear: roughness in green and metallic in blue.
+    metallic_roughness_texture: Option<TextureRef>,
+    /// Linear tangent-space normals, with X and Y multiplied by `normal_scale`.
+    normal_texture: Option<TextureRef>,
+    normal_scale: f32,
+    /// Linear: occlusion in red, applied by `occlusion_strength`.
+    occlusion_texture: Option<TextureRef>,
+    occlusion_strength: f32,
+    /// sRGB color.
+    emissive_texture: Option<TextureRef>,
+}
+
+/// An image with a way to sample it.
+struct Texture : Clone, Debug {
+    name: Option<String>,
+    /// An index into `Model.images`.
+    image: usize,
+    /// An index into `Model.samplers`. None means `Sampler.new()`.
+    sampler: Option<usize>,
+}
+
+/// Texel or mipmap filtering.
+enum Filter : Copy, Clone, Eq, Debug {
+    Nearest,
+    Linear,
+}
+
+/// Sampling outside the 0..1 range.
+enum Wrap : Copy, Clone, Eq, Debug {
+    Repeat,
+    MirroredRepeat,
+    ClampToEdge,
+}
+
+/// Texture sampling settings. A filter that the file leaves out is None: the app chooses it.
+struct Sampler : Copy, Clone, Eq, Debug {
+    mag: Option<Filter>,
+    min: Option<Filter>,
+    /// The filter between mipmap levels. None with a `min` filter means no mipmaps.
+    mip: Option<Filter>,
+    wrap_s: Wrap,
+    wrap_t: Wrap,
+}
+
+/// The encoding of an image's bytes, found from the bytes themselves.
+enum ImageFormat : Copy, Clone, Eq, Debug {
+    Png,
+    Jpeg,
+}
+
+/// An encoded image. The loader does not decode it: `images.decode(image.bytes.as_slice())` does.
+struct Image : Clone, Debug {
+    name: Option<String>,
+    /// The asset path for an external image, or None for one stored in a buffer.
+    uri: Option<String>,
+    format: ImageFormat,
+    bytes: List<u8>,
+}
+
+Sampler {
+    /// The settings of a texture without a sampler: repeat, with no filter preference.
+    ///
+    /// ```
+    /// use gltf.{Sampler, Wrap}
+    /// assert_eq(Sampler.new().wrap_s, Wrap.Repeat)
+    /// ```
+    fn new(): Sampler {
+        Sampler {
+            mag: Option.None,
+            min: Option.None,
+            mip: Option.None,
+            wrap_s: Wrap.Repeat,
+            wrap_t: Wrap.Repeat,
+        }
+    }
+}
+
+Material {
+    /// glTF's default material: opaque white, fully metallic and rough.
+    ///
+    /// ```
+    /// use gltf.{AlphaMode, Material}
+    /// let plain = Material.new()
+    /// assert_eq(plain.alpha_mode, AlphaMode.Opaque)
+    /// assert_eq(plain.metallic, 1.0)
+    /// ```
+    fn new(): Material {
+        Material {
+            name: Option.None,
+            base_color: [1.0, 1.0, 1.0, 1.0],
+            metallic: 1.0,
+            roughness: 1.0,
+            emissive: [0.0, 0.0, 0.0],
+            alpha_mode: AlphaMode.Opaque,
+            alpha_cutoff: 0.5,
+            double_sided: false,
+            base_color_texture: Option.None,
+            metallic_roughness_texture: Option.None,
+            normal_texture: Option.None,
+            normal_scale: 1.0,
+            occlusion_texture: Option.None,
+            occlusion_strength: 1.0,
+            emissive_texture: Option.None,
+        }
+    }
+
+    // Every texture reference, for checking.
+    priv fn references(&self): [Option<TextureRef>; 5] {
+        [
+            self.base_color_texture,
+            self.metallic_roughness_texture,
+            self.normal_texture,
+            self.occlusion_texture,
+            self.emissive_texture,
+        ]
+    }
+}
+
+Instance {
+    /// A local position in scene coordinates.
+    ///
+    /// ```
+    /// use gltf.Instance
+    /// let world: [f32; 16] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 5.0, 6.0, 7.0, 1.0]
+    /// let moved = Instance { node: 0, mesh: 0, world }
+    /// let expected: [f32; 3] = [6.0, 6.0, 7.0]
+    /// assert(moved.position([1.0, 0.0, 0.0]) == expected)
+    /// ```
+    fn position(&self, local: [f32; 3]): [f32; 3] {
+        let m = &self.world
+        let mut out = self.direction(local)
+        for row in (0 as usize)..3 {
+            out[row] += m[12 + row]
+        }
+        out
+    }
+
+    /// The matrix for normals, column by column: the inverse transpose of the upper 3x3 part of
+    /// `world`, up to a positive scale. Normalize its results.
+    ///
+    /// ```
+    /// use gltf.Instance
+    /// let world: [f32; 16] = [2.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+    /// let wide = Instance { node: 0, mesh: 0, world }
+    /// let expected: [f32; 9] = [1.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 2.0]
+    /// assert(wide.normal_matrix() == expected)
+    /// ```
+    fn normal_matrix(&self): [f32; 9] {
+        let m = &self.world
+        let sign: f32 = if self.mirrored() { -1.0 } else { 1.0 }
+        let mut out: [f32; 9] = [0.0; 9]
+        for col in (0 as usize)..3 {
+            // The cofactors of a column are the cross product of the two other columns.
+            let a = (col + 1) % 3 * 4
+            let b = (col + 2) % 3 * 4
+            for row in (0 as usize)..3 {
+                let r = (row + 1) % 3
+                let s = (row + 2) % 3
+                out[col * 3 + row] = sign * (m[a + r] * m[b + s] - m[a + s] * m[b + r])
+            }
+        }
+        out
+    }
+
+    /// A local normal in scene coordinates, with unit length. It stays perpendicular to the
+    /// surface under a non-uniform scale. The result is zero if the transform flattens the
+    /// surface to nothing.
+    ///
+    /// ```
+    /// use gltf.Instance
+    /// let world: [f32; 16] = [1.0, 0.0, 0.0, 0.0, 0.0, 4.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+    /// let tall = Instance { node: 0, mesh: 0, world }
+    /// let expected: [f32; 3] = [0.0, 1.0, 0.0]
+    /// assert(tall.normal([0.0, 1.0, 0.0]) == expected)
+    /// ```
+    fn normal(&self, local: [f32; 3]): [f32; 3] {
+        let m = self.normal_matrix()
+        let mut out: [f32; 3] = [0.0; 3]
+        for row in (0 as usize)..3 {
+            out[row] = m[row] * local[0] + m[3 + row] * local[1] + m[6 + row] * local[2]
+        }
+        unit(out)
+    }
+
+    /// A local tangent in scene coordinates, with a unit direction. The handedness is unchanged:
+    /// take the bitangent as `cross(normal, tangent) * w` in scene coordinates, and negate it when
+    /// `mirrored` is true.
+    ///
+    /// ```
+    /// use gltf.Instance
+    /// let world: [f32; 16] = [2.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+    /// let wide = Instance { node: 0, mesh: 0, world }
+    /// let expected: [f32; 4] = [1.0, 0.0, 0.0, -1.0]
+    /// assert(wide.tangent([1.0, 0.0, 0.0, -1.0]) == expected)
+    /// ```
+    fn tangent(&self, local: [f32; 4]): [f32; 4] {
+        let d = unit(self.direction([local[0], local[1], local[2]]))
+        [d[0], d[1], d[2], local[3]]
+    }
+
+    /// Whether the transform mirrors the mesh. Front faces are then clockwise instead of
+    /// counterclockwise.
+    ///
+    /// ```
+    /// use gltf.Instance
+    /// let world: [f32; 16] = [-1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+    /// let flipped = Instance { node: 0, mesh: 0, world }
+    /// assert(flipped.mirrored())
+    /// ```
+    fn mirrored(&self): bool {
+        let m = &self.world
+        let x = m[5] * m[10] - m[6] * m[9]
+        let y = m[6] * m[8] - m[4] * m[10]
+        let z = m[4] * m[9] - m[5] * m[8]
+        m[0] * x + m[1] * y + m[2] * z < 0.0
+    }
+
+    priv fn direction(&self, v: [f32; 3]): [f32; 3] {
+        let m = &self.world
+        let mut out: [f32; 3] = [0.0; 3]
+        for row in (0 as usize)..3 {
+            out[row] = m[row] * v[0] + m[4 + row] * v[1] + m[8 + row] * v[2]
+        }
+        out
+    }
+}
+
+priv fn unit(v: [f32; 3]): [f32; 3] {
+    // Divide by the largest part first, so tiny and huge scales do not lose the length.
+    let top = v[0].abs().max(v[1].abs()).max(v[2].abs())
+    if !(top > 0.0) || !top.is_finite() {
+        return [0.0, 0.0, 0.0]
+    }
+    let (x, y, z) = (v[0] / top, v[1] / top, v[2] / top)
+    let length = (x * x + y * y + z * z).sqrt()
+    [x / length, y / length, z / length]
+}
+
+/// Loads a static glTF or GLB file with its normals, texture coordinates, materials and textures.
+///
+/// It takes the same bytes and assets as `load`, and has the same limits: 1 MiB of JSON, 32 MiB
+/// of buffers, 4096 nodes and 100,000 triangles. It also allows at most 300,000 vertices, eight
+/// texture coordinate sets, 128 images and 32 MiB of image bytes. The limits count each mesh once;
+/// a file can place one mesh many times, so check `instances` before you copy meshes into the scene.
+///
+/// An external image is looked up in `assets` like a buffer. Vertex colors, skins, morph targets,
+/// animations, cameras, sparse accessors, `data:` URIs, extensions and `extras` are errors.
+///
+/// ```
+/// use gltf.{Asset, load_model}
+/// let json = r#"{"asset": {"version": "2.0"}, "scenes": [{"nodes": [0]}], "nodes": [{"mesh": 0}],
+///     "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
+///     "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"}],
+///     "bufferViews": [{"buffer": 0, "byteLength": 36}], "buffers": [{"byteLength": 36, "uri": "a.bin"}]}"#
+/// let mut bytes = List<u8>.new()
+/// bytes.resize(36, 0)
+/// let assets = List<Asset>.from([Asset { uri: "a.bin".to_string(), bytes }])
+/// let model = load_model(json.as_bytes(), &assets).unwrap()
+/// let shape = &model.meshes[model.instances[0].mesh].primitives[0]
+/// assert_eq(shape.positions.len(), 3)
+/// assert(shape.normals.is_none())
+/// ```
+fn load_model(data: [u8], assets: &List<Asset>): Result<Model, GltfError> {
+    let opened = open(data, assets)?
+    let doc = &opened.doc
+    let mut out = Model {
+        meshes: List<Mesh>.new(),
+        instances: walk(doc)?,
+        materials: List<Material>.new(),
+        textures: List<Texture>.new(),
+        samplers: List<Sampler>.new(),
+        images: read_images(&opened, assets)?,
+    }
+    for sampler in doc.samplers.iter() {
+        out.samplers.push(read_sampler(&sampler)?)
+    }
+    for texture in doc.textures.iter() {
+        if texture.source >= out.images.len() || texture.sampler.is_some_and(|i: &usize| *i >= doc.samplers.len()) {
+            return Result.Err(invalid("texture image or sampler index"))
+        }
+        out.textures.push(Texture { name: texture.name.clone(), image: texture.source, sampler: texture.sampler })
+    }
+    for material in doc.materials.iter() {
+        out.materials.push(read_material(&material, out.textures.len())?)
+    }
+    let mut budget = Budget { triangles: MAX_TRIANGLES, vertices: MAX_VERTICES }
+    for mesh in doc.meshes.iter() {
+        let mut primitives = List<Primitive>.new()
+        for primitive in mesh.primitives.iter() {
+            primitives.push(read_primitive(&opened, &primitive, &out.materials, &mut budget)?)
+        }
+        out.meshes.push(Mesh { name: mesh.name.clone(), primitives })
+    }
+    Result.Ok(out)
+}
+
+// What the remaining primitives may still use.
+priv struct Budget {
+    triangles: usize,
+    vertices: usize,
+}
+
+priv fn attribute(opened: &Opened, index: Option<&usize>, slot: Slot, count: usize): Result<Option<Span>, GltfError> {
+    let at = index orelse return Result.Ok(Option.None)
+    let found = span(&opened.doc, *at, slot)?
+    if found.count != count {
+        return Result.Err(invalid("vertex attributes have different counts"))
+    }
+    Result.Ok(Option.Some(found))
+}
+
+priv fn read_primitive(
+    opened: &Opened,
+    source: &PrimitiveJson,
+    materials: &List<Material>,
+    budget: &mut Budget,
+): Result<Primitive, GltfError> {
+    if source.mode.unwrap_or(4) != 4 {
+        return Result.Err(invalid("only TRIANGLES mode is supported"))
+    }
+    let doc = &opened.doc
+    let buffers = &opened.buffers
+    let named = &source.attributes
+    let at = named.get(&"POSITION".to_string()) orelse return Result.Err(invalid("a primitive needs POSITION"))
+    let verts = span(doc, *at, Slot.Vec3)?
+    let indices = match source.indices {
+        Option.Some(i) => Option.Some(span(doc, i, Slot.Index)?),
+        Option.None => Option.None,
+    }
+    let corners = match indices {
+        Option.Some(s) => s.count,
+        Option.None => verts.count,
+    }
+    if verts.count > budget.vertices || corners % 3 != 0 || corners / 3 > budget.triangles {
+        return Result.Err(invalid("vertex count, triangle count or model budget"))
+    }
+    budget.vertices -= verts.count
+    budget.triangles -= corners / 3
+
+    let mut out = Primitive {
+        material: source.material,
+        positions: read_vec3(buffers, verts)?,
+        normals: Option.None,
+        tangents: Option.None,
+        texcoords: List<List<[f32; 2]>>.new(),
+        indices: List<u32>.with_capacity(corners),
+        indexed: indices.is_some(),
+    }
+    let mut known: usize = 1
+    if let Option.Some(s) = attribute(opened, named.get(&"NORMAL".to_string()), Slot.Vec3, verts.count)? {
+        out.normals = Option.Some(read_vec3(buffers, s)?)
+        known += 1
+    }
+    if let Option.Some(s) = attribute(opened, named.get(&"TANGENT".to_string()), Slot.Vec4, verts.count)? {
+        out.tangents = Option.Some(read_tangents(buffers, s)?)
+        known += 1
+    }
+    for set in 0..MAX_TEXCOORD_SETS {
+        let index = named.get(&"TEXCOORD_{set}")
+        let s = attribute(opened, index, Slot.TexCoord, verts.count)? orelse break
+        let mut list = List<[f32; 2]>.with_capacity(s.count)
+        for i in 0..s.count {
+            list.push([component(buffers, s, i, 0)?, component(buffers, s, i, 1)?])
+        }
+        out.texcoords.push(list)
+        known += 1
+    }
+    if known != named.len() {
+        return Result.Err(
+            invalid("only POSITION, NORMAL, TANGENT and consecutive TEXCOORD_0 to TEXCOORD_7 are supported"),
+        )
+    }
+    for i in 0..corners {
+        let index = index_at(buffers, indices, i)?
+        if index >= verts.count {
+            return Result.Err(invalid("vertex index outside POSITION"))
+        }
+        out.indices.push(index as u32)
+    }
+    if let Option.Some(index) = source.material {
+        if index >= materials.len() {
+            return Result.Err(invalid("material index"))
+        }
+        let sets = out.texcoords.len()
+        for used in materials[index].references() {
+            if used.is_some_and(|r: &TextureRef| r.texcoord >= sets) {
+                return Result.Err(invalid("a material texture uses a TEXCOORD set that the primitive lacks"))
+            }
+        }
+    }
+    Result.Ok(out)
+}
+
+priv fn read_vec3(buffers: &List<List<u8>>, s: Span): Result<List<[f32; 3]>, GltfError> {
+    let mut out = List<[f32; 3]>.with_capacity(s.count)
+    for i in 0..s.count {
+        out.push([component(buffers, s, i, 0)?, component(buffers, s, i, 1)?, component(buffers, s, i, 2)?])
+    }
+    Result.Ok(out)
+}
+
+priv fn read_tangents(buffers: &List<List<u8>>, s: Span): Result<List<[f32; 4]>, GltfError> {
+    let mut out = List<[f32; 4]>.with_capacity(s.count)
+    for i in 0..s.count {
+        let hand = component(buffers, s, i, 3)?
+        if hand != 1.0 && hand != -1.0 {
+            return Result.Err(invalid("tangent handedness must be 1 or -1"))
+        }
+        out.push([component(buffers, s, i, 0)?, component(buffers, s, i, 1)?, component(buffers, s, i, 2)?, hand])
+    }
+    Result.Ok(out)
+}
+
+// A number in a range, or its default when the file leaves it out.
+priv fn factor(value: Option<f32>, fallback: f32, high: f32): Result<f32, GltfError> {
+    let v = value orelse return Result.Ok(fallback)
+    if !v.is_finite() || v < 0.0 || v > high {
+        return Result.Err(invalid("material factor range"))
+    }
+    Result.Ok(v)
+}
+
+priv fn reference(index: usize, texcoord: usize, textures: usize): Result<Option<TextureRef>, GltfError> {
+    if index >= textures || texcoord >= MAX_TEXCOORD_SETS {
+        return Result.Err(invalid("material texture or texture coordinate index"))
+    }
+    Result.Ok(Option.Some(TextureRef { texture: index, texcoord }))
+}
+
+priv fn read_material(source: &MaterialJson, textures: usize): Result<Material, GltfError> {
+    let mut out = Material.new()
+    out.name = source.name.clone()
+    out.double_sided = source.double_sided
+    if let Option.Some(pbr) = source.pbr.clone() {
+        if let Option.Some(values) = pbr.color {
+            if values.len() != 4 {
+                return Result.Err(invalid("base color length"))
+            }
+            for i in (0 as usize)..4 {
+                out.base_color[i] = factor(Option.Some(values[i]), 1.0, 1.0)?
+            }
+        }
+        out.metallic = factor(pbr.metallic, 1.0, 1.0)?
+        out.roughness = factor(pbr.roughness, 1.0, 1.0)?
+        if let Option.Some(t) = pbr.color_texture {
+            out.base_color_texture = reference(t.index, t.texcoord, textures)?
+        }
+        if let Option.Some(t) = pbr.metallic_roughness_texture {
+            out.metallic_roughness_texture = reference(t.index, t.texcoord, textures)?
+        }
+    }
+    if let Option.Some(values) = source.emissive_factor.clone() {
+        if values.len() != 3 {
+            return Result.Err(invalid("emissive factor length"))
+        }
+        for i in (0 as usize)..3 {
+            out.emissive[i] = factor(Option.Some(values[i]), 0.0, 1.0)?
+        }
+    }
+    if let Option.Some(mode) = source.alpha_mode.clone() {
+        out.alpha_mode = match mode.as_str() {
+            "OPAQUE" => AlphaMode.Opaque,
+            "MASK" => AlphaMode.Mask,
+            "BLEND" => AlphaMode.Blend,
+            _ => return Result.Err(invalid("alpha mode")),
+        }
+    }
+    out.alpha_cutoff = factor(source.alpha_cutoff, 0.5, f32.MAX)?
+    if let Option.Some(t) = source.normal {
+        out.normal_texture = reference(t.index, t.texcoord, textures)?
+        out.normal_scale = t.scale.unwrap_or(1.0)
+        if !out.normal_scale.is_finite() {
+            return Result.Err(invalid("material factor range"))
+        }
+    }
+    if let Option.Some(t) = source.occlusion {
+        out.occlusion_texture = reference(t.index, t.texcoord, textures)?
+        out.occlusion_strength = factor(t.strength, 1.0, 1.0)?
+    }
+    if let Option.Some(t) = source.emissive {
+        out.emissive_texture = reference(t.index, t.texcoord, textures)?
+    }
+    Result.Ok(out)
+}
+
+priv fn read_wrap(code: Option<usize>): Result<Wrap, GltfError> {
+    match code.unwrap_or(10497) {
+        10497 => Result.Ok(Wrap.Repeat),
+        33648 => Result.Ok(Wrap.MirroredRepeat),
+        33071 => Result.Ok(Wrap.ClampToEdge),
+        _ => Result.Err(invalid("sampler wrap mode")),
+    }
+}
+
+priv fn read_sampler(source: &SamplerJson): Result<Sampler, GltfError> {
+    let mut out = Sampler.new()
+    out.wrap_s = read_wrap(source.wrap_s)?
+    out.wrap_t = read_wrap(source.wrap_t)?
+    if let Option.Some(code) = source.mag {
+        out.mag = Option.Some(
+            match code {
+                9728 => Filter.Nearest,
+                9729 => Filter.Linear,
+                _ => return Result.Err(invalid("sampler magnification filter")),
+            },
+        )
+    }
+    if let Option.Some(code) = source.min {
+        let (min, mip): (Filter, Option<Filter>) = match code {
+            9728 => (Filter.Nearest, Option.None),
+            9729 => (Filter.Linear, Option.None),
+            9984 => (Filter.Nearest, Option.Some(Filter.Nearest)),
+            9985 => (Filter.Linear, Option.Some(Filter.Nearest)),
+            9986 => (Filter.Nearest, Option.Some(Filter.Linear)),
+            9987 => (Filter.Linear, Option.Some(Filter.Linear)),
+            _ => return Result.Err(invalid("sampler minification filter")),
+        }
+        out.min = Option.Some(min)
+        out.mip = mip
+    }
+    Result.Ok(out)
+}
+
+priv fn sniff(bytes: [u8]): Option<ImageFormat> {
+    let png: [u8; 8] = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
+    let jpeg: [u8; 3] = [0xff, 0xd8, 0xff]
+    if bytes.starts_with(png[0..8]) {
+        Option.Some(ImageFormat.Png)
+    } else if bytes.starts_with(jpeg[0..3]) {
+        Option.Some(ImageFormat.Jpeg)
+    } else {
+        Option.None
+    }
+}
+
+priv fn read_images(opened: &Opened, assets: &List<Asset>): Result<List<Image>, GltfError> {
+    let doc = &opened.doc
+    if doc.images.len() > MAX_IMAGES {
+        return Result.Err(invalid("image count"))
+    }
+    let mut out = List<Image>.new()
+    let mut room = MAX_IMAGE_BYTES
+    for source in doc.images.iter() {
+        let bytes = image_bytes(opened, &source, assets)?
+        // Several images can name the same bytes, so the copies need their own limit.
+        if bytes.len() > room {
+            return Result.Err(invalid("image byte limit"))
+        }
+        room -= bytes.len()
+        let format = sniff(bytes) orelse return Result.Err(invalid("an image must be PNG or JPEG"))
+        if let Option.Some(mime) = source.mime.clone() {
+            let expected = if format == ImageFormat.Png { "image/png" } else { "image/jpeg" }
+            if mime.as_str() != expected {
+                return Result.Err(invalid("image MIME type does not match its bytes"))
+            }
+        }
+        out.push(Image { name: source.name.clone(), uri: source.uri.clone(), format, bytes: bytes.to_list() })
+    }
+    Result.Ok(out)
+}
+
+priv fn image_bytes(opened: &Opened, source: &ImageJson, assets: &List<Asset>): Result<[u8], GltfError> {
+    if let Option.Some(uri) = source.uri.clone() {
+        if source.view.is_some() {
+            return Result.Err(invalid("an image has both a URI and a buffer view"))
+        }
+        return find_asset(assets, uri.as_str())
+    }
+    let index = source.view orelse return Result.Err(invalid("an image needs a URI or a buffer view"))
+    if index >= opened.doc.views.len() || source.mime.is_none() {
+        return Result.Err(invalid("image buffer view or missing MIME type"))
+    }
+    let view = &opened.doc.views[index]
+    if view.stride.is_some() {
+        return Result.Err(invalid("an image buffer view cannot have a stride"))
+    }
+    Result.Ok(opened.buffers[view.buffer][view.offset..view.offset + view.length])
+}

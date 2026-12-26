@@ -633,6 +633,9 @@ Device {
         if sampling == GraphicsSamples.AlphaToCoverage {
             validate_alpha_to_coverage(config, operation)?
         }
+        if sampling != GraphicsSamples.Single && config.color == TextureFormat.Rgba16Float {
+            return Result.Err(invalid(operation, "multisampled pipelines require an RGBA8 or BGRA8 color format"))
+        }
         let options = config.options(depth_only)?
         let vertex = config.vertex_entry.as_bytes()
         let fragment = config.fragment_entry.as_bytes()
@@ -1513,6 +1516,8 @@ test "alpha-to-coverage preflights supported color-only fragment descriptors" {
     validate_alpha_to_coverage(&config, operation)?
     config.color = TextureFormat.Bgra8Unorm
     validate_alpha_to_coverage(&config, operation)?
+    config.color = TextureFormat.Rgba16Float
+    assert(validate_alpha_to_coverage(&config, operation).is_err())?
     config.color = TextureFormat.Depth24Plus
     assert(validate_alpha_to_coverage(&config, operation).is_err())?
     config.color = TextureFormat.Rgba8Unorm

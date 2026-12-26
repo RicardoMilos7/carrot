@@ -67,8 +67,8 @@ available maxima or requirements; enabled device values govern validation.
 The compact `Limits` snapshot is unchanged. Mip-chain capacity is derived
 from the actual texture dimensions, not a separate provider-wide number.
 
-**GPU5.** Color textures support RGBA8 and BGRA8; depth attachments support
-Depth24Plus or Depth24PlusStencil8. Dimensions must be positive and within
+**GPU5.** Color textures support RGBA8, BGRA8 and RGBA16Float (GPU5b); depth
+attachments support Depth24Plus or Depth24PlusStencil8. Dimensions must be positive and within
 device limits. A color texture may combine render attachment, texture binding,
 copy source and copy destination usage through `TextureUsage` and
 `Device.texture_with_usage`. Depth24Plus can be a render attachment or a
@@ -78,6 +78,15 @@ Depth copies and color alpha encodings on depth textures are not supported.
 premultiplied alpha. `rgba_texture` uploads a tightly packed, top-row-first
 straight RGBA8 image with texture binding and copy usages, but no render
 attachment usage. The legacy texture constructors do not enable storage.
+
+**GPU5b.** `TextureFormat.Rgba16Float` is an intermediate for linear light: it
+can be a render attachment, a sampled texture, or both. Values outside zero to
+one survive a pass, and alpha blending works on it. `Device.texture` grants
+those two usages. The texture has one mip, one layer and one sample. Copy and
+storage usages, uploads, readback, multisampled sources and pipelines, native
+surfaces and `QuadBatch` drawing refuse the format, in the package where the
+host can check it. The browser host allocates `rgba16float` under the same
+rules.
 
 `TextureUsage.storage_binding()` opts a 2D RGBA8Unorm texture into write-only
 compute access. It permits one layer, one mip and one sample, and may combine

@@ -1,0 +1,198 @@
+//! Reported overlay rectangles against the pixels that a frame really changes (#2133).
+priv use events.{Input, Key, Modifiers}
+priv use overlay_bounds.{OverlayKind, PaintedOverlay}
+priv use popover.{Popover, Side}
+priv use render.Renderer
+priv use render_style.Theme
+priv use retained.Tree
+priv use tree.{Element, Rect, button, stack, text}
+priv use widgets.dialog
+
+priv const WIDTH: f64 = 240.0
+priv const HEIGHT: f64 = 160.0
+
+priv fn base(y: f64, hint: str = "What this button does"): Element<i32> {
+    stack([
+        button("Open").on_press(1).key("open").tooltip(hint).width(70.0).height(24.0).at(80.0, y),
+        button("Away").on_press(3).key("away").width(40.0).height(20.0).at(196.0, 70.0),
+    ])
+}
+
+priv fn scene(view: Element<i32>): Tree<i32> {
+    let mut tree = Tree<i32>.new(WIDTH, HEIGHT)
+    tree.rebuild(view)
+    tree
+}
+
+priv fn draw(renderer: &mut Renderer, tree: &Tree<i32>, scale: f64): List<u8> {
+    renderer.draw(tree, (WIDTH * scale).ceil() as i32, (HEIGHT * scale).ceil() as i32, scale)
+}
+
+// The physical box of the pixels that differ between two frames, or None if they are the same.
+priv fn changed(a: &List<u8>, b: &List<u8>, width: usize): Option<Rect> {
+    let (mut left, mut top, mut right, mut bottom) = (usize.MAX, usize.MAX, 0 as usize, 0 as usize)
+    for i in 0..a.len() / 4 {
+        let at = i * 4
+        if a[at] != b[at] || a[at + 1] != b[at + 1] || a[at + 2] != b[at + 2] {
+            left = left.min(i % width)
+            right = right.max(i % width + 1)
+            top = top.min(i / width)
+            bottom = bottom.max(i / width + 1)
+        }
+    }
+    if right == 0 {
+        return Option.None
+    }
+    Option.Some(Rect.new(left as f64, top as f64, (right - left) as f64, (bottom - top) as f64))
+}
+
+priv fn inside(inner: Rect, outer: Rect, slack: f64 = 0.001): bool {
+    inner.x >= outer.x - slack
+        && inner.y >= outer.y - slack
+        && inner.x + inner.width <= outer.x + outer.width + slack
+        && inner.y + inner.height <= outer.y + outer.height + slack
+}
+
+priv fn physical(r: Rect, scale: f64): Rect {
+    Rect.new(r.x * scale, r.y * scale, r.width * scale, r.height * scale)
+}
+
+// Every pixel that the overlay changed is inside `painted`, and the change covers `bounds`.
+priv fn matches(before: &List<u8>, after: &List<u8>, item: PaintedOverlay, scale: f64): Result<()> {
+    let real = changed(before, after, (WIDTH * scale).ceil() as usize).unwrap()
+    let painted = physical(item.painted, scale)
+    assert(inside(real, painted))?
+    assert(inside(physical(item.bounds, scale), real, 1.0))?
+    for edge in [painted.x, painted.y, painted.width, painted.height] {
+        assert((edge - edge.round()).abs() < 0.001)?
+    }
+    assert(inside(item.bounds, Rect.new(0.0, 0.0, WIDTH, HEIGHT)))?
+    Result.Ok(())
+}
+
+test "a tooltip reports the box that it painted, below and above its anchor" {
+    for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
+        for y in [20.0, 134.0] {
+            let mut tree = scene(base(y))
+            let mut renderer = Renderer.new()
+            let _ = tree.dispatch(Input.Move(100.0, y + 10.0))
+            let before = draw(&mut renderer, &tree, scale)
+            assert_eq(renderer.painted_overlays(&tree).unwrap().len(), 0)?
+            tree.advance_visual(500)
+            // The hint became visible after the last paint, so there is no answer until the next one.
+            assert(renderer.painted_overlays(&tree).is_none())?
+            let after = draw(&mut renderer, &tree, scale)
+            let items = renderer.painted_overlays(&tree).unwrap()
+            assert_eq(items.len(), 1)?
+            assert_eq(items[0].kind, OverlayKind.Tooltip)?
+            assert_eq(items[0].id, tree.nodes[tree.find_key("open").unwrap()].id)?
+            assert_eq(items[0].bounds.y > y, y == 20.0)?
+            matches(&before, &after, items[0], scale)?
+        }
+    }
+}
+
+test "a tooltip at the window's edge stays inside the reported viewport" {
+    let long = "A long description that wraps over several lines in a narrow window and has a lot to say"
+    let mut tree = scene(
+        stack([button("X").on_press(1).key("x").tooltip(long).width(20.0).height(20.0).at(220.0, 4.0)]),
+    )
+    let mut renderer = Renderer.new()
+    let _ = tree.dispatch(Input.Move(230.0, 10.0))
+    let before = draw(&mut renderer, &tree, 1.5)
+    tree.advance_visual(500)
+    let after = draw(&mut renderer, &tree, 1.5)
+    let item = renderer.painted_overlays(&tree).unwrap()[0]
+    assert(item.bounds.x + item.bounds.width <= WIDTH && item.bounds.height > 30.0)?
+    matches(&before, &after, item, 1.5)?
+}
+
+test "panels report their shadow below and above the anchor and clip at the window" {
+    for scale in [1.0, 1.25, 1.5] {
+        for dark in [false, true] {
+            // The last anchor leaves less room than the shadow needs.
+            for (y, side) in [(10.0, Side.Below), (120.0, Side.Above), (70.0, Side.Below)] {
+                let mut renderer = Renderer.new()
+                renderer.theme = if dark { Theme.classic_dark() } else { Theme.classic_light() }
+                let mut tree = scene(base(y))
+                let before = draw(&mut renderer, &tree, scale)
+                let panel = Popover
+                    .new("open")
+                    .side(side)
+                    .show(text<i32>("A panel").width(90.0).height(44.0), 0)
+                    .key("panel")
+                tree.rebuild(base(y).child(panel))
+                assert(renderer.painted_overlays(&tree).is_none())?
+                let after = draw(&mut renderer, &tree, scale)
+                let items = renderer.painted_overlays(&tree).unwrap()
+                assert_eq(items.len(), 1)?
+                assert_eq(items[0].kind, OverlayKind.Panel)?
+                assert_eq(items[0].id, tree.nodes[tree.find_key("panel").unwrap()].id)?
+                assert_eq(items[0].bounds.y > y, side == Side.Below)?
+                assert(items[0].painted.width > items[0].bounds.width)?
+                assert(inside(items[0].bounds, items[0].painted))?
+                matches(&before, &after, items[0], scale)?
+            }
+        }
+    }
+}
+
+test "a theme without shadows reports only the surface" {
+    let mut renderer = Renderer.new()
+    renderer.theme = Theme.preferences(true, true, false)
+    let tree = scene(base(10.0).child(Popover.new("open").show(text<i32>("Panel"), 0)))
+    let _ = draw(&mut renderer, &tree, 1.0)
+    let item = renderer.painted_overlays(&tree).unwrap()[0]
+    assert(item.painted.width - item.bounds.width < 2.0 && item.painted.height - item.bounds.height < 2.0)?
+    // Another elevation changes what the frame would cover.
+    renderer.theme = Theme.light()
+    assert(renderer.painted_overlays(&tree).is_none())?
+}
+
+test "a dialog, its panel and a tooltip come back to front" {
+    let body = || button("Pick").on_press(4).key("pick").tooltip("Choose one").width(60.0).height(24.0)
+    let mut tree = scene(
+        base(4.0).child(dialog("Edit", body(), 9).key("edit").width(150.0).height(100.0).at(20.0, 30.0)),
+    )
+    let mut renderer = Renderer.new()
+    let _ = tree.dispatch(Input.Move(60.0, 90.0))
+    let _ = tree.next_focus(false)
+    tree.advance_visual(500)
+    let _ = draw(&mut renderer, &tree, 1.25)
+    let items = renderer.painted_overlays(&tree).unwrap()
+    assert_eq(items.len(), 2)?
+    assert_eq((items[0].kind, items[1].kind), (OverlayKind.Modal, OverlayKind.Tooltip))?
+    assert_eq(items[0].id, tree.nodes[tree.find_key("edit").unwrap()].id)?
+}
+
+test "closing, moving or resizing an overlay invalidates the answer and other changes do not" {
+    let mut renderer = Renderer.new()
+    let open = |y: f64, label: str|: Element<i32> {
+        base(y).child(Popover.new("open").show(text<i32>(label).width(80.0).height(30.0), 0).key("panel"))
+    }
+    let mut tree = scene(open(10.0, "One"))
+    assert(renderer.painted_overlays(&tree).is_none())?
+    let _ = draw(&mut renderer, &tree, 1.5)
+    assert(renderer.painted_overlays(&tree).is_some())?
+    // New text in the same box needs a repaint, but the geometry still holds.
+    tree.rebuild(open(10.0, "Two"))
+    assert(renderer.painted_overlays(&tree).is_some())?
+    tree.rebuild(open(20.0, "Two"))
+    assert(renderer.painted_overlays(&tree).is_none())?
+    let _ = draw(&mut renderer, &tree, 1.5)
+    assert(renderer.painted_overlays(&tree).is_some())?
+    tree.resize(200.0, 100.0)
+    assert(renderer.painted_overlays(&tree).is_none())?
+    let _ = draw(&mut renderer, &tree, 1.5)
+    tree.rebuild(base(20.0))
+    assert(renderer.painted_overlays(&tree).is_none())?
+    let _ = draw(&mut renderer, &tree, 1.5)
+    assert_eq(renderer.painted_overlays(&tree).unwrap().len(), 0)?
+    // Escape takes a tooltip away before the next paint does.
+    let _ = tree.dispatch(Input.Move(100.0, 30.0))
+    tree.advance_visual(500)
+    let _ = draw(&mut renderer, &tree, 1.5)
+    assert_eq(renderer.painted_overlays(&tree).unwrap().len(), 1)?
+    let _ = tree.dispatch(Input.KeyDown(Key.Escape, Modifiers.none()))
+    assert(renderer.painted_overlays(&tree).is_none())?
+}

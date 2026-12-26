@@ -1,0 +1,146 @@
+//! RGBA16Float attachments: super-white values survive a pass that a later pass samples (#2130).
+priv use std.env
+
+priv use drawing.{QuadBatch, Texture, TextureFormat, TextureUsage}
+priv use gpu.{Backend, Device}
+priv use render.{BlendMode, RenderConfig}
+
+priv fn float_device(): Result<Device> {
+    let backend = match env.get("CARROT_GPU_COLOR_TEST_BACKEND") {
+        Option.Some(name) if name.as_str() == "gl" => Backend.GL,
+        Option.Some(name) if name.as_str() == "vulkan" => Backend.Vulkan,
+        Option.Some(_) => panic("CARROT_GPU_COLOR_TEST_BACKEND must be gl or vulkan"),
+        Option.None => Backend.Auto,
+    }
+    match Device.open(backend) {
+        Result.Ok(device) => Result.Ok(device),
+        Result.Err(reason) => {
+            if backend != Backend.Auto {
+                panic(format("GPU color backend required: {reason}").as_str())
+            }
+            skip("GPU color adapter unavailable")
+        }
+    }
+}
+
+priv const SHADER: str = r#"
+@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+    return vec4f(array<vec2f, 3>(vec2f(-1, -1), vec2f(3, -1), vec2f(-1, 3))[i], 0, 1);
+}
+@fragment fn radiance() -> @location(0) vec4f { return vec4f(0.25, 2.0, 4.0, 1.0); }
+@group(0) @binding(0) var hdr: texture_2d<f32>;
+@fragment fn tonemap(@builtin(position) p: vec4f) -> @location(0) vec4f {
+    let light = textureLoad(hdr, vec2i(p.xy), 0).rgb;
+    return vec4f(light / (vec3f(1.0) + light), 1.0);
+}
+"#
+
+// Draw linear radiance `draws` times into the intermediate, then tone-map it to 8 bits.
+priv fn two_passes(device: &Device, middle: &Texture, blend: BlendMode, draws: usize): Result<List<u8>> {
+    let shader = device.shader(SHADER)?
+    let mut scene = RenderConfig.new()
+    scene.fragment_entry = "radiance".to_string()
+    scene.color = middle.format()
+    scene.blend = blend
+    let scene_pipe = device.render_pipeline(&shader, &scene)?
+    let mut last = RenderConfig.new()
+    last.fragment_entry = "tonemap".to_string()
+    let last_pipe = device.render_pipeline(&shader, &last)?
+    let mut bind = last_pipe.bind_group_layout(0)?.bindings()?
+    bind.texture(0, &middle.view()?)?
+    let group = bind.finish()?
+    let display = device.render_target(1, 1)?
+    let mut first = device.command_encoder()?.begin_render(middle, 0)?
+    first.set_pipeline(&scene_pipe)?
+    for _i in 0..draws {
+        first.draw(3)?
+    }
+    let mut second = first.end()?.begin_render(&display, 0)?
+    second.set_pipeline(&last_pipe)?
+    second.set_bind_group(0, &group)?
+    second.draw(3)?
+    device.queue()?.submit(second.end()?.finish()?)?
+    Result.Ok(device.read_rgba_raw(&display)?)
+}
+
+priv fn near(actual: &List<u8>, expected: [u8; 4]): Result<()> {
+    for i in (0 as usize)..4 {
+        assert((actual[i] as i32 - expected[i] as i32).abs() <= 1)?
+    }
+    Result.Ok(())
+}
+
+#[
+    pass_env("CARROT_WGPU_LIBRARY"),
+    pass_env("CARROT_GPU_COLOR_TEST_BACKEND"),
+    pass_env("XDG_RUNTIME_DIR"),
+    pass_env("EGL_PLATFORM"),
+    pass_env("LIBGL_ALWAYS_SOFTWARE"),
+    pass_env("VK_DRIVER_FILES"),
+    pass_env("LD_LIBRARY_PATH"),
+    pass_env("LP_NUM_THREADS"),
+]
+test "a half-float intermediate keeps radiance above one for tone mapping" {
+    let device = float_device()?
+    let usage = TextureUsage.render_attachment().combine(TextureUsage.texture_binding())
+    // The 8-bit control clamps 2.0 and 4.0 to 1.0 before the second pass reads them.
+    let control = device.texture_with_usage(1, 1, TextureFormat.Rgba8Unorm, usage)?
+    near(&two_passes(&device, &control, BlendMode.Replace, 1)?, [51, 128, 128, 255])?
+    let hdr = device.texture_with_usage(1, 1, TextureFormat.Rgba16Float, usage)?
+    assert_eq(hdr.format(), TextureFormat.Rgba16Float)?
+    near(&two_passes(&device, &hdr, BlendMode.Replace, 1)?, [51, 170, 204, 255])?
+    // Blending works on the unclamped values too: an opaque source replaces what is below it.
+    let short = device.texture(1, 1, TextureFormat.Rgba16Float)?
+    assert_eq(short.usage(), usage)?
+    near(&two_passes(&device, &short, BlendMode.Premultiplied, 2)?, [51, 170, 204, 255])?
+}
+
+#[
+    pass_env("CARROT_WGPU_LIBRARY"),
+    pass_env("CARROT_GPU_COLOR_TEST_BACKEND"),
+    pass_env("XDG_RUNTIME_DIR"),
+    pass_env("EGL_PLATFORM"),
+    pass_env("LIBGL_ALWAYS_SOFTWARE"),
+    pass_env("VK_DRIVER_FILES"),
+    pass_env("LD_LIBRARY_PATH"),
+    pass_env("LP_NUM_THREADS"),
+]
+test "a half-float texture refuses copies, storage, multisampling and mismatched pipelines" {
+    let mut device = float_device()?
+    let format = TextureFormat.Rgba16Float
+    let render = TextureUsage.render_attachment()
+    for extra in [TextureUsage.copy_src(), TextureUsage.copy_dst(), TextureUsage.storage_binding()] {
+        match device.texture_with_usage(1, 1, format, render.combine(extra)) {
+            Result.Ok(_) => assert(false)?,
+            Result.Err(problem) => assert(problem.message.contains("render attachment and texture binding"))?,
+        }
+    }
+    assert(device.multisampled_color(1, 1, format).is_err())?
+    let shader = device.shader(SHADER)?
+    let mut config = RenderConfig.new()
+    config.fragment_entry = "radiance".to_string()
+    config.color = format
+    assert(device.render_pipeline_multisampled(&shader, &config).is_err())?
+    let float_pipe = device.render_pipeline(&shader, &config)?
+    config.depth = Option.Some(format)
+    assert(device.render_pipeline(&shader, &config).is_err())?
+
+    let hdr = device.texture(1, 1, format)?
+    assert(device.read_rgba(&hdr).is_err())?
+    let pixel: [u8; 4] = [0, 0, 0, 255]
+    assert(device.update_rgba(&hdr, pixel[0..4]).is_err())?
+    // A pipeline for one color format cannot draw into the other.
+    let target = device.render_target(1, 1)?
+    let mut pass = device.command_encoder()?.begin_render(&target, 0)?
+    let _ = pass.set_pipeline(&float_pipe)
+    assert(pass.draw(3).is_err())?
+    drop(pass)
+    // The quad batch composites into 8-bit targets only.
+    let atlas = device.rgba_texture(1, 1, pixel[0..4])?
+    let mut batch = QuadBatch.new()
+    batch.rect(0.0, 0.0, 1.0, 1.0, 0.0, 0xffffffff)
+    assert(device.draw_batch(&hdr, &batch, &atlas, 0).is_err())?
+    // Refusals leave the device usable.
+    device.poll()?
+    near(&two_passes(&device, &hdr, BlendMode.Replace, 1)?, [51, 170, 204, 255])?
+}

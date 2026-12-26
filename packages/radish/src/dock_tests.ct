@@ -1,10 +1,14 @@
 //! Docking: moves, drags, keys, splitters, saved layouts and their recovery.
 priv use app.App
+priv use contrast_audit.contrast_ratio
 priv use dock.{Dock, DockError, DockEvent, DockPanel, DockPlace}
 priv use driver.Driver
 priv use events.{Input, Key, Modifiers}
 priv use platform_access.Role
-priv use tree.{Element, button, column}
+priv use render.Renderer
+priv use render_style.Theme
+priv use retained.Tree
+priv use tree.{Element, button, column, stack, text}
 
 priv struct Desk {
     dock: Dock,
@@ -186,4 +190,89 @@ test "a broken layout changes nothing" {
 test "the workspace renders the same image each time" {
     let image = opened().screenshot().unwrap()
     assert(opened().matches(&image))?
+}
+
+priv fn issue_theme(): Theme {
+    let mut theme = Theme.dark()
+    theme.text = 0xe7e9edff
+    theme.accent = 0xa6d7c6ff
+    theme.on_accent = 0x101715ff
+    theme.hover = 0x94c8b7ff
+    theme
+}
+
+// One group with an inactive "Editor" tab, above an ordinary primary button.
+priv fn tabs_and_button(): Tree<DockEvent> {
+    let dock = Dock.new(panels()).unwrap()
+    let content = |_id: str| text<DockEvent>("")
+    let view = dock.view<DockEvent, _>(500.0, 100.0, content, |event| event)
+    let mut tree = Tree<DockEvent>.new(500.0, 160.0)
+    tree.rebuild(stack([
+            view.at(0.0, 0.0),
+            button("Primary").on_press(DockEvent.Cancel).key("primary").width(132.0).height(36.0).at(0.0, 110.0),
+        ]))
+    tree
+}
+
+priv fn pixel(image: &List<u8>, x: usize, y: usize): u32 {
+    let at = (y * 500 + x) * 4
+    ((image[at] as u32) << 24) | ((image[at + 1] as u32) << 16) | ((image[at + 2] as u32) << 8) | 255
+}
+
+// The best contrast that the painted glyphs of a box reach against its own fill.
+priv fn ink_contrast(image: &List<u8>, fill: u32, x: usize, y: usize, width: usize, height: usize): f64 {
+    let mut best = 1.0
+    for row in y..y + height {
+        for col in x..x + width {
+            best = best.max(contrast_ratio(pixel(image, col, row), fill))
+        }
+    }
+    best
+}
+
+test "hovered, pressed and focused tabs stay readable beside a primary button in every theme" {
+    let themes = [
+        Theme.light(),
+        Theme.dark(),
+        Theme.classic_light(),
+        Theme.classic_dark(),
+        Theme.preferences(false, true, false),
+        Theme.preferences(true, true, false),
+        issue_theme(),
+    ]
+    for theme in themes {
+        let mut tree = tabs_and_button()
+        let mut renderer = Renderer.new()
+        renderer.theme = theme
+        let tab = tree.find_key("tab-editor").unwrap()
+        let left = tree.nodes[tab].bounds.x as usize
+        let fill_at = |image: &List<u8>|: u32 { pixel(image, left + 5, 15) }
+        let still = renderer.draw(&tree, 500, 160, 1.0)
+
+        // Hover: the fill or the high-contrast line changes, and the title stays readable on it.
+        let _ = tree.dispatch(Input.Move(left as f64 + 60.0, 15.0))
+        let hovered = renderer.draw(&tree, 500, 160, 1.0)
+        assert(hovered != still)?
+        let fill = fill_at(&hovered)
+        assert(fill != theme.hover || theme.hover == theme.background)?
+        assert(ink_contrast(&hovered, fill, left + 10, 8, 60, 16) >= 4.5)?
+
+        // Pressed, with an app that has not made the tab active yet.
+        let _ = tree.dispatch(Input.Down(left as f64 + 60.0, 15.0))
+        let pressed = renderer.draw(&tree, 500, 160, 1.0)
+        let fill = fill_at(&pressed)
+        assert(ink_contrast(&pressed, fill, left + 10, 8, 60, 16) >= 4.5)?
+        let _ = tree.dispatch(Input.Up(left as f64 + 60.0, 15.0))
+
+        // The press also focused the tab: its line stands out from the hovered fill.
+        let focused = renderer.draw(&tree, 500, 160, 1.0)
+        assert_eq(pixel(&focused, left + 60, 26), theme.focus)?
+        assert(contrast_ratio(theme.focus, fill_at(&focused)) >= 3.0)?
+
+        // The primary button keeps its own hover token under its own label color.
+        let _ = tree.dispatch(Input.Move(60.0, 128.0))
+        let primary = renderer.draw(&tree, 500, 160, 1.0)
+        assert_eq(pixel(&primary, 12, 128), theme.hover)?
+        assert(ink_contrast(&primary, theme.hover, 20, 116, 92, 24) >= 4.5)?
+    }
 }

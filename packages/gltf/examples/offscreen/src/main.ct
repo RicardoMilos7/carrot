@@ -1,4 +1,4 @@
-use gltf.{Asset, Scene, load}
+use gltf.{Asset, Scene, load, load_model}
 use graphics.{Canvas, Paint, Path}
 use images.{Format, Image, Rgba}
 
@@ -68,4 +68,16 @@ test "external binary is resolved only from caller-owned assets" {
     assert(load(embed("fixtures/triangle.gltf"), &empty).is_err())?
     let asset = Asset { uri: String.from("triangle.bin"), bytes: List<u8>.from([0]) }
     assert(load(embed("fixtures/triangle.gltf"), &List<Asset>.from([asset])).is_err())?
+}
+
+test "the images package decodes a model's embedded base color texture" {
+    let model = load_model(embed("fixtures/rich.glb"), &List<Asset>.new())?
+    let color = model.materials[0].base_color_texture.unwrap()
+    let picture = images.decode(model.images[model.textures[color.texture].image].bytes.as_slice())?
+    assert_eq((picture.width(), picture.height()), (2, 2))?
+    // Red and green above blue and transparent, as the texture coordinates' top-left origin expects.
+    assert_eq(picture.get_pixel(0, 0).unwrap(), Rgba.new(255, 0, 0, 255))?
+    assert_eq(picture.get_pixel(1, 0).unwrap(), Rgba.new(0, 255, 0, 255))?
+    assert_eq(picture.get_pixel(0, 1).unwrap(), Rgba.new(0, 0, 255, 255))?
+    assert_eq(picture.get_pixel(1, 1).unwrap().a, 0)?
 }

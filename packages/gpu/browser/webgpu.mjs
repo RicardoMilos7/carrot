@@ -32,7 +32,7 @@ export function createWebGpuHost(options = {}) {
         "maxComputeWorkgroupSizeY", "maxComputeWorkgroupSizeZ",
     ];
     const formats = [
-        "rgba8unorm", undefined, "bgra8unorm", "depth24plus", "depth24plus-stencil8",
+        "rgba8unorm", "rgba16float", "bgra8unorm", "depth24plus", "depth24plus-stencil8",
         "r8unorm", "rg8unorm", "bc1-rgba-unorm",
     ];
     const compares = [
@@ -870,6 +870,10 @@ export function createWebGpuHost(options = {}) {
                 if (!width || !height || !usage || !mipLevelCount || mipLevelCount > 1 + Math.floor(Math.log2(Math.max(width, height)))
                     || ![1, 4].includes(sampleCount) || (sampleCount > 1 && (mipLevelCount !== 1 || !(usage & 16)))) {
                     throw new RangeError("Invalid texture extent, usage, mip or sample count");
+                }
+                // Render and sample only: the copy and readback paths handle 8-bit texels.
+                if (format === "rgba16float" && ((usage & ~(4 | 16)) || mipLevelCount !== 1 || sampleCount !== 1)) {
+                    throw new TypeError("rgba16float supports only single-level render attachment and texture binding usage");
                 }
                 const value = device.value.createTexture({size: {width, height}, format, usage, mipLevelCount, sampleCount});
                 return add("texture", value, device, {straight: req.alpha === 1 || req.alpha === "straight"}, context);
