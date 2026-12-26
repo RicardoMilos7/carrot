@@ -532,6 +532,9 @@ fn parses_clean(text: &str) -> bool {
 /// and a much larger one would need the memory that merging saves (`spec/test-runner.md`, "Merged doc tests").
 const MAX_MERGED: usize = 48;
 
+/// The memory one build of a merged program may need: Turnip's took about 350 MiB each and Radish's about 900.
+const PROGRAM_MEMORY: u64 = 512 << 20;
+
 /// The variable a merged program's `main` reads the number of the example to run from. It is not an argument, so an
 /// example sees the arguments it would see alone.
 pub(super) const DOC_TEST_INDEX: &str = "CARROT_DOC_TEST";
@@ -579,6 +582,7 @@ pub(super) fn build(
     // A program uses several threads itself, for its checks and its code generation units, and each program holds the
     // whole package it is checked with. Half as many programs as threads keep the CPUs busy with half that memory.
     let jobs = carrot_codegen::resolve_jobs(crate::jobs_or_default(jobs)).div_ceil(2).min(programs.len()).max(1);
+    let jobs = carrot_jobs::memory::workers_now(jobs, PROGRAM_MEMORY);
     let setup = Setup { root, options, backend, parallel: jobs > 1 };
     let mut results = Vec::with_capacity(doc.len());
     // Warm each package's checked-library (`.ctlib`) and compiled-archive caches sequentially before fanning out

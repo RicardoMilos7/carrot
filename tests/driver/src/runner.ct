@@ -10,7 +10,7 @@ use std.time.Instant
 //   -v, --verbose       show diffs and compiler output for failures, and each test as it starts and ends
 //   -l, --list          list the tests that would run, without running them
 //   -t, --timeout SEC   seconds allowed per test (default 1200)
-//   -j, --jobs N        tests to run in parallel (default: the CPU count, at most 8; 1 is sequential)
+//   -j, --jobs N        tests to run in parallel (default: the CPU count, at most 8, or fewer when memory is low; 1 is sequential)
 //   -n, --repeat N      run each selected test N times; a test fails when any run fails
 //   --sanitize LIST     build every `run` and `carrot-test` test with `--sanitize=LIST`
 //   -h, --help          show this help
@@ -61,7 +61,7 @@ fn usage_text(): String {
     out.push_str("  -l, --list          list the tests that would run, without running them\n")
     out.push_str("  -t, --timeout SEC   seconds allowed per test (default 1200)\n")
     out.push_str(
-        "  -j, --jobs N        tests to run in parallel (default: the CPU count, at most 8; 1 is sequential)\n",
+        "  -j, --jobs N        tests to run in parallel (default: the CPU count, at most 8, or fewer when memory is low; 1 is sequential)\n",
     )
     out.push_str(
         "  -n, --repeat N      run each selected test N times; a test fails when any run fails (for stress tests)\n",

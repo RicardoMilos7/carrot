@@ -348,9 +348,9 @@ test passes. The runner runs tests in parallel by default; `-j N` sets the worke
 the same order either way. The driver makes one pool of job slots (`spec/build-tool.md`, BT15) for itself and every
 compiler it starts, or joins the one it runs under: its workers and the compilers' threads together use as many threads as
 there are CPUs, or `CARROT_JOBS` when it is set. A check that runs many commands at once (`check_ctlib`, `check_check`,
-`check_diagnostics`, `check_skill`) takes `-j N` too. While memory is low, which the driver reads on Linux, a worker
-starts nothing beside running work, and the package phase of `check_ctlib` starts only as many workers as fit at 3 GiB
-each. Core dumps of what the driver starts are off unless `CARROT_CORE_DUMPS=1` is set. The rules have unit tests:
+`check_diagnostics`, `check_skill`) takes `-j N` too. Without `-j` no more workers start than fit in the free
+memory at 3 GiB each, the size of a compiler that builds the largest packages, and while memory is low a worker starts
+nothing beside running work. The driver reads the memory, and the limit of its control group, on Linux. Core dumps of what the driver starts are off unless `CARROT_CORE_DUMPS=1` is set. The rules have unit tests:
 `target/ci/carrot test --lib tests/driver`. With `-v`, each test's start and end, with its time, also go to standard error
 as they happen, so a run that is killed still shows which tests were running.
 

@@ -14,7 +14,7 @@ use tempfile.TempDir
 // The first worker of a program owns the program's implicit slot, as in make's protocol, so a worker always runs and a
 // program under an exhausted pool still finishes.
 
-use harness.{base_name, parse_i64, read_text, split_words, temp_dir}
+use harness.{base_name, parent_dir, parse_i64, read_text, split_words, temp_dir, text_lines}
 
 c {
     // Unix. The `open` of a FIFO for reading and writing never waits for another process.
@@ -47,9 +47,9 @@ const SEMAPHORE_ACCESS: u32 = 1048576 | 2
 
 /// The most workers a check starts unless `-j` asks for another number.
 const MOST_WORKERS: usize = 8
-/// The memory one `carrot test` of an official package may need: the largest ones from source use 3 to 5 GiB, the rest
-/// well under one.
-const PACKAGE_MEMORY: u64 = 3 * GIB
+/// The memory one compiler may need. The programs and tests of the largest packages take 3 to 5 GiB, most others well
+/// under one.
+const COMPILER_MEMORY: u64 = 3 * GIB
 const GIB: u64 = 1073741824
 
 // ---- policy -----------------------------------------------------------------------------------
@@ -129,12 +129,43 @@ fn jobs_option(args: &List<String>): Result<(Option<usize>, List<String>), Strin
 
 // ---- memory -----------------------------------------------------------------------------------
 
-/// The machine's memory and what is free of it, or `None` where `/proc/meminfo` does not say.
+/// The memory and what is free of it, or `None` where `/proc/meminfo` does not say: the machine's, or that of the
+/// control group this program is limited to.
 fn memory_state(): Option<(u64, u64)> {
     if os != Os.Linux {
         return Option.None
     }
-    meminfo(read_text("/proc/meminfo").as_str())
+    let (mut total, mut available) = meminfo(read_text("/proc/meminfo").as_str())?
+    // Only version 2 has the one hierarchy (`0::<path>`); every group above this program can have a limit.
+    for line in text_lines(read_text("/proc/self/cgroup").as_str()).iter() {
+        if !line.starts_with("0::/") {
+            continue
+        }
+        let mut group = line[3..line.len()].to_string()
+        while group.len() > 1 {
+            let file = |name: str| read_text(format("/sys/fs/cgroup{}/{}", group, name).as_str())
+            let (max, current, stat) = (file("memory.max"), file("memory.current"), file("memory.stat"))
+            if let Option.Some((limit, free)) = group_state(max.as_str(), current.as_str(), stat.as_str()) {
+                total = min(total, limit)
+                available = min(available, free)
+            }
+            group = parent_dir(group.as_str())
+        }
+    }
+    Option.Some((total, available))
+}
+
+/// A control group's limit and what is left of it; `None` without a limit (`max`). File pages nobody used lately are
+/// given back when needed, so they count as free.
+fn group_state(max: str, current: str, stat: str): Option<(u64, u64)> {
+    let limit = parse_i64(max.trim())? as u64
+    let mut used = parse_i64(current.trim())? as u64
+    for line in text_lines(stat).iter() {
+        if line.starts_with("inactive_file ") {
+            used = used.saturating_sub(parse_i64(line[14..line.len()].trim())? as u64)
+        }
+    }
+    Option.Some((limit, limit.saturating_sub(used)))
 }
 
 fn meminfo(text: str): Option<(u64, u64)> {
@@ -273,7 +304,9 @@ fn make_pool(size: usize): Option<(JobPool, String)> {
 fn check_workers(args: &List<String>): Result<usize, String> {
     let asked = jobs_option(args)?.0
     let caller = env.get("CARROT_JOBS").unwrap_or(String.new())
-    Result.Ok(worker_count(asked, pool_size(thread.available_parallelism(), caller.as_str())))
+    let workers = worker_count(asked, pool_size(thread.available_parallelism(), caller.as_str()))
+    // Workers that start together all see the memory none of them has used yet, so they are counted first.
+    Result.Ok(if asked.is_some() { workers } else { fitting_workers(workers, COMPILER_MEMORY, memory_state()) })
 }
 
 // ---- running jobs ------------------------------------------------------------------------------
@@ -396,6 +429,14 @@ test "the memory that is available is read from meminfo" {
     let text = "MemTotal:       32000 kB\nMemFree:          10 kB\nMemAvailable:    8000 kB\n"
     assert_eq(meminfo(text), Option.Some((32768000, 8192000)))?
     assert_eq(meminfo("MemTotal: 5 kB\n"), Option.None)?
+}
+
+test "a control group's limit counts when it has one" {
+    let stat = "anon 5\ninactive_file 200\n"
+    assert_eq(group_state("1000\n", "700\n", stat), Option.Some((1000, 500)))?
+    assert_eq(group_state("600\n", "700\n", stat), Option.Some((600, 100)))?
+    assert_eq(group_state("max\n", "700\n", stat), Option.None)?
+    assert_eq(group_state("", "", ""), Option.None)?
 }
 
 test "-j is taken out of a check's arguments" {

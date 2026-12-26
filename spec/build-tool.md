@@ -400,7 +400,8 @@ the memory that is free (issue #2110).
 - What counts is the memory of the machine, or of the control group the process runs in when its limit is lower
   (cgroup version 2). It is read on Linux, macOS, and Windows; where it cannot be read, nothing is limited.
 - An eighth of the memory, at most 4 GiB, is kept free for everything else.
-- Before code generation starts its threads, their number is lowered to as many as fit in the rest at 128 MiB each.
+- Before code generation starts its threads, their number is lowered to as many as fit in the rest at 128 MiB each, and
+  before doc tests are built, the number of programs built at once to as many as fit at 512 MiB each.
 - While less than the reserve is free, a process starts no such work beside work of the same kind that is running. One
   always runs, so a build under too little memory is slow and does not stop.
 - **There is no fixed budget.** `carrot` has no option for a hard limit of its own: it could only stop the build, and the

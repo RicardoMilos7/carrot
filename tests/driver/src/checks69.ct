@@ -6,7 +6,7 @@ use std.fs
 
 use checks61.{conformance_cases61, elapsed_masked61}
 use harness.{Checker, ProcOut, find_carrot, head_text, is_file, repo_root, run_command, strip_cr, succeeded, text_lines}
-use jobs.{PACKAGE_MEMORY, check_workers, each_job, fitting_workers, memory_state}
+use jobs.{check_workers, each_job}
 
 /// The environment of a build that checks and compiles the libraries with the program, as if there were none.
 fn from_source69(): List<String> {
@@ -171,8 +171,7 @@ fn check_ctlib(args: &List<String>): i32 {
         Result.Err(e) => checker.problem(format("packages/ cannot be read: {}", e).as_str()),
     }
     checker.check(packages.len() > 20, format("only {} official packages found", packages.len()).as_str())
-    let fitting = fitting_workers(workers, PACKAGE_MEMORY, memory_state())
-    run_jobs69(carrot.as_str(), root.as_str(), &packages, fitting, &mut checker)
+    run_jobs69(carrot.as_str(), root.as_str(), &packages, workers, &mut checker)
 
     // The conformance suite itself is this program without arguments.
     let driver = env.args()[0].clone()
