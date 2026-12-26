@@ -9,6 +9,7 @@ priv use graphics.{ColorType, Image}
 
 priv use builtin_icons.IconMasks
 priv use inspect_dev.Inspector
+priv use overlay_bounds.{OverlayFrame, overlay_frame, shadow_clip, shadow_depth}
 priv use render_controls.paint_control
 priv use render_cpu.{RendererStats, Software, damage}
 priv use render_effects.ShadowCache
@@ -160,6 +161,8 @@ struct Renderer {
     priv software: Software,
     priv gpu: GpuPainter,
     priv scratch: DisplayList,
+    // The floating surfaces of the last recorded frame, for painted_overlays.
+    priv overlays: Option<OverlayFrame>,
 }
 
 Renderer {
@@ -188,6 +191,7 @@ Renderer {
             software,
             gpu: GpuPainter.new(),
             scratch: DisplayList.new(0, 0, 0),
+            overlays: Option.None,
         }
     }
 
@@ -332,20 +336,14 @@ Renderer {
 
     // Paint the outer halo within the parent's clip, outside the content's own clip/cache.
     priv fn elevation<M>(&mut self, frame: &mut DisplayList, tree: &Tree<M>, i: usize) {
+        // shadow-lg for dialogs, shadow-md for menus: a soft drop a few pixels below.
+        let depth = shadow_depth(&self.theme, tree, i) orelse return
         let node = &tree.nodes[i]
-        let kind = node.element.kind
-        let lift = self.theme.elevation
-        let popover = kind == Kind.Menu && node.element.label.is_empty() && node.element.popover.is_some()
-        if lift <= 0.0 || (kind != Kind.Dialog && kind != Kind.Tooltip && !popover) {
-            return
-        }
-        let clip = if node.element.popover.is_some() { tree.content_viewport() } else { tree.nodes[node.parent].clip }
+        let clip = shadow_clip(tree, i)
         let r = node.bounds
         frame.save()
         frame.clip(clip.x, clip.y, clip.width, clip.height)
-        // shadow-lg for dialogs, shadow-md for menus: a soft drop a few pixels below.
         let radius = node.element.style.radius orelse self.theme.radius
-        let depth = if kind == Kind.Dialog { 4.0 * lift } else { 2.0 * lift }
         self.shadows.draw(frame, r.x, r.y + depth, r.width, r.height, radius, 2.0 * depth, self.theme.shadow)
         frame.restore()
     }
@@ -630,6 +628,7 @@ Renderer {
         self.layer_cache_bytes = 0
         if !frame.valid_size() {
             self.layers.clear()
+            self.overlays = Option.None
             return frame
         }
         if self.atlas.use_font_source(tree.text_face, &tree.startup_font, scale) {
@@ -647,7 +646,8 @@ Renderer {
                 }
             }
         }
-        paint_overlay(&mut frame, &mut self.atlas, &self.theme, tree)
+        let tooltip = paint_overlay(&mut frame, &mut self.atlas, &self.theme, tree)
+        self.overlays = Option.Some(overlay_frame(&self.theme, tree, frame.device_scale(), tooltip))
         if let Option.Some(tools) = self.inspector {
             if tools.visible {
                 tools.paint(

@@ -88,8 +88,9 @@ applies if you ship its libraries.
   See the [graphics guide](/packages/graphics/) for coordinate conventions and examples.
 - [`fonts`](/api/fonts/index.html) — inspect fonts and work with glyphs, shaping, and text rasterization.
   See the [fonts guide](/packages/fonts/) for the available providers and supported fonts.
-- [`gltf`](/api/gltf/index.html) — load a bounded subset of static glTF and GLB geometry into triangles.
-  It is not a complete 3D scene runtime or renderer.
+- [`gltf`](/api/gltf/index.html) — load a bounded subset of static glTF and GLB scenes. `load_model` keeps
+  indexed meshes, normals, texture coordinates, metallic-roughness materials and encoded images; `load` flattens a
+  plain scene into colored triangles. Neither is a complete 3D scene runtime or renderer.
 - [`audio`](/api/audio/index.html) — decode, encode, resample, and process audio; use supported native devices for
   playback and capture. The [audio guide](/packages/audio/) separates file processing from device I/O.
 

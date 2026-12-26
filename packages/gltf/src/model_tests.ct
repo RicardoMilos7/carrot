@@ -1,0 +1,232 @@
+//! Loading normals, texture coordinates, materials, textures and images (#2129).
+priv use gltf.{Asset, load}
+priv use model.{AlphaMode, Filter, ImageFormat, Instance, Model, Wrap, load_model}
+
+priv fn rich(): [u8] {
+    embed("fixtures/rich.glb")
+}
+
+priv fn plain(): [u8] {
+    embed("fixtures/plain.glb")
+}
+
+priv fn same<const N: usize>(actual: [f32; N], expected: [f32; N]): bool {
+    actual == expected
+}
+
+// The rich file's JSON with an external buffer, so a test can change one part of it.
+priv fn rich_json(): String {
+    let length = (rich()[12] as usize) | ((rich()[13] as usize) << 8)
+    let json = str.from_utf8(rich()[20..20 + length]).unwrap()
+    json.replace("\"byteLength\":172", "\"uri\":\"mesh.bin\",\"byteLength\":172")
+}
+
+priv fn rich_assets(): List<Asset> {
+    let length = (rich()[12] as usize) | ((rich()[13] as usize) << 8)
+    let bytes = rich()[28 + length..rich().len()].to_list()
+    List<Asset>.from([Asset { uri: "mesh.bin".to_string(), bytes }])
+}
+
+priv fn changed(from: str, to: str): Result<Model> {
+    let json = rich_json()
+    // A change that matches nothing would test the wrong thing.
+    assert(json.contains(from))?
+    Result.Ok(load_model(json.replace(from, to).as_bytes(), &rich_assets())?)
+}
+
+priv fn refused(from: str, to: str, reason: str): Result<()> {
+    match changed(from, to) {
+        Result.Ok(_) => panic("accepted: {to}"),
+        Result.Err(problem) => {
+            let text = "{problem}"
+            if !text.contains(reason) {
+                panic("{to}: {text}")
+            }
+        }
+    }
+    Result.Ok(())
+}
+
+test "a rich GLB keeps normals, texture coordinates, material and embedded image" {
+    let model = load_model(rich(), &List<Asset>.new())?
+    assert_eq(model.instances.len(), 1)?
+    assert_eq((model.instances[0].node, model.instances[0].mesh), (0, 0))?
+    let shape = &model.meshes[0].primitives[0]
+    assert(shape.positions == List<[f32; 3]>.from([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]))?
+    let up: [f32; 3] = [0.0, 1.0, 0.0]
+    assert(shape.normals.clone().unwrap() == List<[f32; 3]>.from([up, up, up]))?
+    assert_eq(shape.texcoords.len(), 1)?
+    assert(shape.texcoords[0] == List<[f32; 2]>.from([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]]))?
+    assert_eq(shape.indices, List<u32>.from([0, 1, 2]))?
+    assert(!shape.indexed && shape.tangents.is_none())?
+
+    let material = &model.materials[shape.material.unwrap()]
+    assert(same(material.base_color, [1.0, 1.0, 1.0, 1.0]))?
+    assert_eq((material.metallic, material.roughness), (0.1, 0.7))?
+    assert_eq(material.alpha_mode, AlphaMode.Opaque)?
+    assert(material.normal_texture.is_none() && !material.double_sided)?
+    let used = material.base_color_texture.unwrap()
+    assert_eq((used.texture, used.texcoord), (0, 0))?
+    let texture = &model.textures[used.texture]
+    let sampler = model.samplers[texture.sampler.unwrap()]
+    assert_eq((sampler.mag, sampler.min), (Option.Some(Filter.Nearest), Option.Some(Filter.Nearest)))?
+    assert(sampler.mip.is_none())?
+    assert_eq((sampler.wrap_s, sampler.wrap_t), (Wrap.ClampToEdge, Wrap.ClampToEdge))?
+    let image = &model.images[texture.image]
+    assert_eq(image.format, ImageFormat.Png)?
+    assert(image.uri.is_none())?
+    // The exact PNG from the buffer view: 76 bytes at offset 96.
+    assert_eq(image.bytes, rich_assets()[0].bytes[96..172].to_list())?
+}
+
+test "a plain GLB has explicit gaps and the flat loader still refuses a rich one" {
+    let none = List<Asset>.new()
+    let model = load_model(plain(), &none)?
+    let shape = &model.meshes[0].primitives[0]
+    assert(shape.normals.is_none() && shape.tangents.is_none() && shape.texcoords.is_empty())?
+    assert(model.textures.is_empty() && model.images.is_empty())?
+    let flat = load(plain(), &none)?
+    assert_eq(flat.triangles.len(), 1)?
+    assert(same(flat.triangles[0].b, [1.0, 0.0, 0.0]))?
+    match load(rich(), &none) {
+        Result.Ok(_) => assert(false)?,
+        Result.Err(problem) => assert("{problem}".contains("load_model"))?,
+    }
+}
+
+test "indices, transforms and instances keep their vertex correspondence" {
+    // Two nodes place one mesh. The second mirrors X and stretches Y under a parent that moves it.
+    let json = rich_json()
+        .replace(
+            "\"nodes\":[{{\"mesh\":0}}]",
+            "\"nodes\":[{{\"mesh\":0,\"children\":[1]}},{{\"translation\":[5,0,0],\"children\":[2]}},{{\"mesh\":0,\"scale\":[-1,4,1]}}]",
+        )
+        .replace("\"TEXCOORD_0\":2}}", "\"TEXCOORD_0\":2}},\"indices\":3")
+        .replace(
+            "\"type\":\"VEC2\"}}",
+            "\"type\":\"VEC2\"}},{{\"bufferView\":4,\"componentType\":5123,\"count\":3,\"type\":\"SCALAR\"}}",
+        )
+        .replace(
+            "\"byteOffset\":96,\"byteLength\":76}}",
+            "\"byteOffset\":96,\"byteLength\":76}},{{\"buffer\":1,\"byteLength\":6}}",
+        )
+        .replace("\"byteLength\":172}}", "\"byteLength\":172}},{{\"uri\":\"index.bin\",\"byteLength\":6}}")
+    let mut assets = rich_assets()
+    assets.push(Asset { uri: "index.bin".to_string(), bytes: List<u8>.from([2, 0, 0, 0, 1, 0]) })
+    let model = load_model(json.as_bytes(), &assets)?
+    let shape = &model.meshes[0].primitives[0]
+    assert(shape.indexed)?
+    assert_eq(shape.indices, List<u32>.from([2, 0, 1]))?
+    assert(same(shape.positions[1], [1.0, 0.0, 0.0]))?
+    assert_eq(model.instances.len(), 2)?
+    let far = model.instances[1]
+    assert_eq((far.node, far.mesh), (2, 0))?
+    assert(same(far.position([1.0, 1.0, 0.0]), [4.0, 4.0, 0.0]))?
+    assert(far.mirrored() && !model.instances[0].mirrored())?
+    assert(same(far.normal([0.0, 1.0, 0.0]), [0.0, 1.0, 0.0]))?
+    assert(same(far.normal([1.0, 0.0, 0.0]), [-1.0, 0.0, 0.0]))?
+    // An index past the last vertex is an error, not a read of other data.
+    assets[1].bytes[0] = 3
+    assert(load_model(json.as_bytes(), &assets).is_err())?
+}
+
+test "a normal stays perpendicular to its surface under a non-uniform scale" {
+    let mut world: [f32; 16] = [0.0; 16]
+    // Rotate a quarter turn about Z after a scale of 3, 1, 2.
+    world[1] = 3.0
+    world[4] = -1.0
+    world[10] = 2.0
+    world[15] = 1.0
+    let placed = Instance { node: 0, mesh: 0, world }
+    let n = placed.normal([0.6, 0.8, 0.0])
+    // (0.8, -0.6, 0) lies in the surface. Compare its transform with the transformed normal.
+    let edge = placed.position([0.8, -0.6, 0.0])
+    assert((n[0] * edge[0] + n[1] * edge[1] + n[2] * edge[2]).abs() < 0.000001)?
+    assert((n[0] * n[0] + n[1] * n[1] + n[2] * n[2] - 1.0).abs() < 0.000001)?
+    assert(same(placed.tangent([1.0, 0.0, 0.0, -1.0]), [0.0, 1.0, 0.0, -1.0]))?
+    let flat = Instance { node: 0, mesh: 0, world: [0.0; 16] }
+    assert(same(flat.normal([0.0, 1.0, 0.0]), [0.0, 0.0, 0.0]))?
+}
+
+test "material factors, texture settings and an external image are read" {
+    let material = "\"normalTexture\":{{\"index\":0,\"scale\":0.5}},\"occlusionTexture\":{{\"index\":0,\"strength\":0.25}},\"emissiveTexture\":{{\"index\":0}},\"emissiveFactor\":[0,0.5,1],\"alphaMode\":\"MASK\",\"alphaCutoff\":0.75,\"doubleSided\":true,\"name\":\"bark\",\"pbrMetallicRoughness\":"
+    let model = changed("\"pbrMetallicRoughness\":", material)?
+    let bark = &model.materials[0]
+    assert_eq(bark.name.clone().unwrap().as_str(), "bark")?
+    assert_eq((bark.alpha_mode, bark.alpha_cutoff), (AlphaMode.Mask, 0.75))?
+    assert_eq((bark.normal_scale, bark.occlusion_strength), (0.5, 0.25))?
+    assert(same(bark.emissive, [0.0, 0.5, 1.0]))?
+    assert(bark.double_sided && bark.normal_texture.is_some() && bark.occlusion_texture.is_some())?
+    assert(bark.emissive_texture.is_some() && bark.metallic_roughness_texture.is_none())?
+
+    let model = changed("\"minFilter\":9728,\"wrapS\":33071", "\"minFilter\":9987,\"wrapS\":33648")?
+    let sampler = model.samplers[0]
+    assert_eq((sampler.min, sampler.mip), (Option.Some(Filter.Linear), Option.Some(Filter.Linear)))?
+    assert_eq(sampler.wrap_s, Wrap.MirroredRepeat)?
+
+    let json = rich_json().replace("\"bufferView\":3,\"mimeType\":\"image/png\"", "\"uri\":\"skin.jpg\"")
+    let mut assets = rich_assets()
+    assert(load_model(json.as_bytes(), &assets).is_err())?
+    assets.push(Asset { uri: "skin.jpg".to_string(), bytes: List<u8>.from([0xff, 0xd8, 0xff, 0xe0]) })
+    let model = load_model(json.as_bytes(), &assets)?
+    assert_eq(model.images[0].format, ImageFormat.Jpeg)?
+    assert_eq(model.images[0].uri.clone().unwrap().as_str(), "skin.jpg")?
+}
+
+test "normalized integer texture coordinates become fractions" {
+    let uv = "\"bufferView\":2,\"componentType\":5126,\"count\":3,\"type\":\"VEC2\""
+    let short = "\"bufferView\":2,\"componentType\":5123,\"normalized\":true,\"count\":3,\"type\":\"VEC2\""
+    let model = changed(uv, short)?
+    // The bytes are the floats 0, 0, 1: the high half of 1.0 is 0x3f80.
+    assert(same(model.meshes[0].primitives[0].texcoords[0][2], [0.0, 16256.0 / 65535.0]))?
+    refused(uv, "\"bufferView\":2,\"componentType\":5123,\"count\":3,\"type\":\"VEC2\"", "component/type")?
+    refused(uv, "\"bufferView\":2,\"componentType\":5121,\"normalized\":true,\"count\":3,\"type\":\"VEC2\"", "stride")?
+}
+
+test "invalid rich data is refused with a reason" {
+    refused("\"NORMAL\":1", "\"NORMAL\":9", "accessor index")?
+    refused("\"NORMAL\":1", "\"NORMAL\":2", "component/type")?
+    refused("\"NORMAL\":1", "\"COLOR_0\":1", "are supported")?
+    refused("\"TEXCOORD_0\":2", "\"TEXCOORD_1\":2", "are supported")?
+    refused("\"count\":3,\"type\":\"VEC2\"", "\"count\":2,\"type\":\"VEC2\"", "different counts")?
+    refused("\"count\":3,\"type\":\"VEC2\"", "\"count\":4,\"type\":\"VEC2\"", "accessor range")?
+    refused("\"material\":0", "\"material\":1", "material index")?
+    refused("\"baseColorTexture\":{{\"index\":0}}", "\"baseColorTexture\":{{\"index\":1}}", "material texture")?
+    refused("{{\"index\":0}}", "{{\"index\":0,\"texCoord\":1}}", "lacks")?
+    refused("\"roughnessFactor\":0.7", "\"roughnessFactor\":1.5", "factor range")?
+    refused("\"pbrMetallicRoughness\"", "\"alphaMode\":\"GLOW\",\"pbrMetallicRoughness\"", "alpha mode")?
+    refused("\"source\":0", "\"source\":1", "texture image")?
+    refused("\"sampler\":0", "\"sampler\":1", "sampler index")?
+    refused("\"wrapS\":33071", "\"wrapS\":1", "wrap mode")?
+    refused("\"magFilter\":9728", "\"magFilter\":9987", "magnification")?
+    refused("\"minFilter\":9728", "\"minFilter\":1", "minification")?
+    refused("\"image/png\"", "\"image/jpeg\"", "MIME")?
+    refused("\"bufferView\":3,\"mimeType\"", "\"bufferView\":0,\"mimeType\"", "PNG or JPEG")?
+    refused("\"bufferView\":3,\"mimeType\"", "\"bufferView\":9,\"mimeType\"", "image buffer view")?
+    refused("\"bufferView\":3,\"mimeType\"", "\"uri\":\"a.png\",\"bufferView\":3,\"mimeType\"", "both")?
+    refused("\"bufferView\":3,\"mimeType\"", "\"uri\":\"../a.png\",\"mimeType\"", "relative path")?
+    refused("\"scene\":0", "\"extensionsRequired\":[\"KHR_texture_transform\"],\"scene\":0", "extension")?
+}
+
+test "repeated images and meshes cannot multiply past the limits" {
+    // 33 images over one 1 MiB view pass every per-view check but not the total.
+    let mut bytes = List<u8>.from([0xff, 0xd8, 0xff, 0xe0])
+    bytes.resize(1024 * 1024, 0)
+    let assets = List<Asset>.from([Asset { uri: "big.bin".to_string(), bytes }])
+    let build = |images: usize|: String {
+        let mut list = String.new()
+        for i in 0..images {
+            if i != 0 {
+                list.push_str(",")
+            }
+            list.push_str("{{\"bufferView\":0,\"mimeType\":\"image/jpeg\"}}")
+        }
+        "{{\"asset\":{{\"version\":\"2.0\"}},\"scenes\":[{{\"nodes\":[]}}],\"nodes\":[],\"meshes\":[],\"accessors\":[],\"buffers\":[{{\"uri\":\"big.bin\",\"byteLength\":1048576}}],\"bufferViews\":[{{\"buffer\":0,\"byteLength\":1048576}}],\"images\":[{list}]}}"
+    }
+    assert_eq(load_model(build(32).as_bytes(), &assets)?.images.len(), 32)?
+    match load_model(build(33).as_bytes(), &assets) {
+        Result.Ok(_) => assert(false)?,
+        Result.Err(problem) => assert("{problem}".contains("byte limit"))?,
+    }
+    assert(load_model(build(129).as_bytes(), &assets).is_err())?
+}

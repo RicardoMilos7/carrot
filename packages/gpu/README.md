@@ -120,6 +120,57 @@ can instead sample a texture view directly. Match writes to its destination's
 `rgba_texture` is a sampleable straight-alpha image, not a render attachment;
 use `texture_with_usage` to combine those roles.
 
+## Keep light above white between passes
+
+An 8-bit target clamps each channel to one. Render linear light into
+`TextureFormat.Rgba16Float` instead, then sample it in a second pass that
+tone-maps to an ordinary target. Here `2.0` becomes 170 of 255, not 128:
+
+```carrot
+use gpu.{Device, GpuError, RenderConfig, TextureFormat}
+
+fn hdr_frame(device: &Device): Result<List<u8>, GpuError> {
+    let shader = device.shader(r#"
+        @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+            return vec4f(array<vec2f, 3>(vec2f(-1, -1), vec2f(3, -1), vec2f(-1, 3))[i], 0, 1);
+        }
+        @fragment fn scene() -> @location(0) vec4f { return vec4f(0.25, 2.0, 4.0, 1.0); }
+        @group(0) @binding(0) var hdr: texture_2d<f32>;
+        @fragment fn tonemap(@builtin(position) p: vec4f) -> @location(0) vec4f {
+            let light = textureLoad(hdr, vec2i(p.xy), 0).rgb;
+            return vec4f(light / (vec3f(1.0) + light), 1.0);
+        }
+    "#)?
+    let mut scene = RenderConfig.new()
+    scene.fragment_entry = "scene".to_string()
+    scene.color = TextureFormat.Rgba16Float
+    let mut tonemap = RenderConfig.new()
+    tonemap.fragment_entry = "tonemap".to_string()
+    let scene_pipeline = device.render_pipeline(&shader, &scene)?
+    let tonemap_pipeline = device.render_pipeline(&shader, &tonemap)?
+
+    let light = device.texture(64, 64, TextureFormat.Rgba16Float)?
+    let display = device.render_target(64, 64)?
+    let mut bindings = tonemap_pipeline.bind_group_layout(0)?.bindings()?
+    bindings.texture(0, &light.view()?)?
+    let source = bindings.finish()?
+
+    let mut first = device.command_encoder()?.begin_render(&light, 0)?
+    first.set_pipeline(&scene_pipeline)?
+    first.draw(3)?
+    let mut second = first.end()?.begin_render(&display, 0)?
+    second.set_pipeline(&tonemap_pipeline)?
+    second.set_bind_group(0, &source)?
+    second.draw(3)?
+    device.queue()?.submit(second.end()?.finish()?)?
+    device.read_rgba_raw(&display)
+}
+```
+
+The format has one mip and one sample, and supports only those two usages.
+Copies, uploads, readback, storage, multisampling, surfaces and `QuadBatch` refuse it,
+so tone-map into an 8-bit target before you present or read a frame.
+
 ## Go lower level
 
 1. Create a shader with `device.shader(wgsl)`. Double WGSL braces in Carrot

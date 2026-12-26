@@ -746,6 +746,38 @@ This PNG was rendered offscreen with software OpenGL. For a live desktop
 run, replace the capture arguments with `x11`, `wayland`, `win32`, or
 `cocoa` and configure the corresponding GPU provider.
 
+## Keep popups above your own GPU image
+
+A host that draws its own GPU image over a Radish frame must leave the popups
+uncovered. After painting, `Renderer.painted_overlays` lists the floating
+surfaces of that frame, back to front, without reading pixels back:
+
+```carrot
+use radish.{Renderer, Tree, button, popover, stack}
+
+fn main() {
+    let mut tree = Tree<i32>.new(200.0, 120.0)
+    let mut renderer = Renderer.new()
+    let filter = button("Filter").on_press(1).key("filters")
+    tree.rebuild(stack([filter, popover("filters", button("Reset").on_press(2), 0)]))
+    renderer.paint(&tree, 200, 120, 1.0)
+    match renderer.painted_overlays(&tree) {
+        Option.Some(overlays) => for overlay in overlays.iter() {
+            println("{overlay.kind:?}: keep {overlay.painted.width} x {overlay.painted.height} clear")
+        }
+        Option.None => println("the tree changed: paint it again")
+    }
+}
+```
+
+Each `PaintedOverlay` has a `kind` (`Modal`, `Panel` or `Tooltip`) and an `id`.
+`bounds` is the surface itself. `painted` also covers its shadow and focus ring,
+is clipped to the window, and is rounded out to whole physical pixels. Both use
+logical coordinates; multiply by the display scale for a scissor rectangle.
+
+`None` means that nothing was painted yet, or that a surface appeared, moved,
+resized or closed since then. An empty slice means that no popup is open.
+
 ## Build an offline pixel editor
 
 The [sprite editor source](https://github.com/RicardoMilos7/carrot/tree/main/packages/radish/examples/sprite-editor)

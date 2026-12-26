@@ -1045,6 +1045,10 @@ and Right reorder it, and Ctrl+W closes it. Closed panels stay in `panels()` and
 again. `encode()` writes a small text layout, and `restore` reads one back,
 reporting unknown, missing and duplicate panels instead of failing.
 
+A tab under the pointer or being pressed uses the same quiet fill as a ghost
+button, so its title keeps the theme's text color. High contrast draws a line
+instead.
+
 ```carrot
 use radish.{Dock, DockEvent, DockPanel, DockPlace, text}
 

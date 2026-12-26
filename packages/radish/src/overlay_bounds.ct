@@ -1,0 +1,246 @@
+//! Where the last painted frame drew its floating surfaces, for hosts that composite their own GPU
+//! images over a Radish frame.
+priv use render.Renderer
+priv use render_style.Theme
+priv use retained.Tree
+priv use tree.{Kind, Rect}
+
+/// What kind of floating surface a `PaintedOverlay` is.
+enum OverlayKind : Copy, Clone, Eq, Debug {
+    /// A modal dialog or menu mounted in the ordinary layout.
+    Modal,
+    /// A panel attached to an anchor: a popover, dropdown, combo box list or context menu.
+    Panel,
+    /// The hint of the hovered or focused widget.
+    Tooltip,
+}
+
+/// One floating surface of a painted frame, in logical coordinates.
+struct PaintedOverlay : Copy, Clone, Debug {
+    kind: OverlayKind,
+    /// The mounted ID of the surface, or of the widget that a tooltip describes.
+    id: usize,
+    /// The surface itself, clipped to the window.
+    bounds: Rect,
+    /// Every pixel that the surface can change: `bounds` with its shadow and focus ring, clipped to
+    /// the window and rounded out to whole physical pixels.
+    painted: Rect,
+}
+
+// What a recorded frame depended on. The query compares it with the tree again.
+priv struct OverlayFrame {
+    scale: f64,
+    viewport: Rect,
+    items: List<PaintedOverlay>,
+    // The tooltip's anchor ID or zero, with the anchor box and text that placed it.
+    target: usize,
+    anchor: Rect,
+    hint: String,
+}
+
+priv fn same_rect(a: Rect, b: Rect): bool {
+    a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height
+}
+
+// Round out to device pixels. The small allowance keeps a product such as 1.1 * 10 on its pixel.
+priv fn snap_out(r: Rect, scale: f64): Rect {
+    let slack = 0.000001
+    let left = (r.x * scale + slack).floor()
+    let top = (r.y * scale + slack).floor()
+    let right = ((r.x + r.width) * scale - slack).ceil()
+    let bottom = ((r.y + r.height) * scale - slack).ceil()
+    Rect.new(left / scale, top / scale, (right - left) / scale, (bottom - top) / scale)
+}
+
+priv fn join(a: Rect, b: Rect): Rect {
+    if b.width <= 0.0 || b.height <= 0.0 {
+        return a
+    }
+    let x = a.x.min(b.x)
+    let y = a.y.min(b.y)
+    Rect.new(x, y, (a.x + a.width).max(b.x + b.width) - x, (a.y + a.height).max(b.y + b.height) - y)
+}
+
+// The drop shadow of a floating surface: how far it moves down, or None without one. Its blur
+// reaches twice as far to each side.
+priv fn shadow_depth<M>(theme: &Theme, tree: &Tree<M>, index: usize): Option<f64> {
+    let node = &tree.nodes[index]
+    let kind = node.element.kind
+    let popover = kind == Kind.Menu && node.element.label.is_empty() && node.element.popover.is_some()
+    if theme.elevation <= 0.0 || (kind != Kind.Dialog && kind != Kind.Tooltip && !popover) {
+        return Option.None
+    }
+    Option.Some(if kind == Kind.Dialog { 4.0 * theme.elevation } else { 2.0 * theme.elevation })
+}
+
+priv fn shadow_clip<M>(tree: &Tree<M>, index: usize): Rect {
+    let node = &tree.nodes[index]
+    if node.element.popover.is_some() {
+        tree.content_viewport()
+    } else {
+        tree.nodes[node.parent].clip
+    }
+}
+
+priv fn surface<M>(theme: &Theme, tree: &Tree<M>, index: usize, scale: f64, out: &mut List<PaintedOverlay>) {
+    let node = &tree.nodes[index]
+    let bounds = node.bounds.intersection(node.clip)
+    let mut painted = bounds
+    if node.focused {
+        // The ring of a focused surface; rings of its children stay inside it.
+        let ring = Rect.new(node.clip.x - 4.0, node.clip.y - 4.0, node.clip.width + 8.0, node.clip.height + 8.0)
+        painted = join(painted, ring.intersection(tree.nodes[node.parent].clip))
+    }
+    if let Option.Some(depth) = shadow_depth(theme, tree, index) {
+        if (theme.shadow & 255) != 0 {
+            let r = node.bounds
+            // The blur is rounded up to whole pixels and capped at 128 of them.
+            let reach = (2.0 * depth * scale).ceil().clamp(0.0, 128.0) / scale
+            let halo = Rect.new(r.x - reach, r.y + depth - reach, r.width + 2.0 * reach, r.height + 2.0 * reach)
+            painted = join(painted, halo.intersection(shadow_clip(tree, index)))
+        }
+    }
+    out.push(PaintedOverlay {
+        kind: if node.element.popover.is_some() { OverlayKind.Panel } else { OverlayKind.Modal },
+        id: node.id,
+        bounds,
+        painted: snap_out(painted, scale),
+    })
+}
+
+// Floating surfaces in the order that the renderer paints them: modals with the page, then panels.
+priv fn surfaces<M>(theme: &Theme, tree: &Tree<M>, scale: f64): List<PaintedOverlay> {
+    let mut out = List<PaintedOverlay>.new()
+    collect(theme, tree, 0, tree.nodes.len(), scale, &mut out)
+    if !tree.popovers.is_empty() {
+        let floor = tree.panel_floor()
+        for root in tree.popovers {
+            let node = &tree.nodes[root]
+            if node.end > floor && !node.popover_hidden() {
+                surface(theme, tree, root, scale, &mut out)
+                collect(theme, tree, root + 1, node.end, scale, &mut out)
+            }
+        }
+    }
+    out
+}
+
+priv fn collect<M>(
+    theme: &Theme,
+    tree: &Tree<M>,
+    start: usize,
+    end: usize,
+    scale: f64,
+    out: &mut List<PaintedOverlay>,
+) {
+    let mut i = start
+    while i < end {
+        let node = &tree.nodes[i]
+        // Panels are painted later, on their own.
+        if node.element.popover.is_some() || node.clip.width <= 0.0 || node.clip.height <= 0.0 {
+            i = node.end
+            continue
+        }
+        if i != 0 && node.modal_surface() {
+            surface(theme, tree, i, scale, out)
+        }
+        i += 1
+    }
+}
+
+priv fn overlay_frame<M>(theme: &Theme, tree: &Tree<M>, scale: f64, tooltip: Option<Rect>): OverlayFrame {
+    let mut frame = OverlayFrame {
+        scale,
+        viewport: tree.content_viewport(),
+        items: surfaces(theme, tree, scale),
+        target: 0,
+        anchor: Rect.new(0.0, 0.0, 0.0, 0.0),
+        hint: String.new(),
+    }
+    if let Option.Some(index) = tree.tooltip_target() {
+        let node = &tree.nodes[index]
+        frame.target = node.id
+        frame.anchor = node.clip
+        frame.hint = node.element.hint.clone()
+        if let Option.Some(tip) = tooltip {
+            let bounds = tip.intersection(frame.viewport)
+            frame.items.push(PaintedOverlay {
+                kind: OverlayKind.Tooltip,
+                id: node.id,
+                bounds,
+                painted: snap_out(bounds, scale),
+            })
+        }
+    }
+    frame
+}
+
+OverlayFrame {
+    // Whether painting this tree now would put the same surfaces in the same places.
+    priv fn describes<M>(&self, theme: &Theme, tree: &Tree<M>): bool {
+        if !same_rect(self.viewport, tree.content_viewport()) {
+            return false
+        }
+        match tree.tooltip_target() {
+            Option.Some(index) => {
+                let node = &tree.nodes[index]
+                if node.id != self.target || !same_rect(node.clip, self.anchor) || node.element.hint != self.hint {
+                    return false
+                }
+            }
+            Option.None => if self.target != 0 { return false }
+        }
+        let now = surfaces(theme, tree, self.scale)
+        let mut old: usize = 0
+        for item in self.items.iter() {
+            if item.kind == OverlayKind.Tooltip {
+                continue
+            }
+            if old >= now.len()
+                || now[old].id != item.id
+                || now[old].kind != item.kind
+                || !same_rect(now[old].bounds, item.bounds)
+                || !same_rect(now[old].painted, item.painted) {
+                return false
+            }
+            old += 1
+        }
+        old == now.len()
+    }
+}
+
+Renderer {
+    /// The floating surfaces of the last painted frame, back to front: modal dialogs and menus,
+    /// anchored panels, then the tooltip.
+    ///
+    /// Call it after `draw_gpu`, `paint` or `draw` with the same tree. A host that draws its own GPU
+    /// image over the frame leaves out the `painted` rectangles, so popups stay visible above it. The
+    /// frame is not read back.
+    ///
+    /// None means that there is no usable answer: nothing was painted yet, or the tree or the theme
+    /// changed since then in a way that shows, hides, moves or resizes a surface. Paint again first.
+    /// An empty slice means that the frame has no floating surface. The developer inspector is not
+    /// included.
+    ///
+    /// ```
+    /// use radish.{OverlayKind, Renderer, Tree, button, popover, stack}
+    /// let mut tree = Tree<i32>.new(200.0, 120.0)
+    /// let mut renderer = Renderer.new()
+    /// assert(renderer.painted_overlays(&tree).is_none())
+    /// let filter = button("Filter").on_press(1).key("filters")
+    /// tree.rebuild(stack([filter, popover("filters", button("Reset").on_press(2), 0)]))
+    /// renderer.paint(&tree, 200, 120, 1.0)
+    /// let overlays = renderer.painted_overlays(&tree).unwrap()
+    /// assert_eq(overlays.len(), 1)
+    /// assert_eq(overlays[0].kind, OverlayKind.Panel)
+    /// assert(overlays[0].painted.height > overlays[0].bounds.height)
+    /// ```
+    fn painted_overlays<M>(&self, tree: &Tree<M>): Option<[PaintedOverlay]> {
+        if let Option.Some(frame) = self.overlays {
+            if frame.describes(&self.theme, tree) {
+                return Option.Some(frame.items.as_slice())
+            }
+        }
+        Option.None
+    }
+}

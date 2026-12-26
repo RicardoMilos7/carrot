@@ -119,12 +119,13 @@ fn paint_details<M>(frame: &mut DisplayList, atlas: &mut TextAtlas, theme: &Them
     }
 }
 
-/// Paint a delayed tooltip outside nested child clips, constrained to the window.
-fn paint_overlay<M>(frame: &mut DisplayList, atlas: &mut TextAtlas, theme: &Theme, tree: &Tree<M>) {
+/// Paint a delayed tooltip outside nested child clips, constrained to the window. Returns its box
+/// if one was painted.
+fn paint_overlay<M>(frame: &mut DisplayList, atlas: &mut TextAtlas, theme: &Theme, tree: &Tree<M>): Option<Rect> {
     if let Option.Some(index) = tree.tooltip_target() {
         let anchor = tree.nodes[index].clip
         if anchor.width <= 0.0 || anchor.height <= 0.0 {
-            return
+            return Option.None
         }
         let text = tree.nodes[index].element.hint.as_str()
         let size = theme.caption
@@ -142,7 +143,7 @@ fn paint_overlay<M>(frame: &mut DisplayList, atlas: &mut TextAtlas, theme: &Them
             room = viewport.height
             layout = TooltipLayout.measure(atlas, text, size * scale, width, (room - 10.0) * scale)
             if layout.count == 0 {
-                return
+                return Option.None
             }
         }
         let w = (layout.width / scale + 16.0).ceil().min(viewport.width)
@@ -174,5 +175,7 @@ fn paint_overlay<M>(frame: &mut DisplayList, atlas: &mut TextAtlas, theme: &Them
             top += height
         }
         frame.restore()
+        return Option.Some(Rect.new(x, y, w, h))
     }
+    Option.None
 }

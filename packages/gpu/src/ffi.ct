@@ -94,7 +94,7 @@ priv const FEATURES: [i32; 6] = [
 
 priv const FORMATS: [i32; 5] = [
     wb.WGPUTextureFormat_RGBA8Unorm,
-    wb.WGPUTextureFormat_Undefined,
+    wb.WGPUTextureFormat_RGBA16Float,
     wb.WGPUTextureFormat_BGRA8Unorm,
     wb.WGPUTextureFormat_Depth24Plus,
     wb.WGPUTextureFormat_Depth24PlusStencil8,
@@ -2054,8 +2054,14 @@ priv unsafe fn bgra_format(format: i32): bool {
     format == wb.WGPUTextureFormat_BGRA8Unorm || format == wb.WGPUTextureFormat_BGRA8UnormSrgb
 }
 
+// The 8-bit color formats: four bytes per texel in copies, readback, quads and presentation.
 priv unsafe fn color_format(format: i32): bool {
     format == wb.WGPUTextureFormat_RGBA8Unorm || format == wb.WGPUTextureFormat_RGBA8UnormSrgb || bgra_format(format)
+}
+
+// Everything a color attachment can be, including the half-float format that has no copies.
+priv unsafe fn attachment_format(format: i32): bool {
+    format == wb.WGPUTextureFormat_RGBA16Float || color_format(format)
 }
 
 priv unsafe fn extent(tex: CPtr<Object>): wb.WGPUExtent3D {
@@ -2129,12 +2135,7 @@ priv unsafe fn texture_levels(
             return CPtr.null()
         }
         let max = (*ctx).limits.maxTextureDimension2D
-        if width == 0
-            || height == 0
-            || width > max
-            || height > max
-            || format >= 5
-            || FORMATS[format as usize] == wb.WGPUTextureFormat_Undefined {
+        if width == 0 || height == 0 || width > max || height > max || format >= 5 {
             return fail("invalid format, empty texture, or texture dimensions exceed device limits")
         }
         let supported: u32 = 1 | 2 | 4 | 8 | 16
@@ -2158,7 +2159,11 @@ priv unsafe fn texture_levels(
                 return fail("storage texture exceeds 16384 pixels per axis or 16 Mi texels")
             }
         }
-        if !color_format(FORMATS[format as usize]) {
+        if FORMATS[format as usize] == wb.WGPUTextureFormat_RGBA16Float {
+            if (usage & !(16 | 4)) != 0 {
+                return fail("RGBA16Float supports only render attachment and texture binding usage")
+            }
+        } else if !color_format(FORMATS[format as usize]) {
             let mut mask: u32 = 16
             if FORMATS[format as usize] == wb.WGPUTextureFormat_Depth24Plus {
                 mask = mask | 4
@@ -5591,7 +5596,8 @@ priv unsafe fn render_pipeline(
             if opt.depth != 3 || opt.stencil != 0 || opt.blend != 0 || !color_options.is_null() {
                 return fail("depth-only pipelines require Depth24Plus and no color blend or stencil")
             }
-        } else if (opt.color != 0 && opt.color != 2)
+        } else if opt.color > 2
+            || (opt.color == 1 && !multisample.is_null())
             || (opt.depth != 0 && opt.depth != 3 && opt.depth != 4)
             || (opt.stencil != 0 && opt.depth != 4) {
             return fail("expected color format, and Depth24PlusStencil8 when stencil is enabled")
@@ -6197,7 +6203,7 @@ priv unsafe fn render_pass(
     }
     if ((*dst).usage & wb.WGPUTextureUsage_RenderAttachment) == 0
         || (*dst).view.is_null()
-        || !color_format((*dst).format) {
+        || !attachment_format((*dst).format) {
         return fail("expected a renderable color attachment")
     }
     if !resolve.is_null() {
@@ -6226,7 +6232,7 @@ priv unsafe fn render_pass(
     let ds = calloc(1, wb.WGPURenderPassDepthStencilAttachment.size()) as CPtr<wb.WGPURenderPassDepthStencilAttachment>
     if !z.is_null() {
         if ((*z).usage & wb.WGPUTextureUsage_RenderAttachment) == 0
-            || color_format((*z).format)
+            || attachment_format((*z).format)
             || (*z).sample_count != (*dst).sample_count
             || (*z).width != (*dst).width
             || (*z).height != (*dst).height

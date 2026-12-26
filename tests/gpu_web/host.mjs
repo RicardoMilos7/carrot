@@ -212,6 +212,50 @@ export async function verify() {
         magenta(pixels, 256);
         await call("unmap_buffer", {buffer: readback});
 
+        // Linear radiance above one survives a half-float pass and is tone-mapped by the next (#2130).
+        // The rgba8unorm control clamps it. Format 1 is the ID that the guest sends for rgba16float.
+        const hdrShader = await id("shader_checked", setup, encode.encode(`
+            @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+                return vec4f(array(vec2f(-1, -1), vec2f(3, -1), vec2f(-1, 3))[i], 0, 1);
+            }
+            @fragment fn radiance() -> @location(0) vec4f { return vec4f(0.25, 2.0, 4.0, 1.0); }
+            @group(0) @binding(0) var hdr: texture_2d<f32>;
+            @fragment fn tonemap(@builtin(position) p: vec4f) -> @location(0) vec4f {
+                let light = textureLoad(hdr, vec2i(p.xy), 0).rgb;
+                return vec4f(light / (vec3f(1.0) + light), 1.0);
+            }
+        `));
+        const tonemap = await id("render_pipeline_async", {device, shader: hdrShader, fragment: "tonemap"});
+        const hdrLayout = await id("pipeline_group", {pipeline: tonemap, index: 0});
+        for (const [format, expected] of [[0, [51, 128, 128, 255]], [1, [51, 170, 204, 255]]]) {
+            const middle = await id("texture", {device, width: 1, height: 1, format, usage: 4 | 16});
+            const scene = await id("render_pipeline_async", {device, shader: hdrShader, fragment: "radiance", format});
+            const display = await id("texture", {device, width: 1, height: 1, usage: 1 | 16});
+            const slots = await id("bindings", {layout: hdrLayout});
+            await call("bind", {builder: slots, binding: 0, resource: await id("view", {texture: middle})});
+            const source = await id("bind_group", {builder: slots});
+            const passes = await id("encoder", setup);
+            for (const [target, pipeline] of [[middle, scene], [display, tonemap]]) {
+                const pass = await id("begin_render", {encoder: passes, target});
+                await call("set_pipeline", {pass, pipeline});
+                if (target === display) await call("set_group", {pass, index: 0, group: source});
+                await call("draw", {pass, vertices: 3});
+                await call("end_pass", {pass});
+            }
+            await call("submit", {queue, commands: await id("finish", {encoder: passes})});
+            const result = await id("readback", {device, texture: display});
+            await call("map_buffer", {buffer: result});
+            const pixel = await call("read_mapped", {buffer: result});
+            expected.forEach((value, i) => assert(Math.abs(pixel[i] - value) <= 1,
+                "tone-mapped format " + format + ": got " + pixel.slice(0, 4) + ", expected " + expected));
+            await call("unmap_buffer", {buffer: result});
+        }
+        for (const usage of [1 | 16, 2 | 4, 8]) {
+            await refuses(invoke("texture", {device, width: 1, height: 1, format: 1, usage}), /rgba16float supports only/);
+        }
+        await refuses(invoke("texture", {device, width: 1, height: 1, format: 1, usage: 16, sampleCount: 4}),
+            /rgba16float supports only/);
+
         await refuses(invoke("surface", {device, name: "missing"}), /Unknown canvas/);
         const surface = await id("surface", {device, name: "main", width: 4, height: 4, format: "bgra8unorm"});
         await refuses(invoke("surface", {device, name: "main"}), /live WebGPU surface/);

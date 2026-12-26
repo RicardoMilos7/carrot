@@ -3,6 +3,7 @@
 //! restore; panels are never torn off into windows of their own.
 priv use std.sync.Shared
 
+priv use button_recipe.{ButtonVariant, button_colors}
 priv use drag_handle.DragHandle
 priv use events.{Input, Key}
 priv use platform_access.Role
@@ -792,11 +793,26 @@ Dock {
             selected: shown,
             draw: |frame: &mut DisplayList, area: Rect, state: WidgetState| {
                 let theme = frame.paint_theme()
-                let fill = if shown { theme.surface } else if state.hovered { theme.hover } else { theme.background }
+                // The title keeps the theme's text color, so feedback uses the ghost button's quiet
+                // fills. The theme's own hover and active colors belong under `on_accent`.
+                let quiet = button_colors(&theme, ButtonVariant.Ghost)
+                let fill = if shown {
+                    theme.surface
+                } else if state.pressed {
+                    quiet.active
+                } else if state.hovered {
+                    quiet.hover
+                } else {
+                    theme.background
+                }
                 frame.rect(0.0, 0.0, area.width, area.height, 0.0, theme.border)
                 frame.rect(0.0, 0.0, area.width - 1.0, area.height - 1.0, 0.0, fill)
                 if shown {
                     frame.rect(0.0, 0.0, area.width - 1.0, 3.0, 0.0, theme.accent)
+                }
+                if !shown && theme.high_contrast && (state.hovered || state.pressed) {
+                    // High contrast has a single background, so the feedback is a line instead.
+                    frame.rect(2.0, 2.0, area.width - 5.0, 2.0, 0.0, theme.text)
                 }
                 if state.focused {
                     frame.rect(2.0, area.height - 4.0, area.width - 5.0, 2.0, 0.0, theme.focus)
