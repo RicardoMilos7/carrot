@@ -1,0 +1,18 @@
+//@ run
+// An ordinary program has none of the test items in scope that `carrot test` adds (issue #2122).
+//> 3 b
+//> {"xyz":[1,2,3],"names":["a","b"]}
+use json
+
+struct Point : Serialize, Deserialize {
+    xyz: [i32; 3],
+    names: [String; 2],
+}
+
+fn main(): Result<()> {
+    let source = "{{\"xyz\":[1,2,3],\"names\":[\"a\",\"b\"]}}"
+    let point = json.from_str<Point>(source)?
+    println("{point.xyz[2]} {point.names[1]}")
+    println(json.to_string(&point)?)
+    Result.Ok(())
+}

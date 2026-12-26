@@ -1439,7 +1439,14 @@ priv unsafe fn cgp_instance(backend: i32, debug: i32): CPtr<CVoid> {
             }
             (*extra).flags = wb.WGPUInstanceFlag_ValidationIndirectCall
             if debug != 0 {
-                (*extra).flags = (*extra).flags | wb.WGPUInstanceFlag_Debugging
+                // Debugging also tags each shader with WGSL as its source language. An Android driver can be too old
+                // to know that value; the emulator's ends the whole emulator (GB5). Validation does not need the tag.
+                let flags = if os == Os.Android {
+                    wb.WGPUInstanceFlag_Validation
+                } else {
+                    wb.WGPUInstanceFlag_Debugging
+                }
+                (*extra).flags = (*extra).flags | flags
             }
             (*desc).nextInChain = extra as CPtr<wb.WGPUChainedStruct>
             let raw = (*p).CreateInstance(desc) as CPtr<CVoid>

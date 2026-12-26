@@ -1658,7 +1658,6 @@ fn deserialize_array<T: Deserialize, const N: usize, D: Deserializer>(d: &mut D)
 /// The elements of `items` as an array of the same length. The caller has checked that there are `N` of them.
 priv fn list_to_array<T, const N: usize>(items: List<T>): [T; N] {
     let mut items = items
-    assert(items.len == N)
     if mem.size_of<[T; N]>() == 0 {
         // Nothing is stored and the list has no allocation to read from; any address holds such an array.
         items.len = 0

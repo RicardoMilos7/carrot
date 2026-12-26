@@ -69,7 +69,7 @@ dependencies = ["collections", "unicode"]
 name = "gpu"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:427ae811b9a7c046591df2c6f021586a486549ef7a607d7aa020ec751bc23edf"
+checksum = "sha256:36c206eb93f4a5aea2421b084ddde220f49b934b4f5a6edc10ffb67893dac6ae"
 dependencies = ["window_handles"]
 
 [[package]]

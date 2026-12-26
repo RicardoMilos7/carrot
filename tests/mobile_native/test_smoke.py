@@ -7,6 +7,8 @@ import unittest
 import zlib
 
 HERE = Path(__file__).resolve().parent
+# A cache directory in packages/gpu would change the checksum that lockfiles record for the package.
+sys.dont_write_bytecode = True
 sys.path[:0] = [str(HERE), str(HERE.parents[1] / "packages/gpu/tools")]
 import provider
 import smoke

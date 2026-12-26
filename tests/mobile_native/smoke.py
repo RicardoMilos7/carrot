@@ -272,9 +272,13 @@ def android(args, work):
         picture("android-restored")
         print(f"PASS Android {args.target}: {backend} triangle, rotation, pause/resume, device recreation, AAudio tone")
     finally:
-        (args.output / "android-full.log").write_bytes(adb("logcat", "-d", "-t", "800"))
-        adb("shell", "am", "force-stop", APP_ID)
-        adb("shell", "wm", "user-rotation", "free")
+        # An emulator that ended must not hide the failure that ended it.
+        try:
+            (args.output / "android-full.log").write_bytes(adb("logcat", "-d", "-t", "800", timeout=20))
+            adb("shell", "am", "force-stop", APP_ID)
+            adb("shell", "wm", "user-rotation", "free")
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+            print(f"Could not clean up on the emulator: {error}")
 
 
 def ios(args, work):

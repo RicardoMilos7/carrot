@@ -101,7 +101,9 @@ No view or pointer into a parked task's stack is handed to an asynchronous
 callback. The device retains its
 instance and adapter; every child retains the device context, including the
 callback messages. Build-profile debug assertions enable native debugging
-and validation flags by default. Layers still need to be installed by the
+and validation flags by default. On Android they enable validation alone: the
+debugging flag marks shaders with a source language that older Vulkan drivers,
+the emulator's among them, do not accept. Layers still need to be installed by the
 host. Message text is copied, bounded and UTF-8 aligned before callback return.
 
 **GB6 — window handles.** Pass a real Win32 HWND/HINSTANCE pair, Xlib display
