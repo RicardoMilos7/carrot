@@ -9,6 +9,7 @@ publish.workspace = true
 cranelift = ["dep:cranelift-codegen", "dep:cranelift-frontend", "dep:cranelift-module", "dep:cranelift-native", "dep:cranelift-object", "dep:cranelift-jit"]
 
 [dependencies]
+carrot_jobs.workspace = true
 carrot_ctlib.workspace = true
 carrot_diag.workspace = true
 carrot_sha256.workspace = true

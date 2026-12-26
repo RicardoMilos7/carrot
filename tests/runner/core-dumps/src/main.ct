@@ -1,0 +1,28 @@
+// `carrot test` turns core dumps off for its test processes (`spec/test-runner.md`, "Core dumps").
+use std.target.{Os, os}
+
+c {
+    fn getrlimit(resource: i32, limit: CPtr<Limit>): i32
+}
+
+struct Limit : C {
+    soft: u64,
+    hard: u64,
+}
+
+fn main() {}
+
+#[should_panic]
+test "a panic is expected" {
+    panic("no dump of this")
+}
+
+// The check reads the printed limit. Windows has none.
+test "the limit of core dumps" {
+    if os != Os.Windows {
+        let mut limit = Limit { soft: 9, hard: 9 }
+        // `RLIMIT_CORE` is 4 on Linux and on macOS.
+        assert_eq(unsafe { getrlimit(4, (&mut limit) as CPtr<Limit>) }, 0)?
+        println("core limit {}", limit.soft)
+    }
+}

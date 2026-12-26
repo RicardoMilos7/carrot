@@ -17,6 +17,7 @@ carrot_sema = { path = "crates/carrot_sema" }
 carrot_check = { path = "crates/carrot_check" }
 carrot_interp = { path = "crates/carrot_interp" }
 carrot_lint = { path = "crates/carrot_lint" }
+carrot_jobs = { path = "crates/carrot_jobs" }
 carrot_query = { path = "crates/carrot_query" }
 carrot_refactor = { path = "crates/carrot_refactor" }
 carrot_pkg = { path = "crates/carrot_pkg" }

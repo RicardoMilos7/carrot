@@ -12,6 +12,7 @@ path = "src/main.rs"
 cranelift = ["carrot_codegen/cranelift"]
 
 [dependencies]
+carrot_jobs.workspace = true
 carrot_diag.workspace = true
 carrot_syntax.workspace = true
 carrot_fmt.workspace = true

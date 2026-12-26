@@ -130,17 +130,17 @@ with the following precedence from highest to lowest (issue #351):
 
 1. CLI flags (`-j`/`--jobs`, `--offline`, `--registry`, `--color`/`--no-color`, `--token`).
 2. Environment variables (`CARROT_TARGET_DIR`, `CARROT_JOBS`, `CARROT_OFFLINE`, `CARROT_REGISTRY`,
-   `CARROT_COLOR` / `NO_COLOR`, `CARROT_REGISTRY_TOKEN`).
+   `CARROT_NICE`, `CARROT_COLOR` / `NO_COLOR`, `CARROT_REGISTRY_TOKEN`).
 3. Explicit config file (`CARROT_CONFIG`, when set).
 4. Project config (`<package-or-workspace-root>/.carrot/config.toml`).
 5. User config (`<CARROT_HOME>/config.toml`).
 6. Built-in defaults (`<root>/target`, machine parallelism, online, no default registry, `auto` color).
 
-Supported tables in `config.toml`: `[build]` (`target-dir`, `jobs`), `[net]` (`offline`), `[term]` (`color`),
+Supported tables in `config.toml`: `[build]` (`target-dir`, `jobs`, `nice`), `[net]` (`offline`), `[term]` (`color`),
 `[registry]` (`default`, `token`), and `[source.*]` (`spec/packages.md`, PKG43).
 
 The variables the tool reads are listed on the root help page: `CARROT_CC`, `CARROT_LD`, `CARROT_INCREMENTAL`,
-`CARROT_JOBS`, `CARROT_HOME`, `CARROT_CONFIG`, `CARROT_TARGET_DIR`, `CARROT_OFFLINE`, `CARROT_REGISTRY`,
+`CARROT_JOBS`, `CARROT_NICE`, `CARROT_CORE_DUMPS`, `CARROT_HOME`, `CARROT_CONFIG`, `CARROT_TARGET_DIR`, `CARROT_OFFLINE`, `CARROT_REGISTRY`,
 `CARROT_REGISTRY_TOKEN`, `CARROT_COLOR`, `CARROT_CODEGEN_UNITS`, `LLVM_SYS_231_PREFIX`, `COLUMNS`, `FORCE_HYPERLINK`,
 and `NO_COLOR`. The build-script environment adds `CARROT`, `CARROT_MANIFEST_DIR`, `CARROT_OUT_DIR`, and
 `CARROT_PROFILE` (`spec/build-scripts.md`, BS3); the release build adds `CARROT_VERSION` and `CARROT_CHANNEL`
@@ -361,7 +361,67 @@ unsupported cases instead establish successful LLVM behavior and require an expl
 status 1, and no program output from either Cranelift mode. Promote a fixture from an unsupported case to the
 parity manifest when both Cranelift modes support it; do not skip it or test the automatic fallback in its place.
 
+## BT15. The pool of job slots
+
+A `carrot` command and every process it starts that understands the protocol share one pool of job slots, so together
+they use as many threads as the command would alone (issue #2112). The protocol is GNU make's jobserver, which Cargo
+speaks too.
+
+- **Who makes the pool.** The outermost process. A `carrot` that finds a pool in its environment joins it; one that
+  finds none makes one. The variables are read in the order `CARGO_MAKEFLAGS`, `MAKEFLAGS`, `MFLAGS`, and the last
+  `--jobserver-auth=` (or `--jobserver-fds=`) in the first one that names a pool counts. So `carrot` under `make -j8`
+  or a Cargo build script takes its slots from that build. A pool that cannot be opened is as if there were none.
+- **Its size.** `-j`, then `CARROT_JOBS`, then `[build].jobs`, then the number of CPUs, of the process that makes it.
+  A process that joins a pool cannot make it larger, but its own `-j`, `CARROT_JOBS`, and `[build].jobs` still limit
+  the threads it starts itself.
+- **What takes a slot.** Each thread that parses, checks, generates code, compiles a library's archive, formats a file,
+  builds a doc test, or tests a mutant, and each test process while it runs. Every process owns one slot from the
+  start, its *implicit* one, which is the slot its parent holds while waiting for it; further threads wait for a token
+  of the pool. A thread that only waits for other threads gives its slot back meanwhile, so a process always finishes,
+  with one slot if no more are free. A slot is given back when its work ends or panics.
+- **Who gets the pool.** Build scripts, `cargo`, custom lints, and nested `carrot` processes, in `CARGO_MAKEFLAGS`. As
+  Cargo does, `carrot` leaves `MAKEFLAGS` alone, because GNU make before 4.4 stops at a pool with a name; a build script
+  that runs `make` passes the value on as `MAKEFLAGS` itself. Test programs and test
+  hooks never get it (`spec/test-runner.md`, "Isolation"), and `carrot run` does not add it to its program's environment.
+- **How it is made.** On Unix a FIFO in the temporary directory with one byte for each token
+  (`--jobserver-auth=fifo:PATH`), removed when the command ends; on Windows a named semaphore. No descriptor is
+  inherited. Make's older anonymous pipe (`--jobserver-auth=R,W`) is joined on Linux; elsewhere it cannot be read without
+  changing it for make too, so a process under it makes its own pool.
+- **Results do not depend on it.** The slots decide when work runs, not what it produces.
+
+`CARROT_JOBS_TRACE=FILE` appends a line `<nanoseconds> +1` to the file for each slot a `carrot` process takes and
+`<nanoseconds> -1` for each one it gives back. It is there for the tests of the pool.
+
+## BT16. Low memory
+
+Code generation units, library archives, and doc-test builds are the work that needs most memory, so they also look at
+the memory that is free (issue #2110).
+
+- What counts is the memory of the machine, or of the control group the process runs in when its limit is lower
+  (cgroup version 2). It is read on Linux, macOS, and Windows; where it cannot be read, nothing is limited.
+- An eighth of the memory, at most 4 GiB, is kept free for everything else.
+- Before code generation starts its threads, their number is lowered to as many as fit in the rest at 128 MiB each, and
+  before doc tests are built, the number of programs built at once to as many as fit at 512 MiB each.
+- While less than the reserve is free, a process starts no such work beside work of the same kind that is running. One
+  always runs, so a build under too little memory is slow and does not stop.
+- **There is no fixed budget.** `carrot` has no option for a hard limit of its own: it could only stop the build, and the
+  system can do that already for the whole tree of processes, linker included. `systemd-run --user --scope -p
+  MemoryMax=8G carrot test` or a container's limit sets one, and `carrot` adapts to it as described above.
+
+## BT17. Priority
+
+`CARROT_NICE`, then `[build].nice` in `config.toml`, sets the priority a command runs at, from 0 (the default, the
+ordinary priority) to 19 (the lowest), so a large build leaves the machine usable. On Unix it is the nice value; one that
+is already higher stays. On Windows any value above 0 is the below-normal priority class. Everything the command starts
+inherits it. It is not used by commands that run the user's program or stay open: `run`, `debug`, `bench`, `profile`,
+`watch`, `repl`, `lsp`, `dap`, and `daemon`. A value in `config.toml` that is not in the range is an error; in the
+variable it is ignored.
+
 ## Tests
+
+The pool (BT15) is tested by `crates/carrot_driver/tests/job_pool.rs`, which starts several `carrot build` processes under
+one pool and reads the trace, and by the unit tests of `crates/carrot_jobs`, which also cover the memory rule (BT16).
+`[build].nice` (BT17) has unit tests in `crates/carrot_query/src/config.rs`.
 
 `carrot_test_driver check_cli` checks:
 

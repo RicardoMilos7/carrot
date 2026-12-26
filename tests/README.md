@@ -345,11 +345,14 @@ The runner expects the driver contract summarized at the top of `tests/driver/sr
 `path:LINE:COL: error[E0000]: message`, and a `test result: N passed, M failed` line plus `FAIL <name>` lines from
 `carrot test`. If the real driver differs, change the section marked in that file. The exit code is 0 only when every
 test passes. The runner runs tests in parallel by default; `-j N` sets the worker count, and results are printed in
-the same order either way. Each compile it starts gets `CARROT_JOBS` set to the CPU count divided among the workers (at
-least 1), so the builds together use as many threads as there are CPUs; a `CARROT_JOBS` already in the environment is
-passed through unchanged. Without the division, four release builds of the large `s3_ui` programs at four threads each
-ran a 4-CPU, 16 GB CI runner out of memory. With `-v`, each test's start and end, with its time, also go to standard
-error as they happen, so a run that is killed still shows which tests were running.
+the same order either way. The driver makes one pool of job slots (`spec/build-tool.md`, BT15) for itself and every
+compiler it starts, or joins the one it runs under: its workers and the compilers' threads together use as many threads as
+there are CPUs, or `CARROT_JOBS` when it is set. A check that runs many commands at once (`check_ctlib`, `check_check`,
+`check_diagnostics`, `check_skill`) takes `-j N` too. Without `-j` no more workers start than fit in the free
+memory at 3 GiB each, the size of a compiler that builds the largest packages, and while memory is low a worker starts
+nothing beside running work. The driver reads the memory, and the limit of its control group, on Linux. Core dumps of what the driver starts are off unless `CARROT_CORE_DUMPS=1` is set. The rules have unit tests:
+`target/ci/carrot test --lib tests/driver`. With `-v`, each test's start and end, with its time, also go to standard error
+as they happen, so a run that is killed still shows which tests were running.
 
 ### All Python test scripts migrated (issue #1446)
 

@@ -1,0 +1,61 @@
+//! A fixture package for merged doc tests (`spec/test-runner.md`, "Merged doc tests"): what one program holds, what
+//! has a program of its own, and what a broken example does to the others.
+
+/// Two examples that declare the same names.
+///
+/// ```
+/// # use merged.{half}
+/// struct Point { x: i32 }
+/// fn make(): Point { Point { x: half(8) } }
+/// assert_eq(make().x, 4)
+/// ```
+///
+/// ```
+/// # use merged.{half}
+/// struct Point { x: String }
+/// fn make(): Point { Point { x: format("{}", half(6)) } }
+/// fn main() {
+///     assert_eq(make().x.as_str(), "3")
+/// }
+/// ```
+fn half(x: i32): i32 {
+    x / 2
+}
+
+/// Two examples that add the same method to a type of someone else: each has a program of its own.
+///
+/// ```
+/// fn i32.twice(self): i32 { self * 2 }
+/// assert_eq(4.twice(), 8)
+/// ```
+///
+/// ```
+/// fn i32.twice(self): i32 { self + self }
+/// assert_eq(5.twice(), 10)
+/// ```
+fn extended() {}
+
+/// An example that asks for a program of its own.
+///
+/// ```carrot,standalone
+/// use std.env
+/// assert(env.get("CARROT_DOC_TEST").is_none())
+/// ```
+fn alone() {}
+
+/// An example that does not compile. The others run all the same.
+///
+/// ```
+/// # use merged.{half}
+/// let x: i32 = half("8")
+/// ```
+fn broken() {}
+
+/// An example that panics on its second line.
+///
+/// ```
+/// # use merged.{half}
+/// assert_eq(half(2), 1)
+/// panic("as written")
+/// ```
+fn panicking() {}

@@ -1,9 +1,5 @@
 use std.fs
 use std.process
-use std.thread
-use std.thread.Thread
-
-// Driver checks, batch (issue #1446): std_docs.
 
 use harness.{
     Checker,
@@ -20,6 +16,9 @@ use harness.{
     text_lines,
     write_text,
 }
+// Driver checks, batch (issue #1446): std_docs.
+
+use jobs.each_job
 use jsonvalue.{Json, parse_json}
 
 fn carrot_sd(root: str): String {
@@ -997,54 +996,15 @@ fn check_std_docs(args: &List<String>): i32 {
             idx = idx + 1
         }
         let mut results = List<SdResult>.new()
-        let mut handles = List<Thread<List<SdResult>>>.new()
-        for batch in batches.iter() {
-            if batch.is_empty() {
-                continue
-            }
-            let task_batch = batch.clone()
-            let task_carrot = carrot.clone()
-            handles.push(thread.spawn(|| run_batch40(task_carrot, &task_batch)))
+        for batch in each_job(batches.len(), workers, |at| run_batch40(carrot.clone(), &batches[at])).into_iter() {
+            results.extend(batch)
         }
-        let mut solo_groups = List<List<(String, SdExample)>>.new()
-        let mut gi: usize = 0
-        while gi < workers {
-            solo_groups.push(List<(String, SdExample)>.new())
-            gi = gi + 1
-        }
-        let mut sidx: usize = 0
-        for item in solo.iter() {
-            solo_groups[sidx % workers].push(item.clone())
-            sidx = sidx + 1
-        }
-        for group in solo_groups.iter() {
-            if group.is_empty() {
-                continue
-            }
-            let task_group = group.clone()
-            let task_carrot2 = carrot.clone()
-            handles.push(thread.spawn(|| {
-                    let mut group_results = List<SdResult>.new()
-                    for (src_text, ex) in task_group.iter() {
-                        group_results.push(run_solo40(task_carrot2.clone(), src_text.clone(), ex.clone()))
-                    }
-                    group_results
-                }))
-        }
-        while !handles.is_empty() {
-            let handle = handles.pop().unwrap()
-            let handle_results = handle.join()
-            for r in handle_results.iter() {
-                results.push(
-                    SdResult {
-                        owner: r.owner.clone(),
-                        where_: r.where_.clone(),
-                        line: r.line,
-                        failure: r.failure.clone(),
-                        has_failure: r.has_failure,
-                    },
-                )
-            }
+        for result in each_job(
+            solo.len(),
+            workers,
+            |at| run_solo40(carrot.clone(), solo[at].0.clone(), solo[at].1.clone()),
+        ).into_iter() {
+            results.push(result)
         }
         for result in results.iter() {
             if result.has_failure {

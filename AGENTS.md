@@ -111,7 +111,7 @@ target/carrot_test_driver check_beet               check Beet terminal UI widget
 target/carrot_test_driver check_watch             check `carrot watch`: reruns on edits, ignored files, `run` restarts, changed-modules-first `test`
 target/carrot_test_driver check_cli               check the command surface: every command's help, the golden command list, unknown commands
 target/carrot_test_driver check_verbosity          check `-q`/`--quiet` and `-v`/`--verbose` on build, run, and check: the golden quiet errors, the phases and codegen units
-target/carrot_test_driver check_ctlib             check that builds with the checked and compiled libraries say and do what builds from source do (spec/ctlib.md, CL18)
+target/carrot_test_driver check_ctlib             check that builds with the checked and compiled libraries say and do what builds from source do (spec/ctlib.md, CL18); `-j N` sets its workers
 target/carrot_test_driver check_profiles          check named build profiles: inheritance, settings, overflow, debug info, per-package overrides
 target/carrot_test_driver check_release           check the release workflow, archives, checksums, installers, and version policy
 target/carrot_test_driver build_release   build, smoke-test, and package one release target (--verify-reproducible)

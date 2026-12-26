@@ -67,7 +67,8 @@ enum Run {
     /// A doc test that still needs its program built (the plan holds these until the build decides them).
     Doc(DocExample),
     /// A doc test whose program is built: ready for its process, which takes no index argument.
-    DocExe(PathBuf),
+    /// The number selects the example when the program holds several.
+    DocExe(PathBuf, Option<usize>),
     /// `--fuzz-replay`: a fuzz target run on one saved input. The dispatcher index selects the target and the
     /// input file is its second argument (`spec/fuzz.md`, FZ6).
     Replay { exe: PathBuf, index: usize, input: PathBuf },
@@ -574,7 +575,7 @@ pub(crate) fn run(args: &Args) -> ExitCode {
         };
         for (index, built) in built {
             match built {
-                doc_tests::Built::Exe(exe) => plan.tests[index].case.run = Run::DocExe(exe),
+                doc_tests::Built::Exe(exe, number) => plan.tests[index].case.run = Run::DocExe(exe, number),
                 doc_tests::Built::Done(outcome) => prefilled[index] = Some(outcome),
             }
         }
@@ -610,7 +611,7 @@ pub(crate) fn run(args: &Args) -> ExitCode {
         .filter(|(i, planned)| {
             !planned.ignored
                 && prefilled[*i].as_ref().is_none_or(|o| o.cached)
-                && matches!(planned.case.run, Run::Block { .. } | Run::DocExe(_) | Run::Replay { .. })
+                && matches!(planned.case.run, Run::Block { .. } | Run::DocExe(..) | Run::Replay { .. })
         })
         .map(|(index, _)| index)
         .collect();
@@ -619,6 +620,8 @@ pub(crate) fn run(args: &Args) -> ExitCode {
         eprintln!("note: shuffling tests with seed {shuffle_seed}");
         shuffle_indices(&mut runnable, shuffle_seed);
     }
+    // From here on this process only starts test programs, and they inherit its limits.
+    let _no_core_dumps = crate::core_dumps::off();
     let shared_dir = binaries.path.join("shared");
     let _ = std::fs::create_dir_all(&shared_dir);
     // Run `#[before_all]` hooks once per (package, module) scope that has runnable tests (#1231).
@@ -1293,7 +1296,10 @@ fn execute_indices(
     if runnable.is_empty() {
         return Ok(outcomes);
     }
-    let jobs = jobs.unwrap_or_else(default_jobs).min(runnable.len()).max(1);
+    // `-j` and the package's `[test]` settings are in `jobs`; `CARROT_JOBS` and the configuration come after them.
+    let jobs = carrot_codegen::resolve_jobs(crate::jobs_or_default(jobs));
+    carrot_jobs::raise_to(jobs);
+    let jobs = jobs.min(runnable.len()).max(1);
     let next = AtomicUsize::new(0);
     let failures_seen = AtomicUsize::new(0);
     let scheduler = ResourceScheduler::new();
@@ -1332,10 +1338,12 @@ fn execute_indices(
                     }
                     let locks = ResourceScheduler::locks_for(&planned.case);
                     scheduler.acquire(&locks);
+                    let slot = carrot_jobs::worker();
                     if let Some(stream) = stream {
                         stream.test_started(planned);
                     }
                     let res = run_with_policy(args, planned, capture_dir, shared_dir, run_seed, plan_index);
+                    drop(slot);
                     scheduler.release(&locks);
                     match res {
                         Ok(mut outcome) => {
@@ -1448,10 +1456,6 @@ fn run_with_policy(
     Ok(last)
 }
 
-fn default_jobs() -> usize {
-    std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)
-}
-
 /// Runs one test process in a fresh directory with a clean environment and captures its output.
 fn run_one(
     args: &Args,
@@ -1467,7 +1471,7 @@ fn run_one(
     let (exe, argument) = match run {
         Run::Block { exe, index } => (exe, Some(index.to_string())),
         Run::Replay { exe, index, .. } => (exe, Some(index.to_string())),
-        Run::DocExe(exe) => (exe, None),
+        Run::DocExe(exe, _) => (exe, None),
         Run::Doc(_) => unreachable!("the doc build decided or compiled every planned doc test"),
     };
     let work = TempDir::new().map_err(|e| format!("cannot create a temporary directory: {e}"))?;
@@ -1485,6 +1489,9 @@ fn run_one(
         std::fs::File::create(&stderr_path).map_err(|e| format!("cannot create {}: {e}", stderr_path.display()))?;
     let mut command = if crate::platform::browser() { crate::browser_wasm::program(exe)? } else { Command::new(exe) };
     isolate(&mut command, &work.path, display);
+    if let Run::DocExe(_, Some(number)) = run {
+        command.env(doc_tests::DOC_TEST_INDEX, number.to_string());
+    }
     if matches!(run, Run::Block { .. }) {
         command.env("CARROT_SNAPSHOTS", snapshots::record_path(capture_dir, slot));
         command.env("CARROT_SOFT_FAILURES", &soft_path);
@@ -1550,7 +1557,7 @@ fn run_one(
         Some(ms) => Some(format!("timed out after {ms} ms")),
         None => match run {
             Run::Block { .. } => verdict(ending(&status), attrs, &String::from_utf8_lossy(&stderr)).err(),
-            Run::DocExe(_) => doc_verdict(
+            Run::DocExe(..) => doc_verdict(
                 ending(&status),
                 attrs,
                 &stdout,
@@ -1733,6 +1740,7 @@ fn update_doc_output_in_file(path: &str, start_line: u32, unordered: bool, actua
 fn run_hook_process(exe: &Path, hook_idx: usize, name: &str, shared_dir: &Path) -> Result<(), String> {
     let mut cmd = if crate::platform::browser() { crate::browser_wasm::program(exe)? } else { Command::new(exe) };
     cmd.env("CARROT_TEST_SHARED", shared_dir);
+    carrot_jobs::hide_from(&mut cmd);
     let work = if crate::platform::wasi() {
         let work = TempDir::new().map_err(|error| format!("cannot create hook working directory: {error}"))?;
         let cache = shared_dir.with_file_name("wasmtime-host-cache");

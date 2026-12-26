@@ -1,11 +1,5 @@
-use std.atomic.AtomicUsize
-use std.channel.Channel
 use std.fs
 use std.process
-use std.thread
-use std.thread.Thread
-
-// Driver checks, batch (issue #1446): check (`carrot check`, CK1-CK14).
 
 use harness.{
     Checker,
@@ -22,6 +16,9 @@ use harness.{
     text_lines,
     write_text,
 }
+// Driver checks, batch (issue #1446): check (`carrot check`, CK1-CK14).
+
+use jobs.{check_workers, each_job}
 use jsonvalue.{Json, JsonMember, parse_json}
 use pkgcheck.copy_all
 
@@ -1175,11 +1172,6 @@ fn platform61(): String {
     platform_name()
 }
 
-struct ConfWork61 {
-    cases: List<ConfCase61>,
-    counter: AtomicUsize,
-}
-
 fn elapsed_masked61(output: str): String {
     let mut out = String.new()
     let mut from: usize = 0
@@ -1374,6 +1366,13 @@ fn fixture_run59(carrot: str, fixtures: str, args: &List<String>, envs: &List<St
 
 /// `check_check`: `carrot check` fixtures, goldens, conformance equivalence, JSON/SARIF results, workspaces (CK1-CK14).
 fn check_check(args: &List<String>): i32 {
+    let workers = match check_workers(args) {
+        Result.Ok(workers) => workers,
+        Result.Err(problem) => {
+            eprintln("error: {}", problem)
+            return 2
+        }
+    }
     let root = repo_root()
     let carrot = find_carrot(root.as_str())
     if carrot.len() == 0 {
@@ -1834,136 +1833,84 @@ fn check_check(args: &List<String>): i32 {
         checker.problems.push(format("only {} conformance tests found", cases.len()))
     }
     {
-        let work_shared = Shared.new(ConfWork61 { cases: cases.clone(), counter: AtomicUsize.new(0) })
-        let results_ch: Channel<(usize, Option<String>)> = Channel.unbounded()
-        let mut handles = List<Thread<()>>.new()
-        let cpus = thread.available_parallelism()
-        let mut workers: usize = 8
-        if cpus < workers {
-            workers = cpus
-        }
-        if workers < 1 {
-            workers = 1
-        }
-        let carrot_shared = carrot.clone()
-        let mut w: usize = 0
-        while w < workers {
-            let shared = work_shared.clone()
-            let carrot_w = carrot_shared.clone()
-            let root_w = root.clone()
-            let ch = results_ch.clone()
-            handles.push(thread.spawn(|| {
-                    loop {
-                        let state = shared.get()
-                        let pos = state.counter.fetch_add(1)
-                        if pos >= state.cases.len() {
-                            break
-                        }
-                        let case = state.cases[pos].clone()
-                        let mut args = List<String>.from(
-                            ["--no-color".to_string(), "--diagnostic-format=short".to_string()],
-                        )
-                        if case.kind.as_str() == "carrot-test" || case.kind.as_str() == "test-compile-fail" {
-                            args.push("--tests".to_string())
-                        }
-                        if case.release_only {
-                            args.push("--release".to_string())
-                        }
-                        args.push(case.target.clone())
-                        let mut full = List<String>.from(["check".to_string()])
-                        for a in args.iter() {
-                            full.push(a.clone())
-                        }
-                        let result = run_command(
-                            carrot_w.as_str(),
-                            &full,
-                            root_w.as_str(),
-                            &List<String>.new(),
-                            "",
-                            1800,
-                        )
-                        let status = match result.code {
-                            Option.Some(c) => c as i64,
-                            Option.None => -1,
-                        }
-                        let output = strip_cr(merged61(&result).as_str())
-                        let mut failure: Option<String> = Option.None
-                        if case.kind.as_str() == "compile-fail" || case.kind.as_str() == "test-compile-fail" {
-                            let root_name = match case.root_file.rfind('/') {
-                                Option.Some(at) => case.root_file
-                                    .get(at + 1, case.root_file.len())
-                                    .unwrap()
-                                    .to_string(),
-                                Option.None => case.root_file.clone(),
-                            }
-                            let mut got = List<String>.new()
-                            for line in text_lines(output.as_str()).iter() {
-                                if !line.contains(root_name.as_str()) {
-                                    continue
-                                }
-                                match parse_diagnostic61(line.as_str()) {
-                                    Option.Some((_, line_no, sev, code)) => {
-                                        if sev.as_str() == "error" {
-                                            let key = format("{}:{}", line_no, code)
-                                            if !got.contains(&key) {
-                                                got.push(key)
-                                            }
-                                        }
-                                    }
-                                    Option.None => {}
-                                }
-                            }
-                            got.sort()
-                            let expected_keys = case.markers.clone()
-                            if status != 1 || !same_list61(&got, &expected_keys) {
-                                failure = Option.Some(
-                                    format(
-                                        "{}: exit {}; diagnostics {:?}, markers {:?}",
-                                        case.rel,
-                                        status,
-                                        got,
-                                        expected_keys,
-                                    ),
-                                )
-                            }
-                        } else if status != 0 {
-                            failure = Option.Some(
-                                format(
-                                    "{}: expected the check to pass, exit {}\n{}",
-                                    case.rel,
-                                    status,
-                                    output
-                                        .get(0, if output.len() > 600 { 600 } else { output.len() })
-                                        .unwrap()
-                                        .to_string(),
-                                ),
-                            )
-                        }
-                        let _ = ch.send((pos, failure))
-                    }
-                }))
-            w = w + 1
-        }
-        let mut slots = List<Option<String>>.new()
-        let mut si: usize = 0
-        while si < cases.len() {
-            slots.push(Option.None)
-            si = si + 1
-        }
-        let mut received: usize = 0
-        while received < cases.len() {
-            match results_ch.recv() {
-                Option.Some((pos, failure)) => {
-                    slots[pos] = failure
-                    received = received + 1
-                }
-                Option.None => break,
+        let failures = each_job(cases.len(), workers, |at| {
+            let case = &cases[at]
+            let mut args = List<String>.from(
+                ["--no-color".to_string(), "--diagnostic-format=short".to_string()],
+            )
+            if case.kind.as_str() == "carrot-test" || case.kind.as_str() == "test-compile-fail" {
+                args.push("--tests".to_string())
             }
-        }
-        for handle in handles.into_iter() {
-            let _ = handle.join()
-        }
-        for failure in slots.iter() {
+            if case.release_only {
+                args.push("--release".to_string())
+            }
+            args.push(case.target.clone())
+            let mut full = List<String>.from(["check".to_string()])
+            for a in args.iter() {
+                full.push(a.clone())
+            }
+            let result = run_command(
+                carrot.as_str(),
+                &full,
+                root.as_str(),
+                &List<String>.new(),
+                "",
+                1800,
+            )
+            let status = match result.code {
+                Option.Some(c) => c as i64,
+                Option.None => -1,
+            }
+            let output = strip_cr(merged61(&result).as_str())
+            let mut failure: Option<String> = Option.None
+            if case.kind.as_str() == "compile-fail" || case.kind.as_str() == "test-compile-fail" {
+                let root_name = match case.root_file.rfind('/') {
+                    Option.Some(at) => case.root_file.get(at + 1, case.root_file.len()).unwrap().to_string(),
+                    Option.None => case.root_file.clone(),
+                }
+                let mut got = List<String>.new()
+                for line in text_lines(output.as_str()).iter() {
+                    if !line.contains(root_name.as_str()) {
+                        continue
+                    }
+                    match parse_diagnostic61(line.as_str()) {
+                        Option.Some((_, line_no, sev, code)) => {
+                            if sev.as_str() == "error" {
+                                let key = format("{}:{}", line_no, code)
+                                if !got.contains(&key) {
+                                    got.push(key)
+                                }
+                            }
+                        }
+                        Option.None => {}
+                    }
+                }
+                got.sort()
+                let expected_keys = case.markers.clone()
+                if status != 1 || !same_list61(&got, &expected_keys) {
+                    failure = Option.Some(
+                        format(
+                            "{}: exit {}; diagnostics {:?}, markers {:?}",
+                            case.rel,
+                            status,
+                            got,
+                            expected_keys,
+                        ),
+                    )
+                }
+            } else if status != 0 {
+                failure = Option.Some(
+                    format(
+                        "{}: expected the check to pass, exit {}\n{}",
+                        case.rel,
+                        status,
+                        output.get(0, if output.len() > 600 { 600 } else { output.len() }).unwrap().to_string(),
+                    ),
+                )
+            }
+            failure
+        })
+        for failure in failures.iter() {
             checker.bump()
             match failure {
                 Option.Some(message) => { checker.problems.push(format("conformance test: {}", message)) }
