@@ -181,7 +181,7 @@ pub(crate) struct GenericMethod {
 
 #[derive(Clone, Debug)]
 pub(crate) enum Request {
-    Adt(usize, Vec<Ty>),
+    Adt(usize, Vec<Ty>, Option<Span>),
     Func(usize, Vec<Ty>),
     /// An instance of the generic method whose template is [`crate::session::Templates::methods`] entry `usize`,
     /// for these method-level type arguments.
@@ -256,6 +256,16 @@ impl Globals {
     /// The instance of a generic type for these arguments. If there is none yet, asks for it and gives `Error`
     /// for now.
     pub(crate) fn adt_instance_ty(&self, template: usize, args: Vec<Ty>) -> Ty {
+        self.adt_instance_ty_with_span(template, args, None)
+    }
+
+    /// Like [`Self::adt_instance_ty`], recording the source `span` that requested the generic type instantiation
+    /// so monomorphization budget diagnostics point at the offending type use site.
+    pub(crate) fn adt_instance_ty_at(&self, template: usize, args: Vec<Ty>, span: Span) -> Ty {
+        self.adt_instance_ty_with_span(template, args, Some(span))
+    }
+
+    fn adt_instance_ty_with_span(&self, template: usize, args: Vec<Ty>, span: Option<Span>) -> Ty {
         if args.contains(&Ty::Error) {
             return Ty::Error;
         }
@@ -268,7 +278,7 @@ impl Globals {
                 }
             }
             None => {
-                self.requests.borrow_mut().push(Request::Adt(template, args));
+                self.requests.borrow_mut().push(Request::Adt(template, args, span));
                 Ty::Error
             }
         }
@@ -563,6 +573,11 @@ impl Globals {
         chain
     }
 
+    /// Whether `span` lies in a file belonging to one of the program's root packages (not `std` or a dependency).
+    pub(crate) fn is_root_span(&self, span: Span) -> bool {
+        self.modules.iter().find(|m| m.file == span.file).is_some_and(|m| self.packages[m.package].is_root)
+    }
+
     /// Where the first type of `chain` that the program's own packages declare is declared: an error there names
     /// code its reader can change, which a type of `std` in the same chain does not.
     fn own_declaration(&self, chain: &[Ty]) -> Option<Span> {
@@ -611,6 +626,71 @@ impl Globals {
             d.help(format!("instantiation chain, each type made from the one before: {}", shown.join(", ")));
         }
         d.help("a generic function or type may be instantiating itself with an ever larger type");
+    }
+
+    /// Reports `E0181` when a single generic template trips the per-item expanding monomorphization budget
+    /// (`MAX_EXPANDING_INSTANCES_PER_ITEM` instances across `EXPANDING_DEPTH_LEVELS` distinct nesting depths,
+    /// issue #1916). Names the responsible template, its causal instantiation chain, and why it was distinguished
+    /// from a wide finite specialization set.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn report_expanding_budget(
+        &self,
+        diags: &mut Diagnostics,
+        span: Option<Span>,
+        first_call: Option<Span>,
+        what: &str,
+        name: &str,
+        decl_span: Span,
+        args: &[Ty],
+        count: usize,
+        max_depth: usize,
+        distinct_levels: u32,
+    ) {
+        let budget = crate::instances::MAX_EXPANDING_INSTANCES_PER_ITEM;
+        let chain = self.instantiation_chain(args);
+        let primary = span.or_else(|| self.own_declaration(&chain)).unwrap_or(decl_span);
+        let d = diags.error(
+            Code::INSTANTIATION_LIMIT,
+            primary,
+            format!(
+                "monomorphization budget exceeded while expanding generic {what} `{name}`: {count} instantiations reached nesting depth {max_depth} across {distinct_levels} depth levels (expanding budget is {budget})"
+            ),
+        );
+        d.label(primary, format!("expands `{name}` past the per-item budget of {budget}"));
+        if decl_span != primary {
+            d.label(decl_span, format!("generic {what} `{name}` declared here"));
+        }
+        if let Some(start) = first_call
+            && start != primary
+            && start != decl_span
+        {
+            d.note(start, format!("expanding instantiation chain of `{name}` started here"));
+        }
+        let mut noted_decls: Vec<Span> = vec![primary, decl_span];
+        for ty in &chain {
+            if let Some(key) = adt_key(ty)
+                && let Some((tpl, _)) = self.adt_origin.get(&key)
+            {
+                let g = &self.generic_adts[*tpl];
+                let module = self.modules.iter().find(|m| m.file == g.decl_span.file);
+                if module.is_some_and(|m| self.packages[m.package].is_root) && !noted_decls.contains(&g.decl_span) {
+                    noted_decls.push(g.decl_span);
+                    d.note(g.decl_span, format!("generic type `{}` participates in the expanding chain", g.name));
+                }
+            }
+        }
+        const SHOWN: usize = 5;
+        if !chain.is_empty() {
+            let mut shown: Vec<String> = chain.iter().take(SHOWN).map(|ty| format!("`{ty}`")).collect();
+            if chain.len() > SHOWN {
+                shown.push(format!("and {} deeper instantiations", chain.len() - SHOWN));
+            }
+            d.help(format!("causal instantiation chain: {}", shown.join(" -> ")));
+        }
+        d.help(
+            "wide finite specialization sets with bounded type depth are permitted; break the recursive type growth \
+             using indirection (`any Interface`) or a non-growing concrete type",
+        );
     }
 
     /// Matches a type written with type parameters (`pat`) against an actual type, recording what each parameter

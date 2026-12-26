@@ -1,7 +1,7 @@
 //@ run-abort
 //@ stderr: not implemented
 
-// `unimplemented()` marks a declared but unsupported path.
+// A declared but unsupported path panics with "not implemented".
 
 fn encode(): i32 {
     panic("not implemented")

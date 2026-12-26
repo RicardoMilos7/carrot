@@ -1,0 +1,1996 @@
+//! Local OCI Image Layout v1.0 writer, inspector, and verifier (issue #1834).
+//!
+//! Builds deterministic single-platform and multi-platform OCI Image Layout v1.0
+//! directories (`oci-layout`, `index.json`, `blobs/sha256/<hex>`) from staged local
+//! directories using Carrot's official `archive`, `compress`, `crypto`, and `json`
+//! packages, and verifies digests, byte sizes, and `diff_ids` locally.
+//!
+//! Scope: strictly local image-layout tooling — no registry push/pull, no signing,
+//! and no container runtime execution.
+
+priv use std.fs
+priv use std.io
+priv use std.path.Path
+priv use std.serialize.{
+    DeError,
+    Deserialize,
+    Deserializer,
+    Serialize,
+    Serializer,
+    duplicate_field,
+    missing_field,
+    serialize_str,
+    serialize_u32,
+    serialize_u64,
+    unknown_field,
+}
+
+priv use archive.{TarEntry, TarWriter}
+priv use compress.gzip
+priv use crypto
+priv use json
+
+/// OCI Image Layout specification version written to `oci-layout`.
+///
+/// ```
+/// use oci
+/// assert_eq(oci.OCI_LAYOUT_VERSION, "1.0.0")
+/// ```
+const OCI_LAYOUT_VERSION: str = "1.0.0"
+
+/// Media type for an OCI Image Index (`index.json`).
+///
+/// ```
+/// use oci
+/// assert_eq(oci.MEDIA_TYPE_IMAGE_INDEX, "application/vnd.oci.image.index.v1+json")
+/// ```
+const MEDIA_TYPE_IMAGE_INDEX: str = "application/vnd.oci.image.index.v1+json"
+
+/// Media type for an OCI Image Manifest.
+///
+/// ```
+/// use oci
+/// assert_eq(oci.MEDIA_TYPE_IMAGE_MANIFEST, "application/vnd.oci.image.manifest.v1+json")
+/// ```
+const MEDIA_TYPE_IMAGE_MANIFEST: str = "application/vnd.oci.image.manifest.v1+json"
+
+/// Media type for an OCI Image Configuration document.
+///
+/// ```
+/// use oci
+/// assert_eq(oci.MEDIA_TYPE_IMAGE_CONFIG, "application/vnd.oci.image.config.v1+json")
+/// ```
+const MEDIA_TYPE_IMAGE_CONFIG: str = "application/vnd.oci.image.config.v1+json"
+
+/// Media type for a gzip-compressed tar layer blob.
+///
+/// ```
+/// use oci
+/// assert_eq(oci.MEDIA_TYPE_IMAGE_LAYER_TAR_GZIP, "application/vnd.oci.image.layer.v1.tar+gzip")
+/// ```
+const MEDIA_TYPE_IMAGE_LAYER_TAR_GZIP: str = "application/vnd.oci.image.layer.v1.tar+gzip"
+
+/// Errors returned when building, reading, or verifying an OCI Image Layout.
+///
+/// ```
+/// use oci
+/// assert(oci.validate_digest("not-a-digest").is_err())
+/// ```
+error enum OciError : Clone, Eq, Debug {
+    Io(String) "OCI I/O error: {0}",
+    Json(String) "OCI JSON error: {0}",
+    Archive(String) "OCI archive error: {0}",
+    Compress(String) "OCI compression error: {0}",
+    InvalidLayout(String) "invalid OCI layout: {0}",
+    InvalidDigest(String) "invalid OCI digest: {0}",
+    MissingBlob(String) "missing OCI blob: {0}",
+    SizeMismatch {
+        digest: String,
+        expected: u64,
+        actual: u64,
+    } "OCI blob {digest} size mismatch: expected {expected} bytes, found {actual}",
+    DigestMismatch {
+        context: String,
+        expected: String,
+        actual: String,
+    } "OCI digest mismatch for {context}: expected {expected}, computed {actual}",
+    InvalidStagePath(String) "invalid staged path: {0}",
+}
+
+/// Helper that writes a `Map<String, String>` in deterministic lexicographical key order.
+priv fn serialize_sorted_map<__S: Serializer>(s: &mut __S, map: &Map<String, String>): Result<(), DeError> {
+    let mut keys = map.keys().cloned().to_list()
+    keys.sort()
+    s.begin_map(keys.len())?
+    for key in keys.iter() {
+        s.map_key(key.as_str())?
+        let val = map.get(&key).unwrap()
+        serialize_str(s, val.as_str())?
+    }
+    s.end_map()
+}
+
+/// Helper that serializes a `List<String>` into a sequence.
+priv fn serialize_string_list<__S: Serializer>(s: &mut __S, items: &List<String>): Result<(), DeError> {
+    s.begin_seq(items.len())?
+    for item in items.iter() {
+        serialize_str(s, item.as_str())?
+    }
+    s.end_seq()
+}
+
+/// Helper that deserializes a `Map<String, String>`.
+priv fn deserialize_string_map<__D: Deserializer>(d: &mut __D): Result<Map<String, String>, DeError> {
+    d.begin_map()?
+    let mut out = Map<String, String>.new()
+    while d.has_next_map_entry()? {
+        let key = d.map_key()?
+        let value = d.deserialize_str()?
+        out.insert(key, value)
+    }
+    d.end_map()?
+    Result.Ok(out)
+}
+
+/// Helper that deserializes a `List<String>`.
+priv fn deserialize_string_list<__D: Deserializer>(d: &mut __D): Result<List<String>, DeError> {
+    d.begin_seq()?
+    let mut out = List<String>.new()
+    while d.has_next_seq_element()? {
+        out.push(d.deserialize_str()?)
+    }
+    d.end_seq()?
+    Result.Ok(out)
+}
+
+/// Contents of the `oci-layout` marker file at the root of an OCI Image Layout directory.
+///
+/// ```
+/// use oci
+/// let layout = oci.OciLayout.v1()
+/// assert_eq(layout.image_layout_version.as_str(), "1.0.0")
+/// ```
+struct OciLayout : Clone, Eq, Debug {
+    image_layout_version: String,
+}
+
+OciLayout {
+    /// Constructs an OCI Image Layout v1.0.0 marker document.
+    ///
+    /// ```
+    /// use oci
+    /// assert_eq(oci.OciLayout.v1().image_layout_version.as_str(), "1.0.0")
+    /// ```
+    fn v1(): OciLayout {
+        OciLayout { image_layout_version: String.from(OCI_LAYOUT_VERSION) }
+    }
+}
+
+OciLayout : Serialize {
+    fn serialize<__S: Serializer>(&self, s: &mut __S): Result<(), DeError> {
+        s.begin_struct("OciLayout", 1)?
+        s.struct_field("imageLayoutVersion")?
+        serialize_str(s, self.image_layout_version.as_str())?
+        s.end_struct()
+    }
+}
+
+OciLayout : Deserialize {
+    fn deserialize<__D: Deserializer>(d: &mut __D): Result<OciLayout, DeError> {
+        d.begin_struct("OciLayout")?
+        let mut version: Option<String> = Option.None
+        while d.has_next_field()? {
+            let name = d.field_name()?
+            if name.as_str() == "imageLayoutVersion" {
+                if version.is_some() {
+                    return Result.Err(duplicate_field("imageLayoutVersion"))
+                }
+                version = Option.Some(d.deserialize_str()?)
+            } else {
+                return Result.Err(unknown_field(name.as_str()))
+            }
+        }
+        d.end_struct()?
+        match version {
+            Option.Some(v) => Result.Ok(OciLayout { image_layout_version: v }),
+            Option.None => Result.Err(missing_field("imageLayoutVersion")),
+        }
+    }
+}
+
+/// Target platform metadata for a manifest descriptor in an OCI Image Index.
+///
+/// ```
+/// use oci
+/// let p = oci.Platform.new("linux", "arm64").with_variant("v8")
+/// assert_eq(p.os.as_str(), "linux")
+/// assert_eq(p.architecture.as_str(), "arm64")
+/// assert_eq(p.variant, Option.Some(String.from("v8")))
+/// ```
+struct Platform : Clone, Eq, Debug {
+    architecture: String,
+    os: String,
+    variant: Option<String>,
+}
+
+Platform {
+    /// Creates a platform descriptor with `os` and `architecture`.
+    ///
+    /// ```
+    /// use oci
+    /// let p = oci.Platform.new("linux", "amd64")
+    /// assert_eq(p.architecture.as_str(), "amd64")
+    /// ```
+    fn new(os: str, architecture: str): Platform {
+        Platform {
+            architecture: architecture.to_string(),
+            os: os.to_string(),
+            variant: Option.None,
+        }
+    }
+
+    /// Attaches an optional CPU variant (for example `"v8"` on `arm64`).
+    ///
+    /// ```
+    /// use oci
+    /// let p = oci.Platform.new("linux", "arm64").with_variant("v8")
+    /// assert_eq(p.variant, Option.Some(String.from("v8")))
+    /// ```
+    fn with_variant(self, variant: str): Platform {
+        let mut next = self
+        next.variant = Option.Some(variant.to_string())
+        next
+    }
+}
+
+Platform : Serialize {
+    fn serialize<__S: Serializer>(&self, s: &mut __S): Result<(), DeError> {
+        let count: usize = if self.variant.is_some() { 3 } else { 2 }
+        s.begin_struct("Platform", count)?
+        s.struct_field("architecture")?
+        serialize_str(s, self.architecture.as_str())?
+        s.struct_field("os")?
+        serialize_str(s, self.os.as_str())?
+        if let Option.Some(v) = self.variant {
+            s.struct_field("variant")?
+            serialize_str(s, v.as_str())?
+        }
+        s.end_struct()
+    }
+}
+
+Platform : Deserialize {
+    fn deserialize<__D: Deserializer>(d: &mut __D): Result<Platform, DeError> {
+        d.begin_struct("Platform")?
+        let mut architecture: Option<String> = Option.None
+        let mut os: Option<String> = Option.None
+        let mut variant: Option<String> = Option.None
+        while d.has_next_field()? {
+            let name = d.field_name()?
+            if name.as_str() == "architecture" {
+                if architecture.is_some() {
+                    return Result.Err(duplicate_field("architecture"))
+                }
+                architecture = Option.Some(d.deserialize_str()?)
+            } else if name.as_str() == "os" {
+                if os.is_some() {
+                    return Result.Err(duplicate_field("os"))
+                }
+                os = Option.Some(d.deserialize_str()?)
+            } else if name.as_str() == "variant" {
+                if variant.is_some() {
+                    return Result.Err(duplicate_field("variant"))
+                }
+                variant = Option.Some(d.deserialize_str()?)
+            } else {
+                return Result.Err(unknown_field(name.as_str()))
+            }
+        }
+        d.end_struct()?
+        let arch = match architecture {
+            Option.Some(v) => v,
+            Option.None => return Result.Err(missing_field("architecture")),
+        }
+        let os_val = match os {
+            Option.Some(v) => v,
+            Option.None => return Result.Err(missing_field("os")),
+        }
+        Result.Ok(Platform { architecture: arch, os: os_val, variant })
+    }
+}
+
+/// An OCI content descriptor naming a blob by media type, digest, and exact byte size.
+///
+/// ```
+/// use oci
+/// let desc = oci.Descriptor.new(oci.MEDIA_TYPE_IMAGE_CONFIG, "sha256:0000000000000000000000000000000000000000000000000000000000000000", 12)
+/// assert_eq(desc.size, 12)
+/// ```
+struct Descriptor : Clone, Eq, Debug {
+    media_type: String,
+    digest: String,
+    size: u64,
+    platform: Option<Platform>,
+    annotations: Option<Map<String, String>>,
+}
+
+Descriptor {
+    /// Creates a descriptor without platform or annotations.
+    ///
+    /// ```
+    /// use oci
+    /// let desc = oci.Descriptor.new(oci.MEDIA_TYPE_IMAGE_MANIFEST, "sha256:0000000000000000000000000000000000000000000000000000000000000000", 42)
+    /// assert_eq(desc.size, 42)
+    /// ```
+    fn new(media_type: str, digest: str, size: u64): Descriptor {
+        Descriptor {
+            media_type: media_type.to_string(),
+            digest: digest.to_string(),
+            size,
+            platform: Option.None,
+            annotations: Option.None,
+        }
+    }
+
+    /// Attaches platform metadata to this descriptor.
+    ///
+    /// ```
+    /// use oci
+    /// let desc = oci.Descriptor.new(oci.MEDIA_TYPE_IMAGE_MANIFEST, "sha256:0000000000000000000000000000000000000000000000000000000000000000", 42)
+    ///     .with_platform(oci.Platform.new("linux", "amd64"))
+    /// assert(desc.platform.is_some())
+    /// ```
+    fn with_platform(self, platform: Platform): Descriptor {
+        let mut next = self
+        next.platform = Option.Some(platform)
+        next
+    }
+
+    /// Attaches annotations to this descriptor (serialized in sorted key order).
+    ///
+    /// ```
+    /// use oci
+    /// let mut ann = Map<String, String>.new()
+    /// ann.insert(String.from("org.opencontainers.image.ref.name"), String.from("v1"))
+    /// let desc = oci.Descriptor.new(oci.MEDIA_TYPE_IMAGE_MANIFEST, "sha256:0000000000000000000000000000000000000000000000000000000000000000", 42)
+    ///     .with_annotations(ann)
+    /// assert(desc.annotations.is_some())
+    /// ```
+    fn with_annotations(self, annotations: Map<String, String>): Descriptor {
+        let mut next = self
+        if annotations.is_empty() {
+            next.annotations = Option.None
+        } else {
+            next.annotations = Option.Some(annotations)
+        }
+        next
+    }
+}
+
+Descriptor : Serialize {
+    fn serialize<__S: Serializer>(&self, s: &mut __S): Result<(), DeError> {
+        let has_ann = match self.annotations {
+            Option.Some(m) => !m.is_empty(),
+            Option.None => false,
+        }
+        let mut count: usize = 3
+        if self.platform.is_some() {
+            count = count + 1
+        }
+        if has_ann {
+            count = count + 1
+        }
+        s.begin_struct("Descriptor", count)?
+        s.struct_field("mediaType")?
+        serialize_str(s, self.media_type.as_str())?
+        s.struct_field("digest")?
+        serialize_str(s, self.digest.as_str())?
+        s.struct_field("size")?
+        serialize_u64(s, self.size)?
+        if let Option.Some(p) = self.platform {
+            s.struct_field("platform")?
+            p.serialize(s)?
+        }
+        if let Option.Some(ann) = self.annotations {
+            if !ann.is_empty() {
+                s.struct_field("annotations")?
+                serialize_sorted_map(s, &ann)?
+            }
+        }
+        s.end_struct()
+    }
+}
+
+Descriptor : Deserialize {
+    fn deserialize<__D: Deserializer>(d: &mut __D): Result<Descriptor, DeError> {
+        d.begin_struct("Descriptor")?
+        let mut media_type: Option<String> = Option.None
+        let mut digest: Option<String> = Option.None
+        let mut size: Option<u64> = Option.None
+        let mut platform: Option<Platform> = Option.None
+        let mut annotations: Option<Map<String, String>> = Option.None
+        while d.has_next_field()? {
+            let name = d.field_name()?
+            if name.as_str() == "mediaType" {
+                if media_type.is_some() {
+                    return Result.Err(duplicate_field("mediaType"))
+                }
+                media_type = Option.Some(d.deserialize_str()?)
+            } else if name.as_str() == "digest" {
+                if digest.is_some() {
+                    return Result.Err(duplicate_field("digest"))
+                }
+                digest = Option.Some(d.deserialize_str()?)
+            } else if name.as_str() == "size" {
+                if size.is_some() {
+                    return Result.Err(duplicate_field("size"))
+                }
+                size = Option.Some(d.deserialize_u64()?)
+            } else if name.as_str() == "platform" {
+                if platform.is_some() {
+                    return Result.Err(duplicate_field("platform"))
+                }
+                platform = Option.Some(Platform.deserialize(d)?)
+            } else if name.as_str() == "annotations" {
+                if annotations.is_some() {
+                    return Result.Err(duplicate_field("annotations"))
+                }
+                annotations = Option.Some(deserialize_string_map(d)?)
+            } else {
+                return Result.Err(unknown_field(name.as_str()))
+            }
+        }
+        d.end_struct()?
+        let mt = match media_type {
+            Option.Some(v) => v,
+            Option.None => return Result.Err(missing_field("mediaType")),
+        }
+        let dg = match digest {
+            Option.Some(v) => v,
+            Option.None => return Result.Err(missing_field("digest")),
+        }
+        let sz = match size {
+            Option.Some(v) => v,
+            Option.None => return Result.Err(missing_field("size")),
+        }
+        Result.Ok(Descriptor { media_type: mt, digest: dg, size: sz, platform, annotations })
+    }
+}
+
+/// Container execution defaults stored inside an OCI Image Configuration document.
+///
+/// ```
+/// use oci
+/// let cfg = oci.ImageConfig.new().with_working_dir("/app")
+/// assert_eq(cfg.working_dir, Option.Some(String.from("/app")))
+/// ```
+struct ImageConfig : Clone, Eq, Debug {
+    env: Option<List<String>>,
+    entrypoint: Option<List<String>>,
+    cmd: Option<List<String>>,
+    working_dir: Option<String>,
+    labels: Option<Map<String, String>>,
+}
+
+ImageConfig {
+    /// Creates an empty `ImageConfig`.
+    ///
+    /// ```
+    /// use oci
+    /// let cfg = oci.ImageConfig.new()
+    /// assert(cfg.cmd.is_none())
+    /// ```
+    fn new(): ImageConfig {
+        ImageConfig {
+            env: Option.None,
+            entrypoint: Option.None,
+            cmd: Option.None,
+            working_dir: Option.None,
+            labels: Option.None,
+        }
+    }
+
+    /// Sets the `Env` key-value list (`KEY=VALUE`).
+    ///
+    /// ```
+    /// use oci
+    /// let cfg = oci.ImageConfig.new().with_env(List.from([String.from("APP_ENV=prod")]))
+    /// assert(cfg.env.is_some())
+    /// ```
+    fn with_env(self, env: List<String>): ImageConfig {
+        let mut next = self
+        next.env = Option.Some(env)
+        next
+    }
+
+    /// Sets the `Entrypoint` argv vector.
+    ///
+    /// ```
+    /// use oci
+    /// let cfg = oci.ImageConfig.new().with_entrypoint(List.from([String.from("/bin/app")]))
+    /// assert(cfg.entrypoint.is_some())
+    /// ```
+    fn with_entrypoint(self, entrypoint: List<String>): ImageConfig {
+        let mut next = self
+        next.entrypoint = Option.Some(entrypoint)
+        next
+    }
+
+    /// Sets the `Cmd` default arguments vector.
+    ///
+    /// ```
+    /// use oci
+    /// let cfg = oci.ImageConfig.new().with_cmd(List.from([String.from("--serve")]))
+    /// assert(cfg.cmd.is_some())
+    /// ```
+    fn with_cmd(self, cmd: List<String>): ImageConfig {
+        let mut next = self
+        next.cmd = Option.Some(cmd)
+        next
+    }
+
+    /// Sets the `WorkingDir` path.
+    ///
+    /// ```
+    /// use oci
+    /// let cfg = oci.ImageConfig.new().with_working_dir("/srv")
+    /// assert_eq(cfg.working_dir, Option.Some(String.from("/srv")))
+    /// ```
+    fn with_working_dir(self, dir: str): ImageConfig {
+        let mut next = self
+        next.working_dir = Option.Some(dir.to_string())
+        next
+    }
+
+    /// Adds one key-value label under `Labels`.
+    ///
+    /// ```
+    /// use oci
+    /// let cfg = oci.ImageConfig.new().with_label("org.opencontainers.image.title", "demo")
+    /// assert(cfg.labels.is_some())
+    /// ```
+    fn with_label(self, key: str, value: str): ImageConfig {
+        let mut next = self
+        let mut map = match next.labels {
+            Option.Some(existing) => existing,
+            Option.None => Map<String, String>.new(),
+        }
+        map.insert(key.to_string(), value.to_string())
+        next.labels = Option.Some(map)
+        next
+    }
+}
+
+ImageConfig : Serialize {
+    fn serialize<__S: Serializer>(&self, s: &mut __S): Result<(), DeError> {
+        let has_labels = match self.labels {
+            Option.Some(m) => !m.is_empty(),
+            Option.None => false,
+        }
+        let mut count: usize = 0
+        if self.env.is_some() {
+            count = count + 1
+        }
+        if self.entrypoint.is_some() {
+            count = count + 1
+        }
+        if self.cmd.is_some() {
+            count = count + 1
+        }
+        if self.working_dir.is_some() {
+            count = count + 1
+        }
+        if has_labels {
+            count = count + 1
+        }
+        s.begin_struct("ImageConfig", count)?
+        if let Option.Some(env) = self.env {
+            s.struct_field("Env")?
+            serialize_string_list(s, &env)?
+        }
+        if let Option.Some(ep) = self.entrypoint {
+            s.struct_field("Entrypoint")?
+            serialize_string_list(s, &ep)?
+        }
+        if let Option.Some(cmd) = self.cmd {
+            s.struct_field("Cmd")?
+            serialize_string_list(s, &cmd)?
+        }
+        if let Option.Some(wd) = self.working_dir {
+            s.struct_field("WorkingDir")?
+            serialize_str(s, wd.as_str())?
+        }
+        if let Option.Some(labels) = self.labels {
+            if !labels.is_empty() {
+                s.struct_field("Labels")?
+                serialize_sorted_map(s, &labels)?
+            }
+        }
+        s.end_struct()
+    }
+}
+
+ImageConfig : Deserialize {
+    fn deserialize<__D: Deserializer>(d: &mut __D): Result<ImageConfig, DeError> {
+        d.begin_struct("ImageConfig")?
+        let mut env: Option<List<String>> = Option.None
+        let mut entrypoint: Option<List<String>> = Option.None
+        let mut cmd: Option<List<String>> = Option.None
+        let mut working_dir: Option<String> = Option.None
+        let mut labels: Option<Map<String, String>> = Option.None
+        while d.has_next_field()? {
+            let name = d.field_name()?
+            if name.as_str() == "Env" {
+                env = Option.Some(deserialize_string_list(d)?)
+            } else if name.as_str() == "Entrypoint" {
+                entrypoint = Option.Some(deserialize_string_list(d)?)
+            } else if name.as_str() == "Cmd" {
+                cmd = Option.Some(deserialize_string_list(d)?)
+            } else if name.as_str() == "WorkingDir" {
+                working_dir = Option.Some(d.deserialize_str()?)
+            } else if name.as_str() == "Labels" {
+                labels = Option.Some(deserialize_string_map(d)?)
+            } else {
+                return Result.Err(unknown_field(name.as_str()))
+            }
+        }
+        d.end_struct()?
+        Result.Ok(ImageConfig { env, entrypoint, cmd, working_dir, labels })
+    }
+}
+
+/// Root filesystem layer diff IDs (`type: "layers"`) in an OCI Image Configuration document.
+///
+/// ```
+/// use oci
+/// let rfs = oci.RootFs.layers(List.from([String.from("sha256:0000000000000000000000000000000000000000000000000000000000000000")]))
+/// assert_eq(rfs.kind.as_str(), "layers")
+/// assert_eq(rfs.diff_ids.len(), 1)
+/// ```
+struct RootFs : Clone, Eq, Debug {
+    kind: String,
+    diff_ids: List<String>,
+}
+
+RootFs {
+    /// Creates a `RootFs` of type `"layers"` with the given uncompressed tar SHA-256 `diff_ids`.
+    ///
+    /// ```
+    /// use oci
+    /// let rfs = oci.RootFs.layers(List<String>.new())
+    /// assert_eq(rfs.kind.as_str(), "layers")
+    /// ```
+    fn layers(diff_ids: List<String>): RootFs {
+        RootFs { kind: String.from("layers"), diff_ids }
+    }
+}
+
+RootFs : Serialize {
+    fn serialize<__S: Serializer>(&self, s: &mut __S): Result<(), DeError> {
+        s.begin_struct("RootFs", 2)?
+        s.struct_field("type")?
+        serialize_str(s, self.kind.as_str())?
+        s.struct_field("diff_ids")?
+        serialize_string_list(s, &self.diff_ids)?
+        s.end_struct()
+    }
+}
+
+RootFs : Deserialize {
+    fn deserialize<__D: Deserializer>(d: &mut __D): Result<RootFs, DeError> {
+        d.begin_struct("RootFs")?
+        let mut kind: Option<String> = Option.None
+        let mut diff_ids: Option<List<String>> = Option.None
+        while d.has_next_field()? {
+            let name = d.field_name()?
+            if name.as_str() == "type" {
+                if kind.is_some() {
+                    return Result.Err(duplicate_field("type"))
+                }
+                kind = Option.Some(d.deserialize_str()?)
+            } else if name.as_str() == "diff_ids" {
+                if diff_ids.is_some() {
+                    return Result.Err(duplicate_field("diff_ids"))
+                }
+                diff_ids = Option.Some(deserialize_string_list(d)?)
+            } else {
+                return Result.Err(unknown_field(name.as_str()))
+            }
+        }
+        d.end_struct()?
+        let k = match kind {
+            Option.Some(v) => v,
+            Option.None => return Result.Err(missing_field("type")),
+        }
+        let ids = match diff_ids {
+            Option.Some(v) => v,
+            Option.None => return Result.Err(missing_field("diff_ids")),
+        }
+        Result.Ok(RootFs { kind: k, diff_ids: ids })
+    }
+}
+
+/// Top-level OCI Image Configuration blob document.
+///
+/// ```
+/// use oci
+/// let doc = oci.ImageConfigDocument.new("linux", "amd64", oci.RootFs.layers(List<String>.new()))
+/// assert_eq(doc.os.as_str(), "linux")
+/// ```
+struct ImageConfigDocument : Clone, Eq, Debug {
+    architecture: String,
+    os: String,
+    config: Option<ImageConfig>,
+    rootfs: RootFs,
+}
+
+ImageConfigDocument {
+    /// Creates an OCI image configuration document for `os`, `architecture`, and `rootfs`.
+    ///
+    /// ```
+    /// use oci
+    /// let doc = oci.ImageConfigDocument.new("linux", "arm64", oci.RootFs.layers(List<String>.new()))
+    /// assert_eq(doc.architecture.as_str(), "arm64")
+    /// ```
+    fn new(os: str, architecture: str, rootfs: RootFs): ImageConfigDocument {
+        ImageConfigDocument {
+            architecture: architecture.to_string(),
+            os: os.to_string(),
+            config: Option.None,
+            rootfs,
+        }
+    }
+
+    /// Attaches execution config (`Env`, `Entrypoint`, `Cmd`, `WorkingDir`, `Labels`).
+    ///
+    /// ```
+    /// use oci
+    /// let doc = oci.ImageConfigDocument.new("linux", "amd64", oci.RootFs.layers(List<String>.new()))
+    ///     .with_config(oci.ImageConfig.new().with_working_dir("/app"))
+    /// assert(doc.config.is_some())
+    /// ```
+    fn with_config(self, config: ImageConfig): ImageConfigDocument {
+        let mut next = self
+        next.config = Option.Some(config)
+        next
+    }
+}
+
+ImageConfigDocument : Serialize {
+    fn serialize<__S: Serializer>(&self, s: &mut __S): Result<(), DeError> {
+        let count: usize = if self.config.is_some() { 4 } else { 3 }
+        s.begin_struct("ImageConfigDocument", count)?
+        s.struct_field("architecture")?
+        serialize_str(s, self.architecture.as_str())?
+        s.struct_field("os")?
+        serialize_str(s, self.os.as_str())?
+        if let Option.Some(cfg) = self.config {
+            s.struct_field("config")?
+            cfg.serialize(s)?
+        }
+        s.struct_field("rootfs")?
+        self.rootfs.serialize(s)?
+        s.end_struct()
+    }
+}
+
+ImageConfigDocument : Deserialize {
+    fn deserialize<__D: Deserializer>(d: &mut __D): Result<ImageConfigDocument, DeError> {
+        d.begin_struct("ImageConfigDocument")?
+        let mut architecture: Option<String> = Option.None
+        let mut os: Option<String> = Option.None
+        let mut config: Option<ImageConfig> = Option.None
+        let mut rootfs: Option<RootFs> = Option.None
+        while d.has_next_field()? {
+            let name = d.field_name()?
+            if name.as_str() == "architecture" {
+                architecture = Option.Some(d.deserialize_str()?)
+            } else if name.as_str() == "os" {
+                os = Option.Some(d.deserialize_str()?)
+            } else if name.as_str() == "config" {
+                config = Option.Some(ImageConfig.deserialize(d)?)
+            } else if name.as_str() == "rootfs" {
+                rootfs = Option.Some(RootFs.deserialize(d)?)
+            } else {
+                return Result.Err(unknown_field(name.as_str()))
+            }
+        }
+        d.end_struct()?
+        let arch = match architecture {
+            Option.Some(v) => v,
+            Option.None => return Result.Err(missing_field("architecture")),
+        }
+        let os_val = match os {
+            Option.Some(v) => v,
+            Option.None => return Result.Err(missing_field("os")),
+        }
+        let rfs = match rootfs {
+            Option.Some(v) => v,
+            Option.None => return Result.Err(missing_field("rootfs")),
+        }
+        Result.Ok(ImageConfigDocument { architecture: arch, os: os_val, config, rootfs: rfs })
+    }
+}
+
+/// An OCI Image Manifest (`schemaVersion: 2`) referencing one config blob and ordered layer blobs.
+///
+/// ```
+/// use oci
+/// let zero = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+/// let m = oci.ImageManifest.new(oci.Descriptor.new(oci.MEDIA_TYPE_IMAGE_CONFIG, zero, 10), List<oci.Descriptor>.new())
+/// assert_eq(m.schema_version, 2)
+/// ```
+struct ImageManifest : Clone, Eq, Debug {
+    schema_version: u32,
+    media_type: String,
+    config: Descriptor,
+    layers: List<Descriptor>,
+    annotations: Option<Map<String, String>>,
+}
+
+ImageManifest {
+    /// Creates an OCI v2 Image Manifest from a config descriptor and layer descriptors.
+    ///
+    /// ```
+    /// use oci
+    /// let zero = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    /// let m = oci.ImageManifest.new(oci.Descriptor.new(oci.MEDIA_TYPE_IMAGE_CONFIG, zero, 10), List<oci.Descriptor>.new())
+    /// assert_eq(m.media_type.as_str(), oci.MEDIA_TYPE_IMAGE_MANIFEST)
+    /// ```
+    fn new(config: Descriptor, layers: List<Descriptor>): ImageManifest {
+        ImageManifest {
+            schema_version: 2,
+            media_type: String.from(MEDIA_TYPE_IMAGE_MANIFEST),
+            config,
+            layers,
+            annotations: Option.None,
+        }
+    }
+
+    /// Attaches manifest annotations (serialized in sorted key order).
+    ///
+    /// ```
+    /// use oci
+    /// let zero = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    /// let mut ann = Map<String, String>.new()
+    /// ann.insert(String.from("org.opencontainers.image.version"), String.from("1.0"))
+    /// let m = oci.ImageManifest.new(oci.Descriptor.new(oci.MEDIA_TYPE_IMAGE_CONFIG, zero, 10), List<oci.Descriptor>.new())
+    ///     .with_annotations(ann)
+    /// assert(m.annotations.is_some())
+    /// ```
+    fn with_annotations(self, annotations: Map<String, String>): ImageManifest {
+        let mut next = self
+        if annotations.is_empty() {
+            next.annotations = Option.None
+        } else {
+            next.annotations = Option.Some(annotations)
+        }
+        next
+    }
+}
+
+ImageManifest : Serialize {
+    fn serialize<__S: Serializer>(&self, s: &mut __S): Result<(), DeError> {
+        let has_ann = match self.annotations {
+            Option.Some(m) => !m.is_empty(),
+            Option.None => false,
+        }
+        let count: usize = if has_ann { 5 } else { 4 }
+        s.begin_struct("ImageManifest", count)?
+        s.struct_field("schemaVersion")?
+        serialize_u32(s, self.schema_version)?
+        s.struct_field("mediaType")?
+        serialize_str(s, self.media_type.as_str())?
+        s.struct_field("config")?
+        self.config.serialize(s)?
+        s.struct_field("layers")?
+        s.begin_seq(self.layers.len())?
+        for layer in self.layers.iter() {
+            layer.serialize(s)?
+        }
+        s.end_seq()?
+        if let Option.Some(ann) = self.annotations {
+            if !ann.is_empty() {
+                s.struct_field("annotations")?
+                serialize_sorted_map(s, &ann)?
+            }
+        }
+        s.end_struct()
+    }
+}
+
+ImageManifest : Deserialize {
+    fn deserialize<__D: Deserializer>(d: &mut __D): Result<ImageManifest, DeError> {
+        d.begin_struct("ImageManifest")?
+        let mut schema_version: Option<u32> = Option.None
+        let mut media_type: Option<String> = Option.None
+        let mut config: Option<Descriptor> = Option.None
+        let mut layers: Option<List<Descriptor>> = Option.None
+        let mut annotations: Option<Map<String, String>> = Option.None
+        while d.has_next_field()? {
+            let name = d.field_name()?
+            if name.as_str() == "schemaVersion" {
+                schema_version = Option.Some(d.deserialize_u32()?)
+            } else if name.as_str() == "mediaType" {
+                media_type = Option.Some(d.deserialize_str()?)
+            } else if name.as_str() == "config" {
+                config = Option.Some(Descriptor.deserialize(d)?)
+            } else if name.as_str() == "layers" {
+                d.begin_seq()?
+                let mut list = List<Descriptor>.new()
+                while d.has_next_seq_element()? {
+                    list.push(Descriptor.deserialize(d)?)
+                }
+                d.end_seq()?
+                layers = Option.Some(list)
+            } else if name.as_str() == "annotations" {
+                annotations = Option.Some(deserialize_string_map(d)?)
+            } else {
+                return Result.Err(unknown_field(name.as_str()))
+            }
+        }
+        d.end_struct()?
+        let sv = match schema_version {
+            Option.Some(v) => v,
+            Option.None => return Result.Err(missing_field("schemaVersion")),
+        }
+        let mt = match media_type {
+            Option.Some(v) => v,
+            Option.None => String.from(MEDIA_TYPE_IMAGE_MANIFEST),
+        }
+        let cfg = match config {
+            Option.Some(v) => v,
+            Option.None => return Result.Err(missing_field("config")),
+        }
+        let ls = match layers {
+            Option.Some(v) => v,
+            Option.None => return Result.Err(missing_field("layers")),
+        }
+        Result.Ok(ImageManifest { schema_version: sv, media_type: mt, config: cfg, layers: ls, annotations })
+    }
+}
+
+/// An OCI Image Index (`index.json`, `schemaVersion: 2`) referencing one or more platform manifests.
+///
+/// ```
+/// use oci
+/// let idx = oci.ImageIndex.new(List<oci.Descriptor>.new())
+/// assert_eq(idx.schema_version, 2)
+/// assert_eq(idx.media_type.as_str(), oci.MEDIA_TYPE_IMAGE_INDEX)
+/// ```
+struct ImageIndex : Clone, Eq, Debug {
+    schema_version: u32,
+    media_type: String,
+    manifests: List<Descriptor>,
+    annotations: Option<Map<String, String>>,
+}
+
+ImageIndex {
+    /// Creates an OCI v2 Image Index from manifest descriptors.
+    ///
+    /// ```
+    /// use oci
+    /// let idx = oci.ImageIndex.new(List<oci.Descriptor>.new())
+    /// assert(idx.manifests.is_empty())
+    /// ```
+    fn new(manifests: List<Descriptor>): ImageIndex {
+        ImageIndex {
+            schema_version: 2,
+            media_type: String.from(MEDIA_TYPE_IMAGE_INDEX),
+            manifests,
+            annotations: Option.None,
+        }
+    }
+
+    /// Attaches top-level index annotations (serialized in sorted key order).
+    ///
+    /// ```
+    /// use oci
+    /// let mut ann = Map<String, String>.new()
+    /// ann.insert(String.from("org.opencontainers.image.title"), String.from("app"))
+    /// let idx = oci.ImageIndex.new(List<oci.Descriptor>.new()).with_annotations(ann)
+    /// assert(idx.annotations.is_some())
+    /// ```
+    fn with_annotations(self, annotations: Map<String, String>): ImageIndex {
+        let mut next = self
+        if annotations.is_empty() {
+            next.annotations = Option.None
+        } else {
+            next.annotations = Option.Some(annotations)
+        }
+        next
+    }
+}
+
+ImageIndex : Serialize {
+    fn serialize<__S: Serializer>(&self, s: &mut __S): Result<(), DeError> {
+        let has_ann = match self.annotations {
+            Option.Some(m) => !m.is_empty(),
+            Option.None => false,
+        }
+        let count: usize = if has_ann { 4 } else { 3 }
+        s.begin_struct("ImageIndex", count)?
+        s.struct_field("schemaVersion")?
+        serialize_u32(s, self.schema_version)?
+        s.struct_field("mediaType")?
+        serialize_str(s, self.media_type.as_str())?
+        s.struct_field("manifests")?
+        s.begin_seq(self.manifests.len())?
+        for desc in self.manifests.iter() {
+            desc.serialize(s)?
+        }
+        s.end_seq()?
+        if let Option.Some(ann) = self.annotations {
+            if !ann.is_empty() {
+                s.struct_field("annotations")?
+                serialize_sorted_map(s, &ann)?
+            }
+        }
+        s.end_struct()
+    }
+}
+
+ImageIndex : Deserialize {
+    fn deserialize<__D: Deserializer>(d: &mut __D): Result<ImageIndex, DeError> {
+        d.begin_struct("ImageIndex")?
+        let mut schema_version: Option<u32> = Option.None
+        let mut media_type: Option<String> = Option.None
+        let mut manifests: Option<List<Descriptor>> = Option.None
+        let mut annotations: Option<Map<String, String>> = Option.None
+        while d.has_next_field()? {
+            let name = d.field_name()?
+            if name.as_str() == "schemaVersion" {
+                schema_version = Option.Some(d.deserialize_u32()?)
+            } else if name.as_str() == "mediaType" {
+                media_type = Option.Some(d.deserialize_str()?)
+            } else if name.as_str() == "manifests" {
+                d.begin_seq()?
+                let mut list = List<Descriptor>.new()
+                while d.has_next_seq_element()? {
+                    list.push(Descriptor.deserialize(d)?)
+                }
+                d.end_seq()?
+                manifests = Option.Some(list)
+            } else if name.as_str() == "annotations" {
+                annotations = Option.Some(deserialize_string_map(d)?)
+            } else {
+                return Result.Err(unknown_field(name.as_str()))
+            }
+        }
+        d.end_struct()?
+        let sv = match schema_version {
+            Option.Some(v) => v,
+            Option.None => return Result.Err(missing_field("schemaVersion")),
+        }
+        let mt = match media_type {
+            Option.Some(v) => v,
+            Option.None => String.from(MEDIA_TYPE_IMAGE_INDEX),
+        }
+        let ms = match manifests {
+            Option.Some(v) => v,
+            Option.None => return Result.Err(missing_field("manifests")),
+        }
+        Result.Ok(ImageIndex { schema_version: sv, media_type: mt, manifests: ms, annotations })
+    }
+}
+
+/// Validates a `sha256:<64-lowercase-hex>` OCI digest and returns the 64-character hex part.
+/// Rejects path separators, `..`, uppercase hex, or any non-hex characters.
+///
+/// ```
+/// use oci
+/// let hex = oci.validate_digest("sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef").unwrap()
+/// assert_eq(hex.len(), 64)
+/// assert(oci.validate_digest("sha256:../etc/passwd").is_err())
+/// ```
+fn validate_digest(digest: str): Result<String, OciError> {
+    let hex = match digest.strip_prefix("sha256:") {
+        Option.Some(rest) => rest,
+        Option.None => return Result.Err(OciError.InvalidDigest(format("digest '{digest}' must start with 'sha256:'"))),
+    }
+    if hex.len() != 64 {
+        return Result.Err(OciError.InvalidDigest(format("digest '{digest}' must have 64 lowercase hex characters")))
+    }
+    for b in hex.as_bytes() {
+        let is_digit = b >= 48 && b <= 57
+        let is_lower_hex = b >= 97 && b <= 102
+        if !is_digit && !is_lower_hex {
+            return Result.Err(OciError.InvalidDigest(format("digest '{digest}' contains invalid hex character")))
+        }
+    }
+    Result.Ok(hex.to_string())
+}
+
+/// Computes the OCI `sha256:<hex>` digest of `data`.
+///
+/// ```
+/// use oci
+/// let d = oci.sha256_digest("hello".as_bytes())
+/// assert_eq(d.as_str(), "sha256:2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824")
+/// ```
+fn sha256_digest(data: [u8]): String {
+    let sum = crypto.sha256(data)
+    format("sha256:{}", sum.to_hex())
+}
+
+/// A deterministically packaged tar+gzip layer produced from a local staged directory.
+///
+/// ```
+/// use oci
+/// use std.fs
+/// use std.io
+/// fs.create_dir_all("oci-doc-layer/app").unwrap()
+/// io.write_file("oci-doc-layer/app/hi.txt", "hi").unwrap()
+/// let layer = oci.package_layer_dir("oci-doc-layer").unwrap()
+/// assert(layer.diff_id.starts_with("sha256:"))
+/// assert(layer.digest.starts_with("sha256:"))
+/// assert(layer.size > 0)
+/// fs.remove_dir_all("oci-doc-layer").unwrap()
+/// ```
+struct LayerArtifact : Clone, Eq, Debug {
+    /// `sha256:<hex>` digest of the uncompressed deterministic tar stream.
+    diff_id: String,
+    /// `sha256:<hex>` digest of the gzip-compressed tar blob.
+    digest: String,
+    /// Exact byte length of `tar_gzip`.
+    size: u64,
+    /// Gzip-compressed deterministic tar bytes.
+    tar_gzip: List<u8>,
+}
+
+/// One entry discovered while walking a staged directory.
+priv struct StagedEntry : Clone {
+    rel_path: String,
+    fs_path: String,
+    is_dir: bool,
+}
+
+/// Recursively collects regular files and directories under `dir` with normalized `/` relative paths.
+priv fn collect_staged_entries(dir: str, prefix: str, out: &mut List<StagedEntry>): Result<(), OciError> {
+    let mut names = match fs.read_dir(dir) {
+        Result.Ok(list) => list,
+        Result.Err(e) => return Result.Err(OciError.Io(format("reading staged directory '{dir}': {e}"))),
+    }
+    names.sort()
+    for name in names.iter() {
+        if name.as_str() == "." || name.as_str() == ".." || name.contains("/") || name.contains("\\") {
+            return Result.Err(OciError.InvalidStagePath(name.clone()))
+        }
+        let child_fs = Path.new(dir).join(name.as_str())
+        let child_rel = if prefix.len() == 0 { name.clone() } else { format("{prefix}/{name}") }
+        let meta = match fs.metadata(child_fs.as_str()) {
+            Result.Ok(m) => m,
+            Result.Err(e) => return Result.Err(OciError.Io(format("stat '{child_fs}': {e}"))),
+        }
+        if meta.is_symlink() {
+            return Result.Err(
+                OciError.InvalidStagePath(format("symlinks are not allowed in staged directory: {child_rel}")),
+            )
+        } else if meta.is_dir() {
+            out.push(StagedEntry { rel_path: child_rel.clone(), fs_path: child_fs.as_str().to_string(), is_dir: true })
+            collect_staged_entries(child_fs.as_str(), child_rel.as_str(), out)?
+        } else if meta.is_file() {
+            out.push(StagedEntry { rel_path: child_rel, fs_path: child_fs.as_str().to_string(), is_dir: false })
+        } else {
+            return Result.Err(OciError.InvalidStagePath(format("unsupported file type at {child_rel}")))
+        }
+    }
+    Result.Ok(())
+}
+
+/// Deterministically packages a staged local directory into an uncompressed tar (`diff_id`)
+/// and gzip-compressed layer blob (`digest`).
+///
+/// Entries are walked in sorted lexicographical path order, normalized with `/` separators,
+/// epoch `mtime = 0`, `uid = 0`, `gid = 0`, mode `0o755` for directories, and mode `0o644`
+/// for regular files (or `0o755` for any relative path listed in `executable_paths`).
+///
+/// ```
+/// use oci
+/// use std.fs
+/// use std.io
+/// fs.create_dir_all("oci-doc-pkg/bin").unwrap()
+/// io.write_file("oci-doc-pkg/bin/app", "elf").unwrap()
+/// let a = oci.package_layer_dir("oci-doc-pkg").unwrap()
+/// let b = oci.package_layer_dir("oci-doc-pkg").unwrap()
+/// assert_eq(a.diff_id, b.diff_id)
+/// assert_eq(a.digest, b.digest)
+/// fs.remove_dir_all("oci-doc-pkg").unwrap()
+/// ```
+fn package_layer_dir(staged_dir: str): Result<LayerArtifact, OciError> {
+    let empty = List<String>.new()
+    package_layer_dir_with_executables(staged_dir, &empty)
+}
+
+/// Deterministically packages a staged local directory like `package_layer_dir`, marking any
+/// relative path listed in `executable_paths` as mode `0o755`.
+///
+/// ```
+/// use oci
+/// use std.fs
+/// use std.io
+/// fs.create_dir_all("oci-doc-exec/bin").unwrap()
+/// io.write_file("oci-doc-exec/bin/app", "elf").unwrap()
+/// let execs = List.from([String.from("bin/app")])
+/// let layer = oci.package_layer_dir_with_executables("oci-doc-exec", &execs).unwrap()
+/// assert(layer.size > 0)
+/// fs.remove_dir_all("oci-doc-exec").unwrap()
+/// ```
+fn package_layer_dir_with_executables(staged_dir: str, executable_paths: &List<String>): Result<
+    LayerArtifact,
+    OciError,
+> {
+    let root_meta = match fs.metadata(staged_dir) {
+        Result.Ok(m) => m,
+        Result.Err(e) => return Result.Err(OciError.Io(format("opening staged directory '{staged_dir}': {e}"))),
+    }
+    if !root_meta.is_dir() {
+        return Result.Err(OciError.InvalidStagePath(format("'{staged_dir}' is not a directory")))
+    }
+    let mut entries = List<StagedEntry>.new()
+    collect_staged_entries(staged_dir, "", &mut entries)?
+    entries.sort_by(|a: &StagedEntry, b: &StagedEntry|: Ordering { a.rel_path.cmp(&b.rel_path) })
+
+    let mut tar = TarWriter.new(Cursor.empty())
+    for entry in entries.iter() {
+        if entry.is_dir {
+            let mut hdr = TarEntry.dir(entry.rel_path.as_str())
+            hdr.uid = 0
+            hdr.gid = 0
+            hdr.mtime = 0
+            hdr.mode = 0o755
+            if let Result.Err(e) = tar.append(&hdr, "".as_bytes()) {
+                return Result.Err(OciError.Archive(format("{e}")))
+            }
+        } else {
+            let bytes = match fs.read(entry.fs_path.as_str()) {
+                Result.Ok(b) => b,
+                Result.Err(e) => return Result.Err(OciError.Io(format("reading '{}': {e}", entry.fs_path))),
+            }
+            let mut hdr = TarEntry.file(entry.rel_path.as_str(), bytes.len() as u64)
+            hdr.uid = 0
+            hdr.gid = 0
+            hdr.mtime = 0
+            hdr.mode = if executable_paths.contains(&entry.rel_path) { 0o755 } else { 0o644 }
+            if let Result.Err(e) = tar.append(&hdr, bytes.as_slice()) {
+                return Result.Err(OciError.Archive(format("{e}")))
+            }
+        }
+    }
+    let tar_bytes = match tar.finish() {
+        Result.Ok(cursor) => cursor.into_inner(),
+        Result.Err(e) => return Result.Err(OciError.Archive(format("{e}"))),
+    }
+    let diff_id = sha256_digest(tar_bytes.as_slice())
+    let tar_gzip = gzip.compress(tar_bytes.as_slice(), 6)
+    let digest = sha256_digest(tar_gzip.as_slice())
+    let size = tar_gzip.len() as u64
+    Result.Ok(LayerArtifact { diff_id, digest, size, tar_gzip })
+}
+
+/// Specification for one platform image to add to an OCI layout via `LayoutWriter`.
+///
+/// ```
+/// use oci
+/// let spec = oci.ImageSpec.new(oci.Platform.new("linux", "amd64"), "stage")
+/// assert_eq(spec.platform.architecture.as_str(), "amd64")
+/// ```
+struct ImageSpec : Clone, Eq, Debug {
+    platform: Platform,
+    staged_dir: String,
+    config: Option<ImageConfig>,
+    annotations: Map<String, String>,
+    executable_paths: List<String>,
+}
+
+ImageSpec {
+    /// Creates an `ImageSpec` for `platform` sourced from `staged_dir`.
+    ///
+    /// ```
+    /// use oci
+    /// let spec = oci.ImageSpec.new(oci.Platform.new("linux", "arm64"), "stage-arm64")
+    /// assert_eq(spec.staged_dir.as_str(), "stage-arm64")
+    /// ```
+    fn new(platform: Platform, staged_dir: str): ImageSpec {
+        ImageSpec {
+            platform,
+            staged_dir: staged_dir.to_string(),
+            config: Option.None,
+            annotations: Map<String, String>.new(),
+            executable_paths: List<String>.new(),
+        }
+    }
+
+    /// Sets the container execution configuration (`Entrypoint`, `Cmd`, `Env`, etc.).
+    ///
+    /// ```
+    /// use oci
+    /// let spec = oci.ImageSpec.new(oci.Platform.new("linux", "amd64"), "stage")
+    ///     .with_config(oci.ImageConfig.new().with_working_dir("/app"))
+    /// assert(spec.config.is_some())
+    /// ```
+    fn with_config(self, config: ImageConfig): ImageSpec {
+        let mut next = self
+        next.config = Option.Some(config)
+        next
+    }
+
+    /// Adds a manifest annotation key-value pair.
+    ///
+    /// ```
+    /// use oci
+    /// let spec = oci.ImageSpec.new(oci.Platform.new("linux", "amd64"), "stage")
+    ///     .with_annotation("org.opencontainers.image.ref.name", "latest")
+    /// assert_eq(spec.annotations.len(), 1)
+    /// ```
+    fn with_annotation(self, key: str, value: str): ImageSpec {
+        let mut next = self
+        next.annotations.insert(key.to_string(), value.to_string())
+        next
+    }
+
+    /// Marks a normalized relative file path (for example `"bin/app"`) as executable (`0o755`) in the tar layer.
+    ///
+    /// ```
+    /// use oci
+    /// let spec = oci.ImageSpec.new(oci.Platform.new("linux", "amd64"), "stage")
+    ///     .with_executable("bin/app")
+    /// assert_eq(spec.executable_paths.len(), 1)
+    /// ```
+    fn with_executable(self, rel_path: str): ImageSpec {
+        let mut next = self
+        next.executable_paths.push(rel_path.to_string())
+        next
+    }
+}
+
+/// Writes an OCI Image Layout v1.0 directory (`oci-layout`, `blobs/sha256/<hex>`, `index.json`).
+///
+/// ```
+/// use oci
+/// use std.fs
+/// use std.io
+/// fs.create_dir_all("oci-doc-stage/app").unwrap()
+/// io.write_file("oci-doc-stage/app/msg.txt", "hello").unwrap()
+/// let mut w = oci.LayoutWriter.init("oci-doc-out").unwrap()
+/// let spec = oci.ImageSpec.new(oci.Platform.new("linux", "amd64"), "oci-doc-stage")
+/// let _ = w.add_platform_image(&spec).unwrap()
+/// let idx = w.finish().unwrap()
+/// assert_eq(idx.manifests.len(), 1)
+/// fs.remove_dir_all("oci-doc-stage").unwrap()
+/// fs.remove_dir_all("oci-doc-out").unwrap()
+/// ```
+struct LayoutWriter {
+    priv root_dir: String,
+    priv manifests: List<Descriptor>,
+}
+
+LayoutWriter {
+    /// Initializes an OCI Image Layout v1.0 directory, creating `blobs/sha256` and writing `oci-layout`.
+    ///
+    /// ```
+    /// use oci
+    /// use std.fs
+    /// let w = oci.LayoutWriter.init("oci-doc-init").unwrap()
+    /// let idx = w.finish().unwrap()
+    /// assert_eq(idx.schema_version, 2)
+    /// fs.remove_dir_all("oci-doc-init").unwrap()
+    /// ```
+    fn init(root_dir: str): Result<LayoutWriter, OciError> {
+        let blobs_dir = Path.new(root_dir).join("blobs").join("sha256")
+        if let Result.Err(e) = fs.create_dir_all(blobs_dir.as_str()) {
+            return Result.Err(OciError.Io(format("creating layout directory '{root_dir}': {e}")))
+        }
+        let layout = OciLayout.v1()
+        let text = match json.to_string(&layout) {
+            Result.Ok(s) => s,
+            Result.Err(e) => return Result.Err(OciError.Json(format("{e}"))),
+        }
+        let layout_path = Path.new(root_dir).join("oci-layout")
+        if let Result.Err(e) = io.write_file(layout_path.as_str(), text.as_str()) {
+            return Result.Err(OciError.Io(format("writing oci-layout: {e}")))
+        }
+        Result.Ok(LayoutWriter { root_dir: root_dir.to_string(), manifests: List<Descriptor>.new() })
+    }
+
+    /// Writes `data` to `blobs/sha256/<hex>` and returns `(digest, size)`.
+    ///
+    /// ```
+    /// use oci
+    /// use std.fs
+    /// let mut w = oci.LayoutWriter.init("oci-doc-blob").unwrap()
+    /// let (digest, size) = w.write_blob("abc".as_bytes()).unwrap()
+    /// assert(digest.starts_with("sha256:"))
+    /// assert_eq(size, 3)
+    /// let _ = w.finish().unwrap()
+    /// fs.remove_dir_all("oci-doc-blob").unwrap()
+    /// ```
+    fn write_blob(&mut self, data: [u8]): Result<(String, u64), OciError> {
+        let digest = sha256_digest(data)
+        let hex = validate_digest(digest.as_str())?
+        let blob_path = Path.new(self.root_dir.as_str()).join("blobs").join("sha256").join(hex.as_str())
+        if let Result.Err(e) = fs.write(blob_path.as_str(), data) {
+            return Result.Err(OciError.Io(format("writing blob '{digest}': {e}")))
+        }
+        Result.Ok((digest, data.len() as u64))
+    }
+
+    /// Packages `spec.staged_dir` into a deterministic tar+gzip layer, writes the layer, config,
+    /// and manifest blobs, registers the manifest in the index, and returns its descriptor.
+    ///
+    /// ```
+    /// use oci
+    /// use std.fs
+    /// use std.io
+    /// fs.create_dir_all("oci-doc-add/etc").unwrap()
+    /// io.write_file("oci-doc-add/etc/conf", "ok").unwrap()
+    /// let mut w = oci.LayoutWriter.init("oci-doc-add-out").unwrap()
+    /// let desc = w.add_platform_image(&oci.ImageSpec.new(oci.Platform.new("linux", "amd64"), "oci-doc-add")).unwrap()
+    /// assert_eq(desc.media_type.as_str(), oci.MEDIA_TYPE_IMAGE_MANIFEST)
+    /// let _ = w.finish().unwrap()
+    /// fs.remove_dir_all("oci-doc-add").unwrap()
+    /// fs.remove_dir_all("oci-doc-add-out").unwrap()
+    /// ```
+    fn add_platform_image(&mut self, spec: &ImageSpec): Result<Descriptor, OciError> {
+        let layer = package_layer_dir_with_executables(spec.staged_dir.as_str(), &spec.executable_paths)?
+        let (layer_digest, layer_size) = self.write_blob(layer.tar_gzip.as_slice())?
+        let layer_desc = Descriptor.new(MEDIA_TYPE_IMAGE_LAYER_TAR_GZIP, layer_digest.as_str(), layer_size)
+
+        let rootfs = RootFs.layers(List.from([layer.diff_id]))
+        let mut config_doc = ImageConfigDocument.new(
+            spec.platform.os.as_str(),
+            spec.platform.architecture.as_str(),
+            rootfs,
+        )
+        if let Option.Some(cfg) = spec.config {
+            config_doc = config_doc.with_config(cfg.clone())
+        }
+        let config_json = match json.to_string(&config_doc) {
+            Result.Ok(s) => s,
+            Result.Err(e) => return Result.Err(OciError.Json(format("{e}"))),
+        }
+        let (config_digest, config_size) = self.write_blob(config_json.as_bytes())?
+        let config_desc = Descriptor.new(MEDIA_TYPE_IMAGE_CONFIG, config_digest.as_str(), config_size)
+
+        let mut manifest = ImageManifest.new(config_desc, List.from([layer_desc]))
+        if !spec.annotations.is_empty() {
+            manifest = manifest.with_annotations(spec.annotations.clone())
+        }
+        let manifest_json = match json.to_string(&manifest) {
+            Result.Ok(s) => s,
+            Result.Err(e) => return Result.Err(OciError.Json(format("{e}"))),
+        }
+        let (manifest_digest, manifest_size) = self.write_blob(manifest_json.as_bytes())?
+        let mut manifest_desc = Descriptor
+            .new(MEDIA_TYPE_IMAGE_MANIFEST, manifest_digest.as_str(), manifest_size)
+            .with_platform(spec.platform.clone())
+        if !spec.annotations.is_empty() {
+            manifest_desc = manifest_desc.with_annotations(spec.annotations.clone())
+        }
+        self.manifests.push(manifest_desc.clone())
+        Result.Ok(manifest_desc)
+    }
+
+    /// Writes `index.json` referencing every added manifest and returns the `ImageIndex`.
+    ///
+    /// ```
+    /// use oci
+    /// use std.fs
+    /// let w = oci.LayoutWriter.init("oci-doc-finish").unwrap()
+    /// let idx = w.finish().unwrap()
+    /// assert_eq(idx.manifests.len(), 0)
+    /// fs.remove_dir_all("oci-doc-finish").unwrap()
+    /// ```
+    fn finish(self): Result<ImageIndex, OciError> {
+        self.finish_with_annotations(Map<String, String>.new())
+    }
+
+    /// Writes `index.json` with optional top-level annotations and returns the `ImageIndex`.
+    ///
+    /// ```
+    /// use oci
+    /// use std.fs
+    /// let w = oci.LayoutWriter.init("oci-doc-finish-ann").unwrap()
+    /// let mut ann = Map<String, String>.new()
+    /// ann.insert(String.from("org.opencontainers.image.title"), String.from("demo"))
+    /// let idx = w.finish_with_annotations(ann).unwrap()
+    /// assert(idx.annotations.is_some())
+    /// fs.remove_dir_all("oci-doc-finish-ann").unwrap()
+    /// ```
+    fn finish_with_annotations(self, annotations: Map<String, String>): Result<ImageIndex, OciError> {
+        let mut index = ImageIndex.new(self.manifests)
+        if !annotations.is_empty() {
+            index = index.with_annotations(annotations)
+        }
+        let index_json = match json.to_string(&index) {
+            Result.Ok(s) => s,
+            Result.Err(e) => return Result.Err(OciError.Json(format("{e}"))),
+        }
+        let index_path = Path.new(self.root_dir.as_str()).join("index.json")
+        if let Result.Err(e) = io.write_file(index_path.as_str(), index_json.as_str()) {
+            return Result.Err(OciError.Io(format("writing index.json: {e}")))
+        }
+        Result.Ok(index)
+    }
+}
+
+/// Summary returned by `verify_layout` and `LayoutReader.verify` when an OCI layout passes all checks.
+///
+/// ```
+/// use oci
+/// use std.fs
+/// let w = oci.LayoutWriter.init("oci-doc-verified").unwrap()
+/// let _ = w.finish().unwrap()
+/// let report = oci.verify_layout("oci-doc-verified").unwrap()
+/// assert_eq(report.verified_blobs, 0)
+/// fs.remove_dir_all("oci-doc-verified").unwrap()
+/// ```
+struct VerifiedLayout : Clone, Eq, Debug {
+    layout: OciLayout,
+    index: ImageIndex,
+    manifests: List<ImageManifest>,
+    verified_blobs: usize,
+    total_bytes: u64,
+}
+
+/// Reads and verifies an OCI Image Layout v1.0 directory on disk.
+///
+/// ```
+/// use oci
+/// use std.fs
+/// let w = oci.LayoutWriter.init("oci-doc-reader").unwrap()
+/// let _ = w.finish().unwrap()
+/// let reader = oci.LayoutReader.open("oci-doc-reader").unwrap()
+/// assert_eq(reader.read_layout().unwrap().image_layout_version.as_str(), "1.0.0")
+/// fs.remove_dir_all("oci-doc-reader").unwrap()
+/// ```
+struct LayoutReader {
+    priv root_dir: String,
+}
+
+LayoutReader {
+    /// Opens an existing OCI Image Layout directory for inspection and verification.
+    ///
+    /// ```
+    /// use oci
+    /// assert(oci.LayoutReader.open("definitely-missing-oci-dir").is_err())
+    /// ```
+    fn open(root_dir: str): Result<LayoutReader, OciError> {
+        let meta = match fs.metadata(root_dir) {
+            Result.Ok(m) => m,
+            Result.Err(e) => return Result.Err(OciError.Io(format("opening OCI layout '{root_dir}': {e}"))),
+        }
+        if !meta.is_dir() {
+            return Result.Err(OciError.InvalidLayout(format("'{root_dir}' is not a directory")))
+        }
+        Result.Ok(LayoutReader { root_dir: root_dir.to_string() })
+    }
+
+    /// Reads and validates the `oci-layout` file.
+    ///
+    /// ```
+    /// use oci
+    /// use std.fs
+    /// let w = oci.LayoutWriter.init("oci-doc-read-layout").unwrap()
+    /// let _ = w.finish().unwrap()
+    /// let r = oci.LayoutReader.open("oci-doc-read-layout").unwrap()
+    /// assert_eq(r.read_layout().unwrap().image_layout_version.as_str(), "1.0.0")
+    /// fs.remove_dir_all("oci-doc-read-layout").unwrap()
+    /// ```
+    fn read_layout(&self): Result<OciLayout, OciError> {
+        let path = Path.new(self.root_dir.as_str()).join("oci-layout")
+        let text = match io.read_to_string(path.as_str()) {
+            Result.Ok(t) => t,
+            Result.Err(e) => return Result.Err(OciError.InvalidLayout(format("reading oci-layout: {e}"))),
+        }
+        let layout = match json.from_str<OciLayout>(text.as_str()) {
+            Result.Ok(v) => v,
+            Result.Err(e) => return Result.Err(OciError.Json(format("parsing oci-layout: {e}"))),
+        }
+        if layout.image_layout_version.as_str() != OCI_LAYOUT_VERSION {
+            return Result.Err(
+                OciError.InvalidLayout(
+                    format(
+                        "unsupported imageLayoutVersion '{}'; expected '{}'",
+                        layout.image_layout_version,
+                        OCI_LAYOUT_VERSION,
+                    ),
+                ),
+            )
+        }
+        Result.Ok(layout)
+    }
+
+    /// Reads and validates `index.json`.
+    ///
+    /// ```
+    /// use oci
+    /// use std.fs
+    /// let w = oci.LayoutWriter.init("oci-doc-read-index").unwrap()
+    /// let _ = w.finish().unwrap()
+    /// let r = oci.LayoutReader.open("oci-doc-read-index").unwrap()
+    /// assert_eq(r.read_index().unwrap().schema_version, 2)
+    /// fs.remove_dir_all("oci-doc-read-index").unwrap()
+    /// ```
+    fn read_index(&self): Result<ImageIndex, OciError> {
+        let path = Path.new(self.root_dir.as_str()).join("index.json")
+        let text = match io.read_to_string(path.as_str()) {
+            Result.Ok(t) => t,
+            Result.Err(e) => return Result.Err(OciError.InvalidLayout(format("reading index.json: {e}"))),
+        }
+        let index = match json.from_str<ImageIndex>(text.as_str()) {
+            Result.Ok(v) => v,
+            Result.Err(e) => return Result.Err(OciError.Json(format("parsing index.json: {e}"))),
+        }
+        if index.schema_version != 2 {
+            return Result.Err(
+                OciError.InvalidLayout(format("index.json schemaVersion must be 2, found {}", index.schema_version)),
+            )
+        }
+        Result.Ok(index)
+    }
+
+    /// Reads a blob by its `sha256:<hex>` digest, rejecting malformed or path-traversal digests.
+    ///
+    /// ```
+    /// use oci
+    /// use std.fs
+    /// let mut w = oci.LayoutWriter.init("oci-doc-read-blob").unwrap()
+    /// let (digest, _) = w.write_blob("payload".as_bytes()).unwrap()
+    /// let _ = w.finish().unwrap()
+    /// let r = oci.LayoutReader.open("oci-doc-read-blob").unwrap()
+    /// assert_eq(r.read_blob(digest.as_str()).unwrap(), "payload".as_bytes().to_list())
+    /// fs.remove_dir_all("oci-doc-read-blob").unwrap()
+    /// ```
+    fn read_blob(&self, digest: str): Result<List<u8>, OciError> {
+        let hex = validate_digest(digest)?
+        let blob_path = Path.new(self.root_dir.as_str()).join("blobs").join("sha256").join(hex.as_str())
+        if !fs.exists(blob_path.as_str()) {
+            return Result.Err(OciError.MissingBlob(digest.to_string()))
+        }
+        match fs.read(blob_path.as_str()) {
+            Result.Ok(bytes) => Result.Ok(bytes),
+            Result.Err(e) => Result.Err(OciError.Io(format("reading blob '{digest}': {e}"))),
+        }
+    }
+
+    /// Reads and verifies one blob referenced by `descriptor` (digest format, existence, exact size, and SHA-256).
+    priv fn read_verified_blob(&self, descriptor: &Descriptor, context: str): Result<List<u8>, OciError> {
+        let bytes = self.read_blob(descriptor.digest.as_str())?
+        let actual_size = bytes.len() as u64
+        if actual_size != descriptor.size {
+            return Result.Err(
+                OciError.SizeMismatch {
+                    digest: descriptor.digest.clone(),
+                    expected: descriptor.size,
+                    actual: actual_size,
+                },
+            )
+        }
+        let actual_digest = sha256_digest(bytes.as_slice())
+        if actual_digest != descriptor.digest {
+            return Result.Err(
+                OciError.DigestMismatch {
+                    context: context.to_string(),
+                    expected: descriptor.digest.clone(),
+                    actual: actual_digest,
+                },
+            )
+        }
+        Result.Ok(bytes)
+    }
+
+    /// Reads, verifies, and parses an `ImageManifest` from its descriptor.
+    ///
+    /// ```
+    /// use oci
+    /// use std.fs
+    /// use std.io
+    /// fs.create_dir_all("oci-doc-rm-stage").unwrap()
+    /// io.write_file("oci-doc-rm-stage/a.txt", "1").unwrap()
+    /// let mut w = oci.LayoutWriter.init("oci-doc-rm-out").unwrap()
+    /// let desc = w.add_platform_image(&oci.ImageSpec.new(oci.Platform.new("linux", "amd64"), "oci-doc-rm-stage")).unwrap()
+    /// let _ = w.finish().unwrap()
+    /// let r = oci.LayoutReader.open("oci-doc-rm-out").unwrap()
+    /// assert_eq(r.read_manifest(&desc).unwrap().layers.len(), 1)
+    /// fs.remove_dir_all("oci-doc-rm-stage").unwrap()
+    /// fs.remove_dir_all("oci-doc-rm-out").unwrap()
+    /// ```
+    fn read_manifest(&self, descriptor: &Descriptor): Result<ImageManifest, OciError> {
+        let bytes = self.read_verified_blob(descriptor, "manifest")?
+        let text = match String.from_utf8(bytes) {
+            Result.Ok(s) => s,
+            Result.Err(e) => return Result.Err(OciError.Json(format("manifest UTF-8 error: {e}"))),
+        }
+        let manifest = match json.from_str<ImageManifest>(text.as_str()) {
+            Result.Ok(m) => m,
+            Result.Err(e) => return Result.Err(OciError.Json(format("parsing manifest: {e}"))),
+        }
+        if manifest.schema_version != 2 {
+            return Result.Err(
+                OciError.InvalidLayout(format("manifest schemaVersion must be 2, found {}", manifest.schema_version)),
+            )
+        }
+        Result.Ok(manifest)
+    }
+
+    /// Reads, verifies, and parses an `ImageConfigDocument` from its descriptor.
+    ///
+    /// ```
+    /// use oci
+    /// use std.fs
+    /// use std.io
+    /// fs.create_dir_all("oci-doc-rc-stage").unwrap()
+    /// io.write_file("oci-doc-rc-stage/a.txt", "1").unwrap()
+    /// let mut w = oci.LayoutWriter.init("oci-doc-rc-out").unwrap()
+    /// let desc = w.add_platform_image(&oci.ImageSpec.new(oci.Platform.new("linux", "amd64"), "oci-doc-rc-stage")).unwrap()
+    /// let _ = w.finish().unwrap()
+    /// let r = oci.LayoutReader.open("oci-doc-rc-out").unwrap()
+    /// let m = r.read_manifest(&desc).unwrap()
+    /// assert_eq(r.read_config(&m.config).unwrap().os.as_str(), "linux")
+    /// fs.remove_dir_all("oci-doc-rc-stage").unwrap()
+    /// fs.remove_dir_all("oci-doc-rc-out").unwrap()
+    /// ```
+    fn read_config(&self, descriptor: &Descriptor): Result<ImageConfigDocument, OciError> {
+        let bytes = self.read_verified_blob(descriptor, "config")?
+        let text = match String.from_utf8(bytes) {
+            Result.Ok(s) => s,
+            Result.Err(e) => return Result.Err(OciError.Json(format("config UTF-8 error: {e}"))),
+        }
+        match json.from_str<ImageConfigDocument>(text.as_str()) {
+            Result.Ok(cfg) => Result.Ok(cfg),
+            Result.Err(e) => Result.Err(OciError.Json(format("parsing image config: {e}"))),
+        }
+    }
+
+    /// Performs full integrity verification of the OCI layout: `oci-layout`, `index.json`, every
+    /// manifest, every config blob, every layer blob (size + SHA-256), and gzip layer `diff_ids`.
+    ///
+    /// ```
+    /// use oci
+    /// use std.fs
+    /// use std.io
+    /// fs.create_dir_all("oci-doc-v-stage").unwrap()
+    /// io.write_file("oci-doc-v-stage/a.txt", "ok").unwrap()
+    /// let mut w = oci.LayoutWriter.init("oci-doc-v-out").unwrap()
+    /// let _ = w.add_platform_image(&oci.ImageSpec.new(oci.Platform.new("linux", "amd64"), "oci-doc-v-stage")).unwrap()
+    /// let _ = w.finish().unwrap()
+    /// let report = oci.LayoutReader.open("oci-doc-v-out").unwrap().verify().unwrap()
+    /// assert_eq(report.verified_blobs, 3)
+    /// fs.remove_dir_all("oci-doc-v-stage").unwrap()
+    /// fs.remove_dir_all("oci-doc-v-out").unwrap()
+    /// ```
+    fn verify(&self): Result<VerifiedLayout, OciError> {
+        let layout = self.read_layout()?
+        let index = self.read_index()?
+        let mut manifests = List<ImageManifest>.new()
+        let mut verified_blobs: usize = 0
+        let mut total_bytes: u64 = 0
+
+        for mdesc in index.manifests.iter() {
+            let manifest = self.read_manifest(&mdesc)?
+            verified_blobs = verified_blobs + 1
+            total_bytes = total_bytes + mdesc.size
+
+            let config = self.read_config(&manifest.config)?
+            verified_blobs = verified_blobs + 1
+            total_bytes = total_bytes + manifest.config.size
+
+            if config.rootfs.kind.as_str() != "layers" {
+                return Result.Err(
+                    OciError.InvalidLayout(format("rootfs.type must be 'layers', found '{}'", config.rootfs.kind)),
+                )
+            }
+            if config.rootfs.diff_ids.len() != manifest.layers.len() {
+                return Result.Err(
+                    OciError.InvalidLayout(
+                        format(
+                            "rootfs.diff_ids length ({}) does not match manifest layers length ({})",
+                            config.rootfs.diff_ids.len(),
+                            manifest.layers.len(),
+                        ),
+                    ),
+                )
+            }
+
+            for i in 0..manifest.layers.len() {
+                let ldesc = &manifest.layers[i]
+                let layer_bytes = self.read_verified_blob(ldesc, "layer")?
+                verified_blobs = verified_blobs + 1
+                total_bytes = total_bytes + ldesc.size
+
+                if ldesc.media_type.as_str() == MEDIA_TYPE_IMAGE_LAYER_TAR_GZIP {
+                    let raw_tar = match gzip.decompress(layer_bytes.as_slice()) {
+                        Result.Ok(raw) => raw,
+                        Result.Err(e) => return Result.Err(OciError.Compress(format("decompressing layer: {e}"))),
+                    }
+                    let actual_diff_id = sha256_digest(raw_tar.as_slice())
+                    let expected_diff_id = &config.rootfs.diff_ids[i]
+                    if actual_diff_id != *expected_diff_id {
+                        return Result.Err(
+                            OciError.DigestMismatch {
+                                context: format("layer[{i}] diff_id"),
+                                expected: (*expected_diff_id).clone(),
+                                actual: actual_diff_id,
+                            },
+                        )
+                    }
+                }
+            }
+            manifests.push(manifest)
+        }
+
+        Result.Ok(VerifiedLayout { layout, index, manifests, verified_blobs, total_bytes })
+    }
+}
+
+/// Convenience helper that opens `root_dir` and verifies the entire OCI Image Layout v1.0.
+///
+/// ```
+/// use oci
+/// use std.fs
+/// let w = oci.LayoutWriter.init("oci-doc-verify-fn").unwrap()
+/// let _ = w.finish().unwrap()
+/// let report = oci.verify_layout("oci-doc-verify-fn").unwrap()
+/// assert_eq(report.layout.image_layout_version.as_str(), "1.0.0")
+/// fs.remove_dir_all("oci-doc-verify-fn").unwrap()
+/// ```
+fn verify_layout(root_dir: str): Result<VerifiedLayout, OciError> {
+    let reader = LayoutReader.open(root_dir)?
+    reader.verify()
+}
+
+// ----- tests ---------------------------------------------------------------------------------------------------
+
+test "deterministic single-platform build yields identical digests across two independent runs" {
+    fs.create_dir_all("stage_a/bin")?
+    fs.create_dir_all("stage_a/etc")?
+    io.write_file("stage_a/etc/app.conf", "port=8080\n")?
+    io.write_file("stage_a/bin/run", "#!/bin/sh\necho hi\n")?
+
+    fs.create_dir_all("stage_b/etc")?
+    fs.create_dir_all("stage_b/bin")?
+    io.write_file("stage_b/bin/run", "#!/bin/sh\necho hi\n")?
+    io.write_file("stage_b/etc/app.conf", "port=8080\n")?
+
+    let cfg = ImageConfig
+        .new()
+        .with_entrypoint(List.from([String.from("/bin/run")]))
+        .with_working_dir("/")
+        .with_label("org.opencontainers.image.vendor", "carrot")
+        .with_label("org.opencontainers.image.title", "demo")
+
+    let mut w1 = LayoutWriter.init("out_a")?
+    let spec1 = ImageSpec
+        .new(Platform.new("linux", "amd64"), "stage_a")
+        .with_config(cfg.clone())
+        .with_executable("bin/run")
+        .with_annotation("z.key", "2")
+        .with_annotation("a.key", "1")
+    let d1 = w1.add_platform_image(&spec1)?
+    let idx1 = w1.finish()?
+
+    let mut w2 = LayoutWriter.init("out_b")?
+    let spec2 = ImageSpec
+        .new(Platform.new("linux", "amd64"), "stage_b")
+        .with_config(cfg)
+        .with_executable("bin/run")
+        .with_annotation("a.key", "1")
+        .with_annotation("z.key", "2")
+    let d2 = w2.add_platform_image(&spec2)?
+    let idx2 = w2.finish()?
+
+    assert_eq(d1.digest, d2.digest)?
+    assert_eq(d1.size, d2.size)?
+    assert_eq(idx1, idx2)?
+
+    let index_a = io.read_to_string("out_a/index.json")?
+    let index_b = io.read_to_string("out_b/index.json")?
+    assert_eq(index_a, index_b)?
+
+    let v1 = verify_layout("out_a")?
+    let v2 = verify_layout("out_b")?
+    assert_eq(v1.verified_blobs, 3)?
+    assert_eq(v1.total_bytes, v2.total_bytes)?
+}
+
+test "multi-platform index (linux/amd64 and linux/arm64) verifies cleanly" {
+    fs.create_dir_all("amd64/bin")?
+    io.write_file("amd64/bin/app", "amd64-binary-bytes")?
+    fs.create_dir_all("arm64/bin")?
+    io.write_file("arm64/bin/app", "arm64-binary-bytes")?
+
+    let mut w = LayoutWriter.init("multi-out")?
+    let d_amd64 = w.add_platform_image(
+        &ImageSpec
+            .new(Platform.new("linux", "amd64"), "amd64")
+            .with_config(ImageConfig.new().with_entrypoint(List.from([String.from("/bin/app")])))
+            .with_executable("bin/app"),
+    )?
+    let d_arm64 = w.add_platform_image(
+        &ImageSpec
+            .new(Platform.new("linux", "arm64").with_variant("v8"), "arm64")
+            .with_config(ImageConfig.new().with_entrypoint(List.from([String.from("/bin/app")])))
+            .with_executable("bin/app"),
+    )?
+    let index = w.finish()?
+
+    assert_eq(index.manifests.len(), 2)?
+    assert_ne(d_amd64.digest, d_arm64.digest)?
+
+    let report = verify_layout("multi-out")?
+    assert_eq(report.manifests.len(), 2)?
+    assert_eq(report.verified_blobs, 6)?
+    match report.index.manifests[0].platform {
+        Option.Some(p) => assert_eq(p.architecture.as_str(), "amd64")?,
+        Option.None => panic("expected amd64 platform"),
+    }
+    match report.index.manifests[1].platform {
+        Option.Some(p) => {
+            assert_eq(p.architecture.as_str(), "arm64")?
+            assert_eq(p.variant, Option.Some(String.from("v8")))?
+        }
+        Option.None => panic("expected arm64 platform"),
+    }
+}
+
+test "verify_layout catches tampered blobs, wrong sizes, missing blobs, and path traversal digests" {
+    fs.create_dir_all("stage/data")?
+    io.write_file("stage/data/hello.txt", "original")?
+
+    let mut w = LayoutWriter.init("tamper-out")?
+    let mdesc = w.add_platform_image(&ImageSpec.new(Platform.new("linux", "amd64"), "stage"))?
+    let _ = w.finish()?
+
+    // 1. Valid layout passes.
+    let report = verify_layout("tamper-out")?
+    let layer_digest = report.manifests[0].layers[0].digest.clone()
+    let layer_hex = validate_digest(layer_digest.as_str())?
+    let layer_path = format("tamper-out/blobs/sha256/{layer_hex}")
+
+    // 2. Tamper one byte (same size -> DigestMismatch).
+    let mut layer_bytes = fs.read(layer_path.as_str())?
+    let orig_last = layer_bytes[layer_bytes.len() - 1]
+    layer_bytes[layer_bytes.len() - 1] = orig_last ^ 0xFF
+    fs.write(layer_path.as_str(), layer_bytes.as_slice())?
+    match verify_layout("tamper-out") {
+        Result.Err(OciError.DigestMismatch { .. }) => {}
+        other => panic("expected DigestMismatch, got {other:?}"),
+    }
+
+    // 3. Truncate blob -> SizeMismatch.
+    let _ = layer_bytes.pop()
+    fs.write(layer_path.as_str(), layer_bytes.as_slice())?
+    match verify_layout("tamper-out") {
+        Result.Err(OciError.SizeMismatch { .. }) => {}
+        other => panic("expected SizeMismatch, got {other:?}"),
+    }
+
+    // 4. Delete blob -> MissingBlob.
+    fs.remove_file(layer_path.as_str())?
+    match verify_layout("tamper-out") {
+        Result.Err(OciError.MissingBlob(_)) => {}
+        other => panic("expected MissingBlob, got {other:?}"),
+    }
+
+    // 5. Path traversal digest in index.json -> InvalidDigest.
+    let bad_index = ImageIndex.new(
+        List.from([Descriptor.new(MEDIA_TYPE_IMAGE_MANIFEST, "sha256:../../etc/passwd", 10)]),
+    )
+    io.write_file("tamper-out/index.json", json.to_string(&bad_index)?.as_str())?
+    match verify_layout("tamper-out") {
+        Result.Err(OciError.InvalidDigest(_)) => {}
+        other => panic("expected InvalidDigest for path traversal, got {other:?}"),
+    }
+
+    // 6. Missing manifest blob -> MissingBlob.
+    let missing_hex = "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+    let missing_index = ImageIndex.new(
+        List.from([Descriptor.new(MEDIA_TYPE_IMAGE_MANIFEST, missing_hex, mdesc.size)]),
+    )
+    io.write_file("tamper-out/index.json", json.to_string(&missing_index)?.as_str())?
+    match verify_layout("tamper-out") {
+        Result.Err(OciError.MissingBlob(_)) => {}
+        other => panic("expected MissingBlob for missing manifest, got {other:?}"),
+    }
+}

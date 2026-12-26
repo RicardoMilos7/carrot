@@ -823,7 +823,7 @@ impl<'t> Sema<'t> {
         // The instance an impl on specific arguments is checked on: the one whose arguments are its pattern. It is
         // symbolic when the pattern has names left (`Pair<i32, B>`), and its methods' bodies are checked there.
         if !plain {
-            self.globals.requests.borrow_mut().push(crate::generics::Request::Adt(g, pattern.clone()));
+            self.globals.requests.borrow_mut().push(crate::generics::Request::Adt(g, pattern.clone(), None));
         }
         let is_drop = matches!(kind, ImplKind::Drop);
         self.tpl.impls_of.entry(g).or_default().push(self.tpl.impls.len());

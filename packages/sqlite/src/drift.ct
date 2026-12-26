@@ -1,0 +1,874 @@
+//! Read-only SQLite schema introspection, shadow migration preview, and schema-drift reporting (issue #1919).
+
+use db.{
+    AppliedMigration,
+    Classification,
+    ColumnDiff,
+    ColumnRef,
+    ColumnSchema,
+    DataCopyStep,
+    DatabaseSchema,
+    DbError,
+    Dialect,
+    Migration,
+    MigrationPreview,
+    MigrationPreviewItem,
+    Migrator,
+    Reversibility,
+    SchemaDriftReport,
+    TableSchema,
+    Value,
+}
+
+use database.{Database, open}
+
+priv fn escape_sql_ident(name: str): String {
+    let mut out = String.new()
+    out.push('"')
+    for ch in name.chars() {
+        if ch == '"' {
+            out.push('"')
+            out.push('"')
+        } else {
+            out.push(ch)
+        }
+    }
+    out.push('"')
+    out
+}
+
+priv fn sort_migrations_copy(migrations: [Migration]): List<Migration> {
+    let mut list = migrations.to_list()
+    let mut i: usize = 1
+    while i < list.len() {
+        let mut j = i
+        while j > 0 && list[j].version < list[j - 1].version {
+            list.swap(j, j - 1)
+            j = j - 1
+        }
+        i = i + 1
+    }
+    list
+}
+
+/// Reads the live SQLite schema from `sqlite_master` and `PRAGMA table_info(...)` without modifying the database.
+/// Works on read-only connections (`Options.read_only = true`). Internal `sqlite_*` tables and `tracking_table` are
+/// excluded.
+///
+/// ```carrot
+/// use db.Connection
+/// use sqlite.{inspect_sqlite_schema, open}
+/// let mut conn = open(":memory:").unwrap()
+/// conn.batch("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL)").unwrap()
+/// let schema = inspect_sqlite_schema(&mut conn).unwrap()
+/// assert_eq(schema.table_names(), List.from(["notes".to_string()]))
+/// ```
+fn inspect_sqlite_schema(conn: &mut Database, tracking_table: str = "schema_migrations"): Result<
+    DatabaseSchema,
+    DbError,
+> {
+    let empty = List<Value>.new()
+    let table_rows = conn.query(
+        "SELECT name, COALESCE(sql, '') FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name ASC",
+        empty.as_slice(),
+    )?
+    let mut tables = List<TableSchema>.new()
+    for row in table_rows.rows.iter() {
+        let name = row.text(0)?
+        if !tracking_table.is_empty() && name.as_str() == tracking_table {
+            continue
+        }
+        let sql = row.text(1)?
+        let pragma_sql = format("PRAGMA table_info({})", escape_sql_ident(name.as_str()))
+        let col_rows = conn.query(pragma_sql.as_str(), empty.as_slice())?
+        let mut columns = List<ColumnSchema>.new()
+        for crow in col_rows.rows.iter() {
+            let col_name = crow.text(1)?
+            let col_type = crow.opt_text(2)?.unwrap_or(String.new())
+            let not_null = crow.int(3)? != 0
+            let default_value = crow.opt_text(4)?
+            let primary_key = crow.int(5)?
+            columns.push(ColumnSchema { name: col_name, col_type, not_null, default_value, primary_key })
+        }
+        tables.push(TableSchema { name, columns, sql })
+    }
+    Result.Ok(DatabaseSchema { tables })
+}
+
+/// Reads applied migration records from `tracking_table` strictly read-only without creating the table.
+priv fn read_applied_readonly(conn: &mut Database, tracking_table: str): Result<List<AppliedMigration>, DbError> {
+    if tracking_table.is_empty() {
+        return Result.Ok(List<AppliedMigration>.new())
+    }
+    let check = conn.query(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
+        [Value.from(tracking_table)].to_list().as_slice(),
+    )?
+    if check.is_empty() {
+        return Result.Ok(List<AppliedMigration>.new())
+    }
+    let sql = format(
+        "SELECT version, name, checksum, applied_at FROM {} ORDER BY version ASC",
+        escape_sql_ident(tracking_table),
+    )
+    let empty = List<Value>.new()
+    let rows = conn.query(sql.as_str(), empty.as_slice())?
+    let mut out = List<AppliedMigration>.new()
+    for row in rows.rows.iter() {
+        out.push(AppliedMigration {
+            version: row.int(0)?,
+            name: row.text(1)?,
+            checksum: row.text(2)?,
+            applied_at: row.text(3)?,
+        })
+    }
+    Result.Ok(out)
+}
+
+priv fn is_version_applied(applied: [AppliedMigration], version: i64): bool {
+    for a in applied.iter() {
+        if a.version == version {
+            return true
+        }
+    }
+    false
+}
+
+/// Splits a SQL script into individual statements while respecting single/double quotes and SQL comments.
+priv fn split_sql_statements(sql: str): List<String> {
+    let mut out = List<String>.new()
+    let bytes = sql.as_bytes()
+    let mut cur = List<u8>.new()
+    let mut i: usize = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        // Line comment -- ...
+        if b == 45 && i + 1 < bytes.len() && bytes[i + 1] == 45 {
+            i = i + 2
+            while i < bytes.len() && bytes[i] != 10 {
+                i = i + 1
+            }
+            cur.push(32)
+            continue
+        }
+        // Block comment /* ... */
+        if b == 47 && i + 1 < bytes.len() && bytes[i + 1] == 42 {
+            i = i + 2
+            while i + 1 < bytes.len() && !(bytes[i] == 42 && bytes[i + 1] == 47) {
+                i = i + 1
+            }
+            if i + 1 < bytes.len() {
+                i = i + 2
+            }
+            cur.push(32)
+            continue
+        }
+        // Quoted literal or identifier ('...' or "...")
+        if b == 39 || b == 34 {
+            let quote = b
+            cur.push(b)
+            i = i + 1
+            while i < bytes.len() {
+                cur.push(bytes[i])
+                if bytes[i] == quote {
+                    if i + 1 < bytes.len() && bytes[i + 1] == quote {
+                        cur.push(bytes[i + 1])
+                        i = i + 2
+                        continue
+                    }
+                    i = i + 1
+                    break
+                }
+                i = i + 1
+            }
+            continue
+        }
+        if b == 59 {
+            let text = String.from_utf8(cur.clone()).unwrap_or(String.new())
+            let trimmed = text.trim()
+            if !trimmed.is_empty() {
+                out.push(trimmed.to_string())
+            }
+            cur.clear()
+            i = i + 1
+            continue
+        }
+        cur.push(b)
+        i = i + 1
+    }
+    let tail = String.from_utf8(cur).unwrap_or(String.new())
+    let trimmed = tail.trim()
+    if !trimmed.is_empty() {
+        out.push(trimmed.to_string())
+    }
+    out
+}
+
+priv fn tokenize_words(stmt: str): List<String> {
+    let mut words = List<String>.new()
+    let bytes = stmt.as_bytes()
+    let mut i: usize = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == 32 || b == 9 || b == 10 || b == 13 || b == 40 || b == 41 || b == 44 {
+            i = i + 1
+            continue
+        }
+        if b == 34 || b == 96 || b == 91 {
+            let close: u8 = if b == 91 { 93 } else { b }
+            i = i + 1
+            let start = i
+            while i < bytes.len() && bytes[i] != close {
+                i = i + 1
+            }
+            words.push(stmt[start..i].to_string())
+            if i < bytes.len() {
+                i = i + 1
+            }
+            continue
+        }
+        if b == 39 {
+            i = i + 1
+            while i < bytes.len() {
+                if bytes[i] == 39 {
+                    if i + 1 < bytes.len() && bytes[i + 1] == 39 {
+                        i = i + 2
+                        continue
+                    }
+                    i = i + 1
+                    break
+                }
+                i = i + 1
+            }
+            words.push("'...'".to_string())
+            continue
+        }
+        let start = i
+        while i < bytes.len() {
+            let c = bytes[i]
+            if c == 32 || c == 9 || c == 10 || c == 13 || c == 40 || c == 41 || c == 44 || c == 59 {
+                break
+            }
+            i = i + 1
+        }
+        words.push(stmt[start..i].to_string())
+    }
+    words
+}
+
+priv fn word_eq(words: [String], idx: usize, expected: str): bool {
+    idx < words.len() && words[idx].as_str().eq_ignore_ascii_case(expected)
+}
+
+priv fn contains_word(words: [String], expected: str): bool {
+    for w in words.iter() {
+        if w.as_str().eq_ignore_ascii_case(expected) {
+            return true
+        }
+    }
+    false
+}
+
+priv struct SqlAnalysis {
+    classification: Classification,
+    reversibility: Reversibility,
+    rebuild_tables: List<String>,
+    notes: List<String>,
+}
+
+priv fn push_unique_str(list: &mut List<String>, val: String) {
+    for item in list.iter() {
+        if item == val {
+            return
+        }
+    }
+    list.push(val)
+}
+
+/// Analyzes SQL statements conservatively. Never claims arbitrary SQL is reversible or fully classified.
+priv fn analyze_migration_sql(m: &Migration): SqlAnalysis {
+    let stmts = split_sql_statements(m.up.as_str())
+    let mut has_additive = false
+    let mut has_destructive = false
+    let mut has_dml = false
+    let mut has_insert_select = false
+    let mut has_create_table = false
+    let mut has_drop_table = false
+    let mut has_rename_table = false
+    let mut has_unclassified = false
+    let mut renamed_targets = List<String>.new()
+    let mut dropped_tables = List<String>.new()
+    let mut insert_targets = List<String>.new()
+    let mut notes = List<String>.new()
+
+    for stmt in stmts.iter() {
+        let words = tokenize_words(stmt.as_str())
+        if words.is_empty() {
+            continue
+        }
+        if word_eq(words.as_slice(), 0, "CREATE") {
+            let mut idx: usize = 1
+            if word_eq(words.as_slice(), idx, "TEMP") || word_eq(words.as_slice(), idx, "TEMPORARY") {
+                idx = idx + 1
+            }
+            if word_eq(words.as_slice(), idx, "UNIQUE") {
+                idx = idx + 1
+            }
+            if word_eq(words.as_slice(), idx, "TABLE") {
+                has_create_table = true
+                has_additive = true
+                // CREATE TABLE ... AS SELECT ... is an explicit data-copy step.
+                if contains_word(words.as_slice(), "SELECT") {
+                    has_insert_select = true
+                    let mut name_idx = idx + 1
+                    if word_eq(words.as_slice(), name_idx, "IF") && word_eq(words.as_slice(), name_idx + 1, "NOT") {
+                        name_idx = name_idx + 3
+                    }
+                    if name_idx < words.len() {
+                        push_unique_str(&mut insert_targets, words[name_idx].clone())
+                    }
+                }
+            } else if word_eq(words.as_slice(), idx, "INDEX") {
+                has_additive = true
+            } else {
+                has_unclassified = true
+                notes.push(
+                    format("statement starting with 'CREATE {}' is outside automatic classification", words[idx]),
+                )
+            }
+        } else if word_eq(words.as_slice(), 0, "DROP") {
+            if word_eq(words.as_slice(), 1, "TABLE") {
+                has_drop_table = true
+                has_destructive = true
+                let mut name_idx: usize = 2
+                if word_eq(words.as_slice(), 2, "IF") && word_eq(words.as_slice(), 3, "EXISTS") {
+                    name_idx = 4
+                }
+                if name_idx < words.len() {
+                    push_unique_str(&mut dropped_tables, words[name_idx].clone())
+                }
+            } else if word_eq(words.as_slice(), 1, "INDEX") {
+                has_destructive = true
+            } else {
+                has_unclassified = true
+                notes.push("DROP of non-table/index object cannot be automatically classified".to_string())
+            }
+        } else if word_eq(words.as_slice(), 0, "ALTER") && word_eq(words.as_slice(), 1, "TABLE") {
+            if word_eq(words.as_slice(), 3, "ADD") {
+                has_additive = true
+            } else if word_eq(words.as_slice(), 3, "DROP") {
+                has_destructive = true
+            } else if word_eq(words.as_slice(), 3, "RENAME") && word_eq(words.as_slice(), 4, "TO") {
+                has_rename_table = true
+                if words.len() > 5 {
+                    push_unique_str(&mut renamed_targets, words[5].clone())
+                }
+            } else {
+                has_unclassified = true
+                notes.push("ALTER TABLE variant is outside automatic classification".to_string())
+            }
+        } else if word_eq(words.as_slice(), 0, "INSERT") {
+            has_dml = true
+            if contains_word(words.as_slice(), "SELECT") {
+                has_insert_select = true
+                let mut target_idx: usize = 1
+                if word_eq(words.as_slice(), target_idx, "OR") {
+                    target_idx = target_idx + 2
+                }
+                if word_eq(words.as_slice(), target_idx, "INTO") {
+                    target_idx = target_idx + 1
+                }
+                if target_idx < words.len() {
+                    push_unique_str(&mut insert_targets, words[target_idx].clone())
+                }
+            }
+        } else if word_eq(words.as_slice(), 0, "UPDATE") || word_eq(words.as_slice(), 0, "DELETE") {
+            has_dml = true
+        } else if word_eq(words.as_slice(), 0, "PRAGMA") {
+            if contains_word(words.as_slice(), "foreign_keys") {
+                notes.push("toggles PRAGMA foreign_keys during migration".to_string())
+            } else {
+                has_unclassified = true
+                notes.push("PRAGMA statement cannot be automatically classified or reversed".to_string())
+            }
+        } else {
+            has_unclassified = true
+            notes.push(
+                format(
+                    "arbitrary SQL statement starting with '{}' cannot be automatically classified or reversed",
+                    words[0],
+                ),
+            )
+        }
+    }
+
+    let mut rebuild_tables = List<String>.new()
+    let is_rebuild = has_insert_select && (has_drop_table || has_rename_table || has_create_table)
+    if is_rebuild {
+        for t in renamed_targets.iter() {
+            push_unique_str(&mut rebuild_tables, t.clone())
+        }
+        if rebuild_tables.is_empty() {
+            for t in dropped_tables.iter() {
+                push_unique_str(&mut rebuild_tables, t.clone())
+            }
+        }
+        if rebuild_tables.is_empty() {
+            for t in insert_targets.iter() {
+                push_unique_str(&mut rebuild_tables, t.clone())
+            }
+        }
+    }
+
+    let (classification, reversibility) = if has_unclassified {
+        (Classification.Unclassified, Reversibility.Unknown)
+    } else if is_rebuild {
+        notes.push("table-rebuild data copy requires explicit review and is not assumed reversible".to_string())
+        (Classification.TableRebuild, Reversibility.Unknown)
+    } else if has_destructive {
+        (Classification.Destructive, Reversibility.Irreversible)
+    } else if has_additive && !has_dml && !has_rename_table {
+        let rev = if m.down.trim().is_empty() { Reversibility.Unknown } else { Reversibility.Reversible }
+        (Classification.Additive, rev)
+    } else if has_dml && !has_additive && !has_destructive && !has_rename_table {
+        notes.push("data-only DML cannot be guaranteed reversible automatically".to_string())
+        (Classification.DataOnly, Reversibility.Unknown)
+    } else if stmts.is_empty() {
+        (Classification.DataOnly, Reversibility.Unknown)
+    } else {
+        notes.push("mixed SQL operations cannot be automatically classified or reversed".to_string())
+        (Classification.Unclassified, Reversibility.Unknown)
+    }
+
+    SqlAnalysis { classification, reversibility, rebuild_tables, notes }
+}
+
+/// Clones the live SQLite schema DDL into an isolated in-memory shadow database without altering `conn`.
+priv fn clone_schema_to_shadow(conn: &mut Database, tracking_table: str): Result<Database, DbError> {
+    let mut shadow = open(":memory:")?
+    // Replay tables first, then indexes, views, and triggers so dependencies resolve cleanly.
+    let order = ["table", "index", "view", "trigger"]
+    for kind in order[0..4] {
+        let rows = conn.query(
+            "SELECT name, sql FROM sqlite_master WHERE type = ? AND name NOT LIKE 'sqlite_%' AND sql IS NOT NULL ORDER BY rowid ASC",
+            [Value.from(kind)].to_list().as_slice(),
+        )?
+        for row in rows.rows.iter() {
+            let name = row.text(0)?
+            if !tracking_table.is_empty() && name.as_str() == tracking_table {
+                continue
+            }
+            let ddl = row.text(1)?
+            if !ddl.trim().is_empty() {
+                shadow.batch(ddl.as_str())?
+            }
+        }
+    }
+    Result.Ok(shadow)
+}
+
+/// Previews pending migrations against `conn` by executing them in an isolated in-memory shadow SQLite database.
+/// Never alters `conn` and works on read-only connections. Explicitly reports table rebuild / data-copy steps and
+/// marks arbitrary SQL as `Classification.Unclassified` / `Reversibility.Unknown`.
+///
+/// ```carrot
+/// use db.{Connection, Migration}
+/// use sqlite.{open, preview_migrations}
+/// let mut conn = open(":memory:").unwrap()
+/// let ms = List.from([
+///     Migration.new(1, "init", "CREATE TABLE items (id INTEGER PRIMARY KEY)", "DROP TABLE items"),
+/// ])
+/// let preview = preview_migrations(&mut conn, ms.as_slice()).unwrap()
+/// assert_eq(preview.pending_count, 1)
+/// assert_eq(preview.items[0].tables_added, List.from(["items".to_string()]))
+/// ```
+fn preview_migrations(
+    conn: &mut Database,
+    migrations: [Migration],
+    tracking_table: str = "schema_migrations",
+): Result<MigrationPreview, DbError> {
+    let sorted = sort_migrations_copy(migrations)
+    let applied = read_applied_readonly(conn, tracking_table)?
+    let mut shadow = clone_schema_to_shadow(conn, tracking_table)?
+
+    let mut applied_count: usize = 0
+    let mut pending_count: usize = 0
+    let mut items = List<MigrationPreviewItem>.new()
+    let mut all_copy_steps = List<DataCopyStep>.new()
+
+    for m in sorted.iter() {
+        let analysis = analyze_migration_sql(&m)
+        if is_version_applied(applied.as_slice(), m.version) {
+            applied_count = applied_count + 1
+            items.push(MigrationPreviewItem {
+                version: m.version,
+                name: m.name.clone(),
+                already_applied: true,
+                classification: analysis.classification,
+                reversibility: analysis.reversibility,
+                tables_added: List<String>.new(),
+                tables_dropped: List<String>.new(),
+                tables_rebuilt: List<String>.new(),
+                columns_added: List<ColumnRef>.new(),
+                columns_removed: List<ColumnRef>.new(),
+                data_copy_steps: List<DataCopyStep>.new(),
+                notes: analysis.notes,
+            })
+            continue
+        }
+
+        pending_count = pending_count + 1
+        let before = inspect_sqlite_schema(&mut shadow, tracking_table)?
+        if !m.up.trim().is_empty() {
+            shadow.batch(m.up.as_str())?
+        }
+        let after = inspect_sqlite_schema(&mut shadow, tracking_table)?
+
+        let mut tables_added = List<String>.new()
+        let mut tables_dropped = List<String>.new()
+        let mut tables_rebuilt = analysis.rebuild_tables.clone()
+        let mut columns_added = List<ColumnRef>.new()
+        let mut columns_removed = List<ColumnRef>.new()
+        let mut copy_steps = List<DataCopyStep>.new()
+
+        for after_tbl in after.tables.iter() {
+            match before.table(after_tbl.name.as_str()) {
+                Option.None => tables_added.push(after_tbl.name.clone()),
+                Option.Some(before_tbl) => {
+                    for col in after_tbl.columns.iter() {
+                        if before_tbl.column(col.name.as_str()).is_none() {
+                            columns_added.push(ColumnRef { table: after_tbl.name.clone(), column: col.name.clone() })
+                        }
+                    }
+                    for col in before_tbl.columns.iter() {
+                        if after_tbl.column(col.name.as_str()).is_none() {
+                            columns_removed.push(ColumnRef { table: after_tbl.name.clone(), column: col.name.clone() })
+                        }
+                    }
+                    // Detect type/constraint changes in a surviving table as a rebuild if not already flagged.
+                    let mut changed_sig = false
+                    for col in after_tbl.columns.iter() {
+                        if let Option.Some(prev) = before_tbl.column(col.name.as_str()) {
+                            if prev.signature() != col.signature() {
+                                changed_sig = true
+                            }
+                        }
+                    }
+                    if changed_sig {
+                        push_unique_str(&mut tables_rebuilt, after_tbl.name.clone())
+                    }
+                }
+            }
+        }
+        for before_tbl in before.tables.iter() {
+            if after.table(before_tbl.name.as_str()).is_none() {
+                tables_dropped.push(before_tbl.name.clone())
+            }
+        }
+
+        tables_added.sort()
+        tables_dropped.sort()
+        tables_rebuilt.sort()
+
+        for tbl in tables_rebuilt.iter() {
+            let step = DataCopyStep {
+                migration_version: m.version,
+                migration_name: m.name.clone(),
+                table: tbl.clone(),
+                reason: "explicit SQLite table-rebuild / data-copy step".to_string(),
+            }
+            copy_steps.push(step.clone())
+            all_copy_steps.push(step)
+        }
+
+        items.push(MigrationPreviewItem {
+            version: m.version,
+            name: m.name.clone(),
+            already_applied: false,
+            classification: analysis.classification,
+            reversibility: analysis.reversibility,
+            tables_added,
+            tables_dropped,
+            tables_rebuilt,
+            columns_added,
+            columns_removed,
+            data_copy_steps: copy_steps,
+            notes: analysis.notes,
+        })
+    }
+
+    Result.Ok(MigrationPreview { applied_count, pending_count, items, data_copy_steps: all_copy_steps })
+}
+
+/// Compares `live_conn` against the expected schema produced by applying `migrations` to a fresh in-memory SQLite
+/// database. Strictly read-only on `live_conn`; works on read-only connections.
+///
+/// ```carrot
+/// use db.{Dialect, Migration, Migrator}
+/// use sqlite.{detect_schema_drift, open}
+/// let ms = List.from([
+///     Migration.new(1, "init", "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)", "DROP TABLE users"),
+/// ])
+/// let mut live = open(":memory:").unwrap()
+/// let _ = Migrator.new(Dialect.Sqlite).up(&mut live, ms.as_slice()).unwrap()
+/// let report = detect_schema_drift(&mut live, ms.as_slice()).unwrap()
+/// assert(!report.has_drift())
+/// ```
+fn detect_schema_drift(
+    live_conn: &mut Database,
+    migrations: [Migration],
+    tracking_table: str = "schema_migrations",
+): Result<SchemaDriftReport, DbError> {
+    let sorted = sort_migrations_copy(migrations)
+
+    // Build expected schema in a fresh isolated in-memory database.
+    let mut expected_db = open(":memory:")?
+    let migrator = Migrator.new(Dialect.Sqlite).with_table(tracking_table)
+    let _ = migrator.up(&mut expected_db, sorted.as_slice())?
+
+    let expected = inspect_sqlite_schema(&mut expected_db, tracking_table)?
+    let live = inspect_sqlite_schema(live_conn, tracking_table)?
+    let applied = read_applied_readonly(live_conn, tracking_table)?
+
+    let mut unknown_tables = List<String>.new()
+    let mut missing_tables = List<String>.new()
+    let mut missing_columns = List<ColumnRef>.new()
+    let mut extra_columns = List<ColumnRef>.new()
+    let mut type_or_constraint_diffs = List<ColumnDiff>.new()
+    let mut data_copy_steps = List<DataCopyStep>.new()
+
+    // Collect explicit data-copy steps from pending migrations in the declared history.
+    for m in sorted.iter() {
+        if !is_version_applied(applied.as_slice(), m.version) {
+            let analysis = analyze_migration_sql(&m)
+            for tbl in analysis.rebuild_tables.iter() {
+                data_copy_steps.push(DataCopyStep {
+                    migration_version: m.version,
+                    migration_name: m.name.clone(),
+                    table: tbl.clone(),
+                    reason: "pending migration performs explicit SQLite table-rebuild / data copy".to_string(),
+                })
+            }
+        }
+    }
+
+    for live_tbl in live.tables.iter() {
+        if expected.table(live_tbl.name.as_str()).is_none() {
+            unknown_tables.push(live_tbl.name.clone())
+        }
+    }
+
+    for exp_tbl in expected.tables.iter() {
+        match live.table(exp_tbl.name.as_str()) {
+            Option.None => missing_tables.push(exp_tbl.name.clone()),
+            Option.Some(live_tbl) => {
+                let mut needs_rebuild = false
+                for exp_col in exp_tbl.columns.iter() {
+                    match live_tbl.column(exp_col.name.as_str()) {
+                        Option.None => { missing_columns.push(ColumnRef {
+                                table: exp_tbl.name.clone(),
+                                column: exp_col.name.clone(),
+                            }) }
+                        Option.Some(live_col) => {
+                            let exp_sig = exp_col.signature()
+                            let live_sig = live_col.signature()
+                            if exp_sig != live_sig {
+                                type_or_constraint_diffs.push(ColumnDiff {
+                                    table: exp_tbl.name.clone(),
+                                    column: exp_col.name.clone(),
+                                    expected: exp_sig,
+                                    actual: live_sig,
+                                })
+                                needs_rebuild = true
+                            }
+                        }
+                    }
+                }
+                for live_col in live_tbl.columns.iter() {
+                    if exp_tbl.column(live_col.name.as_str()).is_none() {
+                        extra_columns.push(ColumnRef {
+                            table: exp_tbl.name.clone(),
+                            column: live_col.name.clone(),
+                        })
+                    }
+                }
+                if needs_rebuild {
+                    data_copy_steps.push(DataCopyStep {
+                        migration_version: 0,
+                        migration_name: "drift_reconciliation".to_string(),
+                        table: exp_tbl.name.clone(),
+                        reason: "column type or constraint drift in SQLite requires an explicit table-rebuild data copy".to_string(),
+                    })
+                }
+            }
+        }
+    }
+
+    unknown_tables.sort()
+    missing_tables.sort()
+
+    Result.Ok(SchemaDriftReport {
+        unknown_tables,
+        missing_tables,
+        missing_columns,
+        extra_columns,
+        type_or_constraint_diffs,
+        data_copy_steps,
+    })
+}
+
+// Tests (issue #1919).
+
+priv use database.Options
+
+priv fn fixture_migrations(): List<Migration> {
+    List.from([
+        Migration.new(
+            1,
+            "create_users",
+            "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT)",
+            "DROP TABLE users",
+        ),
+        Migration.new(
+            2,
+            "add_posts_and_bio",
+            "CREATE TABLE posts (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, title TEXT NOT NULL);\nALTER TABLE users ADD COLUMN bio TEXT",
+            "DROP TABLE posts",
+        ),
+        Migration.new(
+            3,
+            "rebuild_users_email_not_null",
+            "CREATE TABLE users_new (id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT NOT NULL, bio TEXT);\nINSERT INTO users_new (id, name, email, bio) SELECT id, name, COALESCE(email, ''), bio FROM users;\nDROP TABLE users;\nALTER TABLE users_new RENAME TO users",
+            "",
+        ),
+    ])
+}
+
+test "clean and drifted SQLite databases report drift, data-copy steps, and remain unmodified" {
+    let ms = fixture_migrations()
+
+    // 1. Clean file-backed database matching the full migration history.
+    let clean_path = "drift_clean.db"
+    let mut clean_writer = open(clean_path)?
+    let _ = Migrator.new(Dialect.Sqlite).up(&mut clean_writer, ms.as_slice())?
+    let _ = clean_writer.execute(
+        "INSERT INTO users (name, email, bio) VALUES (?, ?, ?)",
+        [Value.from("Ada"), Value.from("ada@example.test"), Value.from("math")].to_list().as_slice(),
+    )?
+    clean_writer.close()
+
+    let clean_bytes_before = fs.read(clean_path).unwrap()
+    let mut clean_ro_opts = Options.new(clean_path)
+    clean_ro_opts.read_only = true
+    let mut clean_ro = clean_ro_opts.open()?
+
+    let clean_report = detect_schema_drift(&mut clean_ro, ms.as_slice())?
+    assert(!clean_report.has_drift())?
+    assert(clean_report.unknown_tables.is_empty())?
+    assert(clean_report.missing_tables.is_empty())?
+    assert(clean_report.missing_columns.is_empty())?
+    assert(clean_report.extra_columns.is_empty())?
+    assert(clean_report.type_or_constraint_diffs.is_empty())?
+    assert(clean_report.format_report().contains("No schema drift detected"))?
+
+    let clean_preview = preview_migrations(&mut clean_ro, ms.as_slice())?
+    assert_eq(clean_preview.applied_count, 3)?
+    assert_eq(clean_preview.pending_count, 0)?
+    clean_ro.close()
+
+    // Verify clean database file bytes are bit-for-bit identical.
+    let clean_bytes_after = fs.read(clean_path).unwrap()
+    assert_eq(clean_bytes_before, clean_bytes_after)?
+
+    // 2. Drifted file-backed database: only v1 applied, plus an unknown table, missing columns, extra column,
+    //    and pending v2 + v3 (which contains an explicit SQLite table-rebuild / data-copy step).
+    let drifted_path = "drift_modified.db"
+    let mut drifted_writer = open(drifted_path)?
+    let _ = Migrator.new(Dialect.Sqlite).up_to(&mut drifted_writer, ms.as_slice(), 1)?
+    // Introduce drift: add an unknown table and an extra column on users.
+    drifted_writer.batch("CREATE TABLE rogue_audit (id INTEGER PRIMARY KEY, note TEXT)")?
+    drifted_writer.batch("ALTER TABLE users ADD COLUMN legacy_flag INTEGER")?
+    let _ = drifted_writer.execute(
+        "INSERT INTO users (name, email, legacy_flag) VALUES (?, ?, ?)",
+        [Value.from("Alan"), Value.from("alan@example.test"), Value.Int(7)].to_list().as_slice(),
+    )?
+    drifted_writer.close()
+
+    let drifted_bytes_before = fs.read(drifted_path).unwrap()
+    let mut drifted_ro_opts = Options.new(drifted_path)
+    drifted_ro_opts.read_only = true
+    let mut drifted_ro = drifted_ro_opts.open()?
+
+    let drift = detect_schema_drift(&mut drifted_ro, ms.as_slice())?
+    assert(drift.has_drift())?
+    assert_eq(drift.unknown_tables, List.from(["rogue_audit".to_string()]))?
+    assert_eq(drift.missing_tables, List.from(["posts".to_string()]))?
+    assert_eq(
+        drift.missing_columns,
+        List.from([ColumnRef { table: "users".to_string(), column: "bio".to_string() }]),
+    )?
+    assert_eq(
+        drift.extra_columns,
+        List.from([ColumnRef { table: "users".to_string(), column: "legacy_flag".to_string() }]),
+    )?
+    // email is nullable in v1 live DB vs NOT NULL in v3 expected schema.
+    assert_eq(drift.type_or_constraint_diffs.len(), 1)?
+    assert_eq(drift.type_or_constraint_diffs[0].column.as_str(), "email")?
+    // Data-copy steps reported for pending v3 rebuild AND column constraint drift!
+    assert(drift.data_copy_steps.len() >= 1)?
+    assert_eq(drift.data_copy_steps[0].table.as_str(), "users")?
+    let report_text = drift.format_report()
+    assert(report_text.contains("unknown table: rogue_audit"))?
+    assert(report_text.contains("missing column: users.bio"))?
+    assert(report_text.contains("extra column: users.legacy_flag"))?
+    assert(report_text.contains("data-copy step"))?
+
+    // Preview pending v2 and v3 without touching the read-only drifted DB.
+    let preview = preview_migrations(&mut drifted_ro, ms.as_slice())?
+    assert_eq(preview.applied_count, 1)?
+    assert_eq(preview.pending_count, 2)?
+    assert_eq(preview.items[1].classification, Classification.Additive)?
+    assert_eq(preview.items[1].tables_added, List.from(["posts".to_string()]))?
+    assert_eq(
+        preview.items[1].columns_added,
+        List.from([ColumnRef { table: "users".to_string(), column: "bio".to_string() }]),
+    )?
+    assert_eq(preview.items[2].classification, Classification.TableRebuild)?
+    assert_eq(preview.items[2].reversibility, Reversibility.Unknown)?
+    assert_eq(preview.items[2].tables_rebuilt, List.from(["users".to_string()]))?
+    assert_eq(preview.data_copy_steps.len(), 1)?
+    assert(preview.format_report().contains("rebuild table users"))?
+
+    // Verify existing row data & file bytes on drifted DB were untouched.
+    let row = drifted_ro.query_one("SELECT name, legacy_flag FROM users", List<Value>.new().as_slice())?
+    assert_eq(row.text(0)?.as_str(), "Alan")?
+    assert_eq(row.int(1)?, 7)?
+    drifted_ro.close()
+
+    let drifted_bytes_after = fs.read(drifted_path).unwrap()
+    assert_eq(drifted_bytes_before, drifted_bytes_after)?
+}
+
+test "arbitrary SQL migrations are flagged as Unclassified and Unknown reversibility" {
+    let mut conn = open(":memory:")?
+    conn.batch("CREATE TABLE events (id INTEGER PRIMARY KEY, kind TEXT)")?
+    let ms = List.from([
+        Migration.new(
+            1,
+            "add_trigger_and_view",
+            "CREATE VIEW active_events AS SELECT id, kind FROM events;\nCREATE TRIGGER log_ev AFTER INSERT ON events BEGIN SELECT 1; END",
+            "DROP TRIGGER log_ev; DROP VIEW active_events",
+        ),
+    ])
+    let preview = preview_migrations(&mut conn, ms.as_slice())?
+    assert_eq(preview.pending_count, 1)?
+    assert_eq(preview.items[0].classification, Classification.Unclassified)?
+    assert_eq(preview.items[0].reversibility, Reversibility.Unknown)?
+    assert(!preview.items[0].notes.is_empty())?
+    // Confirm the view was NOT created on the live connection.
+    let views = conn.query(
+        "SELECT name FROM sqlite_master WHERE type = 'view'",
+        List<Value>.new().as_slice(),
+    )?
+    assert(views.is_empty())?
+}

@@ -48,7 +48,7 @@ dependencies = []
 name = "db"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:2d75b34c5f0cb14ddafcf2f51c9e26e88e9495ea916742397249a96d9d137538"
+checksum = "sha256:3208ec288d799486fd3ca580f5746b64fcdad74f4521aef8c3e4fdca9c839e6c"
 dependencies = ["crypto"]
 
 [[package]]
@@ -221,7 +221,7 @@ dependencies = []
 name = "sqlite"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:8baf3f3f5c0ab12b4942cc54395fd54e73cad705631ef74d39afd4cdbd730c61"
+checksum = "sha256:fa06a1c3af9a10e5b71a45ceb46b3f23df7c6beb269c0384897d9b39f711037f"
 dependencies = ["db"]
 
 [[package]]

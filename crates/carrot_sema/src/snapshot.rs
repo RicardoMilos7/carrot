@@ -111,7 +111,7 @@ carrot_ctlib::codec_enum!(Head {
 carrot_ctlib::codec_struct!(ImplInfo { head, iface, iface_args, params, args, wheres, free, assoc, span });
 carrot_ctlib::codec_struct!(GenericMethod { template, identity, params, bounds, hidden });
 carrot_ctlib::codec_enum!(Request {
-    0 => Adt(f0, f1),
+    0 => Adt(f0, f1, f2),
     1 => Func(f0, f1),
     2 => Method(f0, f1),
     3 => DeferredMethod(f0, f1),
@@ -744,6 +744,7 @@ pub(crate) fn save(sema: &Sema) -> Vec<u8> {
         benches,
         fuzzes,
         instance_limit_reported,
+        template_budgets: _,
         lazy_methods,
         eager_method_names,
         eager_ifaces,
@@ -1098,6 +1099,7 @@ fn read<'t>(
         benches,
         fuzzes,
         instance_limit_reported,
+        template_budgets: Default::default(),
         lazy_methods,
         eager_method_names,
         eager_ifaces,

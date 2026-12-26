@@ -1,0 +1,179 @@
+//@ run
+//@ keep-run: checks wide finite specialization set compiles and runs as a standalone program
+//> 80
+
+// A wide finite specialization set at bounded nesting depth is permitted by the monomorphization budget (issue #1916).
+
+struct Box1<T> {
+    v: T,
+}
+
+fn count_one<T>(_x: T): i32 {
+    1
+}
+
+struct S00 {
+    x: i32,
+}
+struct S01 {
+    x: i32,
+}
+struct S02 {
+    x: i32,
+}
+struct S03 {
+    x: i32,
+}
+struct S04 {
+    x: i32,
+}
+struct S05 {
+    x: i32,
+}
+struct S06 {
+    x: i32,
+}
+struct S07 {
+    x: i32,
+}
+struct S08 {
+    x: i32,
+}
+struct S09 {
+    x: i32,
+}
+struct S10 {
+    x: i32,
+}
+struct S11 {
+    x: i32,
+}
+struct S12 {
+    x: i32,
+}
+struct S13 {
+    x: i32,
+}
+struct S14 {
+    x: i32,
+}
+struct S15 {
+    x: i32,
+}
+struct S16 {
+    x: i32,
+}
+struct S17 {
+    x: i32,
+}
+struct S18 {
+    x: i32,
+}
+struct S19 {
+    x: i32,
+}
+struct S20 {
+    x: i32,
+}
+struct S21 {
+    x: i32,
+}
+struct S22 {
+    x: i32,
+}
+struct S23 {
+    x: i32,
+}
+struct S24 {
+    x: i32,
+}
+struct S25 {
+    x: i32,
+}
+struct S26 {
+    x: i32,
+}
+struct S27 {
+    x: i32,
+}
+struct S28 {
+    x: i32,
+}
+struct S29 {
+    x: i32,
+}
+struct S30 {
+    x: i32,
+}
+struct S31 {
+    x: i32,
+}
+struct S32 {
+    x: i32,
+}
+struct S33 {
+    x: i32,
+}
+struct S34 {
+    x: i32,
+}
+struct S35 {
+    x: i32,
+}
+struct S36 {
+    x: i32,
+}
+struct S37 {
+    x: i32,
+}
+struct S38 {
+    x: i32,
+}
+struct S39 {
+    x: i32,
+}
+
+fn main() {
+    let mut total = 0
+    total += count_one(S00 { x: 0 }) + count_one(Box1 { v: S00 { x: 0 } })
+    total += count_one(S01 { x: 0 }) + count_one(Box1 { v: S01 { x: 0 } })
+    total += count_one(S02 { x: 0 }) + count_one(Box1 { v: S02 { x: 0 } })
+    total += count_one(S03 { x: 0 }) + count_one(Box1 { v: S03 { x: 0 } })
+    total += count_one(S04 { x: 0 }) + count_one(Box1 { v: S04 { x: 0 } })
+    total += count_one(S05 { x: 0 }) + count_one(Box1 { v: S05 { x: 0 } })
+    total += count_one(S06 { x: 0 }) + count_one(Box1 { v: S06 { x: 0 } })
+    total += count_one(S07 { x: 0 }) + count_one(Box1 { v: S07 { x: 0 } })
+    total += count_one(S08 { x: 0 }) + count_one(Box1 { v: S08 { x: 0 } })
+    total += count_one(S09 { x: 0 }) + count_one(Box1 { v: S09 { x: 0 } })
+    total += count_one(S10 { x: 0 }) + count_one(Box1 { v: S10 { x: 0 } })
+    total += count_one(S11 { x: 0 }) + count_one(Box1 { v: S11 { x: 0 } })
+    total += count_one(S12 { x: 0 }) + count_one(Box1 { v: S12 { x: 0 } })
+    total += count_one(S13 { x: 0 }) + count_one(Box1 { v: S13 { x: 0 } })
+    total += count_one(S14 { x: 0 }) + count_one(Box1 { v: S14 { x: 0 } })
+    total += count_one(S15 { x: 0 }) + count_one(Box1 { v: S15 { x: 0 } })
+    total += count_one(S16 { x: 0 }) + count_one(Box1 { v: S16 { x: 0 } })
+    total += count_one(S17 { x: 0 }) + count_one(Box1 { v: S17 { x: 0 } })
+    total += count_one(S18 { x: 0 }) + count_one(Box1 { v: S18 { x: 0 } })
+    total += count_one(S19 { x: 0 }) + count_one(Box1 { v: S19 { x: 0 } })
+    total += count_one(S20 { x: 0 }) + count_one(Box1 { v: S20 { x: 0 } })
+    total += count_one(S21 { x: 0 }) + count_one(Box1 { v: S21 { x: 0 } })
+    total += count_one(S22 { x: 0 }) + count_one(Box1 { v: S22 { x: 0 } })
+    total += count_one(S23 { x: 0 }) + count_one(Box1 { v: S23 { x: 0 } })
+    total += count_one(S24 { x: 0 }) + count_one(Box1 { v: S24 { x: 0 } })
+    total += count_one(S25 { x: 0 }) + count_one(Box1 { v: S25 { x: 0 } })
+    total += count_one(S26 { x: 0 }) + count_one(Box1 { v: S26 { x: 0 } })
+    total += count_one(S27 { x: 0 }) + count_one(Box1 { v: S27 { x: 0 } })
+    total += count_one(S28 { x: 0 }) + count_one(Box1 { v: S28 { x: 0 } })
+    total += count_one(S29 { x: 0 }) + count_one(Box1 { v: S29 { x: 0 } })
+    total += count_one(S30 { x: 0 }) + count_one(Box1 { v: S30 { x: 0 } })
+    total += count_one(S31 { x: 0 }) + count_one(Box1 { v: S31 { x: 0 } })
+    total += count_one(S32 { x: 0 }) + count_one(Box1 { v: S32 { x: 0 } })
+    total += count_one(S33 { x: 0 }) + count_one(Box1 { v: S33 { x: 0 } })
+    total += count_one(S34 { x: 0 }) + count_one(Box1 { v: S34 { x: 0 } })
+    total += count_one(S35 { x: 0 }) + count_one(Box1 { v: S35 { x: 0 } })
+    total += count_one(S36 { x: 0 }) + count_one(Box1 { v: S36 { x: 0 } })
+    total += count_one(S37 { x: 0 }) + count_one(Box1 { v: S37 { x: 0 } })
+    total += count_one(S38 { x: 0 }) + count_one(Box1 { v: S38 { x: 0 } })
+    total += count_one(S39 { x: 0 }) + count_one(Box1 { v: S39 { x: 0 } })
+    println("{total}")
+}

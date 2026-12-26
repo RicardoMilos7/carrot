@@ -2040,6 +2040,8 @@ fn check_test_runner(_args: &List<String>): i32 {
     }
 
     // --- slow tests (issue #641) ---
+    // The time of a test includes starting its process, which a busy CI machine can take over 100 ms to do: the
+    // sleeper sleeps 2 s and the threshold is 1 s, so `quick` has room.
     let slow = format("{}/slow", fixtures)
     r.run_driver(
         &List<String>.from(
@@ -2047,7 +2049,7 @@ fn check_test_runner(_args: &List<String>): i32 {
                 "test".to_string(),
                 slow.clone(),
                 "--slow-threshold".to_string(),
-                "100".to_string(),
+                "1000".to_string(),
                 "-j".to_string(),
                 "2".to_string(),
             ],
@@ -2090,7 +2092,7 @@ fn check_test_runner(_args: &List<String>): i32 {
                 "test".to_string(),
                 slow.clone(),
                 "--slow-threshold".to_string(),
-                "100".to_string(),
+                "1000".to_string(),
                 "--format".to_string(),
                 "json".to_string(),
                 "-j".to_string(),

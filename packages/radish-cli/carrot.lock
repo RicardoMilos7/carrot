@@ -55,7 +55,7 @@ dependencies = ["proxy", "quic", "tls"]
 name = "images"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:112d81b661eacfb6301e2838a21c1314a8274f567f35a19ff192e7f04b6dc237"
+checksum = "sha256:67efbf04ca2d8399f8fce8273f1f4a5ddb10d13b7555e31acfac290a89f6d8ff"
 dependencies = ["compress", "gpu"]
 
 [[package]]

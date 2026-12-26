@@ -149,3 +149,16 @@ sequences gives the `--no-color` text, none with `FORCE_HYPERLINK=0`, none witho
 **DG14. The short format has no link.** `short` is exactly one line of the form the test scripts parse, so it carries no
 URL. A reader that wants the link takes the code from the line and builds the address (DG12), or uses `json`.
 Tests: `check_diagnostics.py` (`short format: contains a URL`).
+
+## Source-origin maps for generated files (issue #1893)
+
+**DG15. Validated `.map.json` sidecars.** A generator (such as `build.ct` or a template compiler) that produces
+`foo.ct` may write a companion sidecar file `foo.ct.map.json` with `"version": 1` and a `"mappings"` array of
+1-based `(generated_line, generated_column, generated_end_line?, generated_end_column?)` to
+`(source, source_line, source_column, source_end_line?, source_end_column?, label?)` entries. Every line and column
+is bounds-checked against the generated file and the referenced template file; malformed JSON, unsupported versions,
+unknown fields, unreadable templates, or out-of-range coordinates are rejected with `E0262`. For every diagnostic
+whose primary span falls within a valid mapping, the compiler remaps the primary span to the original template
+location while preserving the generated Carrot location as a spanned related note (`generated Carrot code here`), so
+both human CLI snippets and JSON (`span` + `related`/`notes`) display both locations without requiring debug info.
+Tests: `carrot_diag::origin_map::tests`, `crates/carrot_driver/tests/origin_map.rs`.

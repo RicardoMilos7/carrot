@@ -1,79 +1,533 @@
-//! Deterministic PDF 1.4 reports in whole PostScript points.
+//! Standalone deterministic PDF 1.4 vector and selectable UTF-8 text writer (issue #1838).
+//!
+//! Coordinates are measured in whole PostScript points from the lower-left corner of each page.
+//! Pages, commands, path segments, and content stream byte sizes are strictly bounded, and
+//! `PdfDocument.render()` produces byte-for-byte deterministic PDF 1.4 output with exact `xref`
+//! offsets and `ToUnicode` font mappings.
 
 priv const HEX: str = "0123456789ABCDEF"
 priv const MAX_PAGES: usize = 64
 priv const MAX_COMMANDS: usize = 2048
 priv const MAX_PAGE_BYTES: usize = 256 * 1024
+priv const MAX_PATH_SEGMENTS: usize = 1024
 
-struct PdfPoint : Copy, Clone {
+/// A 2D point in PostScript points (`1/72` inch) measured from the page's lower-left corner.
+///
+/// ```
+/// use vector_pdf.PdfPoint
+/// let pt = PdfPoint { x: 72, y: 144 }
+/// assert_eq(pt.x, 72)
+/// assert_eq(pt.y, 144)
+/// ```
+struct PdfPoint : Copy, Clone, Eq, Debug {
     x: i32,
     y: i32,
 }
 
-struct PdfPage {
+/// An sRGB color used for PDF strokes, fills, and text.
+///
+/// ```
+/// use vector_pdf.PdfColor
+/// let accent = PdfColor.rgb(30, 64, 175)
+/// assert_eq(accent.r, 30)
+/// assert_eq(accent.g, 64)
+/// assert_eq(accent.b, 175)
+/// ```
+struct PdfColor : Copy, Clone, Eq, Debug {
+    r: u8,
+    g: u8,
+    b: u8,
+}
+
+PdfColor {
+    /// Creates a color from 8-bit RGB channels (`0..=255`).
+    ///
+    /// ```
+    /// use vector_pdf.PdfColor
+    /// let c = PdfColor.rgb(255, 128, 0)
+    /// assert_eq(c.r, 255)
+    /// assert_eq(c.b, 0)
+    /// ```
+    fn rgb(r: u8, g: u8, b: u8): PdfColor {
+        PdfColor { r: r, g: g, b: b }
+    }
+
+    /// Creates a color from normalized `0.0..=1.0` floating-point RGB channels.
+    ///
+    /// ```
+    /// use vector_pdf.PdfColor
+    /// let c = PdfColor.from_f64(1.0, 0.5, 0.0).unwrap()
+    /// assert_eq(c.r, 255)
+    /// assert_eq(c.g, 128)
+    /// assert_eq(c.b, 0)
+    /// assert(PdfColor.from_f64(-0.1, 0.0, 0.0).is_err())
+    /// ```
+    fn from_f64(r: f64, g: f64, b: f64): Result<PdfColor, String> {
+        if !r.is_finite() || !g.is_finite() || !b.is_finite() {
+            return Result.Err("RGB color channels must be finite".to_string())
+        }
+        if r < 0.0 || r > 1.0 || g < 0.0 || g > 1.0 || b < 0.0 || b > 1.0 {
+            return Result.Err("RGB color channels must be within 0.0..=1.0".to_string())
+        }
+        let rb = (r * 255.0 + 0.5).floor() as u8
+        let gb = (g * 255.0 + 0.5).floor() as u8
+        let bb = (b * 255.0 + 0.5).floor() as u8
+        Result.Ok(PdfColor { r: rb, g: gb, b: bb })
+    }
+
+    /// Solid black (`rgb(0, 0, 0)`).
+    ///
+    /// ```
+    /// use vector_pdf.PdfColor
+    /// assert_eq(PdfColor.black(), PdfColor.rgb(0, 0, 0))
+    /// ```
+    fn black(): PdfColor {
+        PdfColor { r: 0, g: 0, b: 0 }
+    }
+
+    /// Solid white (`rgb(255, 255, 255)`).
+    ///
+    /// ```
+    /// use vector_pdf.PdfColor
+    /// assert_eq(PdfColor.white(), PdfColor.rgb(255, 255, 255))
+    /// ```
+    fn white(): PdfColor {
+        PdfColor { r: 255, g: 255, b: 255 }
+    }
+
+    /// Formats this color as three deterministic PDF `0.000`..`1.000` decimal components.
+    ///
+    /// ```
+    /// use vector_pdf.PdfColor
+    /// assert_eq(PdfColor.black().to_pdf_rgb().as_str(), "0 0 0")
+    /// assert_eq(PdfColor.white().to_pdf_rgb().as_str(), "1 1 1")
+    /// ```
+    fn to_pdf_rgb(&self): String {
+        let mut out = String.new()
+        push_channel_decimal(&mut out, self.r)
+        out.push(' ')
+        push_channel_decimal(&mut out, self.g)
+        out.push(' ')
+        push_channel_decimal(&mut out, self.b)
+        out
+    }
+}
+
+priv fn push_channel_decimal(out: &mut String, channel: u8) {
+    if channel == 0 {
+        out.push('0')
+        return
+    }
+    if channel == 255 {
+        out.push('1')
+        return
+    }
+    let millis = ((channel as usize) * 1000 + 127) / 255
+    let d1 = millis / 100
+    let d2 = (millis / 10) % 10
+    let d3 = millis % 10
+    out.push_str(format("0.{d1}{d2}{d3}").as_str())
+}
+
+/// Standard built-in PDF 1.4 font families supported by `vector_pdf`.
+///
+/// ```
+/// use vector_pdf.PdfFont
+/// assert_eq(PdfFont.Helvetica.pdf_name(), "Helvetica")
+/// assert_eq(PdfFont.Courier.pdf_name(), "Courier")
+/// ```
+enum PdfFont : Copy, Clone, Eq, Debug {
+    Helvetica,
+    HelveticaBold,
+    Courier,
+    TimesRoman,
+}
+
+PdfFont {
+    /// Returns the PDF BaseFont name (without leading `/`).
+    ///
+    /// ```
+    /// use vector_pdf.PdfFont
+    /// assert_eq(PdfFont.HelveticaBold.pdf_name(), "Helvetica-Bold")
+    /// assert_eq(PdfFont.TimesRoman.pdf_name(), "Times-Roman")
+    /// ```
+    fn pdf_name(&self): str {
+        match *self {
+            PdfFont.Helvetica => "Helvetica",
+            PdfFont.HelveticaBold => "Helvetica-Bold",
+            PdfFont.Courier => "Courier",
+            PdfFont.TimesRoman => "Times-Roman",
+        }
+    }
+
+    priv fn winansi_res(&self): str {
+        match *self {
+            PdfFont.Helvetica => "/F1",
+            PdfFont.HelveticaBold => "/F2",
+            PdfFont.Courier => "/F3",
+            PdfFont.TimesRoman => "/F4",
+        }
+    }
+
+    priv fn unicode_res(&self): str {
+        match *self {
+            PdfFont.Helvetica => "/F5",
+            PdfFont.HelveticaBold => "/F6",
+            PdfFont.Courier => "/F7",
+            PdfFont.TimesRoman => "/F8",
+        }
+    }
+}
+
+priv enum PathOp : Copy, Clone, Eq, Debug {
+    MoveTo(PdfPoint),
+    LineTo(PdfPoint),
+    CurveTo { cp1: PdfPoint, cp2: PdfPoint, end: PdfPoint },
+    Close,
+}
+
+/// A reusable vector path builder supporting move, line, cubic Bézier curve, and close operations.
+///
+/// ```
+/// use vector_pdf.{PdfPath, PdfPoint}
+/// let mut path = PdfPath.new()
+/// path.move_to(PdfPoint { x: 10, y: 10 })
+/// path.line_to(PdfPoint { x: 50, y: 10 })
+/// path.close()
+/// assert_eq(path.len(), 3)
+/// ```
+struct PdfPath : Clone, Debug {
+    priv ops: List<PathOp>,
+}
+
+PdfPath {
+    /// Creates an empty vector path.
+    ///
+    /// ```
+    /// use vector_pdf.PdfPath
+    /// assert(PdfPath.new().is_empty())
+    /// ```
+    fn new(): PdfPath {
+        PdfPath { ops: List<PathOp>.new() }
+    }
+
+    /// Starts a new subpath at `point` (PDF `m` operator).
+    ///
+    /// ```
+    /// use vector_pdf.{PdfPath, PdfPoint}
+    /// let mut p = PdfPath.new()
+    /// p.move_to(PdfPoint { x: 0, y: 0 })
+    /// assert_eq(p.len(), 1)
+    /// ```
+    fn move_to(&mut self, point: PdfPoint) {
+        self.ops.push(PathOp.MoveTo(point))
+    }
+
+    /// Appends a straight line segment to `point` (PDF `l` operator).
+    ///
+    /// ```
+    /// use vector_pdf.{PdfPath, PdfPoint}
+    /// let mut p = PdfPath.new()
+    /// p.move_to(PdfPoint { x: 0, y: 0 })
+    /// p.line_to(PdfPoint { x: 20, y: 20 })
+    /// assert_eq(p.len(), 2)
+    /// ```
+    fn line_to(&mut self, point: PdfPoint) {
+        self.ops.push(PathOp.LineTo(point))
+    }
+
+    /// Appends a cubic Bézier curve with control points `cp1`, `cp2` ending at `end` (PDF `c` operator).
+    ///
+    /// ```
+    /// use vector_pdf.{PdfPath, PdfPoint}
+    /// let mut p = PdfPath.new()
+    /// p.move_to(PdfPoint { x: 0, y: 0 })
+    /// p.curve_to(PdfPoint { x: 10, y: 30 }, PdfPoint { x: 30, y: 30 }, PdfPoint { x: 40, y: 0 })
+    /// assert_eq(p.len(), 2)
+    /// ```
+    fn curve_to(&mut self, cp1: PdfPoint, cp2: PdfPoint, end: PdfPoint) {
+        self.ops.push(PathOp.CurveTo { cp1: cp1, cp2: cp2, end: end })
+    }
+
+    /// Closes the current subpath back to its starting point (PDF `h` operator).
+    ///
+    /// ```
+    /// use vector_pdf.{PdfPath, PdfPoint}
+    /// let mut p = PdfPath.new()
+    /// p.move_to(PdfPoint { x: 0, y: 0 })
+    /// p.line_to(PdfPoint { x: 10, y: 0 })
+    /// p.line_to(PdfPoint { x: 5, y: 10 })
+    /// p.close()
+    /// assert_eq(p.len(), 4)
+    /// ```
+    fn close(&mut self) {
+        self.ops.push(PathOp.Close)
+    }
+
+    /// Returns the number of path operations currently recorded.
+    ///
+    /// ```
+    /// use vector_pdf.PdfPath
+    /// assert_eq(PdfPath.new().len(), 0)
+    /// ```
+    fn len(&self): usize {
+        self.ops.len()
+    }
+
+    /// Returns `true` when no path operations have been added.
+    ///
+    /// ```
+    /// use vector_pdf.PdfPath
+    /// assert(PdfPath.new().is_empty())
+    /// ```
+    fn is_empty(&self): bool {
+        self.ops.is_empty()
+    }
+}
+
+/// A single PDF page with fixed dimensions in PostScript points.
+///
+/// ```
+/// use vector_pdf.{PdfPage, PdfPoint}
+/// let mut page = PdfPage.new(200, 150).unwrap()
+/// page.text(PdfPoint { x: 15, y: 120 }, 12, "Hello").unwrap()
+/// assert_eq(page.width(), 200)
+/// assert_eq(page.height(), 150)
+/// ```
+struct PdfPage : Clone, Debug {
     priv width: i32,
     priv height: i32,
     priv commands: String,
     priv count: usize,
+    priv unicode_codepoints: List<u16>,
 }
 
-struct PdfDocument {
+/// A multi-page PDF 1.4 document that renders deterministically to an ASCII-safe PDF string.
+///
+/// ```
+/// use vector_pdf.{PdfDocument, PdfPage, PdfPoint}
+/// let mut doc = PdfDocument.new()
+/// let mut page = PdfPage.new(200, 150).unwrap()
+/// page.text(PdfPoint { x: 15, y: 120 }, 12, "Hello PDF").unwrap()
+/// doc.add_page(page).unwrap()
+/// let out = doc.render().unwrap()
+/// assert(out.as_str().starts_with("%PDF-1.4\n"))
+/// ```
+struct PdfDocument : Clone, Debug {
     priv pages: List<PdfPage>,
 }
 
 priv fn byte_hex(out: &mut String, byte: usize) {
-    let high = byte / 16
-    let low = byte % 16
+    let high = (byte >> 4) & 0xF
+    let low = byte & 0xF
     out.push_str(HEX.get(high, high + 1).unwrap())
     out.push_str(HEX.get(low, low + 1).unwrap())
+}
+
+priv fn u16_hex(out: &mut String, code: u16) {
+    let n = code as usize
+    byte_hex(out, (n >> 8) & 0xFF)
+    byte_hex(out, n & 0xFF)
 }
 
 priv fn valid_coordinate(point: PdfPoint): bool {
     point.x >= -65536 && point.x <= 65536 && point.y >= -65536 && point.y <= 65536
 }
 
+priv fn winansi_byte(code: u32): Option<usize> {
+    if code >= 32 && code <= 126 {
+        return Option.Some(code as usize)
+    }
+    if code >= 160 && code <= 255 && code != 173 {
+        return Option.Some(code as usize)
+    }
+    if code == 0x20AC {
+        return Option.Some(0x80)
+    }
+    if code == 0x2026 {
+        return Option.Some(0x85)
+    }
+    if code == 0x2018 {
+        return Option.Some(0x91)
+    }
+    if code == 0x2019 {
+        return Option.Some(0x92)
+    }
+    if code == 0x201C {
+        return Option.Some(0x93)
+    }
+    if code == 0x201D {
+        return Option.Some(0x94)
+    }
+    if code == 0x2022 {
+        return Option.Some(0x95)
+    }
+    if code == 0x2013 {
+        return Option.Some(0x96)
+    }
+    if code == 0x2014 {
+        return Option.Some(0x97)
+    }
+    if code == 0x2122 {
+        return Option.Some(0x99)
+    }
+    Option.None
+}
+
+priv fn is_valid_bmp_text_char(code: u32): bool {
+    if code < 32 || code == 127 || (code >= 128 && code < 160) {
+        return false
+    }
+    if code >= 0xD800 && code <= 0xDFFF {
+        return false
+    }
+    code <= 0xFFFF
+}
+
 PdfPage {
+    /// Creates a blank page with the given `width` and `height` in PostScript points (`1..=14400`).
+    ///
+    /// ```
+    /// use vector_pdf.PdfPage
+    /// assert(PdfPage.new(612, 792).is_ok())
+    /// assert(PdfPage.new(0, 792).is_err())
+    /// ```
     fn new(width: i32, height: i32): Result<PdfPage, String> {
         if width < 1 || height < 1 || width > 14400 || height > 14400 {
             return Result.Err("page dimensions must be 1..14400 points".to_string())
         }
-        Result.Ok(PdfPage { width, height, commands: String.new(), count: 0 })
+        Result.Ok(PdfPage {
+            width: width,
+            height: height,
+            commands: String.new(),
+            count: 0,
+            unicode_codepoints: List<u16>.new(),
+        })
     }
 
-    /// Place selectable text in the built-in Latin font. Reject codepoints
-    /// outside ASCII and the supported Latin-1 font range rather than losing text.
-    fn text(&mut self, baseline: PdfPoint, size: i32, value: str): Result<(), String> {
+    /// Returns the page width in points.
+    ///
+    /// ```
+    /// use vector_pdf.PdfPage
+    /// let page = PdfPage.new(595, 842).unwrap()
+    /// assert_eq(page.width(), 595)
+    /// ```
+    fn width(&self): i32 {
+        self.width
+    }
+
+    /// Returns the page height in points.
+    ///
+    /// ```
+    /// use vector_pdf.PdfPage
+    /// let page = PdfPage.new(595, 842).unwrap()
+    /// assert_eq(page.height(), 842)
+    /// ```
+    fn height(&self): i32 {
+        self.height
+    }
+
+    /// Places selectable UTF-8 text at `baseline` in `font` and `color`.
+    ///
+    /// Strings containing only printable ASCII, Latin-1, and WinAnsi punctuation use the built-in
+    /// Type1 font with `/WinAnsiEncoding` and `/ToUnicode`. Strings containing other BMP Unicode
+    /// characters use an `/Identity-H` Type0 font with a deterministic `/ToUnicode` CMap so PDF
+    /// text extractors recover the exact UTF-8 text. Control characters and non-BMP codepoints
+    /// are rejected without mutating the page.
+    ///
+    /// ```
+    /// use vector_pdf.{PdfColor, PdfFont, PdfPage, PdfPoint}
+    /// let mut page = PdfPage.new(300, 200).unwrap()
+    /// page.text(PdfPoint { x: 20, y: 150 }, 12, "Café — €10", font: PdfFont.HelveticaBold, color: PdfColor.rgb(10, 20, 30)).unwrap()
+    /// page.text(PdfPoint { x: 20, y: 120 }, 12, "Δx = α + β").unwrap()
+    /// assert(page.text(PdfPoint { x: 20, y: 90 }, 12, "bad\nline").is_err())
+    /// ```
+    fn text(
+        &mut self,
+        baseline: PdfPoint,
+        size: i32,
+        value: str,
+        font: PdfFont = PdfFont.Helvetica,
+        color: PdfColor = PdfColor.black(),
+    ): Result<(), String> {
         if !valid_coordinate(baseline)
             || size < 1
             || size > 200
             || value.is_empty()
             || value.len() > 4096
-            || self.commands.len() + value.len() * 2 + 128 > MAX_PAGE_BYTES
             || self.count >= MAX_COMMANDS {
             return Result.Err("text exceeds page limits".to_string())
         }
-        let mut encoded = String.new()
+
+        let mut all_winansi = true
+        let mut char_count: usize = 0
         for ch in value.chars() {
-            let code = ch as usize
-            if (code < 32 || code > 126) && (code < 161 || code > 255 || code == 173) {
-                return Result.Err("character not supported by the built-in Latin font".to_string())
+            let code = ch as u32
+            if !is_valid_bmp_text_char(code) {
+                return Result.Err(
+                    "character not supported by PDF text writer (control or non-BMP codepoint)".to_string(),
+                )
             }
-            byte_hex(&mut encoded, code)
+            if winansi_byte(code).is_none() {
+                all_winansi = false
+            }
+            char_count = char_count + 1
         }
+
+        let encoded_len = if all_winansi { char_count * 2 } else { char_count * 4 }
+        if self.commands.len() + encoded_len + 160 > MAX_PAGE_BYTES {
+            return Result.Err("text exceeds page size limit".to_string())
+        }
+
+        let mut encoded = String.new()
+        let font_res = if all_winansi {
+            for ch in value.chars() {
+                let b = winansi_byte(ch as u32).unwrap()
+                byte_hex(&mut encoded, b)
+            }
+            font.winansi_res()
+        } else {
+            for ch in value.chars() {
+                let cp = (ch as u32) as u16
+                u16_hex(&mut encoded, cp)
+                self.unicode_codepoints.push(cp)
+            }
+            font.unicode_res()
+        }
+
         let x = baseline.x
         let y = baseline.y
-        self.commands.push_str(format("BT /F1 {size} Tf {x} {y} Td <{encoded}> Tj ET\n").as_str())
+        if color == PdfColor.black() {
+            self.commands.push_str(format("BT {font_res} {size} Tf {x} {y} Td <{encoded}> Tj ET\n").as_str())
+        } else {
+            let rgb = color.to_pdf_rgb()
+            self.commands.push_str(
+                format("q {rgb} rg BT {font_res} {size} Tf {x} {y} Td <{encoded}> Tj ET Q\n").as_str(),
+            )
+        }
         self.count += 1
         Result.Ok(())
     }
 
-    /// Add a stroked polyline, optionally closed. Coordinates have a
-    /// bottom-left origin, matching the PDF page coordinate system.
-    fn stroke_path(&mut self, points: [PdfPoint], close: bool, width: i32 = 1): Result<(), String> {
+    /// Strokes a polyline through `points`, optionally closed, with configurable line `width` and `color`.
+    ///
+    /// ```
+    /// use vector_pdf.{PdfColor, PdfPage, PdfPoint}
+    /// let mut page = PdfPage.new(200, 150).unwrap()
+    /// let pts = [PdfPoint { x: 10, y: 10 }, PdfPoint { x: 100, y: 10 }, PdfPoint { x: 55, y: 90 }]
+    /// page.stroke_path(pts[0..3], true, width: 2, color: PdfColor.rgb(20, 80, 180)).unwrap()
+    /// ```
+    fn stroke_path(
+        &mut self,
+        points: [PdfPoint],
+        close: bool,
+        width: i32 = 1,
+        color: PdfColor = PdfColor.black(),
+    ): Result<(), String> {
         if points.len() < 2 || points.len() > 256 || width < 1 || width > 100 || self.count >= MAX_COMMANDS {
             return Result.Err("path exceeds page limits".to_string())
         }
-        if self.commands.len() + points.len() * 32 + 64 > MAX_PAGE_BYTES {
+        if self.commands.len() + points.len() * 32 + 96 > MAX_PAGE_BYTES {
             return Result.Err("path exceeds page size limit".to_string())
         }
         for i in 0..points.len() {
@@ -81,7 +535,12 @@ PdfPage {
                 return Result.Err("path coordinate exceeds page limits".to_string())
             }
         }
-        self.commands.push_str(format("q {width} w\n").as_str())
+        if color == PdfColor.black() {
+            self.commands.push_str(format("q {width} w\n").as_str())
+        } else {
+            let rgb = color.to_pdf_rgb()
+            self.commands.push_str(format("q {rgb} RG {width} w\n").as_str())
+        }
         for i in 0..points.len() {
             let point = points[i]
             let op = if i == 0 { "m" } else { "l" }
@@ -91,6 +550,262 @@ PdfPage {
             self.commands.push_str("h\n")
         }
         self.commands.push_str("S Q\n")
+        self.count += 1
+        Result.Ok(())
+    }
+
+    /// Fills a closed polygon defined by `points` with `color`.
+    ///
+    /// ```
+    /// use vector_pdf.{PdfColor, PdfPage, PdfPoint}
+    /// let mut page = PdfPage.new(200, 150).unwrap()
+    /// let tri = [PdfPoint { x: 10, y: 10 }, PdfPoint { x: 90, y: 10 }, PdfPoint { x: 50, y: 80 }]
+    /// page.fill_path(tri[0..3], color: PdfColor.rgb(230, 240, 255)).unwrap()
+    /// ```
+    fn fill_path(&mut self, points: [PdfPoint], color: PdfColor = PdfColor.black()): Result<(), String> {
+        if points.len() < 3 || points.len() > 256 || self.count >= MAX_COMMANDS {
+            return Result.Err("fill path requires 3..=256 points within page limits".to_string())
+        }
+        if self.commands.len() + points.len() * 32 + 96 > MAX_PAGE_BYTES {
+            return Result.Err("fill path exceeds page size limit".to_string())
+        }
+        for i in 0..points.len() {
+            if !valid_coordinate(points[i]) {
+                return Result.Err("path coordinate exceeds page limits".to_string())
+            }
+        }
+        let rgb = color.to_pdf_rgb()
+        self.commands.push_str(format("q {rgb} rg\n").as_str())
+        for i in 0..points.len() {
+            let point = points[i]
+            let op = if i == 0 { "m" } else { "l" }
+            self.commands.push_str(format("{} {} {op}\n", point.x, point.y).as_str())
+        }
+        self.commands.push_str("h\nf Q\n")
+        self.count += 1
+        Result.Ok(())
+    }
+
+    /// Fills an axis-aligned rectangle from lower-left `origin` with `width` and `height`.
+    ///
+    /// ```
+    /// use vector_pdf.{PdfColor, PdfPage, PdfPoint}
+    /// let mut page = PdfPage.new(200, 150).unwrap()
+    /// page.fill_rect(PdfPoint { x: 10, y: 20 }, 100, 50, color: PdfColor.rgb(240, 240, 240)).unwrap()
+    /// ```
+    fn fill_rect(
+        &mut self,
+        origin: PdfPoint,
+        width: i32,
+        height: i32,
+        color: PdfColor = PdfColor.black(),
+    ): Result<(), String> {
+        if !valid_coordinate(origin)
+            || width < 1
+            || height < 1
+            || width > 65536
+            || height > 65536
+            || self.count >= MAX_COMMANDS {
+            return Result.Err("rectangle exceeds page limits".to_string())
+        }
+        if self.commands.len() + 128 > MAX_PAGE_BYTES {
+            return Result.Err("rectangle exceeds page size limit".to_string())
+        }
+        let rgb = color.to_pdf_rgb()
+        self.commands.push_str(
+            format("q {rgb} rg {} {} {width} {height} re f Q\n", origin.x, origin.y).as_str(),
+        )
+        self.count += 1
+        Result.Ok(())
+    }
+
+    /// Strokes an axis-aligned rectangle outline from lower-left `origin` with `width` and `height`.
+    ///
+    /// ```
+    /// use vector_pdf.{PdfColor, PdfPage, PdfPoint}
+    /// let mut page = PdfPage.new(200, 150).unwrap()
+    /// page.stroke_rect(PdfPoint { x: 10, y: 20 }, 100, 50, line_width: 2, color: PdfColor.rgb(0, 128, 64)).unwrap()
+    /// ```
+    fn stroke_rect(
+        &mut self,
+        origin: PdfPoint,
+        width: i32,
+        height: i32,
+        line_width: i32 = 1,
+        color: PdfColor = PdfColor.black(),
+    ): Result<(), String> {
+        if !valid_coordinate(origin)
+            || width < 1
+            || height < 1
+            || width > 65536
+            || height > 65536
+            || line_width < 1
+            || line_width > 100
+            || self.count >= MAX_COMMANDS {
+            return Result.Err("rectangle exceeds page limits".to_string())
+        }
+        if self.commands.len() + 128 > MAX_PAGE_BYTES {
+            return Result.Err("rectangle exceeds page size limit".to_string())
+        }
+        let rgb = color.to_pdf_rgb()
+        self.commands.push_str(
+            format("q {rgb} RG {line_width} w {} {} {width} {height} re S Q\n", origin.x, origin.y).as_str(),
+        )
+        self.count += 1
+        Result.Ok(())
+    }
+
+    /// Strokes a single cubic Bézier curve from `start` through control points `cp1`, `cp2` to `end`.
+    ///
+    /// ```
+    /// use vector_pdf.{PdfColor, PdfPage, PdfPoint}
+    /// let mut page = PdfPage.new(200, 150).unwrap()
+    /// page.cubic_bezier(
+    ///     PdfPoint { x: 10, y: 20 },
+    ///     PdfPoint { x: 60, y: 120 },
+    ///     PdfPoint { x: 140, y: 120 },
+    ///     PdfPoint { x: 190, y: 20 },
+    ///     width: 2,
+    ///     color: PdfColor.rgb(200, 30, 30),
+    /// ).unwrap()
+    /// ```
+    fn cubic_bezier(
+        &mut self,
+        start: PdfPoint,
+        cp1: PdfPoint,
+        cp2: PdfPoint,
+        end: PdfPoint,
+        width: i32 = 1,
+        color: PdfColor = PdfColor.black(),
+    ): Result<(), String> {
+        if !valid_coordinate(start)
+            || !valid_coordinate(cp1)
+            || !valid_coordinate(cp2)
+            || !valid_coordinate(end)
+            || width < 1
+            || width > 100
+            || self.count >= MAX_COMMANDS {
+            return Result.Err("cubic bezier exceeds page limits".to_string())
+        }
+        if self.commands.len() + 160 > MAX_PAGE_BYTES {
+            return Result.Err("cubic bezier exceeds page size limit".to_string())
+        }
+        let rgb = color.to_pdf_rgb()
+        self.commands.push_str(
+            format(
+                "q {rgb} RG {width} w\n{} {} m\n{} {} {} {} {} {} c\nS Q\n",
+                start.x,
+                start.y,
+                cp1.x,
+                cp1.y,
+                cp2.x,
+                cp2.y,
+                end.x,
+                end.y,
+            ).as_str(),
+        )
+        self.count += 1
+        Result.Ok(())
+    }
+
+    /// Draws a `PdfPath` with optional `stroke` color and/or `fill` color.
+    ///
+    /// ```
+    /// use vector_pdf.{PdfColor, PdfPage, PdfPath, PdfPoint}
+    /// let mut page = PdfPage.new(200, 150).unwrap()
+    /// let mut path = PdfPath.new()
+    /// path.move_to(PdfPoint { x: 20, y: 20 })
+    /// path.line_to(PdfPoint { x: 120, y: 20 })
+    /// path.curve_to(PdfPoint { x: 140, y: 60 }, PdfPoint { x: 100, y: 110 }, PdfPoint { x: 20, y: 100 })
+    /// path.close()
+    /// page.draw_path(
+    ///     &path,
+    ///     stroke: Option.Some(PdfColor.rgb(20, 40, 80)),
+    ///     fill: Option.Some(PdfColor.rgb(220, 235, 250)),
+    ///     line_width: 2,
+    /// ).unwrap()
+    /// ```
+    fn draw_path(
+        &mut self,
+        path: &PdfPath,
+        stroke: Option<PdfColor> = Option.Some(PdfColor.black()),
+        fill: Option<PdfColor> = Option.None,
+        line_width: i32 = 1,
+    ): Result<(), String> {
+        if path.ops.is_empty() || path.ops.len() > MAX_PATH_SEGMENTS || self.count >= MAX_COMMANDS {
+            return Result.Err("path exceeds page limits".to_string())
+        }
+        if stroke.is_none() && fill.is_none() {
+            return Result.Err("draw_path requires at least a stroke or fill color".to_string())
+        }
+        if stroke.is_some() && (line_width < 1 || line_width > 100) {
+            return Result.Err("line width must be 1..=100".to_string())
+        }
+        let mut has_move = false
+        for op in path.ops.iter() {
+            match op {
+                PathOp.MoveTo(pt) => {
+                    if !valid_coordinate(pt) {
+                        return Result.Err("path coordinate exceeds page limits".to_string())
+                    }
+                    has_move = true
+                }
+                PathOp.LineTo(pt) => {
+                    if !has_move || !valid_coordinate(pt) {
+                        return Result.Err("invalid line_to operation in path".to_string())
+                    }
+                }
+                PathOp.CurveTo { cp1, cp2, end } => {
+                    if !has_move || !valid_coordinate(cp1) || !valid_coordinate(cp2) || !valid_coordinate(end) {
+                        return Result.Err("invalid curve_to operation in path".to_string())
+                    }
+                }
+                PathOp.Close => {
+                    if !has_move {
+                        return Result.Err("cannot close a path before move_to".to_string())
+                    }
+                }
+            }
+        }
+        if self.commands.len() + path.ops.len() * 64 + 128 > MAX_PAGE_BYTES {
+            return Result.Err("path exceeds page size limit".to_string())
+        }
+
+        self.commands.push_str("q")
+        match stroke {
+            Option.Some(sc) => {
+                let rgb = sc.to_pdf_rgb()
+                self.commands.push_str(format(" {rgb} RG {line_width} w").as_str())
+            }
+            Option.None => {}
+        }
+        match fill {
+            Option.Some(fc) => {
+                let rgb = fc.to_pdf_rgb()
+                self.commands.push_str(format(" {rgb} rg").as_str())
+            }
+            Option.None => {}
+        }
+        self.commands.push('\n')
+        for op in path.ops.iter() {
+            match op {
+                PathOp.MoveTo(pt) => { self.commands.push_str(format("{} {} m\n", pt.x, pt.y).as_str()) }
+                PathOp.LineTo(pt) => { self.commands.push_str(format("{} {} l\n", pt.x, pt.y).as_str()) }
+                PathOp.CurveTo { cp1, cp2, end } => {
+                    self.commands.push_str(
+                        format("{} {} {} {} {} {} c\n", cp1.x, cp1.y, cp2.x, cp2.y, end.x, end.y).as_str(),
+                    )
+                }
+                PathOp.Close => { self.commands.push_str("h\n") }
+            }
+        }
+        let paint_op = match (stroke.is_some(), fill.is_some()) {
+            (true, true) => "B",
+            (true, false) => "S",
+            (false, true) => "f",
+            (false, false) => "n",
+        }
+        self.commands.push_str(format("{paint_op} Q\n").as_str())
         self.count += 1
         Result.Ok(())
     }
@@ -120,13 +835,63 @@ priv fn decimal10(value: usize): String {
     result
 }
 
-priv const FONT_MAP: str = "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n/CMapName /CarrotLatin def\n/CMapType 2 def\n1 begincodespacerange\n<00> <FF>\nendcodespacerange\n2 beginbfrange\n<20> <7E> <0020>\n<A1> <FF> <00A1>\nendbfrange\nendcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n"
+priv const WINANSI_TO_UNICODE_CMAP: str = "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n/CMapName /CarrotWinAnsi def\n/CMapType 2 def\n1 begincodespacerange\n<00> <FF>\nendcodespacerange\n2 beginbfrange\n<20> <7E> <0020>\n<A0> <FF> <00A0>\nendbfrange\n10 beginbfchar\n<80> <20AC>\n<85> <2026>\n<91> <2018>\n<92> <2019>\n<93> <201C>\n<94> <201D>\n<95> <2022>\n<96> <2013>\n<97> <2014>\n<99> <2122>\nendbfchar\nendcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n"
+
+priv fn build_bmp_to_unicode_cmap(codepoints: [u16]): String {
+    let mut out = String.from(
+        "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n/CMapName /CarrotUnicode def\n/CMapType 2 def\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n",
+    )
+    let mut idx: usize = 0
+    while idx < codepoints.len() {
+        let end = if idx + 100 < codepoints.len() { idx + 100 } else { codepoints.len() }
+        let chunk_len = end - idx
+        out.push_str(format("{chunk_len} beginbfchar\n").as_str())
+        let mut k = idx
+        while k < end {
+            let mut h = String.new()
+            u16_hex(&mut h, codepoints[k])
+            out.push_str(format("<{h}> <{h}>\n").as_str())
+            k = k + 1
+        }
+        out.push_str("endbfchar\n")
+        idx = end
+    }
+    out.push_str("endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n")
+    out
+}
 
 PdfDocument {
+    /// Creates an empty PDF document.
+    ///
+    /// ```
+    /// use vector_pdf.PdfDocument
+    /// let doc = PdfDocument.new()
+    /// assert_eq(doc.page_count(), 0)
+    /// ```
     fn new(): PdfDocument {
         PdfDocument { pages: List<PdfPage>.new() }
     }
 
+    /// Returns the number of pages currently added to the document.
+    ///
+    /// ```
+    /// use vector_pdf.{PdfDocument, PdfPage}
+    /// let mut doc = PdfDocument.new()
+    /// doc.add_page(PdfPage.new(200, 150).unwrap()).unwrap()
+    /// assert_eq(doc.page_count(), 1)
+    /// ```
+    fn page_count(&self): usize {
+        self.pages.len()
+    }
+
+    /// Appends `page` to the document (up to 64 pages).
+    ///
+    /// ```
+    /// use vector_pdf.{PdfDocument, PdfPage}
+    /// let mut doc = PdfDocument.new()
+    /// doc.add_page(PdfPage.new(612, 792).unwrap()).unwrap()
+    /// assert_eq(doc.page_count(), 1)
+    /// ```
     fn add_page(&mut self, page: PdfPage): Result<(), String> {
         if self.pages.len() == MAX_PAGES {
             return Result.Err("PDF document exceeds 64 pages".to_string())
@@ -135,39 +900,148 @@ PdfDocument {
         Result.Ok(())
     }
 
+    /// Renders the document into a deterministic ASCII-safe PDF 1.4 byte string with exact `xref` offsets.
+    ///
+    /// ```
+    /// use vector_pdf.{PdfDocument, PdfPage, PdfPoint}
+    /// let mut doc = PdfDocument.new()
+    /// let mut page = PdfPage.new(200, 150).unwrap()
+    /// page.text(PdfPoint { x: 10, y: 100 }, 12, "Deterministic").unwrap()
+    /// doc.add_page(page).unwrap()
+    /// let a = doc.render().unwrap()
+    /// let b = doc.render().unwrap()
+    /// assert_eq(a.as_str(), b.as_str())
+    /// ```
     fn render(&self): Result<String, String> {
         if self.pages.is_empty() {
             return Result.Err("add at least one PDF page".to_string())
         }
+
+        // Gather deduplicated sorted BMP Unicode codepoints if any page used Type0 Unicode text.
+        let mut all_unicode = List<u16>.new()
+        for p in self.pages.iter() {
+            for cp in p.unicode_codepoints.iter() {
+                all_unicode.push(cp)
+            }
+        }
+        let has_unicode = !all_unicode.is_empty()
+        let mut unique_unicode = List<u16>.new()
+        if has_unicode {
+            all_unicode.sort_by(|a: &u16, b: &u16|: Ordering { (*a).cmp(b) })
+            for cp in all_unicode.iter() {
+                if unique_unicode.is_empty() || unique_unicode[unique_unicode.len() - 1] != cp {
+                    unique_unicode.push(cp)
+                }
+            }
+        }
+
+        let first_page_id: usize = if has_unicode { 17 } else { 8 }
         let mut out = "%PDF-1.4\n".to_string()
         let mut offsets = List<usize>.new()
+
+        // 1: Catalog
         object(&mut out, &mut offsets, "<< /Type /Catalog /Pages 2 0 R >>")
+
+        // 2: Pages
         let mut kids = String.new()
         let count = self.pages.len()
         for i in 0..count {
-            kids.push_str(format("{} 0 R ", 5 + i * 2).as_str())
+            kids.push_str(format("{} 0 R ", first_page_id + i * 2).as_str())
         }
         object(&mut out, &mut offsets, format("<< /Type /Pages /Count {count} /Kids [{kids}] >>").as_str())
+
+        // 3..6: Standard Type1 WinAnsi fonts (/F1../F4)
         object(
             &mut out,
             &mut offsets,
-            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding /ToUnicode 4 0 R >>",
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding /ToUnicode 7 0 R >>",
         )
-        stream(&mut out, &mut offsets, FONT_MAP)
+        object(
+            &mut out,
+            &mut offsets,
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding /ToUnicode 7 0 R >>",
+        )
+        object(
+            &mut out,
+            &mut offsets,
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Courier /Encoding /WinAnsiEncoding /ToUnicode 7 0 R >>",
+        )
+        object(
+            &mut out,
+            &mut offsets,
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Times-Roman /Encoding /WinAnsiEncoding /ToUnicode 7 0 R >>",
+        )
+
+        // 7: Shared WinAnsi ToUnicode CMap
+        stream(&mut out, &mut offsets, WINANSI_TO_UNICODE_CMAP)
+
+        // 8..16 (optional): Type0 Identity-H BMP Unicode fonts (/F5../F8), CIDFonts, and BMP ToUnicode CMap
+        if has_unicode {
+            object(
+                &mut out,
+                &mut offsets,
+                "<< /Type /Font /Subtype /Type0 /BaseFont /Helvetica /Encoding /Identity-H /DescendantFonts [12 0 R] /ToUnicode 16 0 R >>",
+            )
+            object(
+                &mut out,
+                &mut offsets,
+                "<< /Type /Font /Subtype /Type0 /BaseFont /Helvetica-Bold /Encoding /Identity-H /DescendantFonts [13 0 R] /ToUnicode 16 0 R >>",
+            )
+            object(
+                &mut out,
+                &mut offsets,
+                "<< /Type /Font /Subtype /Type0 /BaseFont /Courier /Encoding /Identity-H /DescendantFonts [14 0 R] /ToUnicode 16 0 R >>",
+            )
+            object(
+                &mut out,
+                &mut offsets,
+                "<< /Type /Font /Subtype /Type0 /BaseFont /Times-Roman /Encoding /Identity-H /DescendantFonts [15 0 R] /ToUnicode 16 0 R >>",
+            )
+            object(
+                &mut out,
+                &mut offsets,
+                "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /Helvetica /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /DW 600 >>",
+            )
+            object(
+                &mut out,
+                &mut offsets,
+                "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /Helvetica-Bold /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /DW 600 >>",
+            )
+            object(
+                &mut out,
+                &mut offsets,
+                "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /Courier /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /DW 600 >>",
+            )
+            object(
+                &mut out,
+                &mut offsets,
+                "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /Times-Roman /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /DW 600 >>",
+            )
+            let unicode_cmap = build_bmp_to_unicode_cmap(unique_unicode.as_slice())
+            stream(&mut out, &mut offsets, unicode_cmap.as_str())
+        }
+
+        let font_resources = if has_unicode {
+            "/F1 3 0 R /F2 4 0 R /F3 5 0 R /F4 6 0 R /F5 8 0 R /F6 9 0 R /F7 10 0 R /F8 11 0 R"
+        } else {
+            "/F1 3 0 R /F2 4 0 R /F3 5 0 R /F4 6 0 R"
+        }
+
         for i in 0..count {
             let page = &self.pages[i]
-            let content_id = 6 + i * 2
+            let content_id = first_page_id + i * 2 + 1
             object(
                 &mut out,
                 &mut offsets,
                 format(
-                    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {} {}] /Resources << /Font << /F1 3 0 R >> >> /Contents {content_id} 0 R >>",
+                    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {} {}] /Resources << /Font << {font_resources} >> >> /Contents {content_id} 0 R >>",
                     page.width,
                     page.height,
                 ).as_str(),
             )
             stream(&mut out, &mut offsets, page.commands.as_str())
         }
+
         let start = out.len()
         let size = offsets.len() + 1
         out.push_str(format("xref\n0 {size}\n0000000000 65535 f \n").as_str())
@@ -179,11 +1053,11 @@ PdfDocument {
     }
 }
 
-test "PDF output is deterministic and rejects unsupported Unicode before changing the page" {
+test "PDF output is deterministic and supports backwards-compatible Latin text and paths" {
     let mut doc = PdfDocument.new()
     assert(doc.render().is_err())?
     let mut page = PdfPage.new(200, 150).unwrap()
-    assert(page.text(PdfPoint { x: 15, y: 120 }, 12, "☃").is_err())?
+    assert(page.text(PdfPoint { x: 15, y: 120 }, 12, "bad\ncontrol").is_err())?
     page.text(PdfPoint { x: 15, y: 120 }, 12, "Café (test)").unwrap()
     let points = [PdfPoint { x: 15, y: 15 }, PdfPoint { x: 30, y: 55 }]
     page.stroke_path(points[0..2], false).unwrap()
@@ -193,4 +1067,117 @@ test "PDF output is deterministic and rejects unsupported Unicode before changin
     assert_eq(a.as_str(), b.as_str())?
     assert(a.as_str().contains("<436166E920287465737429> Tj"))?
     assert(a.as_str().contains("15 15 m\n30 55 l"))?
+}
+
+test "Multi-page PDF with colors, fonts, UTF-8 BMP ToUnicode, fills, rects, and Bezier paths" {
+    let mut doc = PdfDocument.new()
+
+    let mut p1 = PdfPage.new(300, 200).unwrap()
+    p1.fill_rect(PdfPoint { x: 10, y: 10 }, 280, 180, color: PdfColor.rgb(245, 248, 255)).unwrap()
+    p1.stroke_rect(PdfPoint { x: 10, y: 10 }, 280, 180, line_width: 2, color: PdfColor.rgb(30, 64, 175)).unwrap()
+    p1
+        .text(
+            PdfPoint { x: 20, y: 165 },
+            14,
+            "Quarterly Report — €42",
+            font: PdfFont.HelveticaBold,
+            color: PdfColor.rgb(15, 23, 42),
+        )
+        .unwrap()
+    p1
+        .text(
+            PdfPoint { x: 20, y: 140 },
+            11,
+            "Formula: Δx = α + β → ☃",
+            font: PdfFont.TimesRoman,
+            color: PdfColor.rgb(0, 100, 0),
+        )
+        .unwrap()
+    p1.text(PdfPoint { x: 20, y: 118 }, 10, "code: 0x2A", font: PdfFont.Courier).unwrap()
+
+    let tri = [PdfPoint { x: 20, y: 30 }, PdfPoint { x: 80, y: 30 }, PdfPoint { x: 50, y: 90 }]
+    p1.fill_path(tri[0..3], color: PdfColor.rgb(255, 200, 100)).unwrap()
+    p1
+        .cubic_bezier(
+            PdfPoint { x: 100, y: 30 },
+            PdfPoint { x: 140, y: 110 },
+            PdfPoint { x: 200, y: 110 },
+            PdfPoint { x: 260, y: 30 },
+            width: 2,
+            color: PdfColor.rgb(220, 38, 38),
+        )
+        .unwrap()
+    doc.add_page(p1).unwrap()
+
+    let mut p2 = PdfPage.new(300, 200).unwrap()
+    let mut path = PdfPath.new()
+    path.move_to(PdfPoint { x: 30, y: 30 })
+    path.line_to(PdfPoint { x: 130, y: 30 })
+    path.curve_to(PdfPoint { x: 160, y: 80 }, PdfPoint { x: 100, y: 140 }, PdfPoint { x: 30, y: 110 })
+    path.close()
+    p2
+        .draw_path(
+            &path,
+            stroke: Option.Some(PdfColor.rgb(0, 0, 128)),
+            fill: Option.Some(PdfColor.rgb(200, 220, 255)),
+            line_width: 2,
+        )
+        .unwrap()
+    doc.add_page(p2).unwrap()
+
+    assert_eq(doc.page_count(), 2)?
+    let pdf1 = doc.render().unwrap()
+    let pdf2 = doc.render().unwrap()
+    assert_eq(pdf1.as_str(), pdf2.as_str())?
+    assert(pdf1.as_str().contains("/Count 2"))?
+    assert(pdf1.as_str().contains("/BaseFont /Helvetica-Bold"))?
+    assert(pdf1.as_str().contains("/BaseFont /Courier"))?
+    assert(pdf1.as_str().contains("/BaseFont /Times-Roman"))?
+    assert(pdf1.as_str().contains("/CMapName /CarrotUnicode"))?
+    assert(pdf1.as_str().contains("<0394> <0394>"))?
+    assert(pdf1.as_str().contains("<2603> <2603>"))?
+    assert(pdf1.as_str().contains("re f Q"))?
+    assert(pdf1.as_str().contains("re S Q"))?
+    assert(pdf1.as_str().contains("160 80 100 140 30 110 c"))?
+    assert(pdf1.as_str().contains("B Q"))?
+
+    // Validate xref byte offsets point directly at "<id> 0 obj\n"
+    let bytes = pdf1.as_bytes()
+    let xref_idx = pdf1.as_str().find_str("\nxref\n").unwrap() + 1
+    assert(pdf1.as_str().contains(format("startxref\n{xref_idx}\n%%EOF\n").as_str()))?
+    // Verify object 1 offset starts with "1 0 obj"
+    let obj1_idx = pdf1.as_str().find_str("1 0 obj\n").unwrap()
+    assert(pdf1.as_str().contains(format("{} 00000 n \n", decimal10(obj1_idx)).as_str()))?
+    assert(bytes.len() > xref_idx)?
+}
+
+test "Rejects out-of-bounds dimensions, non-BMP text, invalid paths, and page limits" {
+    assert(PdfPage.new(0, 100).is_err())?
+    assert(PdfPage.new(14401, 100).is_err())?
+    assert(PdfColor.from_f64(1.2, 0.0, 0.0).is_err())?
+    assert(PdfColor.from_f64(-0.1, 0.0, 0.0).is_err())?
+
+    let mut page = PdfPage.new(200, 150).unwrap()
+    // Non-BMP emoji (U+1F955 carrot) rejected cleanly without modifying the page
+    assert(page.text(PdfPoint { x: 10, y: 10 }, 12, "🥕").is_err())?
+    assert(page.text(PdfPoint { x: 10, y: 10 }, 0, "hi").is_err())?
+    assert(page.text(PdfPoint { x: 10, y: 10 }, 12, "").is_err())?
+    assert(page.fill_path([PdfPoint { x: 0, y: 0 }, PdfPoint { x: 10, y: 10 }][0..2]).is_err())?
+    assert(page.fill_rect(PdfPoint { x: 0, y: 0 }, 0, 10).is_err())?
+
+    let empty_path = PdfPath.new()
+    assert(page.draw_path(&empty_path).is_err())?
+
+    let mut bad_path = PdfPath.new()
+    bad_path.line_to(PdfPoint { x: 10, y: 10 })
+    assert(page.draw_path(&bad_path).is_err())?
+
+    // Max 64 pages
+    let mut doc = PdfDocument.new()
+    let mut i: usize = 0
+    while i < 64 {
+        doc.add_page(PdfPage.new(100, 100).unwrap()).unwrap()
+        i = i + 1
+    }
+    assert(doc.add_page(PdfPage.new(100, 100).unwrap()).is_err())?
 }
