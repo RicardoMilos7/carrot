@@ -767,6 +767,31 @@ pre code {
     font-size: inherit;
 }
 
+/* Checked doc-test output panel (#1235) */
+.doc-output {
+    margin: -0.5rem 0 1.1rem;
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    background: var(--code-bg);
+    overflow: hidden;
+}
+
+.doc-output-label {
+    padding: 0.3rem 1.15rem;
+    border-bottom: 1px solid var(--border);
+    color: var(--muted);
+    font-size: 0.75rem;
+    font-weight: 600;
+    letter-spacing: 0.03em;
+    text-transform: uppercase;
+}
+
+.doc-output pre {
+    margin: 0;
+    border-radius: 0;
+    background: none;
+}
+
 pre.signature,
 pre.item-decl {
     background: var(--decl-bg);

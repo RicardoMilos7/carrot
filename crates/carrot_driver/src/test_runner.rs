@@ -181,6 +181,15 @@ pub(super) struct SubtestOutcome {
     pub(super) message: String,
 }
 
+/// Pending rewrite of a failing doc test's `// Output:` or `// Unordered output:` comment under `--update-golden` (#1235).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DocOutputUpdate {
+    file: String,
+    start_line: u32,
+    unordered: bool,
+    actual_lines: Vec<String>,
+}
+
 /// What one test process did. `note` explains a failure the output alone does not (a timeout, or an unmet
 /// `should_panic`/`should_fail`).
 #[derive(Default)]
@@ -202,6 +211,8 @@ struct Outcome {
     pub(super) repeat_summary: Option<String>,
     /// Dynamic subtests recorded during this test (#1229).
     pub(super) subtests: Vec<SubtestOutcome>,
+    /// Pending `--update-golden` edit for a doc test whose output comment differed (#1235).
+    pub(super) doc_output_update: Option<Box<DocOutputUpdate>>,
     pub(super) metrics: Option<crate::perf_metrics::Metrics>,
 }
 
@@ -731,6 +742,11 @@ pub(crate) fn run(args: &Args) -> ExitCode {
     };
     for updated in &settled.updated {
         eprintln!("note: updated {updated}");
+    }
+    if args.update_golden {
+        for updated in settle_doc_outputs(&mut outcomes) {
+            eprintln!("note: updated doc output in {updated}");
+        }
     }
     for (receipt, outcome) in receipts.iter().zip(&outcomes) {
         let (Some(receipt), Some(outcome)) = (receipt.as_ref(), outcome.as_ref()) else { continue };
@@ -1559,20 +1575,24 @@ fn run_one(
         let reason = std::fs::read_to_string(&skip_path).unwrap_or_else(|_| "skipped".to_string());
         return Ok(Outcome { passed: true, stdout, stderr, duration, skipped: Some(reason), ..Outcome::default() });
     }
+    let mut doc_output_update = None;
     let mut note = match timed_out_after {
         Some(ms) => Some(format!("timed out after {ms} ms")),
         None => match run {
             Run::Block { .. } => verdict(ending(&status), attrs, &String::from_utf8_lossy(&stderr)).err(),
-            Run::DocExe(..) => doc_verdict(
-                ending(&status),
-                attrs,
-                &stdout,
-                &mut stderr,
-                args.update_golden,
-                &planned.case.file,
-                planned.case.line,
-            )
-            .err(),
+            Run::DocExe(..) => {
+                let (res, pending) = doc_verdict(
+                    ending(&status),
+                    attrs,
+                    &stdout,
+                    &mut stderr,
+                    args.update_golden,
+                    &planned.case.file,
+                    planned.case.line,
+                );
+                doc_output_update = pending.map(Box::new);
+                res.err()
+            }
             Run::Replay { input, .. } => replay_verdict(&status, input).err(),
             Run::Doc(_) => unreachable!("the doc build decided every planned doc test"),
         },
@@ -1600,7 +1620,17 @@ fn run_one(
     if note.is_none() && matches!(run, Run::Block { .. }) {
         note = args.metric_limits.failure(metrics);
     }
-    Ok(Outcome { passed: note.is_none(), stdout, stderr, note, duration, subtests, metrics, ..Outcome::default() })
+    Ok(Outcome {
+        passed: note.is_none(),
+        stdout,
+        stderr,
+        note,
+        duration,
+        subtests,
+        doc_output_update,
+        metrics,
+        ..Outcome::default()
+    })
 }
 
 /// Whether a fuzz replay passed: the target must finish on the input (FZ6). A panic or a sanitizer report is the
@@ -1615,6 +1645,8 @@ fn replay_verdict(status: &std::process::ExitStatus, input: &Path) -> Result<(),
 
 /// Whether a doc test's ending satisfies its attributes: the example must exit 0, or abort when it is
 /// `should_panic`, and match any `// Output:` or `// Unordered output:` comment (#1235).
+/// When `update_golden` is set and the output mismatches, returns a pending edit request so the caller can
+/// apply every update per file sequentially through `carrot_diag::edit::apply_edits`.
 #[allow(clippy::too_many_arguments)]
 fn doc_verdict(
     ending: Ending,
@@ -1624,13 +1656,14 @@ fn doc_verdict(
     update_golden: bool,
     source_file: &str,
     source_line: u32,
-) -> Result<(), String> {
+) -> (Result<(), String>, Option<DocOutputUpdate>) {
     if attrs.should_panic {
-        return match ending {
+        let res = match ending {
             Ending::Abnormal => Ok(()),
             Ending::Success => Err("expected the example to panic, but it passed".to_string()),
             Ending::ReturnedError => Err("expected a panic abort, but the example exited with status 1".to_string()),
         };
+        return (res, None);
     }
     match ending {
         Ending::Success => {
@@ -1654,92 +1687,208 @@ fn doc_verdict(
                     actual_lines == expected_lines
                 };
                 if !matches {
-                    if update_golden && update_doc_output_in_file(source_file, source_line, *unordered, &actual_lines) {
-                        eprintln!("note: updated doc output in {source_file}:{source_line}");
-                        return Ok(());
-                    }
-                    let diff = format!(
-                        "expected output:\n{}\nactual output:\n{}\n",
-                        expected_lines.join("\n"),
-                        actual_lines.join("\n")
-                    );
+                    let expected_text = if expected_lines.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{}\n", expected_lines.join("\n"))
+                    };
+                    let actual_text =
+                        if actual_lines.is_empty() { String::new() } else { format!("{}\n", actual_lines.join("\n")) };
+                    let diff = carrot_diag::edit::unified_diff("output", &expected_text, &actual_text);
                     stderr.extend_from_slice(diff.as_bytes());
-                    return Err("doc test output did not match".to_string());
+                    let pending = update_golden.then(|| DocOutputUpdate {
+                        file: source_file.to_string(),
+                        start_line: source_line,
+                        unordered: *unordered,
+                        actual_lines: actual_lines.into_iter().map(str::to_string).collect(),
+                    });
+                    return (Err("doc test output did not match".to_string()), pending);
                 }
             }
-            Ok(())
+            (Ok(()), None)
         }
         // The output (a panic message) is the explanation.
-        Ending::ReturnedError | Ending::Abnormal => Err(String::new()),
+        Ending::ReturnedError | Ending::Abnormal => (Err(String::new()), None),
     }
 }
 
-/// Rewrites the `/// // Output:` (or `/// // Unordered output:`) lines inside a doc comment near `source_line`
-/// when `carrot test --update-golden` is passed (#1235).
-fn update_doc_output_in_file(path: &str, start_line: u32, unordered: bool, actual_lines: &[&str]) -> bool {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return false;
-    };
-    let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
-    let lines: Vec<&str> = text.lines().collect();
-    let header = if unordered { "// Unordered output:" } else { "// Output:" };
-    let search_from = (start_line as usize).saturating_sub(1).min(lines.len());
-    let mut header_idx = None;
-    for (idx, line) in lines.iter().enumerate().skip(search_from) {
-        let trimmed = line.trim_start();
-        if !trimmed.starts_with("///") && !trimmed.starts_with("//!") {
-            break;
-        }
-        let body = trimmed.trim_start_matches("///").trim_start_matches("//!").trim();
-        if body.eq_ignore_ascii_case(header) {
-            header_idx = Some(idx);
-            break;
+/// Applies all pending `--update-golden` doc-test output edits per file via `carrot_diag::edit::apply_edits`
+/// so concurrent failing doc tests in the same file never overwrite one another (#1235).
+fn settle_doc_outputs(outcomes: &mut [Option<Outcome>]) -> Vec<String> {
+    let mut by_file: std::collections::BTreeMap<String, Vec<usize>> = std::collections::BTreeMap::new();
+    for (idx, outcome) in outcomes.iter().enumerate() {
+        if let Some(update) = outcome.as_ref().and_then(|o| o.doc_output_update.as_ref()) {
+            by_file.entry(update.file.clone()).or_default().push(idx);
         }
     }
-    let Some(h_idx) = header_idx else {
-        return false;
-    };
-    // Detect the comment prefix (indentation + `/// ` or `//! `).
-    let raw_header = lines[h_idx];
-    let prefix = if let Some(pos) = raw_header.find("///") {
-        format!("{}/// ", &raw_header[..pos])
-    } else if let Some(pos) = raw_header.find("//!") {
-        format!("{}//! ", &raw_header[..pos])
-    } else {
-        return false;
-    };
-    // Find where the old output lines end (at the closing ``` or end of doc comment).
-    let mut end_idx = h_idx + 1;
-    while end_idx < lines.len() {
-        let trimmed = lines[end_idx].trim_start();
-        if !trimmed.starts_with("///") && !trimmed.starts_with("//!") {
-            break;
+    let mut updated_locations = Vec::new();
+    for (path, indices) in by_file {
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let mut edits: Vec<carrot_diag::edit::TextEdit> = Vec::new();
+        let mut edit_indices: Vec<(usize, u32)> = Vec::new();
+        for idx in indices {
+            let Some(update) = outcomes[idx].as_ref().and_then(|o| o.doc_output_update.as_ref()) else {
+                continue;
+            };
+            let actual_refs: Vec<&str> = update.actual_lines.iter().map(String::as_str).collect();
+            if let Some(edit) = doc_output_edit(&text, update.start_line, update.unordered, &actual_refs) {
+                edits.push(edit);
+                edit_indices.push((idx, update.start_line));
+            }
         }
-        let body = trimmed.trim_start_matches("///").trim_start_matches("//!").trim();
-        if body.starts_with("```") {
-            break;
+        if edits.is_empty() {
+            continue;
         }
-        end_idx += 1;
+        let (rebuilt, conflicts) = carrot_diag::edit::apply_edits(&text, &edits);
+        if !conflicts.is_empty() || std::fs::write(&path, rebuilt).is_err() {
+            continue;
+        }
+        for (idx, start_line) in edit_indices {
+            if let Some(outcome) = outcomes[idx].as_mut() {
+                outcome.passed = true;
+                outcome.note = None;
+                outcome.stderr.clear();
+                outcome.doc_output_update = None;
+            }
+            updated_locations.push(format!("{path}:{start_line}"));
+        }
     }
-    let mut rebuilt: Vec<String> = Vec::with_capacity(lines.len() + actual_lines.len());
-    for line in &lines[..=h_idx] {
-        rebuilt.push((*line).to_string());
+    updated_locations
+}
+
+/// Computes the byte-range edit replacing the `// Output:` or `// Unordered output:` comment block of the
+/// doc example whose opening fence is at 1-based line `start_line` (#1235).
+fn doc_output_edit(
+    text: &str,
+    start_line: u32,
+    unordered: bool,
+    actual_lines: &[&str],
+) -> Option<carrot_diag::edit::TextEdit> {
+    struct LineSpan<'a> {
+        start: usize,
+        end_no_eol: usize,
+        raw: &'a str,
+        eol: &'a str,
     }
-    for out_line in actual_lines {
-        if out_line.is_empty() {
-            rebuilt.push(format!("{prefix}//"));
+    let mut lines = Vec::new();
+    let mut pos = 0usize;
+    for chunk in text.split_inclusive('\n') {
+        let (raw, eol) = if let Some(s) = chunk.strip_suffix("\r\n") {
+            (s, "\r\n")
+        } else if let Some(s) = chunk.strip_suffix('\n') {
+            (s, "\n")
         } else {
-            rebuilt.push(format!("{prefix}// {out_line}"));
+            (chunk, "")
+        };
+        lines.push(LineSpan { start: pos, end_no_eol: pos + raw.len(), raw, eol });
+        pos += chunk.len();
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    let start_idx = (start_line as usize).checked_sub(1)?;
+    if start_idx >= lines.len() {
+        return None;
+    }
+    fn doc_body(line: &str) -> Option<&str> {
+        let trimmed = line.trim_start();
+        let after_marker = trimmed.strip_prefix("///").or_else(|| trimmed.strip_prefix("//!"))?;
+        Some(after_marker.strip_prefix(' ').unwrap_or(after_marker))
+    }
+    let fence_body = doc_body(lines[start_idx].raw)?;
+    let fence_trimmed = fence_body.trim_start();
+    let fence_char = fence_trimmed.bytes().next().filter(|&b| b == b'`' || b == b'~')?;
+    let fence_len = fence_trimmed.bytes().take_while(|&b| b == fence_char).count();
+    if fence_len < 3 {
+        return None;
+    }
+    // Scan forward through consecutive doc-comment lines to the matching closing fence.
+    let mut close_idx = start_idx + 1;
+    while close_idx < lines.len() {
+        let Some(body) = doc_body(lines[close_idx].raw) else {
+            break;
+        };
+        let t = body.trim_start();
+        let run = t.bytes().take_while(|&b| b == fence_char).count();
+        if run >= fence_len && t[run..].trim().is_empty() {
+            break;
+        }
+        close_idx += 1;
+    }
+    // Trim trailing blank lines inside the block, then walk backwards over `//` comment lines to find the marker.
+    let mut trail_end = close_idx;
+    while trail_end > start_idx + 1 {
+        let Some(body) = doc_body(lines[trail_end - 1].raw) else {
+            break;
+        };
+        if body.trim().is_empty() {
+            trail_end -= 1;
+        } else {
+            break;
         }
     }
-    for line in &lines[end_idx..] {
-        rebuilt.push((*line).to_string());
+    let label = if unordered { "Unordered output:" } else { "Output:" };
+    let mut h_idx = None;
+    let mut idx = trail_end;
+    while idx > start_idx + 1 {
+        idx -= 1;
+        let Some(body) = doc_body(lines[idx].raw) else {
+            break;
+        };
+        let trimmed = body.trim_start();
+        if let Some(rest) = trimmed.strip_prefix("//") {
+            if rest.trim_start().starts_with(label) {
+                h_idx = Some(idx);
+                break;
+            }
+            continue;
+        }
+        break;
     }
-    let mut out = rebuilt.join(eol);
-    if text.ends_with('\n') {
-        out.push_str(eol);
-    }
-    std::fs::write(path, out).is_ok()
+    let h_idx = h_idx?;
+    let raw_header = lines[h_idx].raw;
+    let (prefix, body) = if let Some(pos) = raw_header.find("///") {
+        let after = &raw_header[pos + 3..];
+        let body = after.strip_prefix(' ').unwrap_or(after);
+        (format!("{}/// ", &raw_header[..pos]), body)
+    } else {
+        let pos = raw_header.find("//!")?;
+        let after = &raw_header[pos + 3..];
+        let body = after.strip_prefix(' ').unwrap_or(after);
+        (format!("{}//! ", &raw_header[..pos]), body)
+    };
+    let inner_indent_len = body.len() - body.trim_start().len();
+    let inner_indent = &body[..inner_indent_len];
+    let after_label = body.trim_start().strip_prefix("//")?.trim_start().strip_prefix(label)?;
+    let had_inline = !after_label.trim().is_empty();
+    let single_line = trail_end == h_idx + 1;
+    let eol = if !lines[h_idx].eol.is_empty() {
+        lines[h_idx].eol
+    } else if text.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let marker = format!("// {label}");
+    let replacement = if actual_lines.is_empty() {
+        format!("{prefix}{inner_indent}{marker}")
+    } else if had_inline && single_line && actual_lines.len() == 1 {
+        format!("{prefix}{inner_indent}{marker} {}", actual_lines[0])
+    } else {
+        let mut rebuilt = Vec::with_capacity(1 + actual_lines.len());
+        rebuilt.push(format!("{prefix}{inner_indent}{marker}"));
+        for out_line in actual_lines {
+            if out_line.is_empty() {
+                rebuilt.push(format!("{prefix}{inner_indent}//"));
+            } else {
+                rebuilt.push(format!("{prefix}{inner_indent}// {out_line}"));
+            }
+        }
+        rebuilt.join(eol)
+    };
+    Some((lines[h_idx].start as u32, lines[trail_end - 1].end_no_eol as u32, replacement))
 }
 
 /// Runs a `#[before_all]` or `#[after_all]` hook in its own process via negative dispatcher index `-(idx + 1)` (#1231).
@@ -2115,20 +2264,147 @@ mod tests {
     fn a_doc_test_passes_on_a_clean_exit_and_panics_only_when_asked() {
         // A doc test is an ordinary program: exit 0 is the only success, and a returned error is a failure.
         let mut err = Vec::new();
-        assert!(doc_verdict(Ending::Success, &attrs(), b"", &mut err, false, "", 0).is_ok());
-        assert_eq!(doc_verdict(Ending::ReturnedError, &attrs(), b"", &mut err, false, "", 0), Err(String::new()));
-        assert_eq!(doc_verdict(Ending::Abnormal, &attrs(), b"", &mut err, false, "", 0), Err(String::new()));
+        assert_eq!(doc_verdict(Ending::Success, &attrs(), b"", &mut err, false, "", 0), (Ok(()), None));
+        assert_eq!(
+            doc_verdict(Ending::ReturnedError, &attrs(), b"", &mut err, false, "", 0),
+            (Err(String::new()), None)
+        );
+        assert_eq!(doc_verdict(Ending::Abnormal, &attrs(), b"", &mut err, false, "", 0), (Err(String::new()), None));
         // `should_panic` needs the abort; the exit status a dispatcher would give means nothing here.
         let mut panics = attrs();
         panics.should_panic = true;
-        assert!(doc_verdict(Ending::Abnormal, &panics, b"", &mut err, false, "", 0).is_ok());
+        assert_eq!(doc_verdict(Ending::Abnormal, &panics, b"", &mut err, false, "", 0), (Ok(()), None));
         assert_eq!(
             doc_verdict(Ending::Success, &panics, b"", &mut err, false, "", 0),
-            Err("expected the example to panic, but it passed".to_string())
+            (Err("expected the example to panic, but it passed".to_string()), None)
         );
         assert_eq!(
             doc_verdict(Ending::ReturnedError, &panics, b"", &mut err, false, "", 0),
-            Err("expected a panic abort, but the example exited with status 1".to_string())
+            (Err("expected a panic abort, but the example exited with status 1".to_string()), None)
+        );
+    }
+
+    #[test]
+    fn doc_test_output_checks_whitespace_unordered_and_emits_unified_diff() {
+        // Exact match ignoring trailing whitespace and trailing blank lines.
+        let mut out_attrs = attrs();
+        out_attrs.expected_output = Some(("hello\nworld".to_string(), false));
+        let mut err = Vec::new();
+        assert_eq!(
+            doc_verdict(Ending::Success, &out_attrs, b"hello   \r\nworld\t\n\n", &mut err, false, "doc.ct", 2),
+            (Ok(()), None)
+        );
+        assert!(err.is_empty());
+
+        // Unordered multiset comparison.
+        let mut unordered = attrs();
+        unordered.expected_output = Some(("a\nb".to_string(), true));
+        assert_eq!(doc_verdict(Ending::Success, &unordered, b"b\na\n", &mut err, false, "doc.ct", 2), (Ok(()), None));
+
+        // Mismatch emits a unified line diff.
+        let (res, pending) = doc_verdict(Ending::Success, &out_attrs, b"hello\nearth\n", &mut err, false, "doc.ct", 2);
+        assert_eq!(res, Err("doc test output did not match".to_string()));
+        assert!(pending.is_none());
+        let diff = String::from_utf8_lossy(&err);
+        assert!(diff.contains("--- a/output\n+++ b/output\n"), "unexpected diff:\n{diff}");
+        assert!(diff.contains(" hello\n-world\n+earth\n"), "unexpected diff:\n{diff}");
+
+        // With `--update-golden`, returns a pending update without mutating disk in the worker.
+        let mut err2 = Vec::new();
+        let (res, pending) = doc_verdict(Ending::Success, &out_attrs, b"hello\nfresh\n", &mut err2, true, "doc.ct", 2);
+        assert_eq!(res, Err("doc test output did not match".to_string()));
+        assert_eq!(
+            pending,
+            Some(DocOutputUpdate {
+                file: "doc.ct".to_string(),
+                start_line: 2,
+                unordered: false,
+                actual_lines: vec!["hello".to_string(), "fresh".to_string()],
+            })
+        );
+    }
+
+    #[test]
+    fn doc_output_edit_handles_inline_multiline_tilde_and_crlf() {
+        // Inline single-line comment stays single-line when actual output is one line.
+        let inline_src = "/// Example.\n/// ```\n/// println(42)\n/// // Output: 41\n/// ```\nfn f() {}\n";
+        let edit = doc_output_edit(inline_src, 2, false, &["42"]).expect("inline edit");
+        let (updated, conflicts) = carrot_diag::edit::apply_edits(inline_src, &[edit]);
+        assert!(conflicts.is_empty());
+        assert_eq!(updated, "/// Example.\n/// ```\n/// println(42)\n/// // Output: 42\n/// ```\nfn f() {}\n");
+
+        // Inline comment expands when actual output is multi-line.
+        let edit = doc_output_edit(inline_src, 2, false, &["a", "b"]).expect("inline expand");
+        let (updated, conflicts) = carrot_diag::edit::apply_edits(inline_src, &[edit]);
+        assert!(conflicts.is_empty());
+        assert_eq!(
+            updated,
+            "/// Example.\n/// ```\n/// println(42)\n/// // Output:\n/// // a\n/// // b\n/// ```\nfn f() {}\n"
+        );
+
+        // Tilde fence, earlier `// Output:` literal inside code, and CRLF line endings.
+        let tilde_src = "/// ~~~\r\n/// println(\"// Output:\")\r\n/// // Output:\r\n/// // old\r\n/// ~~~\r\n";
+        let edit = doc_output_edit(tilde_src, 1, false, &["// Output:"]).expect("tilde edit");
+        let (updated, conflicts) = carrot_diag::edit::apply_edits(tilde_src, &[edit]);
+        assert!(conflicts.is_empty());
+        assert_eq!(
+            updated,
+            "/// ~~~\r\n/// println(\"// Output:\")\r\n/// // Output:\r\n/// // // Output:\r\n/// ~~~\r\n"
+        );
+
+        // Indented doc comment with unordered output and a blank line in the middle.
+        let indented = "    /// ```\n    /// f()\n    /// // Unordered output:\n    /// // x\n    /// ```\n";
+        let edit = doc_output_edit(indented, 1, true, &["a", "", "b"]).expect("indented edit");
+        let (updated, conflicts) = carrot_diag::edit::apply_edits(indented, &[edit]);
+        assert!(conflicts.is_empty());
+        assert_eq!(
+            updated,
+            "    /// ```\n    /// f()\n    /// // Unordered output:\n    /// // a\n    /// //\n    /// // b\n    /// ```\n"
+        );
+    }
+
+    #[test]
+    fn settle_doc_outputs_applies_multiple_edits_in_one_file() {
+        let dir = TempDir::new().expect("temp dir");
+        let file = dir.path.join("sample.ct");
+        let original = "/// ```\n/// println(1)\n/// // Output: 0\n/// ```\nfn a() {}\n\n/// ```\n/// println(\"x\")\n/// println(\"y\")\n/// // Output:\n/// // old\n/// ```\nfn b() {}\n";
+        std::fs::write(&file, original).expect("write");
+        let file_str = file.to_string_lossy().into_owned();
+        let mut outcomes = vec![
+            Some(Outcome {
+                passed: false,
+                note: Some("doc test output did not match".to_string()),
+                stderr: b"diff".to_vec(),
+                doc_output_update: Some(Box::new(DocOutputUpdate {
+                    file: file_str.clone(),
+                    start_line: 1,
+                    unordered: false,
+                    actual_lines: vec!["1".to_string()],
+                })),
+                ..Outcome::default()
+            }),
+            Some(Outcome {
+                passed: false,
+                note: Some("doc test output did not match".to_string()),
+                stderr: b"diff".to_vec(),
+                doc_output_update: Some(Box::new(DocOutputUpdate {
+                    file: file_str.clone(),
+                    start_line: 7,
+                    unordered: false,
+                    actual_lines: vec!["x".to_string(), "y".to_string()],
+                })),
+                ..Outcome::default()
+            }),
+        ];
+        let updated = settle_doc_outputs(&mut outcomes);
+        assert_eq!(updated.len(), 2);
+        assert!(
+            outcomes.iter().all(|o| o.as_ref().is_some_and(|x| x.passed && x.note.is_none() && x.stderr.is_empty()))
+        );
+        let on_disk = std::fs::read_to_string(&file).expect("read");
+        assert_eq!(
+            on_disk,
+            "/// ```\n/// println(1)\n/// // Output: 1\n/// ```\nfn a() {}\n\n/// ```\n/// println(\"x\")\n/// println(\"y\")\n/// // Output:\n/// // x\n/// // y\n/// ```\nfn b() {}\n"
         );
     }
 
