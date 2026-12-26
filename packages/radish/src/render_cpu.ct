@@ -387,11 +387,50 @@ priv fn rgb565(r: u8, g: u8, b: u8): u16 {
     ((r as u16 >> 3) << 11) | ((g as u16 >> 2) << 5) | (b as u16 >> 3)
 }
 
+/// Peak live scratch storage for `paint_rgb565_rows` compared against a
+/// full-frame RGBA8 software framebuffer for the same dimensions.
+///
+/// ```
+/// # use radish.rgb565_memory_comparison
+/// let report = rgb565_memory_comparison(320, 240, 320)
+/// assert_eq(report.scanline_bytes, 1920)
+/// assert_eq(report.full_frame_bytes, 307200)
+/// assert(report.scanline_bytes * 100 < report.full_frame_bytes)
+/// ```
+struct Rgb565MemoryComparison : Copy, Clone, Eq, Debug {
+    /// Peak bytes allocated by `paint_rgb565_rows`: `4 * frame_width + 2 * dirty_width`.
+    scanline_bytes: usize,
+    /// Bytes required by a full-frame RGBA8 software surface: `4 * frame_width * frame_height`.
+    full_frame_bytes: usize,
+}
+
+/// Compute the peak scratch memory of `paint_rgb565_rows` versus full-frame
+/// RGBA8 software rendering for a given frame and dirty-rectangle width.
+fn rgb565_memory_comparison(frame_width: i32, frame_height: i32, dirty_width: i32): Rgb565MemoryComparison {
+    let fw = frame_width.max(0) as usize
+    let fh = frame_height.max(0) as usize
+    let dw = dirty_width.max(0).min(frame_width.max(0)) as usize
+    Rgb565MemoryComparison {
+        scanline_bytes: fw * 4 + dw * 2,
+        full_frame_bytes: fw * fh * 4,
+    }
+}
+
 /// Replay an opaque scene into a dirty-rectangle scanline sink without allocating
 /// a full framebuffer. The sink receives (physical x, physical y, RGB565 words)
 /// in row order. It must copy or consume each slice before the call returns.
 /// The packed u16 words are native values; byte order belongs to the adapter.
 /// Returns false for an invalid frame or transparent background.
+///
+/// ```
+/// # use radish.{DisplayList, Scissor, paint_rgb565_rows}
+/// let mut scene = DisplayList.new(16, 8, 0xff0000ff)
+/// let mut count: usize = 0
+/// assert(paint_rgb565_rows(&scene, Scissor.new(0, 0, 4, 2), |_x, _y, row| {
+///     count += row.len()
+/// }))
+/// assert_eq(count, 8)
+/// ```
 fn paint_rgb565_rows<F: FnMut(i32, i32, [u16])>(frame: &DisplayList, dirty: Scissor, sink: F): bool {
     if !frame.valid_size() {
         return false
@@ -703,4 +742,36 @@ test "RGB565 dirty scanlines match software composition" {
     assert_eq(rows, 12)?
     assert(correct)?
     assert(!paint_rgb565_rows(&DisplayList.new(1, 1, 0), dirty, |_, _, _| {}))?
+}
+
+test "RGB565 color packing, edge clipping, and peak memory vs full-frame software" {
+    let mut palette = DisplayList.new(5, 1, 0x000000ff)
+    palette.rect(0.0, 0.0, 1.0, 1.0, 0.0, 0xff0000ff)
+    palette.rect(1.0, 0.0, 1.0, 1.0, 0.0, 0x00ff00ff)
+    palette.rect(2.0, 0.0, 1.0, 1.0, 0.0, 0x0000ffff)
+    palette.rect(3.0, 0.0, 1.0, 1.0, 0.0, 0xffffffff)
+    palette.rect(4.0, 0.0, 1.0, 1.0, 0.0, 0x000000ff)
+    let mut captured = List<u16>.new()
+    assert(paint_rgb565_rows(&palette, Scissor.new(-4, -2, 20, 4), |x, y, words| {
+            assert_eq((x, y), (0, 0))
+            for word in words {
+                captured.push(word)
+            }
+        }))?
+    assert_eq(captured.len(), 5)?
+    assert_eq(captured[0], 0xf800)?
+    assert_eq(captured[1], 0x07e0)?
+    assert_eq(captured[2], 0x001f)?
+    assert_eq(captured[3], 0xffff)?
+    assert_eq(captured[4], 0x0000)?
+
+    let mut empty_calls: usize = 0
+    assert(paint_rgb565_rows(&palette, Scissor.new(10, 10, 20, 20), |_, _, _| { empty_calls += 1 }))?
+    assert_eq(empty_calls, 0)?
+    assert(!paint_rgb565_rows(&DisplayList.new(0, 0, 0xffffffff), Scissor.new(0, 0, 1, 1), |_, _, _| {}))?
+
+    let report = rgb565_memory_comparison(320, 240, 80)
+    assert_eq(report.scanline_bytes, 320 * 4 + 80 * 2)?
+    assert_eq(report.full_frame_bytes, 320 * 240 * 4)?
+    assert(report.scanline_bytes * 200 < report.full_frame_bytes)?
 }

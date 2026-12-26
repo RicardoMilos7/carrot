@@ -8,12 +8,14 @@ priv use app.{App, Program, WindowRequest}
 priv use assets.Assets
 priv use editor_menu.EditorMenuClipboard
 priv use events.{Input, Key, Modifiers}
+priv use layout_spacing.ViewportInsets
 priv use platform_access.{Accessibility, Role, accessibility}
 priv use render.{CaptureError, Renderer}
 priv use render_cpu.RendererStats
 priv use render_fonts.TextFace
 priv use render_list.DisplayList
 priv use render_style.Theme
+priv use scoped_actions.ScopedAction
 priv use startup_font.AppFont
 priv use tree as host_tree
 priv use tree.Rect
@@ -748,6 +750,34 @@ where
         self.program.tree.set_scale(scale)
         let _ = self.program.frame()
     }
+
+    /// Return the current logical safe-area and obscured (keyboard/IME) insets.
+    fn viewport_insets(&self): ViewportInsets {
+        self.program.tree.viewport_insets()
+    }
+
+    /// Update logical safe-area and obscured insets separately from window size
+    /// and display scale, then commit a frame so layout and focus reveal settle.
+    ///
+    /// ```
+    /// # use radish.{App, Driver, Element, Insets, ViewportInsets, text}
+    /// # struct Blank {}
+    /// # Blank : App<i32> { fn view(&self): Element<i32> { text<i32>("OK") } }
+    /// let mut driver = Driver<Blank, i32>.new(Blank {}, 360.0, 640.0)
+    /// driver.set_viewport_insets(ViewportInsets.zero().with_safe_area(Insets.new(44.0, 0.0, 34.0, 0.0)))
+    /// assert_eq(driver.viewport_insets().safe_area.top, 44.0)
+    /// ```
+    fn set_viewport_insets(&mut self, insets: ViewportInsets) {
+        self.program.tree.set_viewport_insets(insets)
+        let _ = self.program.frame()
+    }
+
+    /// Resolve an app-owned typed action from the currently focused widget up
+    /// through its enclosing panes and root (or app scope `0` when no modal is
+    /// active).
+    fn resolve_action<T>(&self, lookup: Fn(usize): ScopedAction<T>): ScopedAction<T> {
+        self.program.tree.resolve_action(lookup)
+    }
 }
 
 // Setup shared with startup options. The caller owns the first frame; this
@@ -849,4 +879,66 @@ test "host GPU rejects a foreign target and can re-present the same model" {
     assert_eq(driver.paint_host_gpu(&mut alternate, &foreign)?.submissions, 0)?
     assert(driver.paint_host_gpu(&mut device, &target)?.submissions > 0)?
     assert_eq(driver.program.model.count, 1)?
+}
+
+#[
+    pass_env("DISPLAY"),
+    pass_env("WAYLAND_DISPLAY"),
+    pass_env("XDG_RUNTIME_DIR"),
+    pass_env("XAUTHORITY"),
+    pass_env("DBUS_SESSION_BUS_ADDRESS"),
+]
+test "host GPU counter routes local-coordinate input across resize and recovers from device loss" {
+    let mut device = match Device.open() {
+        Result.Ok(value) => value,
+        Result.Err(_) => {
+            skip("No GPU adapter")
+            return Result.Ok(())
+        }
+    }
+    let mut driver = Driver<HostCounter, i32>.new(HostCounter { count: 0 }, 120.0, 60.0)
+    let target = device.render_target(120, 60)?
+    let first = driver.paint_host_gpu_frame(&mut device, &target)?
+    assert(first.repainted && first.stats.submissions > 0)?
+    let idle = driver.paint_host_gpu_frame(&mut device, &target)?
+    assert(!idle.repainted && idle.stats.submissions == 0)?
+
+    // Route pointer input in local logical coordinates at 1x scale.
+    let idx = driver.program.tree.find_key("increment").unwrap()
+    let rect = driver.program.tree.nodes[idx].bounds
+    let cx = rect.x + rect.width * 0.5
+    let cy = rect.y + rect.height * 0.5
+    let _ = driver.input(Input.Down(cx, cy))
+    let _ = driver.input(Input.Up(cx, cy))
+    assert_eq(driver.program.model.count, 1)?
+    let after_click = driver.paint_host_gpu_frame(&mut device, &target)?
+    assert(after_click.repainted && after_click.stats.submissions > 0)?
+
+    // Resize and change scale to 2x; route local logical coordinates again.
+    driver.resize(90.0, 48.0, 2.0)
+    assert_eq(driver.host_extent(), Option.Some((180, 96)))?
+    let scaled_target = device.render_target(180, 96)?
+    let resized = driver.paint_host_gpu_frame(&mut device, &scaled_target)?
+    assert(resized.repainted && resized.width == 180 && resized.height == 96)?
+    let idx2 = driver.program.tree.find_key("increment").unwrap()
+    let rect2 = driver.program.tree.nodes[idx2].bounds
+    let cx2 = rect2.x + rect2.width * 0.5
+    let cy2 = rect2.y + rect2.height * 0.5
+    let _ = driver.input(Input.Down(cx2, cy2))
+    let _ = driver.input(Input.Up(cx2, cy2))
+    assert_eq(driver.program.model.count, 2)?
+    assert(driver.paint_host_gpu_frame(&mut device, &scaled_target)?.repainted)?
+
+    // Simulate device loss: release GPU caches, drop old device/textures, and
+    // re-present the preserved model onto a newly opened device and texture.
+    driver.release_host_gpu()
+    drop(scaled_target)
+    drop(target)
+    drop(device)
+    let mut recovered_device = Device.open()?
+    let recovered_target = recovered_device.render_target(180, 96)?
+    let recovered = driver.paint_host_gpu_frame(&mut recovered_device, &recovered_target)?
+    assert(recovered.repainted && recovered.stats.submissions > 0)?
+    assert_eq(driver.program.model.count, 2)?
+    assert(!driver.paint_host_gpu_frame(&mut recovered_device, &recovered_target)?.repainted)?
 }

@@ -1,0 +1,103 @@
+//! Opt-in Win32 `ChildViewHost` adapter for embedding an externally owned
+//! Win32 child `HWND` (such as a native `EDIT` control) inside a Radish layout.
+//! Detach restores the previous parent handle and never destroys the child.
+
+priv use std.target.{Os, os}
+
+priv use native_child_view.{ChildViewError, ChildViewHost, ChildViewPlacement}
+
+c {
+    priv fn SetParent(child: usize, parent: usize): usize
+    priv fn GetParent(child: usize): usize
+    priv fn MoveWindow(hwnd: usize, x: i32, y: i32, w: i32, h: i32, repaint: i32): i32
+    priv fn ShowWindow(hwnd: usize, cmd: i32): i32
+    priv fn SetFocus(hwnd: usize): usize
+    priv fn IsWindow(hwnd: usize): i32
+}
+
+priv const SW_HIDE: i32 = 0
+priv const SW_SHOWNOACTIVATE: i32 = 4
+
+/// Optional Win32 adapter that reparents and positions an externally owned
+/// child `HWND` inside a parent `HWND`. Does not touch Radish's default backend
+/// or renderer.
+struct Win32ChildViewHost {
+    priv parent_hwnd: usize,
+    priv previous_parent: usize,
+}
+
+Win32ChildViewHost {
+    /// Construct a host targeting an existing parent Win32 `HWND`.
+    fn new(parent_hwnd: usize): Result<Win32ChildViewHost, ChildViewError> {
+        if os != Os.Windows {
+            return Result.Err(ChildViewError.Unsupported)
+        }
+        if parent_hwnd == 0 || unsafe { IsWindow(parent_hwnd) } == 0 {
+            return Result.Err(ChildViewError.InvalidToken)
+        }
+        Result.Ok(Win32ChildViewHost { parent_hwnd, previous_parent: 0 })
+    }
+}
+
+Win32ChildViewHost : ChildViewHost {
+    fn attach_child(&mut self, token: u64): Result<(), ChildViewError> {
+        if os != Os.Windows {
+            return Result.Err(ChildViewError.Unsupported)
+        }
+        let child = token as usize
+        if child == 0 || unsafe { IsWindow(child) } == 0 {
+            return Result.Err(ChildViewError.InvalidToken)
+        }
+        self.previous_parent = unsafe { GetParent(child) }
+        let _ = unsafe { SetParent(child, self.parent_hwnd) }
+        Result.Ok(())
+    }
+
+    fn place_child(&mut self, token: u64, placement: ChildViewPlacement): Result<(), ChildViewError> {
+        if os != Os.Windows {
+            return Result.Err(ChildViewError.Unsupported)
+        }
+        let child = token as usize
+        if child == 0 || unsafe { IsWindow(child) } == 0 {
+            return Result.Err(ChildViewError.Detached)
+        }
+        if placement.clip.width <= 0.0 || placement.clip.height <= 0.0 {
+            let _ = unsafe { ShowWindow(child, SW_HIDE) }
+            return Result.Ok(())
+        }
+        let x = (placement.clip.x * placement.scale).round() as i32
+        let y = (placement.clip.y * placement.scale).round() as i32
+        let w = (placement.clip.width * placement.scale).round().max(1.0) as i32
+        let h = (placement.clip.height * placement.scale).round().max(1.0) as i32
+        let _ = unsafe { MoveWindow(child, x, y, w, h, 1) }
+        let _ = unsafe { ShowWindow(child, SW_SHOWNOACTIVATE) }
+        Result.Ok(())
+    }
+
+    fn focus_child(&mut self, token: u64, focused: bool): Result<(), ChildViewError> {
+        if os != Os.Windows {
+            return Result.Err(ChildViewError.Unsupported)
+        }
+        let child = token as usize
+        if child == 0 || unsafe { IsWindow(child) } == 0 {
+            return Result.Err(ChildViewError.Detached)
+        }
+        if focused {
+            let _ = unsafe { SetFocus(child) }
+        } else {
+            let _ = unsafe { SetFocus(self.parent_hwnd) }
+        }
+        Result.Ok(())
+    }
+
+    fn detach_child(&mut self, token: u64) {
+        if os != Os.Windows {
+            return
+        }
+        let child = token as usize
+        if child != 0 && unsafe { IsWindow(child) } != 0 {
+            let _ = unsafe { ShowWindow(child, SW_HIDE) }
+            let _ = unsafe { SetParent(child, self.previous_parent) }
+        }
+    }
+}

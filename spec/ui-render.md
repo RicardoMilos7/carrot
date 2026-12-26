@@ -35,6 +35,14 @@ interior can grow without increasing the texture size. The mask caps blur at
 32 masks or 4 MiB of mask pixels. Shadows do not read back the destination.
 The high-contrast palette disables automatic elevation.
 
+`DisplayList.backdrop_blur` blurs already-recorded scene content behind a
+clipped rectangle and applies an optional tint. The effect clips to the active
+scissor before padding by `ceil(radius * scale).clamp(0, 32)` physical pixels,
+and caps the temporary padded image at 262,144 pixels (512×512). Non-opaque
+scenes, oversized regions, and `reduced_transparency = true` draw the caller's
+opaque fallback color with zero image allocations. Both software and GPU
+painters sample the same preblurred texture.
+
 **RD4. Text.** The `fonts` package shapes complete lines into positioned runs.
 The recorder retains fractional shaping advances and layout coordinates; it does
 not infer a character count from a glyph index. `TextPositioning.Snap` is the horizontal

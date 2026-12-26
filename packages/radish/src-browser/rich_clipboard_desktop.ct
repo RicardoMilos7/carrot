@@ -1,0 +1,25 @@
+//! Browser builds expose the desktop rich clipboard type without native Win32 bindings.
+
+priv use rich_clipboard.{RichClipboard, RichClipboardAdapter, RichClipboardError}
+
+struct DesktopRichClipboard {}
+
+DesktopRichClipboard {
+    fn new(): DesktopRichClipboard {
+        DesktopRichClipboard {}
+    }
+}
+
+DesktopRichClipboard : RichClipboardAdapter {
+    fn supports_html(&self): bool {
+        false
+    }
+
+    fn write_rich(&mut self, _clip: &RichClipboard): Result<(), RichClipboardError> {
+        Result.Err(RichClipboardError.Unsupported)
+    }
+
+    fn read_rich(&self): Result<Option<RichClipboard>, RichClipboardError> {
+        Result.Err(RichClipboardError.Unsupported)
+    }
+}

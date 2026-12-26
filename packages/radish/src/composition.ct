@@ -178,6 +178,7 @@ priv fn map_extra<M, N>(extra: Option<Heap<ElementExtra<M>>>, route: &Shared<Fn(
             ratio: item.ratio,
             sticky: item.sticky,
             spatial: item.spatial,
+            viewport_fit: item.viewport_fit,
             neighbors: item.neighbors,
             thresholds: item.thresholds,
             branches,

@@ -21,5 +21,10 @@ and duplicate notifications from the old connection have no effect.
 Give each transport a separate ledger; tickets belong only to the ledger
 that issued them.
 
-No transport or bundled thumbnail helper ships with this checkpoint. The
-included tests inject worker loss and restart at the lifecycle boundary.
+`radish.LocalWorker` builds an optional nonblocking line-framed subprocess
+transport (`<generation>:<request>:<payload>\n`) on top of
+`WorkerRequests<String>` using `subprocess.Command` pipes. Call `start()` to
+spawn or explicitly reconnect after a disconnect, `submit(...)` to send a job,
+and `poll(now_ms)` from the Radish update loop to drain replies, detect worker
+exits, and expire overdue tickets without blocking the UI thread. Browser
+builds stub `LocalWorker` as `WorkerTransportError.Unsupported`.

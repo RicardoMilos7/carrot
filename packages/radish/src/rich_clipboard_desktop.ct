@@ -1,0 +1,237 @@
+//! Opt-in desktop rich clipboard adapter. On Windows this writes and reads
+//! `CF_UNICODETEXT` alongside `HTML Format` (`CF_HTML`) with 256 KiB bounds and
+//! inert HTML sanitization. Other operating systems report `supports_html() == false`
+//! without blocking input.
+
+priv use std.cstring.CString
+priv use std.target.{Os, os}
+
+priv use rich_clipboard.{RichClipboard, RichClipboardAdapter, RichClipboardError, decode_cf_html, encode_cf_html}
+
+c {
+    priv fn OpenClipboard(hwnd: usize): i32
+    priv fn CloseClipboard(): i32
+    priv fn EmptyClipboard(): i32
+    priv fn RegisterClipboardFormatA(name: CPtr<CChar>): u32
+    priv fn SetClipboardData(format: u32, handle: usize): usize
+    priv fn GetClipboardData(format: u32): usize
+    priv fn GlobalAlloc(flags: u32, bytes: usize): usize
+    priv fn GlobalLock(handle: usize): CPtr<u8>
+    priv fn GlobalUnlock(handle: usize): i32
+    priv fn GlobalFree(handle: usize): usize
+    priv fn GlobalSize(handle: usize): usize
+}
+
+priv const CF_UNICODETEXT: u32 = 13
+priv const GMEM_MOVEABLE: u32 = 2
+priv const MAX_READ_BYTES: usize = 256 * 1024 + 4096
+
+priv fn encode_utf16_z(text: str): List<u16> {
+    let mut out = List<u16>.new()
+    for ch in text.chars() {
+        let cp = ch as u32
+        if cp <= 0xffff {
+            out.push(cp as u16)
+        } else {
+            let code = cp - 0x10000
+            out.push((0xd800 + (code >> 10)) as u16)
+            out.push((0xdc00 + (code & 0x3ff)) as u16)
+        }
+    }
+    out.push(0)
+    out
+}
+
+priv fn push_utf8(out: &mut List<u8>, cp: u32) {
+    if cp <= 0x7f {
+        out.push(cp as u8)
+    } else if cp <= 0x7ff {
+        out.push((0xc0 | (cp >> 6)) as u8)
+        out.push((0x80 | (cp & 0x3f)) as u8)
+    } else if cp <= 0xffff {
+        out.push((0xe0 | (cp >> 12)) as u8)
+        out.push((0x80 | ((cp >> 6) & 0x3f)) as u8)
+        out.push((0x80 | (cp & 0x3f)) as u8)
+    } else if cp <= 0x10ffff {
+        out.push((0xf0 | (cp >> 18)) as u8)
+        out.push((0x80 | ((cp >> 12) & 0x3f)) as u8)
+        out.push((0x80 | ((cp >> 6) & 0x3f)) as u8)
+        out.push((0x80 | (cp & 0x3f)) as u8)
+    }
+}
+
+priv fn decode_utf16_units(units: [u16]): String {
+    let mut bytes = List<u8>.with_capacity(units.len() * 2)
+    let mut i: usize = 0
+    while i < units.len() {
+        let u = units[i]
+        if u == 0 {
+            break
+        }
+        if u >= 0xd800 && u <= 0xdbff && i + 1 < units.len() {
+            let low = units[i + 1]
+            if low >= 0xdc00 && low <= 0xdfff {
+                let cp = 0x10000 + (((u as u32 - 0xd800) << 10) | (low as u32 - 0xdc00))
+                push_utf8(&mut bytes, cp)
+                i += 2
+                continue
+            }
+        }
+        push_utf8(&mut bytes, u as u32)
+        i += 1
+    }
+    String.from_utf8(bytes) orelse String.new()
+}
+
+priv fn win_set_bytes(format: u32, bytes: [u8]): bool {
+    if bytes.is_empty() {
+        return false
+    }
+    let handle = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes.len()) }
+    if handle == 0 {
+        return false
+    }
+    let ptr = unsafe { GlobalLock(handle) }
+    if unsafe { ptr.is_null() } {
+        let _ = unsafe { GlobalFree(handle) }
+        return false
+    }
+    for i in 0..bytes.len() {
+        unsafe { *((ptr as usize + i) as CPtr<u8>) = bytes[i] }
+    }
+    let _ = unsafe { GlobalUnlock(handle) }
+    if unsafe { SetClipboardData(format, handle) } == 0 {
+        let _ = unsafe { GlobalFree(handle) }
+        return false
+    }
+    true
+}
+
+priv fn win_get_bytes(format: u32): Option<List<u8>> {
+    let handle = unsafe { GetClipboardData(format) }
+    if handle == 0 {
+        return Option.None
+    }
+    let size = unsafe { GlobalSize(handle) }
+    if size == 0 || size > MAX_READ_BYTES {
+        return Option.None
+    }
+    let ptr = unsafe { GlobalLock(handle) }
+    if unsafe { ptr.is_null() } {
+        return Option.None
+    }
+    let mut out = List<u8>.with_capacity(size)
+    for i in 0..size {
+        out.push(unsafe { *((ptr as usize + i) as CPtr<u8>) })
+    }
+    let _ = unsafe { GlobalUnlock(handle) }
+    Option.Some(out)
+}
+
+/// Opt-in desktop rich clipboard adapter.
+struct DesktopRichClipboard {}
+
+DesktopRichClipboard {
+    fn new(): DesktopRichClipboard {
+        DesktopRichClipboard {}
+    }
+}
+
+DesktopRichClipboard : RichClipboardAdapter {
+    fn supports_html(&self): bool {
+        os == Os.Windows
+    }
+
+    fn write_rich(&mut self, clip: &RichClipboard): Result<(), RichClipboardError> {
+        if os != Os.Windows {
+            return Result.Err(RichClipboardError.Unsupported)
+        }
+        if unsafe { OpenClipboard(0) } == 0 {
+            return Result.Err(RichClipboardError.Unavailable)
+        }
+        let _ = unsafe { EmptyClipboard() }
+        let wide = encode_utf16_z(clip.plain())
+        let mut plain_bytes = List<u8>.with_capacity(wide.len() * 2)
+        for u in wide {
+            plain_bytes.push((u & 0xff) as u8)
+            plain_bytes.push((u >> 8) as u8)
+        }
+        let ok_plain = win_set_bytes(CF_UNICODETEXT, plain_bytes.as_slice())
+        let mut ok_html = true
+        if let Option.Some(html_fragment) = clip.html() {
+            let name = CString.from("HTML Format")
+            let cf_html = unsafe { RegisterClipboardFormatA(name.as_ptr()) }
+            if cf_html != 0 {
+                let framed = encode_cf_html(html_fragment)
+                let mut html_bytes = List<u8>.with_capacity(framed.len() + 1)
+                for b in framed.as_bytes() {
+                    html_bytes.push(b)
+                }
+                html_bytes.push(0)
+                ok_html = win_set_bytes(cf_html, html_bytes.as_slice())
+            }
+        }
+        let _ = unsafe { CloseClipboard() }
+        if ok_plain && ok_html {
+            Result.Ok(())
+        } else {
+            Result.Err(RichClipboardError.Unavailable)
+        }
+    }
+
+    fn read_rich(&self): Result<Option<RichClipboard>, RichClipboardError> {
+        if os != Os.Windows {
+            return Result.Err(RichClipboardError.Unsupported)
+        }
+        if unsafe { OpenClipboard(0) } == 0 {
+            return Result.Err(RichClipboardError.Unavailable)
+        }
+        let plain_raw = win_get_bytes(CF_UNICODETEXT)
+        let name = CString.from("HTML Format")
+        let cf_html = unsafe { RegisterClipboardFormatA(name.as_ptr()) }
+        let html_raw = if cf_html != 0 { win_get_bytes(cf_html) } else { Option.None }
+        let _ = unsafe { CloseClipboard() }
+
+        let plain = match plain_raw {
+            Option.Some(bytes) => {
+                let mut units = List<u16>.with_capacity(bytes.len() / 2)
+                let mut i: usize = 0
+                while i + 1 < bytes.len() {
+                    units.push((bytes[i] as u16) | ((bytes[i + 1] as u16) << 8))
+                    i += 2
+                }
+                decode_utf16_units(units.as_slice())
+            }
+            Option.None => return Result.Ok(Option.None),
+        }
+
+        let html = match html_raw {
+            Option.Some(bytes) => {
+                let mut trimmed = List<u8>.new()
+                for b in bytes {
+                    if b == 0 {
+                        break
+                    }
+                    trimmed.push(b)
+                }
+                match String.from_utf8(trimmed) {
+                    Result.Ok(s) => decode_cf_html(s.as_str()),
+                    Result.Err(_) => Option.None,
+                }
+            }
+            Option.None => Option.None,
+        }
+        let clip = match html {
+            Option.Some(h) => RichClipboard.new(plain.as_str(), Option.Some(h.as_str()))?,
+            Option.None => RichClipboard.new(plain.as_str(), Option.None)?,
+        }
+        Result.Ok(Option.Some(clip))
+    }
+}
+
+test "desktop rich clipboard reports capability cleanly and encodes UTF-16 accurately" {
+    let units = encode_utf16_z("Hi 🥕")
+    assert_eq(decode_utf16_units(units.as_slice()).as_str(), "Hi 🥕")?
+    let desktop = DesktopRichClipboard.new()
+    assert_eq(desktop.supports_html(), os == Os.Windows)?
+}

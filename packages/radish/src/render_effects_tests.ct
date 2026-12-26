@@ -90,3 +90,27 @@ test "backdrop work clips before applying the pixel cap and retains sampling pad
     let mixed = image.get_pixel(100, 104).unwrap()
     assert(mixed.r > 0 && mixed.r < 255 && mixed.b > 0 && mixed.b < 255)?
 }
+
+test "backdrop falls back without image allocation when oversized, transparent, or zero radius" {
+    // Oversized region (> 262,144 padded pixels) uses opaque fallback without allocating an image.
+    let mut big = DisplayList.new(700, 600, 0xff0000ff)
+    big.backdrop_blur(0.0, 0.0, 600.0, 500.0, 4.0, 0x10101040, 0x22334480)
+    assert_eq(big.images.len(), 0)?
+    let mut software = Software.new()
+    software.paint(big)
+    assert_eq(software.image().unwrap().get_pixel(10, 10).unwrap(), Rgba.rgb(0x22, 0x33, 0x44))?
+
+    // Non-opaque scene background uses opaque fallback without allocating an image.
+    let mut clear = DisplayList.new(40, 40, 0x00000000)
+    clear.backdrop_blur(4.0, 4.0, 20.0, 20.0, 2.0, 0x10101040, 0x44556610)
+    assert_eq(clear.images.len(), 0)?
+    software.paint(clear)
+    assert_eq(software.image().unwrap().get_pixel(10, 10).unwrap(), Rgba.rgb(0x44, 0x55, 0x66))?
+
+    // Zero blur radius applies tint only without allocating a backdrop image.
+    let mut sharp = DisplayList.new(32, 32, 0x0000ffff)
+    sharp.backdrop_blur(4.0, 4.0, 16.0, 16.0, 0.0, 0xff0000ff, 0x111111ff)
+    assert_eq(sharp.images.len(), 0)?
+    software.paint(sharp)
+    assert_eq(software.image().unwrap().get_pixel(10, 10).unwrap(), Rgba.rgb(255, 0, 0))?
+}

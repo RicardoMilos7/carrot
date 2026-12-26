@@ -150,6 +150,34 @@ model; killing the process does not. Apps can implement
 to observe background and resume, but should persist important edits when
 they happen instead of relying on a final background notification.
 
+### Safe-area and keyboard insets
+
+`ViewportInsets` keeps logical `safe_area` insets (notches, status bars, home
+indicators) separate from `obscured` insets (software keyboards and IMEs). Mark
+a root `stack` `.edge_to_edge()` so full-bleed artwork never shifts while form
+content opts into `.usable_area()` or `.safe_area()`:
+
+```carrot
+use radish.{Align, Insets, Tree, ViewportInsets, stack, text}
+
+fn main() {
+    let mut tree = Tree<i32>.new(390.0, 844.0)
+    tree.set_viewport_insets(
+        ViewportInsets.zero()
+            .with_safe_area(Insets.new(47.0, 0.0, 34.0, 0.0))
+            .with_keyboard_bottom(300.0),
+    )
+    tree.rebuild(
+        stack([
+            text<i32>("Backdrop").key("art").edge_to_edge(),
+            text<i32>("Form").key("form").usable_area(),
+        ]).edge_to_edge().align_children(Align.Stretch),
+    )
+    assert_eq(tree.nodes[tree.find_key("art").unwrap()].bounds.y, 0.0)
+    assert_eq(tree.nodes[tree.find_key("form").unwrap()].bounds.y, 47.0)
+}
+```
+
 ## Package assets
 
 Set `[assets].paths` in `radish.toml` to copy project-relative files

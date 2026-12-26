@@ -1,0 +1,65 @@
+//! Browser builds expose `LocalWorker` without subprocess bindings.
+
+priv use worker_requests.{WorkerOutcome, WorkerSubmitError, WorkerTicket}
+
+error enum WorkerTransportError : Copy, Clone, Eq, Debug {
+    InvalidConfig "Worker configuration is invalid",
+    SpawnFailed "Failed to start local worker process",
+    WriteFailed "Failed to write request to local worker",
+    AlreadyRunning "Local worker is already connected",
+    Unsupported "Local worker processes are not supported on this host",
+}
+
+struct LocalWorkerConfig : Clone, Debug {
+    program: String,
+    args: List<String>,
+    capacity: usize,
+    max_line_bytes: usize,
+}
+
+LocalWorkerConfig {
+    fn new(program: str, args: [String], capacity: usize = 16): LocalWorkerConfig {
+        let mut list = List<String>.with_capacity(args.len())
+        for arg in args {
+            list.push(arg.clone())
+        }
+        LocalWorkerConfig {
+            program: program.to_string(),
+            args: list,
+            capacity,
+            max_line_bytes: 256 * 1024,
+        }
+    }
+}
+
+struct LocalWorker {}
+
+LocalWorker {
+    fn new(_config: LocalWorkerConfig): Result<LocalWorker, WorkerTransportError> {
+        Result.Err(WorkerTransportError.Unsupported)
+    }
+
+    fn start(&mut self): Result<u64, WorkerTransportError> {
+        Result.Err(WorkerTransportError.Unsupported)
+    }
+
+    fn is_connected(&self): bool {
+        false
+    }
+
+    fn submit(&mut self, _payload: str, _now_ms: u64, _deadline_ms: u64): Result<WorkerTicket, WorkerSubmitError> {
+        Result.Err(WorkerSubmitError.Offline)
+    }
+
+    fn poll(&mut self, _now_ms: u64) {}
+
+    fn cancel(&mut self, _ticket: WorkerTicket): bool {
+        false
+    }
+
+    fn take_outcome(&mut self, _ticket: WorkerTicket): Option<WorkerOutcome<String>> {
+        Option.None
+    }
+
+    fn kill(&mut self) {}
+}

@@ -1,0 +1,163 @@
+//! Explicit, capability-queried platform share action.
+//!
+//! Sharing requires an explicit user trigger, validates text, public HTTP(S)
+//! URLs, and app-owned file handles, and never falls back to the clipboard or
+//! initiates implicit network transfers.
+
+priv use std.fs
+
+priv const SHARE_TEXT_MAX: usize = 65536
+priv const SHARE_URL_MAX: usize = 4096
+
+/// How a share request was triggered. Programmatic calls are rejected so
+/// sharing only happens in response to an explicit user click.
+enum ShareTrigger : Copy, Clone, Eq, Debug {
+    UserClick,
+    Programmatic,
+}
+
+/// Outcome of an explicit share request. Never silently falls back to clipboard.
+enum ShareResult : Copy, Clone, Eq, Debug {
+    Shared,
+    Cancelled,
+    Unsupported,
+    NotActivated,
+    Refused,
+    Invalid,
+}
+
+/// An explicit public file handle passed to a share provider. Temporary
+/// exported files are deleted automatically when dropped (after the share
+/// operation settles).
+struct ShareFile {
+    priv path: String,
+    priv temporary: bool,
+}
+
+ShareFile {
+    /// Reference an existing public file path owned by the application.
+    fn existing(path: str): Result<ShareFile, ShareResult> {
+        if path.is_empty() || path.contains("\0") {
+            return Result.Err(ShareResult.Invalid)
+        }
+        Result.Ok(ShareFile { path: path.to_string(), temporary: false })
+    }
+
+    /// Reference a temporary exported file that should be removed once the
+    /// share operation settles and the handle is dropped.
+    fn temporary(path: str): Result<ShareFile, ShareResult> {
+        if path.is_empty() || path.contains("\0") {
+            return Result.Err(ShareResult.Invalid)
+        }
+        Result.Ok(ShareFile { path: path.to_string(), temporary: true })
+    }
+
+    fn path(&self): str {
+        self.path.as_str()
+    }
+
+    fn is_temporary(&self): bool {
+        self.temporary
+    }
+}
+
+ShareFile : Drop {
+    fn drop(&mut self) {
+        if self.temporary && !self.path.is_empty() {
+            let _ = fs.remove_file(self.path.as_str())
+        }
+    }
+}
+
+/// Authored content handed to an OS or mock share provider.
+enum SharePayload {
+    Text(String),
+    Url(String),
+    File(ShareFile),
+}
+
+priv fn valid_public_url(url: str): bool {
+    if url.is_empty() || url.len() > SHARE_URL_MAX || url.contains("\0") {
+        return false
+    }
+    let rest = if url.starts_with("https://") {
+        url[8..url.len()]
+    } else if url.starts_with("http://") {
+        url[7..url.len()]
+    } else {
+        return false
+    }
+    if rest.is_empty() {
+        return false
+    }
+    let authority = match rest.find('/') {
+        Option.Some(pos) => rest[0..pos],
+        Option.None => rest,
+    }
+    // Reject embedded credentials (user:pass@host) and whitespace.
+    if authority.is_empty() || authority.contains("@") {
+        return false
+    }
+    !url.chars().any(|ch| ch <= ' ')
+}
+
+SharePayload {
+    /// Validate payload bounds and public-URL safety without touching the network.
+    fn validate(&self): Result<(), ShareResult> {
+        match *self {
+            SharePayload.Text(ref_text) => {
+                if ref_text.is_empty() || ref_text.len() > SHARE_TEXT_MAX || ref_text.contains("\0") {
+                    return Result.Err(ShareResult.Invalid)
+                }
+            }
+            SharePayload.Url(ref_url) => {
+                if !valid_public_url(ref_url.as_str()) {
+                    return Result.Err(ShareResult.Invalid)
+                }
+            }
+            SharePayload.File(ref_file) => {
+                if ref_file.path.is_empty() || ref_file.path.contains("\0") {
+                    return Result.Err(ShareResult.Invalid)
+                }
+            }
+        }
+        Result.Ok(())
+    }
+}
+
+/// Capability-queried share provider. Implementations must never fall back to
+/// copying to the clipboard or uploading over the network when unsupported.
+interface ShareProvider {
+    fn can_share(&self, payload: &SharePayload): bool
+    fn share(&mut self, payload: &SharePayload): ShareResult
+}
+
+/// Execute an explicit share action with trigger and payload validation.
+/// Temporary exported files stay alive for the full duration of `provider.share`
+/// and are cleaned up when `payload` is dropped after settlement.
+///
+/// ```
+/// # use radish.{SharePayload, ShareProvider, ShareResult, ShareTrigger, execute_share}
+/// struct NoShare {}
+/// NoShare : ShareProvider {
+///     fn can_share(&self, _payload: &SharePayload): bool { false }
+///     fn share(&mut self, _payload: &SharePayload): ShareResult { ShareResult.Unsupported }
+/// }
+/// let mut provider = NoShare {}
+/// assert_eq(
+///     execute_share(&mut provider, ShareTrigger.UserClick, SharePayload.Text("Hi".to_string())),
+///     ShareResult.Unsupported,
+/// )
+/// ```
+fn execute_share<P: ShareProvider>(provider: &mut P, trigger: ShareTrigger, payload: SharePayload): ShareResult {
+    if trigger != ShareTrigger.UserClick {
+        return ShareResult.NotActivated
+    }
+    if let Result.Err(err) = payload.validate() {
+        return err
+    }
+    if !provider.can_share(&payload) {
+        return ShareResult.Unsupported
+    }
+    provider.share(&payload)
+}

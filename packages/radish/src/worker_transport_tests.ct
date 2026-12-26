@@ -1,0 +1,105 @@
+priv use std.target.{Os, os}
+priv use std.time.{Duration, sleep}
+
+priv use worker_requests.{WorkerOutcome, WorkerSubmitError}
+priv use worker_transport.{LocalWorker, LocalWorkerConfig}
+
+priv fn python_program(): str {
+    if os == Os.Windows {
+        "python"
+    } else {
+        "python3"
+    }
+}
+
+test "local thumbnail worker completes work, fails in-flight jobs on injected exit, and reconnects without duplicating completed work" {
+    let script = r#"import sys
+for line in sys.stdin:
+    parts = line.rstrip('\r\n').split(':', 2)
+    if len(parts) != 3:
+        continue
+    g, r, body = parts
+    if body == 'CRASH':
+        sys.exit(2)
+    if body.startswith('HOLD'):
+        continue
+    print(f'{g}:{r}:thumb:{body}', flush=True)
+"#
+    let args = ["-u".to_string(), "-c".to_string(), script.to_string()].to_list()
+    let cfg = LocalWorkerConfig.new(python_program(), args.as_slice(), 8)
+    let mut worker = LocalWorker.new(cfg)?
+    if worker.start().is_err() {
+        skip("python worker interpreter not available")
+        return Result.Ok(())
+    }
+    assert(worker.is_connected())?
+
+    // Job 1 completes cleanly.
+    let t1 = worker.submit("photo-a.png", 0, 5000).unwrap()
+    let mut now: u64 = 10
+    let mut got_t1 = false
+    for _ in 0..100 {
+        worker.poll(now)
+        if let Option.Some(outcome) = worker.take_outcome(t1) {
+            assert(
+                match outcome {
+                    WorkerOutcome.Reply(reply) => reply.as_str() == "thumb:photo-a.png",
+                    _ => false,
+                },
+            )?
+            got_t1 = true
+            break
+        }
+        sleep(Duration.from_millis(10))
+        now += 10
+    }
+    assert(got_t1)?
+    // Completed work is never duplicated on a second drain.
+    assert(worker.take_outcome(t1).is_none())?
+
+    // Submit an in-flight job, then inject an unexpected worker exit.
+    let t2 = worker.submit("HOLD-photo-b.png", now, now + 5000).unwrap()
+    let _crash = worker.submit("CRASH", now, now + 5000).unwrap()
+    let mut disconnected = false
+    for _ in 0..100 {
+        worker.poll(now)
+        if !worker.is_connected() {
+            disconnected = true
+            break
+        }
+        sleep(Duration.from_millis(10))
+        now += 10
+    }
+    assert(disconnected)?
+    assert(
+        match worker.take_outcome(t2) {
+            Option.Some(WorkerOutcome.Disconnected) => true,
+            _ => false,
+        },
+    )?
+    // Submitting while offline fails predictably without auto-restarting.
+    assert_eq(worker.submit("photo-c.png", now, now + 5000).err(), Option.Some(WorkerSubmitError.Offline))?
+
+    // Explicit app-owned reconnect starts a fresh generation and completes new work.
+    let _gen2 = worker.start()?
+    assert(worker.is_connected())?
+    let t3 = worker.submit("photo-c.png", now, now + 5000).unwrap()
+    let mut got_t3 = false
+    for _ in 0..100 {
+        worker.poll(now)
+        if let Option.Some(outcome) = worker.take_outcome(t3) {
+            assert(
+                match outcome {
+                    WorkerOutcome.Reply(reply) => reply.as_str() == "thumb:photo-c.png",
+                    _ => false,
+                },
+            )?
+            got_t3 = true
+            break
+        }
+        sleep(Duration.from_millis(10))
+        now += 10
+    }
+    assert(got_t3)?
+    worker.kill()
+}

@@ -5,7 +5,7 @@ priv use fonts.{Font, SansWeight}
 
 priv use builtin_icons.BuiltinIcon
 priv use button_recipe.ButtonSize
-priv use layout_spacing.Insets
+priv use layout_spacing.{Insets, ViewportFit, ViewportInsets}
 priv use paragraph.ParagraphLayout
 priv use render_fonts.TextFace
 priv use retained.{Node, Tree}
@@ -1064,19 +1064,30 @@ priv fn place<M>(tree: &mut Tree<M>, index: usize, requested: Rect, ancestor: Re
             tree.pin_top = outer.0
             tree.repin = outer.1
         } else if !flow && !grid {
+            let fit = tree.nodes[child].element.viewport_fit()
+            let target_area = match fit {
+                ViewportFit.EdgeToEdge => Rect.new(0.0, 0.0, tree.width, tree.height),
+                ViewportFit.SafeArea => tree.safe_viewport().intersection(area),
+                ViewportFit.UsableArea => tree.content_viewport().intersection(area),
+                ViewportFit.Default => area,
+            }
+            let target_clip = match fit {
+                ViewportFit.EdgeToEdge => Rect.new(0.0, 0.0, tree.width, tree.height),
+                _ => child_clip,
+            }
             let limits = tree.nodes[child].element.limits
-            let cw = child_width(&tree.nodes[child], area.width, align)
+            let cw = child_width(&tree.nodes[child], target_area.width, align)
             let h = if align == Align.Stretch {
-                area.height
+                target_area.height
             } else {
-                area.height.min(height_for_width(&tree.nodes, child, cw))
+                target_area.height.min(height_for_width(&tree.nodes, child, cw))
             }
             let (cw, ch) =
-                ratio_box(&tree.nodes[child].element, cw, area.height)
+                ratio_box(&tree.nodes[child].element, cw, target_area.height)
                 orelse (cw, clamp(h, limits.min_height, limits.max_height))
-            let x = area.x + cross_offset(align, area.width - cw)
-            let y = area.y + cross_offset(align, area.height - ch)
-            place(tree, child, mirror(Rect.new(x, y, cw, ch), area, rtl), child_clip)
+            let x = target_area.x + cross_offset(align, target_area.width - cw)
+            let y = target_area.y + cross_offset(align, target_area.height - ch)
+            place(tree, child, mirror(Rect.new(x, y, cw, ch), target_area, rtl), target_clip)
         }
         child = tree.nodes[child].end
     }
@@ -1206,14 +1217,19 @@ Tree<M> {
         Option.None
     }
 
-    priv fn reveal_hidden_focus(&mut self, index: usize, id: usize) {
+    priv fn reveal_hidden_focus(&mut self, index: usize, id: usize, require_full: bool = false) {
         // Layout preserves arena indices but can close a popover and move focus.
         if self.focus_id != id || self.nodes[index].id != id || self.width <= 0.0 || self.height <= 0.0 {
             return
         }
         let clip = self.nodes[index].clip
         let bounds = self.nodes[index].bounds
-        if (clip.width > 0.0 && clip.height > 0.0) || bounds.width <= 0.0 || bounds.height <= 0.0 {
+        let visible = if require_full {
+            clip.width + 0.5 >= bounds.width && clip.height + 0.5 >= bounds.height
+        } else {
+            clip.width > 0.0 && clip.height > 0.0
+        }
+        if visible || bounds.width <= 0.0 || bounds.height <= 0.0 {
             return
         }
         let modal = self.modal_index
@@ -1254,47 +1270,64 @@ Tree<M> {
     /// assert_eq(tree.nodes[0].scroll_y, 32.0)
     /// ```
     fn resize(&mut self, width: f64, height: f64) {
-        let insets = self.host_insets
+        let insets = self.viewport_insets
         self.resize_host(width, height, insets)
+    }
+
+    /// Return the current logical safe-area and obscured (keyboard/IME) insets.
+    fn viewport_insets(&self): ViewportInsets {
+        self.viewport_insets
+    }
+
+    /// Update logical safe-area and obscured insets independently of window
+    /// size and display scale, re-laying out and keeping focused fields visible.
+    ///
+    /// ```
+    /// # use radish.{Insets, Tree, ViewportInsets}
+    /// let mut tree = Tree<i32>.new(360.0, 640.0)
+    /// tree.set_viewport_insets(ViewportInsets.zero().with_keyboard_bottom(240.0))
+    /// assert_eq(tree.viewport_insets().obscured.bottom, 240.0)
+    /// ```
+    fn set_viewport_insets(&mut self, insets: ViewportInsets) {
+        let w = self.width
+        let h = self.height
+        self.resize_host(w, h, insets)
+    }
+
+    priv fn safe_viewport(&self): Rect {
+        self.viewport_insets.safe_rect(self.width, self.height)
     }
 
     // Only the owning host supplies insets. Keep full physical layout size
     // for the renderer and use this safe rectangle for every interactive node.
     priv fn content_viewport(&self): Rect {
-        let inset = self.host_insets
-        Rect.new(
-            inset.left,
-            inset.top,
-            self.width - inset.left - inset.right,
-            self.height - inset.top - inset.bottom,
-        )
+        self.viewport_insets.usable_rect(self.width, self.height)
     }
 
-    priv fn resize_host(&mut self, width: f64, height: f64, raw: Insets) {
+    priv fn resize_host(&mut self, width: f64, height: f64, raw: ViewportInsets) {
         let w = width.max(0.0)
         let h = height.max(0.0)
-        let left = raw.left.min(w)
-        let top = raw.top.min(h)
-        let safe = Insets.new(top, raw.right.min(w - left), raw.bottom.min(h - top), left)
-        let before = self.host_insets
-        if self.width != w
-            || self.height != h
-            || before.top != safe.top
-            || before.right != safe.right
-            || before.bottom != safe.bottom
-            || before.left != safe.left {
+        let safe = raw.clamp_to(w, h)
+        if self.width != w || self.height != h || self.viewport_insets != safe {
+            let insets_changed = self.viewport_insets != safe
             let focus = self.visible_resize_focus()
             self.width = w
             self.height = h
-            self.host_insets = safe
+            self.viewport_insets = safe
             self.dirty = true
+            if insets_changed {
+                for i in 0..self.nodes.len() {
+                    self.nodes[i].layout_dirty = true
+                }
+            }
             self.layout()
             self.settle_branches()
             self.reveal_menu_focus()
             if let Option.Some((_, id)) = focus {
                 // A new branch can move or remove the focused control.
                 if let Option.Some(index) = self.index_of(id) {
-                    self.reveal_hidden_focus(index, id)
+                    let obscured = self.viewport_insets.obscured != Insets.all(0.0)
+                    self.reveal_hidden_focus(index, id, insets_changed && obscured)
                 }
             }
             self.reveal_resized()
@@ -1371,7 +1404,11 @@ Tree<M> {
             }
         }
         let limits = self.nodes[0].element.limits
-        let viewport = self.content_viewport()
+        let viewport = match self.nodes[0].element.viewport_fit() {
+            ViewportFit.EdgeToEdge => Rect.new(0.0, 0.0, self.width, self.height),
+            ViewportFit.SafeArea => self.safe_viewport(),
+            ViewportFit.Default | ViewportFit.UsableArea => self.content_viewport(),
+        }
         let rect = Rect.new(
             viewport.x,
             viewport.y,

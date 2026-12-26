@@ -1,0 +1,77 @@
+//! Render a headless screenshot of Radish's optional FontPicker panel with a
+//! live preview over a synthetic font catalog.
+//!
+//! Usage: `carrot run packages/radish/examples/font_picker.ct -- website/public/radish/font-picker.png`
+
+use std.env
+use std.fs
+
+use images.encode_png
+
+use radish.{App, Driver, DriverOptions, Element, FontChoice, FontPicker, FontPickerEvent, Style, Theme, column, text}
+
+struct FontPickerDemo {
+    catalog: List<FontChoice>,
+    picker: FontPicker,
+    query: String,
+}
+
+FontPickerDemo : App<FontPickerEvent> {
+    fn view(&self): Element<FontPickerEvent> {
+        let preview_title = match self.picker.preview() {
+            Option.Some(choice) => format("Preview: {} ({})", choice.family, choice.weight),
+            Option.None => "Preview: System Default".to_string(),
+        }
+        let preview_card = column([
+            text<FontPickerEvent>(preview_title.as_str()).styled(Style.new().font_size(16.0)),
+            text<FontPickerEvent>("The quick brown fox jumps over the lazy dog 0123456789").styled(
+                Style.new().font_size(14.0),
+            ),
+        ]).spacing(6.0).padding(12.0).styled(Style.new().background(0xf1f5f9ff))
+        column([
+            text<FontPickerEvent>("Choose typography").styled(Style.new().font_size(20.0)),
+            self.picker.panel(
+                self.catalog.as_slice(),
+                self.query.as_str(),
+                Option.None,
+                preview_card,
+                |ev: FontPickerEvent| ev,
+            ),
+        ]).spacing(10.0).padding(16.0)
+    }
+
+    fn update(&mut self, msg: FontPickerEvent) {
+        match msg {
+            FontPickerEvent.Search(q) => self.query = q,
+            FontPickerEvent.Preview(choice) => {
+                let _ = self.picker.pick(choice)
+            }
+            FontPickerEvent.Apply => {
+                let _ = self.picker.apply(self.catalog.as_slice())
+            }
+            FontPickerEvent.Cancel => self.picker.cancel(),
+        }
+    }
+}
+
+fn main(): Result<()> {
+    let args = env.args()
+    let output = if args.len() > 1 { args[1].clone() } else { "font-picker.png".to_string() }
+    let catalog = [
+        FontChoice.new("inter-400", "Inter", 400),
+        FontChoice.new("inter-600", "Inter", 600),
+        FontChoice.new("jb-mono-400", "JetBrains Mono", 400),
+        FontChoice.new("source-serif-400", "Source Serif", 400),
+    ].to_list()
+    let mut picker = FontPicker.new(Option.Some(catalog[0].clone()))
+    picker.open()
+    let _ = picker.pick(catalog[2].clone())
+    let model = FontPickerDemo { catalog, picker, query: String.new() }
+    let options = DriverOptions.desktop(2.0, Theme.light())
+    let mut driver = Driver<FontPickerDemo, FontPickerEvent>.with_options(model, 520.0, 380.0, options)
+    let _ = driver.paint_host_cpu()
+    let image = driver.host_cpu_image().unwrap()
+    let png = encode_png(&image)?
+    fs.write(output.as_str(), png.as_slice())?
+    Result.Ok(())
+}

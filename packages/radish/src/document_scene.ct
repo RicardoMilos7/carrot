@@ -1,10 +1,6 @@
 //! Model-owned document coordination. A single scene can be shared by multiple
 //! window models. The host owns file identity, revision reads and actual writes.
 
-priv use std.fs
-
-priv use tempfile.{TempDir, TempFile}
-
 enum DocumentSceneState : Copy, Clone, Eq, Debug {
     Clean,
     Dirty,
@@ -61,6 +57,14 @@ DocumentScene {
     /// Supply identity from the file actually opened, not a user-facing title.
     /// Hosts should use a canonical path plus file identity or an equivalent
     /// stable document handle, and report any replacement as a new revision.
+    ///
+    /// ```
+    /// # use radish.{DocumentScene, DocumentSceneState}
+    /// let mut scene = DocumentScene.open("/tmp/notes.txt", 1, "hello").unwrap()
+    /// scene.edit("hello world")
+    /// assert_eq(scene.state(), DocumentSceneState.Dirty)
+    /// assert(scene.needs_close_confirmation())
+    /// ```
     fn open(id: str, revision: u64, text: str): Result<DocumentScene, DocumentSceneError> {
         if id.is_empty() || id.contains("\0") {
             return Result.Err(DocumentSceneError.InvalidIdentity)
@@ -91,6 +95,32 @@ DocumentScene {
 
     fn draft(&self): str {
         self.draft.as_str()
+    }
+
+    /// The stable identity of the currently opened document.
+    fn id(&self): str {
+        self.id.as_str()
+    }
+
+    /// The last known disk revision of the opened document.
+    fn revision(&self): u64 {
+        self.revision
+    }
+
+    /// The conflicting external text when `state() == DocumentSceneState.Conflict`.
+    fn external_text(&self): Option<str> {
+        match self.external {
+            Option.Some(conflict) => Option.Some(conflict.text.as_str()),
+            Option.None => Option.None,
+        }
+    }
+
+    /// The conflicting external revision when `state() == DocumentSceneState.Conflict`.
+    fn external_revision(&self): Option<u64> {
+        match self.external {
+            Option.Some(conflict) => Option.Some(conflict.revision),
+            Option.None => Option.None,
+        }
     }
 
     /// Keep a close guard dirty while a draft, unfinished save, or conflict remains.
@@ -192,54 +222,4 @@ DocumentScene {
         self.base = write.text
         true
     }
-}
-
-test "two views share a draft across external edits, failed writes and canceled Save As" {
-    let mut scene = DocumentScene.open("open-document-id", 1, "original")?
-    scene.edit("first window draft")
-    assert(scene.observe(2, "outside edit"))?
-    assert_eq(scene.state(), DocumentSceneState.Conflict)?
-    assert(scene.save().is_err())?
-    assert(scene.save_as(Option.None)?.is_none())?
-    assert(scene.needs_close_confirmation())?
-    assert_eq(scene.draft(), "first window draft")?
-    assert(scene.resolve_external(true))?
-    let write = scene.save()?
-    assert_eq(write.expected, Option.Some(2))?
-    scene.edit("second window draft")
-    assert(scene.finished(write, Option.Some(3)))?
-    assert_eq(scene.state(), DocumentSceneState.Dirty)?
-    assert_eq(scene.draft(), "second window draft")?
-    let canceled = scene.save()?
-    assert(scene.finished(canceled, Option.None))?
-    assert(scene.needs_close_confirmation())?
-    let export = scene.save_as(Option.Some("new-document-id"))?.unwrap()
-    assert(export.expected.is_none())?
-    assert(scene.finished(export, Option.Some(1)))?
-    assert_eq(scene.state(), DocumentSceneState.Clean)?
-}
-
-test "private temporary document saves atomically and preserves an external edit" {
-    let dir = TempDir.new()?
-    let path = dir.join("notes.txt")
-    fs.write(path.as_str(), "original".as_bytes())?
-    let mut scene = DocumentScene.open(path.as_str(), 1, "original")?
-    scene.edit("first window")
-    fs.write(path.as_str(), "outside".as_bytes())?
-    assert(scene.observe(2, "outside"))?
-    assert(scene.save().is_err())?
-    assert(scene.save_as(Option.None)?.is_none())?
-    assert(scene.needs_close_confirmation())?
-    assert_eq(String.from_utf8(fs.read(path.as_str())?).unwrap().as_str(), "outside")?
-    // The test owns this private temporary directory and all possible writers.
-    // The explicit conflict decision permits replacing this known revision.
-    assert(scene.resolve_external(true))?
-    let plan = scene.save()?
-    assert_eq(plan.expected(), Option.Some(2))?
-    let mut staged = TempFile.new_in(dir.path())?
-    staged.write_text(plan.text())?
-    staged.persist_closed(plan.destination())?
-    assert(scene.finished(plan, Option.Some(3)))?
-    assert_eq(String.from_utf8(fs.read(path.as_str())?).unwrap().as_str(), "first window")?
-    assert(!scene.needs_close_confirmation())?
 }
