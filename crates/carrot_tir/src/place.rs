@@ -120,6 +120,8 @@ pub fn place_mentions(e: &Expr, out: &mut Vec<Place>) {
         | K::BoxAny { value: inner, .. }
         | K::AnyIs { value: inner, .. }
         | K::AnyDowncast { value: inner, .. }
+        | K::AnyDowncastRef { value: inner, .. }
+        | K::ClosureView(inner)
         | K::AnyUpcast { value: inner, .. }
         | K::ConstCond(inner)
         | K::ConstAssert { cond: inner, .. } => {

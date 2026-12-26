@@ -1078,6 +1078,8 @@ impl<'a> Checker<'a> {
             K::BoxAny { value, .. } => self.expr(value, Mode::Move),
             K::AnyUpcast { value, .. } => self.expr(value, Mode::Move),
             K::AnyIs { value, .. } => self.expr(value, Mode::Use),
+            // The loan is the one of the reference to the box, held by whatever keeps the result.
+            K::AnyDowncastRef { value, .. } | K::ClosureView(value) => self.expr(value, Mode::Use),
             K::AnyDowncast { value, .. } => self.expr(value, Mode::Move),
             // A dynamic call borrows the box: shared for `self`, exclusive for `&mut self`. Its result is always
             // an owned type (object safety), so it holds no loan after the call.
@@ -1662,6 +1664,20 @@ impl Checker<'_> {
                     }
                 }
             }
+            // `&f` (CL12): the task calls `f` where it is, so `f` must outlive the body, and with it what `f` borrows.
+            K::ClosureView(value) => {
+                let place = match &value.kind {
+                    K::Ref { place, .. } => tir::place::place_root(place).filter(|_| !tir::place::through_view(place)),
+                    _ => None,
+                };
+                if !place.is_some_and(|root| self.outer.contains(&root)) {
+                    self.diags.error(
+                        Code::CLOSURE_ESCAPES,
+                        task.span,
+                        "a scoped task cannot borrow a closure of the scope body: the task can run after the body ends",
+                    );
+                }
+            }
             // A closure kept in a variable: its loans are held by that variable, so pin them too.
             K::Local(id) => {
                 if task.ty.is_second_class() {
@@ -1677,6 +1693,13 @@ impl Checker<'_> {
                         loan.pinned = true;
                     }
                 }
+            }
+            _ if task.ty.is_second_class() => {
+                self.diags.error(
+                    Code::CLOSURE_ESCAPES,
+                    task.span,
+                    "a scoped task's closure must be written at the spawn call when it borrows, so the checker can see what it borrows",
+                );
             }
             _ => {}
         }
@@ -1928,6 +1951,8 @@ pub(super) fn locals_used(e: &tir::Expr, out: &mut Vec<LocalId>) {
         | K::BoxAny { value: inner, .. }
         | K::AnyIs { value: inner, .. }
         | K::AnyDowncast { value: inner, .. }
+        | K::AnyDowncastRef { value: inner, .. }
+        | K::ClosureView(inner)
         | K::AnyUpcast { value: inner, .. }
         | K::ConstCond(inner)
         | K::ConstAssert { cond: inner, .. } => locals_used(inner, out),
@@ -2057,6 +2082,8 @@ fn uses_expr(e: &tir::Expr, stmt: usize, last: &mut [Option<usize>]) {
         | K::BoxAny { value: inner, .. }
         | K::AnyIs { value: inner, .. }
         | K::AnyDowncast { value: inner, .. }
+        | K::AnyDowncastRef { value: inner, .. }
+        | K::ClosureView(inner)
         | K::AnyUpcast { value: inner, .. }
         | K::ConstCond(inner)
         | K::ConstAssert { cond: inner, .. } => uses_expr(inner, stmt, last),

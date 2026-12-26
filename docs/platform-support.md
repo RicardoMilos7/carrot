@@ -40,7 +40,8 @@ for the compiler on those systems.
 
 The [mobile workflow](../.github/workflows/radish-mobile.yml) separately checks
 standalone archive linkage, an audited ARM64 Android APK, and the shared Radish
-app in Android Emulator and iOS Simulator. These are the checks the workflow
+app in Android Emulator and iOS Simulator. It also runs a native app there that uses the `gpu` and `audio` packages
+directly (`tests/mobile_native`). These are the checks the workflow
 runs, not evidence that a specific revision passed them. The desktop compiler
 conformance columns below do not claim that the full standard library works in
 a mobile app sandbox. See [cross-compilation](../spec/cross-compilation.md) and

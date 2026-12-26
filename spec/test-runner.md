@@ -662,6 +662,9 @@ Carrot Global allocation or reallocation, with bytes counting the requested size
 is a nonempty compiler/runtime memcpy or memmove request before target optimization. These are not counts
 of individual instructions, scalar moves, or allocations inside a foreign library. A body that never returns
 cannot produce a successful budget measurement. Interpreted tests and doc examples are not instrumented.
+The counts do not depend on how the program was split for code generation: the counters are one set per process, whatever
+`CARROT_CODEGEN_UNITS` and the profile say (issue #2126; `build_tool_issues.rs`,
+`test_metrics_count_allocations_in_every_codegen_layout`).
 
 ## Proven passing verdicts and changed tests (#2028)
 

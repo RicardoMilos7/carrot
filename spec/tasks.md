@@ -185,7 +185,9 @@ checker looks at it alone):
 
 A closure given to `Scope.spawn` must be written at the call when it borrows: a closure kept in a variable and passed
 by name, if it borrows, is E0171, because the checker follows what the closure borrows from the place the call is.
-(A closure with only move captures may be passed by name.)
+(A closure with only move captures may be passed by name.) `s.spawn(&f)` lends a closure `f` that is a capture of the scope
+body (`spec/memory-rules.md`, CL12), so several tasks can run one closure. A lent closure that is a local of the body is
+E0171, by rule 2, and so is a borrowing closure that any other expression makes, such as a call.
 
 Disjointness is by captured variable: a closure captures a whole variable, so two tasks writing `v[0]` and `v[1]` of the
 same array conflict; give each task its own variable (or its own slice of the data). Struct fields are separate
@@ -278,7 +280,8 @@ The exclusivity checker applies the exact same TK7 rules to `std.thread.Scope.sp
 1. Loans taken by `s.spawn` stay live until the end of the scope body (conflicting accesses are E0111).
 2. A spawned thread may borrow only places that outlive the scope body; borrowing a local of the body is E0171.
 3. Mutably borrowing inside a loop is E0111; shared reads are allowed.
-4. A borrowing closure must be written inline at the `s.spawn` call (a named borrowing closure is E0171).
+4. A borrowing closure must be written inline at the `s.spawn` call (a named borrowing closure is E0171), or lent with
+   `s.spawn(&f)` when `f` is a capture of the scope body.
 
 Results and panics follow thread semantics (TK8, TK9): a panic in a scoped thread aborts the process.
 

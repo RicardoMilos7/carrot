@@ -204,7 +204,9 @@ impl Visit for Inspect<'_> {
             K::BoxAny { vtable, .. } | K::AnyView { vtable, .. } => {
                 self.edges.insert(Node::VTable(*vtable));
             }
-            K::AnyIs { target, .. } | K::AnyDowncast { target, .. } => self.ty(target),
+            K::AnyIs { target, .. } | K::AnyDowncast { target, .. } | K::AnyDowncastRef { target, .. } => {
+                self.ty(target)
+            }
             K::LayoutOf { ty, .. } => self.ty(ty),
             K::Builtin(builtin, _) if !pure_builtin(*builtin) => self.reject(),
             K::PtrDeref(_) if !self.trusted => self.reject(),
@@ -243,6 +245,7 @@ impl Visit for Inspect<'_> {
             | K::Unary(..)
             | K::Match(..)
             | K::StringAsStr(_)
+            | K::ClosureView(_)
             | K::Cast(_)
             | K::Range { .. }
             | K::Deref(_)

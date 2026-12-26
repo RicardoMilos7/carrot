@@ -522,7 +522,7 @@ unassigned, stale, or owned by a milestone that has shipped.
 | E0311 | A reachable native socket or networking operation on WebAssembly (WA6) |
 | E0312 | A reachable child-process or pipe operation on WebAssembly, where only exiting the current program is supported (WA6) |
 | E0313 | A reachable native dynamic-library, terminal or memory-map operation on WebAssembly (WA6) |
-| E0314 | A native C ABI declaration, call, or library linkage on WebAssembly (WA6) |
+| E0314 | A native C ABI declaration, call, or library linkage on WebAssembly (WA6), or a C function that no object linked into a browser module defines (WB8) |
 | E0315 | An OS file, environment, console input or synchronous sleep operation on browser WebAssembly (WB6) |
 | E0316 | A foreign registry dependency cannot be prepared or used on this target (FD1–FD6) |
 | E0317 | `__cpuid` or `__xgetbv` remains in code after folding target guards on a non-x86-64 architecture (CPU1) |

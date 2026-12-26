@@ -267,7 +267,7 @@ pub(crate) fn run(args: &Args) -> ExitCode {
         };
         let stage_root =
             carrot_query::workspace::target_dir(pkg_dir).join("carrot").join(&args.profile.dir).join("targets");
-        let staged = match crate::targets::stage_wrapper(pkg_dir, &target, &stage_root) {
+        let staged = match crate::targets::stage_wrapper(pkg_dir, &target, &stage_root, args.lock_mode(pkg_dir)) {
             Ok(dir) => dir,
             Err(msg) => {
                 eprintln!("error: {msg}");
@@ -279,6 +279,11 @@ pub(crate) fn run(args: &Args) -> ExitCode {
         single.test_target = None;
         single.doc_only = false;
         single.scope = crate::workspace::Scope::Standalone;
+        // The selection flags named the member that owns the suite. Left set, they would select that member again among
+        // the packages of the wrapper, and run its own tests instead of the suite (issue #2120).
+        single.packages.clear();
+        single.workspace = false;
+        single.exclude.clear();
         return run(&single);
     }
     if args.mutate {
@@ -394,13 +399,14 @@ pub(crate) fn run(args: &Args) -> ExitCode {
             {
                 let stage_root = binaries.path.join("targets");
                 for int_test in crate::targets::discover(pkg_dir, crate::targets::TargetKind::Test) {
-                    let staged = match crate::targets::stage_wrapper(pkg_dir, &int_test, &stage_root) {
-                        Ok(dir) => dir,
-                        Err(msg) => {
-                            eprintln!("error: {msg}");
-                            return ExitCode::from(1);
-                        }
-                    };
+                    let staged =
+                        match crate::targets::stage_wrapper(pkg_dir, &int_test, &stage_root, args.lock_mode(pkg_dir)) {
+                            Ok(dir) => dir,
+                            Err(msg) => {
+                                eprintln!("error: {msg}");
+                                return ExitCode::from(1);
+                            }
+                        };
                     let int_exe = binaries
                         .path
                         .join(format!("{}_test_{}", package.name, int_test.name))

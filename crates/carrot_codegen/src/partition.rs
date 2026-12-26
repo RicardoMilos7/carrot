@@ -99,6 +99,8 @@ fn eligible(opts: &Options) -> bool {
         || opts.sanitize.needs_runtime()
         || opts.instrument
         || opts.profile_cpu
+        // The counters are globals of one module, and the hooks are added to the whole of it (issue #2126).
+        || opts.runtime_metrics
         || opts.emit_ir.is_some()
         || opts.pgo_ir.is_some()
         || opts.emit_opt_ir.is_some()

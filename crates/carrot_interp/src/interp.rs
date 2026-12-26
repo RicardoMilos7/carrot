@@ -176,6 +176,8 @@ pub(crate) enum ListModel {
     Method(Method),
     /// `List.eq`, which `==` calls.
     ListEq,
+    /// `std.serialize.list_to_array`: the elements of a list as an array.
+    ListToArray,
 }
 
 impl<'p, 'c> Interp<'p, 'c> {
@@ -263,6 +265,8 @@ impl<'p, 'c> Interp<'p, 'c> {
             && method == "next"
         {
             Some(ListModel::Method(Method::IterNext))
+        } else if name.starts_with("std.serialize.list_to_array<") {
+            Some(ListModel::ListToArray)
         } else {
             None
         };
@@ -584,6 +588,8 @@ impl<'p, 'c> Interp<'p, 'c> {
                 }
                 Value::Closure(*closure, env)
             }
+            // The reference itself: a call reads the closure where it is.
+            K::ClosureView(value) => self.eval(value, Mode::Use)?,
             K::ClosureCall { callee, args, kind } => self.closure_call(callee, args, *kind, span)?,
             K::BoxAny { value, vtable } => Value::Any(*vtable, Box::new(self.eval(value, Mode::Move)?)),
             // A view holds the place it borrows, not a copy, so a call through it reads and writes the place (AN3).
@@ -614,6 +620,34 @@ impl<'p, 'c> Interp<'p, 'c> {
                 Value::Any(vt, _) => Value::Bool(self.p.any_vtables[vt].type_id == *type_id),
                 _ => return Err(Fault::Internal("`is` on a value that is not boxed".into(), span).into()),
             },
+            K::AnyDowncastRef { value, type_id, .. } => {
+                let reference = self.eval(value, Mode::Use)?;
+                let boxed = match &reference {
+                    Value::Ref(p) => self.place_mut(p, span)?.clone().deref(),
+                    other => other.clone().deref(),
+                };
+                match (boxed, reference) {
+                    (Value::Any(vt, _), _) if self.p.any_vtables[vt].type_id != *type_id => Value::none(),
+                    // A view as an `any` (AN3) holds the place it borrows.
+                    (Value::Any(_, inner), Value::Ref(mut p)) => match *inner {
+                        Value::Ref(viewed) => Value::some(Value::Ref(viewed)),
+                        _ => {
+                            p.path.push(Step::Deref);
+                            Value::some(Value::Ref(p))
+                        }
+                    },
+                    (Value::Any(_, inner), _) => match *inner {
+                        Value::Ref(viewed) => {
+                            let held = self.place_mut(&viewed, span)?.clone().deref();
+                            Value::some(Value::Borrow(Box::new(held)))
+                        }
+                        held => Value::some(Value::Borrow(Box::new(held))),
+                    },
+                    _ => {
+                        return Err(Fault::Internal("a downcast of a value that is not boxed".into(), span).into());
+                    }
+                }
+            }
             K::AnyDowncast { value, type_id, .. } => match self.eval(value, Mode::Move)? {
                 Value::Any(vt, inner) if self.p.any_vtables[vt].type_id == *type_id => Value::some(*inner),
                 other => {
@@ -1182,6 +1216,10 @@ impl<'p, 'c> Interp<'p, 'c> {
                     let b = self.eval(&args[1], Mode::Use)?;
                     Ok(Value::Bool(self.eq_values(&a, &b, &args[0].ty, span)?))
                 }
+                ListModel::ListToArray => match self.eval(&args[0], Mode::Move)? {
+                    Value::List(items) => Ok(Value::Array(items)),
+                    _ => Err(Fault::Internal("a list is not a list value".into(), span).into()),
+                },
             };
         }
         let func = &self.p.functions[f.0];
@@ -1389,18 +1427,38 @@ impl<'p, 'c> Interp<'p, 'c> {
         result.map(|_| frame.slots)
     }
 
+    /// The closure at `p` and where it is: `p` itself, or the closure that the view at `p` borrows (CL12).
+    fn viewed_closure(&mut self, mut p: Place, span: Span) -> R<(usize, Place)> {
+        loop {
+            // A step into a shared reference reads the value it refers to, so its place is the reference's own.
+            let mut at: &Value = self.place_mut(&p, span)?;
+            while let Value::Borrow(inner) = at {
+                at = inner;
+            }
+            match at {
+                Value::Closure(i, _) => return Ok((*i, p)),
+                Value::Ref(next) => p = next.clone(),
+                _ => return Err(Fault::Internal("calling a value that is not a closure".into(), span).into()),
+            }
+        }
+    }
+
     fn closure_call(&mut self, callee: &'p Expr, args: &'p [Expr], kind: tir::FnKind, span: Span) -> R<Value> {
         let (index, callee_place, env) = if kind == tir::FnKind::FnOnce {
             match self.eval(callee, Mode::Move)? {
                 Value::Closure(i, env) => (i, None, Some(env)),
+                // A view (CL12) is not consumed: its closure keeps its record.
+                view @ (Value::Ref(_) | Value::Borrow(_)) => {
+                    let p = self.temp(view, &Ty::Unit);
+                    let (i, p) = self.viewed_closure(p, span)?;
+                    (i, Some(p), None)
+                }
                 _ => return Err(Fault::Internal("calling a value that is not a closure".into(), span).into()),
             }
         } else {
             let p = self.eval_place(callee)?;
-            match self.place_mut(&p, span)?.clone().deref() {
-                Value::Closure(i, _) => (i, Some(p), None),
-                _ => return Err(Fault::Internal("calling a value that is not a closure".into(), span).into()),
-            }
+            let (i, p) = self.viewed_closure(p, span)?;
+            (i, Some(p), None)
         };
         self.memo_reads = None;
         let clos = &self.p.closures[index];

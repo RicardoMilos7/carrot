@@ -208,7 +208,7 @@ $ carrot test . --changed
 | Command | What it does |
 | --- | --- |
 | `fmt` | Format source files in the one style Carrot uses. There are no options to choose from. |
-| `lint` | Report common mistakes and style issues, and with `--fix`, apply the safe fixes. |
+| `lint` | Report common mistakes and style issues, and with `--fix`, apply the safe fixes. `--target` and `--features` lint the program as that build sees it. |
 | `fix` | Apply the machine-applicable fixes of the compiler and the linter across a package. |
 | `ssr` | Structural search and replace: match a pattern written as Carrot code across a package. |
 | `refactor` | Extract a function, inline one, change a signature, or move an item. |

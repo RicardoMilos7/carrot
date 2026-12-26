@@ -1,0 +1,394 @@
+//! Interruptions of mobile audio, and the audio session of an iOS app (AUD13).
+//!
+//! A phone call, an alarm, or another app can take the audio device away. On
+//! iOS the system tells this module. On Android only Java code hears about
+//! audio focus, so the app's activity passes it on with `interrupt_audio` and
+//! `resume_audio`. The state belongs to the process, as the device does.
+
+priv use realtime.StreamDirection
+priv use std.atomic.{AtomicBool, AtomicU32, AtomicUsize}
+priv use std.cstring.CString
+priv use std.dylib.Library
+priv use std.target.{Os, os}
+
+priv use errors.AudioError
+
+priv static INTERRUPTED: AtomicBool = AtomicBool.new(false)
+/// Counts the moments a stopped device should be started again.
+priv static RESTARTS: AtomicU32 = AtomicU32.new(0)
+/// Counts restarts of the iOS media server, which end every open stream.
+priv static RESETS: AtomicU32 = AtomicU32.new(0)
+
+/// Pauses every live playback and capture stream of the process, now and until
+/// `resume_audio`. Streams keep their position, and callbacks do not run.
+///
+/// On Android call it when the activity loses audio focus or stops. On iOS the
+/// package calls it for you when the system interrupts the app.
+///
+/// ```carrot
+/// use audio.{audio_interrupted, interrupt_audio, resume_audio}
+/// interrupt_audio()
+/// assert(audio_interrupted())
+/// resume_audio()
+/// assert(!audio_interrupted())
+/// ```
+fn interrupt_audio() {
+    INTERRUPTED.store(true)
+}
+
+/// Ends an interruption: streams that the app did not pause itself start again.
+/// If the device is still taken, they keep trying until it is free.
+///
+/// ```carrot
+/// use audio.{audio_interrupted, resume_audio}
+/// resume_audio()
+/// assert(!audio_interrupted())
+/// ```
+fn resume_audio() {
+    let _ = RESTARTS.fetch_add(1)
+    INTERRUPTED.store(false)
+}
+
+/// Whether an interruption holds the process's streams.
+///
+/// ```carrot
+/// use audio.{audio_interrupted, resume_audio}
+/// resume_audio()
+/// assert(!audio_interrupted())
+/// ```
+fn audio_interrupted(): bool {
+    INTERRUPTED.load()
+}
+
+priv fn restart_count(): u32 {
+    RESTARTS.load()
+}
+
+priv fn reset_count(): u32 {
+    RESETS.load()
+}
+
+// ============================================================================
+// iOS: AVAudioSession through the Objective-C runtime, loaded at run time.
+// ============================================================================
+
+priv type Named = c fn(CPtr<CChar>): CPtr<CVoid>
+priv type Get = c fn(CPtr<CVoid>, CPtr<CVoid>): CPtr<CVoid>
+priv type GetNumber = c fn(CPtr<CVoid>, CPtr<CVoid>): i64
+priv type GetReal = c fn(CPtr<CVoid>, CPtr<CVoid>): f64
+priv type Same = c fn(CPtr<CVoid>, CPtr<CVoid>, CPtr<CVoid>): u8
+// A small argument travels in a whole register, so a `u32` is right for a BOOL.
+priv type SetActive = c fn(CPtr<CVoid>, CPtr<CVoid>, u32, CPtr<CPtr<CVoid>>): u8
+priv type SetCategory = c fn(CPtr<CVoid>, CPtr<CVoid>, CPtr<CVoid>, u64, CPtr<CPtr<CVoid>>): u8
+priv type PushPool = c fn(): CPtr<CVoid>
+priv type PopPool = c fn(CPtr<CVoid>): ()
+priv type Notified = c fn(CPtr<CVoid>, CPtr<CVoid>, CPtr<CVoid>, CPtr<CVoid>, CPtr<CVoid>): ()
+priv type LocalCenter = c fn(): CPtr<CVoid>
+priv type Observe = c fn(CPtr<CVoid>, CPtr<CVoid>, Notified, CPtr<CVoid>, CPtr<CVoid>, i64): ()
+priv type Lookup = c fn(CPtr<CVoid>, CPtr<CVoid>): CPtr<CVoid>
+priv type ReadNumber = c fn(CPtr<CVoid>, i64, CPtr<i64>): u8
+
+/// `AVAudioSessionRecordPermissionGranted` and `…Denied`.
+priv const PERMISSION_GRANTED: i64 = 0x67726E74
+priv const PERMISSION_DENIED: i64 = 0x64656E79
+/// `DefaultToSpeaker | AllowBluetoothA2DP`: capture must not move playback to the earpiece.
+priv const SPEAKER_OPTIONS: u64 = 0x8 | 0x20
+/// `kCFNumberSInt64Type`.
+priv const CF_I64: i64 = 4
+
+// What the notification callbacks read. They are written once, before the
+// observers exist, and the frameworks they point into are never unloaded.
+priv static OBSERVING: AtomicBool = AtomicBool.new(false)
+priv static LOOKUP: AtomicUsize = AtomicUsize.new(0)
+priv static READ_NUMBER: AtomicUsize = AtomicUsize.new(0)
+priv static TYPE_KEY: AtomicUsize = AtomicUsize.new(0)
+priv static OPTION_KEY: AtomicUsize = AtomicUsize.new(0)
+priv static REASON_KEY: AtomicUsize = AtomicUsize.new(0)
+
+priv struct ObjectiveC {
+    runtime: Library,
+    session: Library,
+    send: CPtr<CVoid>,
+}
+
+priv fn framework(path: str): Result<Library, AudioError> {
+    match Library.open(path) {
+        Result.Ok(library) => {
+            let mut library = library
+            library.keep_loaded()
+            Result.Ok(library)
+        }
+        Result.Err(e) => Result.Err(AudioError.Unsupported(format("iOS audio session unavailable: {e}"))),
+    }
+}
+
+priv unsafe fn function(library: &Library, name: str): Result<CPtr<CVoid>, AudioError> {
+    match library.symbol(name) {
+        Result.Ok(pointer) => Result.Ok(pointer),
+        Result.Err(e) => Result.Err(AudioError.Unsupported(format("iOS audio session unavailable: {e}"))),
+    }
+}
+
+/// The object a framework constant such as `AVAudioSessionCategoryRecord` names.
+priv unsafe fn constant(library: &Library, name: str): Result<CPtr<CVoid>, AudioError> {
+    let place = function(library, name)? as CPtr<CPtr<CVoid>>
+    Result.Ok(*place)
+}
+
+ObjectiveC {
+    fn load(): Result<ObjectiveC, AudioError> {
+        let runtime = framework("/usr/lib/libobjc.A.dylib")?
+        let session = framework("/System/Library/Frameworks/AVFoundation.framework/AVFoundation")?
+        let send = unsafe { function(&runtime, "objc_msgSend")? }
+        Result.Ok(unsafe { ObjectiveC { runtime, session, send } })
+    }
+
+    unsafe fn selector(&self, name: str): Result<CPtr<CVoid>, AudioError> {
+        let register = function(&self.runtime, "sel_registerName")? as Named
+        let name = CString.from(name)
+        Result.Ok(register(name.as_ptr()))
+    }
+
+    unsafe fn shared_session(&self): Result<CPtr<CVoid>, AudioError> {
+        let find = function(&self.runtime, "objc_getClass")? as Named
+        let name = CString.from("AVAudioSession")
+        let class = find(name.as_ptr())
+        if class.is_null() {
+            return Result.Err(AudioError.Unsupported("this system has no AVAudioSession".to_string()))
+        }
+        let send = self.send as Get
+        Result.Ok(send(class, self.selector("sharedInstance")?))
+    }
+
+    unsafe fn is_category(&self, current: CPtr<CVoid>, name: str): Result<bool, AudioError> {
+        let send = self.send as Same
+        let wanted = constant(&self.session, name)?
+        Result.Ok(send(current, self.selector("isEqualToString:")?, wanted) != 0)
+    }
+
+    unsafe fn error_code(&self, problem: CPtr<CVoid>): Result<i64, AudioError> {
+        if problem.is_null() {
+            return Result.Ok(0)
+        }
+        let send = self.send as GetNumber
+        Result.Ok(send(problem, self.selector("code")?))
+    }
+
+    /// Leave the app's own category alone unless it rules this direction out.
+    unsafe fn choose_category(&self, session: CPtr<CVoid>, direction: StreamDirection): Result<(), AudioError> {
+        let get = self.send as Get
+        let current = get(session, self.selector("category")?)
+        let records = self.is_category(current, "AVAudioSessionCategoryRecord")?
+        let both =
+            self.is_category(current, "AVAudioSessionCategoryPlayAndRecord")?
+            || self.is_category(current, "AVAudioSessionCategoryMultiRoute")?
+        let fits = if direction == StreamDirection.Input { records || both } else { !records }
+        if fits {
+            return Result.Ok(())
+        }
+        let send = self.send as SetCategory
+        let wanted = constant(&self.session, "AVAudioSessionCategoryPlayAndRecord")?
+        let mut problem: CPtr<CVoid> = CPtr.null()
+        if send(
+            session,
+            self.selector("setCategory:withOptions:error:")?,
+            wanted,
+            SPEAKER_OPTIONS,
+            &mut problem as CPtr<CPtr<CVoid>>,
+        ) ==
+            0 {
+            let code = self.error_code(problem)?
+            return Result.Err(AudioError.DeviceError(format("the audio session refused capture (code {code})")))
+        }
+        Result.Ok(())
+    }
+
+    unsafe fn check_microphone(&self, session: CPtr<CVoid>): Result<(), AudioError> {
+        let send = self.send as GetNumber
+        let permission = send(session, self.selector("recordPermission")?)
+        if permission == PERMISSION_GRANTED {
+            return Result.Ok(())
+        }
+        let why = if permission == PERMISSION_DENIED {
+            "the user refused the microphone; they can allow it in Settings"
+        } else {
+            "ask for the microphone first, with requestRecordPermission and NSMicrophoneUsageDescription"
+        }
+        Result.Err(AudioError.PermissionDenied(why.to_string()))
+    }
+
+    unsafe fn activate(&self, session: CPtr<CVoid>): Result<(), AudioError> {
+        let send = self.send as SetActive
+        let mut problem: CPtr<CVoid> = CPtr.null()
+        if send(session, self.selector("setActive:error:")?, 1, &mut problem as CPtr<CPtr<CVoid>>) == 0 {
+            let code = self.error_code(problem)?
+            return Result.Err(AudioError.DeviceError(format("the audio session is not available (code {code})")))
+        }
+        Result.Ok(())
+    }
+
+    /// Listen once per process. An observer that lives as long as the process
+    /// cannot be called for a stream that is gone.
+    unsafe fn observe(&self): Result<(), AudioError> {
+        if OBSERVING.swap(true) {
+            return Result.Ok(())
+        }
+        let core = framework("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")?
+        LOOKUP.store(function(&core, "CFDictionaryGetValue")? as usize)
+        READ_NUMBER.store(function(&core, "CFNumberGetValue")? as usize)
+        TYPE_KEY.store(constant(&self.session, "AVAudioSessionInterruptionTypeKey")? as usize)
+        OPTION_KEY.store(constant(&self.session, "AVAudioSessionInterruptionOptionKey")? as usize)
+        // Newer than the oldest supported iOS, so its absence is fine.
+        if let Result.Ok(reason) = constant(&self.session, "AVAudioSessionInterruptionReasonKey") {
+            REASON_KEY.store(reason as usize)
+        }
+        let center = function(&core, "CFNotificationCenterGetLocalCenter")? as LocalCenter
+        let center = center()
+        let observe = function(&core, "CFNotificationCenterAddObserver")? as Observe
+        let interruption = constant(&self.session, "AVAudioSessionInterruptionNotification")?
+        let reset = constant(&self.session, "AVAudioSessionMediaServicesWereResetNotification")?
+        // Any address that is not null identifies the observer.
+        let observer = self.send
+        observe(center, observer, carrot_audio_interruption, interruption, CPtr.null(), 4)
+        observe(center, observer, carrot_audio_media_reset, reset, CPtr.null(), 4)
+        // An interruption is not promised an end, but coming back to the
+        // foreground always is one.
+        if let Result.Ok(kit) = framework("/System/Library/Frameworks/UIKit.framework/UIKit") {
+            let active = constant(&kit, "UIApplicationDidBecomeActiveNotification")?
+            observe(center, observer, carrot_audio_became_active, active, CPtr.null(), 4)
+        }
+        Result.Ok(())
+    }
+}
+
+/// The integer under `key` in a notification's dictionary. No allocation.
+priv unsafe fn notified_value(info: CPtr<CVoid>, key: usize): i64 {
+    if info.is_null() || key == 0 {
+        return -1
+    }
+    let lookup = LOOKUP.load() as CPtr<CVoid> as Lookup
+    let read = READ_NUMBER.load() as CPtr<CVoid> as ReadNumber
+    let number = lookup(info, key as CPtr<CVoid>)
+    let mut value: i64 = -1
+    if !number.is_null() && read(number, CF_I64, &mut value as CPtr<i64>) == 0 {
+        return -1
+    }
+    value
+}
+
+/// What an interruption notification asks for: `kind` 1 begins and 0 ends one,
+/// `options` bit 0 says the app should resume, and `reason` 1 only reports
+/// that the app was suspended in the past, for which no end ever comes.
+priv fn on_interruption(kind: i64, options: i64, reason: i64) {
+    if kind == 1 && reason != 1 {
+        interrupt_audio()
+    } else if kind == 0 && options > 0 && (options & 1) == 1 {
+        resume_audio()
+    }
+}
+
+priv c fn carrot_audio_interruption(
+    _center: CPtr<CVoid>,
+    _observer: CPtr<CVoid>,
+    _name: CPtr<CVoid>,
+    _object: CPtr<CVoid>,
+    info: CPtr<CVoid>,
+) {
+    unsafe {
+        on_interruption(
+            notified_value(info, TYPE_KEY.load()),
+            notified_value(info, OPTION_KEY.load()),
+            notified_value(info, REASON_KEY.load()),
+        )
+    }
+}
+
+priv c fn carrot_audio_became_active(
+    _center: CPtr<CVoid>,
+    _observer: CPtr<CVoid>,
+    _name: CPtr<CVoid>,
+    _object: CPtr<CVoid>,
+    _info: CPtr<CVoid>,
+) {
+    resume_audio()
+}
+
+priv c fn carrot_audio_media_reset(
+    _center: CPtr<CVoid>,
+    _observer: CPtr<CVoid>,
+    _name: CPtr<CVoid>,
+    _object: CPtr<CVoid>,
+    _info: CPtr<CVoid>,
+) {
+    let _ = RESETS.fetch_add(1)
+}
+
+priv unsafe fn begin_session(apple: &ObjectiveC, direction: StreamDirection): Result<(), AudioError> {
+    let session = apple.shared_session()?
+    if direction == StreamDirection.Input {
+        apple.check_microphone(session)?
+    }
+    apple.choose_category(session, direction)?
+    apple.observe()?
+    apple.activate(session)
+}
+
+/// Make the app's audio session ready for a stream. Only iOS has one.
+priv fn prepare_session(direction: StreamDirection): Result<(), AudioError> {
+    if os != Os.Ios {
+        return Result.Ok(())
+    }
+    let apple = ObjectiveC.load()?
+    unsafe {
+        let push = function(&apple.runtime, "objc_autoreleasePoolPush")? as PushPool
+        let pop = function(&apple.runtime, "objc_autoreleasePoolPop")? as PopPool
+        let pool = push()
+        let done = begin_session(&apple, direction)
+        pop(pool)
+        done
+    }
+}
+
+/// The device's sample rate as the iOS session reports it.
+priv fn session_sample_rate(): Option<u32> {
+    if os != Os.Ios {
+        return Option.None
+    }
+    let apple = ObjectiveC.load().ok()?
+    unsafe {
+        let session = apple.shared_session().ok()?
+        let send = apple.send as GetReal
+        let rate = send(session, apple.selector("sampleRate").ok()?)
+        if rate >= 8000.0 && rate <= 384000.0 {
+            Option.Some(rate as u32)
+        } else {
+            Option.None
+        }
+    }
+}
+
+test "a notification begins or ends an interruption" {
+    resume_audio()
+    // A begin that only reports a past suspension has no end, so it is ignored.
+    on_interruption(1, -1, 1)
+    assert(!audio_interrupted())?
+    on_interruption(1, -1, 0)
+    assert(audio_interrupted())?
+    // The end of a call the user moved on from: the app stays quiet.
+    on_interruption(0, 0, -1)
+    assert(audio_interrupted())?
+    let before = restart_count()
+    on_interruption(0, 1, -1)
+    assert(!audio_interrupted())?
+    assert_eq(restart_count(), before + 1)?
+    // A notification without its dictionary changes nothing.
+    on_interruption(-1, -1, -1)
+    assert(!audio_interrupted())?
+}
+
+test "only iOS has a session to prepare" {
+    if os != Os.Ios {
+        assert(prepare_session(StreamDirection.Input).is_ok())?
+        assert(session_sample_rate().is_none())?
+    }
+}

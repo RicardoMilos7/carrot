@@ -2,6 +2,10 @@
 
 Not a build hook. Invoked manually, for example:
   python3 packages/gpu/tools/provider.py target/wgpu
+  python3 packages/gpu/tools/provider.py --target aarch64-linux-android target/wgpu-android
+
+Android gets the shared library to package under lib/<abi>. iOS gets the static
+library to link into the app, because an app may not carry a loose dylib.
 """
 import hashlib
 import io
@@ -14,6 +18,10 @@ from zipfile import ZipFile
 VERSION = "v29.0.1.1"
 RELEASE = "https://github.com/gfx-rs/wgpu-native/releases/download"
 SHA256 = {
+    "android-aarch64": "721741f1b05a20c1738166bedf7a5efb2ba4b382da689526d3fc33de22bdd573",
+    "android-x86_64": "ef16fc0644bf0e308a39ac4516742da8e22d8c201d3a542cc5baf533d272c491",
+    "ios-aarch64": "e36c9913b9e5095a530fa9121c50b16a4e3dd020e1eebf601f2f47ce24d56941",
+    "ios-aarch64-simulator": "750e706765bef3744313745194774d095c916fc21d2a0e7d4d7b0bc4d0c92789",
     "linux-aarch64": "015fcdf1dbae82e614a783cc38017e5399ae0927a889fe9b69c9b664bc61b47a",
     "linux-x86_64": "95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a",
     "macos-aarch64": "a5797a37b1adf720bcd5dcffb291edbbd5b7b14be0a3874c28e6393a655a7a3e",
@@ -30,6 +38,10 @@ TRIPLE_TO_TARGET = {
     "x86_64-apple-darwin": ("macos-x86_64", "libwgpu_native.dylib"),
     "x86_64-pc-windows-msvc": ("windows-x86_64-msvc", "wgpu_native.dll"),
     "aarch64-pc-windows-msvc": ("windows-aarch64-msvc", "wgpu_native.dll"),
+    "aarch64-linux-android": ("android-aarch64", "libwgpu_native.so"),
+    "x86_64-linux-android": ("android-x86_64", "libwgpu_native.so"),
+    "aarch64-apple-ios": ("ios-aarch64", "libwgpu_native.a"),
+    "aarch64-apple-ios-sim": ("ios-aarch64-simulator", "libwgpu_native.a"),
 }
 
 
@@ -74,7 +86,7 @@ if __name__ == "__main__":
     if len(args) == 3 and args[0] == "--target":
         triple = args[1]
         out_dir = args[2]
-    elif len(args) == 1:
+    elif len(args) == 1 and not args[0].startswith("-"):
         out_dir = args[0]
     else:
         raise SystemExit("usage: provider.py [--target TRIPLE] OUTPUT_DIRECTORY")

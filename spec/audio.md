@@ -1,6 +1,6 @@
 # Audio (`audio` official package)
 
-Issue: #627.
+Issues: #627, #2118.
 
 The `audio` official package provides pure-Carrot audio decoding and encoding, sample-format and sample-rate
 conversion, DSP utilities, a real-time-safe callback API, and cross-platform playback and capture backends built on
@@ -53,11 +53,17 @@ the `windows`, `linux`, and `macos` platform binding packages.
   - `BackendKind.CoreAudio` (macOS default) provides live `AudioQueue` playback, capture, and HAL discovery by loading
     `AudioToolbox` (and `CoreAudio`/`CoreFoundation`) dynamically via `std.dylib.Library`, bridging zero-allocation,
     lock-free `c` callbacks to Carrot worker threads through `RingBuffer`.
+    It is also the iOS default, where the same `AudioQueue` calls run under the app's `AVAudioSession` (AUD13).
+  - `BackendKind.AAudio` (Android default) provides live playback and capture by loading `libaaudio.so` at run time
+    (AUD13).
   - `BackendKind.Null` provides a paced OS-thread virtual backend on all platforms; `OfflineRenderer` runs callbacks
     synchronously and deterministically.
   - Parameter negotiation helpers (`negotiate_wasapi_params`, `negotiate_alsa_params`, `negotiate_coreaudio_params`)
     and `parse_proc_asound_pcm` remain available on all hosts; requesting a backend on an unsupported OS (or when
     `libasound.so.2` / `AudioToolbox` is absent) returns `AudioError.Unsupported`.
+  - `Null` runs only when the caller names it. When `detect_backend()` finds no live backend, a stream opened without a
+    backend fails with `AudioError.Unsupported`; it never plays silently. `BackendKind.is_live()` is false for `Null`
+    alone, and `backend()` on a stream reports what really runs.
 - **AUD10 (Platform bindings):** Platform audio declarations live in `packages/windows/src/winmm.ct`,
   `packages/windows/src/wasapi.ct`, `packages/linux/src/alsa.ct`, `packages/linux/src/pulse.ct`, and
   `packages/macos/src/coreaudio.ct`. `packages/audio/carrot.toml` links only `winmm` and `ole32` on Windows
@@ -87,10 +93,40 @@ the `windows`, `linux`, and `macos` platform binding packages.
   - `Player`, `AudioRecorder`, `Mixer`, `StreamConfig`, and `BackendKind.Null` provide deterministic known-signal,
     looping, seek, finish, loss, capture, and mixing tests without hardware.
 
+- **AUD13 (Android and iOS):**
+  - **Path.** The app's callback runs on a worker thread and fills a pre-allocated `RingBuffer`. The system's real-time
+    callback only moves samples between that ring and the system's block. It takes no lock, allocates nothing, and runs
+    no app code; when the ring is short it writes silence and counts an underrun.
+  - **Formats.** Streams carry `I16` or `F32`. AAudio accepts 8000–192000 Hz and up to 8 channels, and converts to the
+    device's own rate; another request is an error, not a substitution. `AudioQueue` converts in the same way.
+  - **Routes.** `list_devices` reports the system's own route in each direction, because neither system lists devices to
+    native code. The ids are `aaudio:out`, `aaudio:in`, `coreaudio:out`, and `coreaudio:in`. Android also accepts
+    `aaudio:<id>` with an id from Java's `AudioDeviceInfo.getId()`. iOS chooses the route itself, so another id is
+    `AudioError.DeviceError`.
+  - **Permission.** Opening capture without the microphone permission is `AudioError.PermissionDenied`, with what the
+    app has to declare and ask for. The package never shows the system's question itself. Android 10 and 11 do not tell
+    native code whether the permission is held, so there the failure is an `AudioError.DeviceError` that names
+    `RECORD_AUDIO`.
+  - **Interruptions.** `interrupt_audio()` holds every live stream of the process and `resume_audio()` releases them;
+    `audio_interrupted()` and `interrupted()` on a stream tell. A held stream reports `Paused`, keeps its position, and does not
+    call back. A stream the app paused itself stays paused afterwards. On iOS the package does both on
+    `AVAudioSession`'s interruption notifications, and starts the queues again after a media-services reset or when the
+    app becomes active. On Android the app forwards audio focus and the activity's pause, because native code cannot
+    observe them.
+  - **Loss.** When the route goes away, AAudio playback and capture reopen on the new one for up to 2 seconds. After
+    that `device_lost` is set and stays set.
+
 ## Tests
 
 - Unit and doc tests: `packages/audio/src/tests.ct`, `packages/audio/src/engine_tests.ct`, and inline `///` doc examples (`carrot test packages/audio` in
   debug and release, including leak checking). Runnable examples: `packages/audio/examples/tone.ct` (`--list-devices`, `--play`, `--offline`, `--record`) and `mic_meter.ct --record`.
+- Mobile: `tests/mobile_native` runs one app on an Android emulator and an Apple Silicon iOS Simulator in the Radish
+  mobile workflow. It checks the reported backend, plays 72,000 frames of a tone to the end, refuses capture without the
+  permission, and holds and releases the audio (on iOS from an `AVAudioSession` interruption). The two device triples
+  are linked with the same app.
+- By hand, on a physical phone: that the tone is audible and clean on the speaker, wired, and Bluetooth routes; that a
+  recording from the real microphone contains the sound; that a phone call and unplugging a headset behave as in AUD13;
+  and the latency. An emulator proves none of these, and no automated run claims them.
 - Platform binding tests: `carrot test packages/windows`, `carrot test packages/linux`, `carrot test packages/macos`.
 - Reference media fixtures: `tests/audio/expected.tsv` (14 WAV, FLAC, Ogg Vorbis, and MP3 CBR/VBR fixtures generated
   with `ffmpeg`) verified by `tests/driver/src/programs/audio.txt` via `target/carrot_test_driver check_audio`.

@@ -4,8 +4,8 @@
 //
 // `f64.parse(s)` is the std function `f64_parse` (the compiler maps `T.name` on a float type to `T_name`, as it
 // does for the integer types). After checking the grammar, use the C library's `strtod`/`strtof` on native and
-// WASI targets, or the browser runtime's decimal-to-binary64 conversion for browser `f64.parse`. The conversion
-// rounds correctly, so `f64.parse(x.to_string()) == x` for every finite `x` (spec/format.md, FM7).
+// WASI targets, or the browser runtime's decimal-to-binary64 conversion, which `f32.parse` narrows without rounding
+// twice. The conversion rounds correctly, so `f64.parse(x.to_string()) == x` for every finite `x` (spec/format.md, FM7).
 //
 // The functions that lower to an LLVM intrinsic or a C math library call are compiler methods; the ones below are
 // extension methods (spec/extensions.md) written in Carrot, once per type because the language has no numeric
@@ -248,9 +248,120 @@ priv fn f32_parse(s: str): Result<f32, ParseFloatError> {
     if !is_float_text(s) {
         return Result.Err(ParseFloatError.Invalid)
     }
-    let text = CString.from(s)
-    let value = unsafe { strtof(text.as_ptr(), CPtr<CPtr<CChar>>.null()) }
-    Result.Ok(value)
+    if os == Os.Browser {
+        // The browser converts text to `f64` only (issue #2124).
+        let bytes = s.as_bytes()
+        let wide = unsafe { __browser_parse_f64((&bytes[0]) as CPtr<u8>, bytes.len()) }
+        Result.Ok(narrow_parsed(s, wide))
+    } else if s.len() > 512 {
+        let shortened = shorten_float_text(s)
+        let text = CString.from(shortened.as_str())
+        let value = unsafe { strtof(text.as_ptr(), CPtr<CPtr<CChar>>.null()) }
+        Result.Ok(value)
+    } else {
+        let text = CString.from(s)
+        let value = unsafe { strtof(text.as_ptr(), CPtr<CPtr<CChar>>.null()) }
+        Result.Ok(value)
+    }
+}
+
+/// The `f32` nearest to the number in `text`, a validated decimal float, given `wide`, the `f64` nearest to it.
+///
+/// Rounding `wide` gives the same `f32` as rounding the number itself, except when `wide` is exactly half way between
+/// two `f32` values: the number can be a little to one side of it, and only its digits say which.
+priv fn narrow_parsed(text: str, wide: f64): f32 {
+    let near = wide as f32
+    let size = wide.abs()
+    // Past the largest `f32`, the next value would be 2^128, and the point half way to it is an `f64` as well.
+    let limit = 340282366920938463463374607431768211456.0
+    let bits = (near.abs()).to_bits()
+    let near_size = if near.is_infinite() { limit } else { near.abs() as f64 }
+    if wide.is_nan() || wide.is_infinite() || near_size == size {
+        return near
+    }
+    // The `f32` on the other side of `wide`. `near` is not zero here unless `wide` is below the smallest one.
+    let other_bits = if near_size > size { bits - 1 } else { bits + 1 }
+    let other = f32.from_bits(other_bits)
+    let other_size = if other.is_infinite() { limit } else { other as f64 }
+    // Neighboring values and their middle are few bits apart, so these differences are exact.
+    if (near_size - size).abs() != (other_size - size).abs() {
+        return near
+    }
+    let nearest = match compare_magnitude(text, size) {
+        Ordering.Equal => return near,
+        Ordering.Less => if near_size < size { bits } else { other_bits }
+        Ordering.Greater => if near_size > size { bits } else { other_bits }
+    }
+    let value = f32.from_bits(nearest)
+    if wide < 0.0 {
+        -value
+    } else {
+        value
+    }
+}
+
+/// Compares the magnitude of the number in `text`, a validated decimal float other than zero, with `size`, a positive
+/// finite `f64`. Both are written as `0.d1d2d3... * 10^point` without a leading zero, and compared exactly.
+priv fn compare_magnitude(text: str, size: f64): Ordering {
+    let shortened = shorten_float_text(text)
+    let mut digits = List<u8>.new()
+    let mut exponent = String.new()
+    let mut in_exponent = false
+    for b in shortened.as_bytes() {
+        if in_exponent {
+            exponent.push(b as char)
+        } else if b == 101 {
+            in_exponent = true
+        } else if b >= 48 {
+            digits.push(b - 48)
+        }
+    }
+    // `shorten_float_text` writes one digit before the point.
+    let point = i64.parse(exponent.as_str()).unwrap_or(0) + 1
+
+    // `size` is `mantissa * 2^power`: its digits come from multiplying by 2, or by 5 and moving the point.
+    let raw = size.to_bits()
+    let field = ((raw >> 52) & 2047) as i64
+    let fraction = raw & 4503599627370495
+    let mut mantissa = if field == 0 { fraction } else { fraction | 4503599627370496 }
+    let subnormal: i64 = 1
+    let mut power = (if field == 0 { subnormal } else { field }) - 1075
+    while mantissa % 2 == 0 {
+        mantissa = mantissa / 2
+        power = power + 1
+    }
+    // The least significant digit first.
+    let mut exact = List<u8>.new()
+    while mantissa > 0 {
+        exact.push((mantissa % 10) as u8)
+        mantissa = mantissa / 10
+    }
+    let factor: u8 = if power < 0 { 5 } else { 2 }
+    for _ in 0..power.abs() {
+        let mut carry: u8 = 0
+        for i in 0..exact.len() {
+            let product = exact[i] * factor + carry
+            exact[i] = product % 10
+            carry = product / 10
+        }
+        if carry > 0 {
+            exact.push(carry)
+        }
+    }
+    let moved: i64 = if power < 0 { power } else { 0 }
+    let exact_point = (exact.len() as i64) + moved
+    if point != exact_point {
+        return point.cmp(&exact_point)
+    }
+    let len = if digits.len() > exact.len() { digits.len() } else { exact.len() }
+    for i in 0..len {
+        let a: u8 = if i < digits.len() { digits[i] } else { 0 }
+        let b: u8 = if i < exact.len() { exact[exact.len() - 1 - i] } else { 0 }
+        if a != b {
+            return a.cmp(&b)
+        }
+    }
+    Ordering.Equal
 }
 
 // ---- Constants (spec/stdlib.md, "Float functions") ----
@@ -1197,4 +1308,62 @@ test "float clamp abort" {
 test "float clamp nan abort" {
     println("before")
     println("{}", (1.0).clamp(f64.NAN, 3.0))
+}
+
+// The browser's `f32.parse` (issue #2124) starts from the nearest `f64`; the C library's `strtof` is the oracle here.
+test "narrowing a parsed f64 rounds the text once" {
+    let long = "1.00000005960464477539062500000000000000000000000000000000000000000000000000001"
+    let texts = [
+        "0",
+        "-0",
+        "1.25",
+        "0.1",
+        "16777217",
+        "16777217.0000000000000000000000001",
+        "16777216.9999999999999999999999",
+        "16777219",
+        "-16777217.0000000000000000000000001",
+        "1.000000059604644775390625",
+        "1.000000059604644775390624999999999999",
+        "1.000000178813934326171875",
+        "1.00000017881393432617187500000000001",
+        long,
+        "3.4028234e38",
+        "3.4028235677973366e38",
+        "340282356779733661637539395458142568447.9999",
+        "340282356779733661637539395458142568448",
+        "1e39",
+        "-1e39",
+        "1e400",
+        "1e-400",
+        "7.006492321624085e-46",
+        "7.00649232162408535461864791644958065640130970938257885878534141944895541342930300743319094181060791015624e-46",
+        "7.00649232162408535461864791644958065640130970938257885878534141944895541342930300743319094181060791015625e-46",
+        "7.00649232162408535461864791644958065640130970938257885878534141944895541342930300743319094181060791015626e-46",
+        "1.1754943508222875e-38",
+        "1.17549429e-38",
+        "8.5899345919999999999999999999e9",
+        "inf",
+        "-infinity",
+    ]
+    for text in texts {
+        let wide = f64.parse(text).unwrap()
+        assert_eq(narrow_parsed(text, wide).to_bits(), f32.parse(text).unwrap().to_bits())?
+    }
+    assert(narrow_parsed("nan", f64.NAN).is_nan())?
+}
+
+test "narrowing agrees with strtof around every kind of midpoint" {
+    // For a spread of `f32` values: the exact middle to the next value, and that text with its last digit moved.
+    let mut bits: u32 = 1
+    while bits < 2139095039 {
+        let middle = ((f32.from_bits(bits) as f64) + (f32.from_bits(bits + 1) as f64)) / 2.0
+        let exact = format("{middle:.160}")
+        for tail in ["", "1"] {
+            let text = exact + tail
+            let wide = f64.parse(text.as_str()).unwrap()
+            assert_eq(narrow_parsed(text.as_str(), wide).to_bits(), f32.parse(text.as_str()).unwrap().to_bits())?
+        }
+        bits = bits + 21390953
+    }
 }

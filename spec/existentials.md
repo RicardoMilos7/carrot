@@ -138,11 +138,13 @@ not declare, even if the concrete type has it: the static type is the interface.
 
 ## AN6: `downcast` and `is`
 
-Two compiler-known methods are available on every `any I`:
+Four compiler-known methods are available on every `any I`:
 
 ```
 x.is<T>(): bool             // does the box hold exactly a T?
 x.downcast<T>(): Option<T>  // the value, or None when the box holds another type
+x.downcast_ref<T>(): Option<&T>          // a view of the value in the box
+x.downcast_mut<T>(): Option<&mut T>      // the same, to change it
 ```
 
 `T` must implement `I` (E0141) and be first-class (E0120). Type identity is the identity of the **monomorphized**
@@ -151,8 +153,15 @@ type: `Pair<i32>` and `Pair<i64>` are different types, and each generic instance
 `is` borrows the box and reads its type identity. `downcast` consumes the box (`self`): on a match it moves the
 value out of the allocation and frees the allocation without running the drop, so the value is dropped exactly once
 by its new owner; on a mismatch it drops the boxed value through the vtable and frees the allocation, and returns
-`Option.None`. There is no borrow-returning downcast: a value moved out of the box is owned, so `List<any I>` can be
-drained.
+`Option.None`. A value moved out of the box is owned, so `List<any I>` can be drained.
+
+`downcast_ref` and `downcast_mut` borrow the box and leave the value in it (issue #2121). They allocate nothing, copy
+nothing, and run no drop, whatever the answer is. `downcast_ref` takes the box as `&self` and `downcast_mut` as `&mut
+self`, so `x` may be a box, an `&any I` or `&mut any I`, a field, or an element, and `downcast_mut` through a place that is
+not mutable is E0113. The result is a reference into the box (`spec/memory-rules.md`, RF3): while it is used the box may not
+be changed, moved, dropped, or, after `downcast_mut`, read (E0111), and a function may return it from a borrowed parameter
+but not from its own box (E0122). An `any I` made from a reference to a value of type `T` (AN3) gives a reference to that
+value. The value may be stored where any reference may.
 
 Method-level type arguments are written after the member name (`x.downcast<Circle>()`), following the type-argument
 spelling used for `Type<i32>.new()` (grammar rule 8.2).
@@ -294,8 +303,8 @@ the value moved out of the box, with type `T`; `_` binds nothing, and the value 
 
 1. **The scrutinee is consumed.** A `match` that has a type arm moves its scrutinee into a hidden local, like `let`
    (AN7), so a named `any I` is moved and using it afterwards is E0100. A borrowed `any I` (a `&any I`
-   parameter) cannot be matched this way: moving out of a borrow is already an error. There is no borrowing type pattern,
-   for the reason there is no borrowing `downcast` (AN6).
+   parameter) cannot be matched this way: moving out of a borrow is already an error. There is no borrowing type pattern;
+   `if let Option.Some(e) = err.downcast_ref<ParseError>()` is the form for one (AN6).
 2. **Only the arm that matches moves out of the box.** The first type arm, in order, whose `T` the box holds runs
    with `name` bound to the moved value, and the box's allocation is freed without running the drop (as `downcast`
    does). The arms are tried in order, so the first matching type wins.
@@ -329,7 +338,7 @@ The executable form is `tests/m15_any/`. The programs that run are modules of th
 | AN3 | `any_return_and_field.ct`, `heterogeneous_list.ct`, `box_view.ct` (E0120), `not_implementing.ct` (E0141), `builtin_display_view.ct` (E0120), `moved_into_box.ct` (E0100) |
 | AN4 | `impl_parameter.ct`, `impl_method.ct`, `impl_not_parameter.ct` (E0201); the return-type run test is issue #926 |
 | AN5 | `any_basics.ct`, `generic_interface.ct`, `requires_methods.ct`, `any_default_method.ct`, `any_exclusivity.ct` (E0110/E0113), `unknown_any_method.ct` (E0002) |
-| AN6 | `downcast.ct`, `downcast_generic.ct`, `marker_interface.ct`, `not_implementing.ct` (E0141) |
+| AN6 | `downcast.ct`, `downcast_generic.ct`, `downcast_borrowed.ct`, `marker_interface.ct`, `not_implementing.ct` (E0141), `downcast_borrowed_misuse.ct` (E0111, E0113, E0120, E0122, E0141) |
 | AN8, AN9 | `display_any.ct`, `debug_any.ct`, `requires_methods.ct`, `not_interface.ct` (E0200) |
 | AN14 | `builtin_display_box.ct`, `builtin_debug_box.ct`, `builtin_display_downcast.ct`, `builtin_display_view.ct` (E0120) |
 | AN13 | `any_upcast.ct`, `any_upcast_not_required.ct` (E0003) |

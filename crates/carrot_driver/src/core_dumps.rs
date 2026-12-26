@@ -28,7 +28,10 @@ mod system {
         if unsafe { libc::getrlimit(libc::RLIMIT_CORE, &mut old) } != 0 {
             return None;
         }
-        let new = libc::rlimit { rlim_cur: NO_DUMP.min(old.rlim_max), rlim_max: old.rlim_max };
+        // Outside Linux `NO_DUMP` is zero, which no limit is below.
+        #[allow(clippy::unnecessary_min_or_max)]
+        let rlim_cur = NO_DUMP.min(old.rlim_max);
+        let new = libc::rlimit { rlim_cur, rlim_max: old.rlim_max };
         (new.rlim_cur != old.rlim_cur && set(&new)).then_some(Limit(old))
     }
 

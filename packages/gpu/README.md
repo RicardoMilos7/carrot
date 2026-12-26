@@ -513,6 +513,38 @@ surface receives converted straight-alpha pixels before any sRGB
 transfer. The compositor and window host still determine whether the
 window can be translucent.
 
+## Run on Android and iOS
+
+Install the pinned provider for each target you ship:
+
+```sh
+python3 packages/gpu/tools/provider.py --target aarch64-linux-android vendor/wgpu/aarch64-linux-android
+python3 packages/gpu/tools/provider.py --target aarch64-apple-ios vendor/wgpu/aarch64-apple-ios
+```
+
+With Radish, name the directory in `radish.toml`, and `radish build` packages
+the file for the target it builds:
+
+```toml
+[mobile]
+wgpu = "vendor/wgpu"
+```
+
+In your own project, put the Android `.so` under `lib/<abi>/` in the APK. Link
+the iOS `.a` into the app with `-force_load` and `-Wl,-export_dynamic`: an iOS
+app cannot carry a loose dynamic library, and the package finds the provider's
+functions by name at run time.
+
+Create the surface with `Device.android_surface` (an `ANativeWindow`) or
+`Device.metal_surface` (a `CAMetalLayer`). The surface keeps a reference to
+that object. Drop the surface before Android's window-destroyed callback
+returns. On iOS, resize to zero when the app enters the background and
+back when it returns. Android tries Vulkan and then OpenGL ES; iOS uses Metal.
+
+`tests/mobile_native` is a complete app with both hosts. See
+[GB9](https://github.com/RicardoMilos7/carrot/blob/main/spec/gpu-backends.md)
+for what runs in an emulator and what still needs a physical device.
+
 ## Draw a textured mesh in a native window
 
 `examples/windowed_cube.ct` keeps camera transforms in a uniform buffer,

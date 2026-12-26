@@ -1,0 +1,71 @@
+//! The wgpu-native provider of an app that draws with the `gpu` package itself.
+//!
+//! Radish's own presenter does not need it. `packages/gpu/tools/provider.py`
+//! installs the pinned file; the CLI never downloads one.
+
+priv use std.fs.File
+priv use std.path.Path
+
+priv use mobile_config.MobileTarget
+priv use project_assets.owned_path
+priv use project_config.ProjectConfig
+
+/// `ET_DYN`, the ELF file type of a shared library, stored in bytes 16 and 17.
+priv const SHARED_OBJECT: u8 = 3
+
+priv fn head(path: str): Result<List<u8>, String> {
+    let mut file = File.open(path).map_err(|why| format("Cannot open {path}: {why}"))?
+    let mut bytes = List<u8>.new()
+    file.read_exact(&mut bytes, 20).map_err(|why| format("Cannot read {path}: {why}"))?
+    Result.Ok(bytes)
+}
+
+priv fn right_kind(bytes: [u8], platform: MobileTarget): bool {
+    if !platform.is_android() {
+        return bytes.starts_with("!<arch>\n".as_bytes())
+    }
+    let machine: u8 = if platform == MobileTarget.AndroidArm { 183 } else { 62 }
+    bytes.starts_with("\x7fELF\x02\x01".as_bytes())
+        && bytes[16] == SHARED_OBJECT
+        && bytes[17] == 0
+        && bytes[18] == machine
+        && bytes[19] == 0
+}
+
+/// The provider for this target, or `None` when the project names no directory.
+/// A project that asks for one gets an error here, not a black screen later.
+fn wgpu_provider(config: &ProjectConfig, platform: MobileTarget): Result<Option<String>, String> {
+    let directory = match config.mobile_wgpu {
+        Option.Some(directory) => directory.as_str(),
+        Option.None => return Result.Ok(Option.None),
+    }
+    let triple = platform.triple()
+    let name = if platform.is_android() { "libwgpu_native.so" } else { "libwgpu_native.a" }
+    let relative = Path.new(directory).join(triple).join(name).as_str().replace("\\", "/")
+    let help = format("run packages/gpu/tools/provider.py --target {triple} {directory}/{triple}")
+    let path = match owned_path(config.root.as_str(), relative.as_str()) {
+        Result.Ok(path) => path,
+        Result.Err(why) => return Result.Err(format("{why}; {help}")),
+    }
+    if !right_kind(head(path.as_str())?.as_slice(), platform) {
+        return Result.Err(format("{relative} is not a wgpu-native library for {triple}; {help}"))
+    }
+    Result.Ok(Option.Some(path))
+}
+
+test "a provider must have the file kind and machine of its target" {
+    let mut elf = "\x7fELF\x02\x01\x01".as_bytes().to_list()
+    while elf.len() < 20 {
+        elf.push(0)
+    }
+    elf[16] = 3
+    elf[18] = 183
+    assert(right_kind(elf.as_slice(), MobileTarget.AndroidArm))?
+    assert(!right_kind(elf.as_slice(), MobileTarget.AndroidX64))?
+    assert(!right_kind(elf.as_slice(), MobileTarget.IosDevice))?
+    elf[16] = 2
+    assert(!right_kind(elf.as_slice(), MobileTarget.AndroidArm))?
+    let archive = "!<arch>\n0123456789ab"
+    assert(right_kind(archive.as_bytes(), MobileTarget.IosDevice))?
+    assert(!right_kind(archive.as_bytes(), MobileTarget.AndroidArm))?
+}

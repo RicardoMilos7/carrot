@@ -1,0 +1,124 @@
+// Lent closures across threads and tasks, and as the callbacks of locks and condition variables (CL12, issue #2125).
+
+struct Jobs {
+    waiting: List<i32>,
+    taken: i32,
+    closed: bool,
+}
+
+test "threads share one lent closure for a contended lock" {
+    let step = 1
+    let total = Mutex.new(0)
+    let add = |sum: &mut i32| { *sum = *sum + step }
+    let work = || {
+        for _ in 0..2000 {
+            total.lock(&add)
+        }
+    }
+    thread.scope(|s| {
+        for _ in 0..4 {
+            s.spawn(&work)
+        }
+    })
+    assert_eq(total.lock(|sum| *sum), 8000)?
+}
+
+test "tasks share one lent closure for a contended lock" {
+    let total = Mutex.new(0)
+    let add = |sum: &mut i32| { *sum = *sum + 1 }
+    let work = || {
+        for _ in 0..500 {
+            total.lock(&add)
+        }
+    }
+    task.scope(|s| {
+        for _ in 0..8 {
+            s.spawn(&work)
+        }
+    })
+    assert_eq(total.lock(|sum| *sum), 4000)?
+}
+
+test "a queue waits and wakes with lent closures" {
+    let jobs = Mutex.new(Jobs { waiting: List<i32>.with_capacity(4), taken: 0, closed: false })
+    let ready = Condvar.new()
+    let empty = |j: &mut Jobs| j.waiting.len() == 0 && !j.closed
+    let take = |j: &mut Jobs| {
+        match j.waiting.pop() {
+            Option.Some(n) => {
+                j.taken = j.taken + n
+                true
+            }
+            Option.None => false,
+        }
+    }
+    let close = |j: &mut Jobs| { j.closed = true }
+    let consume = || {
+        loop {
+            ready.wait_while(&jobs, &empty)
+            // Another consumer may have been quicker; only a closed and empty queue ends the loop.
+            if !jobs.lock(&take) && jobs.lock(|j| j.closed && j.waiting.len() == 0) {
+                break
+            }
+        }
+    }
+    thread.scope(|s| {
+        s.spawn(&consume)
+        s.spawn(&consume)
+        for n in 1..=1000 {
+            jobs.lock(|j| j.waiting.push(n))
+            ready.notify_one()
+        }
+        jobs.lock(&close)
+        ready.notify_all()
+    })
+    assert_eq(jobs.lock(|j| j.taken), 500500)?
+}
+
+test "a read-write lock takes lent closures" {
+    let lock = RwLock.new(1)
+    let bump = |v: &mut i32| { *v = *v + 1 }
+    let look = |v: &i32| *v
+    lock.write(&bump)
+    lock.write(&bump)
+    assert_eq(lock.read(&look), 3)?
+}
+
+test "a lock takes a lent closure and gives back its result" {
+    let m = Mutex.new(0)
+    let add = |s: &mut i32| { *s = *s + 1 }
+    let read = |s: &mut i32| *s
+    for _ in 0..100 {
+        m.lock(&add)
+    }
+    assert_eq(m.lock(&read), 100)?
+    assert_eq(m.try_lock(&read), Option.Some(100))?
+}
+
+struct Loud {
+    log: Shared<Mutex<List<i32>>>,
+    id: i32,
+}
+
+Loud : Drop {
+    fn drop(&mut self) {
+        let id = self.id
+        self.log.get().lock(|l| l.push(id))
+    }
+}
+
+fn call_once<F: FnOnce(i32): i32>(f: F): i32 {
+    f(1)
+}
+
+test "the record is dropped once, by the closure and not by its views" {
+    let log = Shared.new(Mutex.new(List<i32>.new()))
+    {
+        let owned = Loud { log: log.clone(), id: 7 }
+        let call: Fn(i32): i32 = |x| x + owned.id
+        assert_eq(call_once(&call), 8)?
+        assert_eq(call_once(&call), 8)?
+        assert_eq(log.get().lock(|l| l.len()), 0)?
+    }
+    assert_eq(log.get().lock(|l| l.len()), 1)?
+}

@@ -41,7 +41,7 @@ dependencies = ["simd"]
 name = "gpu"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:79a4c30ad01c3282094dbc90b2c3e8fa43da3af8adef0f017cd5319d18ee655c"
+checksum = "sha256:36c206eb93f4a5aea2421b084ddde220f49b934b4f5a6edc10ffb67893dac6ae"
 dependencies = ["window_handles"]
 
 [[package]]

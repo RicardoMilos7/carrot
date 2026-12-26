@@ -117,7 +117,8 @@ XC10. A build script (`build.ct`) runs on the host, so it is compiled for the ho
 (`spec/build-scripts.md`). The package it generates code for is built for `--target`.
 
 XC11. `carrot check --target <triple>` type-checks, evaluates `const`s, and runs the memory checks with the target's
-facts (XC2). It generates no code and links nothing, so it needs no cross toolchain.
+facts (XC2). It generates no code and links nothing, so it needs no cross toolchain. `carrot lint --target <triple>` does
+the same before it lints (`spec/lint.md`, LN55).
 
 ## What is not supported
 

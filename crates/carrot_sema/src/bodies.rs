@@ -1049,6 +1049,8 @@ impl<'a> Uses<'a> {
             K::BoxAny { value, .. }
             | K::AnyIs { value, .. }
             | K::AnyDowncast { value, .. }
+            | K::AnyDowncastRef { value, .. }
+            | K::ClosureView(value)
             | K::AnyUpcast { value, .. } => self.expr(value),
             K::ConstCond(inner) | K::ConstAssert { cond: inner, .. } => self.expr(inner),
             K::StringAsStr(inner)

@@ -1,0 +1,85 @@
+//@ carrot-test passed=6 failed=0
+// The public `f32` parser rounds the text once, on every target (issue #2124), and JSON reads it back exactly.
+use json
+
+struct Sample : Serialize, Deserialize {
+    x: f32,
+    all: List<f32>,
+}
+
+fn bits(text: str): u32 {
+    f32.parse(text).unwrap().to_bits()
+}
+
+test "binary32 parser preserves grammar and specials" {
+    assert_eq(f32.parse("1.25").unwrap(), 1.25)?
+    assert_eq(f32.parse(".25e+1").unwrap(), 2.5)?
+    assert_eq(f32.parse("123.").unwrap(), 123.0)?
+    for bad in ["", " 1.0", "0x1p0", "1e", "1e+-1", "1.0f", "--1"] {
+        assert(f32.parse(bad).is_err())?
+    }
+    assert_eq(f32.parse("+InFiNiTy").unwrap(), f32.INFINITY)?
+    assert_eq(f32.parse("-INF").unwrap(), f32.NEG_INFINITY)?
+    assert(f32.parse("-NaN").unwrap().is_nan())?
+}
+
+test "binary32 parser overflows, underflows, and keeps the sign of zero" {
+    assert_eq(bits("-0.000"), 0x80000000)?
+    assert_eq(bits("-1e-60"), 0x80000000)?
+    assert_eq(bits("1e-400"), 0)?
+    assert_eq(bits("3.4028234663852886e38"), 0x7f7fffff)?
+    assert_eq(bits("3.4028235677973367e38"), 0x7f800000)?
+    assert_eq(bits("3.4028235677973366e38"), 0x7f7fffff)?
+    assert_eq(bits("-1e39"), 0xff800000)?
+    assert_eq(bits("1e400"), 0x7f800000)?
+    assert_eq(bits("1.401298464324817e-45"), 1)?
+    assert_eq(bits("1.1754943508222875e-38"), 0x00800000)?
+}
+
+test "binary32 parser does not round twice" {
+    // Halfway between 1 and the next f32, and just around it: an f64 in between drops the last digits.
+    assert_eq(bits("1.000000059604644775390625"), 0x3f800000)?
+    assert_eq(bits("1.000000059604644775390625000000000000001"), 0x3f800001)?
+    assert_eq(bits("1.000000059604644775390624999999999999999"), 0x3f800000)?
+    // The same above an odd f32, where the tie goes up.
+    assert_eq(bits("1.000000178813934326171875"), 0x3f800002)?
+    assert_eq(bits("1.000000178813934326171874999999999999999"), 0x3f800001)?
+    // Half of the smallest subnormal.
+    assert_eq(bits("7.006492321624085354618e-46"), 0)?
+    assert_eq(bits("7.006492321624085354619e-46"), 1)?
+    assert_eq(bits("-7.006492321624085354619e-46"), 0x80000001)?
+}
+
+test "binary32 long decimals preserve a distant nonzero tail at a midpoint" {
+    let mut halfway = "1.000000059604644775390625".to_string()
+    for _ in 0..5000 {
+        halfway.push('0')
+    }
+    assert_eq(bits(halfway.as_str()), 0x3f800000)?
+    halfway.push('1')
+    assert_eq(bits(halfway.as_str()), 0x3f800001)?
+}
+
+test "binary32 shortest text reads back exactly" {
+    let mut pattern: u32 = 1
+    for _ in 0..2000 {
+        pattern = pattern.wrapping_mul(1664525).wrapping_add(1013904223)
+        let value = f32.from_bits(pattern)
+        if !value.is_nan() {
+            assert_eq(bits("{value}".as_str()), pattern)?
+        }
+    }
+}
+
+test "json reads and writes f32 values" {
+    let sample = Sample { x: 0.1, all: List.from([1.25, -0.0, 3.4028235e38, 1.0e-45, 16777216.0]) }
+    let text = json.to_string(&sample).unwrap()
+    let back = json.from_str<Sample>(text).unwrap()
+    assert_eq(back.x.to_bits(), sample.x.to_bits())?
+    assert_eq(back.all.len(), 5)?
+    for (i, x) in sample.all.iter().enumerate() {
+        assert_eq(back.all[i].to_bits(), x.to_bits())?
+    }
+    let exact = json.from_str<f32>("1.000000059604644775390625000000000000001").unwrap()
+    assert_eq(exact.to_bits(), 0x3f800001)?
+}

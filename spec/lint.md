@@ -20,7 +20,8 @@ command line, the exit status, and the text the output must contain. The Rust un
 
 ```
 carrot lint <file.ct | package directory> [-A <lint>]... [-W <lint>]... [-D <lint>]... [--deny-warnings]
-            [--fix [--dry-run]] [--const-steps <n>] [diagnostics]
+            [--fix [--dry-run]] [--const-steps <n>] [--target <triple>] [--features <list>]
+            [--no-default-features] [--all-features] [diagnostics]
 carrot lint --list
 carrot lint --explain <lint>
 ```
@@ -453,3 +454,12 @@ library. Tests: `crates/carrot_driver/tests/lint_incremental.rs` (cache write an
 edited and added modules, dependency/type/declaration changes including a changed path dependency, reverse `dead_code`
 and `borrow_could_own` dependencies, damaged caches, level changes, compile errors, and `--fix --dry-run`) and the cache
 unit tests in `crates/carrot_lint/src/cache.rs`.
+
+**LN55. The target and the features (issue #2119).** `carrot lint --target <triple>` lints the program as it is for that
+platform. The triples and the target facts are those of `carrot build` (`spec/cross-compilation.md`, XC1-XC2): `target.os`,
+the target tables of the manifest, and the declarations that only one target accepts (such as `js fn`) follow the
+triple, as in `carrot check --target` (XC11). It generates no code, so it needs no cross toolchain. An unknown triple is a
+usage error (status 2) that lists the supported ones. `--features <list>`, `--no-default-features`, and `--all-features`
+select features as PKG31 says. `--fix` applies the fixes of the program for that target. The options are part of the key
+of the lint cache (LN54). A lint that reads the syntax tree still sees every branch of a compile-time `if`, on every
+target. Tests: `crates/carrot_driver/tests/build_tool_issues.rs` (`lint_checks_with_the_facts_of_its_target`).

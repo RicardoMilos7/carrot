@@ -397,9 +397,10 @@ a timing guarantee.
   library must match the Carrot **target**, not just the machine running
   bindgen. A successful host build is not proof of a different target's ABI;
   compile and run a small C caller or callback on each OS/architecture you ship.
-- WASI and browsers cannot load the host's native libraries, and Carrot
-  rejects these native C ABI declarations there. Use the browser's
-  [JavaScript bridge](/guide/language-interop/) where appropriate.
+- WASI and browsers cannot load the host's native libraries. A WASI build
+  rejects these C declarations. A browser build accepts them for C code
+  compiled to WebAssembly; see [the next section](#c-in-the-browser). To call
+  the browser itself, use the [JavaScript bridge](/guide/language-interop/).
 - An unresolved symbol at link time means the declaration compiled but the
   implementation was not found. Check the symbol spelling, export visibility,
   library selection, and target architecture. A runtime loader error instead
@@ -427,3 +428,26 @@ These changes are to Carrot syntax only. A C++ header may still need its
 normal `extern "C"` linkage guard. Packing still needs the `: C` marker,
 and neither the new syntax nor a generated declaration removes the need
 for `unsafe` at a foreign call.
+
+## C in the browser
+
+A `wasm32-browser` program can link C code compiled for the same target: freestanding objects and static archives of
+them. Compile with clang and name the file by its path:
+
+```sh
+clang --target=wasm32-unknown-unknown -ffreestanding -O2 -c twice.c -o twice.o
+carrot run app.ct --target wasm32-browser --link-lib ./twice.o
+```
+
+In a package, put the path in the manifest:
+
+```toml
+[target.browser.link]
+libs = ["./libphysics.a"]
+```
+
+The declarations and the `unsafe` calls are the ones this page describes, callbacks and `: C` records included. The C code
+gets `malloc`, `free`, `memcpy`, and the other memory functions from Carrot. It has no C library beyond that, no threads,
+no C++ exceptions, and no static constructors, and it cannot import functions from JavaScript or WASI. Carrot checks each
+object before it links and says what to change. Pointers and `usize` have 32 bits in the browser, so do not assume the
+record layout of your 64-bit machine.

@@ -361,6 +361,7 @@ fn check_target_list(
     started: Instant,
 ) -> ExitCode {
     let mut targets: Vec<CheckTarget> = Vec::new();
+    let mut failed: Vec<String> = Vec::new();
     if let Some(ref bin) = args.bin_target {
         targets.push(CheckTarget {
             label: format!("bin {bin}"),
@@ -396,13 +397,21 @@ fn check_target_list(
             ] {
                 for discovered in crate::targets::discover(target, kind) {
                     let label = format!("{} {}", kind.label(), discovered.name);
-                    match crate::targets::stage_wrapper(target, &discovered, &stage_root) {
+                    match crate::targets::stage_wrapper(
+                        target,
+                        &discovered,
+                        &stage_root,
+                        crate::lock_mode(options, target),
+                    ) {
                         Ok(staged) => targets.push(CheckTarget { label, dir: staged, bin: None, mode }),
-                        Err(message) => eprintln!("error: {message}"),
+                        Err(message) => {
+                            eprintln!("error: {message}");
+                            failed.push(label);
+                        }
                     }
                 }
             }
-            if targets.is_empty() && crate::library::dir_is_any_library(target) {
+            if targets.is_empty() && failed.is_empty() && crate::library::dir_is_any_library(target) {
                 targets.push(CheckTarget {
                     label: "lib".to_string(),
                     dir: target.to_path_buf(),
@@ -412,14 +421,15 @@ fn check_target_list(
             }
         }
     }
-    if targets.is_empty() {
+    if targets.is_empty() && failed.is_empty() {
         let what = if args.bins { "binary targets" } else { "targets" };
         eprintln!("error: {} has no {what} to check with `{flag_word}`", label.display());
         return ExitCode::from(1);
     }
     let human = matches!(args.diagnostics.format, DiagnosticFormat::Human | DiagnosticFormat::Short);
-    let many = targets.len() > 1;
-    let mut failed: Vec<String> = Vec::new();
+    // A target that could not be staged failed already, and is not among `targets`.
+    let total = targets.len() + failed.len();
+    let many = total > 1;
     for check in &targets {
         if many && human && !args.diagnostics.quiet {
             eprintln!("checking {} ({})", check.label, label.display());
@@ -437,7 +447,7 @@ fn check_target_list(
         eprintln!(
             "error: `carrot check {flag_word}`: {} of {} targets failed: {}",
             failed.len(),
-            targets.len(),
+            total,
             failed.join(", ")
         );
         ExitCode::from(1)

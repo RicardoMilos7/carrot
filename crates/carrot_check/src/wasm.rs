@@ -7,7 +7,7 @@
 use carrot_diag::{Code, Diagnostics, FileId, SourceMap, Span};
 use carrot_tir::visit::{self, Visit};
 use carrot_tir::{self as tir, Builtin, ExprKind, Ty};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 /// Classification of a resolved source module, supplied by the package loader.
 #[derive(Clone, Copy, Default)]
@@ -61,11 +61,20 @@ enum Body {
     Closure(usize),
 }
 
-/// Reports unsupported operations reachable in a complete, evaluated program.
-pub fn check(program: &tir::Program, modules: &[Module], sources: &SourceMap, target: &str, diags: &mut Diagnostics) {
+/// Reports unsupported operations reachable in a complete, evaluated program. `linked` are the C symbols of the
+/// WebAssembly objects the program links (`spec/wasm-browser.md`, WB8); it is empty when it links none.
+pub fn check(
+    program: &tir::Program,
+    modules: &[Module],
+    sources: &SourceMap,
+    target: &str,
+    linked: &BTreeSet<String>,
+    diags: &mut Diagnostics,
+) {
     let mut walk = Walk {
         program,
         modules,
+        linked,
         sources,
         target,
         diags,
@@ -91,7 +100,10 @@ pub fn check(program: &tir::Program, modules: &[Module], sources: &SourceMap, ta
     }
     // C ABI exports are roots in code generation even when main does not call them.
     for (i, f) in program.functions.made().filter(|(_, f)| f.exported) {
-        if matches!(walk.module(f.span), Module::Entry) && !f.name.starts_with(tir::BROWSER_EXPORT_PREFIX) {
+        if matches!(walk.module(f.span), Module::Entry)
+            && !f.name.starts_with(tir::BROWSER_EXPORT_PREFIX)
+            && linked.is_empty()
+        {
             // The declaration check supplies E0314 on this source span.
             continue;
         }
@@ -123,6 +135,7 @@ pub fn check(program: &tir::Program, modules: &[Module], sources: &SourceMap, ta
 struct Walk<'a> {
     program: &'a tir::Program,
     modules: &'a [Module],
+    linked: &'a BTreeSet<String>,
     sources: &'a SourceMap,
     target: &'a str,
     diags: &'a mut Diagnostics,
@@ -180,7 +193,9 @@ impl Walk<'_> {
             Module::Reactor if matches!(f.name.as_str(), "std.reactor.wait_ready" | "std.reactor.set_nonblocking") => {
                 Some(Feature::Concurrency)
             }
-            _ if f.exported && !f.name.starts_with(tir::BROWSER_EXPORT_PREFIX) => Some(Feature::NativeFfi),
+            _ if f.exported && !f.name.starts_with(tir::BROWSER_EXPORT_PREFIX) && self.linked.is_empty() => {
+                Some(Feature::NativeFfi)
+            }
             _ => None,
         };
         if let Some(feature) = refused {
@@ -310,8 +325,24 @@ impl Visit for Walk<'_> {
                 | Builtin::PipeClose,
                 ..,
             ) => self.report(Feature::Process, e.span),
-            ExprKind::ExternCall(..) | ExprKind::CFunction { .. } if !self.module(e.span).is_std() => {
-                self.report(Feature::NativeFfi, e.span);
+            ExprKind::ExternCall(id, ..) | ExprKind::CFunction { id, external: true }
+                if !self.module(e.span).is_std() =>
+            {
+                let ext = &self.program.externs[id];
+                if !self.linked.contains(&ext.symbol) {
+                    self.report(Feature::NativeFfi, e.span);
+                } else if ext.blocking {
+                    // The helper threads that `blocking` needs.
+                    self.report(Feature::Concurrency, e.span);
+                }
+            }
+            // A callback for linked C code: its address is an index of the module's function table.
+            ExprKind::CFunction { id, external: false } if !self.module(e.span).is_std() => {
+                if self.linked.is_empty() {
+                    self.report(Feature::NativeFfi, e.span);
+                } else {
+                    self.function(tir::FuncId(id), e.span);
+                }
             }
             _ => {}
         }

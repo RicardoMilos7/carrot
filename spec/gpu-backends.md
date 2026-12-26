@@ -1,8 +1,8 @@
 # GPU backends and native provider
 
-Issues #625, #1351. See [GPU API](gpu.md) for user-facing behavior.
+Issues #625, #1351, #2116. See [GPU API](gpu.md) for user-facing behavior.
 
-**GB1 — one ABI.** The desktop provider is
+**GB1 — one ABI.** The native provider is
 [wgpu-native v29.0.1.1](https://github.com/gfx-rs/wgpu-native/releases/tag/v29.0.1.1).
 The pinned release headers, provenance and licenses are under
 [packages/gpu/native](../packages/gpu/native/README.md). No driver or network
@@ -14,6 +14,25 @@ of a trusted library. Otherwise use libwgpu_native.so, libwgpu_native.dylib
 or wgpu_native.dll. Missing libraries, missing entry points and incompatible
 version numbers are errors when opening the instance. The module stays
 loaded for the process lifetime, not the lifetime of a particular instance.
+
+The installer has a pinned archive for each desktop host and, with
+`--target <triple>`, for the mobile targets. Installing the same target again
+changes nothing; a different file in the way is an error, not overwritten.
+
+| Target | File | How an app carries it |
+| --- | --- | --- |
+| `aarch64-linux-android`, `x86_64-linux-android` | `libwgpu_native.so` | Under `lib/<abi>/` in the APK |
+| `aarch64-apple-ios`, `aarch64-apple-ios-sim` | `libwgpu_native.a` | Linked into the executable |
+
+On Android the lookup asks the app's own linker namespace for
+`libwgpu_native.so`. On iOS the entry points are looked up in the process
+itself, because an app cannot carry a loose dynamic library. Link the archive
+with `-force_load <file> -Wl,-export_dynamic` and the Metal, QuartzCore,
+Foundation and CoreFoundation frameworks: nothing names the entry points at
+link time, so an ordinary link would drop them. `radish build` does both from
+`[mobile].wgpu`, a directory inside the project that holds
+`<triple>/libwgpu_native.so` or `.a`. It checks the file's kind and
+architecture, and a missing file is a build error that names the installer.
 
 **GB2 - binding boundary.** Run
 `python3 packages/gpu/tools/bindgen.py --carrot target/ci/carrot --check`
@@ -39,11 +58,13 @@ no hardware exists. Within this policy its backend order is:
 | Linux | Vulkan, GL | Xlib, XCB, Wayland |
 | Windows | Dx12, Vulkan, GL | HWND |
 | macOS | Metal, Vulkan, GL | CAMetalLayer |
+| Android | Vulkan, GL | ANativeWindow |
+| iOS | Metal | CAMetalLayer |
 
 Only backends compiled into the installed provider can be selected. A Vulkan
 translation layer alone does not add Vulkan to a Metal-only build. GL includes
 OpenGL ES where exposed by the provider. For the WebAssembly target, see
-[Browser WebGPU](gpu-webgpu.md); these rules describe native desktops.
+[Browser WebGPU](gpu-webgpu.md); these rules describe native targets.
 
 **GB4 — capabilities.** Prefer high performance by default; `Power.Low` requests
 low power. An explicit fallback request requires a software adapter. A CPU
@@ -80,14 +101,25 @@ No view or pointer into a parked task's stack is handed to an asynchronous
 callback. The device retains its
 instance and adapter; every child retains the device context, including the
 callback messages. Build-profile debug assertions enable native debugging
-and validation flags by default. Layers still need to be installed by the
+and validation flags by default. On Android they enable validation alone: the
+debugging flag marks shaders with a source language that older Vulkan drivers,
+the emulator's among them, do not accept. Layers still need to be installed by the
 host. Message text is copied, bounded and UTF-8 aligned before callback return.
 
 **GB6 — window handles.** Pass a real Win32 HWND/HINSTANCE pair, Xlib display
 and XID, XCB connection and XID, or Wayland display and wl_surface through
-`Device.surface`. On macOS call `Device.metal_surface` with the view's active
-CAMetalLayer, not its NSView address. Keep the display, window and layer
-alive and obey the host thread restrictions until the surface drops. Never
+`Device.surface`. On macOS and iOS call `Device.metal_surface` with the view's
+active CAMetalLayer, not its NSView or UIView address. On Android call
+`Device.android_surface` with the ANativeWindow. A null handle is an error on
+every platform, and so is a call for another platform's window. On Apple systems an
+object that is not a CAMetalLayer is refused before the provider sees it.
+The surface takes its own reference to the layer or the ANativeWindow and gives
+it back after the provider's surface is gone, so the object cannot be freed
+under a live surface. That does not keep it usable: on Android, drop the
+surface before `surfaceDestroyed` (or `onNativeWindowDestroyed`) returns, and
+create another for the next window. When an iOS app enters the background,
+resize to zero, and resize back when it returns. Keep a display and a desktop
+window alive and obey the host thread restrictions until the surface drops. Never
 pass mock or synthetic handles. Capability selection prefers non-sRGB BGRA8
 or RGBA8 and FIFO where available. For an sRGB-only surface the blit shader
 undoes the transfer function before hardware encoding. A minimized surface
@@ -120,3 +152,23 @@ Metal device. `--allow-no-adapter` is reserved for runners with a working
 provider but no exposed adapters. Missing backends report a reason. Missing
 libraries, validation failures, rejected device requests and incorrect
 results never count as a successful adapter test.
+
+**GB9 — mobile matrix.** `tests/mobile_native` is one Carrot app with an
+Android and an iOS host. The Radish mobile workflow runs it on an x86-64
+Android emulator and an Apple Silicon iOS Simulator:
+
+- the pinned provider is installed, linked or packaged, and opened;
+- a triangle is on screen, read back from a screenshot, not only submitted;
+- the drawable changes size, and frames continue at the new size;
+- the app goes to the background and back, and draws again;
+- the device is recreated with everything made from it.
+
+Both device triples are also linked with the same host and provider. A
+Windows host (`tests/mobile_native/desktop.c`) runs the same app on a desktop.
+
+These need a physical device and a person, and no automated run claims them:
+
+- rendering with a phone's own Vulkan, GLES or Metal driver, on `aarch64`;
+- presentation with display cutouts, high refresh rates and wide color;
+- behavior under thermal limits and memory pressure, and loss of the real GPU;
+- an iOS device build's signing and provisioning.

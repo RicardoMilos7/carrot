@@ -28,14 +28,29 @@ enum BackendKind : Copy, Clone, Eq, Debug {
     WinMm,
     /// Windows Audio Session API (live event-driven playback, capture, and endpoint discovery).
     Wasapi,
-    /// macOS Core Audio / AudioToolbox (live `AudioQueue` playback and capture via dynamic framework load).
+    /// macOS and iOS Core Audio (live `AudioQueue` playback and capture via dynamic framework load).
     CoreAudio,
+    /// Android AAudio (live playback and capture via dynamic `libaaudio.so` load).
+    AAudio,
     /// Linux ALSA (live playback and capture via dynamic `libasound.so.2` load and `/proc/asound/pcm` discovery).
     Alsa,
     /// Linux PulseAudio / PipeWire native UNIX socket protocol client.
     PulseAudio,
-    /// Cross-platform headless virtual backend for offline rendering and deterministic testing.
+    /// Cross-platform headless virtual backend for offline rendering and deterministic testing. Silent.
     Null,
+}
+
+BackendKind {
+    /// Whether this backend drives a real device. `Null` runs callbacks on time, but nobody hears it.
+    ///
+    /// ```carrot
+    /// use audio.BackendKind
+    /// assert(BackendKind.AAudio.is_live())
+    /// assert(!BackendKind.Null.is_live())
+    /// ```
+    fn is_live(self): bool {
+        self != BackendKind.Null
+    }
 }
 
 /// Parameters requested when opening an output or input audio stream.

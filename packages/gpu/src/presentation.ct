@@ -226,8 +226,8 @@ Device {
     /// Use window.NativeEventLoop.raw_window_handle with its matching host;
     /// Window.native_window_handle is a checked legacy Win32 alternative.
     /// Do not pass synthetic window IDs. On macOS explicitly acquire a
-    /// CAMetalLayer and use metal_surface instead, keeping the layer alive
-    /// until after the GPU surface is dropped.
+    /// CAMetalLayer and use metal_surface instead. On Android use
+    /// android_surface.
     ///
     /// ```
     /// use gpu.Device
@@ -265,8 +265,14 @@ Device {
         }
     }
 
-    /// Create a macOS surface. The caller must supply a live CAMetalLayer
-    /// (not an NSView) and retain it until the surface drops.
+    /// Create a macOS or iOS surface from a live `CAMetalLayer`, not from its
+    /// `NSView` or `UIView`. Another kind of object is an error. The surface
+    /// keeps its own reference to the layer. The layer's device and pixel
+    /// format belong to the surface from here on.
+    ///
+    /// On iOS, resize to zero when the app leaves the foreground, because the
+    /// system stops apps that use Metal in the background. Resize to the
+    /// drawable's size when it comes back.
     ///
     /// ```
     /// use gpu.Device
@@ -279,11 +285,37 @@ Device {
         self.metal_surface_with(layer, &SurfaceConfig.new(width, height))
     }
 
-    /// Configure an actual AppKit CAMetalLayer. Keep it alive until the
-    /// surface drops and use it only on the owning UI thread.
+    /// Configure a live `CAMetalLayer` with an explicit policy. Use it only
+    /// on the owning UI thread.
     #[track_caller]
     unsafe fn metal_surface_with(&self, layer: u64, config: &SurfaceConfig): Result<Surface, GpuError> {
         self.native_surface(2, 0, layer, config)
+    }
+
+    /// Create an Android surface from a live `ANativeWindow` pointer, such as
+    /// the one `ANativeWindow_fromSurface` returns. The surface keeps its own
+    /// reference, so releasing yours straight after this call is fine.
+    ///
+    /// Android takes the window away when the app is hidden. Drop the surface
+    /// before `surfaceDestroyed` returns, keep the device and everything made
+    /// from it, and create a new surface from the next window.
+    ///
+    /// ```
+    /// use gpu.Device
+    /// if let Result.Ok(device) = Device.open() {
+    ///     assert(unsafe { device.android_surface(0, 100, 100) }.is_err())
+    /// }
+    /// ```
+    #[track_caller]
+    unsafe fn android_surface(&self, window: u64, width: u32, height: u32): Result<Surface, GpuError> {
+        self.android_surface_with(window, &SurfaceConfig.new(width, height))
+    }
+
+    /// Create an Android surface with an explicit policy and physical extent.
+    /// The same window rules as `android_surface` apply.
+    #[track_caller]
+    unsafe fn android_surface_with(&self, window: u64, config: &SurfaceConfig): Result<Surface, GpuError> {
+        self.native_surface(6, 0, window, config)
     }
 }
 
@@ -415,5 +447,10 @@ test "headless handles are rejected without entering native presentation" {
         let fake = RawWindowHandle.Headless { id: 1 }
         assert(unsafe { device.surface(&fake, 100, 100) }.is_err())?
         assert(unsafe { device.metal_surface(0, 100, 100) }.is_err())?
+        assert(unsafe { device.android_surface(0, 100, 100) }.is_err())?
+        if std.target.os == std.target.Os.Windows || std.target.os == std.target.Os.Linux {
+            let problem = unsafe { device.android_surface(64, 100, 100) }.unwrap_err()
+            assert(!format("{problem}").as_str().contains("missing native window"))?
+        }
     }
 }

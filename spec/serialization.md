@@ -58,16 +58,15 @@ in the `enum` declaration, from 0; it is metadata a format such as a binary enco
 | `Option<T>` | enum variant: type `Option`, `Option.Some` (index 0) with one payload value, `Option.None` (index 1) with none |
 | `Result<T, E>` | enum variant: type `Result`, `Result.Ok` (index 0) with one payload value, `Result.Err` (index 1) with one |
 | a tuple `(A, B)`, `(A, B, C)`, `(A, B, C, D)` | sequence of its parts, in order |
-| an array `[T; N]` | sequence of its elements, in order |
+| an array `[T; N]` | sequence of its `N` elements, in order; also `[u8; N]`, which is not bytes |
 | a reference or slice (`&T`, `&mut T`, `[T]`) | not serializable (E0120 at a derive; a hand-written impl cannot name it in a field) |
 | `any I`, a closure, `Heap<T>` | not serializable in v1 (SER16) |
 | `Map<K, V>` where `K` is not `String` | rejected when the impl is written (SER7) |
 
 The mapping is a property of the type's implementation, not of the shape vocabulary: a type that is not in this table
 participates by implementing `Serialize`/`Deserialize` by hand (SER12). Every type in the table above, except a
-reference, a slice, an array, `Heap<T>`, and an `any` type, implements both interfaces without an impl block, when its
-parts do (SER14), with two exceptions: `str` implements `Serialize` only, because a reader returns an owned `String`, and an
-array is not yet a built-in shape (SER16). A struct or enum does not: it has an impl block or a derive. An impl block selects the shape by
+reference, a slice, `Heap<T>`, and an `any` type, implements both interfaces without an impl block, when its
+parts do (SER14), with one exception: `str` implements `Serialize` only, because a reader returns an owned `String`. A struct or enum does not: it has an impl block or a derive. An impl block selects the shape by
 calling the matching helper (SER14), and a derived impl calls the scalar helpers directly and writes the container
 shapes out itself (SER12). A format may narrow the mapping: JSON has no
 integer width (every integer is one JSON number) and no char (a char is a one-character JSON string); TOML has no unit
@@ -560,6 +559,7 @@ fn serialize_list<T: Serialize, S: Serializer>(s: &mut S, value: &List<T>): Resu
 fn serialize_map<V: Serialize, A: Allocator, S: Serializer>(s: &mut S, value: &Map<String, V, A>): Result<(), DeError>
 fn serialize_option<T: Serialize, S: Serializer>(s: &mut S, value: &Option<T>): Result<(), DeError>
 fn serialize_result<T: Serialize, E: Serialize, S: Serializer>(s: &mut S, value: &Result<T, E>): Result<(), DeError>
+fn serialize_array<T: Serialize, const N: usize, S: Serializer>(s: &mut S, value: &[T; N]): Result<(), DeError>
 fn serialize_tuple2/3/4<...>(mut s: S, value: (..)): Result<(), DeError>
 
 fn deserialize_unit<D: Deserializer>(d: &mut D): Result<(), DeError>
@@ -574,6 +574,7 @@ fn deserialize_list<T: Deserialize, D: Deserializer>(d: &mut D): Result<List<T>,
 fn deserialize_map<V: Deserialize, D: Deserializer>(d: &mut D): Result<Map<String, V>, DeError>
 fn deserialize_option<T: Deserialize, D: Deserializer>(d: &mut D): Result<Option<T>, DeError>
 fn deserialize_result<T: Deserialize, E: Deserialize, D: Deserializer>(d: &mut D): Result<Result<T, E>, DeError>
+fn deserialize_array<T: Deserialize, const N: usize, D: Deserializer>(d: &mut D): Result<[T; N], DeError>
 fn deserialize_tuple2/3/4<...>(mut d: D): Result<(..), DeError>
 ```
 
@@ -597,7 +598,7 @@ A built-in type implements `Serialize` and `Deserialize` without an impl block, 
 instead of calling a helper by hand. The rule is the table of SER2, read with the exceptions it names: a type
 implements an interface when each of its parts does, so `List<Leaf>` implements `Serialize` when `Leaf` does, and
 `Map<String, V>` when `V` does. The types are the unit, `bool`, the integers and floats, `char`, `String`, `List`,
-`Map<String, V>` (with the global allocator), `Option`, `Result`, and tuples of two to four parts. `str` implements
+`Map<String, V>` (with the global allocator), `Option`, `Result`, arrays, and tuples of two to four parts. `str` implements
 `Serialize` only.
 
 Two forms are written by a program:
@@ -646,9 +647,12 @@ A tuple reader calls `has_next_seq_element()` before each part: that call consum
 and a sequence that ends early has to be reported as a missing element (`expected N elements in a tuple`), not as
 whatever the format would parse next (SER7). The writer needs no such call, because it places the separators itself.
 
-Arrays are not in the helper list: building a `[T; N]` one element at a time needs a way to initialize an array
-without a default value, which the language does not provide. The derives do not handle an array field yet either;
-the compiler-provided array impls are deferred (SER16).
+An array reader takes exactly `N` elements (issue #2122). It collects them in a list of capacity `N` and moves the list's
+storage into the array, so `T` needs no default value. A sequence that ends early is `expected N elements in an array, found
+K`, and one that goes on is `expected N elements in an array, found more`, reported at the first extra element without reading
+it; the elements read before an error are dropped. An element's own error carries its index (SER9). `[T; 0]` is the empty
+sequence. A derived impl reads and writes an array field, a payload value, and an array inside another container through these
+two helpers, and the length may be a const parameter of the type.
 
 ## SER15. Errors in the format packages
 
@@ -670,7 +674,7 @@ These are deferred and are not to be implemented early:
 
 - The derive's field requirement, and the derive's switch back to the helpers for its container fields (SER12). Until
   they land, the derive writes the built-in container shapes out itself and the scalars call their helpers.
-- Arrays as deserialization targets (SER14), arrays in a derived type, and arrays of `List`-like views.
+- Arrays of `List`-like views.
 - Map keys other than `String` (SER7), including integer and enum keys.
 - Borrowed outputs (`&str`, `&[u8]`), `#[borrow]`, `from_bytes` without a copy, and zero-copy map values (SER11).
 - `Heap<T>`, `any I`, and closures (SER2).
@@ -869,6 +873,7 @@ the byte/depth/node limits, and parser line/column errors. The doc examples in t
 | `error_path` | SER6, SER9, SER10: the path in a nested error and the missing/unknown field messages |
 | `derive_struct` | SER2, SER12: a derived struct of mixed scalars round-trips, and its text is pinned |
 | `derive_enum` | SER8, SER12: derived unit, tuple, and struct variants round-trip |
+| `arrays` | SER2, SER12, SER14: arrays of scalars, records, and arrays, empty arrays, a const-parameter length, the length errors, and the drops after one |
 | `derive_generic` | SER12, SER14: a generic derived type, nested derived user types, and every container shape |
 | `derive_errors` | SER6, SER8, SER12: the derived unknown/missing/duplicate field messages and an unknown variant |
 | `derive_option_missing` | SER6: an absent `Option<T>` field is `None`, a `#[default]` wins, and a field with its own reader is still required |

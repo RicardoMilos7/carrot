@@ -790,3 +790,325 @@ fn issue_2102_a_bench_target_baseline_survives_the_next_run() {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// A virtual workspace with the members `names`; `p` also has an example, a bench, and two integration suites. Its
+/// library uses the official `math` package, so its lockfile records a dependency.
+fn suite_workspace(root: &Path, names: &[&str]) {
+    let members: Vec<String> = names.iter().map(|n| format!("\"{n}\"")).collect();
+    write_file(&root.join("carrot.toml"), &format!("[workspace]\nmembers = [{}]\n", members.join(", ")));
+    for name in names {
+        library(
+            &root.join(name),
+            name,
+            "0.1.0",
+            &format!(
+                "use math.Vec3f\n\nfn value(): f32 {{\n    Vec3f.new(1.0, 0.0, 0.0).x\n}}\n\n\
+                 test \"library of {name}\" {{\n    assert(true)?\n}}\n"
+            ),
+        );
+    }
+    let p = root.join("p");
+    write_file(&p.join("tests/only.ct"), "use p.value\n\ntest \"selected\" {\n    assert(value() == 1.0)?\n}\n");
+    write_file(&p.join("tests/other.ct"), "test \"another suite\" {\n    assert(true)?\n}\n");
+    write_file(&p.join("examples/small.ct"), "use p.value\n\nfn main() {\n    println(\"{value()}\")\n}\n");
+    write_file(&p.join("benches/speed.ct"), "use p.value\n\nbench \"value\" {\n    value()\n}\n");
+}
+
+/// Issue #2120: `-p` picks the member and `--test` one of its suites; the library's own tests, the other suites, and
+/// the other members stay out.
+#[test]
+fn a_workspace_selection_composes_with_a_named_test_suite() {
+    let root = temp_dir("2120");
+    let home = root.join("home");
+    for (label, names) in [("one", &["p"][..]), ("two", &["p", "q"][..])] {
+        let ws = root.join(label);
+        suite_workspace(&ws, names);
+        let listed = carrot(&["test", ".", "-p", "p", "--test", "only", "--list"], &ws, &home);
+        assert!(listed.status.success(), "{}", stderr(&listed));
+        assert_eq!(stdout(&listed).replace("\r\n", "\n"), "selected\n1 test\n", "{label}");
+        for extra in [&[][..], &["--release"][..], &["--profile", "bench"][..]] {
+            let mut args = vec!["test", ".", "-p", "p", "--test", "only"];
+            args.extend_from_slice(extra);
+            let ran = carrot(&args, &ws, &home);
+            assert!(ran.status.success(), "{args:?}: {}{}", stdout(&ran), stderr(&ran));
+            assert!(stdout(&ran).contains("1 passed, 0 failed"), "{args:?}: {}", stdout(&ran));
+        }
+        let unknown = carrot(&["test", ".", "-p", "p", "--test", "nosuch"], &ws, &home);
+        assert!(!unknown.status.success());
+        assert!(
+            stderr(&unknown).contains("no integration test `nosuch` found (available: only, other)"),
+            "{}",
+            stderr(&unknown)
+        );
+    }
+}
+
+/// Issue #2123: an example, a suite, and a bench are built with the lockfile of the package that owns them, so
+/// `--locked` accepts them while that lockfile is current and refuses them once it is stale.
+#[test]
+fn locked_targets_use_the_lockfile_of_their_package() {
+    let root = temp_dir("2123");
+    let home = root.join("home");
+    for (label, names) in [("one", &["p"][..]), ("two", &["p", "q"][..])] {
+        let ws = root.join(label);
+        suite_workspace(&ws, names);
+        let updated = carrot(&["update", "."], &ws, &home);
+        assert!(updated.status.success(), "{}", stderr(&updated));
+        let lock = std::fs::read(ws.join("carrot.lock")).unwrap();
+        let commands: &[&[&str]] = &[
+            &["check", ".", "--workspace", "--locked"],
+            &["check", "p", "--all-targets", "--locked"],
+            &["build", "p", "--example", "small", "--locked", "-o", "small_example"],
+            &["run", "p", "--example", "small", "--locked"],
+            &["test", ".", "-p", "p", "--test", "only", "--locked"],
+            &["bench", "p", "--bench", "speed", "--list", "--locked"],
+        ];
+        for args in commands {
+            let out = carrot(args, &ws, &home);
+            assert!(out.status.success(), "{label} {args:?}: {}{}", stdout(&out), stderr(&out));
+        }
+        assert_eq!(std::fs::read(ws.join("carrot.lock")).unwrap(), lock, "`--locked` changed the lockfile");
+
+        // The member moves on and the lockfile does not: every target is refused.
+        write_file(&ws.join("p/carrot.toml"), "[package]\nname = \"p\"\nversion = \"0.2.0\"\n");
+        for args in &commands[1..] {
+            let out = carrot(args, &ws, &home);
+            assert!(!out.status.success(), "{label} {args:?} accepted a stale lockfile");
+            assert!(stderr(&out).contains("carrot.lock is out of date"), "{args:?}: {}", stderr(&out));
+        }
+        assert_eq!(std::fs::read(ws.join("carrot.lock")).unwrap(), lock);
+    }
+}
+
+/// Issue #2119: `carrot lint --target` checks with the target's facts, and with the features `carrot check` takes.
+#[test]
+fn lint_checks_with_the_facts_of_its_target() {
+    let root = temp_dir("2119");
+    let home = root.join("home");
+    write_file(&root.join("browser.ct"), "js fn add(x: i32): i32 {\n    x + 1\n}\n\nfn main() {}\n");
+    let browser = carrot(&["lint", "browser.ct", "--target", "wasm32-browser"], &root, &home);
+    assert!(browser.status.success(), "{}{}", stdout(&browser), stderr(&browser));
+    let native = carrot(&["lint", "browser.ct"], &root, &home);
+    assert!(stderr(&native).contains("E0162"), "{}", stderr(&native));
+
+    // Each constant divides by zero on one target only, so the finding names the target the program was checked for.
+    let systems = ["Android", "Ios", "Wasi", "Linux", "Windows"];
+    let mut facts = "use std.target\n\n".to_string();
+    for os in systems {
+        facts.push_str(&format!(
+            "const {}: i32 = 10 / (if target.os == target.Os.{os} {{ 0 }} else {{ 1 }})\n",
+            os.to_uppercase()
+        ));
+    }
+    facts.push_str("\nfn main() {\n    println(\"{ANDROID + IOS + WASI + LINUX + WINDOWS}\")\n}\n");
+    write_file(&root.join("facts.ct"), &facts);
+    for (triple, os) in [
+        ("aarch64-linux-android", "Android"),
+        ("aarch64-apple-ios", "Ios"),
+        ("wasm32-wasi", "Wasi"),
+        ("x86_64-unknown-linux-gnu", "Linux"),
+        ("x86_64-pc-windows-msvc", "Windows"),
+    ] {
+        let line = 3 + systems.iter().position(|s| *s == os).unwrap();
+        let out = carrot(&["lint", "facts.ct", "--target", triple], &root, &home);
+        let text = stderr(&out);
+        assert_eq!(text.matches("error[E0222]").count(), 1, "{triple}: {text}");
+        assert!(text.contains(&format!("facts.ct:{line}:")), "{triple}: {text}");
+    }
+
+    let unknown = carrot(&["lint", "browser.ct", "--target", "nope"], &root, &home);
+    assert_eq!(unknown.status.code(), Some(2));
+    assert!(stderr(&unknown).contains("`nope` is not a target this compiler supports"), "{}", stderr(&unknown));
+
+    // A member of a workspace, and a dependency that only one target has.
+    write_file(&root.join("ws/carrot.toml"), "[workspace]\nmembers = [\"app\"]\n");
+    library(&root.join("ws/web"), "web", "0.1.0", "fn title(): i32 {\n    7\n}\n");
+    write_file(
+        &root.join("ws/app/carrot.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[features]\nextra = []\n\n\
+         [target.browser.dependencies]\nweb = { path = \"../web\" }\n",
+    );
+    write_file(
+        &root.join("ws/app/src/main.ct"),
+        "use web.title\n\njs fn shown(): i32 {\n    title()\n}\n\nfn main() {}\n",
+    );
+    let ws = root.join("ws");
+    let member = carrot(&["lint", "app", "--target", "wasm32-browser", "--features", "extra"], &ws, &home);
+    assert!(member.status.success(), "{}{}", stdout(&member), stderr(&member));
+    let bad_feature = carrot(&["lint", "app", "--target", "wasm32-browser", "--features", "absent"], &ws, &home);
+    assert!(!bad_feature.status.success());
+
+    // `--fix` runs for the target too.
+    write_file(&root.join("unused.ct"), "js fn shown(): i32 {\n    let unused = 1\n    7\n}\n\nfn main() {}\n");
+    let fixed = carrot(&["lint", "unused.ct", "--target", "wasm32-browser", "--fix"], &root, &home);
+    assert!(!stderr(&fixed).contains("error["), "{}", stderr(&fixed));
+    let text = std::fs::read_to_string(root.join("unused.ct")).unwrap();
+    assert!(text.contains("let _unused = 1"), "{text}");
+}
+
+/// Issue #2126: the counters do not depend on how the test program was split for code generation.
+#[test]
+fn test_metrics_count_allocations_in_every_codegen_layout() {
+    let root = temp_dir("2126");
+    let home = root.join("home");
+    write_file(
+        &root.join("counts.ct"),
+        "test \"thread\" {\n    let t = thread.spawn(|| 42)\n    assert_eq(t.join(), 42)?\n}\n\n\
+         test \"normal\" {\n    let mut l = List<i32>.with_capacity(8)\n    l.push(42)\n    assert_eq(l[0], 42)?\n}\n\n\
+         test \"none\" {\n    assert(true)?\n}\n",
+    );
+    for profile in [&[][..], &["--release"][..]] {
+        for name in ["thread", "normal", "none"] {
+            let counted = |units: &str, archives: &str| {
+                let mut args = vec!["test", "counts.ct", name, "--metrics", "--format", "json"];
+                args.extend_from_slice(profile);
+                let out = Command::new(env!("CARGO_BIN_EXE_carrot"))
+                    .args(&args)
+                    .current_dir(&root)
+                    .env("CARROT_HOME", &home)
+                    .env("CARROT_CODEGEN_UNITS", units)
+                    .env("CARROT_DIRECT_ARCHIVES", archives)
+                    .output()
+                    .expect("run carrot");
+                let text = stdout(&out);
+                assert!(out.status.success(), "{text}{}", stderr(&out));
+                let field = |key: &str| {
+                    let at = text.find(key).unwrap_or_else(|| panic!("no {key} in {text}")) + key.len();
+                    text[at..].chars().take_while(|c| !matches!(c, ',' | '}')).collect::<String>()
+                };
+                (field("\"heap_allocs\":"), field("\"heap_bytes\":"))
+            };
+            let whole = counted("1", "0");
+            assert_ne!(whole.0, "null", "{name}");
+            for (units, archives) in [("4", "0"), ("4", "1"), ("1", "1")] {
+                assert_eq!(counted(units, archives), whole, "{name}, {units} units, archives {archives} {profile:?}");
+            }
+            match name {
+                "normal" => assert_eq!(whole, ("1".to_string(), "32".to_string())),
+                "none" => assert_eq!(whole, ("0".to_string(), "0".to_string())),
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Issues #2121 and #2125: a borrowed downcast allocates nothing, and the callbacks of the locks cost no allocation
+/// for each call, with one owner or with threads that wait for each other.
+#[test]
+fn borrowed_downcasts_and_lock_callbacks_do_not_allocate() {
+    let root = temp_dir("2125");
+    let home = root.join("home");
+    let source = |rounds: usize| {
+        r#"interface Column {
+    fn len(&self): usize
+}
+
+struct Rows {
+    items: List<i32>,
+}
+
+Rows : Column {
+    fn len(&self): usize {
+        self.items.len()
+    }
+}
+
+test "downcast" {
+    let mut column: any Column = Rows { items: List.with_capacity(1) }
+    column.downcast_mut<Rows>().unwrap().items.push(1)
+    for _ in 0..ROUNDS {
+        column.downcast_mut<Rows>().unwrap().items[0] += 1
+        assert_eq(column.downcast_ref<Rows>().unwrap().items.len(), 1)?
+    }
+}
+
+test "literal" {
+    let m = Mutex.new(0)
+    for _ in 0..ROUNDS {
+        m.lock(|n| { *n += 2 })
+    }
+    assert_eq(m.lock(|n| *n), 2 * ROUNDS)?
+}
+
+test "reused" {
+    let step = 2
+    let add = |n: &mut i32| { *n += step }
+    let m = Mutex.new(0)
+    let rw = RwLock.new(0)
+    for _ in 0..ROUNDS {
+        m.lock(&add)
+        rw.write(&add)
+    }
+    assert_eq(m.lock(|n| *n) + rw.read(|n| *n), 4 * ROUNDS)?
+}
+
+test "contended" {
+    let m = Shared.new(Mutex.new(0))
+    let mut workers = List<thread.Thread<()>>.with_capacity(4)
+    for _ in 0..4 {
+        let mine = m.clone()
+        workers.push(thread.spawn(|| {
+            for _ in 0..ROUNDS {
+                mine.get().lock(|n| { *n += 1 })
+            }
+        }))
+    }
+    for worker in workers.into_iter() {
+        worker.join()
+    }
+    assert_eq(m.get().lock(|n| *n), 4 * ROUNDS)?
+}
+
+struct Baton {
+    turn: Mutex<i32>,
+    changed: Condvar,
+}
+
+test "condvar" {
+    let baton = Shared.new(Baton { turn: Mutex.new(0), changed: Condvar.new() })
+    let other = baton.clone()
+    let worker = thread.spawn(|| {
+        let b = other.get()
+        for _ in 0..ROUNDS {
+            b.changed.wait_while(&b.turn, |n| *n % 2 == 0)
+            b.turn.lock(|n| { *n += 1 })
+            b.changed.notify_one()
+        }
+    })
+    let b = baton.get()
+    for _ in 0..ROUNDS {
+        b.changed.wait_while(&b.turn, |n| *n % 2 == 1)
+        b.turn.lock(|n| { *n += 1 })
+        b.changed.notify_one()
+    }
+    worker.join()
+    assert_eq(b.turn.lock(|n| *n), 2 * ROUNDS)?
+}
+"#
+        .replace("ROUNDS", &rounds.to_string())
+    };
+    for profile in [&[][..], &["--release"][..]] {
+        let counted = |rounds: usize| {
+            let file = format!("rounds_{rounds}.ct");
+            write_file(&root.join(&file), &source(rounds));
+            let mut args = vec!["test", &file, "--metrics", "--format", "json"];
+            args.extend_from_slice(profile);
+            let out = carrot(&args, &root, &home);
+            let text = stdout(&out);
+            assert!(out.status.success(), "{text}{}", stderr(&out));
+            let count = |name: &str| {
+                let line = text
+                    .lines()
+                    .find(|l| l.contains(&format!("\"{name}\"")) && l.contains("\"heap_allocs\":"))
+                    .unwrap_or_else(|| panic!("no counts for {name} in {text}"));
+                let at = line.find("\"heap_allocs\":").unwrap() + "\"heap_allocs\":".len();
+                line[at..].chars().take_while(char::is_ascii_digit).collect::<String>().parse::<u64>().unwrap()
+            };
+            ["downcast", "literal", "reused", "contended", "condvar"].map(count)
+        };
+        let few = counted(10);
+        assert_eq!(counted(2000), few, "{profile:?}");
+        // The box and its list are the only two blocks of the downcasts.
+        assert_eq!(few[0], 2, "{profile:?}");
+    }
+}

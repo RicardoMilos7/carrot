@@ -59,7 +59,7 @@ pub(crate) fn program(module: &Path) -> Result<Command, String> {
     Ok(command(&node, &module))
 }
 
-fn link_arguments(objects: &[PathBuf], output: &Path, opts: &LinkOptions) -> Vec<OsString> {
+fn link_arguments(objects: &[PathBuf], output: &Path, libs: &[String], opts: &LinkOptions) -> Vec<OsString> {
     let mut args = [
         "--no-entry",
         "--export=carrot_start",
@@ -74,6 +74,7 @@ fn link_arguments(objects: &[PathBuf], output: &Path, opts: &LinkOptions) -> Vec
     .to_vec();
     args.push(output.into());
     args.extend(objects.iter().map(OsString::from));
+    args.extend(libs.iter().map(OsString::from));
     // UI render and event stacks are deeper than the linker's 64 KiB default.
     // Keep freestanding programs without the GPU package on their existing memory budget.
     if opts.browser_webgpu {
@@ -276,14 +277,18 @@ fn write_loader(loader: &Path, module: &Path, webgpu: bool, npm: &[String]) -> R
     Ok(())
 }
 
-pub(crate) fn link(objects: &[PathBuf], output: &Path, opts: &LinkOptions) -> Result<(), String> {
+/// `libs` are the C objects and archives the program links (WB8), each a path.
+pub(crate) fn link(objects: &[PathBuf], output: &Path, libs: &[String], opts: &LinkOptions) -> Result<(), String> {
+    if !libs.is_empty() {
+        crate::wasm_libs::check(objects, libs)?;
+    }
     let loader = sidecar(output);
     check_loader_output(&loader)?;
     let npm = npm_bundles(&loader, &opts.foreign_browser)?;
     let linker = tool("CARROT_WASM_LD", &["wasm-ld", "wasm-ld-23"])?;
     // Do not silence unresolved symbols. LLVM's explicit wasm import annotations admit only the intended hosts.
     let out = Command::new(&linker)
-        .args(link_arguments(objects, output, opts))
+        .args(link_arguments(objects, output, libs, opts))
         .output()
         .map_err(|error| format!("cannot run `{}`: {error}", linker.display()))?;
     if !out.status.success() {
@@ -293,6 +298,9 @@ pub(crate) fn link(objects: &[PathBuf], output: &Path, opts: &LinkOptions) -> Re
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr),
         ));
+    }
+    if !libs.is_empty() {
+        crate::wasm_libs::check_imports(output)?;
     }
     write_loader(&loader, output, opts.browser_webgpu, &npm)
 }
@@ -318,7 +326,7 @@ mod tests {
     #[test]
     fn freestanding_link_keeps_only_explicit_capabilities() {
         let opts = LinkOptions { strip: true, ..Default::default() };
-        let args = link_arguments(&[PathBuf::from("a.o")], Path::new("app.wasm"), &opts);
+        let args = link_arguments(&[PathBuf::from("a.o")], Path::new("app.wasm"), &[], &opts);
         for expected in ["--no-entry", "--export-memory", "--export=carrot_start", "--fatal-warnings", "--strip-all"] {
             assert!(args.contains(&expected.into()), "{args:?}");
         }

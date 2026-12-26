@@ -1,0 +1,726 @@
+//! Android playback and capture with AAudio (AUD13), loaded at run time.
+//!
+//! AAudio calls back on its own real-time thread. That callback only moves
+//! samples between the system's block and a ring, with no allocation, lock, or
+//! app code. A worker thread runs the app's callback on the other side.
+
+priv use realtime.{
+    BackendKind,
+    CallbackContext,
+    RingBuffer,
+    RtBuffer,
+    StreamConfig,
+    StreamCounters,
+    StreamDirection,
+    read_bytes_ptr_to_rt,
+    write_rt_to_bytes_ptr,
+}
+priv use std.channel.Channel
+priv use std.cstring.{CStr, CString}
+priv use std.dylib.Library
+priv use std.sync.Shared
+priv use std.target.{Os, os}
+priv use std.thread
+priv use std.time.{Duration, sleep}
+
+priv use backends.{InputStream, OutputStream}
+priv use errors.AudioError
+priv use session.{audio_interrupted, restart_count}
+priv use types.SampleFormat
+
+c {
+    priv fn getpid(): i32
+    priv fn getuid(): u32
+}
+
+priv type DataCallback = c fn(CPtr<CVoid>, CPtr<CVoid>, CPtr<CVoid>, i32): i32
+
+priv const OK: i32 = 0
+priv const CONTINUE: i32 = 0
+priv const DIRECTION_OUTPUT: i32 = 0
+priv const DIRECTION_INPUT: i32 = 1
+priv const FORMAT_I16: i32 = 1
+priv const FORMAT_FLOAT: i32 = 2
+priv const SHARING_SHARED: i32 = 1
+priv const LOW_LATENCY: i32 = 12
+priv const STATE_UNKNOWN: i32 = 1
+priv const STATE_STARTED: i32 = 4
+priv const STATE_STOPPING: i32 = 9
+priv const STATE_DISCONNECTED: i32 = 13
+/// The rates and channel counts every supported Android version accepts.
+priv const MIN_RATE: u32 = 8000
+priv const MAX_RATE: u32 = 192000
+priv const MAX_CHANNELS: u16 = 8
+/// How long a lost route may take to be replaced, in tries of 100 ms.
+priv const REOPEN_TRIES: i32 = 20
+
+priv struct Calls : Copy {
+    create_builder: c fn(CPtr<CPtr<CVoid>>): i32,
+    delete_builder: c fn(CPtr<CVoid>): i32,
+    set_direction: c fn(CPtr<CVoid>, i32): (),
+    set_rate: c fn(CPtr<CVoid>, i32): (),
+    set_channels: c fn(CPtr<CVoid>, i32): (),
+    set_format: c fn(CPtr<CVoid>, i32): (),
+    set_sharing: c fn(CPtr<CVoid>, i32): (),
+    set_performance: c fn(CPtr<CVoid>, i32): (),
+    set_capacity: c fn(CPtr<CVoid>, i32): (),
+    set_device: c fn(CPtr<CVoid>, i32): (),
+    set_callback: c fn(CPtr<CVoid>, DataCallback, CPtr<CVoid>): (),
+    open: c fn(CPtr<CVoid>, CPtr<CPtr<CVoid>>): i32,
+    start: c fn(CPtr<CVoid>): i32,
+    pause: c fn(CPtr<CVoid>): i32,
+    stop: c fn(CPtr<CVoid>): i32,
+    close: c fn(CPtr<CVoid>): i32,
+    wait: c fn(CPtr<CVoid>, i32, CPtr<i32>, i64): i32,
+    rate: c fn(CPtr<CVoid>): i32,
+    channels: c fn(CPtr<CVoid>): i32,
+    format: c fn(CPtr<CVoid>): i32,
+    text: c fn(i32): CPtr<CChar>,
+}
+
+priv unsafe fn call(library: &Library, name: str): Result<CPtr<CVoid>, AudioError> {
+    match library.symbol(name) {
+        Result.Ok(pointer) => Result.Ok(pointer),
+        Result.Err(e) => Result.Err(AudioError.Unsupported(format("AAudio unavailable: {e}"))),
+    }
+}
+
+priv fn load_calls(): Result<Calls, AudioError> {
+    let mut library = match Library.open_system("libaaudio.so") {
+        Result.Ok(library) => library,
+        Result.Err(e) => return Result.Err(AudioError.Unsupported(format("AAudio unavailable: {e}"))),
+    }
+    // A stream closing on another thread may still be inside the library.
+    library.keep_loaded()
+    unsafe { Result.Ok(Calls {
+            create_builder: call(&library, "AAudio_createStreamBuilder")? as c fn(CPtr<CPtr<CVoid>>): i32,
+            delete_builder: call(&library, "AAudioStreamBuilder_delete")? as c fn(CPtr<CVoid>): i32,
+            set_direction: call(&library, "AAudioStreamBuilder_setDirection")? as c fn(CPtr<CVoid>, i32): (),
+            set_rate: call(&library, "AAudioStreamBuilder_setSampleRate")? as c fn(CPtr<CVoid>, i32): (),
+            set_channels: call(&library, "AAudioStreamBuilder_setChannelCount")? as c fn(CPtr<CVoid>, i32): (),
+            set_format: call(&library, "AAudioStreamBuilder_setFormat")? as c fn(CPtr<CVoid>, i32): (),
+            set_sharing: call(&library, "AAudioStreamBuilder_setSharingMode")? as c fn(CPtr<CVoid>, i32): (),
+            set_performance: call(&library, "AAudioStreamBuilder_setPerformanceMode")? as c fn(CPtr<CVoid>, i32): (),
+            set_capacity: call(
+                &library,
+                "AAudioStreamBuilder_setBufferCapacityInFrames",
+            )? as c fn(CPtr<CVoid>, i32): (),
+            set_device: call(&library, "AAudioStreamBuilder_setDeviceId")? as c fn(CPtr<CVoid>, i32): (),
+            set_callback: call(
+                &library,
+                "AAudioStreamBuilder_setDataCallback",
+            )? as c fn(CPtr<CVoid>, DataCallback, CPtr<CVoid>): (),
+            open: call(&library, "AAudioStreamBuilder_openStream")? as c fn(CPtr<CVoid>, CPtr<CPtr<CVoid>>): i32,
+            start: call(&library, "AAudioStream_requestStart")? as c fn(CPtr<CVoid>): i32,
+            pause: call(&library, "AAudioStream_requestPause")? as c fn(CPtr<CVoid>): i32,
+            stop: call(&library, "AAudioStream_requestStop")? as c fn(CPtr<CVoid>): i32,
+            close: call(&library, "AAudioStream_close")? as c fn(CPtr<CVoid>): i32,
+            wait: call(
+                &library,
+                "AAudioStream_waitForStateChange",
+            )? as c fn(CPtr<CVoid>, i32, CPtr<i32>, i64): i32,
+            rate: call(&library, "AAudioStream_getSampleRate")? as c fn(CPtr<CVoid>): i32,
+            channels: call(&library, "AAudioStream_getChannelCount")? as c fn(CPtr<CVoid>): i32,
+            format: call(&library, "AAudioStream_getFormat")? as c fn(CPtr<CVoid>): i32,
+            text: call(&library, "AAudio_convertResultToText")? as c fn(i32): CPtr<CChar>,
+        }) }
+}
+
+/// What the real-time callback reads. It stays in place until the stream closes.
+priv struct Shuttle {
+    ring: RingBuffer,
+    counters: Shared<StreamCounters>,
+    format: SampleFormat,
+    channels: usize,
+    /// Room for `stage_len` samples, reused by every callback.
+    stage: RtBuffer,
+    stage_len: usize,
+}
+
+priv c fn carrot_audio_aaudio_output(_stream: CPtr<CVoid>, user: CPtr<CVoid>, block: CPtr<CVoid>, frames: i32): i32 {
+    unsafe {
+        if user.is_null() || block.is_null() || frames <= 0 {
+            return CONTINUE
+        }
+        let shuttle = user as CPtr<Shuttle>
+        let stage = (*shuttle).stage.as_ptr()
+        let width = (*shuttle).format.bytes_per_sample()
+        let total = frames as usize * (*shuttle).channels
+        let gain = (*shuttle).counters.get().volume()
+        let mut done: usize = 0
+        let mut short = false
+        while done < total {
+            let left = total - done
+            let n = if left < (*shuttle).stage_len { left } else { (*shuttle).stage_len }
+            // `pop_into_ptr` fills what is missing with silence.
+            if (*shuttle).ring.pop_into_ptr(stage, n) < n {
+                short = true
+            }
+            write_rt_to_bytes_ptr(stage, n, (block as CPtr<u8>) + done * width, (*shuttle).format, gain)
+            done += n
+        }
+        if short {
+            let _ = (*shuttle).counters.get().xrun_count.fetch_add(1)
+        }
+        CONTINUE
+    }
+}
+
+priv c fn carrot_audio_aaudio_input(_stream: CPtr<CVoid>, user: CPtr<CVoid>, block: CPtr<CVoid>, frames: i32): i32 {
+    unsafe {
+        if user.is_null() || block.is_null() || frames <= 0 {
+            return CONTINUE
+        }
+        let shuttle = user as CPtr<Shuttle>
+        let stage = (*shuttle).stage.as_ptr()
+        let width = (*shuttle).format.bytes_per_sample()
+        let total = frames as usize * (*shuttle).channels
+        let mut done: usize = 0
+        let mut full = false
+        while done < total {
+            let left = total - done
+            let n = if left < (*shuttle).stage_len { left } else { (*shuttle).stage_len }
+            read_bytes_ptr_to_rt((block as CPtr<u8>) + done * width, n, stage, (*shuttle).format)
+            if (*shuttle).ring.push_from_ptr(stage, n) < n {
+                full = true
+            }
+            done += n
+        }
+        if full {
+            let _ = (*shuttle).counters.get().xrun_count.fetch_add(1)
+        }
+        CONTINUE
+    }
+}
+
+/// The request made to AAudio, checked before any library is loaded.
+priv struct Request : Copy {
+    direction: StreamDirection,
+    rate: u32,
+    channels: u16,
+    format: SampleFormat,
+    capacity: i32,
+    /// 0 follows the system's default device and its changes.
+    device: i32,
+}
+
+/// The `AudioDeviceInfo.getId()` in `aaudio:<id>`, or 0 for the default device.
+priv fn device_number(id: &Option<String>): Result<i32, AudioError> {
+    let text = match *id {
+        Option.Some(text) if !text.is_empty() => text.as_str(),
+        _ => return Result.Ok(0),
+    }
+    if text == "aaudio:out" || text == "aaudio:in" {
+        return Result.Ok(0)
+    }
+    if let Option.Some(number) = text.strip_prefix("aaudio:") {
+        if let Result.Ok(value) = i32.parse(number) {
+            if value > 0 {
+                return Result.Ok(value)
+            }
+        }
+    }
+    Result.Err(AudioError.DeviceError(format("unknown audio device: {text}; expected aaudio:<AudioDeviceInfo id>")))
+}
+
+priv fn request(config: &StreamConfig, direction: StreamDirection): Result<Request, AudioError> {
+    config.validate()?
+    if config.sample_rate < MIN_RATE || config.sample_rate > MAX_RATE {
+        return Result.Err(
+            AudioError.Unsupported(
+                format("AAudio takes {MIN_RATE} to {MAX_RATE} Hz, not {}; resample first", config.sample_rate),
+            ),
+        )
+    }
+    if config.channels > MAX_CHANNELS {
+        return Result.Err(
+            AudioError.Unsupported(format("AAudio takes up to {MAX_CHANNELS} channels, not {}", config.channels)),
+        )
+    }
+    // AAudio's own formats are 16-bit and float; the ring carries float.
+    let format = if config.format == SampleFormat.I16 { SampleFormat.I16 } else { SampleFormat.F32 }
+    Result.Ok(Request {
+        direction,
+        rate: config.sample_rate,
+        channels: config.channels,
+        format,
+        capacity: (config.buffer_frames * config.period_count) as i32,
+        device: device_number(&config.device_id)?,
+    })
+}
+
+priv unsafe fn failure(calls: &Calls, what: str, code: i32): AudioError {
+    let text = (calls.text)(code)
+    let name = if text.is_null() { format("{code}") } else { CStr.to_string(text) }
+    AudioError.DeviceError(format("AAudio could not {what}: {name}"))
+}
+
+/// Open and check a stream. The system may only grant what was asked for: a
+/// different rate would play at the wrong pitch.
+priv unsafe fn open_stream(calls: &Calls, wanted: &Request, user: CPtr<CVoid>): Result<CPtr<CVoid>, AudioError> {
+    let mut builder: CPtr<CVoid> = CPtr.null()
+    let code = (calls.create_builder)(&mut builder as CPtr<CPtr<CVoid>>)
+    if code != OK || builder.is_null() {
+        return Result.Err(failure(calls, "start", code))
+    }
+    let input = wanted.direction == StreamDirection.Input
+    let wire = if wanted.format == SampleFormat.I16 { FORMAT_I16 } else { FORMAT_FLOAT }
+    (calls.set_direction)(builder, if input { DIRECTION_INPUT } else { DIRECTION_OUTPUT })
+    (calls.set_rate)(builder, wanted.rate as i32)
+    (calls.set_channels)(builder, wanted.channels as i32)
+    (calls.set_format)(builder, wire)
+    (calls.set_sharing)(builder, SHARING_SHARED)
+    (calls.set_performance)(builder, LOW_LATENCY)
+    (calls.set_capacity)(builder, wanted.capacity)
+    if wanted.device != 0 {
+        (calls.set_device)(builder, wanted.device)
+    }
+    if input {
+        (calls.set_callback)(builder, carrot_audio_aaudio_input, user)
+    } else {
+        (calls.set_callback)(builder, carrot_audio_aaudio_output, user)
+    }
+    let mut stream: CPtr<CVoid> = CPtr.null()
+    let code = (calls.open)(builder, &mut stream as CPtr<CPtr<CVoid>>)
+    let _ = (calls.delete_builder)(builder)
+    if code != OK || stream.is_null() {
+        return Result.Err(failure(calls, if input { "open capture" } else { "open playback" }, code))
+    }
+    if (calls.rate)(stream) != wanted.rate as i32
+        || (calls.channels)(stream) != wanted.channels as i32
+        || (calls.format)(stream) != wire {
+        let _ = (calls.close)(stream)
+        return Result.Err(AudioError.Unsupported("AAudio opened a different rate, layout, or format".to_string()))
+    }
+    Result.Ok(stream)
+}
+
+/// Stop, wait for the last callback, and close.
+priv unsafe fn close_stream(calls: &Calls, stream: CPtr<CVoid>) {
+    let _ = (calls.stop)(stream)
+    let mut state: i32 = 0
+    let _ = (calls.wait)(stream, STATE_STOPPING, &mut state as CPtr<i32>, 200_000_000)
+    let _ = (calls.close)(stream)
+}
+
+priv unsafe fn stream_state(calls: &Calls, stream: CPtr<CVoid>): i32 {
+    let mut state: i32 = 0
+    // Waiting for a change from "unknown" returns at once with the real state.
+    let _ = (calls.wait)(stream, STATE_UNKNOWN, &mut state as CPtr<i32>, 0)
+    state
+}
+
+/// Whether the app may record. `None` before Android 12, which has no native query.
+priv fn microphone_allowed(): Option<bool> {
+    if os != Os.Android {
+        return Option.None
+    }
+    let library = Library.open_system("libandroid.so").ok()?
+    unsafe {
+        let check = library.symbol("APermissionManager_checkPermission").ok()? as c fn(
+            CPtr<CChar>,
+            i32,
+            u32,
+            CPtr<i32>,
+        ): i32
+        let name = CString.from("android.permission.RECORD_AUDIO")
+        let mut answer: i32 = -1
+        if check(name.as_ptr(), getpid(), getuid(), &mut answer as CPtr<i32>) != 0 {
+            return Option.None
+        }
+        Option.Some(answer == 0)
+    }
+}
+
+/// One open stream and what is needed to follow the system's changes to it.
+priv struct Session {
+    calls: Calls,
+    wanted: Request,
+    stream: CPtr<CVoid>,
+    user: CPtr<CVoid>,
+    running: bool,
+    restarts: u32,
+}
+
+/// What the worker should do next.
+priv enum Step : Copy, Eq {
+    Move,
+    Rest,
+    Lost,
+}
+
+Session {
+    unsafe fn open(wanted: Request, user: CPtr<CVoid>): Result<Session, AudioError> {
+        let calls = load_calls()?
+        let stream = open_stream(&calls, &wanted, user)?
+        Result.Ok(Session { calls, wanted, stream, user, running: false, restarts: restart_count() })
+    }
+
+    unsafe fn start(&mut self): Result<(), AudioError> {
+        let code = (self.calls.start)(self.stream)
+        self.running = code == OK
+        if self.running {
+            Result.Ok(())
+        } else {
+            Result.Err(failure(&self.calls, "start the stream", code))
+        }
+    }
+
+    /// AAudio can pause playback but only stop capture. Both start again.
+    unsafe fn hold(&mut self) {
+        let _ = if self.wanted.direction == StreamDirection.Input {
+            (self.calls.stop)(self.stream)
+        } else {
+            (self.calls.pause)(self.stream)
+        }
+        self.running = false
+    }
+
+    /// Replace a stream whose device is gone, for example an unplugged headset.
+    unsafe fn reopen(&mut self, counters: &StreamCounters): bool {
+        close_stream(&self.calls, self.stream)
+        self.stream = CPtr.null()
+        self.running = false
+        if self.wanted.device != 0 {
+            return false
+        }
+        let mut tries = 0
+        while tries < REOPEN_TRIES && !counters.stop_flag.load() {
+            if let Result.Ok(stream) = open_stream(&self.calls, &self.wanted, self.user) {
+                self.stream = stream
+                return true
+            }
+            sleep(Duration.from_millis(100))
+            tries += 1
+        }
+        false
+    }
+
+    unsafe fn step(&mut self, counters: &StreamCounters): Step {
+        if counters.paused.load() || audio_interrupted() {
+            if self.running {
+                self.hold()
+            }
+            return Step.Rest
+        }
+        let state = stream_state(&self.calls, self.stream)
+        if state == STATE_DISCONNECTED && !self.reopen(counters) {
+            return Step.Lost
+        }
+        let restarts = restart_count()
+        if self.running && restarts != self.restarts && state > STATE_STARTED {
+            // The system stopped it during an interruption nobody reported.
+            self.running = false
+        }
+        self.restarts = restarts
+        if !self.running && self.start().is_err() {
+            // Still pausing, or the device is taken. Try again shortly.
+            sleep(Duration.from_millis(20))
+            return Step.Rest
+        }
+        Step.Move
+    }
+
+    unsafe fn close(&mut self) {
+        if !self.stream.is_null() {
+            close_stream(&self.calls, self.stream)
+            self.stream = CPtr.null()
+        }
+    }
+}
+
+priv fn context(rt: &RtBuffer, position: u64, xruns: usize): CallbackContext {
+    CallbackContext {
+        sample_rate: rt.sample_rate(),
+        channels: rt.channels(),
+        frames: rt.frames(),
+        frame_position: position,
+        stream_time_secs: position as f64 / rt.sample_rate() as f64,
+        xrun_count: xruns as u64,
+    }
+}
+
+priv fn shuttle(
+    config: &StreamConfig,
+    wanted: &Request,
+    counters: &Shared<StreamCounters>,
+    ring: &RingBuffer,
+): Shuttle {
+    Shuttle {
+        ring: (*ring).clone(),
+        counters: (*counters).clone(),
+        format: wanted.format,
+        channels: config.channels as usize,
+        stage: RtBuffer.new(config.sample_rate, config.channels, config.buffer_frames),
+        stage_len: config.buffer_frames * config.channels as usize,
+    }
+}
+
+priv fn ring_for(config: &StreamConfig): RingBuffer {
+    RingBuffer.new(config.buffer_frames * config.channels as usize * (config.period_count + 2) + 64)
+}
+
+/// Opens playback. The worker keeps the ring full; AAudio empties it.
+priv fn open_aaudio_output<S: Send, F: FnMut(&mut S, &mut RtBuffer, CallbackContext) + Send>(
+    config: StreamConfig,
+    counters: Shared<StreamCounters>,
+    state: S,
+    callback: F,
+): Result<OutputStream, AudioError> {
+    if os != Os.Android {
+        return Result.Err(AudioError.Unsupported("AAudio backend requires Android".to_string()))
+    }
+    let wanted = request(&config, StreamDirection.Output)?
+    let ready: Channel<Result<(), AudioError>> = Channel.bounded(1)
+    let ready_tx = ready.clone()
+    let shared = counters.clone()
+    let shape = config.clone()
+    let worker = thread.spawn(|| {
+        let counters = shared.get()
+        let mut state = state
+        let mut callback = callback
+        let ring = ring_for(&shape)
+        let mut rt = RtBuffer.new(shape.sample_rate, shape.channels, shape.buffer_frames)
+        let mut position: u64 = 0
+        let mut shuttle = shuttle(&shape, &wanted, &shared, &ring)
+        let opened = unsafe { Session.open(wanted, &mut shuttle as CPtr<Shuttle> as CPtr<CVoid>) }
+        let mut session = match opened {
+            Result.Ok(session) => session,
+            Result.Err(e) => {
+                counters.running.store(false)
+                let _ = ready_tx.send(Result.Err(e))
+                return
+            }
+        }
+        let mut announced = false
+        while !counters.stop_flag.load() {
+            // Fill first, so the first block the device takes is not silence.
+            let held = announced && (counters.paused.load() || audio_interrupted())
+            while !held && ring.available_write() >= rt.len() {
+                rt.clear()
+                let ctx = context(&rt, position, counters.xrun_count.load())
+                callback(&mut state, &mut rt, ctx)
+                counters.record_peak(rt.peak())
+                let _ = ring.push_from_rt(&rt)
+                position += rt.frames() as u64
+                let _ = counters.frames_processed.fetch_add(rt.frames())
+                let _ = counters.callback_count.fetch_add(1)
+            }
+            if !announced {
+                announced = true
+                if let Result.Err(e) = unsafe { session.start() } {
+                    counters.running.store(false)
+                    let _ = ready_tx.send(Result.Err(e))
+                    break
+                }
+                let _ = ready_tx.send(Result.Ok(()))
+            }
+            match unsafe { session.step(counters) } {
+                Step.Move => sleep(Duration.from_millis(1)),
+                Step.Rest => sleep(Duration.from_millis(5)),
+                Step.Lost => {
+                    counters.mark_device_lost()
+                    break
+                }
+            }
+        }
+        // The callback may use `shuttle` until this returns.
+        unsafe { session.close() }
+        counters.running.store(false)
+    })
+    match ready.recv() {
+        Option.Some(Result.Ok(())) => Result.Ok(OutputStream {
+            config_val: config,
+            backend_val: BackendKind.AAudio,
+            counters: counters,
+            worker: Option.Some(worker),
+            winmm_handle: 0,
+            closed: false,
+        }),
+        Option.Some(Result.Err(e)) => {
+            worker.join()
+            Result.Err(e)
+        }
+        Option.None => {
+            worker.join()
+            Result.Err(AudioError.DeviceError("the AAudio playback worker ended during startup".to_string()))
+        }
+    }
+}
+
+/// Opens capture. AAudio fills the ring; the worker empties it.
+priv fn open_aaudio_input<S: Send, F: FnMut(&mut S, &RtBuffer, CallbackContext) + Send>(
+    config: StreamConfig,
+    counters: Shared<StreamCounters>,
+    state: S,
+    callback: F,
+): Result<InputStream, AudioError> {
+    if os != Os.Android {
+        return Result.Err(AudioError.Unsupported("AAudio capture requires Android".to_string()))
+    }
+    let wanted = request(&config, StreamDirection.Input)?
+    let allowed = microphone_allowed()
+    if allowed == Option.Some(false) {
+        return Result.Err(
+            AudioError.PermissionDenied(
+                "declare android.permission.RECORD_AUDIO and ask for it with requestPermissions".to_string(),
+            ),
+        )
+    }
+    let ready: Channel<Result<(), AudioError>> = Channel.bounded(1)
+    let ready_tx = ready.clone()
+    let shared = counters.clone()
+    let shape = config.clone()
+    let worker = thread.spawn(|| {
+        let counters = shared.get()
+        let mut state = state
+        let mut callback = callback
+        let ring = ring_for(&shape)
+        let mut rt = RtBuffer.new(shape.sample_rate, shape.channels, shape.buffer_frames)
+        let mut position: u64 = 0
+        let mut shuttle = shuttle(&shape, &wanted, &shared, &ring)
+        let opened = unsafe { Session.open(wanted, &mut shuttle as CPtr<Shuttle> as CPtr<CVoid>) }
+        let mut session = match opened {
+            Result.Ok(session) => session,
+            Result.Err(e) => {
+                counters.running.store(false)
+                let _ = ready_tx.send(Result.Err(e))
+                return
+            }
+        }
+        if let Result.Err(e) = unsafe { session.start() } {
+            counters.running.store(false)
+            let _ = ready_tx.send(Result.Err(e))
+            unsafe { session.close() }
+            return
+        }
+        let _ = ready_tx.send(Result.Ok(()))
+        while !counters.stop_flag.load() {
+            while ring.available_read() >= rt.len() {
+                let _ = ring.pop_into_rt(&mut rt)
+                counters.record_peak(rt.peak())
+                let ctx = context(&rt, position, counters.xrun_count.load())
+                callback(&mut state, &rt, ctx)
+                position += rt.frames() as u64
+                let _ = counters.frames_processed.fetch_add(rt.frames())
+                let _ = counters.callback_count.fetch_add(1)
+            }
+            match unsafe { session.step(counters) } {
+                Step.Move => sleep(Duration.from_millis(1)),
+                Step.Rest => sleep(Duration.from_millis(5)),
+                Step.Lost => {
+                    counters.mark_device_lost()
+                    break
+                }
+            }
+        }
+        // The callback may use `shuttle` until this returns.
+        unsafe { session.close() }
+        counters.running.store(false)
+    })
+    match ready.recv() {
+        Option.Some(Result.Ok(())) => Result.Ok(InputStream {
+            config_val: config,
+            backend_val: BackendKind.AAudio,
+            counters: counters,
+            worker: Option.Some(worker),
+            closed: false,
+        }),
+        Option.Some(Result.Err(e)) => {
+            worker.join()
+            if allowed.is_none() {
+                // Android 10 and 11 report a missing permission as a plain failure.
+                Result.Err(AudioError.DeviceError(format("{e}; check that the app holds RECORD_AUDIO")))
+            } else {
+                Result.Err(e)
+            }
+        }
+        Option.None => {
+            worker.join()
+            Result.Err(AudioError.DeviceError("the AAudio capture worker ended during startup".to_string()))
+        }
+    }
+}
+
+test "a request keeps to what every Android version accepts" {
+    let mut config = StreamConfig.new(44100, 1, 256)
+    let wanted = request(&config, StreamDirection.Output)?
+    assert_eq(wanted.rate, 44100)?
+    assert_eq(wanted.capacity, 768)?
+    assert_eq(wanted.device, 0)?
+    assert(wanted.format == SampleFormat.F32)?
+    config.format = SampleFormat.I16
+    assert(request(&config, StreamDirection.Input)?.format == SampleFormat.I16)?
+    config.sample_rate = 7999
+    assert(request(&config, StreamDirection.Output).is_err())?
+    config.sample_rate = 192001
+    assert(request(&config, StreamDirection.Output).is_err())?
+    config.sample_rate = 48000
+    config.channels = 9
+    assert(request(&config, StreamDirection.Output).is_err())?
+}
+
+test "a device id names an Android device or is refused" {
+    assert_eq(device_number(&Option.None)?, 0)?
+    assert_eq(device_number(&Option.Some(String.from("aaudio:out")))?, 0)?
+    assert_eq(device_number(&Option.Some(String.from("aaudio:17")))?, 17)?
+    for id in ["aaudio:", "aaudio:-3", "aaudio:0", "aaudio:x", "null:out", "hw:0"] {
+        assert(device_number(&Option.Some(String.from(id))).is_err())?
+    }
+}
+
+test "the playback callback fills any block size without allocating" {
+    let config = StreamConfig.new(48000, 2, 8)
+    let counters = Shared.new(StreamCounters.new())
+    let ring = ring_for(&config)
+    let wanted = request(&config, StreamDirection.Output)?
+    let mut shuttle = shuttle(&config, &wanted, &counters, &ring)
+    for _ in 0..40 {
+        assert(ring.push_one(0.5))?
+    }
+    let mut block: [f32; 60] = [9.0; 60]
+    counters.get().set_volume(0.5)
+    let code = unsafe {
+        carrot_audio_aaudio_output(
+            CPtr.null(),
+            &mut shuttle as CPtr<Shuttle> as CPtr<CVoid>,
+            &mut block as CPtr<f32> as CPtr<CVoid>,
+            30,
+        )
+    }
+    assert_eq(code, CONTINUE)?
+    assert_eq(block[0], 0.25)?
+    assert_eq(block[39], 0.25)?
+    // The app fell behind: silence, and one counted gap.
+    assert_eq(block[40], 0.0)?
+    assert_eq(block[59], 0.0)?
+    assert_eq(counters.get().xrun_count.load(), 1)?
+}
+
+test "the capture callback counts what the app was too slow to read" {
+    let config = StreamConfig.new(48000, 1, 8)
+    let counters = Shared.new(StreamCounters.new())
+    let ring = RingBuffer.new(16)
+    let wanted = request(&config, StreamDirection.Input)?
+    let mut shuttle = shuttle(&config, &wanted, &counters, &ring)
+    let mut block: [f32; 12] = [0.25; 12]
+    let user = unsafe { &mut shuttle as CPtr<Shuttle> as CPtr<CVoid> }
+    let samples = unsafe { &mut block as CPtr<f32> as CPtr<CVoid> }
+    let _ = unsafe { carrot_audio_aaudio_input(CPtr.null(), user, samples, 12) }
+    assert_eq(ring.available_read(), 12)?
+    assert_eq(counters.get().xrun_count.load(), 0)?
+    let _ = unsafe { carrot_audio_aaudio_input(CPtr.null(), user, samples, 12) }
+    assert_eq(ring.available_read(), 16)?
+    assert_eq(counters.get().xrun_count.load(), 1)?
+    assert_eq(ring.pop_one(), Option.Some(0.25))?
+}
+
+test "AAudio is refused away from Android" {
+    if os != Os.Android {
+        let config = StreamConfig.default_output()
+        let counters = Shared.new(StreamCounters.new())
+        let opened = open_aaudio_output(config, counters, 0, |_s: &mut i32, _o: &mut RtBuffer, _c: CallbackContext| {})
+        assert(opened.is_err())?
+        assert(microphone_allowed().is_none())?
+    }
+}

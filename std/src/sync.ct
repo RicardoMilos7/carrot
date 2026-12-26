@@ -20,7 +20,7 @@ use marker.{Send, Sync}
 use mem.drop
 use option.take
 use target.pointer_width
-use task.{Waiter, sched_lock, sched_unlock, waiter_block, waiter_free, waiter_new, waiter_notify}
+use task.{Waiter, sched_lock, sched_unlock, waiter_block, waiter_notify}
 use time.{Duration, Instant}
 
 /// The type-erased state of a lock. Guarded by the scheduler's lock.
@@ -136,12 +136,11 @@ priv fn acquire(h: CPtr<LockHead>, writer: bool) {
         if writer {
             (*h).queued_writers = (*h).queued_writers + 1
         }
-        let waiter = waiter_new()
-        let link = __alloc(LockLink.size(), 8) as CPtr<LockLink>
-        (*link).next = CPtr.null()
-        (*link).waiter = waiter
-        (*link).head = h
-        (*link).linked = 0
+        // Both live in this frame, which stays until the wait is over: a lock allocates nothing, waiting or not.
+        let mut parked = Waiter { task: CPtr.null(), notified: 0 }
+        let waiter = &mut parked as CPtr<Waiter>
+        let mut queued = LockLink { next: CPtr.null(), waiter: waiter, head: h, linked: 0 }
+        let link = &mut queued as CPtr<LockLink>
         loop {
             (*waiter).notified = 0
             link_lock(link)
@@ -159,8 +158,6 @@ priv fn acquire(h: CPtr<LockHead>, writer: bool) {
             }
         }
         sched_unlock()
-        __dealloc(link as CPtr<u8>, LockLink.size(), 8)
-        waiter_free(waiter)
     }
 }
 
@@ -321,11 +318,11 @@ priv fn mutex_acquire_slow(h: CPtr<MutexHead>) {
             }
             spin = spin + 1
         }
-        let waiter = waiter_new()
-        let link = __alloc(MutexLink.size(), 8) as CPtr<MutexLink>
-        (*link).next = CPtr.null()
-        (*link).waiter = waiter
-        (*link).linked = 0
+        // Both live in this frame, which stays until the wait is over: a lock allocates nothing, waiting or not.
+        let mut parked = Waiter { task: CPtr.null(), notified: 0 }
+        let waiter = &mut parked as CPtr<Waiter>
+        let mut queued = MutexLink { next: CPtr.null(), waiter: waiter, linked: 0 }
+        let link = &mut queued as CPtr<MutexLink>
         loop {
             if __atomic_swap_u32(state_ptr, MUTEX_CONTENDED) == MUTEX_UNLOCKED {
                 break
@@ -344,8 +341,6 @@ priv fn mutex_acquire_slow(h: CPtr<MutexHead>) {
                 sched_unlock()
             }
         }
-        __dealloc(link as CPtr<u8>, MutexLink.size(), 8)
-        waiter_free(waiter)
     }
 }
 

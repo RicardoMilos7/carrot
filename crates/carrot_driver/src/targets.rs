@@ -108,7 +108,15 @@ pub(crate) fn find_by_name(pkg_dir: &Path, kind: TargetKind, name: &str) -> Resu
 /// `[dependencies]`, so the target can `use <pkg_name>.<item>` as a normal library dependency. It also forwards the
 /// `[dependencies]`, `[dev-dependencies]`, target-specific dependencies, `[features]`, `[patch]`,
 /// and build/lint allowlists (issue #2095).
-pub(crate) fn stage_wrapper(pkg_dir: &Path, target: &DiscoveredTarget, stage_root: &Path) -> Result<PathBuf, String> {
+///
+/// The wrapper's `carrot.lock` comes from the package's own (its workspace's, for a member), so the target is built with
+/// the pinned dependencies, and `--locked` holds for it as for the package (issue #2123).
+pub(crate) fn stage_wrapper(
+    pkg_dir: &Path,
+    target: &DiscoveredTarget,
+    stage_root: &Path,
+    mode: carrot_pkg::resolve::Mode,
+) -> Result<PathBuf, String> {
     let manifest_path = pkg_dir.join("carrot.toml");
     let manifest = if manifest_path.is_file() { Some(package::parse_manifest(&manifest_path)?) } else { None };
 
@@ -201,6 +209,9 @@ pub(crate) fn stage_wrapper(pkg_dir: &Path, target: &DiscoveredTarget, stage_roo
 
     std::fs::write(stage_dir.join("carrot.toml"), toml)
         .map_err(|e| format!("cannot write wrapper carrot.toml: {e}"))?;
+    if manifest.is_some() {
+        carrot_pkg::resolve::seed(&stage_dir, pkg_dir, mode)?;
+    }
 
     Ok(stage_dir)
 }

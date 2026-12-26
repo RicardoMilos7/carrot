@@ -20,6 +20,7 @@ network APIs.
 
 WB2. Link a WebAssembly object without a WASI sysroot, without system CRT
 or native libraries, and without allowing arbitrary undefined symbols.
+Freestanding C objects join the link only when the build names them (WB8).
 The module exports its linear memory, an explicit entry function and
 the allocation/free entry points needed by the loader. No start section
 runs application code before the host has initialized the module.
@@ -63,8 +64,8 @@ loader rather than exposing JavaScript globals to the guest. The
 The wire format uses UTF-8 data with an explicit length; the bridge does
 not rely on NUL termination or silently round integers. App code can
 register host functions that use DOM, canvas, fetch, or timers, subject
-to the browser's own permissions and policies. Neither direct C
-linkage nor a WASI import is a way to call JavaScript.
+to the browser's own permissions and policies. Neither C linkage (WB8)
+nor a WASI import is a way to call JavaScript.
 
 An app exports a scalar function explicitly:
 
@@ -94,15 +95,104 @@ invalid handles and rejected promises must not become successful
 values. A cooperative pending result is not the native stackful
 `std.task` scheduler and does not create worker threads.
 
-## Refusals and verification
+## Refusals
 
 WB6. Filesystem, child process, sockets, signals, dynamic linking,
 pseudo terminals, memory mapping, native task/thread primitives, and
-native C libraries are unavailable. Sanitizers, PGO, fuzzing and
+the host's native C libraries are unavailable. Sanitizers, PGO, fuzzing and
 debugger support require native tooling and are refused. A branch
 removed by compile-time target evaluation does not use a capability.
 Unsupported calls are diagnosed at source rather than becoming
 undefined linker symbols or mock successes.
+
+The C declarations of a program that links no C object, and a call to a
+C function that no linked object defines, are E0314.
+
+## C libraries
+
+WB8. **Linking C objects (issue #2117).** `--link-lib <path>` and the
+manifest's `[target.browser.link] libs` (PKG34) name freestanding wasm32
+relocatable objects (`.o`) and static archives (`.a`) of them:
+
+```sh
+clang --target=wasm32-unknown-unknown -ffreestanding -O2 -c twice.c -o twice.o
+carrot run app.ct --target wasm32-browser --link-lib ./twice.o
+```
+
+```toml
+[target.browser.link]
+libs = ["./libphysics.a"]
+```
+
+A value is a path; a bare library name (`z`) is refused, because there is
+no directory of browser libraries. The compiler reads the files before it
+checks the program. The program may then declare (`c fn`, `c { }`) and call
+the C functions they define, pass Carrot `c fn` functions to them as
+callbacks, and define a `c fn` that they call by name. A declaration that no
+file defines is E0314 at its name. `carrot check` reads the manifest's
+files and needs them to exist. The files are inputs of the build, so a
+changed one is linked again. The module is still built without a C
+library, and `wasm-ld` resolves every symbol.
+
+WB9. **What an object may contain.** Each object that the link includes is
+checked first, and an error names the file, the archive member, and the
+change that fixes it. An archive member that nothing reaches is not linked
+and may contain anything. Refused are:
+
+- a file that is not a wasm32 relocatable object: ELF, Mach-O, and COFF
+  objects, LLVM bitcode, linked modules and components, thin archives (E0314);
+- an import from any host module, WASI included (`import_module` in C): the
+  module's only imports are Carrot's `carrot_host` functions, and the linked
+  module is checked for that again;
+- a symbol that nothing defines, and one that the program or another object
+  defines already;
+- a function whose WebAssembly type differs between its users and its
+  definition, such as an `i32` parameter declared for a C `long long`;
+- threads and shared memory (`-pthread`, `-matomics`, thread-local data);
+- WebAssembly exceptions and `setjmp`;
+- static constructors: nothing runs before `main`, so initialize in a
+  function that the program calls;
+- WebAssembly features other than bulk memory, mutable globals, sign
+  extension, non-trapping conversions, multiple values, reference types,
+  extended constants, and 128-bit SIMD.
+
+The runtime provides the allocator and the functions that C compilers call
+on their own: `malloc`, `calloc`, `realloc`, `free`, `memcpy`, `memmove`,
+`memset`, `memcmp`, `memchr`, `strlen`, and the 128-bit integer helpers. An
+object must not define them. Everything else of a C library (`sinf`,
+`printf`) has to come from a linked object.
+
+WB10. **The ABI.** Calls follow the basic C ABI of clang's
+`wasm32-unknown-unknown`. Integers of up to 32 bits and `CPtr` are an `i32`
+(smaller ones are extended by the caller), 64-bit integers are an `i64`,
+floats are `f32` and `f64`. A `: C` record with one scalar in it is passed and
+returned as that scalar; any other record is passed by the address of a copy,
+and returned through an address that the caller gives. Variadic arguments go
+through memory. `usize` and `CPtr` have 32 bits, so a record's layout can differ
+from a 64-bit build of the same source. Function pointers are indexes of the
+module's own table.
+
+Memory is shared: C sees the program's linear memory, stack included. The
+rules of `unsafe` C calls hold as on a native target. In particular, a buffer
+passed to C must live for the call, C must not keep it unless both sides
+agree, and memory that C allocated is released by the C function made for it.
+A wrapper with an opaque handle, a `Drop`, and buffers owned by the caller is
+the recommended form; `tests/wasm_browser_compiler/c_abi/package` is one.
+
+C++ is not supported as such. An object compiled with `-fno-exceptions
+-fno-rtti -fno-threadsafe-statics`, without static constructors, and with no
+use of the C++ library may link through an `extern "C"` wrapper, but only C is
+tested. A physics engine such as Jolt also needs `operator new` and
+`operator delete`, math functions, and its static data initialized by a
+call; those are for its wrapper to provide.
+
+`tests/check_wasm_browser_compiler.py` compiles the fixtures of
+`tests/wasm_browser_compiler/c_abi` with clang and runs them under Node and in
+Chromium in debug and release: a scalar call, every ABI form above compared
+with a native build of the same sources, a small rigid-body library as an
+archive, and one refusal per item of WB9 (`--c-only` runs only these).
+
+## Verification
 
 WB7. Compare portable Carrot programs in debug and release with their
 native stdout and exit status. Verify the freestanding module's import

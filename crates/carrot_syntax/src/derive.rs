@@ -237,11 +237,40 @@ fn type_text(t: &Type) -> String {
     }
 }
 
-/// The text of a constant argument, for an array's length.
+/// The text of a const argument or an array's length (spec/const-generics.md, CG3): a literal, a constant or a const
+/// parameter, and the operators over them.
 fn expr_text(e: &Expr) -> String {
     match &e.kind {
         ExprKind::Int(n) => n.to_string(),
+        ExprKind::Bool(b) => b.to_string(),
+        ExprKind::Char(c) => format!("'\\u{{{:x}}}'", u32::from(*c)),
         ExprKind::Name { name, .. } => name.name.clone(),
+        ExprKind::Field(base, name) => format!("{}.{}", expr_text(base), name.name),
+        ExprKind::Unary(UnOp::Neg, operand) => format!("(-{})", expr_text(operand)),
+        ExprKind::Unary(UnOp::Not, operand) => format!("(!{})", expr_text(operand)),
+        ExprKind::Binary(op, lhs, rhs) => {
+            let op = match op {
+                BinOp::Or => "||",
+                BinOp::And => "&&",
+                BinOp::Eq => "==",
+                BinOp::Ne => "!=",
+                BinOp::Lt => "<",
+                BinOp::Gt => ">",
+                BinOp::Le => "<=",
+                BinOp::Ge => ">=",
+                BinOp::BitOr => "|",
+                BinOp::BitXor => "^",
+                BinOp::BitAnd => "&",
+                BinOp::Shl => "<<",
+                BinOp::Shr => ">>",
+                BinOp::Add => "+",
+                BinOp::Sub => "-",
+                BinOp::Mul => "*",
+                BinOp::Div => "/",
+                BinOp::Rem => "%",
+            };
+            format!("({} {op} {})", expr_text(lhs), expr_text(rhs))
+        }
         _ => "0".to_string(),
     }
 }
@@ -334,7 +363,8 @@ fn write_call(t: &Type, value: &str) -> String {
     if is_bytes(t) {
         return format!("serialize_bytes(s, {value}.as_slice())");
     }
-    // A path to a user type, a type alias, or a type parameter: that type implements `Serialize`.
+    // A path to a user type, a type alias, or a type parameter: that type implements `Serialize`. An array does when
+    // its elements do (SER14).
     format!("{value}.serialize(s)")
 }
 
@@ -353,6 +383,11 @@ fn read_call(t: &Type) -> String {
     }
     if is_bytes(t) {
         return "deserialize_bytes(d)".to_string();
+    }
+    // `[T; N].deserialize(d)` would read as a method call on an array literal, so the helper is named; its type
+    // arguments come from the annotation that `read_value` writes.
+    if matches!(t.kind, TypeKind::Array(..)) {
+        return "deserialize_array(d)".to_string();
     }
     format!("{}.deserialize(d)", type_text(t))
 }
@@ -629,8 +664,15 @@ fn read_value(t: &Type, target: &str, wrap: &str, indent: &str) -> String {
         }
         None => {
             let ty = type_text(t);
-            let call = read_call(t);
-            format!(
+            let mut call = read_call(t);
+            let mut out = String::new();
+            if matches!(t.kind, TypeKind::Array(..)) {
+                // The helper's type arguments come from an annotation on its own result (SER14).
+                let read = format!("{target}_read");
+                out = format!("{indent}let {read}: Result<{ty}, DeError> = {call}\n");
+                call = read;
+            }
+            out + &format!(
                 "{indent}let {target}: {ty} = match {call} {{\n\
                  {indent}    Result.Ok(value) => value,\n\
                  {indent}    Result.Err(e) => return Result.Err(e{wrap}),\n\

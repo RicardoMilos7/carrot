@@ -1,7 +1,9 @@
 //! Closure bodies and values: the boxed capture record, the indirect call, and the record's destructor.
 //!
 //! A closure value is `{ code: ptr, env: ptr, drop: ptr }`. `code` points at the body function, whose first
-//! parameter is the capture record; `drop` takes the record, drops the moved-in captures, and frees it. The body
+//! parameter is the capture record; `drop` takes the record, drops the moved-in captures, and frees it. `drop` is null
+//! when the value owns no record: the closure captures nothing (then `env` is null too), its record is in the frame of
+//! the function that made it, or the value is a view of another closure (CL12). Nothing is destroyed or freed then. The body
 //! borrows borrowed captures through pointers stored in the record (`spec/memory-rules.md` CL1-CL9).
 
 use super::{Codegen, GenResult, Mode, llvm_err, undef};
@@ -212,7 +214,9 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         // The record is the first parameter and the consumed flag the second; capture i is field i.
         let env = value.get_nth_param(0).expect("a closure body takes its record").into_pointer_value();
         let consumed = value.get_nth_param(1).expect("a closure body takes its consumed flag").into_int_value();
-        if clos.kind == FnKind::FnOnce {
+        if clos.captures.is_empty() {
+            // There is no record to destroy (`closure_value`).
+        } else if clos.kind == FnKind::FnOnce {
             // The call transferred the record to this body; an early `return` frees it too.
             self.return_env = Some(env);
         } else {
@@ -267,7 +271,9 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         let result = self.block(&clos.func.body, Mode::Move)?;
         self.free_temps_from(0)?;
         self.drop_scope(0)?;
-        if clos.kind == FnKind::FnOnce {
+        if clos.captures.is_empty() {
+            // No record.
+        } else if clos.kind == FnKind::FnOnce {
             self.builder.build_call(self.rt.free, &[env.into()], "").map_err(llvm_err)?;
         } else {
             self.destroy_if_consumed(env, self.closure_drops[index], consumed)?;
@@ -295,23 +301,9 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         self.local_closures.get_or_insert_with(|| called_only(&program.closures, body)).contains_key(&local)
     }
 
-    /// The destructor of a capture record in a function's frame: there is nothing to drop and nothing to free.
-    fn frame_record_drop(&mut self) -> GenResult<FunctionValue<'ctx>> {
-        const NAME: &str = "carrot.closure.keep";
-        if let Some(f) = self.module.get_function(NAME) {
-            return Ok(f);
-        }
-        let ptr = self.cx.ptr_type(AddressSpace::default());
-        let f =
-            self.module.add_function(NAME, self.cx.void_type().fn_type(&[ptr.into()], false), Some(Linkage::Internal));
-        let builder = self.cx.create_builder();
-        builder.position_at_end(self.cx.append_basic_block(f, "entry"));
-        builder.build_return(None).map_err(llvm_err)?;
-        Ok(f)
-    }
-
     /// Builds a closure value: makes its capture record, fills it, and pairs it with the body and its destructor.
-    /// The record is allocated, or, with `in_frame` ([`Codegen::stays_local`]), a slot of the function's frame.
+    /// The record is allocated, or, with `in_frame` ([`Codegen::stays_local`]), a slot of the function's frame. A closure
+    /// that captures nothing has no record.
     /// The optimizer then sees the captures and the called body, and inlines it like any other local function.
     pub(super) fn closure_value(
         &mut self,
@@ -324,7 +316,10 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         let env_ty = self.closure_env_ty(clos);
         let size = self.target_data.get_abi_size(&env_ty).max(1);
         let size = self.usize_ty.const_int(size, false);
-        let env = if in_frame {
+        let ptr_ty = self.cx.ptr_type(AddressSpace::default());
+        let env = if captures.is_empty() {
+            ptr_ty.const_null()
+        } else if in_frame {
             // Its callers are all in this function, so its body is worth more of the inliner's budget.
             let hint = self.cx.create_enum_attribute(Attribute::get_named_enum_kind_id("inlinehint"), 0);
             self.closure_funcs[index].add_attribute(AttributeLoc::Function, hint);
@@ -332,7 +327,6 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         } else {
             self.global_alloc(size, None)?
         };
-        let ptr_ty = self.cx.ptr_type(AddressSpace::default());
         for (i, c) in captures.iter().enumerate() {
             let field = self.builder.build_struct_gep(env_ty, env, i as u32, "").map_err(llvm_err)?;
             match c.mode {
@@ -360,12 +354,25 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         }
         let mut value = undef(self.closure_ty.into()).into_struct_value();
         let code = self.closure_funcs[index].as_global_value().as_pointer_value();
-        let drop = if in_frame { self.frame_record_drop()? } else { self.closure_drops[index] };
-        let drop = drop.as_global_value().as_pointer_value();
+        let drop = if in_frame || captures.is_empty() {
+            ptr_ty.const_null()
+        } else {
+            self.closure_drops[index].as_global_value().as_pointer_value()
+        };
         value = self.builder.build_insert_value(value, code, 0, "").map_err(llvm_err)?.into_struct_value();
         value = self.builder.build_insert_value(value, env, 1, "").map_err(llvm_err)?.into_struct_value();
         value = self.builder.build_insert_value(value, drop, 2, "").map_err(llvm_err)?.into_struct_value();
         Ok(Some(value.into()))
+    }
+
+    /// A view of the closure that `value` refers to (CL12): the same code and record, without the destructor.
+    pub(super) fn closure_view(&mut self, value: &'a tir::Expr) -> GenResult<Option<BasicValueEnum<'ctx>>> {
+        let v = self.expr_mode(value, Mode::Use)?;
+        let place = self.need(v, &value.ty).into_pointer_value();
+        let closure = self.builder.build_load(self.closure_ty, place, "closure").map_err(llvm_err)?.into_struct_value();
+        let none = self.cx.ptr_type(AddressSpace::default()).const_null();
+        let view = self.builder.build_insert_value(closure, none, 2, "closure.view").map_err(llvm_err)?;
+        Ok(Some(view.into_struct_value().into()))
     }
 
     /// Calls a closure through its value: `code(env, args...)`. `FnOnce` consumes the closure; the body frees
@@ -442,7 +449,13 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             Some(t) => t.fn_type(&params, false),
             None => self.cx.void_type().fn_type(&params, false),
         };
-        let consumed = self.cx.bool_type().const_int(u64::from(kind == FnKind::FnOnce), false);
+        // A consuming call destroys the record, unless the value does not own one.
+        let consumed = if kind == FnKind::FnOnce {
+            let drop = self.builder.build_extract_value(value, 2, "closure.drop").map_err(llvm_err)?;
+            self.builder.build_is_not_null(drop.into_pointer_value(), "closure.owned").map_err(llvm_err)?
+        } else {
+            self.cx.bool_type().const_zero()
+        };
         let mut values: Vec<BasicMetadataValueEnum<'ctx>> = vec![env.into(), consumed.into()];
         values.extend(args.iter().copied());
         let call = self.builder.build_indirect_call(fn_ty, code.into_pointer_value(), &values, "").map_err(llvm_err)?;

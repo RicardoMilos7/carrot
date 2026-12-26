@@ -22,6 +22,23 @@ struct Abi<'c> {
 }
 
 impl<'ctx, 'a> Codegen<'ctx, 'a> {
+    fn wasm(&self) -> bool {
+        self.triple.starts_with("wasm32")
+    }
+
+    /// On WebAssembly C widens an integer of less than 32 bits to an `i32`, and the callee relies on it.
+    fn c_extension(&self, ty: &Ty) -> Option<Attribute> {
+        let mut leaves = Vec::new();
+        self.c_leaves(ty, 0, &mut leaves);
+        let signed = match leaves.as_slice() {
+            [(0, Ty::Int(int))] if int.bits() < 32 => int.signed(),
+            [(0, Ty::Bool)] => false,
+            _ => return None,
+        };
+        let name = if signed { "signext" } else { "zeroext" };
+        self.wasm().then(|| self.cx.create_enum_attribute(Attribute::get_named_enum_kind_id(name), 0))
+    }
+
     fn c_int(&self, bits: u32) -> BasicTypeEnum<'ctx> {
         self.cx
             .custom_width_int_type(std::num::NonZeroU32::new(bits.max(1)).unwrap())
@@ -54,6 +71,17 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         let size = self.target_data.get_abi_size(&t);
         if size == 0 {
             return Pass::Ignore;
+        }
+        if self.wasm() {
+            // The WebAssembly basic C ABI: a record of one scalar is that scalar, any other is passed by address.
+            let mut leaves = Vec::new();
+            self.c_leaves(ty, 0, &mut leaves);
+            return match leaves.as_slice() {
+                [(0, leaf)] if self.target_data.get_abi_size(&self.storage_ty(leaf)) == size => {
+                    Pass::Direct(vec![(0, self.storage_ty(leaf))])
+                }
+                _ => Pass::Indirect { byval: true },
+            };
         }
         let arm = self.triple.starts_with("aarch64") || self.triple.starts_with("arm64");
         let sysv = !arm && !self.windows;
@@ -128,7 +156,8 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         if matches!(result, Pass::Indirect { .. }) {
             lowered.push(self.cx.ptr_type(AddressSpace::default()).into());
         }
-        let sysv = !self.windows && !self.triple.starts_with("aarch64") && !self.triple.starts_with("arm64");
+        let sysv =
+            !self.windows && !self.wasm() && !self.triple.starts_with("aarch64") && !self.triple.starts_with("arm64");
         let mut modes = Vec::new();
         for ty in params {
             let mut mode = self.c_pass(ty, false);
@@ -165,7 +194,8 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         Abi { params: modes, result, function }
     }
 
-    fn c_attributes(&self, abi: &Abi<'ctx>, params: &[Ty], ret: &Ty) -> Vec<(u32, inkwell::attributes::Attribute)> {
+    /// `extend` is false for a function that JavaScript calls: nothing widens its small integers.
+    fn c_attributes(&self, abi: &Abi<'ctx>, params: &[Ty], ret: &Ty, extend: bool) -> Vec<(u32, Attribute)> {
         let mut attrs = Vec::new();
         let mut index = 0;
         if matches!(abi.result, Pass::Indirect { .. }) {
@@ -182,6 +212,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             match mode {
                 Pass::Ignore => {}
                 Pass::Direct(parts) => {
+                    attrs.extend(self.c_extension(ty).filter(|_| extend).map(|extension| (index, extension)));
                     if self.triple.starts_with("aarch64")
                         && self.triple.contains("linux")
                         && parts.first().is_some_and(|(_, t)| {
@@ -216,8 +247,12 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         self.c_abi(params, ret, variadic).function
     }
     pub(super) fn c_declaration_attrs(&self, f: FunctionValue<'ctx>, params: &[Ty], ret: &Ty, variadic: bool) {
-        for (index, attr) in self.c_attributes(&self.c_abi(params, ret, variadic), params, ret) {
+        let c_callers = !f.get_name().to_string_lossy().starts_with(tir::BROWSER_EXPORT_PREFIX);
+        for (index, attr) in self.c_attributes(&self.c_abi(params, ret, variadic), params, ret, c_callers) {
             f.add_attribute(AttributeLoc::Param(index), attr);
+        }
+        if let Some(extension) = self.c_extension(ret).filter(|_| c_callers) {
+            f.add_attribute(AttributeLoc::Return, extension);
         }
     }
     fn c_slot(&self, b: &Builder<'ctx>, ty: &Ty) -> GenResult<PointerValue<'ctx>> {
@@ -355,8 +390,11 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             values.extend(self.c_pack(b, value, &all_types[i], &abi.params[i])?);
         }
         let call = b.build_indirect_call(abi.function, pointer, &values, "").map_err(llvm_err)?;
-        for (index, attr) in self.c_attributes(&abi, &all_types, ret) {
+        for (index, attr) in self.c_attributes(&abi, &all_types, ret, true) {
             call.add_attribute(AttributeLoc::Param(index), attr);
+        }
+        if let Some(extension) = self.c_extension(ret) {
+            call.add_attribute(AttributeLoc::Return, extension);
         }
         if let Some(slot) = result_slot {
             return Ok(Some(self.c_load(b, self.storage_ty(ret), slot)?));

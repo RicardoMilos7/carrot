@@ -1245,13 +1245,14 @@ fn resolve_bench_target(
     if target.is_dir() && target.join("carrot.toml").is_file() {
         let stage_root = out_dir.join("targets");
         for bench_t in crate::targets::discover(target, crate::targets::TargetKind::Bench) {
-            let staged = match crate::targets::stage_wrapper(target, &bench_t, &stage_root) {
-                Ok(dir) => dir,
-                Err(msg) => {
-                    eprintln!("error: {msg}");
-                    return Err(ExitCode::from(2));
-                }
-            };
+            let staged =
+                match crate::targets::stage_wrapper(target, &bench_t, &stage_root, crate::lock_mode(options, target)) {
+                    Ok(dir) => dir,
+                    Err(msg) => {
+                        eprintln!("error: {msg}");
+                        return Err(ExitCode::from(2));
+                    }
+                };
             let bench_exe =
                 out_dir.join(format!("bench_{}", bench_t.name)).with_extension(std::env::consts::EXE_EXTENSION);
             let built = compile(&staged, out_dir, Some(&bench_exe), options)?;

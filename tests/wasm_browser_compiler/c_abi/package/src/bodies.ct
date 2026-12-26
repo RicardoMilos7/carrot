@@ -1,0 +1,65 @@
+//! A safe wrapper over the C library: the world owns the C allocation, and every buffer that C sees belongs to the
+//! caller and lives for the call.
+
+struct Vec3: C, Copy {
+    x: f32,
+    y: f32,
+    z: f32,
+}
+
+struct Body: C, Copy {
+    position: Vec3,
+    velocity: Vec3,
+    radius: f32,
+    inverse_mass: f32,
+}
+
+c {
+    fn world_new(gravity: Vec3, capacity: u32): CPtr<CVoid>
+    fn world_free(world: CPtr<CVoid>)
+    fn world_add(world: CPtr<CVoid>, body: CPtr<Body>): i32
+    fn world_step(world: CPtr<CVoid>, dt: f32, contact: c fn(u32, u32, CPtr<CVoid>), context: CPtr<CVoid>)
+    fn world_read(world: CPtr<CVoid>, out: CPtr<Body>, capacity: usize): usize
+}
+
+struct World {
+    priv handle: CPtr<CVoid>,
+    /// How many contacts the steps so far reported.
+    contacts: usize,
+}
+
+World {
+    fn new(gravity: Vec3, capacity: u32): Option<World> {
+        unsafe {
+            let handle = world_new(gravity, capacity)
+            if handle.is_null() { Option.None } else { Option.Some(World { handle: handle, contacts: 0 }) }
+        }
+    }
+
+    /// The body's index, or none when the world is full.
+    fn add(&mut self, body: Body): Option<usize> {
+        let index = unsafe { world_add(self.handle, (&body) as CPtr<Body>) }
+        if index < 0 { Option.None } else { Option.Some(index as usize) }
+    }
+
+    fn step(&mut self, dt: f32) {
+        unsafe { world_step(self.handle, dt, count_contact, (&mut self.contacts) as CPtr<CVoid>) }
+    }
+
+    fn body(&self, index: usize): Option<Body> {
+        let zero = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+        let mut out = [Body { position: zero, velocity: zero, radius: 0.0, inverse_mass: 0.0 }; 8]
+        let len = unsafe { world_read(self.handle, (&mut out) as CPtr<Body>, 8) }
+        if index < len { Option.Some(out[index]) } else { Option.None }
+    }
+}
+
+World: Drop {
+    fn drop(&mut self) {
+        unsafe { world_free(self.handle) }
+    }
+}
+
+c fn count_contact(_a: u32, _b: u32, context: CPtr<CVoid>) {
+    unsafe { *(context as CPtr<usize>) += 1 }
+}

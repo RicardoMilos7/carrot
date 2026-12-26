@@ -11,6 +11,7 @@ priv use std.target.{Os, os}
 priv use ffi_web as web
 priv use ffi_web_core as web_core
 priv use ffi_web_render as web_render
+priv use native_window.{ANDROID_WINDOW, APPLE, METAL_LAYER, process_images, release_window, retain_window, symbol}
 priv use shaders.{BLIT_SHADER, QUAD_SHADER, REPLACE_SHADER}
 priv use wgpu_bindings as wb
 priv use wgpu_procs as wp
@@ -270,6 +271,9 @@ priv struct SurfaceState : C, Copy {
     requested: SurfaceOptions,
     applied_present: i32,
     applied_alpha: i32,
+    platform: i32,
+    /// The window or layer this surface owns a reference to.
+    window: u64,
 }
 
 priv struct Object : C, Copy {
@@ -551,7 +555,7 @@ priv unsafe fn open_wgpu_path(path: str): CPtr<CVoid> {
             LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
         )
     } else {
-        let flags: i32 = if os == Os.MacOs { 6 } else { 2 }
+        let flags: i32 = if APPLE { 6 } else { 2 }
         dlopen(c_path.as_ptr(), flags)
     }
 }
@@ -561,7 +565,7 @@ priv unsafe fn open_wgpu_default(name: str): CPtr<CVoid> {
     if os == Os.Windows {
         LoadLibraryExA(c_name.as_ptr(), CPtr.null(), LOAD_LIBRARY_SEARCH_DEFAULT_DIRS)
     } else {
-        let flags: i32 = if os == Os.MacOs { 6 } else { 2 }
+        let flags: i32 = if APPLE { 6 } else { 2 }
         dlopen(c_name.as_ptr(), flags)
     }
 }
@@ -600,7 +604,7 @@ priv unsafe fn current_exe_dir(): Option<String> {
         }
         return bytes_string(buffer[0..sep as usize], sep as usize)
     }
-    if os == Os.MacOs {
+    if APPLE {
         let mut buffer: [u8; 4096] = [0; 4096]
         let mut size: u32 = 4096
         if _NSGetExecutablePath((&mut buffer[0]) as CPtr<CChar>, (&mut size) as CPtr<u32>) != 0 {
@@ -664,10 +668,29 @@ priv unsafe fn env_string(name: str): Option<String> {
     env.get(name)
 }
 
+/// The provider linked into the app itself, the usual form on iOS.
+priv unsafe fn embedded_provider(): CPtr<CVoid> {
+    if symbol(process_images(), "wgpuCreateInstance").is_null() {
+        CPtr.null()
+    } else {
+        process_images()
+    }
+}
+
+priv fn missing_provider(): str {
+    if os == Os.Ios {
+        "wgpu-native not found; link libwgpu_native.a v29.0.1.1 into the app with -force_load"
+    } else if os == Os.Android {
+        "wgpu-native not found; package libwgpu_native.so v29.0.1.1 in the app's lib/<abi> directory"
+    } else {
+        "wgpu-native not found; install Carrot's bundled wgpu-native or set CARROT_WGPU_LIBRARY to the absolute path of wgpu-native v29.0.1.1"
+    }
+}
+
 priv unsafe fn load_provider(state: CPtr<GlobalState>) {
     let default_lib = if os == Os.Windows {
         "wgpu_native.dll"
-    } else if os == Os.MacOs {
+    } else if APPLE {
         "libwgpu_native.dylib"
     } else {
         "libwgpu_native.so"
@@ -684,12 +707,21 @@ priv unsafe fn load_provider(state: CPtr<GlobalState>) {
         }
         Option.None => {}
     }
-    if !used_override {
+    if !used_override && os == Os.Ios {
+        lib = embedded_provider()
+    }
+    if !used_override && os == Os.Android {
+        // The app's own native library directory; Android sets the search path.
+        lib = open_wgpu_default(default_lib)
+    }
+    if !used_override && lib.is_null() {
         let exe_dir_text = match current_exe_dir() {
             Option.Some(dir) => dir,
             Option.None => String.from(""),
         }
-        let rels: [str; 5] = ["", "lib", "../lib", "providers", "resources/providers"]
+        // An iOS bundle keeps its frameworks in Frameworks, beside the executable.
+        let own = if os == Os.Ios { "Frameworks" } else { "providers" }
+        let rels: [str; 5] = ["", "lib", "../lib", own, "resources/providers"]
         let mut i: usize = 0
         while lib.is_null() && i < 5 {
             if !exe_dir_text.is_empty() {
@@ -735,11 +767,7 @@ priv unsafe fn load_provider(state: CPtr<GlobalState>) {
         }
     }
     if lib.is_null() {
-        copy_str_to(
-            (*state).loader_error,
-            ERROR_SIZE,
-            "wgpu-native not found; install Carrot's bundled wgpu-native or set CARROT_WGPU_LIBRARY to the absolute path of wgpu-native v29.0.1.1",
-        )
+        copy_str_to((*state).loader_error, ERROR_SIZE, missing_provider())
         (*state).loaded_state = 2
         return
     }
@@ -961,8 +989,13 @@ priv unsafe fn cgp_release(handle: CPtr<CVoid>) {
             if !(*obj).blit.is_null() {
                 (*p).RenderPipelineRelease((*obj).blit)
             }
-            free((*obj).surface_state as CPtr<u8>)
             release_raw((*obj).kind, (*obj).raw)
+            let presented = (*obj).surface_state
+            if !presented.is_null() {
+                // Only after the provider has let go of the window.
+                release_window((*presented).platform, (*presented).window)
+                free(presented as CPtr<u8>)
+            }
             i = 0
             while i < (*obj).layout_count {
                 cgp_release(*((*obj).layouts + i) as CPtr<CVoid>)
@@ -1406,7 +1439,14 @@ priv unsafe fn cgp_instance(backend: i32, debug: i32): CPtr<CVoid> {
             }
             (*extra).flags = wb.WGPUInstanceFlag_ValidationIndirectCall
             if debug != 0 {
-                (*extra).flags = (*extra).flags | wb.WGPUInstanceFlag_Debugging
+                // Debugging also tags each shader with WGSL as its source language. An Android driver can be too old
+                // to know that value; the emulator's ends the whole emulator (GB5). Validation does not need the tag.
+                let flags = if os == Os.Android {
+                    wb.WGPUInstanceFlag_Validation
+                } else {
+                    wb.WGPUInstanceFlag_Debugging
+                }
+                (*extra).flags = (*extra).flags | flags
             }
             (*desc).nextInChain = extra as CPtr<wb.WGPUChainedStruct>
             let raw = (*p).CreateInstance(desc) as CPtr<CVoid>
@@ -1640,8 +1680,9 @@ priv unsafe fn choose_adapter(job: CPtr<Job>) {
         free(opts as CPtr<u8>)
         return
     }
-    let order: [i32; 3] = if os == Os.Windows { [3, 1, 4] } else if os == Os.MacOs { [2, 1, 4] } else { [1, 4, 0] }
-    let order_count: usize = if os == Os.Windows || os == Os.MacOs { 3 } else { 2 }
+    let order: [i32; 3] = if os == Os.Windows { [3, 1, 4] } else if APPLE { [2, 1, 4] } else { [1, 4, 0] }
+    // iOS has Metal alone. Linux and Android have Vulkan and GL.
+    let order_count: usize = if os == Os.Windows || os == Os.MacOs { 3 } else if os == Os.Ios { 1 } else { 2 }
     let mut software: CPtr<Object> = CPtr.null()
     let mut i: usize = 0
     while i < order_count {
@@ -3481,9 +3522,6 @@ priv unsafe fn native_cgp_draw(
 }
 
 priv unsafe fn native_surface(ctx: CPtr<Context>, platform: i32, display: u64, window: u64): CPtr<CVoid> {
-    if window == 0 {
-        return fail("missing native window")
-    }
     let p = procs_ptr()
     let desc = calloc(1, wb.WGPUSurfaceDescriptor.size()) as CPtr<wb.WGPUSurfaceDescriptor>
     if os == Os.Windows {
@@ -3501,14 +3539,31 @@ priv unsafe fn native_surface(ctx: CPtr<Context>, platform: i32, display: u64, w
         free(source as CPtr<u8>)
         return raw as CPtr<CVoid>
     }
-    if os == Os.MacOs {
-        if platform != 2 {
+    if APPLE {
+        if platform != METAL_LAYER {
             free(desc as CPtr<u8>)
             return fail("expected a CAMetalLayer")
         }
         let source = calloc(1, wb.WGPUSurfaceSourceMetalLayer.size()) as CPtr<wb.WGPUSurfaceSourceMetalLayer>
         (*source).chain.sType = wb.WGPUSType_SurfaceSourceMetalLayer
         (*source).layer = window as CPtr<CVoid>
+        (*desc).nextInChain = source as CPtr<wb.WGPUChainedStruct>
+        let raw = (*p).InstanceCreateSurface((*ctx).instance, desc)
+        free(desc as CPtr<u8>)
+        free(source as CPtr<u8>)
+        return raw as CPtr<CVoid>
+    }
+    if os == Os.Android {
+        if platform != ANDROID_WINDOW {
+            free(desc as CPtr<u8>)
+            return fail("expected an ANativeWindow")
+        }
+        let source = calloc(
+            1,
+            wb.WGPUSurfaceSourceAndroidNativeWindow.size(),
+        ) as CPtr<wb.WGPUSurfaceSourceAndroidNativeWindow>
+        (*source).chain.sType = wb.WGPUSType_SurfaceSourceAndroidNativeWindow
+        (*source).window = window as CPtr<CVoid>
         (*desc).nextInChain = source as CPtr<wb.WGPUChainedStruct>
         let raw = (*p).InstanceCreateSurface((*ctx).instance, desc)
         free(desc as CPtr<u8>)
@@ -3827,20 +3882,24 @@ priv unsafe fn create_surface(
     if !surface_options_valid(options) {
         return fail("unknown surface option or frame latency outside 0..16")
     }
-    let raw = native_surface(ctx, platform, display, window)
-    if raw.is_null() {
-        return CPtr.null()
+    if let Option.Some(problem) = retain_window(platform, window) {
+        return fail(problem)
     }
-    let surface = wrap(ctx, KIND_SURFACE, raw)
+    let raw = native_surface(ctx, platform, display, window)
+    let surface: CPtr<Object> = if raw.is_null() { CPtr.null() } else { wrap(ctx, KIND_SURFACE, raw) }
     if surface.is_null() {
+        release_window(platform, window)
         return CPtr.null()
     }
     let state = calloc(1, SurfaceState.size()) as CPtr<SurfaceState>
     if state.is_null() {
         cgp_release(surface as CPtr<CVoid>)
+        release_window(platform, window)
         return fail("out of memory allocating surface configuration")
     }
     (*surface).surface_state = state
+    (*state).platform = platform
+    (*state).window = window
     (*state).requested = options
     if !configure(surface, width, height) {
         cgp_release(surface as CPtr<CVoid>)

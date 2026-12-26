@@ -57,6 +57,12 @@ letters and digits, starting with a letter, to keep one ID portable.
 Use `[mobile].build-number` (1–9999, default 1) for the Android version
 code and iOS bundle build number; it is separate from `app.version`.
 
+Radish draws without any extra library. If your app also uses the
+[`gpu` package](../../../packages/gpu/), set `[mobile].wgpu` to a directory in
+the project that holds `<compiler target>/libwgpu_native.so` (Android) or
+`.a` (iOS). Install each with `packages/gpu/tools/provider.py --target`. The
+build stops if the file is missing or is for another processor.
+
 ## Android
 
 Install JDK 17 or newer, Android SDK platform tools and build tools, an

@@ -382,6 +382,14 @@ pub enum ExprKind {
         target: Ty,
         type_id: usize,
     },
+    /// `x.downcast_ref<T>()` or `x.downcast_mut<T>()` on an `any` value: `Option<&T>` or `Option<&mut T>` of what the
+    /// box holds (AN6). `value` is the `&any I` or `&mut any I` that borrows the box; the result is a part of what it
+    /// views, so it lives as long as that borrow.
+    AnyDowncastRef {
+        value: Box<Expr>,
+        target: Ty,
+        type_id: usize,
+    },
     /// `x` of type `any A` used as `any B` where `A requires B` (AN13): the same allocation, with the vtable
     /// replaced by the `(T, B)` table that `A`'s vtable holds in its `slot`-th super slot. `from` indexes
     /// [`crate::Program::any_ifaces`] (the interface of `value`).
@@ -390,6 +398,10 @@ pub enum ExprKind {
         from: usize,
         slot: usize,
     },
+    /// `&f` or `&mut f` of a closure passed where a type parameter bounded by a closure interface takes the callback
+    /// (`spec/memory-rules.md`, CL12): a closure of the same code and capture record that owns neither. The operand is
+    /// the reference to `f`; dropping or consuming the view leaves `f` as it is.
+    ClosureView(Box<Expr>),
     /// Borrows a `String` as a `str` (the one implicit coercion, tests/README.md assumption 2).
     StringAsStr(Box<Expr>),
     Block(Block),

@@ -8,7 +8,9 @@ priv use subprocess.Command
 priv use tempfile.{TempDir, TempFile}
 
 priv use mobile_config.{MobileTarget, fill_template, tool_path, variable, xml_text}
+priv use mobile_gpu.wgpu_provider
 priv use mobile_tools.{
+    copy_file,
     latest_sdk_dir,
     locate_executable,
     make_dir,
@@ -375,6 +377,9 @@ fn assemble_android(
     let abi = android_abi(platform)
     let so = work.join(format("payload/lib/{abi}/libradish_host.so").as_str())
     make_dir(Path.new(so.as_str()).parent().unwrap().as_str())?
+    if let Option.Some(provider) = wgpu_provider(config, platform)? {
+        copy_file(provider.as_str(), work.join(format("payload/lib/{abi}/libwgpu_native.so").as_str()).as_str())?
+    }
     let triple = android_clang_target(platform)
     run_tool(
         sdk.clang.as_str(),

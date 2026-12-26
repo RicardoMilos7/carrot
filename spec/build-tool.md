@@ -243,6 +243,10 @@ see the package's `[dependencies]`, `[dev-dependencies]`, target-specific depend
   `check --lib` checks only the library the way `--tests` checks a library; `test --lib` runs only the
   library's own `test` blocks, skipping integration and doc tests. `test --doc` and `test --test <name>` keep
   their meanings (BT10).
+- **`-p` with one target.** A workspace selection (`-p <member>`) and a target selection compose: `test -p <member>
+  --test <name>` lists and runs that suite of that member and no other, `run -p <member> --example <name>` and `bench -p
+  <member> --bench <name>` likewise, and an unknown name lists the targets the selected members have (issue #2120).
+  Tests: `build_tool_issues.rs` (`a_workspace_selection_composes_with_a_named_test_suite`).
 - **`--all-targets`.** `build --all-targets` builds the binaries, the examples, and a library's artifact;
   integration tests and benches are not build products (they are built by `test` and `bench`). `check
   --all-targets` checks the binaries, the examples, the integration tests, and the benches — the library's

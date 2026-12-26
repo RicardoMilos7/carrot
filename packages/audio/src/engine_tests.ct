@@ -5,6 +5,7 @@ use audio.{
     AudioError,
     AudioRecorder,
     BackendKind,
+    CallbackContext,
     DeviceMonitor,
     MixBus,
     Mixer,
@@ -13,10 +14,15 @@ use audio.{
     RingBuffer,
     RtBuffer,
     StreamConfig,
+    StreamState,
     VoiceState,
+    detect_backend,
     drain_recording,
+    interrupt_audio,
     list_input_devices,
     list_output_devices,
+    open_output,
+    resume_audio,
 }
 
 test "Mixer mixes known sine/stereo signals, clips sums, and honors buses and voices" {
@@ -254,4 +260,48 @@ test "Null streams reject an unknown explicit device id" {
     assert(AudioRecorder.open(cfg.clone(), 256).is_err())?
     cfg.device_id = Option.Some("null:in".to_string())
     assert(AudioRecorder.open(cfg, 256).is_ok())?
+}
+
+test "an interruption holds a stream and gives it back" {
+    let mut config = StreamConfig.new(48000, 1, 48)
+    config.backend = Option.Some(BackendKind.Null)
+    let stream = open_output(config, |out: &mut RtBuffer, _ctx: CallbackContext| out.fill(0.1))?
+    assert(!stream.interrupted())?
+    interrupt_audio()
+    assert(stream.interrupted())?
+    assert_eq(stream.state(), StreamState.Paused)?
+    sleep(Duration.from_millis(30))
+    let held = stream.stats().callback_count
+    sleep(Duration.from_millis(60))
+    assert_eq(stream.stats().callback_count, held)?
+    resume_audio()
+    assert_eq(stream.state(), StreamState.Running)?
+    let mut tries = 0
+    while stream.stats().callback_count == held && tries < 200 {
+        sleep(Duration.from_millis(5))
+        tries += 1
+    }
+    assert(stream.stats().callback_count > held)?
+}
+
+test "a pause of the app outlives an interruption" {
+    let mut config = StreamConfig.new(48000, 1, 48)
+    config.backend = Option.Some(BackendKind.Null)
+    let stream = open_output(config, |out: &mut RtBuffer, _ctx: CallbackContext| out.fill(0.1))?
+    stream.pause()
+    interrupt_audio()
+    resume_audio()
+    assert_eq(stream.state(), StreamState.Paused)?
+}
+
+test "the backends of other systems are refused by name" {
+    let refused = if std.target.os == std.target.Os.Android { BackendKind.CoreAudio } else { BackendKind.AAudio }
+    let mut config = StreamConfig.default_output()
+    config.backend = Option.Some(refused)
+    let opened = open_output(config, |_out: &mut RtBuffer, _ctx: CallbackContext| {})
+    assert(opened.is_err())?
+}
+
+test "the default backend of a supported system is live" {
+    assert(detect_backend().is_live())?
 }

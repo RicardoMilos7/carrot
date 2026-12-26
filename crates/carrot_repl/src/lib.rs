@@ -164,6 +164,7 @@ impl<'a, 'n> Repl<'a, 'n> {
             lazy_methods: false,
             every_const: false,
             keep_in: None,
+            linked: Default::default(),
         };
         let mut repl = Repl {
             config,

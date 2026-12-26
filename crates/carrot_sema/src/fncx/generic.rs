@@ -135,6 +135,7 @@ impl FnCx<'_> {
                 Some(e) => e.clone(),
                 None => self.call_arg(&id.name, p, &args[ai], hint.as_ref()),
             };
+            let e = self.closure_view_arg(e, &p.ty, &info.params, &info.bounds);
             globals.unify(&p.ty, &e.ty, &mut bindings);
             bound_iterator_inference(globals, &info.params, &info.bounds, &self.bounds, &mut bindings);
             checked[ai] = Some(e);
@@ -441,6 +442,7 @@ impl FnCx<'_> {
         for (a, p) in args.iter().zip(params) {
             let hint = generic_hint(globals, &p.ty, own, bounds, &bindings);
             let e = self.call_arg(name, p, a, hint.as_ref());
+            let e = self.closure_view_arg(e, &p.ty, own, bounds);
             globals.unify(&p.ty, &e.ty, &mut bindings);
             written.push(e);
         }
@@ -825,6 +827,7 @@ impl FnCx<'_> {
             // The argument is checked against its parameter's written form, so `&x` reaches a
             // `&T` parameter as the `T` the inference reads (BP3); the values fill the call below as they are.
             let e = self.call_arg(&name.name, p, a, hint.as_ref());
+            let e = self.closure_view_arg(e, &p.ty, &info.params, &info.bounds);
             globals.unify(&p.ty, &e.ty, &mut bindings);
             checked[index] = Some(e);
         }
@@ -1217,6 +1220,7 @@ impl FnCx<'_> {
             let Some(ai) = slots[i] else { continue };
             let hint = generic_hint(globals, &p.ty, &params, &bounds, &bindings);
             let e = self.call_arg(name, p, &args[ai], hint.as_ref());
+            let e = self.closure_view_arg(e, &p.ty, &params, &bounds);
             globals.unify(&p.ty, &e.ty, &mut bindings);
             bound_iterator_inference(globals, &params, &bounds, &self.bounds, &mut bindings);
             checked[ai] = Some(e);
@@ -1346,6 +1350,7 @@ impl FnCx<'_> {
                 Some(e) => e.clone(),
                 None => self.call_arg(name, p, &args[ai], hint.as_ref()),
             };
+            let e = self.closure_view_arg(e, &p.ty, &params, &bounds);
             globals.unify(&p.ty, &e.ty, &mut bindings);
             bound_iterator_inference(globals, &params, &bounds, &self.bounds, &mut bindings);
             checked[ai] = Some(e);
@@ -1480,6 +1485,7 @@ impl FnCx<'_> {
             let Some(ai) = slots[i] else { continue };
             let hint = generic_hint(globals, &p.ty, &params, &bounds, &bindings);
             let e = self.call_arg(name, p, &args[ai], hint.as_ref());
+            let e = self.closure_view_arg(e, &p.ty, &params, &bounds);
             globals.unify(&p.ty, &e.ty, &mut bindings);
             bound_iterator_inference(globals, &params, &bounds, &self.bounds, &mut bindings);
             checked[ai] = Some(e);
