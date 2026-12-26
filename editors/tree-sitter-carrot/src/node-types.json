@@ -1252,10 +1252,6 @@
     "named": false
   },
   {
-    "type": "own",
-    "named": false
-  },
-  {
     "type": "priv",
     "named": false
   },

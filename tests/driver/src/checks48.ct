@@ -586,7 +586,7 @@ fn check_beet(args: &List<String>): i32 {
     let work_path = work.path().to_string()
     write_text(
         format("{}/carrot.toml", work_path).as_str(),
-        "[package]\nname = \"screen\"\nversion = \"0.1.0\"\nedition = \"2027\"\n",
+        "[package]\nname = \"screen\"\nversion = \"0.1.0\"\n",
     )
     let _ = fs.create_dir_all(format("{}/src", work_path).as_str())
     let binary = format("{}/screen{}", work_path, if platform_name().as_str() == "windows" { ".exe" } else { "" })

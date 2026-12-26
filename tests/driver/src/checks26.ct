@@ -617,217 +617,51 @@ fn check_fix(_args: &List<String>): i32 {
     }
 
     {
+        // Editions were removed (issue #2114): `"2027"`, whose rules the language has, is accepted, and any other value is
+        // an error at its line of the manifest (`spec/packages.md`, PKG51).
         let work = temp_dir()
         let work_path = work.path().to_string()
-        let pkg = fix_copy_case(fix_root.as_str(), "migrate", work_path.as_str())
-        // The whole tree is compared below, so this check keeps nothing under `target/` (`spec/query.md`, QL13).
-        let checked = run_command(
-            carrot.as_str(),
-            &List<String>.from(["check".to_string(), "pkg".to_string()]),
-            work_path.as_str(),
-            &List<String>.from(["CARROT_INCREMENTAL=0".to_string()]),
-            "",
-            1800,
-        )
-        let (code, err) = (checked.code, strip_cr(checked.stderr.as_str()))
-        checker.check(
-            code == Option.Some(0) && err.contains("warning[E0301]"),
-            format("migrate: the package should check with a deprecation warning:\n{}", err).as_str(),
-        )
-        let (code2, out2, err2) = fix_run(
-            carrot.as_str(),
-            &List<String>.from(
-                ["fix".to_string(), "pkg".to_string(), "--migrate".to_string(), "--dry-run".to_string()],
-            ),
-            work_path.as_str(),
-        )
-        checker.check(
-            code2 == Option.Some(0),
-            format("migrate --dry-run: exit status {}\n{}", code26(code2), err2).as_str(),
-        )
-        fix_golden(&mut checker, fix_root.as_str(), "migrate/dry-run.golden", out2.as_str(), update)
-        let (code3, out3, err3) = fix_run(
-            carrot.as_str(),
-            &List<String>.from(
-                ["fix".to_string(), "pkg".to_string(), "--migrate".to_string(), "--allow-dirty".to_string()],
-            ),
-            work_path.as_str(),
-        )
-        checker.check(code3 == Option.Some(0), format("migrate: exit status {}\n{}", code26(code3), err3).as_str())
-        fix_golden(&mut checker, fix_root.as_str(), "migrate/fix.golden", out3.as_str(), update)
-        fix_expect_tree(&mut checker, fix_root.as_str(), "migrate", pkg.as_str(), update)
-        checker.check(
-            read_text(format("{}/carrot.toml", pkg).as_str()).contains("edition = \"2026\""),
-            "migrate: the manifest names no new edition",
-        )
-        let (code4, _, err4) = fix_run(
-            carrot.as_str(),
-            &List<String>.from(["check".to_string(), "pkg".to_string()]),
-            work_path.as_str(),
-        )
-        checker.check(
-            code4 == Option.Some(0) && !err4.contains("warning"),
-            format("migrate: the migrated package does not check cleanly:\n{}", err4).as_str(),
-        )
-        let (code5, _, err5) = fix_run(
-            carrot.as_str(),
-            &List<String>.from(
-                ["fix".to_string(), "pkg".to_string(), "--migrate".to_string(), "--allow-dirty".to_string()],
-            ),
-            work_path.as_str(),
-        )
-        checker.check(
-            code5 == Option.Some(0) && err5.contains("applied 0 fixes"),
-            format("migrate again: {}\n{}", code26(code5), err5).as_str(),
-        )
-        checker.check(
-            read_text(format("{}/carrot.toml", pkg).as_str()).contains("edition = \"2027\""),
-            "migrate again: the manifest names no new edition",
-        )
-        let (code6, _, err6) = fix_run(
-            carrot.as_str(),
-            &List<String>.from(["check".to_string(), "pkg".to_string()]),
-            work_path.as_str(),
-        )
-        checker.check(
-            code6 == Option.Some(0) && !err6.contains("warning"),
-            format("migrate again: the package does not check cleanly under 2027:\n{}", err6).as_str(),
-        )
-        let (code7, _, err7) = fix_run(
-            carrot.as_str(),
-            &List<String>.from(
-                ["fix".to_string(), "pkg".to_string(), "--migrate".to_string(), "--allow-dirty".to_string()],
-            ),
-            work_path.as_str(),
-        )
-        checker.check(
-            code7 == Option.Some(0) && err7.contains("already at edition 2027"),
-            format("migrate a third time: {}\n{}", code26(code7), err7).as_str(),
-        )
-
-        let mut one_text = String.from("fn main() ")
-        one_text.push('{')
-        one_text.push_str("\n    println(\"hi\")\n")
-        one_text.push('}')
-        one_text.push_str("\n")
-        write_text(format("{}/one.ct", work_path).as_str(), one_text.as_str())
-        let (code8, _, err8) = fix_run(
-            carrot.as_str(),
-            &List<String>.from(
-                ["fix".to_string(), "one.ct".to_string(), "--migrate".to_string(), "--allow-dirty".to_string()],
-            ),
-            work_path.as_str(),
-        )
-        checker.check(
-            code8 == Option.Some(2) && err8.contains("one-file target"),
-            format("migrate a file: {}\n{}", code26(code8), err8).as_str(),
-        )
-
-        write_text(format("{}/carrot.toml", pkg).as_str(), "[package]\nname = \"migrate\"\nedition = \"1999\"\n")
-        let (code9, _, err9) = fix_run(
-            carrot.as_str(),
-            &List<String>.from(["check".to_string(), "pkg".to_string()]),
-            work_path.as_str(),
-        )
-        checker.check(
-            code9 != Option.Some(0) && err9.contains("unknown edition `1999`") && err9.contains("2024, 2026, and 2027"),
-            format("unknown edition: {}\n{}", code26(code9), err9).as_str(),
-        )
-    }
-
-    {
-        let work = temp_dir()
-        let work_path = work.path().to_string()
-        let pkg = fix_copy_case(fix_root.as_str(), "migrate_2027", work_path.as_str())
+        write_text(format("{}/pkg/src/main.ct", work_path).as_str(), "fn main() {{}}\n")
+        for (line, expected) in [
+            ("", ""),
+            ("edition = \"2027\"\n", ""),
+            ("edition = \"2024\"\n", "carrot.toml:3: edition `2024` was removed"),
+            ("edition = \"2026\"\n", "carrot.toml:3: edition `2026` was removed"),
+            ("edition = \"1999\"\n", "carrot.toml:3: unknown edition `1999`: editions were removed"),
+        ].into_iter() {
+            write_text(
+                format("{}/pkg/carrot.toml", work_path).as_str(),
+                format("[package]\nname = \"pkg\"\n{}", line).as_str(),
+            )
+            let (code, _, err) = fix_run(
+                carrot.as_str(),
+                &List<String>.from(["check".to_string(), "pkg".to_string()]),
+                work_path.as_str(),
+            )
+            if expected.len() == 0 {
+                checker.check(
+                    code == Option.Some(0),
+                    format("manifest with `{}`: {}\n{}", line, code26(code), err).as_str(),
+                )
+                continue
+            }
+            checker.check(
+                code == Option.Some(1) && err.contains(expected),
+                format("manifest with `{}`: {}\n{}", line, code26(code), err).as_str(),
+            )
+            checker.check(
+                err.contains("`carrot fix --migrate`") == !line.contains("1999"),
+                format("manifest with `{}`: how to migrate\n{}", line, err).as_str(),
+            )
+        }
         let (code, _, err) = fix_run(
             carrot.as_str(),
-            &List<String>.from(["check".to_string(), "pkg".to_string()]),
+            &List<String>.from(["fix".to_string(), "pkg".to_string(), "--migrate".to_string()]),
             work_path.as_str(),
         )
         checker.check(
-            code == Option.Some(0) && err.contains("warning[E0301]"),
-            format("migrate_2027: the package should check with deprecation warnings:\n{}", err).as_str(),
-        )
-        let (code2, ran_before, err2) = fix_run(
-            carrot.as_str(),
-            &List<String>.from(["run".to_string(), "pkg".to_string()]),
-            work_path.as_str(),
-        )
-        checker.check(
-            code2 == Option.Some(0),
-            format(
-                "migrate_2027: the 2026 package does not run: {}\n{}",
-                code26(code2),
-                head_text(err2.as_str(), 1500),
-            ).as_str(),
-        )
-        let _ = fs.remove_dir_all(format("{}/target", pkg).as_str())
-        let (code3, out3, err3) = fix_run(
-            carrot.as_str(),
-            &List<String>.from(
-                ["fix".to_string(), "pkg".to_string(), "--migrate".to_string(), "--dry-run".to_string()],
-            ),
-            work_path.as_str(),
-        )
-        checker.check(
-            code3 == Option.Some(0),
-            format("migrate_2027 --dry-run: exit status {}\n{}", code26(code3), err3).as_str(),
-        )
-        fix_golden(&mut checker, fix_root.as_str(), "migrate_2027/dry-run.golden", out3.as_str(), update)
-        let (code4, out4, err4) = fix_run(
-            carrot.as_str(),
-            &List<String>.from(
-                ["fix".to_string(), "pkg".to_string(), "--migrate".to_string(), "--allow-dirty".to_string()],
-            ),
-            work_path.as_str(),
-        )
-        checker.check(code4 == Option.Some(0), format("migrate_2027: exit status {}\n{}", code26(code4), err4).as_str())
-        fix_golden(&mut checker, fix_root.as_str(), "migrate_2027/fix.golden", out4.as_str(), update)
-        fix_expect_tree(&mut checker, fix_root.as_str(), "migrate_2027", pkg.as_str(), update)
-        checker.check(
-            read_text(format("{}/carrot.toml", pkg).as_str()).contains("edition = \"2027\""),
-            "migrate_2027: the manifest names no new edition",
-        )
-        let (code5, _, err5) = fix_run(
-            carrot.as_str(),
-            &List<String>.from(["check".to_string(), "pkg".to_string()]),
-            work_path.as_str(),
-        )
-        checker.check(
-            code5 == Option.Some(0) && !err5.contains("warning"),
-            format("migrate_2027: the migrated package does not check cleanly:\n{}", err5).as_str(),
-        )
-        let (code6, ran_after, err6) = fix_run(
-            carrot.as_str(),
-            &List<String>.from(["run".to_string(), "pkg".to_string()]),
-            work_path.as_str(),
-        )
-        checker.check(
-            code6 == Option.Some(0),
-            format(
-                "migrate_2027: the 2027 package does not run: {}\n{}",
-                code26(code6),
-                head_text(err6.as_str(), 1500),
-            ).as_str(),
-        )
-        checker.check(
-            ran_before.as_str() == ran_after.as_str(),
-            format(
-                "migrate_2027: the program's output changed:\n--- 2026\n{}\n--- 2027\n{}",
-                ran_before,
-                ran_after,
-            ).as_str(),
-        )
-        let (code7, _, err7) = fix_run(
-            carrot.as_str(),
-            &List<String>.from(
-                ["fix".to_string(), "pkg".to_string(), "--migrate".to_string(), "--allow-dirty".to_string()],
-            ),
-            work_path.as_str(),
-        )
-        checker.check(
-            code7 == Option.Some(0) && err7.contains("already at edition 2027"),
-            format("migrate_2027 again: {}\n{}", code26(code7), err7).as_str(),
+            code == Option.Some(2) && err.contains("unknown option `--migrate`"),
+            format("fix --migrate: {}\n{}", code26(code), err).as_str(),
         )
     }
 

@@ -45,7 +45,7 @@ struct Url {
 }
 
 struct SearchParams {
-    fn new(): SearchParams; fn parse(text: str): SearchParams; fn from_pairs(pairs: List<(String, String)>): SearchParams
+    fn new(): SearchParams; fn parse(text: str): SearchParams; fn from_pairs(pairs: &List<(String, String)>): SearchParams
     fn pairs(&self): List<(String, String)>; fn size(&self): usize; fn is_empty(&self): bool
     fn get(&self, name: str): Option<String>; fn get_all(&self, name: str): List<String>
     fn has(&self, name: str): bool; fn has_value(&self, name: str, value: str): bool

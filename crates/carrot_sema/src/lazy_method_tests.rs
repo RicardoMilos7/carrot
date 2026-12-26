@@ -30,7 +30,6 @@ fn run(main: &str, lazy: bool) -> (Vec<String>, String) {
         Package {
             name: "app".to_string(),
             is_root: true,
-            edition: Default::default(),
             deps: vec![("lib".to_string(), 1)],
             root_module: None,
             official: Vec::new(),
@@ -42,7 +41,6 @@ fn run(main: &str, lazy: bool) -> (Vec<String>, String) {
         Package {
             name: "lib".to_string(),
             is_root: false,
-            edition: Default::default(),
             deps: Vec::new(),
             root_module: Some(0),
             official: Vec::new(),

@@ -65,7 +65,7 @@ fixture_paths=("$root/packages/miniaudio/tests/fixture.wav" "$root/packages/mini
 if [[ $upstream == 1 ]]; then
     raw_app="$scratch/raw-app"
     mkdir -p "$raw_app/src"
-    printf '%s\n' '[package]' 'name = "miniaudio_raw_probe"' 'version = "0.1.0"' 'edition = "2027"' \
+    printf '%s\n' '[package]' 'name = "miniaudio_raw_probe"' 'version = "0.1.0"' \
         > "$raw_app/carrot.toml"
     cp packages/miniaudio/bindings/fixtures/upstream_probe.ct "$raw_app/src/main.ct"
     cp packages/miniaudio/tests/fixture.flac "$raw_app/src/fixture.flac"

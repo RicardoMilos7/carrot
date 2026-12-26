@@ -17,7 +17,7 @@ description: >-
 
 Carrot is a native-compiled systems language with compile-time memory safety, no
 garbage collector, and value semantics. Source files use `.ct`; packages have a
-`carrot.toml` manifest. This guide describes **Carrot 0.12** and edition 2027;
+`carrot.toml` manifest. This guide describes **Carrot 0.12**;
 its examples are compiled by the project's CI. Check `carrot --version`: before
 0.12, a view or reference could not be stored in an ordinary struct or a list.
 
@@ -134,8 +134,8 @@ only—with **no lifetime annotations**.
      write through it with `*x = v` or `x.field = v`.
    - `x: str` / `x: [T]`: a **view** of text or elements. Pass a literal, a
      `String`, or `list.as_slice()` with no `&`; the caller keeps its value.
-   - `own x: T` and `mut x: T` are the old (edition 2026) spellings: edition
-     2027 rejects `own` with `E0002` and `mut` with `E0001`.
+   - There are no `own` or `mut` markers: `own x: T` and `mut x: T` are
+     `E0001`, each with a fix. `own` is an ordinary name.
    - A missing or extra `&` is `E0003`, with a fix. Receivers: `self`
      (consumes), `&self`, `&mut self`; a method call borrows the receiver
      itself: `a.method()`.
@@ -189,9 +189,9 @@ parser, a writer, a request context). Own the data (`String`, `List<T>`) in
 long-lived state and in anything that crosses a task, thread, or channel. See
 [Storing References](./references/memory-and-errors.md#storing-references-in-structs-and-collections).
 
-These are the rules of **edition 2027**, the default (and what `carrot new`
-writes). A package whose `carrot.toml` names edition 2026 or earlier uses older
-parameter syntax; `carrot fix --migrate .` rewrites a 2026 package to 2027.
+Carrot has **one language and no editions**: `carrot.toml` needs no `edition`
+line. `"2027"` is accepted and does nothing; any other value is an error that
+says how to move the package.
 
 When you hit a compiler error, run `carrot explain <CODE>` (e.g.
 `carrot explain E0100`) or `carrot check --explain`. See

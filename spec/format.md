@@ -92,11 +92,11 @@ A width or precision is at most 4096. Which specifier applies to which value is 
 
 ```
 interface Display {
-    fn fmt(self, mut f: Formatter)
+    fn fmt(&self, f: &mut Formatter)
 }
 
 interface Debug {
-    fn debug(self, mut f: Formatter)
+    fn debug(&self, f: &mut Formatter)
 }
 ```
 
@@ -107,7 +107,7 @@ interface Debug {
   — tuples of 2, 3, or 4 elements, `Option<T>`, `Result<T, E>`, `List<T>`, `Heap<T>`, and `&T` — implement
   `Debug` when their parts do, and no `Display`. There are no impl blocks for the built-in types; the compiler
   formats them with the `priv` helpers in `std/src/fmt.ct`.
-- **With a block.** `Type: Display { fn fmt(self, mut f: Formatter) { ... } }` and `Type: Debug { ... }` on any
+- **With a block.** `Type: Display { fn fmt(&self, f: &mut Formatter) { ... } }` and `Type: Debug { ... }` on any
   struct or enum, generic or not (`Wrapper<T>: Display where T: Display`).
 - **Derived.** `struct T: Debug` writes the `Debug` impl: `Name { field: value, ... }` for a struct, `Variant` /
   `Variant(a, b)` / `Variant { field: value }` (the variant's name, not the type's) for an enum, and every field in
@@ -195,7 +195,7 @@ be a string literal (E0194).
 
 A user `fmt` chooses what to honor (the `+`, `#`, and `0` flags are passed through for it to consult with
 `f.sign_plus()`, `f.alternate()`, and the width): `f.write_str` ignores the specifier, `f.pad` applies it, and a type may read
-`f.width()` and so on to do something else. When the program calls `x.fmt(mut f)` on a built-in type, the standard
+`f.width()` and so on to do something else. When the program calls `x.fmt(&mut f)` on a built-in type, the standard
 library's helper formats it.
 
 The compiler lowers `"a {x} b"` to a block equivalent to
@@ -204,7 +204,7 @@ The compiler lowers `"a {x} b"` to a block equivalent to
 {
     let mut f = Formatter.new()
     f.write_str("a ")
-    x.fmt(mut f)
+    x.fmt(&mut f)
     f.write_str(" b")
     f.finish()
 }

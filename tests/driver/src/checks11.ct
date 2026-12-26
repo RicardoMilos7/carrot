@@ -31,7 +31,7 @@ fn check_config(_args: &List<String>): i32 {
     let work_path = work.path().to_string()
     write_text(
         format("{}/carrot.toml", work_path).as_str(),
-        "[package]\nname = \"configcheck\"\nversion = \"0.1.0\"\nedition = \"2027\"\n",
+        "[package]\nname = \"configcheck\"\nversion = \"0.1.0\"\n",
     )
     write_text(format("{}/src/main.ct", work_path).as_str(), program)
     let envs = List<String>.from([format("CARROT_PACKAGES={}/packages", root)])

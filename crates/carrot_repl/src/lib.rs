@@ -597,7 +597,7 @@ struct Probe {
     facts: Option<carrot_query::ExprFacts>,
     /// The places the expression moves, from the checker's event list.
     moves: Vec<MoveEvent>,
-    /// What the expression borrows (`mut x` for an exclusive borrow), from the same list.
+    /// What the expression borrows (`&mut x` for an exclusive borrow), from the same list.
     borrows: Vec<String>,
 }
 

@@ -1,4 +1,4 @@
-// `own self` takes the receiver by value; the extension's receiver is dropped when it returns, like any other
+// `self` takes the receiver by value; the extension's receiver is dropped when it returns, like any other
 // owned parameter (EX6, EX7).
 
 use droplog
@@ -18,7 +18,7 @@ fn Noisy.consume(self): String {
     self.name.clone()
 }
 
-test "an own self extension drops its receiver when it returns" {
+test "a by-value self extension drops its receiver when it returns" {
     let n = Noisy { name: String.from("abc") }
     let copy = n.consume()
     assert_eq(copy.as_str(), "abc")?

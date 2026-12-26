@@ -6,14 +6,14 @@ version = 1
 name = "html"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:226823169aa29f97372ea190267dc6d40222c0b3989030b46c84e55a952f7ccb"
+checksum = "sha256:b2855c8e19a469bf1812a11b63134c3cf046e29f912031f7989a9faf20ea2dca"
 dependencies = []
 
 [[package]]
 name = "json"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:df5c736f1fbbc80a9a90df276f99547a46bfca99d2aee393421651352abde388"
+checksum = "sha256:d0c028d854e04a92bb6c2b96d925864918ebcc1f24a6c6e38d975a990a33ef10"
 dependencies = []
 
 [[package]]

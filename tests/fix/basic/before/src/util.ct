@@ -1,11 +1,9 @@
 fn triple(n: i32): i32 {
-    n * 3
+    let product = n
+    product = product * 3
+    product
 }
 
 fn format_label(): String {
     String.from("label")
-}
-
-fn later(): i32 {
-    unimplemented()
 }

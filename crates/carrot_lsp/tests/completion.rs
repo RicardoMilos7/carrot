@@ -212,29 +212,11 @@ fn self_is_offered_only_as_the_first_parameter_of_a_method() {
     assert_eq!(s.client.shutdown(), 0);
 }
 
-/// Before edition 2027 the receivers offered are the conventions: `self`, `mut self`, and `own self`.
+/// A method reads its receiver with `&self`, changes it with `&mut self`, and consumes it with `self`
+/// (`spec/reference-parameters.md`, BP4); no other spelling is offered.
 #[test]
-fn the_receivers_offered_before_edition_2027_are_conventions() {
-    let root = fixture("edition2027");
-    std::fs::write(root.join("carrot.toml"), "[package]\nname = \"edition2027\"\nedition = \"2026\"\n").unwrap();
-    let mut client = Client::with(&[&root], default_caps(), Json::Null);
-    let (uri, text) = client.open(&root.join("src/main.ct"));
-    client.diagnostics(&uri, |_| true);
-    let mut s = Session { client, uri, text, version: 1 };
-    let edited = format!("struct S {{\n    n: i32,\n}}\n\nS {{\n    fn scale(\n}}\n\n{}", s.text);
-    s.edit(&edited);
-    let first = s.complete("fn scale(", 9);
-    for name in ["self", "mut self", "own self"] {
-        assert!(has(&first, name), "{name}: {:?}", labels(&first));
-    }
-    assert_eq!(s.client.shutdown(), 0);
-}
-
-/// At edition 2027 a method reads its receiver with `&self`, changes it with `&mut self`, and consumes it with `self`
-/// (`spec/reference-parameters.md`, BP4); `mut self` and `own self` are the old spellings and are not offered.
-#[test]
-fn the_receivers_offered_at_edition_2027_are_references() {
-    let mut s = open_fixture("edition2027");
+fn the_receivers_offered_are_references() {
+    let mut s = open_fixture("empty_main");
     let text = format!("struct S {{\n    n: i32,\n}}\n\nS {{\n    fn scale(\n}}\n\n{}", s.text);
     s.edit(&text);
     let first = s.complete("fn scale(", 9);

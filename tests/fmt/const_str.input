@@ -9,7 +9,7 @@ fn checked<const P: str>(): str where valid_route(P),P.len()<10 { P }
 
 fn bounded<T, const P: str>(x: T): str where T: Display, !P.is_empty() { P }
 
-fn get<T,const F:str>(own x:T):T.field< F > { x.{F} }
+fn get<T,const F:str>(x:T):T.field< F > { x.{F} }
 
 fn index<T, const F: str>(): usize { 1<<T.field_index< F > }
 

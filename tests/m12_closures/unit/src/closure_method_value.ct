@@ -49,7 +49,7 @@ test "a read-only method borrows the receiver, so it is still usable afterwards"
     assert_eq(p.x, 4)?
 }
 
-test "a mut self method changes the receiver the closure borrows mutably" {
+test "a `&mut self` method changes the receiver the closure borrows mutably" {
     let mut q = Point { x: 1 }
     let mut bump = q.bump
     bump()
@@ -57,7 +57,7 @@ test "a mut self method changes the receiver the closure borrows mutably" {
     assert_eq(q.x, 3)?
 }
 
-test "an own self method moves the receiver into the closure" {
+test "a by-value self method moves the receiver into the closure" {
     let r = Point { x: 7 }
     let take = r.take
     assert_eq(take(), 7)?

@@ -41,7 +41,7 @@ Each built-in derive is independent: deriving `Copy` does not provide `clone()`,
 `==`; list every one a program uses. A derive whose requirement is not met is E0130, reported at the offending field
 (or at the name in the list for `Copy` on a type that implements `Drop`).
 
-`Drop` is not derivable (E0234). It is declared only as `Type: Drop { fn drop(mut self) { ... } }`
+`Drop` is not derivable (E0234). It is declared only as `Type: Drop { fn drop(&mut self) { ... } }`
 (`memory-rules.md`, DR8). A type that implements `Drop` cannot be `Copy` (E0130).
 
 ## `Copy`
@@ -58,7 +58,7 @@ rejected with `E0130` (issue #1191).
 `Clone`. `Copy` types clone by copying; `String` copies its buffer; `Heap<T>` allocates and clones the pointee; a
 `List` clones its elements; structs, tuples, arrays, and enums clone field by field.
 
-A type can also implement `Clone` by hand (`Type: Clone { fn clone(self): Type { ... } }`, `std.ops.Clone`, issue
+A type can also implement `Clone` by hand (`Type: Clone { fn clone(&self): Type { ... } }`, `std.ops.Clone`, issue
 #1191). The hand-written method satisfies `T: Clone` bounds and is called by `x.clone()` and by containing types'
 derived `Clone`, `List.clone()`, `Map.clone()`, and `Heap.clone()`. Deriving `Clone` and also writing `Type: Clone`
 is rejected with `E0007`.
@@ -66,7 +66,7 @@ is rejected with `E0007`.
 ## `Eq`, `Ord`, and the comparison interfaces (issue #918)
 
 `Eq` and `Ord` are each one thing with two spellings: a derive (`struct P: Eq, Ord`) installs the structural
-`==` and `<`, and an impl block (`P: Eq { fn eq(self, other: P): bool { ... } }`, `P: Ord { fn lt(...) }`) writes
+`==` and `<`, and an impl block (`P: Eq { fn eq(&self, other: P): bool { ... } }`, `P: Ord { fn lt(...) }`) writes
 them by hand. There is no separate "partial" interface: the interfaces are `Eq { eq, ne }` and
 `Ord { lt, le, gt, ge }` in `std.ops` (`spec/operators.md`). A type that derives `Eq` or `Ord` (or derives `Ord`,
 which brings `Eq`) and also writes the interface block has two implementations of it and is rejected with E0007;
@@ -157,8 +157,8 @@ Worked examples (these are the expected values in that test):
 
 `Pair` has two `i32` fields; `E` is `enum E { A, B(i32) }`.
 
-A type can also implement `Hash` by hand (`Type: Hash { fn hash_from(self, state: u64): u64 { ... } }`, `std.hash.Hash`,
-issue #1191; `hash(self): u64` defaults to `self.hash_from(0xcbf29ce484222325)`). `x.hash()`, `x.hash_from(state)`,
+A type can also implement `Hash` by hand (`Type: Hash { fn hash_from(&self, state: u64): u64 { ... } }`, `std.hash.Hash`,
+issue #1191; `hash(&self): u64` defaults to `self.hash_from(0xcbf29ce484222325)`). `x.hash()`, `x.hash_from(state)`,
 `Hasher.write`, `Map`, `Set`, and derived `Hash` on containing types call `hash_from`. Deriving `Hash` and also
 writing `Type: Hash` is rejected with `E0007`.
 
@@ -200,7 +200,7 @@ with the same parser as a hand-written block, so a derived `Debug` and a written
 - every token of the generated block carries the span of the `Debug` in the derive clause, and the checker does not
   report diagnostics of its own inside it: a field that is not `Debug` is already E0130 at the field.
 
-`Display` is not derived; write `Type: Display { fn fmt(self, mut f: Formatter) { ... } }`.
+`Display` is not derived; write `Type: Display { fn fmt(&self, f: &mut Formatter) { ... } }`.
 
 ## `Serialize` and `Deserialize`
 

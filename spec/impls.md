@@ -8,11 +8,11 @@ free parameters, by `tests/m21_reflect/impl_free_params*.ct`, and IM12, an inter
 by `tests/m21_reflect/impl_own_method*.ct`.
 
 ```
-Stack<T> { fn push(mut self, value: T) }       // every instance
-Stack<i32> { fn sum(self): i32 }               // that instance
-Pair<i32, B> { fn double_first(self): i32 }    // every instance whose first argument is i32
+Stack<T> { fn push(&mut self, value: T) }       // every instance
+Stack<i32> { fn sum(&self): i32 }               // that instance
+Pair<i32, B> { fn double_first(&self): i32 }    // every instance whose first argument is i32
 Holder<List<T>>: Describe { ... }              // every instance whose argument is a list
-Guard<T>: Drop { fn drop(mut self) { ... } }   // every instance
+Guard<T>: Drop { fn drop(&mut self) { ... } }   // every instance
 ```
 
 ## IM1. The arguments of an impl are a pattern
@@ -66,9 +66,9 @@ a generic impl are: the instance the pattern names is checked on its own. With n
 
 ## IM7. `Drop` for a generic type
 
-`Type<T>: Drop { fn drop(mut self) { ... } }` implements `Drop` for every instance of the type, a struct or an enum,
+`Type<T>: Drop { fn drop(&mut self) { ... } }` implements `Drop` for every instance of the type, a struct or an enum,
 and the drop glue of each instance calls it. The block is the usual `Drop` block of stage 0 (`spec/memory-rules.md`,
-exactly one method `drop(mut self)`) and a second block for the same type is E0007. Because the glue of an instance
+exactly one method `drop(&mut self)`) and a second block for the same type is E0007. Because the glue of an instance
 cannot differ from the type's others, the header names every argument with its own name and has no `where` clause:
 `Guard<i32>: Drop` and `Guard<T>: Drop where T: Copy` are E0131. The body sees the type's parameters with the bounds
 the type declares.
@@ -94,10 +94,10 @@ A built-in type can implement an interface: a slice, an array, a tuple, or a bui
 `i32`, `bool`, and the others), written as the head of an ordinary impl block.
 
 ```
-[T]: Describe { fn describe(self): String { ... } }          // every slice
+[T]: Describe { fn describe(&self): String { ... } }          // every slice
 [T; N]: Make where T: Make { fn make(): [T; N] { ... } }     // every array; `N` is a usize const parameter
 i32: Describe { ... }
-String: FromIterator<char> { fn from_iter<I: Iterator<char>>(own iter: I): String { ... } }
+String: FromIterator<char> { fn from_iter<I: Iterator<char>>(iter: I): String { ... } }
 ```
 
 - **The head is a pattern.** The names in it that no type goes by are the impl's parameters, as in IM1, and a name
@@ -155,7 +155,7 @@ a method of the same name declared in an inherent block of the type (or of the i
 interface method's signature under the impl's arguments.
 
 ```
-List<T, A> { fn iter(self): [T] { ... } }
+List<T, A> { fn iter(&self): [T] { ... } }
 List<T, A>: Iterable<T> where T: Copy, A: Allocator { type Iter = [T] }      // `iter` is the list's own
 List<T, A>: Iterable<&T> where A: Allocator { type Iter = [T] }
 ```

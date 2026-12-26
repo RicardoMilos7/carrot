@@ -6,14 +6,14 @@ version = 1
 name = "collections"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:42720a6530fb41e0797fe0b0200f7c409e074ef17b0eecc8eadbaedcd8773ac6"
+checksum = "sha256:3f279b7aa4ca29637179f0706ce8e0f89f05fc9aeed74ab4efba770d05ed91d1"
 dependencies = []
 
 [[package]]
 name = "fonts"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:795c17bec6061db378c2c97ef48a0b29de77cb475920a1152bb4c87c5616937d"
+checksum = "sha256:b057e85c2e9dc28165d45736dd7804aa696b15b6e15ce2e394581ff9f9d17c33"
 dependencies = ["collections", "unicode"]
 
 [[package]]
@@ -25,33 +25,33 @@ dependencies = ["fonts", "tempfile"]
 name = "linux"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:fcbc3e138a0f60ada078f2476a2a339cbba8b887217a8c15bc843bf55ca7a44a"
+checksum = "sha256:50164eabce26d9ea8feb64ba4b907e3906112a77c01fe044cd7a4d73fc1b3561"
 dependencies = []
 
 [[package]]
 name = "macos"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:aa6baea991b3ee5ae243ba1761ccc0e2053b8e75096cc39a7bd1555f20b6cf04"
+checksum = "sha256:6e3d640c045f508be11b56c9c8c45edb1277d2e22ae02431db297cd2d5a1599c"
 dependencies = []
 
 [[package]]
 name = "tempfile"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:1b9502e007bdcdc3d34db6978d4e493ac647cf9175a75f09b8c1fc302b0b82a8"
+checksum = "sha256:2b2213f723a942920845c3c012af14b82d3d577c0a176798ec5d21a1f0574dbc"
 dependencies = ["linux", "macos", "windows"]
 
 [[package]]
 name = "unicode"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:7cbd933aece6db69ba2c412b19199dd0fcfcbfd4a217f430a619ae4a18be5701"
+checksum = "sha256:c5304f06f4626ac0bbb64424d8cac6dfda6b888e4d988812ed40c180d6f58912"
 dependencies = []
 
 [[package]]
 name = "windows"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:247ab354b9ea65123b21aa65df26a8caee9a49862e4e53283b66005a5006d94f"
+checksum = "sha256:b64bf2c9f45543108be3ed902c25bc41700c59f818f05e67da5fdde2f08f0745"
 dependencies = []

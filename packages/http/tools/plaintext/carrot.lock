@@ -6,14 +6,14 @@ version = 1
 name = "crypto"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:db59eaaa2e25edcbc8768552944ea3997362f5fa12ed2ec06d63e692672fe7ef"
+checksum = "sha256:ec829e766ccb41492ff15a1ebe918380807e08653a036e8b17f33aadb2977282"
 dependencies = ["simd"]
 
 [[package]]
 name = "http"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:0e905ed7715de19f2a8e28ada25fd65ea037b9a8ee6cd8f750a0149b8a307ec4"
+checksum = "sha256:d37a92f63e65b55557a7e764329429119e0a10a43e3a74aad1c27d5ad81a2669"
 dependencies = ["proxy", "quic", "tls"]
 
 [[package]]
@@ -30,26 +30,26 @@ dependencies = ["http"]
 name = "proxy"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:5231a124284d21725a4a255f5ca82f6c5ab15a1984936b3f56415f69b9aa5f0a"
+checksum = "sha256:27d7015695ae65f272bd9b162aaaa361ee939b166d503a475ee5369b9dfe8001"
 dependencies = []
 
 [[package]]
 name = "quic"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:18a4d0e01752edc60b254264c9ae7645f067dc095b542adf56b45c88b377d52b"
+checksum = "sha256:fd87e9c7969792e14e4fcc928366ba506767d7b34c23205036fcc3c3ba78f008"
 dependencies = ["crypto"]
 
 [[package]]
 name = "simd"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:b655e12a437864c57fa59d898205899e3fa734519bcd52c2cbf63bf854e22c66"
+checksum = "sha256:89d3aa0375a91c1febb91bf4b443441a30ffdfa4023d51a96e7e4487c175af3e"
 dependencies = []
 
 [[package]]
 name = "tls"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:69ffabf9fbd7f7aa2b96078c9bd82426cd13ee3b7d46523a30e7a5cfbffafad4"
+checksum = "sha256:a0fc9bb1c1438f287b2007f7b9b8f04c71864f702d4e788d5279bf26baccd7ee"
 dependencies = ["openssl_link"]

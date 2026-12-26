@@ -117,7 +117,7 @@ fn main() {
 ```
 <!-- /error-example -->
 
-**How to fix:** declare the binding with `let mut`, and take the value as a `mut` parameter when a function must
+**How to fix:** declare the binding with `let mut`, and take the value as a `&mut` parameter when a function must
 change its caller's place. Read-only parameters are immutable on purpose. A `mut` pattern binding of a value that is only
 borrowed (`Option.Some(mut x)` on a `&Option<T>`) would write to that value, so match on a `&mut` value or clone the part.
 
@@ -526,69 +526,6 @@ fn main() {
 **How to fix:** declare the binding with `let mut`, or make the root of the place mutable. A `&mut` argument at the
 call site only says the callee may mutate; the binding itself must still be mutable.
 
-## E0114: Missing `mut` marker
-
-The parameter is declared `mut`, so every call must mark the argument with `mut` as well (CV2). The call is passed
-plainly here. Only editions before 2027 have the marker: edition 2027 writes the borrow, `bump(&mut c)`, and a plain
-argument there is E0003.
-
-<!-- error-example: E0114 target=. -->
-```carrot
-// --- carrot.toml ---
-[package]
-name = "app"
-edition = "2024"
-
-// --- src/main.ct ---
-struct Counter {
-    n: i32
-}
-
-fn bump(mut c: Counter) {
-    c.n = c.n + 1
-}
-
-fn main() {
-    let mut c = Counter { n: 0 }
-    bump(c) //~ E0114
-}
-```
-<!-- /error-example -->
-
-**How to fix:** write `mut` before the argument: `bump(mut c)`. The diagnostic's JSON suggestion is the insertion
-of `mut ` at the argument's position.
-
-## E0115: `mut` marker on a non-`mut` parameter
-
-The argument is marked `mut`, but the parameter is read-only or `own`, and only a named `mut` parameter takes the
-marker at the call site (CV3). Only editions before 2027 have the marker: at edition 2027 it is E0001.
-
-<!-- error-example: E0115 target=. -->
-```carrot
-// --- carrot.toml ---
-[package]
-name = "app"
-edition = "2024"
-
-// --- src/main.ct ---
-struct P {
-    id: i32
-}
-
-fn eat(own p: P): i32 {
-    p.id
-}
-
-fn main() {
-    let p = P { id: 1 }
-    println(eat(mut p).to_string()) //~ E0115
-}
-```
-<!-- /error-example -->
-
-**How to fix:** remove the `mut` marker. The diagnostic's JSON suggestion is the deletion of the marker and the
-whitespace after it.
-
 ## E0120: A view in storage that requires ownership
 
 Ordinary Carrot structs and enum payloads can hold references. A C-layout type, a shared owner,
@@ -935,12 +872,12 @@ fn main() {
 **How to fix:** wrap the call in `unsafe { ... }`, or mark the enclosing function `unsafe` if the whole body
 should carry the requirement.
 
-## E0162: Type or convention not allowed in a `c` declaration
+## E0162: Type or parameter form not allowed in a `c` declaration
 
 Parameters and results may be integers up to 64 bits, floats, raw or C function pointers, and
 `: C` records whose fields are recursively C-compatible and have no destructor. Non-C records,
 Carrot owning types, and root `bool` values are rejected. C `_Bool` uses `u8`.
-Declarations have no generics, receiver, or `mut`/`own` convention markers. Exported definitions
+Declarations have no generics or receiver. Exported definitions
 follow the same type rules and reject `...`. This code also reports non-Copy union fields,
 union destructors, invalid union literals, and references into packed records or union members.
 
@@ -1323,7 +1260,7 @@ dispatch, use `any Interface`; otherwise name the concrete type.
 ## E0202: An interface that cannot be used as `any`
 
 An interface used as `any Interface` must be object-safe, because its methods are reached through a fixed vtable:
-no method may have its own type parameters, every method needs a `self` receiver, `own self` is not allowed (the
+no method may have its own type parameters, every method needs a receiver, a by-value `self` is not allowed (the
 boxed value is reached through a pointer), no method may mention `Self` outside its receiver, no method may return
 a view, no interface may declare an associated type (a vtable cannot answer `Self.Item` for a value whose concrete
 type it does not name), and every interface it `requires` must itself be object-safe.
@@ -1341,7 +1278,7 @@ fn main() {}
 <!-- /error-example -->
 
 **How to fix:** make the interface object-safe: remove the type parameters from the method or move the operation to
-a `where`-bounded generic function, give every method a `self` or `mut self` receiver, return an owned value instead
+a `where`-bounded generic function, give every method a `&self` or `&mut self` receiver, return an owned value instead
 of a view, remove or move out its associated types, and make the `requires` interfaces object-safe too. When a vtable is not needed, `impl Interface` or a
 generic bound dispatches statically and does not require object safety.
 
@@ -2316,38 +2253,6 @@ fn main() {}
 **How to fix:** move the `#!` line to the very top of the file, or delete it. Carrot has no other use for `#`, so
 the line is never a comment: a shebang below the first line is almost always a paste that landed one line too low.
 
-## E0301: Deprecated form
-
-A warning. The package's edition still accepts the form, but the next edition removes it (`spec/fix.md`, FX11). A
-package names its edition in `carrot.toml` (`[package] edition = "2024"`; a package that names none, and a one-file
-target, is edition 2027). The warning carries a machine-applicable fix that writes the form every edition accepts,
-with the same behavior. Edition 2024 deprecates `unimplemented()`; edition 2026 removes it, and a call there is
-E0002 with the same fix. Edition 2026 deprecates the parameter forms edition 2027 replaces with reference parameters
-(`own`, `mut` parameters and receivers, the `mut` argument marker, and a bare parameter or receiver that edition 2027
-makes owned); edition 2027 removes them (`spec/reference-parameters.md`), and `carrot fix --migrate` rewrites a package.
-
-<!-- warning-example: E0301 target=. -->
-```carrot
-// --- carrot.toml ---
-[package]
-name = "app"
-edition = "2024"
-
-// --- src/main.ct ---
-fn later(): i32 {
-    unimplemented() //~ E0301
-}
-
-fn main() {
-    println("not called")
-}
-```
-<!-- /warning-example -->
-
-**How to fix:** `carrot fix` applies the fix (`unimplemented()` becomes `panic("not implemented")`), and
-`carrot fix --migrate` applies it and moves the package to the next edition, after checking that the package compiles
-there. Write `todo()` instead when the function is still to be written.
-
 ## E0302: `static` in a function body
 
 A `static` is a module item: it is declared at module scope, where its value is stored once before `main` runs and
@@ -2385,7 +2290,7 @@ fn main() {
 <!-- /error-example -->
 
 **How to fix:** write `const` when the value is known at compile time, which copies it into each use and accepts a
-`String` (`spec/const-eval.md`, CE3). A value that a function owns and changes belongs in a `let` or a `mut` parameter.
+`String` (`spec/const-eval.md`, CE3). A value that a function owns and changes belongs in a `let` or a `&mut` parameter.
 
 ## E0304: borrow of a `static mut`
 

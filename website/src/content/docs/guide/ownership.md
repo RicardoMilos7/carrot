@@ -173,8 +173,8 @@ call borrows its receiver as the method declares, so you write `c.show()`, with 
 A `str` or `[T]` parameter is already a borrowed view, so it is written without `&`, in the signature and at the call.
 
 > **Note**
-> These are the rules of edition 2027, which is the default. A package whose `carrot.toml` names an earlier edition writes
-> its parameters differently. `carrot fix --migrate` rewrites a package from edition 2026 to 2027.
+> Older Carrot code marks parameters with `own` or `mut`. Those markers are errors now, and the compiler suggests the
+> current form. `carrot fix` applies the suggestions.
 
 ## References
 

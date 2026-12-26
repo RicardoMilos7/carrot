@@ -383,9 +383,10 @@ nothing reaches warns at sync time instead of being silently kept.
 ## The manifest and the lockfile
 
 `carrot.toml` has a fixed schema: an unknown section or key is an error at its line, naming the closest known
-name. `[package]` carries `name`, `version`, `edition`, `license`, `authors`, `description`, `repository`,
+name. `[package]` carries `name`, `version`, `license`, `authors`, `description`, `repository`,
 `homepage`, `readme`, `keywords`, `categories`, `include`, and `exclude`. Arrays and inline tables may span
-lines.
+lines. There is no language edition to choose: an old `edition = "2027"` line is accepted and does nothing, and any other
+value is an error that says how to move the package.
 
 `carrot.lock` (format version 1) is deterministic: packages sorted by name, so two lockfiles of one graph are
 the same text. Commit it for applications and workspaces. A build rewrites a stale lockfile;

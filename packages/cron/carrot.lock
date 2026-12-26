@@ -11,5 +11,5 @@ dependencies = ["datetime"]
 name = "datetime"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:2cfbe6f8fe69a3af3d9c08a8230d94f52a9f2e3271e6042fa550f4141bc40ce8"
+checksum = "sha256:1d3a6d02a88b47df8c132e155630eb9d790380fd902e5559f9b75843e0f9695e"
 dependencies = []

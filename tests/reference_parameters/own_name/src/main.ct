@@ -1,0 +1,44 @@
+//@ run
+//> 42
+//> 3
+//> 6
+//> 7
+//> 8
+
+// BP12: `own` is an ordinary name. It names a module, a function, a parameter, a field, a method, and a variable.
+
+use own
+
+struct Card {
+    own: i32,
+}
+
+Card {
+    fn own(&self): i32 {
+        self.own * 2
+    }
+}
+
+fn tripled(own: i32): i32 {
+    own * 3
+}
+
+fn read(own: &Card): i32 {
+    own.own
+}
+
+fn main() {
+    println("{own.answer()}")
+    let card = Card { own: 3 }
+    println("{read(own: &card)}")
+    println("{card.own()}")
+    let own = card.own + 4
+    println("{own}")
+    println("{tripled(own) - 13}")
+    own_function()
+}
+
+fn own_function() {
+    let own = |own: i32| own + 1
+    assert_eq(own(1), 2)
+}

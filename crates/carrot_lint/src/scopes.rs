@@ -116,7 +116,7 @@ struct Binding {
     used: bool,
     /// `Point { x }`: the name is also the field's, so it cannot be renamed.
     shorthand: bool,
-    /// A `mut` parameter: assigning to it writes into the caller's variable, which counts as a use.
+    /// A `&mut` parameter: assigning to it writes into the caller's variable, which counts as a use.
     is_mut_param: bool,
 }
 
@@ -287,7 +287,7 @@ impl Visit for Resolver {
                 self.use_name(&name.name);
                 args.iter().for_each(|a| self.ty(a));
             }
-            // Writing a local variable is not reading it, except for a `mut` parameter whose write is visible to the
+            // Writing a local variable is not reading it, except for a `&mut` parameter whose write is visible to the
             // caller; writing a part of a variable (`x.f = 1`, `x[i] = 1`) reads the variable to reach the part.
             ExprKind::Assign(target, value) => {
                 if let ExprKind::Name { name, .. } = &target.kind {

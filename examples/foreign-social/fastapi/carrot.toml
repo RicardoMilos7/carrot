@@ -1,7 +1,6 @@
 [package]
 name = "foreign_social_fastapi"
 version = "0.1.0"
-edition = "2027"
 
 [foreign.pypi]
 # These explicit wheel tags describe the Linux x86_64 glibc deployment in this example.

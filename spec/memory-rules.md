@@ -41,9 +41,9 @@ generic instantiated with one). They may live in locals, parameters, return valu
 ## 1. Moves (MV)
 
 **MV1 Move contexts.** Reading a place of non-Copy type in one of these contexts moves it out and leaves the place *moved*:
-`let x = P`, `x = P`, passing `P` to an `own` parameter or as `own self`, returning `P`, putting `P` in a struct, tuple, array,
+`let x = P`, `x = P`, passing `P` to a by-value parameter or as a `self` receiver, returning `P`, putting `P` in a struct, tuple, array,
 or variant constructor, and a binding in a pattern that matches an owned place (MV8). Reading a Copy place copies it.
-Everything else (a read-only or `mut` argument, field access, a method call with `self` or `mut self`, a comparison)
+Everything else (a borrowed argument, field access, a method call with `&self` or `&mut self`, a comparison)
 borrows and does not move.
 Tests: `m05_ownership/unit/src/move_and_reinit`, `m05_ownership/unit/src/copy_and_clone`.
 
@@ -85,22 +85,22 @@ Tests: `m05_ownership/unit/src/heap_tree_eval`, `m05_ownership/unit/src/heap_mov
 `m05_ownership/unit/src/index_evaluated_once`, `m07_generics/unit/src/generic_stack`,
 `m05_ownership/unit/src/copy_and_clone`.
 
-**MV7 Move out of borrowed content.** Moving a non-Copy value out of a place that is only borrowed (a read-only or `mut`
+**MV7 Move out of borrowed content.** Moving a non-Copy value out of a place that is only borrowed (a `&T` or `&mut T`
 parameter, anything behind a reference, an element of a collection) is E0101.
 Test: `m06_conventions/move_out_of_readonly_param`.
 
 **MV8 Matching.** The scrutinee of `match`, `if let`, `while let`, and `let ... else` is a place or a temporary.
-If it is an owned place (an owned local, an `own` parameter) or a temporary, bindings in the arm that bind non-Copy parts move
+If it is an owned place (an owned local, a by-value parameter) or a temporary, bindings in the arm that bind non-Copy parts move
 those parts out (the scrutinee becomes partially moved or moved) and Copy parts are copied. If it is a borrowed place (a read-only
-parameter, a `mut` parameter, behind a reference), bindings are views of the parts: read-only for a read-only place,
-mutable for a `mut` place; nothing moves. A binding from a borrowed scrutinee is a read-only place used like a plain
+parameter, a `&mut` parameter, behind a reference), bindings are views of the parts: read-only for a read-only place,
+mutable for a mutable place; nothing moves. A binding from a borrowed scrutinee is a read-only place used like a plain
 value, with no `&` written: reading it, passing it to a read-only parameter, and taking fields of it work; assigning
 to it is E0005 and moving out of it is E0101. A binding is dropped at the end of its arm.
 A binding of a Copy part, `mut` or not, has the value the part had when the pattern matched: a later write to the
 matched value does not change it, and a write to a `mut` one leaves the matched value alone. The one exception is a part
 whose view leaves the arm (`Option.Some(x) => Option.Some(&x)`): the view is of the matched value, so the binding
 borrows it like a non-Copy one.
-A `mut` binding of a non-Copy part is a writable view of the matched value: it needs a `mut` place, and on a
+A `mut` binding of a non-Copy part is a writable view of the matched value: it needs a mutable place, and on a
 read-only one the binding itself is E0005.
 A view borrows the part it was bound to, shared or, for a `mut` binding, exclusively, and holds the loan until the last
 use of the binding and of every view made from it (RF2). Writing to, moving, or replacing that part in between is E0111.
@@ -131,12 +131,12 @@ Tests: `m05_ownership/unit/src/temporary_question_arg` (run), `m05_ownership/mov
 
 ## 2. Mutability (MU)
 
-**MU1** Assigning to a place, or taking `&mut` of it, requires the place to be mutable: a `let mut` binding, a `mut` parameter,
+**MU1** Assigning to a place, or taking `&mut` of it, requires the place to be mutable: a `let mut` binding, a `&mut` parameter,
 or a place reached through a `&mut`. Assigning to anything else is E0005. Mutability is inherited by fields:
 `p.a = 1` needs `p` mutable.
 Tests: `m03_typecheck/assign_immutable`, `m06_conventions/immutable_let_field_assign`.
 
-**MU2** A read-only parameter is never mutable (E0005). An `own` parameter is an immutable binding too; rebind it
+**MU2** A read-only parameter is never mutable (E0005). A by-value parameter is an immutable binding too; rebind it
 (`let mut c = c`) to change it.
 Tests: `m06_conventions/mutate_readonly_param`, `m06_conventions/own_param_immutable`.
 
@@ -145,38 +145,35 @@ Test: `m06_conventions/mut_ref_of_immutable`.
 
 **MU4 Slices.** Indexing a slice is read-only: an element of a `[T]` is not a mutable place, because a slice view
 carries no mutability of its own. The compiler's slice methods that write (`swap`, `fill`, `copy_from_slice`,
-`clone_from_slice`, and the sort) take `mut self`, so the slice must be a mutable place (MU1) and the call borrows
+`clone_from_slice`, and the sort) take `&mut self`, so the slice must be a mutable place (MU1) and the call borrows
 it exclusively. A slice expression or a `List.as_slice()` call may be the receiver when the place it views is
-mutable: `xs[0..2].sort()` needs a mutable `xs` (E0113 otherwise). A `mut` slice parameter may call the writing
-methods, but `xs[0] = v` is still E0005, so the mutation surface is exactly the methods that take `mut self`.
+mutable: `xs[0..2].sort()` needs a mutable `xs` (E0113 otherwise). A `&mut [T]` parameter may call the writing
+methods, but `xs[0] = v` is still E0005, so the mutation surface is exactly the methods that take `&mut self`.
 Tests: `std/src/slice.ct`, `m24_stdlib/slice_reverse_immutable` (E0113), `m24_stdlib/slice_view_immutable_list` (E0113).
 
 ## 3. Parameter conventions (CV)
 
-At edition 2027, the default (issue #1273), parameters are reference parameters and owned-by-default parameters
-(issue #1250): `x: T` moves (or copies) its argument, `x: &T` and `x: &mut T` borrow it, receivers are
-`self`/`&self`/`&mut self`, there is no `own`, and call sites write `f(x)`, `f(&x)`, and `f(&mut x)`. Those rules are
-normative and are stated in [`reference-parameters.md`](reference-parameters.md) (BP1-BP14), which also maps each
-2027 parameter onto the conventions below (BP14). The conventions CV1-CV4 are the rules of a package that names an
-earlier edition (`edition = "2024"` or `"2026"`), and the internal model the checks run on at every edition.
+A parameter `x: T` moves (or copies) its argument, `x: &T` and `x: &mut T` borrow it, receivers are
+`self`/`&self`/`&mut self`, and call sites write `f(x)`, `f(&x)`, and `f(&mut x)`. Those rules are stated in
+[`reference-parameters.md`](reference-parameters.md) (BP1-BP14), which also maps each parameter onto the conventions
+below (BP14). The conventions CV1-CV3 are the internal model the checks run on.
 
-**CV1 Read-only (default).** The callee may read the argument and pass it on to other read-only parameters. It may not mutate
-(E0005), move out of it (E0101), or pass it on as `mut`/`own`. The caller's place is borrowed for the duration of the call.
-The same value may be passed to several read-only parameters in one call.
+**CV1 Read-only (`x: &T`, `&self`).** The callee may read the argument and pass it on to other `&T` parameters. It may not
+mutate it (E0005), move out of it (E0101), or pass it on as `&mut` or by value. The caller's place is borrowed for the
+duration of the call. The same value may be passed to several read-only parameters in one call.
 Tests: `m06_conventions/unit/src/conventions_basic`, `m06_conventions/unit/src/exclusivity_ok`.
 
-**CV2 `mut` parameter.** Exclusive mutable access for the duration of the call. The argument must be a mutable place (E0113 otherwise) and
-must be written with the marker `mut` (`f(mut x)`; E0114 if missing). A `mut` marker on an argument whose parameter is not
-`mut` (including an `own` parameter) is E0115. The callee cannot move out of a `mut` parameter (E0101). It may pass it on as `mut` (`bump(mut c)` inside a
-function whose own parameter is `mut c`).
-Tests: `m06_conventions/unit/src/conventions_basic`, `m06_conventions/unit/src/forward_mut_param`, `mut_needs_mut_binding`, `missing_mut_marker`, `unneeded_mut_marker`,
-`m06_conventions/unit/src/call_site_markers`, `own_mut_marker`.
+**CV2 Exclusive (`x: &mut T`, `&mut self`).** Exclusive mutable access for the duration of the call. The argument must be a
+mutable place (E0113 otherwise). The callee cannot move out of the parameter (E0101). It may pass it on (`bump(c)` inside
+a function whose own parameter is `c: &mut Counter`).
+Tests: `m06_conventions/unit/src/conventions_basic`, `m06_conventions/unit/src/forward_mut_param`, `mut_needs_mut_binding`,
+`m06_conventions/unit/src/call_site_markers`.
 
-**CV3 `own` parameter.** The argument is moved in (MV1) and the callee owns it and drops it at the end of the call (DR3). No marker at the call site; a `mut` marker is E0115.
+**CV3 Owned (`x: T`, `self`).** The argument is moved in (MV1) and the callee owns it and drops it at the end of the call
+(DR3).
 
-**CV4 Receivers.** `self` is read-only, `mut self` needs a mutable place and borrows it exclusively, `own self` moves.
-The receiver of a `mut self` method is borrowed mutably without a marker (`c.bump()`); a `mut` marker in receiver
-position is a syntax error (E0001).
+**CV4 Receivers.** `&self` is read-only, `&mut self` needs a mutable place and borrows it exclusively, `self` moves.
+The receiver is borrowed without a marker (`c.bump()`); a `mut` in receiver position is a syntax error (E0001).
 Tests: `m06_conventions/unit/src/conventions_basic`, `m06_conventions/unit/src/call_site_markers`, `receiver_mut_marker`, `m04_data/unit/src/struct_and_methods`.
 
 **IC1 Implicit conversion.** A `String` value at a position whose type is `str` is borrowed as a `str`; the `String`
@@ -198,23 +195,23 @@ Tests: `m06_conventions/unit/src/string_str_conversion`, `m06_conventions/unit/s
 
 ## 4. Exclusivity (EX)
 
-**EX1** For each call (including the receiver as the first argument), if an argument is passed as `mut P`, then no other
+**EX1** For each call (including the receiver as the first argument), if an argument is passed as `&mut P`, then no other
 argument expression of that call may mention a place that overlaps `P`, whether it reads, borrows, or moves it. Violation: E0110,
-reported at the call. This includes reads nested inside other argument expressions (`add_to(mut c, c.n)`) and the same value in
-two `mut` arguments. An integer index in `P` is evaluated before the call and only its value is used, so the places it
+reported at the call. This includes reads nested inside other argument expressions (`add_to(&mut c, c.n)`) and the same value in
+two `&mut` arguments. An integer index in `P` is evaluated before the call and only its value is used, so the places it
 reads are not part of `P`: `lists[i].push(i)` and `lists[i % 1].push(Row { at: i })` are allowed. They still count as
 mentioned by that argument, so `both(&mut xs[i], &mut i)` is E0110. A key of another type, and the arguments of a
 user-defined `IndexMut`, belong to `P`.
 
 **EX2** Overlap uses the place definition above, so different fields of one local or parameter do not overlap
-(`swap_vals(mut p.a, mut p.b)` is allowed, also through nested fields and a parameter), while a whole value and one of its fields do,
+(`swap_vals(&mut p.a, &mut p.b)` is allowed, also through nested fields and a parameter), while a whole value and one of its fields do,
 and anything reached through indexing or a `Heap` dereference is one place. The receiver and the arguments of a
 method call form one call, and a method call used as an argument is a whole place rooted at its base (its fields,
 indices, and dereferences do not make it a smaller place). Two elements of one array are one place, so
-`swap_vals(mut xs[0].a, mut xs[1].a)` is E0110, as is `swap_vals(mut p, mut p.a)`; `xs[0].a` and `xs[1].a` are not
+`swap_vals(&mut xs[0].a, &mut xs[1].a)` is E0110, as is `swap_vals(&mut p, &mut p.a)`; `xs[0].a` and `xs[1].a` are not
 separate places even though they are different fields of different elements.
 
-**EX3** Each call is checked on its own. A `mut` borrow ends when the call returns, unless the call's result is a reference derived
+**EX3** Each call is checked on its own. A `&mut` borrow ends when the call returns, unless the call's result is a reference derived
 from that argument (RF5). A method on a temporary receiver consumes or mutates the temporary, not the places read
 to compute it: `Label.new("row {i}").key("{i}")` may read `i` twice. Those reads still conflict with an exclusive
 argument of the method, as in `Label.new(i).swap(&mut i)`.
@@ -279,7 +276,7 @@ A partial overwrite must not release loans still carried by siblings, other copi
 See `holder_field`, `holder_tuple`, `holder_index`, and `holder_deref` in `tests/m06_conventions`.
 
 **RF3 Conflicts.** While a shared borrow of `P` is live, an overlapping place may not be assigned, moved, borrowed with `&mut`,
-or passed as `mut`. While a mutable borrow of `P` is live, an overlapping place may not be read, assigned, borrowed, or moved
+or passed as `&mut`. While a mutable borrow of `P` is live, an overlapping place may not be read, assigned, borrowed, or moved
 at all. Violation: E0111, reported at the conflicting access.
 A view read through a shared view (`self.text[0..n]` of a `str` field) borrows what that one views, not the place that holds
 it, so `self.text = self.text[n..]` is allowed while the first is live (`m06_conventions/unit/src/view_field_moves_on`).
@@ -294,7 +291,7 @@ or user-defined indexing. Whole-owner and same-container conflicts, index-expres
 EX1 call-argument check are unchanged.
 Tests: `write_while_borrowed`, `two_mut_refs`, `shared_and_mut_ref`, `move_while_borrowed`, `derived_borrow_keeps_arg_borrowed`
 (all in `m06_conventions`).
-Also `edition2027/unit/src/indexed_owned_field_loans`, `edition2027/indexed_loan_conflicts`,
+Also `reference_parameters/unit/src/indexed_owned_field_loans`, `reference_parameters/indexed_loan_conflicts`,
 `m06_conventions/unit/src/indexed_access_beside_field_loan`, and `m06_conventions/indexed_access_conflicts` (E0111).
 
 **RF4 Copying.** `&T`, `str`, `[T]`, and `CPtr<T>` are Copy without deriving anything: reading one copies it, and it
@@ -303,14 +300,14 @@ it in a struct moves it, and using the moved value is E0100. Passing it where a 
 it with `*`, reborrows it, so it stays usable afterwards (`*m = *m + 5` then `x`; passing `m` to another `&mut`
 parameter). A place of type `&mut T` passed to a closure or function value whose parameter is `&mut T`, or bound by a
 `let` annotated `&mut T`, is reborrowed the same way, as `&mut *m` for that use (`reference-parameters.md`, BP10).
-Tests: `m06_conventions/unit/src/references_basic`, `m06_conventions/unit/src/views_are_copy`, `mut_ref_move_then_use`, `m06_conventions/unit/src/str_views`, `m06_conventions/unit/src/slice_views`, `edition2027/unit/src/generics_and_closures`, `edition2027/reborrow_errors`.
+Tests: `m06_conventions/unit/src/references_basic`, `m06_conventions/unit/src/views_are_copy`, `mut_ref_move_then_use`, `m06_conventions/unit/src/str_views`, `m06_conventions/unit/src/slice_views`, `reference_parameters/unit/src/generics_and_closures`, `reference_parameters/reborrow_errors`.
 
 **RF5 Borrows through a call.** An argument is borrowed for the duration of the call (shared for a read-only parameter,
-mutable for a `mut` parameter). If the result type is second-class and the callee's signature derives it from that parameter (RT),
+mutable for a `&mut` parameter). If the result type is second-class and the callee's signature derives it from that parameter (RT),
 the borrow lasts until the last use of the result. Converting a reference to a raw pointer (`&mut x as CPtr<T>`) ends
 the loan at the conversion: the pointer is only usable inside `unsafe`, where the programmer is responsible for its
 validity (US).
-Tests: `m06_conventions/unit/src/return_ref_single_source` (`*first_mut(mut p) = 9`), `derived_borrow_keeps_arg_borrowed`,
+Tests: `m06_conventions/unit/src/return_ref_single_source` (`*first_mut(&mut p) = 9`), `derived_borrow_keeps_arg_borrowed`,
 `m08_modules/c_out_parameter`.
 
 **RF5a Out parameters.** A call that can store an argument's views into a mutable holder transfers their
@@ -350,7 +347,7 @@ because the callee can write through it. The summary is part of the checked
 interface, so editing only a setter body can require rechecking its unchanged callers.
 Tests: `holder_mutation_sibling`, `holder_mutation_overlap`, `raw_pointer_write_while_viewed`; query tests in `projected_view_stores`.
 
-**RF6 Reference parameters.** A parameter of type `&T` or `&mut T` is allowed. The call site passes `&x` or `&mut x`, with no `mut` marker. Inside the
+**RF6 Reference parameters.** A parameter of type `&T` or `&mut T` is allowed. The call site passes `&x` or `&mut x`, with no other marker. Inside the
 callee it is a reference like any other.
 Test: `m06_conventions/unit/src/reference_parameters`.
 
@@ -364,7 +361,7 @@ call's origins mapped back to its arguments; `if` and `match` give the union of 
 **RT1** The inferred origin set is the union of possible parameter origins of all returned values.
 Static sources add no parameter.
 
-**RT2** An origin must be a read-only, `mut`, or reference/view-typed parameter. An `own` parameter, a local, or a temporary is dropped at return,
+**RT2** An origin must be a reference or view-typed parameter. A by-value parameter, a local, or a temporary is dropped at return,
 so a result derived from one is E0122, reported at the returned expression.
 
 **RT3 Multiple possible origins.** A view may come from any of several parameters. The signature
@@ -439,7 +436,7 @@ Tests: `m06_conventions/unit/src/view_through_iterator` (run), `m06_conventions/
 
 **IT1 Borrow.** `for pattern in C { ... }` borrows `C` shared for the whole loop, from the start of the loop to the
 end of its body. The borrow ends after the loop, so `C` is usable afterwards. It is the same loan RF2/RF3 describe:
-writing, moving, `&mut`-borrowing, or passing `C` (or an overlapping place) as `mut` inside the body is E0111. There
+writing, moving, `&mut`-borrowing, or passing `C` (or an overlapping place) as `&mut` inside the body is E0111. There
 is no way to consume or mutate the collection through the `for` header; to consume a collection, write
 `C.into_iter()` explicitly (IT4-IT12).
 
@@ -454,7 +451,7 @@ Tests: `m09_stdlib/for_borrows_list`, `m06_conventions/unit/src/for_borrow_forms
 `m06_conventions/unit/src/range_forms`; errors: `for_mutate_array`, `for_mutate_map`
 (E0111), `for_binding_readonly` (E0005).
 
-**IT15 Mutable iteration.** `for pattern in mut C { ... }` calls `C.iter_mut()` (`mut` receiver, so `C` must be a
+**IT15 Mutable iteration.** `for pattern in mut C { ... }` calls `C.iter_mut()` (a `&mut self` receiver, so `C` must be a
 mutable place, E0113) and walks the iterator, whose items are `&mut T` (`iterators.md`, IT15). The call borrows `C`
 exclusively from the start of the loop until the last use of the iterator or of a view derived from it: any other
 access to `C` or a place overlapping it inside the body, a `push`, a read, or another loop over `C`, is E0111 (RF3). A
@@ -512,7 +509,7 @@ elements in index order.
 Tests: `m05_ownership/unit/src/drop_order`, `std/src/list`.
 
 **DR3 Parameters.** Owned parameters are dropped when the function returns, after all locals, in reverse order of declaration.
-Read-only and `mut` parameters are not dropped by the callee.
+Read-only and `&mut` parameters are not dropped by the callee.
 Test: `m05_ownership/unit/src/drop_params_and_let_underscore`, `m05_ownership/unit/src/drop_conditional_move`.
 
 **DR4 Assignment.** `x = v` evaluates `v`, then drops the old value of `x` if it is initialized, then stores `v`.
@@ -619,14 +616,14 @@ and `let`/pattern bindings are not captures. Using an unknown name is E0002 as u
 definition: a local used only for calling/borrowing, an argument to a generic `Fn` or `FnMut` parameter, a call's
 callee, or a temporary. It captures by **move** when the context stores or returns it: a `let`/assignment with a
 written `Fn(...)` type, a struct or enum field, an array, tuple, `List`, or `Map` element with a known element type, a
-`return` expression, an `own` parameter, or any parameter whose type is a closure interface. In short, an owned
+`return` expression, a by-value parameter, or any parameter whose type is a closure interface. In short, an owned
 closure type in an expected position or a generic `FnOnce` bound selects move captures; otherwise captures borrow.
 For an unannotated local, **any** such use in the same function (including an alias, a branch, or a nested
 capturing closure) selects owning captures at the original literal. Captures are taken when the literal is
 evaluated; they do not wait until this later use. The concrete closure retains its marker evidence (SH4).
 
 **CL3 Borrow captures.** A borrow capture is shared (`&T`) unless the body writes the captured place (an assignment,
-`&mut`, a `mut` argument, a mutating method, `swap`, or `replace`), in which case it is mutable (`&mut T`). Mutating
+`&mut`, a `&mut` argument, a mutating method, `swap`, or `replace`), in which case it is mutable (`&mut T`). Mutating
 a capture requires the captured binding to be mutable where it is declared. A closure with at least one borrow
 capture is **second-class** (SC2), and so is a closure that moves a second-class value (`str`, `&T`, a slice, or an
 aggregate containing one) into its record: that value still points at storage the closure does not own. A
@@ -638,7 +635,7 @@ variant, or collection (E0120), and it cannot be returned or assigned where an o
 or a field of it, the capture moves even when the variable is Copy. Using the source again is E0100 unless it was
 reinitialized. In a loop this also follows MV3; bind a fresh local per iteration for an intentional private copy.
 Writing through a raw pointer is not writing the pointer variable. Moving out
-of a read-only or `mut` parameter is E0101, so a closure that must outlive the call captures `own` parameters (or
+of a `&T` or `&mut T` parameter is E0101, so a closure that must outlive the call captures by-value parameters (or
 copies them into a local first). The closure value owns its captures: dropping the closure drops them, and moving the
 closure moves them. A closure with only move captures is a first-class owned value.
 
@@ -650,7 +647,7 @@ otherwise. A closure value is usable where the same signature at a lower capabil
 **CL6 Calling.** `f(args)` calls the closure `f`: an `Fn` closure is borrowed shared for the call, an `FnMut`
 closure is borrowed exclusively and must be a mutable place (E0113), and an `FnOnce` closure is moved by the call (so
 using it again is E0100, and calling one held by a read-only parameter is E0101). The arguments are passed by value,
-as if every closure parameter were `own`: a non-Copy argument is moved. A callee of type `Ty::Param` needs an
+as if every closure parameter were taken by value: a non-Copy argument is moved. A callee of type `Ty::Param` needs an
 `Fn`-family bound; calling it without one is E0141.
 
 **CL7 Exclusivity and loans.** Creating a closure with borrow captures takes the same loans as `&`/`&mut` on each
@@ -690,7 +687,7 @@ function's. Tests: `carrot_test_driver check_codegen_opt`.
 helpers), or a tuple variant constructor may be used where a closure type is expected. It
 becomes a captureless closure of kind `Fn` whose body forwards its arguments to the function, so CL6's rule applies:
 every closure parameter is owned and each argument is moved into the call. Forwarding uses the function's own
-conventions (a read-only or `mut` parameter is passed by address, an `own` parameter by value). The value is
+conventions (a `&T` or `&mut T` parameter is passed by address, a by-value parameter by value). The value is
 first-class and owns only its empty capture record. A function whose return type is a view (`str`, `&T`, `[T]`)
 cannot be used this way: the returned view would point into the closure's own argument, which is dropped when the call
 returns (E0171). An `unsafe fn` cannot be used as a value either, because a closure call has no `unsafe` boundary
@@ -714,10 +711,10 @@ E0003: nothing in the call says what the error type is. A constructor with no ex
 **Method values.** `Type.name`, where `Type` is a non-generic struct or enum and `name` is one of its associated functions
 or methods, is a function value like a named function. Its parameters are the declared ones, and a method's receiver is
 its first parameter, so `Point.double` is `Fn(Point): i32`. The value forwards the receiver with the method's own
-convention (a read-only or `mut` receiver by address, an `own self` by value), as a named function does.
+convention (a `&self` or `&mut self` receiver by address, a `self` by value), as a named function does.
 `recv.name` written without a call is a method value on a bound receiver, where `recv` is a local name or `self`: the
-value is the closure `|args| recv.name(args)`, with the method's parameter types. Its captures follow CL2: a read-only
-or `mut` method borrows the receiver, an `own self` method moves it, and an owned closure type expected by the context
+value is the closure `|args| recv.name(args)`, with the method's parameter types. Its captures follow CL2: a `&self`
+or `&mut self` method borrows the receiver, a `self` method moves it, and an owned closure type expected by the context
 moves it too. A receiver that is any other expression, and a method with type parameters of its own, are E0002; the
 message says to bind the receiver to a name or to write a closure.
 
@@ -748,7 +745,7 @@ Tests: `tests/s2_tasks/scope_*.ct`, `tests/s2_tasks/custom_stack_scope_conflict.
 ## Summary of error codes used here
 
 E0003 IC1, RT4, CL5, CL9 · E0005 MU1, MU2, MU4 · E0100 MV2, MV5, MV8, MV9, CL6 · E0101 MV7, CV1, CV2, CL4, CL6, CL8 ·
-E0103 MV5 · E0104 MV3 · E0110 EX1 · E0111 RF3, IT1, CL7, SK1, SK3 · E0113 CV2, MU3, MU4, CL6 · E0114 CV2 · E0115 CV2 ·
+E0103 MV5 · E0104 MV3 · E0110 EX1 · E0111 RF3, IT1, CL7, SK1, SK3 · E0113 CV2, MU3, MU4, CL6 ·
 E0120 SC2, CL3 · E0122 RT2 · E0123 RT5, CL3 · E0130 DR8, CP, CL10 · E0141 CL5, CL6 · E0161 US, CL11 ·
 E0171 CL3, CL9, CL11, SK2, SK3.
 

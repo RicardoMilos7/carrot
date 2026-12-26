@@ -1760,7 +1760,7 @@ impl Globals {
     }
 
     /// The own type parameters of the method `name` that the bounds of a type parameter provide, when it has any
-    /// (`fn from_iter<I: Iterator<T>>(own it: I): Self`, or the default `fn map<U, F: FnMut(T): U>` of `Iterator<T>`).
+    /// (`fn from_iter<I: Iterator<T>>(it: I): Self`, or the default `fn map<U, F: FnMut(T): U>` of `Iterator<T>`).
     /// The result is the names, their bounds with the interface's parameters replaced by the bound's arguments, and
     /// those replacements themselves, which a caller seeds its inference with. `None` for a method without its own
     /// type parameters.

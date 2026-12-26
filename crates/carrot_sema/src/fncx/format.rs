@@ -479,7 +479,7 @@ impl FnCx<'_> {
                 {
                     return error_expr(span);
                 }
-                let mut_arg = mut_name_arg(f_name, span);
+                let mut_arg = name_arg(f_name, span);
                 self.method_call_on(e, &ident(method, span), &[mut_arg], span, None)
             }
         }
@@ -505,11 +505,11 @@ impl FnCx<'_> {
             self.diags.error(Code::UNKNOWN_NAME, span, format!("the standard library does not declare `{name}`"));
             return error_expr(span);
         };
-        let mut_arg = mut_name_arg(f_name, span);
+        let mut_arg = name_arg(f_name, span);
         self.generic_call_with_receiver(g, value, name, &[mut_arg], span)
     }
 
-    /// `x.fmt(mut f)` or `x.debug(mut f)` written by the program (or by a derive) on a built-in type: the
+    /// `x.fmt(f)` or `x.debug(f)` written by the program (or by a derive) on a built-in type: the
     /// standard library's helpers format it.
     pub(super) fn builtin_format_method(
         &mut self,
@@ -527,17 +527,13 @@ impl FnCx<'_> {
         if args.len() != 1 || !self.formattable(&recv.ty, debug) {
             return None;
         }
-        // The formatter is a name: `mut f` before edition 2027, and `f` (a `&mut Formatter`) or `&mut f` from then on.
-        let modern = self.explicit_borrows();
+        // The formatter is a name: `f` (a `&mut Formatter`) or `&mut f`.
         let written = match &args[0].expr.kind {
-            ast::ExprKind::Unary(ast::UnOp::RefMut, inner) if modern => &inner.kind,
+            ast::ExprKind::Unary(ast::UnOp::RefMut, inner) => &inner.kind,
             kind => kind,
         };
         let ast::ExprKind::Name { name: f_name, .. } = written else { return None };
-        if !modern && !args[0].mut_marker {
-            return None;
-        }
-        // The parameter `mut f: Formatter` of `fmt` and `debug` (`&mut Formatter` from edition 2027, BP14).
+        // The parameter `f: &mut Formatter` of `fmt` and `debug`.
         let param = tir::ParamSig {
             ty: formatter_ty.clone(),
             by_ref: true,
@@ -546,16 +542,10 @@ impl FnCx<'_> {
             exclusive: true,
             name: None,
             default: None,
-            written: tir::ParamSurface::Legacy,
+            written: tir::ParamSurface::RefMut,
             call_form: tir::ArgForm::RefMut,
         };
-        let f = if modern {
-            self.call_arg(&name.name, &param, &args[0], Some(&formatter_ty))
-        } else {
-            let f = self.expr(&args[0].expr, Some(&formatter_ty));
-            self.deprecated_call_arg(&param, &args[0], &f);
-            f
-        };
+        let f = self.call_arg(&name.name, &param, &args[0], Some(&formatter_ty));
         if f.ty != formatter_ty {
             return None;
         }
@@ -563,12 +553,9 @@ impl FnCx<'_> {
     }
 }
 
-/// The argument `mut name`.
-fn mut_name_arg(name: &str, span: Span) -> ast::Arg {
-    let mut a = arg(ast::ExprKind::Name { name: ident(name, span), args: Vec::new() }, span);
-    a.mut_marker = true;
-    a.mut_span = Some(span);
-    a
+/// The argument `name`, which its parameter borrows exclusively.
+fn name_arg(name: &str, span: Span) -> ast::Arg {
+    arg(ast::ExprKind::Name { name: ident(name, span), args: Vec::new() }, span)
 }
 
 fn adt_method(cx: &FnCx<'_>, ty: &Ty, name: &str) -> Option<tir::FuncId> {

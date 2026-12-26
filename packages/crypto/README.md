@@ -136,7 +136,7 @@ deterministic.
 ### Helpers
 
 ```
-constant_time_eq(a, b): bool        wipe(mut buf)        xor_bytes(a, b)        random_bytes(count): List<u8>
+constant_time_eq(a, b): bool        wipe(&mut buf)        xor_bytes(a, b)        random_bytes(count): List<u8>
 ```
 
 `random_bytes` takes 64 bits at a time from the operating system (`getentropy` on Unix, `rand_s` on Windows) through

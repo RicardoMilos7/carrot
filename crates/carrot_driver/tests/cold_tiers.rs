@@ -76,7 +76,7 @@ fn one_shot_dependencies_do_not_cool_shared_or_indirect_hot_code() {
     fs::create_dir_all(work.0.join("src")).unwrap();
     fs::write(
         work.0.join("carrot.toml"),
-        "[package]\nname=\"tiers\"\nversion=\"0.1.0\"\nedition=\"2027\"\n[profile.release]\ncold-units=true\n",
+        "[package]\nname=\"tiers\"\nversion=\"0.1.0\"\n[profile.release]\ncold-units=true\n",
     )
     .unwrap();
     fs::write(work.0.join("src/main.ct"), SOURCE).unwrap();

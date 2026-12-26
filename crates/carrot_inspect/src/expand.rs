@@ -37,9 +37,6 @@ pub struct SourceFile<'a> {
     /// `--item`.
     pub package: &'a str,
     pub module: &'a str,
-    /// Whether a call in this file writes its borrows (`&x`, `&mut x`), as edition 2027 does
-    /// (`spec/reference-parameters.md`, BP3); before 2027 a call writes the plain argument.
-    pub explicit_borrows: bool,
 }
 
 /// What to print.
@@ -846,12 +843,11 @@ impl<'a> Expander<'a> {
         }
         match &e.kind {
             K::Binary(_, l, r) => {
-                // The operand goes to the method's parameter as a call writes it: `a.add(&b)` for a `&T` parameter
-                // in an edition 2027 file (BP3).
-                let modern = self.files.get(&e.span.file.0).is_some_and(|f| f.explicit_borrows);
+                // The operand goes to the method's parameter as a call writes it: `a.add(&b)` for a `&T`
+                // parameter (BP3).
                 let borrow = match self.program.signatures[fid.0].params.get(1).map(|p| p.written) {
-                    Some(carrot_tir::ParamSurface::Ref) if modern => "&",
-                    Some(carrot_tir::ParamSurface::RefMut) if modern => "&mut ",
+                    Some(carrot_tir::ParamSurface::Ref) => "&",
+                    Some(carrot_tir::ParamSurface::RefMut) => "&mut ",
                     _ => "",
                 };
                 let operand = if borrow.is_empty() { self.expr_text(r, cx) } else { self.receiver_text(r, cx) };
@@ -935,10 +931,7 @@ impl<'a> Expander<'a> {
         for targ in &targs[skip..] {
             let ast_arg = args.iter().find(|a| within(targ.span, a.expr.span) && a.expr.span.file == targ.span.file);
             match ast_arg {
-                Some(a) => {
-                    let mark = if a.mut_marker { "mut " } else { "" };
-                    parts.push(format!("{mark}{}", self.expr_text(&a.expr, cx)));
-                }
+                Some(a) => parts.push(self.expr_text(&a.expr, cx)),
                 // An omitted argument is the parameter's default. It is written as its value, because the
                 // default's own text may name things that are not in scope at the call.
                 None => parts.push(self.value_text(targ)?),
@@ -1424,15 +1417,7 @@ mod tests {
     #[test]
     fn a_unit_matches_by_name_module_or_package() {
         let ast = ast::File::default();
-        let file = SourceFile {
-            id: FileId(0),
-            path: "a.ct",
-            text: "",
-            ast: &ast,
-            package: "app",
-            module: "shapes",
-            explicit_borrows: true,
-        };
+        let file = SourceFile { id: FileId(0), path: "a.ct", text: "", ast: &ast, package: "app", module: "shapes" };
         assert!(unit_matches(&file, "area", "area"));
         assert!(unit_matches(&file, "area", "shapes.area"));
         assert!(unit_matches(&file, "area", "app.shapes.area"));

@@ -11,7 +11,7 @@ use a..b
 c {
     fn puts(s: str): i32
     priv fn hidden(): ()
-    unsafe fn danger(own p: CPtr<i32>): i32
+    unsafe fn danger(p: CPtr<i32>): i32
     fn with_body(): i32 { 1 }
     struct NotAllowed { x: i32 }
 }

@@ -36,7 +36,6 @@ fn main() {
   `fn keep<T>(x: T)` owns. A type parameter is never assumed `Copy`.
 - **Closures and function types** spell parameters as written: `|x: &T|`,
   `Fn(&T): U`, `FnMut(&mut T)`.
-- Older editions: `carrot fix --migrate .` moves a package from 2026 to 2027.
 
 ### Which Parameter Form to Write
 
@@ -90,11 +89,11 @@ fn main() {
 }
 ```
 
-`own` and the `mut` parameter marker belong to edition 2026. At edition 2027
-(the default) `own x: T` is `E0002` and `mut x: T` is `E0001`, each with a fix
-that deletes the word, because a plain `x: T` already owns its argument:
+A parameter has no marker. `own x: T` is `E0001` with a fix that deletes `own`,
+because a plain `x: T` already owns its argument, and `mut x: T` is `E0001` with
+a fix that writes `x: &mut T`:
 
-```carrot fails E0002
+```carrot fails E0001
 fn length(own s: String): usize {
     s.len()
 }
@@ -383,8 +382,8 @@ test "workers share inherited rules and can extend them locally" {
 
 | Code | Meaning | Idiomatic Fix |
 | --- | --- | --- |
-| `E0001` | Syntax error; at edition 2027 also a `mut` parameter | Delete `mut`; rebind with `let mut x = x` |
-| `E0002` | Unknown name; at edition 2027 also `own` on a parameter | Delete `own`: `x: T` already owns its argument |
+| `E0001` | Syntax error, such as a `mut` or `own` before a parameter | Write `x: &mut T` to change the caller's value, or `x: T` and `let mut x = x` |
+| `E0002` | Unknown name | Check the spelling, or add the `use` that imports it |
 | `E0003` | A `&` is missing or extra at a call site (one of many type mismatches) | Write the argument as the parameter takes it: `x`, `&x`, or `&mut x`; a loop variable over `.iter()` usually needs `&x` |
 | `E0100` | Use of moved value | `.clone()` before the move, or have the callee take `&T` |
 | `E0101` | Move out of borrowed content (also a non-`Copy` enum used inside a closure) | Return `.clone()`, take the parameter by value (`x: T`), or derive `Copy` on a small enum |

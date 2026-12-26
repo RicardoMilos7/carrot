@@ -326,7 +326,6 @@ impl FnCx<'_> {
         expect: Option<&Ty>,
     ) -> tir::Expr {
         if name.name == "clone" && args.is_empty() && self.param_has(&recv.ty, Bound::Clone) {
-            self.deprecated_clone_of_param(&recv);
             let ty = recv.ty.clone();
             return mk(tir::ExprKind::Method(Method::Clone, vec![recv]), ty, span);
         }
@@ -823,13 +822,9 @@ impl FnCx<'_> {
             } else {
                 Some(p.ty.clone())
             };
-            // From edition 2027 the argument is checked against its parameter's written form, so `&x` reaches a
+            // The argument is checked against its parameter's written form, so `&x` reaches a
             // `&T` parameter as the `T` the inference reads (BP3); the values fill the call below as they are.
-            let e = if self.explicit_borrows() {
-                self.call_arg(&name.name, p, a, hint.as_ref())
-            } else {
-                self.expr(&a.expr, hint.as_ref())
-            };
+            let e = self.call_arg(&name.name, p, a, hint.as_ref());
             globals.unify(&p.ty, &e.ty, &mut bindings);
             checked[index] = Some(e);
         }

@@ -1,5 +1,5 @@
 // A `mut` binding that nothing mutates (spec/lint.md LN23). Every way of mutating counts, so the negatives are the
-// cases to watch: assignment, a mutating method, a `mut` argument, a write inside a closure, and a slice.
+// cases to watch: assignment, a mutating method, a `&mut` argument, a write inside a closure, and a slice.
 
 struct Counter {
     n: i32

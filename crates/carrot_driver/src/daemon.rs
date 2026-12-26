@@ -127,8 +127,7 @@ fn shape(path: &Path, mode: EntryMode, settings: &str, workspace: &package::Work
                 p.root_module,
                 &p.lint,
                 &p.lib,
-                &p.rust,
-                p.edition
+                &p.rust
             )
         ));
         field(&p.modules.len().to_string());

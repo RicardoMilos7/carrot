@@ -47,10 +47,7 @@ fn a_chain_after_an_error_still_hovers_its_methods_and_closure_parameters() {
     let mut s = open();
     // After the misspelled `bogus` the analysis types nothing, but `version` is still known by name, and nothing ever
     // shows the error type.
-    assert!(
-        s.hover(".about(", 1).contains("fn about(own self, _text: str): Builder"),
-        "a method, not the field `about`"
-    );
+    assert!(s.hover(".about(", 1).contains("fn about(self, _text: str): Builder"), "a method, not the field `about`");
     assert!(s.hover(".configure(", 1).contains("fn configure("));
     // The closure's parameter has the type the declaration of `configure` gives it (`edit: Fn(Opt): Opt`).
     let a = s.hover("a.short", 0);

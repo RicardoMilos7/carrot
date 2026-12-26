@@ -209,7 +209,7 @@ $ carrot test . --changed
 | --- | --- |
 | `fmt` | Format source files in the one style Carrot uses. There are no options to choose from. |
 | `lint` | Report common mistakes and style issues, and with `--fix`, apply the safe fixes. |
-| `fix` | Apply the machine-applicable fixes of the compiler and the linter across a package. With `--migrate`, also move the package to the next edition. |
+| `fix` | Apply the machine-applicable fixes of the compiler and the linter across a package. |
 | `ssr` | Structural search and replace: match a pattern written as Carrot code across a package. |
 | `refactor` | Extract a function, inline one, change a signature, or move an item. |
 
@@ -329,7 +329,7 @@ files, and `CARROT_INCREMENTAL=0` turns them off for one command.
 `carrot lint` and `carrot lint --fix` use the same incremental memo and keep the built-in lints' findings in
 `target/carrot/incremental/*.ctlints`. A lint after an edit re-lints only the modules that changed and the modules
 whose findings can depend on them (imports, types, `priv` items, and generic calls); its output is identical to a
-full lint. A changed dependency, lint level, or package edition, a damaged cache, or `CARROT_INCREMENTAL=0` runs the
+full lint. A changed dependency, or lint level, a damaged cache, or `CARROT_INCREMENTAL=0` runs the
 full lint again; `CARROT_INCREMENTAL=0` reads and writes neither cache.
 
 `carrot check -v` shows how many built-in `Debug`, `Serialize` and `Deserialize` implementations

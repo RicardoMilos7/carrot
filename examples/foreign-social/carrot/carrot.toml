@@ -1,7 +1,6 @@
 [package]
 name = "foreign_social_feed"
 version = "0.1.0"
-edition = "2027"
 
 [[bin]]
 name = "exports"

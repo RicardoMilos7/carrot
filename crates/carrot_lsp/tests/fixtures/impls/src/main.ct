@@ -3,7 +3,7 @@ struct Data: Deserialize {
 }
 
 Data: Serialize {
-    fn serialize<S: Serializer>(self, mut s: S): Result<(), DeError> {
+    fn serialize<S: Serializer>(&self, s: &mut S): Result<(), DeError> {
         self.
         // s.
     }

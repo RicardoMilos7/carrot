@@ -28,7 +28,6 @@ cat >"$src/carrot.toml" <<'TOML'
 [package]
 name = "Field"
 version = "1.2.3"
-edition = "2027"
 
 [tool.radish]
 identifier = "org.example.field"

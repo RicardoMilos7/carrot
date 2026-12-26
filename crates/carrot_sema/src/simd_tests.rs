@@ -11,7 +11,6 @@ fn errors(source: &str) -> Vec<String> {
     let packages = [Package {
         name: "simd_boundary".into(),
         is_root: true,
-        edition: Default::default(),
         deps: vec![],
         root_module: None,
         official: vec![],

@@ -1,6 +1,6 @@
 //@ compile-fail
 
-// `iter_mut` takes its collection as `mut self`, so the collection must be a mutable place (E0113).
+// `iter_mut` takes its collection as `&mut self`, so the collection must be a mutable place (E0113).
 
 fn main() {
     let xs = List<i32>.new()

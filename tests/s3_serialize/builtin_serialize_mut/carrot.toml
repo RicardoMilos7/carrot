@@ -1,4 +1,0 @@
-[package]
-name = "builtin_serialize_mut"
-version = "0.1.0"
-edition = "2026"

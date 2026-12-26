@@ -634,7 +634,7 @@ fn takes_self(detail: &str) -> bool {
 }
 
 fn is_self_param(p: &str) -> bool {
-    matches!(p.trim(), "self" | "mut self" | "own self" | "&self" | "&mut self")
+    matches!(p.trim(), "self" | "&self" | "&mut self")
 }
 
 /// The parameters of a function's declaration, as written.
@@ -1122,8 +1122,6 @@ pub fn completion(server: &mut Server, params: &Json) -> Reply {
     let snippets = server.caps.snippets;
     let official = server.official();
     let encoding = server.encoding;
-    // At edition 2027 a receiver is `self`, `&self`, or `&mut self` (`spec/reference-parameters.md`, BP4).
-    let references = server.packages[i].db.edition_of(&path) >= carrot_query::Edition::E2027;
     let ix = Resolver::new(&mut server.packages[i]).index(&path).unwrap_or_default();
     let prefix = &text[start..offset as usize];
     let imports = Imports { encoding, place: import_place(&text, &ix), text: text.clone() };
@@ -1213,26 +1211,14 @@ pub fn completion(server: &mut Server, params: &Json) -> Reply {
         }
         Context::Parameter { first, method } => {
             if first && method {
-                let receivers = if references {
-                    [
-                        ("&self", "read the receiver"),
-                        ("&mut self", "change the receiver"),
-                        ("self", "consume the receiver"),
-                    ]
-                } else {
-                    [
-                        ("self", "read the receiver"),
-                        ("mut self", "change the receiver"),
-                        ("own self", "consume the receiver"),
-                    ]
-                };
+                let receivers = [
+                    ("&self", "read the receiver"),
+                    ("&mut self", "change the receiver"),
+                    ("self", "consume the receiver"),
+                ];
                 for (label, what) in receivers {
                     out.add(label, 14, what, None, 0);
                 }
-            }
-            let words: &[&str] = if references { &["mut"] } else { &["mut", "own"] };
-            for word in words {
-                out.add(word, 14, "keyword", None, 1);
             }
         }
         Context::Derives => {
@@ -2041,7 +2027,7 @@ pub(crate) fn declaration_before(ix: &FileIndex, at: u32, name: &str) -> Option<
         t.ident() == Some(name)
             && t.lo >= function.span.0
             && t.hi <= at
-            && matches!(ix.tokens[j - 1].kind, Tk::Keyword("let" | "mut" | "own") | Tk::LParen | Tk::Comma)
+            && matches!(ix.tokens[j - 1].kind, Tk::Keyword("let" | "mut") | Tk::LParen | Tk::Comma)
     })
 }
 
@@ -2175,7 +2161,7 @@ pub(crate) fn method_return(all: &[(String, Item)], ty: &str, name: &str, explic
 }
 
 /// The types of the parameters a declaration lists, `self` left out: `["str", "Fn(Arg): Arg"]` for
-/// `fn configure(own self, id: str, edit: Fn(Arg): Arg): Command`.
+/// `fn configure(self, id: str, edit: Fn(Arg): Arg): Command`.
 fn param_types(detail: &str) -> Vec<String> {
     let Some(open) = detail.find('(') else { return Vec::new() };
     // The parameter list's `(` is the first one after the generic parameters.
@@ -2207,7 +2193,7 @@ fn param_types(detail: &str) -> Vec<String> {
     crate::index::split_top_level(&rest[..close])
         .into_iter()
         .filter(|p| {
-            let p = p.trim_start_matches("own ").trim_start_matches("mut ").trim();
+            let p = p.trim();
             p != "self" && !p.starts_with("self:")
         })
         .filter_map(|p| p.split_once(':').map(|(_, ty)| ty.split(" = ").next().unwrap_or(ty).trim().to_string()))
@@ -2267,7 +2253,7 @@ pub(crate) fn closure_param_decl(ix: &FileIndex, text: &str, at: u32, name: &str
                 return opens.then_some((j, k));
             }
             match ix.tokens[k].kind {
-                Tk::Ident(_) | Tk::Comma | Tk::Keyword("mut" | "own") => k = k.checked_sub(1)?,
+                Tk::Ident(_) | Tk::Comma | Tk::Keyword("mut") => k = k.checked_sub(1)?,
                 _ => return None,
             }
         }

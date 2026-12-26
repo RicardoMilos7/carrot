@@ -106,7 +106,6 @@ def project(root, index, toolchain, package="example-math", features='["fast"]')
     source = f'''[package]
 name = "crates_smoke"
 version = "0.1.0"
-edition = "2027"
 [rust]
 toolchain = "{toolchain}"
 [foreign.crates]
@@ -277,7 +276,7 @@ def rustdoc_parity(carrot, root, index, toolchain, env):
             'use geo.geometry_native_add\nfn main() { println("{}", unsafe { geometry_native_add(20, 22) }) }\n',
             encoding="utf-8")
         dependency = '[rust.crates]\ngeo = {path = "../geometry"}\n' if source == "path" else ""
-        (app / "carrot.toml").write_text('[package]\nname = "docs"\nversion = "0.1.0"\nedition = "2027"\n'
+        (app / "carrot.toml").write_text('[package]\nname = "docs"\nversion = "0.1.0"\n'
                                        f'[rust]\ntoolchain = "{toolchain}"\n' + dependency, encoding="utf-8")
         if source == "path":
             assert run(carrot, app, "run", ".", "--offline", env=env).splitlines()[-1] == "42"
@@ -444,7 +443,7 @@ def smoke(carrot, root, toolchain):
     (untrusted / "src").mkdir(parents=True)
     (untrusted / "src/main.ct").write_text("fn main() {}\n", encoding="utf-8")
     (untrusted / "carrot.toml").write_text(
-        '[package]\nname="untrusted_entry"\nversion="0.1.0"\nedition="2027"\n'
+        '[package]\nname="untrusted_entry"\nversion="0.1.0"\n'
         '[dependencies]\ncrates_smoke={path="../app"}\n', encoding="utf-8")
     marker.unlink()
     run(carrot, untrusted, "build", ".", "--offline", ok=False, diagnostic="not trusted by the entry package", env=env)

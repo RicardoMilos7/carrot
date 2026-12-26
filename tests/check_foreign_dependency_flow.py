@@ -17,7 +17,6 @@ ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = """[package]
 name = "foreign_flow_test"
 version = "0.1.0"
-edition = "2027"
 """
 
 

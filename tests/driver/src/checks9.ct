@@ -63,7 +63,7 @@ fn check_protobuf(_args: &List<String>): i32 {
     let pkg = format("{}/proto_consumer", work.path())
     write_text(
         format("{}/carrot.toml", pkg).as_str(),
-        "[package]\nname = \"proto_consumer\"\nversion = \"0.1.0\"\nedition = \"2027\"\n",
+        "[package]\nname = \"proto_consumer\"\nversion = \"0.1.0\"\n",
     )
     let _ = fs.create_dir_all(format("{}/proto", pkg).as_str())
     let _ = fs.copy_file(

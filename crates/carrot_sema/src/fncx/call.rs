@@ -117,9 +117,6 @@ impl FnCx<'_> {
                 }
                 match self.globals.value(self.module, &id.name) {
                     Some(Global::Func(f)) => {
-                        if let Some(rejected) = self.edition_gate(f, id, args, span) {
-                            return rejected;
-                        }
                         // In a test build the prelude's `assert` is the typed one (`spec/errors.md`, ERR9) when the
                         // enclosing body can propagate `AssertError` with `?` (a `test` block or a `Result` helper).
                         // Plain functions keep the panicking assertion so helpers do not stop checking under `carrot test`.
@@ -919,7 +916,7 @@ impl FnCx<'_> {
     }
 
     /// `assert_eq` and `assert_ne` outside a test: the two values must have the same `Eq` type and are compared
-    /// here, so each is written as a value at every edition (`assert_eq(x, 3)`, as in a test; `spec/stdlib.md`),
+    /// here, so each is written as a value (`assert_eq(x, 3)`, as in a test; `spec/stdlib.md`),
     /// and the message, when there is one (from the third argument on), is formatted and reported by the panic.
     fn assert_compare_msg_call(&mut self, args: &[ast::Arg], span: Span, kind: AssertKind) -> tir::Expr {
         let name = if kind == AssertKind::Ne { "assert_ne" } else { "assert_eq" };
@@ -980,8 +977,7 @@ impl FnCx<'_> {
         }
         // Check the left value first; the right one takes its type, so a literal right side fits a typed left
         // side, exactly as the ordinary `assert_eq` call does.
-        // The comparison reads its values in place and never moves them, so a written borrow (`&x`, `&"ok"`, the
-        // edition 2027 spelling of a call that borrows) compares the value under it, temporaries included.
+        // The comparison reads its values in place and never moves them, so a written borrow (`&x`, `&"ok"`) compares the value under it, temporaries included.
         let l = self.expr(operand(&args[0].expr), None);
         let l = self.auto_deref(l);
         let r = self.expr(operand(&args[1].expr), Some(&l.ty));
@@ -1273,7 +1269,7 @@ impl FnCx<'_> {
     }
 
     /// Checks call arguments against the parameter conventions (CV1-CV3) and reports exclusivity violations
-    /// (EX1). `receiver` is the method receiver and whether it is borrowed exclusively (`mut self`, or the
+    /// (EX1). `receiver` is the method receiver and whether it is borrowed exclusively (`&mut self`, or the
     /// receiver of `String.push_str`).
     pub(super) fn args(
         &mut self,
@@ -1357,55 +1353,14 @@ impl FnCx<'_> {
         for &pi in &order {
             let p = &params[pi];
             let arg = match slots[pi] {
-                Some(ai) if self.explicit_borrows() && !args[ai].synthetic => match pending[ai].take() {
+                Some(ai) => match pending[ai].take() {
                     Some(arg) => arg,
                     None => self.call_arg(name, p, &args[ai], Some(&p.ty)),
                 },
-                Some(ai) => {
-                    let a = &args[ai];
-                    if p.mut_param && !a.mut_marker {
-                        let position = a.expr.span;
-                        self.diags
-                            .error(
-                                Code::MISSING_MUT_MARKER,
-                                position,
-                                format!("this parameter of `{name}` is `mut`; pass the argument as `mut ...`"),
-                            )
-                            .suggest_safe(
-                                Span::new(position.file, position.lo, position.lo),
-                                "add `mut` before this argument",
-                                "mut ",
-                            );
-                    } else if !p.mut_param && a.mut_marker {
-                        let error = self.diags.error(
-                            Code::UNNEEDED_MUT_MARKER,
-                            a.expr.span,
-                            format!("this parameter of `{name}` is not `mut`; the argument takes no `mut` marker"),
-                        );
-                        if let Some(mut_span) = a.mut_span {
-                            // Delete the marker and the whitespace after it, so applying the edit leaves plain
-                            // `name`.
-                            error.suggest_safe(
-                                Span::new(mut_span.file, mut_span.lo, a.expr.span.lo),
-                                "remove the `mut` marker",
-                                "",
-                            );
-                        }
-                    }
-                    match pending[ai].take() {
-                        Some(arg) => arg,
-                        None => self.expr_arg(&a.expr, Some(&p.ty), p.mut_param),
-                    }
-                }
                 // The argument is omitted: insert the value checked at the declaration. A missing parameter
                 // without a default was reported by `arg_slots`.
                 None => p.default.clone().expect("a missing required argument was reported"),
             };
-            if !self.explicit_borrows()
-                && let Some(ai) = slots[pi]
-            {
-                self.deprecated_call_arg(p, &args[ai], &arg);
-            }
             // A parameter that borrows its argument may not borrow a `static mut` (spec/globals.md, GL4).
             // A view of a place as an `any` (AN3) borrows that place, so the checks below look at it.
             let borrowed = match &arg.kind {
@@ -1422,23 +1377,17 @@ impl FnCx<'_> {
             if p.mut_param && !matches!(arg.ty, Ty::Error) {
                 let arg = &borrowed;
                 if !is_place_expr(arg) {
-                    let exclusive = if self.explicit_borrows() { "&mut" } else { "mut" };
                     self.diags.error(
                         Code::MUT_OF_IMMUTABLE,
                         arg.span,
-                        format!("the argument of a `{exclusive}` parameter must be a place"),
+                        "the argument of a `&mut` parameter must be a place",
                     );
                 } else if !self.place_mutable(arg) {
                     let fix = self.mut_binding_fix(arg);
-                    let exclusive = if self.explicit_borrows() {
-                        "borrow this place with `&mut`"
-                    } else {
-                        "pass this place as `mut`"
-                    };
                     let d = self.diags.error(
                         Code::MUT_OF_IMMUTABLE,
                         arg.span,
-                        format!("cannot {exclusive}: it is not mutable"),
+                        "cannot borrow this place with `&mut`: it is not mutable",
                     );
                     Self::attach_mut_fix(fix, d);
                 }
@@ -1601,17 +1550,16 @@ impl FnCx<'_> {
             for j in 0..entries.len() {
                 if i != j && entries[i].2.iter().any(|p| entries[j].1.iter().any(|q| places_overlap(p, q))) {
                     let other = entries[j].0;
-                    let exclusive = if self.explicit_borrows() { "&mut" } else { "mut" };
                     let d = self.diags.error(
                         Code::EXCLUSIVITY,
                         span,
-                        format!("another argument of this call touches the same value as a `{exclusive}` argument"),
+                        "another argument of this call touches the same value as a `&mut` argument",
                     );
                     d.label(span, "conflicts with another argument");
                     d.label(other, "this argument touches the same place");
-                    d.note_without_span(format!(
-                        "spec/memory-rules.md, EX1: a `{exclusive}` argument requires exclusive access for the call"
-                    ));
+                    d.note_without_span(
+                        "spec/memory-rules.md, EX1: a `&mut` argument requires exclusive access for the call",
+                    );
                     d.help(EXCLUSIVITY_HELP);
                     return;
                 }
@@ -1855,7 +1803,7 @@ impl FnCx<'_> {
         }
     }
 
-    /// The name of the place a `mut self` extension over a slice view cannot write through, when the view is over
+    /// The name of the place a `&mut self` extension over a slice view cannot write through, when the view is over
     /// an immutable place. `None` when the receiver is fine, including a receiver that is not a view at all (the
     /// ordinary rules for those are checked separately).
     pub(super) fn slice_receiver_problem(&self, e: &tir::Expr) -> Option<String> {
@@ -1905,9 +1853,6 @@ impl FnCx<'_> {
         }
         // `x.clone()`: the deep copy the compiler derives (CP). It applies to the receiver as written, before
         // any auto-dereference, so cloning a shared reference clones the reference.
-        if name.name == "clone" && args.is_empty() {
-            self.deprecated_clone_of_param(&recv);
-        }
         if name.name == "clone" && args.is_empty() && self.globals.is_clone_in(&recv.ty, &self.bounds) {
             let ty = recv.ty.clone();
             return mk(tir::ExprKind::Method(Method::Clone, vec![recv]), ty, span);
@@ -1993,7 +1938,7 @@ impl FnCx<'_> {
             let track_caller = sig.track_caller;
             let rest_end = if track_caller { sig.params.len() - 1 } else { sig.params.len() };
             let (receiver, rest, ret) = (sig.params[0].clone(), sig.params[1..rest_end].to_vec(), sig.ret.clone());
-            // Only `mut self` borrows the receiver exclusively; `own self` takes it, and read-only `self`
+            // Only `&mut self` borrows the receiver exclusively; `self` takes it, and `&self`
             // only reads it.
             if receiver.by_ref && receiver.exclusive && is_place_expr(&recv) && !self.place_mutable(&recv) {
                 let local = place_root(&recv).map(|root| self.locals[root.0].name.clone());
@@ -2296,20 +2241,12 @@ impl FnCx<'_> {
             .map(|id| self.globals.extensions[id].clone())
             .find(|ext| crate::extensions::extension_applies(self.globals, ext, ty))?;
         let recv = self.expr(&first.expr, Some(ty));
-        // A receiver takes no call-site marker, as a method's does (CV4), so `Type.name(mut recv)` is E0115.
-        if first.mut_marker {
-            let error = self.diags.error(
-                Code::UNNEEDED_MUT_MARKER,
-                first.expr.span,
-                format!("this parameter of `{}` is not `mut`; the argument takes no `mut` marker", name.name),
-            );
-            if let Some(mut_span) = first.mut_span {
-                error.suggest_safe(
-                    Span::new(mut_span.file, mut_span.lo, first.expr.span.lo),
-                    "remove the `mut` marker",
-                    "",
-                );
-            }
+        // The receiver is not borrowed at the call, as a method's is not (CV4), so `Type.name(mut recv)` loses the `mut`.
+        if let Some(mut_span) = first.mut_span.filter(|_| first.mut_marker) {
+            self.diags
+                .error(Code::SYNTAX, mut_span, "an argument is not marked `mut` (`spec/reference-parameters.md`, BP3)")
+                .label(mut_span, "the `mut` marker is not accepted here")
+                .suggest_safe(Span::new(mut_span.file, mut_span.lo, first.expr.span.lo), "delete the `mut` marker", "");
         }
         if recv.ty != Ty::Error && !crate::extensions::extension_applies(self.globals, &ext, &recv.ty) {
             let found = recv.ty.clone();
@@ -2356,7 +2293,7 @@ impl FnCx<'_> {
         let Some(receiver) = sig.params.first().cloned() else {
             return self.args_then_error(args, span);
         };
-        // `mut self` borrows the receiver exclusively, like a method's (`spec/extensions.md`, EX6).
+        // `&mut self` borrows the receiver exclusively, like a method's (`spec/extensions.md`, EX6).
         if receiver.by_ref && receiver.exclusive && is_place_expr(&recv) && !self.place_mutable(&recv) {
             let local = place_root(&recv).map(|root| self.locals[root.0].name.clone());
             let whose = local.unwrap_or_else(|| "this receiver".to_string());
@@ -3177,7 +3114,7 @@ fn string_arg(text: String, span: Span) -> ast::Arg {
 }
 
 /// The placeholder for an argument whose checked expression the caller supplies separately. It keeps the `mut`
-/// marker so the convention diagnostics are the same as for the written argument.
+/// marker so the diagnostics are the same as for the written argument.
 fn checked_arg(original: &ast::Arg, span: Span) -> ast::Arg {
     ast::Arg {
         name: None,

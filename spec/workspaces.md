@@ -1,7 +1,7 @@
 # Workspaces: members, selection, and inherited fields
 
 A workspace is one `carrot.toml` with a `[workspace]` section that lists the packages (its *members*) building together:
-they share one `carrot.lock`, one set of pinned dependency versions, and one place to inherit a version, an edition, or a
+they share one `carrot.lock`, one set of pinned dependency versions, and one place to inherit a version, a license, or a
 dependency from. Stage 3 issues #342 (members, default members, excludes, and selection) and #343 (inheritance of package
 fields). This file is the exact behavior, with a rule ID for each point and the tests that cover it. Until this change a
 workspace meant the build's package graph (`spec/test-runner.md`, `spec/packages.md`); a `[workspace]` section now makes
@@ -130,14 +130,13 @@ sources. Tests: `workspace.rs` (`members_share_the_root_target_and_keep_their_ow
 
 ## Inheritance
 
-**WS15. Package fields (`[workspace.package]`).** A workspace root may set `version`, `edition`, `license`, and `authors`
+**WS15. Package fields (`[workspace.package]`).** A workspace root may set `version`, `license`, and `authors`
 in `[workspace.package]`. A member's `[package]` takes one of them with `key.workspace = true`, or with
-`key = { workspace = true }`. Only these four keys can be inherited; another key with `.workspace` is an error. A key
+`key = { workspace = true }`. Only these keys can be inherited; another key with `.workspace` is an error. A key
 set both with a value and with `workspace = true` is an error that names both lines, and `workspace = false` is an error
 (the value is `true` or absent). Taking a key the workspace does not set is an error that names `[workspace.package]`.
-The inherited value means exactly what the same line in the member would mean; an inherited `edition` is checked like
-any edition. `name` is never inherited. `carrot fix --migrate` moves a package's own `edition`, so it refuses a package
-whose edition is inherited, and says so (exit 1).
+The inherited value means exactly what the same line in the member would mean. `name` is never
+inherited.
 Tests: `package.rs` (`package_fields_are_inherited`, `conflicting_and_missing_inheritance_is_rejected`), `carrot_test_driver check_workspace` (the inherited version in the golden lockfile and the failure messages).
 
 **WS16. Dependencies (`[workspace.dependencies]`).** A workspace root declares dependencies with the forms of
@@ -154,7 +153,7 @@ Tests: `package.rs` (`dependencies_are_inherited_from_the_root`), `carrot_test_d
 **WS17. A member.** A member is a package: its directory has a `carrot.toml` with a `[package]` section, and no
 `[workspace]` section (WS11). A member's directory is inside the root, so its path has no `..` and is not absolute
 (WS3). A member is an ordinary package in every other respect: its `src/`, its `[lint]`, its `[build] allow`, its
-`[rust]`, and its `edition` apply to it alone, and `--features` and `--no-default-features` apply to every selected
+and its `[rust]` apply to it alone, and `--features` and `--no-default-features` apply to every selected
 member (`spec/packages.md`, PKG28). Members may depend on one another, by path or by inheritance, as on any
 other package; a name identifies one package in the graph (PKG1). Tests: `workspace.rs` (`members_must_be_packages`),
 `carrot_test_driver check_workspace`.
@@ -170,7 +169,5 @@ belongs to (`spec/lsp.md`). Tests: `crates/carrot_lsp` (the folder discovery), `
 - Multi-line arrays in a manifest are not supported (every value is on one line, as before), so a long `members` list
   is one line.
 - A glob matches one path component at a time (`libs/*`), not `**`.
-- `carrot fix --migrate` cannot move an inherited edition (WS15); the edition is set on the root, and the migration of the
-  workspace is not implemented.
 - `carrot doc` still writes each member's site to that member's own `target/doc` (WS12), not to the shared target
   directory.

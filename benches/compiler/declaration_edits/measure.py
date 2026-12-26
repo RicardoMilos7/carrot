@@ -35,7 +35,7 @@ def main():
             pkg = base / "app"
             (pkg / "src").mkdir(parents=True)
             (base / "home").mkdir()
-            (pkg / "carrot.toml").write_text('[package]\nname = "declaration_edits"\nedition = "2027"\n')
+            (pkg / "carrot.toml").write_text('[package]\nname = "declaration_edits"\n')
             jobs.append((exe, pkg, dict(os.environ, CARROT_HOME=str(base / "home"))))
         for n in range(args.samples + 2):
             for i in ((0, 1) if n % 2 == 0 else (1, 0)):

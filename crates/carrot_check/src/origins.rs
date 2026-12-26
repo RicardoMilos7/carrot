@@ -405,7 +405,7 @@ impl<'a> Analyzer<'a> {
         }
     }
 
-    /// The parameter position when `e` is `*p` for an edition 2027 `&T` or `&mut T` parameter `p`.
+    /// The parameter position when `e` is `*p` for a `&T` or `&mut T` parameter `p`.
     fn ref_param_referent(&self, e: &tir::Expr) -> Option<usize> {
         let tir::ExprKind::DerefRef(inner) = &e.kind else { return None };
         let tir::ExprKind::Local(id) = &inner.kind else { return None };
@@ -434,7 +434,7 @@ impl<'a> Analyzer<'a> {
             None => {
                 let local = &self.f.locals[id.0];
                 let param = matches!(local.kind, LocalKind::BorrowedParam | LocalKind::OwnParam);
-                // An edition 2027 `&T` parameter holds the address of the caller's place, not a view the caller
+                // A `&T` parameter holds the address of the caller's place, not a view the caller
                 // holds, so what it points at is the parameter's own storage (BP14).
                 let value = if local.ref_param {
                     Origin::param_storage(self.param_index(id))

@@ -138,7 +138,6 @@ in Carrot; `num_cpus` is its upstream package.
 [package]
 name = "rust_cpu_demo"
 version = "0.1.0"
-edition = "2027"
 
 [rust]
 toolchain = "1.100.0"

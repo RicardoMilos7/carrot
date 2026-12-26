@@ -37,8 +37,6 @@ fn main() {
     let (interface_hash, implementation_hash) = carrot_ctlib::package_hashes(&modules);
     let library = carrot_ctlib::LibraryData {
         name: "std".to_string(),
-        // `std/carrot.toml` says the same: the library is written in the forms of edition 2027 (#1270).
-        edition: "2027".to_string(),
         root_module: None,
         key: format!("std {}", std::env::var("CARGO_PKG_VERSION").expect("cargo sets it")),
         interface_hash,

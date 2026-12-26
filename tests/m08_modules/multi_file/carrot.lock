@@ -6,7 +6,7 @@ version = 1
 name = "geometry"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:4e148399f65e6c9d6b95d5eac8f3e648c901a6547d79c27472ddd3f1b5dcb302"
+checksum = "sha256:28822709fabcbb850eec4875031886c9b80e21bd10c84f48c0b83e3d27822afd"
 dependencies = []
 
 [[package]]

@@ -253,7 +253,7 @@ fn check_fmt(_args: &List<String>): i32 {
             // #1566: verify the generator still finds and indexes the header after sorting imports.
             write_text(
                 format("{}/cards/carrot.toml", work_path).as_str(),
-                "[package]\nname = \"cards\"\nversion = \"0.1.0\"\nedition = \"2027\"\n",
+                "[package]\nname = \"cards\"\nversion = \"0.1.0\"\n",
             )
             write_text(format("{}/cards/src/cards.ct", work_path).as_str(), read_text(target.as_str()).as_str())
             let docs = fmt_run(

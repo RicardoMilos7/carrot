@@ -1896,7 +1896,6 @@ mod tests {
         let packages = [carrot_sema::Package {
             name: "cranelift_test".into(),
             is_root: true,
-            edition: Default::default(),
             deps: Vec::new(),
             root_module: Some(0),
             official: Vec::new(),

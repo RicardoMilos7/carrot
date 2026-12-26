@@ -164,7 +164,7 @@ fn annotation_compiles_and_runs_against_unmodified_carrot_functions() {
     let package = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/json");
     let package = package.canonicalize().unwrap().to_string_lossy().replace('\\', "/");
     fs::write(dir.0.join("carrot.toml"), format!(
-        "[package]\nname = \"interop_fixture\"\nversion = \"0.1.0\"\nedition = \"2027\"\n[dependencies]\njson = {{ path = {package:?} }}\n[[bin]]\nname = \"interop-fixture\"\npath = \"src/interop_python/main.ct\"\n"
+        "[package]\nname = \"interop_fixture\"\nversion = \"0.1.0\"\n[dependencies]\njson = {{ path = {package:?} }}\n[[bin]]\nname = \"interop-fixture\"\npath = \"src/interop_python/main.ct\"\n"
     )).unwrap();
     passes(dir.generate("python", "api", "src/interop_python"));
     let exe = dir.0.join(format!("runner{}", std::env::consts::EXE_SUFFIX));

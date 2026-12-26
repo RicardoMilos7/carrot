@@ -59,7 +59,7 @@ pub(crate) fn check_default_signatures<'t, F>(
             let d = diags.error(
                 Code::INVALID_DEFAULT,
                 default.span,
-                "a `mut` parameter cannot have a default value: the callee writes to the caller's place, and a default has no place (spec/arguments.md, AG1)",
+                "a `&mut` parameter cannot have a default value: the callee writes to the caller's place, and a default has no place (spec/arguments.md, AG1)",
             );
             d.label(p.span, "declared `mut` here");
             ps.default = Some(placeholder);
@@ -451,20 +451,13 @@ impl FnCx<'_> {
         let mut params = Vec::new();
         let mut sig_params = sig.params.iter();
         for p in &f.params {
-            let (name, mutable, name_span) = match &p.kind {
-                ast::ParamKind::Named { name, .. } => {
-                    (name.name.as_str(), p.convention == ast::Convention::Mut, name.span)
-                }
-                ast::ParamKind::SelfParam if sig.has_self && params.is_empty() => {
-                    // `&mut self` before edition 2027 is reported, and read as `mut self` so the body is still checked.
-                    let exclusive = p.convention == ast::Convention::Mut
-                        || (p.convention == ast::Convention::RefMut && self.edition() < crate::Edition::E2027);
-                    ("self", exclusive, p.span)
-                }
+            let (name, name_span) = match &p.kind {
+                ast::ParamKind::Named { name, .. } => (name.name.as_str(), name.span),
+                ast::ParamKind::SelfParam if sig.has_self && params.is_empty() => ("self", p.span),
                 ast::ParamKind::SelfParam => continue,
             };
             let Some(ps) = sig_params.next() else { break };
-            // An edition 2027 `&T` or `&mut T` parameter is a reference in the body: the caller passes the address of
+            // A `&T` or `&mut T` parameter is a reference in the body: the caller passes the address of
             // its place, as for any `by_ref` parameter, and the local holds it (BP14). A by-value parameter that is
             // read-only because its type is `Copy` is still owned: a view of it cannot be returned (BP7).
             let (ty, ref_param) = match ps.written {
@@ -474,7 +467,7 @@ impl FnCx<'_> {
             };
             let owned = ps.own || ps.written == tir::ParamSurface::Value;
             let kind = if owned { LocalKind::OwnParam } else { LocalKind::BorrowedParam };
-            let id = self.declare(name, ty, mutable, kind, name_span);
+            let id = self.declare(name, ty, false, kind, name_span);
             // The body of `fn once<F: FnOnce()>(f: F) { f() }` consumes f, even when F was
             // instantiated with an FnMut. Looking only at the stronger concrete kind would instead
             // demand a mutable binding and leave the capture record alive.
@@ -509,9 +502,6 @@ impl FnCx<'_> {
             self.locals[id.0].by_ref = ps.by_ref && !ref_param;
             self.locals[id.0].ref_param = ref_param;
             self.param_locals.push(id);
-            if ps.written == tir::ParamSurface::Legacy {
-                self.legacy_forms.push((id, ps.call_form));
-            }
             if name == "self" {
                 self.self_local = Some(id);
             }

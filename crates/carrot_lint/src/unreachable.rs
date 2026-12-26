@@ -1,6 +1,6 @@
 //! `unreachable_code` (`spec/lint.md`, LN18): a statement that follows one that never completes. A statement never
 //! completes when it is a `return`, `break`, or `continue`, a call that does not return (`panic`, `unreachable`,
-//! `todo`, `unimplemented`, `process.exit`, or a function declared `: !`), a `loop` with no `break`, or a block, `if`,
+//! `todo`, `process.exit`, or a function declared `: !`), a `loop` with no `break`, or a block, `if`,
 //! or `match` whose every path does one of those.
 
 use crate::walk::{Visit, for_each_fn, walk_block, walk_expr};
@@ -8,7 +8,7 @@ use crate::{Ctx, Finding, Lint};
 use carrot_syntax::ast::*;
 use std::collections::HashSet;
 
-const NEVER_RETURNS: [&str; 5] = ["panic", "unreachable", "todo", "unimplemented", "exit"];
+const NEVER_RETURNS: [&str; 4] = ["panic", "unreachable", "todo", "exit"];
 
 pub fn check(cx: &Ctx, out: &mut Vec<Finding>) {
     // Functions of the package declared to return `!`, by name.

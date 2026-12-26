@@ -33,7 +33,6 @@ my_app/
 [package]
 name = "my_app"
 version = "0.1.0"
-edition = "2027"            # the default; `carrot new` writes it
 
 [dependencies]
 geo = { path = "../geo" }

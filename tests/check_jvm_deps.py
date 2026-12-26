@@ -275,7 +275,6 @@ def check(options, directory):
 [package]
 name = "maven_fixture"
 version = "0.1.0"
-edition = "2027"
 
 [foreign.maven]
 sample = { package = "sample:example", version = "1.0", repository = "FIXTURE_MIRROR_URL", classes = ["sample.Api", "sample.Bean", "sample.Color", "sample.Counter", "sample.Entry", "sample.FixtureKt", "sample.NullableEntry", "sample.Profile", "sample.Tools"], beans = ["sample.Bean"], objects = ["sample.Counter"], jdk = "21" }

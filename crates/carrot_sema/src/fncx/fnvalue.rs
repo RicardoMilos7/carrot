@@ -28,7 +28,7 @@ impl Ctor {
     }
 }
 
-/// The type a function value gives a parameter: the reference an edition 2027 parameter was written as (BP10), and the
+/// The type a function value gives a parameter: the reference a parameter was written as (BP10), and the
 /// parameter's type otherwise.
 pub(super) fn value_param_ty(p: &tir::ParamSig) -> Ty {
     match p.written {
@@ -106,14 +106,9 @@ impl FnCx<'_> {
             params: sig.params.iter().map(value_param_ty).collect(),
             ret: Box::new(sig.ret.clone()),
         };
-        // A parameter the callee borrows exclusively (`mut x`, `mut self`) needs a mutable argument local.
-        let mutable: Vec<bool> = sig
-            .params
-            .iter()
-            .map(|p| matches!(p.written, tir::ParamSurface::Legacy) && (p.mut_param || (p.by_ref && p.exclusive)))
-            .collect();
+        let mutable = vec![false; sig.params.len()];
         let ret = sig.ret.clone();
-        // An edition 2027 parameter written `&T` or `&mut T` is a reference in the function value's type (BP10); the
+        // A parameter written `&T` or `&mut T` is a reference in the function value's type (BP10); the
         // callee takes the place it points to.
         let written: Vec<tir::ParamSurface> = sig.params.iter().map(|p| p.written).collect();
         self.value_closure(fn_sig, &mutable, span, |args| {
@@ -377,7 +372,7 @@ impl FnCx<'_> {
 
     /// `recv.name` read without a call, where `recv` is a local and `name` is one of its methods: the closure
     /// `|args| recv.name(args)`, typed by the method's declared parameters (CL11). The closure borrows the receiver
-    /// the way any closure does (CL2): an `own self` method moves it, and so does an owned closure type expected by
+    /// the way any closure does (CL2): a `self` method moves it, and so does an owned closure type expected by
     /// the context. The closure is checked as written, so its captures and its kind come from its body.
     pub(super) fn bound_method_value(
         &mut self,
@@ -421,7 +416,7 @@ impl FnCx<'_> {
                 name: None,
                 mut_marker: false,
                 // A reference value for a `&T` or `&mut T` parameter is a written argument: it is reborrowed (BP14).
-                synthetic: matches!(rest[i].written, tir::ParamSurface::Legacy | tir::ParamSurface::Value),
+                synthetic: matches!(rest[i].written, tir::ParamSurface::Builtin | tir::ParamSurface::Value),
                 mut_span: None,
                 expr: ast::Expr {
                     kind: ast::ExprKind::Name {

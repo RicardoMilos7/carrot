@@ -17,7 +17,7 @@ impl Drop for Fixture {
 
 const SOURCE: &str = "use facade\nfn sum_it(): i32 { unsafe { facade.facade_sum(2, 3) } }\n";
 const RUST: &str = "/// Add two numbers from a path crate.\npub fn sum(a: i32, b: i32) -> i32 { a + b }\n";
-const MANIFEST: &str = "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2027\"\n[rust]\ntoolchain = \"1.100.0\"\n[rust.crates]\nfacade = { path = \"facade\" }\n";
+const MANIFEST: &str = "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[rust]\ntoolchain = \"1.100.0\"\n[rust.crates]\nfacade = { path = \"facade\" }\n";
 
 fn run(root: &Path, release: bool) {
     let mut command = Command::new(env!("CARGO_BIN_EXE_carrot"));
@@ -84,7 +84,7 @@ fn trusted_path_crate_loads_in_live_editor_without_restarting_or_saving() {
     assert!(
         diag.iter().any(|d| d.get("code").as_str() == Some("rust-binding-cache")
             && d.get("message").as_str().unwrap_or("").contains("trusted `carrot build`")
-            && line_char(d.at(&["range", "start"])).0 == 7),
+            && line_char(d.at(&["range", "start"])).0 == 6),
         "{diag:?}"
     );
     let target = root.join("generated/carrot/debug");

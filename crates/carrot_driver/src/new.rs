@@ -254,11 +254,7 @@ fn write_files(dir: &Path, name: &str, kind: Kind, created: &mut Vec<PathBuf>) -
 }
 
 fn manifest(name: &str) -> String {
-    // A new package names the newest edition, so its manifest keeps meaning the same when the default moves.
-    format!(
-        "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"{}\"\n",
-        carrot_query::Edition::LATEST.as_str()
-    )
+    format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n")
 }
 
 fn check_radish_name(name: &str) -> Result<(), String> {
@@ -369,7 +365,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(dir.join("src/main.ct")).unwrap(), MAIN);
         assert_eq!(std::fs::read_to_string(dir.join(".gitignore")).unwrap(), "/target/\n/app\n/app.exe\n");
         let manifest = std::fs::read_to_string(dir.join("carrot.toml")).unwrap();
-        assert_eq!(manifest, "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2027\"\n");
+        assert_eq!(manifest, "[package]\nname = \"app\"\nversion = \"0.1.0\"\n");
     }
 
     #[test]

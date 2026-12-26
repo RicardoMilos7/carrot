@@ -20,7 +20,6 @@ ROOT = Path(__file__).resolve().parents[2]
 MANIFEST = """[package]
 name = "real_rust_errors"
 version = "0.1.0"
-edition = "2027"
 
 [rust]
 toolchain = "1.100.0"

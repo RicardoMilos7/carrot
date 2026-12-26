@@ -81,7 +81,7 @@ fn check_kv(_args: &List<String>): i32 {
     let pkg = format("{}/kv_check", work_path)
     write_text(
         format("{}/carrot.toml", pkg).as_str(),
-        "[package]\nname = \"kv_check\"\nversion = \"0.1.0\"\nedition = \"2027\"\n",
+        "[package]\nname = \"kv_check\"\nversion = \"0.1.0\"\n",
     )
     let program: str = embed("programs/kv_program.txt")
     write_text(format("{}/src/main.ct", pkg).as_str(), program)

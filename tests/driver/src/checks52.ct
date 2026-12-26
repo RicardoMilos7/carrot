@@ -314,8 +314,8 @@ fn check_testing_features(_args: &List<String>): i32 {
     {
         let sub_file = format("{}/subtests_report.ct", work_path)
         let sub_src: str = embed("programs/tf_subtests.txt")
-        // The Python original's fixture uses `(mut t: TestContext)`, which edition 2027 rejects
-        // (BP1, main's reference-parameters change) — the Python check fails there on current main.
+        // The Python original's fixture uses `(mut t: TestContext)`, which the language rejects
+        // (BP12, main's reference-parameters change) — the Python check fails there on current main.
         // The port carries the corrected spelling so the behavior is actually verified.
         write_text(sub_file.as_str(), sub_src.replace("(mut t: TestContext)", "(t: &mut TestContext)").as_str())
         let junit_out = format("{}/subtests.xml", work_path)

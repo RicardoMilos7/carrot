@@ -64,7 +64,7 @@ def check():
         temp = Path(name)
         package = temp/'implicit'
         (package/'src').mkdir(parents=True)
-        (package/'carrot.toml').write_text('[package]\nname = "implicit_simd"\nedition = "2027"\n', encoding='utf-8')
+        (package/'carrot.toml').write_text('[package]\nname = "implicit_simd"\n', encoding='utf-8')
         (package/'src/main.ct').write_text('use simd\nfn main() { assert_eq(simd.i32x4.splat(2).reduce_sum(), 8) }\n', encoding='utf-8')
         carrot('run', package)
         lock_path = package/'carrot.lock'

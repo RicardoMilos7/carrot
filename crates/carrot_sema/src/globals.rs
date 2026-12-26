@@ -249,7 +249,6 @@ pub(crate) struct ExtensionInfo {
 pub(crate) struct PackageInfo {
     pub(crate) name: String,
     pub(crate) is_root: bool,
-    pub(crate) edition: crate::Edition,
     /// The packages this one may import from, by the name it uses for them.
     pub(crate) deps: HashMap<String, usize>,
     /// The module other packages reach as `use <package>` (the package's `src/<name>.ct` or `src/lib.ct`).
@@ -407,7 +406,7 @@ pub(crate) struct Globals {
     /// The files `embed` read, in the order they were first read: inputs of the build (`spec/const-eval.md`, CE12).
     pub(crate) embedded: RefCell<Vec<String>>,
     /// The methods of `Type: From<..>` and `Type: TryFrom<..>` blocks: their one parameter is taken by ownership
-    /// even though the declaration does not write `own`, because a conversion consumes its input.
+    /// even though the source type may be `Copy`, because a conversion consumes its input.
     pub(crate) from_methods: Vec<FuncId>,
     /// Instances asked for while resolving types and checking calls, to be allocated before the next pass.
     pub(crate) requests: RefCell<Vec<Request>>,
@@ -733,11 +732,6 @@ impl Globals {
             }
         }
         reached
-    }
-
-    /// The edition of the package a module belongs to.
-    pub(crate) fn edition_of(&self, module: usize) -> crate::Edition {
-        self.packages[self.package_of(module)].edition
     }
 
     /// The value name `name` as seen from `module`, after imports.

@@ -1,5 +1,4 @@
 [package]
 name = "midi"
 version = "0.1.0"
-edition = "2027"
 description = "Standard MIDI File (SMF 0 and 1) reader, writer, and tempo map"

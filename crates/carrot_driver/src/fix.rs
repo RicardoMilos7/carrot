@@ -88,18 +88,11 @@ fn offered(outcome: &Outcome) -> BTreeMap<FileId, Vec<(FixRecord, Vec<TextEdit>)
 
 /// Runs the front end and the lints, applies the fixes they offer, and repeats until a round changes nothing or
 /// [`MAX_FIX_ROUNDS`] rounds ran. A round whose fixes would raise the number of errors is undone and ends the loop.
-///
-/// With a migration (`--migrate`, FX10) the first round applies the deprecations of the package's own edition, whose
-/// fixes are written in the next edition's syntax (`&self` is not valid before edition 2027). The text they leave is
-/// checked under the next edition, so the manifest names it from then on, and the rounds after the first work on the
-/// errors that edition reports (each with its own fix). The first round is not held to the error count of the old
-/// edition: its fixes belong to the new one.
 pub(crate) fn fix_loop(
     target: &Path,
     options: &CompileOptions,
     levels: &[(String, Level)],
     start: SourceOverrides,
-    migration: Option<&crate::migrate::Plan>,
 ) -> Result<LoopResult, ExitCode> {
     let mut overrides = start;
     let mut originals: HashMap<PathBuf, String> = HashMap::new();
@@ -126,13 +119,8 @@ pub(crate) fn fix_loop(
         if round_applied.is_empty() {
             break;
         }
-        // The text a migration's first round leaves is checked under the edition it migrates to.
-        let first_of_migration = migration.filter(|plan| plan.to != plan.from && !next.contains_key(&plan.manifest));
-        if let Some(plan) = first_of_migration {
-            next.insert(plan.manifest.clone(), crate::migrate::set_edition(&plan.text, plan.to));
-        }
         let candidate = lint_once(target, options, &next, levels)?;
-        if first_of_migration.is_none() && error_count(&candidate) > error_count(&outcome) {
+        if error_count(&candidate) > error_count(&outcome) {
             reverted = true;
             break;
         }
@@ -173,7 +161,6 @@ struct FixArgs {
     target: PathBuf,
     dry_run: bool,
     allow_dirty: bool,
-    migrate: bool,
     diagnostics: DiagnosticOptions,
     const_steps: Option<u64>,
     jobs: Option<usize>,
@@ -184,7 +171,6 @@ fn parse(argv: &[String]) -> Result<FixArgs, String> {
         target: PathBuf::new(),
         dry_run: false,
         allow_dirty: false,
-        migrate: false,
         diagnostics: DiagnosticOptions::default(),
         const_steps: None,
         jobs: None,
@@ -200,7 +186,6 @@ fn parse(argv: &[String]) -> Result<FixArgs, String> {
         match a {
             "--dry-run" => args.dry_run = flag_without_value(a, inline)?,
             "--allow-dirty" => args.allow_dirty = flag_without_value(a, inline)?,
-            "--migrate" => args.migrate = flag_without_value(a, inline)?,
             "-j" | "--jobs" => args.jobs = Some(parse_jobs(&mut it, inline, a)?),
             "--diagnostic-format" => {
                 args.diagnostics.format = parse_format(&option_value(&mut it, inline, a, "a value")?)?;
@@ -330,22 +315,7 @@ pub(crate) fn run(argv: &[String]) -> ExitCode {
         fuzz_target: None,
         verbose: false,
     };
-    let migration = if args.migrate {
-        match crate::migrate::plan(&args.target) {
-            Ok(plan) => Some(plan),
-            Err(crate::migrate::Refusal::Usage(message)) => {
-                eprintln!("error: {message}");
-                return ExitCode::from(2);
-            }
-            Err(crate::migrate::Refusal::Error(message)) => {
-                eprintln!("error: {message}");
-                return ExitCode::from(1);
-            }
-        }
-    } else {
-        None
-    };
-    let result = match fix_loop(&args.target, &options, &[], SourceOverrides::new(), migration.as_ref()) {
+    let result = match fix_loop(&args.target, &options, &[], SourceOverrides::new()) {
         Ok(r) => r,
         Err(code) => return code,
     };
@@ -358,16 +328,6 @@ pub(crate) fn run(argv: &[String]) -> ExitCode {
             *new = formatted;
         }
     }
-    // `--migrate` raises the package's edition after its migration fixes, and the result must check under the new
-    // edition before anything is written (FX10).
-    if let Some(plan) = &migration {
-        match crate::migrate::finish(plan, &args.target, &options, &changes) {
-            Ok(Some(manifest)) => changes.push(manifest),
-            Ok(None) => {}
-            Err(code) => return code,
-        }
-        changes.sort();
-    }
     for (path, old, new) in &changes {
         if args.dry_run {
             print!("{}", carrot_lint::unified_diff(&diff_path(path), old, new));
@@ -376,11 +336,6 @@ pub(crate) fn run(argv: &[String]) -> ExitCode {
     if !args.dry_run {
         for record in &result.applied {
             println!("fixed {}:{}: [{}] {}", record_path(record), record.line, record.code, record.message);
-        }
-        if let Some(plan) = &migration
-            && changes.iter().any(|(p, ..)| p.file_name().is_some_and(|n| n == "carrot.toml"))
-        {
-            println!("migrated the package to edition {}", plan.to.as_str());
         }
     }
     for record in &result.conflicts {

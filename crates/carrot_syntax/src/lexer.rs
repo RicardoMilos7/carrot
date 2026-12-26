@@ -784,7 +784,6 @@ mod tests {
             ("match", Match),
             ("mut", Mut),
             ("orelse", Orelse),
-            ("own", Own),
             ("priv", Priv),
             ("return", Return),
             ("self", SelfValue),

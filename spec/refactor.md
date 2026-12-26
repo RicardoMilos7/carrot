@@ -106,13 +106,11 @@ It refuses when:
 declared after the one they came from, and replaces them with a call.
 
 - **Parameters.** Every local the selection mentions and does not declare, in the order it first mentions it:
-  - a local it moves becomes `own`;
-  - a local it writes, or borrows exclusively, becomes `mut`;
-  - every other one is read, the default convention.
-  The call passes `mut x` for a `mut` parameter and `x` for the rest. In a package at edition 2027
-  (`spec/reference-parameters.md`, BP1-BP3) the same three cases are written `x: T` (moved), `x: &mut T` (written or
-  borrowed exclusively), and `x: &T` (read; `x: T` when `T` is `Copy`, and the type as it is when the local already
-  holds a reference), and the call passes `x`, `&mut x`, and `&x`. Test: `tests/refactor/extract_function_2027`.
+  - a local it moves becomes `x: T`, and the call passes `x`;
+  - a local it writes, or borrows exclusively, becomes `x: &mut T`, and the call passes `&mut x`;
+  - every other one is read: `x: &T`, and the call passes `&x` (`x: T` when `T` is `Copy`, and the type as it is when the
+    local already holds a reference).
+  The forms are those of `spec/reference-parameters.md` (BP1-BP3). Test: `tests/refactor/extract_function_references`.
 - **The value.** When the last selected statement is an expression whose type is not `()` or `!`, the function returns
   it and the call stands in its place.
 - **The body** is re-indented by one level.

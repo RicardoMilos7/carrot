@@ -11,15 +11,15 @@ what made the bounds of AT1 necessary.
 ```
 interface Container {
     type Item
-    fn get(self): Self.Item
-    fn again(self): Self.Item { self.get() }   // a default method may use Self.Item
+    fn get(&self): Self.Item
+    fn again(&self): Self.Item { self.get() }   // a default method may use Self.Item
 }
 
 struct Counter { n: i32 }
 
 Counter: Container {
     type Item = i32
-    fn get(self): Self.Item { self.n }          // an impl method may too
+    fn get(&self): Self.Item { self.n }          // an impl method may too
 }
 
 struct Holder<T> { value: T }

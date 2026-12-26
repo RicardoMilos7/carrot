@@ -69,8 +69,6 @@ pub struct PackageFiles {
     /// The `[rust]` and `[rust.crates]` tables: Rust crates this package binds through generated C-ABI shims
     /// (`spec/rust-interop.md`, RI7).
     pub rust: RustConfig,
-    /// `[package] edition`: the edition the package's source is written against (`spec/fix.md`, FX10).
-    pub edition: carrot_sema::Edition,
 }
 
 /// A package's Rust interop configuration. The manifest parser only reads it; the driver validates it and reports
@@ -109,7 +107,6 @@ impl Workspace {
         {
             deps.push(("std".to_string(), std));
         }
-        let edition = self.packages[library].edition;
         self.entry_package = self.packages.len();
         self.entry_module = 0;
         self.packages.push(PackageFiles {
@@ -130,7 +127,6 @@ impl Workspace {
             lint: Vec::new(),
             lib: Vec::new(),
             rust: RustConfig::default(),
-            edition,
         });
         library
     }
@@ -235,7 +231,6 @@ fn empty_manifest(name: &str) -> Manifest {
         lib: Vec::new(),
         rust: Default::default(),
         foreign: Vec::new(),
-        edition: Default::default(),
         carrot_version: None,
         profiles: Vec::new(),
         include: None,
@@ -576,7 +571,6 @@ fn load_impl(
             lib: Vec::new(),
             rust: Default::default(),
             foreign: Vec::new(),
-            edition: Default::default(),
             carrot_version: None,
             license: None,
             authors: Vec::new(),
@@ -662,8 +656,6 @@ fn std_package() -> PackageFiles {
         lint: Vec::new(),
         lib: Vec::new(),
         rust: Default::default(),
-        // `std/carrot.toml` says the same: the library is written in the forms of edition 2027 (#1270).
-        edition: carrot_sema::Edition::E2027,
     }
 }
 
@@ -1474,7 +1466,6 @@ impl Loader {
                 lint: manifest.lint.clone(),
                 lib: manifest.lib.clone(),
                 rust: manifest.rust.clone(),
-                edition: manifest.edition,
             });
         }
         Ok((packages, foreign))
@@ -1621,8 +1612,6 @@ pub struct Manifest {
     pub rust: RustConfig,
     /// Registry-backed foreign dependencies, in manifest order.
     pub foreign: Vec<foreign::Dependency>,
-    /// `[package] edition`; the default edition when the manifest names none.
-    pub edition: carrot_sema::Edition,
     /// The minimum compiler version and the manifest line that declared it.
     pub carrot_version: Option<(crate::semver::Version, usize)>,
     /// The `[profile...]` entries, in file order (`spec/profiles.md`). The parser records them without checking
@@ -1731,6 +1720,7 @@ pub(crate) enum Slot<T> {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Fields {
     pub(crate) version: Option<Slot<String>>,
+    /// Read only so that `edition.workspace = true` still finds a value: an edition has no meaning (PKG51).
     pub(crate) edition: Option<Slot<String>>,
     pub(crate) carrot_version: Option<Slot<crate::semver::Version>>,
     pub(crate) license: Option<Slot<String>>,
@@ -1790,12 +1780,6 @@ pub fn is_virtual_root(dir: &Path) -> bool {
         Ok(text) => parse_document(&text, &path).is_ok_and(|doc| doc.workspace.is_some() && !doc.package_seen),
         Err(_) => false,
     }
-}
-
-/// Whether the manifest `text` takes its `edition` from the workspace (WS15). `carrot fix --migrate` moves a package's
-/// own edition, so it refuses such a package.
-pub fn edition_is_inherited(text: &str, path: &Path) -> Result<bool, String> {
-    Ok(matches!(parse_document(text, path)?.fields.edition, Some(Slot::Inherit(_))))
 }
 
 /// The `[profile...]` entries of the manifest at `path`, without reading it as a package: a workspace root may
@@ -2076,15 +2060,20 @@ fn relative_between(from: &Path, to: &Path) -> String {
     if parts.is_empty() { ".".to_string() } else { parts.join("/") }
 }
 
-/// The error for an edition this compiler does not know.
-fn unknown_edition(text: &str) -> String {
-    let known: Vec<&str> = carrot_sema::Edition::ALL.iter().map(|e| e.as_str()).collect();
-    let list = match known.split_last() {
-        Some((last, rest)) if rest.len() == 1 => format!("{} and {last}", rest[0]),
-        Some((last, rest)) if !rest.is_empty() => format!("{}, and {last}", rest.join(", ")),
-        _ => known.join(""),
-    };
-    format!("unknown edition `{text}` (this compiler knows {list})")
+/// Checks an `edition` value (PKG51). There is one language, so `"2027"`, whose rules it has, is accepted and does
+/// nothing: packages published with it keep loading. Any other value is an error.
+fn check_edition(text: &str) -> Result<(), String> {
+    match text {
+        "2027" => Ok(()),
+        "2024" | "2026" => Err(format!(
+            "edition `{text}` was removed: Carrot has one language and no editions. To move the package to it, run \
+             `carrot fix --migrate` with Carrot 0.12, the last release that has it, once per edition, then update the \
+             compiler and delete this line"
+        )),
+        _ => Err(format!(
+            "unknown edition `{text}`: editions were removed, and Carrot has one language; delete this line"
+        )),
+    }
 }
 
 /// Reads a manifest line by line: the workspace sections and the inherited `[package]` values, with their lines. Every
@@ -2254,10 +2243,8 @@ fn set_package_field_in(
         "license" => put(&mut fields.license, key, text_slot(value, inherits, line, at)?, at)?,
         "edition" => {
             let slot = text_slot(value, inherits, line, at)?;
-            if let Slot::Set(text, _) = &slot
-                && carrot_sema::Edition::parse(text).is_none()
-            {
-                return Err(format!("{at}: {}", unknown_edition(text)));
+            if let Slot::Set(text, _) = &slot {
+                check_edition(text).map_err(|e| format!("{at}: {e}"))?;
             }
             put(&mut fields.edition, key, slot, at)?;
         }
@@ -2277,14 +2264,14 @@ fn set_package_field_in(
         }
         _ if inherits => {
             return Err(format!(
-                "{at}: `{key}` cannot be inherited from the workspace: only version, edition, license, and authors can be"
+                "{at}: `{key}` cannot be inherited from the workspace: only version, license, and authors can be"
             ));
         }
         _ if workspace => {
             return Err(format!(
-                "{at}: `{key}` in `[workspace.package]`{}: only version, edition, license, and authors are inherited \
+                "{at}: `{key}` in `[workspace.package]`{}: only version, license, and authors are inherited \
                  from the workspace",
-                suggestion_text(key, &["version", "edition", "license", "authors"])
+                suggestion_text(key, &["version", "license", "authors"])
             ));
         }
         _ if !PACKAGE_KEYS.contains(&key) => {
@@ -2394,11 +2381,7 @@ pub fn parse_manifest_text(text: &str, path: &Path) -> Result<Manifest, String> 
     let version = inherited_value(&doc.fields.version, "version", path, root, |f| &f.version)?;
     let license = inherited_value(&doc.fields.license, "license", path, root, |f| &f.license)?;
     let authors = inherited_value(&doc.fields.authors, "authors", path, root, |f| &f.authors)?.unwrap_or_default();
-    let edition = match inherited_value(&doc.fields.edition, "edition", path, root, |f| &f.edition)? {
-        Some(text) => carrot_sema::Edition::parse(&text)
-            .ok_or_else(|| format!("{}: {}", path.display(), unknown_edition(&text)))?,
-        None => carrot_sema::Edition::default(),
-    };
+    inherited_value(&doc.fields.edition, "edition", path, root, |f| &f.edition)?;
     let mut section = String::new();
     let mut deps: Vec<Dependency> = Vec::new();
     let mut dev_deps: Vec<Dependency> = Vec::new();
@@ -2947,7 +2930,6 @@ pub fn parse_manifest_text(text: &str, path: &Path) -> Result<Manifest, String> 
         lib,
         rust,
         foreign,
-        edition,
         carrot_version: match doc.fields.carrot_version {
             Some(Slot::Set(version, line)) => Some((version, line)),
             _ => None,
@@ -3877,6 +3859,20 @@ license = "local/WGPU.txt"
         let m = manifest("[package]\nname = \"app\"\nversion = \"0.1.0\"\n").unwrap();
         assert_eq!(m.name, "app");
         assert!(m.deps.is_empty());
+    }
+
+    #[test]
+    fn editions_are_removed() {
+        let read = |line: &str| manifest(&format!("[package]\nname = \"p\"\n{line}")).map(|_| ());
+        assert_eq!(read(""), Ok(()));
+        assert_eq!(read("edition = \"2027\"\n"), Ok(()));
+        for old in ["2024", "2026"] {
+            let error = read(&format!("edition = \"{old}\"\n")).unwrap_err();
+            assert!(error.contains(&format!("carrot.toml:3: edition `{old}` was removed")), "{error}");
+            assert!(error.contains("carrot fix --migrate"), "{error}");
+        }
+        let error = read("edition = \"2030\"\n").unwrap_err();
+        assert!(error.contains("carrot.toml:3: unknown edition `2030`: editions were removed"), "{error}");
     }
 
     #[test]

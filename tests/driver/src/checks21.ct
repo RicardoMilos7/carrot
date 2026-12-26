@@ -764,7 +764,7 @@ fn check_filelock(_args: &List<String>): i32 {
     let pkg = format("{}/filelock_check", work_path)
     write_text(
         format("{}/carrot.toml", pkg).as_str(),
-        "[package]\nname = \"filelock_check\"\nversion = \"0.1.0\"\nedition = \"2027\"\n",
+        "[package]\nname = \"filelock_check\"\nversion = \"0.1.0\"\n",
     )
     let program: str = embed("programs/filelock_program.txt")
     write_text(format("{}/src/main.ct", pkg).as_str(), program)

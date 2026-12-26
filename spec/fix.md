@@ -1,4 +1,4 @@
-# Fixes, `carrot fix`, and editions
+# Fixes and `carrot fix`
 
 This is the behavior of the one edit model the compiler, the linter, the language server, and `carrot fix` share, and of
 the command that applies it. The tests are `tests/driver` (the `suggest:` and `fixed-error:` directives),
@@ -71,40 +71,21 @@ nothing to protect a review with and the check passes.
 With `--dry-run`, `carrot fix` prints the unified diff of every change, writes nothing, and exits 0 (or 1 when an error
 remains).
 
-## FX10 — `carrot fix --migrate`
+## FX10 — `--migrate` was removed
 
-`--migrate` needs a package directory, because an edition is recorded in its `carrot.toml`; a one-file target is refused
-with status 2. The command applies the package's fixes (FX3), then:
+Retired with editions (FX11). Carrot 0.12 is the last release whose `carrot fix` has `--migrate`.
 
-1. If the package is already at the newest edition, it says so and changes nothing but what the fixes changed.
-2. Otherwise it writes the manifest with the next edition (FX11) and checks the fixed package under that edition. On
-   any error the migration is refused, the errors are printed, and no file is written: a migration is one reviewable
-   change.
+## FX11 — There are no editions
 
-## FX11 — Editions
+Carrot has one language (issue #2114). A manifest needs no `edition`, and `carrot new` writes none. The rules are those
+of the former edition 2027, so `edition = "2027"` is accepted and does nothing. Any other value is an error at its line
+of the manifest that says editions were removed (`packages.md`, PKG51). For `"2024"` and `"2026"` it also says how to
+move the package: run `carrot fix --migrate` with Carrot 0.12 once per edition (2024 to 2026, then 2026 to 2027), then
+update the compiler.
 
-`[package] edition` in `carrot.toml` names the language edition. The compiler knows `2024`, `2026`, and `2027` (the newest,
-and the default for a manifest without the line and for a one-file target; issue #1273). `carrot new` writes the
-newest edition into the manifest it creates. An unknown edition is an error naming the
-known ones.
-
-An edition is how a language change reaches code one release later:
-
-1. A form that edition *N+1* removes is deprecated in edition *N*: a warning (`E0301`) with a machine-applicable
-   suggestion that writes the replacement.
-2. In edition *N+1* the form is an error (`E0002`) with the same suggestion.
-3. `carrot fix --migrate` applies the suggestions and moves the package to the edition that makes them errors.
-
-The deprecation one edition earlier is required. The policy, and what the release notes say about it, is in
-`docs/releasing.md`.
-
-The first form on this path is `unimplemented`: deprecated from edition 2024 with `panic("not implemented")` as its
-replacement, removed in edition 2026. The second is the parameter conventions: edition 2026 deprecates `own`, `mut`
-parameters and receivers, the `mut` argument marker, and the bare parameter and receiver whose meaning changes, and
-edition 2027 removes them (`spec/reference-parameters.md`, BP12 and BP13). Because 2027's syntax (`&self`) is not valid
-in 2026, `carrot fix --migrate` checks each round, and the migrated package, under the next edition rather than the
-current one; a plain `carrot fix` of a 2026 package keeps checking under 2026, so a round with a fix that 2026 does not
-accept is reverted (FX6) and those fixes wait for `--migrate`.
+A breaking change comes with a compiler release and is listed in its notes; `docs/releasing.md` has the policy. A form
+that was removed is an ordinary error, with a machine-applicable suggestion when one edit writes the new form (FX13), so
+`carrot fix` applies it. Tests: `carrot_test_driver check_fix`.
 
 ## FX12 — Conformance test directives
 
@@ -133,8 +114,9 @@ The checker offers a suggestion only when it is the one edit that can be meant:
 | `E0003` | A written clone of a shared reference yields the reference, but its concrete owned `Clone` referent is expected | `(*value).clone()` | maybe-incorrect |
 | `E0005` | A write to an immutable `let` or `for` binding | `mut ` before the binding's name | machine |
 | `E0100` | A moved value is used again; the type is `Clone` and not `Copy` | `.clone()` at the move | maybe-incorrect |
-| `E0113` | A `mut` parameter is passed without the marker | remove the marker, or take the binding `mut` | machine |
-| `E0115` | A `mut` marker on an argument whose parameter takes a shared borrow | remove the marker | machine |
-| `E0301` | A deprecated form (FX11) | the replacement | machine |
+| `E0001` | A `mut` before a parameter, a receiver, or an argument | `&mut` in its place, or nothing where the parameter takes the value | machine |
+| `E0001` | `own` before a parameter's name or `self` | delete it | machine |
+| `E0003` | An argument is not written as its parameter takes it (`reference-parameters.md`, BP3) | the `&` or `&mut` it is missing, or its removal | machine |
+| `E0113` | `&mut` of an immutable binding | `mut ` before the binding's name | machine |
 
 The linter's suggestions use the same model and the same table's mechanics (`spec/lint.md`).

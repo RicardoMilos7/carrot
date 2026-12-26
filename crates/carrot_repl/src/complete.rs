@@ -28,7 +28,6 @@ const KEYWORDS: &[&str] = &[
     "match",
     "mut",
     "orelse",
-    "own",
     "priv",
     "return",
     "self",

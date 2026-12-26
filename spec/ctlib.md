@@ -33,7 +33,7 @@ ignores a section it does not know; changing a record's layout changes the versi
 
 | Section | Contents |
 | --- | --- |
-| `META` | the package name, edition, root module, cache key, interface hash, implementation hash |
+| `META` | the package name, root module, cache key, interface hash, implementation hash |
 | `STRX`, `STRS` | the interned strings: each string once, named everywhere else by its index |
 | `MODS` | per module: its dotted path, its file name, and the range of its source in `SRCS` |
 | `SYMS` | per declared name: the name, its module, and its kind (item, module, private item), sorted by name |
@@ -169,7 +169,7 @@ A library therefore depends on every package before it in the chain, not only on
 `std` and `json` after `std` and `csv` are two libraries. The official packages a release comes with are one chain of
 all of them, whichever a program uses (CL17).
 
-The key of a library is a SHA-256 of the key before it in the chain and its own content: its name, edition,
+The key of a library is a SHA-256 of the key before it in the chain and its own content: its name,
 dependencies, and each module's path, file, and text. The first key covers the format of the state, the compiler's
 identity (CL17), and the target. Enabled features are covered by the modules, which include the generated ones.
 
@@ -290,7 +290,7 @@ official packages a program uses. The compiler looks there before the cache.
 The bundle is one chain (CL13): `std`, then every official package. Only its last library keeps the checked state
 (CL12), which is cumulative; the others keep their package and what it was built from, so the release does not carry
 one state per package. Each library's archive is made too (CL14). Beside them, `official-<key>.bundle`, named by the
-first key of the chain, lists the libraries in order: each package's name, key, content, edition, root module,
+first key of the chain, lists the libraries in order: each package's name, key, content, root module,
 dependencies, and native libraries. `CARROT_MAKE_BUNDLE=1` makes it: the release script builds a program that uses
 every official package with it, in each of the three ways (`docs/releasing.md`).
 

@@ -25,7 +25,6 @@ PUBLISHED_SHA256 = "0ad204ebedffb11f2583744c2cfc9492aea03fb2cc7b7963f5ed03711461
 MANIFEST = '''[package]
 name = "tnoodle_demo"
 version = "0.1.0"
-edition = "2027"
 
 [rust]
 toolchain = "1.100.0"

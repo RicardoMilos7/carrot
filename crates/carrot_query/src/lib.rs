@@ -37,7 +37,7 @@ pub use api::{
     SyntaxTree, Trivia, TriviaKind, Typed, function_ownership,
 };
 pub use carrot_sema::library;
-pub use carrot_sema::{Edition, EntryMode, ITERATOR_ADAPTER_FNS, ITERATOR_ITEM_FNS, ITERATOR_NUMBER_FNS};
+pub use carrot_sema::{EntryMode, ITERATOR_ADAPTER_FNS, ITERATOR_ITEM_FNS, ITERATOR_NUMBER_FNS};
 pub use db::{Analysis, Budget, CancelHandle, Cancelled, Db, Layer, Libraries, Options, Parsed, env_jobs};
 pub use navigate::{CallSite, FunctionInfo, LocalInfo, MatchCases, ModuleInfo, Occurrence, PackageInfo, TestInfo};
 pub use stats::{Counters, PhaseTimings, RevisionStats};

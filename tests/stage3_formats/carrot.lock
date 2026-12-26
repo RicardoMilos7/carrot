@@ -6,7 +6,7 @@ version = 1
 name = "bincode"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:4e48e504a23f86526c1ab838bc33b998f60c6d4b0de8b1a442c9258fe305e2fd"
+checksum = "sha256:8fa669d0288c37ea8fd8855ca0f5ca1ef67c531b6ba98aca86be896a103fcb77"
 dependencies = []
 
 [[package]]
@@ -20,84 +20,84 @@ dependencies = []
 name = "csv"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:148d1d72f9d361fd3f4141de9a31b19ee54e1f1daac1f7fbe9979fdcc45e69e9"
+checksum = "sha256:9dea2aea884a171b214538f3f0f245a75397003132eb47740b0ebbfdd5c14193"
 dependencies = []
 
 [[package]]
 name = "dotenv"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:1b6a40691d6b457e2e5be0e0d9709ab3b14970833fafadc83bb9e4e76c186fc4"
+checksum = "sha256:95b79efc87aa7818ab8915d903e83798de7c665dff97eeedf2bbf29a5c6932f8"
 dependencies = []
 
 [[package]]
 name = "html"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:226823169aa29f97372ea190267dc6d40222c0b3989030b46c84e55a952f7ccb"
+checksum = "sha256:b2855c8e19a469bf1812a11b63134c3cf046e29f912031f7989a9faf20ea2dca"
 dependencies = []
 
 [[package]]
 name = "ini"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:5062b3bd405538bcbe4588f2e1bb3b29adf78afd9adfd4f6372e7af7acc41b89"
+checksum = "sha256:2db83158853075207ccb4d2f5674901b3a2ab0b90cd796bddb290b03fa372fca"
 dependencies = []
 
 [[package]]
 name = "json"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:df5c736f1fbbc80a9a90df276f99547a46bfca99d2aee393421651352abde388"
+checksum = "sha256:d0c028d854e04a92bb6c2b96d925864918ebcc1f24a6c6e38d975a990a33ef10"
 dependencies = []
 
 [[package]]
 name = "linux"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:fcbc3e138a0f60ada078f2476a2a339cbba8b887217a8c15bc843bf55ca7a44a"
+checksum = "sha256:50164eabce26d9ea8feb64ba4b907e3906112a77c01fe044cd7a4d73fc1b3561"
 dependencies = []
 
 [[package]]
 name = "macos"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:aa6baea991b3ee5ae243ba1761ccc0e2053b8e75096cc39a7bd1555f20b6cf04"
+checksum = "sha256:6e3d640c045f508be11b56c9c8c45edb1277d2e22ae02431db297cd2d5a1599c"
 dependencies = []
 
 [[package]]
 name = "markdown"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:3b0c83b848d58057440f50ba38298055f82b34796a0ff44fdbb9b816dbe6e6ab"
+checksum = "sha256:f8a3a9759d60709b6268a15c38766aa0195165076492eeefbb5a7ff23b094ac8"
 dependencies = ["html"]
 
 [[package]]
 name = "mime"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:8036bfc277fe9b72834adebdb59ec691ad179ba147ec8b2bb2de03c4649cb419"
+checksum = "sha256:a29b585fd2fde029958aeeb56fbad25c8657dcf063eb507f26cb1ee923df0930"
 dependencies = ["tempfile"]
 
 [[package]]
 name = "msgpack"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:d0571454c013018769352d6359efcf75cf02ca691283b970bda9933c187cba8a"
+checksum = "sha256:32441a0aa8f3eb67e4f4f22da950e460632726a019d8313122868952e92ae6fe"
 dependencies = []
 
 [[package]]
 name = "protobuf"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:8a1da96c4c7dd14cfae1867a971dd2a41b6db8b1235ceb8e7699f8927e79090d"
+checksum = "sha256:d52c0322a05f3a4d456b0f8b3047102c810aa21193e713b74d1502ced7b8ebca"
 dependencies = ["json"]
 
 [[package]]
 name = "semver"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:883433133733db21393f25c4534e4fd0fcf667c0eb791c9238690b7467aeefab"
+checksum = "sha256:f6e09648c33727f03a2716e14081f9f0e5fb5ee85ac7c6a939aa0b25b442519b"
 dependencies = []
 
 [[package]]
@@ -109,40 +109,40 @@ dependencies = ["bincode", "cbor", "csv", "dotenv", "html", "ini", "json", "mark
 name = "tempfile"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:1b9502e007bdcdc3d34db6978d4e493ac647cf9175a75f09b8c1fc302b0b82a8"
+checksum = "sha256:2b2213f723a942920845c3c012af14b82d3d577c0a176798ec5d21a1f0574dbc"
 dependencies = ["linux", "macos", "windows"]
 
 [[package]]
 name = "toml"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:521999c065f45cd491afb6fb84c63b220ea3d1234b98c9e5a4b9b7955479db95"
+checksum = "sha256:63a39554e8058fb6973c5a466f812fc99d9631268811982ab597d4322b827538"
 dependencies = []
 
 [[package]]
 name = "url"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:caf9524102930d21d4294b33adc58b3fc9c1f092d1f2d87e369be26cd400d388"
+checksum = "sha256:c541fced9486686fcdf83c8e5736cc49dce4b65c355f2a9666e03dd72d1d1b85"
 dependencies = ["json"]
 
 [[package]]
 name = "windows"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:247ab354b9ea65123b21aa65df26a8caee9a49862e4e53283b66005a5006d94f"
+checksum = "sha256:b64bf2c9f45543108be3ed902c25bc41700c59f818f05e67da5fdde2f08f0745"
 dependencies = []
 
 [[package]]
 name = "xml"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:e4686f24371918ddf85f2d833cc7fd0cffb54603feff0a5eff34c5605c6a66a0"
+checksum = "sha256:1a2057cd5c8dd10aafc70c9c269f0a71b4709764fc9e929a7bd3b9ddfeaaeb72"
 dependencies = []
 
 [[package]]
 name = "yaml"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:cdc43b97032df8fa11841fdad7b90c326b9f2d4e969c87feae1a79491b204530"
+checksum = "sha256:21f10564ddb2a3acf4f47e8b25b3496e01dd5bec54288e050aaf2a22c9decc06"
 dependencies = []

@@ -1,7 +1,6 @@
 [package]
 name = "kotlin_example_core"
 version = "0.1.0"
-edition = "2027"
 
 [lib]
 kind = "shared"

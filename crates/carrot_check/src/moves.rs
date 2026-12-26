@@ -163,7 +163,7 @@ struct Checker<'a> {
     /// Every ownership fact of the body, in source order (`spec/check.md`, CK10).
     events: Vec<tir::OwnershipEvent>,
     /// The destination a move in progress flows into, for the `move a -> b` annotation. It is set around the
-    /// initializer of a `let`, the value of an assignment, and an `own` argument, and cleared inside the
+    /// initializer of a `let`, the value of an assignment, and an owned argument, and cleared inside the
     /// subexpressions that build a new aggregate.
     move_dest: Option<String>,
 }
@@ -971,7 +971,7 @@ impl<'a> Checker<'a> {
             K::AnyIs { value, .. } => self.expr(value, Mode::Use),
             K::AnyDowncast { value, .. } => self.expr(value, Mode::Move),
             K::AnyUpcast { value, .. } => self.expr(value, Mode::Move),
-            // A dynamic call borrows the box (it can never take `own self`); its arguments follow the interface
+            // A dynamic call borrows the box (it can never take `self`); its arguments follow the interface
             // method's conventions.
             K::AnyCall { recv, params, args, eval_order, .. } => {
                 let place = self.place_of(recv);

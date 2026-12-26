@@ -1,0 +1,12 @@
+//@ run
+//> 5
+
+// BP12: a function may be called `own`, and so may its parameter.
+
+fn own(own: i32): i32 {
+    own + 1
+}
+
+fn main() {
+    println("{own(4)}")
+}

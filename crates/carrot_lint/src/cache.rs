@@ -23,12 +23,9 @@ use std::path::Path;
 /// The header of every cache file; a different layout or a damaged file is no cache.
 const MAGIC: &[u8; 8] = b"ctlint02";
 
-/// Names the file and the options whose answers it holds beyond the digest in its header.
+/// Names the file the findings are kept in.
 pub struct Cache<'a> {
     pub path: &'a Path,
-    /// What the linter was asked for beyond the module texts and levels (`spec/lint.md`, LN54), such as the
-    /// package's edition.
-    pub context: &'a str,
 }
 
 #[derive(Clone, Default)]
@@ -63,7 +60,7 @@ pub(crate) fn run_cached(input: &Input, cache: Option<&Cache>, custom: Vec<Named
         crate::collect_findings(input, None, &mut findings);
         return crate::finish_findings(input, findings, custom);
     };
-    let digest = header_digest(input, cache.context);
+    let digest = header_digest(input);
     let raw = std::fs::read(cache.path).ok();
     let decoded = raw.as_deref().and_then(|bytes| decode(bytes, &digest));
     let had_valid_old = decoded.is_some();
@@ -182,12 +179,11 @@ fn text_hash(text: &str) -> [u8; 32] {
     hasher.finish()
 }
 
-fn header_digest(input: &Input, context: &str) -> [u8; 32] {
+fn header_digest(input: &Input) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(b"carrot-lint-cache-v2\0");
     hasher.update(carrot_sema::library::compiler_identity().as_bytes());
     hasher.update(b"\0");
-    hasher.update(context.as_bytes());
     hasher.update(b"\0");
     for lint in Lint::ALL {
         hasher.update(&[input.config.level(*lint) as u8]);

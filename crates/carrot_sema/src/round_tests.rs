@@ -89,7 +89,6 @@ fn packages(f: &Files) -> Vec<Package<'_>> {
         Package {
             name: "std".to_string(),
             is_root: false,
-            edition: Default::default(),
             deps: Vec::new(),
             root_module: None,
             official: Vec::new(),
@@ -101,7 +100,6 @@ fn packages(f: &Files) -> Vec<Package<'_>> {
         Package {
             name: "app".to_string(),
             is_root: true,
-            edition: Default::default(),
             deps: vec![("std".to_string(), 0)],
             root_module: None,
             official: Vec::new(),
@@ -484,7 +482,6 @@ fn a_library_is_checked_on_top_of_the_one_before_it() {
         Package {
             name: "mid".to_string(),
             is_root: false,
-            edition: Default::default(),
             deps: vec![("std".to_string(), 0)],
             root_module: Some(0),
             official: Vec::new(),

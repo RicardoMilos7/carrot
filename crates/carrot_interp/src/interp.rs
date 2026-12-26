@@ -1211,7 +1211,7 @@ impl<'p, 'c> Interp<'p, 'c> {
     /// The slot of a receiver passed by address, whose place is `recv`.
     fn recv_slot(&mut self, local: &Local, recv: Place, span: Span) -> R<Slot> {
         Ok(if local.ref_param {
-            // An edition 2027 `&self` or `&mut self` holds a reference to the receiver's place (BP14).
+            // A `&self` or `&mut self` holds a reference to the receiver's place (BP14).
             if matches!(local.ty, Ty::Ref { mutable: true, .. }) {
                 Slot::Val(Value::Ref(recv))
             } else {
@@ -1226,7 +1226,7 @@ impl<'p, 'c> Interp<'p, 'c> {
     /// temporary passed by address is recorded in `borrowed_temps`: it belongs to the caller's statement.
     fn arg_slot(&mut self, local: &Local, id: usize, arg: &'p Expr, borrowed_temps: &mut Vec<usize>) -> R<Slot> {
         Ok(if local.ref_param {
-            // An edition 2027 `&T` or `&mut T` parameter holds a reference to the argument's place (BP14).
+            // A `&T` or `&mut T` parameter holds a reference to the argument's place (BP14).
             if matches!(local.ty, Ty::Ref { mutable: true, .. }) {
                 Slot::Val(Value::Ref(self.eval_place(arg)?))
             } else {
@@ -1569,7 +1569,7 @@ impl<'p, 'c> Interp<'p, 'c> {
             && !self.frames.is_empty()
             && let Ty::Ref { inner, .. } = &func.locals[this].ty
         {
-            // An edition 2027 `drop(&mut self)` takes a reference: the value waits in a temporary of the current
+            // `drop(&mut self)` takes a reference: the value waits in a temporary of the current
             // frame while the body runs through the reference, then leaves it for the field drops.
             let place = self.temp(v, inner);
             let Root::Temp(temp) = place.root else { unreachable!("a temporary") };

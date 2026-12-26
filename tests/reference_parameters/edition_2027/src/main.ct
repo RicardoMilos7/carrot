@@ -1,0 +1,12 @@
+//@ run
+//> 3
+
+// PKG51: a manifest that still names edition 2027 keeps loading, and the line does nothing.
+
+fn read(list: &List<i32>): usize {
+    list.len()
+}
+
+fn main() {
+    println("{read(&[1, 2, 3].to_list())}")
+}

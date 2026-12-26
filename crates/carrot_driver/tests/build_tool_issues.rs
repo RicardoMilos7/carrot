@@ -740,7 +740,7 @@ fn issue_2102_a_bench_target_baseline_survives_the_next_run() {
     let dir = temp_dir("bench-baseline");
     let home = temp_dir("bench-baseline-home");
     let package = |root: &Path, name: &str| {
-        write_file(&root.join("carrot.toml"), &format!("[package]\nname = \"{name}\"\nedition = \"2027\"\n"));
+        write_file(&root.join("carrot.toml"), &format!("[package]\nname = \"{name}\"\n"));
         write_file(&root.join("src/lib.ct"), "fn one(): i32 {\n    1\n}\n");
         for target in ["a", "b"] {
             write_file(

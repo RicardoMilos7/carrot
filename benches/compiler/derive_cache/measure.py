@@ -29,7 +29,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="carrot-derive-") as temp:
         root = Path(temp)
         (root / "src").mkdir()
-        (root / "carrot.toml").write_text('[package]\nname="derive_bench"\nversion="0.1.0"\nedition="2027"\n', encoding="utf-8")
+        (root / "carrot.toml").write_text('[package]\nname="derive_bench"\nversion="0.1.0"\n', encoding="utf-8")
         for i in range(args.samples + 2):
             (root / "src/main.ct").write_text(src + ("fn added() {}\n" if i % 2 else ""), encoding="utf-8")
             for k in range(len(compilers)):

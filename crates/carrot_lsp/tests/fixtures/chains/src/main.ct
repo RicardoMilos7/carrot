@@ -11,7 +11,7 @@ Point {
         Point { x, y }
     }
 
-    fn norm(self): i32 {
+    fn norm(&self): i32 {
         self.x * self.x + self.y * self.y
     }
 }
@@ -31,15 +31,15 @@ Opt {
         Opt { name: name.to_string() }
     }
 
-    fn short(own self, _c: char): Opt {
+    fn short(self, _c: char): Opt {
         self
     }
 
-    fn count(own self): Opt {
+    fn count(self): Opt {
         self
     }
 
-    fn help(own self, _text: str): Opt {
+    fn help(self, _text: str): Opt {
         self
     }
 }
@@ -53,16 +53,16 @@ Builder {
         Builder { name: name.to_string() }
     }
 
-    fn about(own self, _text: str): Builder {
+    fn about(self, _text: str): Builder {
         self
     }
 
-    fn configure(own self, _id: str, edit: Fn(Opt): Opt): Builder {
+    fn configure(self, _id: str, edit: Fn(Opt): Opt): Builder {
         let _ = edit(Opt.flag("x"))
         self
     }
 
-    fn version(own self, _v: str): Builder {
+    fn version(self, _v: str): Builder {
         self
     }
 }

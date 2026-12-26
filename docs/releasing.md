@@ -18,13 +18,8 @@ Carrot uses [SemVer](https://semver.org/) for the compiler: `MAJOR.MINOR.PATCH`.
 - A prerelease is a SemVer prerelease such as `0.1.0-nightly.20261118`. It sorts before the stable version and is
   never reported as the latest stable release.
 
-**Language editions are versioned separately from the compiler.** An edition is named by year (`2027` is the current
-one) and defines the meaning of the language; the compiler version defines the implementation. A compiler release
-supports one or more editions and has a default. A package pins its edition with `[package] edition` in
-`carrot.toml` (`carrot new` always writes it), so upgrading the compiler does not change what a pinned package means.
-A manifest without the line, and a one-file target, follow the compiler's default, which moved from 2024 to 2027
-with the reference parameters (issue #1273): such code is migrated by naming its old edition and running
-`carrot fix --migrate`.
+**The language has no version of its own.** There is one Carrot, and a compiler release is what defines it: a package
+names no language edition (issue #2114), and a one-file program and a package follow the same rules.
 
 The channel is reported on the second line of `carrot --version` (`channel: dev|nightly|stable`). `CARROT_VERSION`
 overrides the version printed (nightly builds use it), and `CARROT_COMMIT` overrides the commit, so a binary built
@@ -47,23 +42,6 @@ outside a git checkout still reports where it came from.
 - `install.sh` and `install.ps1` default to the stable channel and accept `CARROT_CHANNEL=nightly` with an explicit
   `CARROT_VERSION` (a nightly is never the "latest release").
 
-## Editions and migration
-
-`[package] edition` in `carrot.toml` names the language edition new code is written in; a manifest without the line,
-and a one-file target, is the 2027 edition (the default, since issue #1273; before it, 2024). The compiler knows
-2024, 2026, and 2027.
-
-A breaking change to the language does not reach every package at once:
-
-1. In the edition before the change, the old form is deprecated: a warning with a machine-applicable fix that writes
-   the new form.
-2. `carrot fix --migrate` applies those fixes and moves the manifest to the next edition, after checking the package
-   under it; a migration that would not compile writes nothing.
-3. In the new edition the old form is an error, with the same fix.
-
-So every deprecation ships at least one release before the edition that removes it, and the release notes say which
-edition removes it. `spec/fix.md` (FX10, FX11) is the exact behavior.
-
 ## Breaking changes and packages
 
 A change is **breaking** when it changes the meaning or validity of a program, the observable behavior of the
@@ -75,10 +53,25 @@ runtime, or the documented driver contract:
 
 Diagnostic wording, the order of equal diagnostics, and optimization details are not covered.
 
-Before 1.0 every release may break; the `MINOR` bump is the signal. A breaking release lists the affected forms in
-its changelog entry. Packages depend on each other by path today (`[dependencies] name = { path = ... }`), so there
+A breaking change reaches every package with the compiler release that makes it; there is no edition to stay on. The
+rules for one are:
+
+1. It comes only with a release whose version says so: a `MINOR` bump before 1.0, a `MAJOR` bump from 1.0.
+2. The release notes list it: the form that was removed or changed, what to write instead, and the diagnostic an old
+   program gets.
+3. The old form is an error with a machine-applicable suggestion whenever one edit writes the new form, so `carrot fix`
+   applies it (`spec/fix.md`, FX11, FX13). When no single edit does, the notes say how to move by hand.
+4. The official packages, the examples, and the guides are moved in the same release.
+
+A package that cannot move yet keeps the older compiler: `carrot-toolchain.toml` pins one (`spec/toolchain.md`).
+
+**Coming from edition 2024 or 2026.** Editions were removed after 0.12. Run `carrot fix --migrate` with Carrot 0.12 once
+per edition (2024 to 2026, then 2026 to 2027), update the compiler, and delete the `edition` line. A manifest that
+names `"2027"` keeps loading.
+
+ Packages depend on each other by path today (`[dependencies] name = { path = ... }`), so there
 is no version resolution to reconcile; when the stage 3 registry adds versions, a package will record the compiler
-range and the edition it was written against, and the resolver will enforce them. Until then, a package's
+range it was written against, and the resolver will enforce it. Until then, a package's
 `carrot.toml` names no compiler version and the release notes are the compatibility statement.
 
 ## Artifacts
@@ -231,7 +224,9 @@ item; there is no Homebrew tap, `winget` package, or distro package yet.
 
 ## Release notes
 
-Release notes are generated automatically by GitHub (`gh release create --generate-notes`) from the pull requests merged since the previous release tag.
+Release notes are generated automatically by GitHub (`gh release create --generate-notes`) from the pull requests merged
+since the previous release tag. A release with a breaking change adds the list that "Breaking changes and packages" asks
+for above the generated notes.
 
 ## Cutting a release
 

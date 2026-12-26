@@ -143,7 +143,7 @@ codec_struct!(InterfaceFn { decl, has_body });
 codec_struct!(ImplBlock { is_unsafe, ty, interface, where_clause, assoc, methods, span });
 codec_struct!(ConstDecl { is_priv, kind, name, ty, value, span });
 codec_enum!(ConstKind { 0 => Const, 1 => Static, 2 => StaticMut });
-codec_enum!(Convention { 0 => Read, 1 => Mut, 2 => Own, 3 => Ref, 4 => RefMut });
+codec_enum!(Convention { 0 => Value, 1 => Mut, 2 => Ref, 3 => RefMut });
 codec_struct!(FnDecl {
     is_priv,
     is_unsafe,

@@ -1,0 +1,4 @@
+//@ carrot-test passed=57 failed=0
+
+// Reference parameters (spec/reference-parameters.md, BP1-BP14) as `test` items: owned parameters, borrowed parameters,
+// call sites, receivers, returned references, generic code, and closures. `tests/README.md` ("Unit packages") describes the layout.

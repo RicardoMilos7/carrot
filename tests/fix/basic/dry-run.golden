@@ -15,10 +15,10 @@
  }
 --- a/pkg/src/util.ct
 +++ b/pkg/src/util.ct
-@@ -7,5 +7,5 @@
- }
- 
- fn later(): i32 {
--    unimplemented()
-+    panic("not implemented")
+@@ -1,5 +1,5 @@
+ fn triple(n: i32): i32 {
+-    let product = n
++    let mut product = n
+     product = product * 3
+     product
  }

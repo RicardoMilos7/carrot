@@ -8,7 +8,7 @@ program, then copies its public names into every module (the prelude). A project
 | Module | Contents |
 | --- | --- |
 | `anyerror.ct` | the `Error` marker interface and the dynamic `AnyError` with its `TraceFrame`s, and the helpers the compiler calls to build one (`spec/errors.md`) |
-| `assert.ct` | `assert`, `assert_eq`, `assert_ne`, `assert_snapshot`, the `debug_assert` forms, the test-mode `test_assert` forms with `AssertError`, `unreachable`, `todo`, and `unimplemented` |
+| `assert.ct` | `assert`, `assert_eq`, `assert_ne`, `assert_snapshot`, the `debug_assert` forms, the test-mode `test_assert` forms with `AssertError`, `unreachable`, and `todo` |
 | `option.ct` | the `Option<T>` and `Result<T, E>` enums, their methods, and their `FromIterator` implementations |
 | `list.ct` | `List<T>`, `ListIntoIter`, `IterMut`, and the list's convenience methods |
 | `map.ct` | `Map<K, V>`, its iterators `MapIntoIter`, `MapEntries`, and `MapEntriesMut`, and its views and construction |

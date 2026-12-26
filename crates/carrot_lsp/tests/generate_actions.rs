@@ -12,7 +12,7 @@ fn open(body: &str) -> (Client, String, String) {
     open_in("arms", body)
 }
 
-/// [`open`] in the package `name` of the fixtures (`edition2027` is a package at edition 2027).
+/// [`open`] in the package `name` of the fixtures.
 fn open_in(name: &str, body: &str) -> (Client, String, String) {
     let root = fixture(name);
     let mut client = Client::new(&[&root]);
@@ -160,20 +160,20 @@ fn a_function_called_from_a_method_goes_after_the_whole_impl_block() {
     assert!(fixed.contains("    }\n}\n\nfn measure(arg1: i32): i32 {\n    todo()\n}\n"), "{fixed}");
 }
 
-/// At edition 2027 an argument borrowed with `&` or `&mut` asks for a reference parameter, and a value for a value
+/// An argument borrowed with `&` or `&mut` asks for a reference parameter, and a value for a value
 /// parameter (`spec/reference-parameters.md`, BP1-BP3).
 #[test]
-fn a_function_created_at_edition_2027_takes_the_references_its_call_passes() {
+fn a_function_created_takes_the_references_its_call_passes() {
     let body = format!("{RECT}fn go(r: Rect) {{\n    let mut total = 0\n    record(&mut total, &r, 2)\n}}\n");
-    let fixed = fixed_in("edition2027", &body, "E0002", "create function `record`");
+    let fixed = fixed_in("empty_main", &body, "E0002", "create function `record`");
     assert!(fixed.contains("fn record(total: &mut i32, r: &Rect, arg3: i32) {\n    todo()\n}\n"), "{fixed}");
 }
 
-/// A method created at edition 2027 reads its receiver with `&self`.
+/// A created method reads its receiver with `&self`.
 #[test]
-fn a_method_created_at_edition_2027_reads_its_receiver_with_a_reference() {
+fn a_created_method_reads_its_receiver_with_a_reference() {
     let body = format!("{RECT}fn go(r: Rect) {{\n    r.grow(2)\n}}\n");
-    let fixed = fixed_in("edition2027", &body, "E0002", "create method `grow` on `Rect`");
+    let fixed = fixed_in("empty_main", &body, "E0002", "create method `grow` on `Rect`");
     assert!(fixed.contains("Rect {\n    fn grow(&self, arg1: i32) {\n        todo()\n    }\n}\n"), "{fixed}");
 }
 

@@ -1,0 +1,11 @@
+// `own` is an ordinary name (spec/reference-parameters.md, BP12).
+use own
+
+struct Card {
+    own: i32,
+}
+
+fn own(own: i32, card: &Card): i32 {
+    let own = own + 1
+    own + card.own + own.answer()
+}

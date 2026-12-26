@@ -2,7 +2,7 @@
 //!
 //! A value is owned: moving it moves the Rust value, and a clone is a deep copy. A read-only view (`str`, a slice,
 //! `&T`) is a copy of what it views; the memory checks guarantee that the viewed storage does not change while the
-//! view is alive, so a copy reads the same bytes. A `&mut T` and a `mut` parameter are [`Place`]s instead, because
+//! view is alive, so a copy reads the same bytes. A `&mut T` and a `&mut` parameter are [`Place`]s instead, because
 //! writes through them must reach the original storage.
 
 use std::rc::Rc;

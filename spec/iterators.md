@@ -11,13 +11,13 @@ protocol preserves. The declarations are `std/src/iter.ct`; `spec/stdlib.md` lis
 
 ```
 interface Iterator<T> {
-    fn next(mut self): Option<T>
+    fn next(&mut self): Option<T>
     ...
 }
 
 interface Iterable<T> {
     type Iter: Iterator<T>
-    fn iter(self): Self.Iter
+    fn iter(&self): Self.Iter
 }
 ```
 
@@ -86,7 +86,7 @@ one of their methods. Like every view they are second-class (SC2), and the sourc
 use of the iterator or of a view it yielded. The slice's own `last` and `to_list` win over the `Iterator` defaults
 of the same name (EX3): an `Iterator` method a receiver's own table also provides is the receiver's method.
 
-**IT6 `next`.** `it.next()` requires a mutable place (E0113), like any `mut self` receiver, and returns
+**IT6 `next`.** `it.next()` requires a mutable place (E0113), like any `&mut self` receiver, and returns
 `Option<T>`. On a type parameter the call goes through the `Iterator` bound; on a user type it is the `next` method
 of its impl; on a built-in iterator it is the compiler's own implementation. Calling `next` directly on an
 `Iterable` that is not itself an iterator is E0002; call `.iter()` first. On a type parameter with an `Iterable<T>`
@@ -94,7 +94,7 @@ bound, `c.iter()` gives `<C as Iterable<T>>.Iter`, and `next` on it goes through
 bound (IT4).
 
 **IT7 `iter` and `into_iter`.** `iter()` borrows the collection (`self`), so the collection stays usable and the
-items that are not `Copy` are yielded as shared views of it. `into_iter()` takes the collection (`own self`), so
+items that are not `Copy` are yielded as shared views of it. `into_iter()` takes the collection (`self`), so
 using the collection afterwards is E0100, and the items are yielded by value. `List` and `Map` declare both as
 methods (`Map.iter` is built into the compiler); `Map.into_iter()` yields owned `(K, V)` pairs and moves each entry out as it goes. For a user type, the
 program writes both methods itself; `for` only requires `iter`, which `Iterable` declares.
@@ -137,37 +137,37 @@ asks for it.
 
 | Method | Result | Notes |
 | --- | --- | --- |
-| `map<U, F: FnMut(T): U>(own self, own f: F)` | `MapIter<Self, T, U, F>` | applies `f` to every item |
-| `filter<F: FnMut(&T): bool>(own self, own f: F)` | `FilterIter<Self, T, F>` | keeps the items `f` accepts; `f` sees a view so the item can still be returned |
-| `take(own self, count: usize)` | `TakeIter<Self, T>` | at most `count` items |
-| `skip(own self, count: usize)` | `SkipIter<Self, T>` | drops the first `count` items |
-| `fold<A, F: FnMut(A, T): A>(mut self, own init: A, own f: F)` | `A` | left to right |
-| `count(mut self)` | `usize` | consumes the iterator |
-| `any<F: FnMut(T): bool>(mut self, own f: F)` | `bool` | stops at the first accepted item; a keyword name in a method declaration (`grammar.md`, issue #933) lets `std` declare it as `any` (see below) |
-| `all<F: FnMut(T): bool>(mut self, own f: F)` | `bool` | stops at the first rejected item |
-| `find<F: FnMut(&T): bool>(mut self, own f: F)` | `Option<T>` | stops at the first accepted item |
-| `enumerate(own self)` | `EnumerateIter<Self, T>` | `(index, item)` pairs, counting from 0 |
-| `zip<U, J: Iterator<U>>(own self, own other: J)` | `ZipIter<Self, T, J, U>` | `(item, other item)` pairs; ends when either source ends |
-| `chain<J: Iterator<T>>(own self, own other: J)` | `ChainIter<Self, J, T>` | every item of `self`, then every item of `other`; both yield the same type |
-| `flat_map<U, J: Iterator<U>, F: FnMut(T): J>(own self, own f: F)` | `FlatMapIter<Self, T, J, U, F>` | the items of the iterator `f` returns for each item, one iterator at a time |
-| `take_while<F: FnMut(&T): bool>(own self, own f: F)` | `TakeWhileIter<Self, T, F>` | items up to, not including, the first one `f` rejects |
-| `skip_while<F: FnMut(&T): bool>(own self, own f: F)` | `SkipWhileIter<Self, T, F>` | drops items while `f` accepts them, then yields the rest |
-| `map_while<U, F: FnMut(T): Option<U>>(own self, own f: F)` | `MapWhileIter<Self, T, U, F>` | applies `f`, stops at the first `Option.None` |
-| `step_by(own self, step: usize)` | `StepByIter<Self, T>` | every `step`th item, starting with the first; `step` 0 panics |
-| `inspect<F: FnMut(&T)>(own self, own f: F)` | `InspectIter<Self, T, F>` | calls `f` on a view of each item and passes it on |
-| `peekable(own self)` | `PeekIter<Self, T>` | adds `peek(mut self): Option<&T>`, a view of the next item that is not taken |
-| `last(mut self)` | `Option<T>` | the last item |
-| `nth(mut self, n: usize)` | `Option<T>` | the item `n` places on, counting from 0; consumes the ones before |
-| `position<F: FnMut(T): bool>(mut self, own f: F)` | `Option<usize>` | index of the first accepted item |
-| `for_each<F: FnMut(T)>(mut self, own f: F)` | `()` | calls `f` on every item |
-| `reduce<F: FnMut(T, T): T>(mut self, own f: F)` | `Option<T>` | folds with the first item as the start; `Option.None` when empty |
-| `partition<F: FnMut(&T): bool>(mut self, own f: F)` | `(List<T>, List<T>)` | accepted items, then rejected items, in order |
-| `min_by` / `max_by` `<F: FnMut(&T, &T): Ordering>(mut self, own f: F)` | `Option<T>` | least (first of equals) / greatest (last of equals) under the comparator |
-| `min_by_key` / `max_by_key` `<K: Ord, F: FnMut(&T): K>(mut self, own f: F)` | `Option<T>` | the same, ordered by a key |
-| `try_fold<A, E, F: FnMut(A, T): Result<A, E>>(mut self, own init: A, own f: F)` | `Result<A, E>` | folds until `f` returns an `Result.Err`, which ends the fold and is returned; the rest of the items are not visited |
-| `try_for_each<E, F: FnMut(T): Result<(), E>>(mut self, own f: F)` | `Result<(), E>` | calls `f` on every item until it returns an `Result.Err` |
-| `to_list(mut self)` | `List<T>` | collects the remaining items; a list of borrowed items retains their source loans |
-| `collect<C: FromIterator<T>>(own self)` | `C` | builds any collection that implements `FromIterator<T>`; the expected type names `C` (IT17) |
+| `map<U, F: FnMut(T): U>(self, f: F)` | `MapIter<Self, T, U, F>` | applies `f` to every item |
+| `filter<F: FnMut(&T): bool>(self, f: F)` | `FilterIter<Self, T, F>` | keeps the items `f` accepts; `f` sees a view so the item can still be returned |
+| `take(self, count: usize)` | `TakeIter<Self, T>` | at most `count` items |
+| `skip(self, count: usize)` | `SkipIter<Self, T>` | drops the first `count` items |
+| `fold<A, F: FnMut(A, T): A>(&mut self, init: A, f: F)` | `A` | left to right |
+| `count(&mut self)` | `usize` | consumes the iterator |
+| `any<F: FnMut(T): bool>(&mut self, f: F)` | `bool` | stops at the first accepted item; a keyword name in a method declaration (`grammar.md`, issue #933) lets `std` declare it as `any` (see below) |
+| `all<F: FnMut(T): bool>(&mut self, f: F)` | `bool` | stops at the first rejected item |
+| `find<F: FnMut(&T): bool>(&mut self, f: F)` | `Option<T>` | stops at the first accepted item |
+| `enumerate(self)` | `EnumerateIter<Self, T>` | `(index, item)` pairs, counting from 0 |
+| `zip<U, J: Iterator<U>>(self, other: J)` | `ZipIter<Self, T, J, U>` | `(item, other item)` pairs; ends when either source ends |
+| `chain<J: Iterator<T>>(self, other: J)` | `ChainIter<Self, J, T>` | every item of `self`, then every item of `other`; both yield the same type |
+| `flat_map<U, J: Iterator<U>, F: FnMut(T): J>(self, f: F)` | `FlatMapIter<Self, T, J, U, F>` | the items of the iterator `f` returns for each item, one iterator at a time |
+| `take_while<F: FnMut(&T): bool>(self, f: F)` | `TakeWhileIter<Self, T, F>` | items up to, not including, the first one `f` rejects |
+| `skip_while<F: FnMut(&T): bool>(self, f: F)` | `SkipWhileIter<Self, T, F>` | drops items while `f` accepts them, then yields the rest |
+| `map_while<U, F: FnMut(T): Option<U>>(self, f: F)` | `MapWhileIter<Self, T, U, F>` | applies `f`, stops at the first `Option.None` |
+| `step_by(self, step: usize)` | `StepByIter<Self, T>` | every `step`th item, starting with the first; `step` 0 panics |
+| `inspect<F: FnMut(&T)>(self, f: F)` | `InspectIter<Self, T, F>` | calls `f` on a view of each item and passes it on |
+| `peekable(self)` | `PeekIter<Self, T>` | adds `peek(&mut self): Option<&T>`, a view of the next item that is not taken |
+| `last(&mut self)` | `Option<T>` | the last item |
+| `nth(&mut self, n: usize)` | `Option<T>` | the item `n` places on, counting from 0; consumes the ones before |
+| `position<F: FnMut(T): bool>(&mut self, f: F)` | `Option<usize>` | index of the first accepted item |
+| `for_each<F: FnMut(T)>(&mut self, f: F)` | `()` | calls `f` on every item |
+| `reduce<F: FnMut(T, T): T>(&mut self, f: F)` | `Option<T>` | folds with the first item as the start; `Option.None` when empty |
+| `partition<F: FnMut(&T): bool>(&mut self, f: F)` | `(List<T>, List<T>)` | accepted items, then rejected items, in order |
+| `min_by` / `max_by` `<F: FnMut(&T, &T): Ordering>(&mut self, f: F)` | `Option<T>` | least (first of equals) / greatest (last of equals) under the comparator |
+| `min_by_key` / `max_by_key` `<K: Ord, F: FnMut(&T): K>(&mut self, f: F)` | `Option<T>` | the same, ordered by a key |
+| `try_fold<A, E, F: FnMut(A, T): Result<A, E>>(&mut self, init: A, f: F)` | `Result<A, E>` | folds until `f` returns an `Result.Err`, which ends the fold and is returned; the rest of the items are not visited |
+| `try_for_each<E, F: FnMut(T): Result<(), E>>(&mut self, f: F)` | `Result<(), E>` | calls `f` on every item until it returns an `Result.Err` |
+| `to_list(&mut self)` | `List<T>` | collects the remaining items; a list of borrowed items retains their source loans |
+| `collect<C: FromIterator<T>>(self)` | `C` | builds any collection that implements `FromIterator<T>`; the expected type names `C` (IT17) |
 
 The lazy adapters and consumers of IT9, IT13, and the item-bound consumers below apply directly to any `Iterable` as
 well as to any `Iterator` (IT10): there is one lazy meaning per name, and `to_list()` or `collect()` builds an eager
@@ -177,7 +177,7 @@ collection when wanted.
 the interface's own item type or on the source itself (the items are iterators, the items are views, the source is
 `Clone`, the source is double-ended), which a default method of `Iterator<T>` cannot state. The compiler resolves
 `it.flatten()`, `it.cloned()`, `it.copied()`, `it.cycle()`, and `it.rev()` on any iterator, built in or user-defined, to
-private generic functions in `std` that take the iterator as `own it: I`:
+private generic functions in `std` that take the iterator as `it: I`:
 
 | Method | Result | Needs |
 | --- | --- | --- |
@@ -202,7 +202,7 @@ bounds.
 
 ```
 interface DoubleEndedIterator<T> {
-    fn next_back(mut self): Option<T>
+    fn next_back(&mut self): Option<T>
 }
 ```
 
@@ -221,7 +221,7 @@ range, an array, a list, or a string can use `.rev()` directly (IT10), or `.iter
 
 **Several sources in one result (RT3a).** `zip` and `chain` return a chain over two views, so the return origin of a
 function is a set of parameters, not one (`memory-rules.md`, RT3a): the result of a call derives from the storage of
-each argument in the set, and both stay borrowed while the result is live. A result that is a view itself (`&T`, `str`, `[T]`, or an `Option` of one) may also have an inferred origin set (RT3). An adapter that takes `own` iterators
+each argument in the set, and both stay borrowed while the result is live. A result that is a view itself (`&T`, `str`, `[T]`, or an `Option` of one) may also have an inferred origin set (RT3). An adapter that takes iterators by value
 as arguments is not rejected by the exclusivity rule when its receiver is a chain computed in the same call, so
 `xs.iter().zip(xs.iter().skip(1))` is allowed: both are shared views of the same list.
 
@@ -235,7 +235,7 @@ adapter after it. An owning iterator is not `Clone`, so `into_iter().cycle()` is
 `where` names only the method's own parameters, E9000). They are therefore generic functions in `std`
 (`iter_min`, `iter_max`, `iter_eq`, `iter_cmp`) that the compiler calls for an iterator receiver, handing them the
 item type as `T`; they are not interface methods, so a user type cannot override them, and on a type parameter bounded by
-`Iterator<T>` they work too (`fn smallest<I: Iterator<i32>>(own it: I) { it.min() }`).
+`Iterator<T>` they work too (`fn smallest<I: Iterator<i32>>(it: I) { it.min() }`).
 
 | Method | Result | Notes |
 | --- | --- | --- |
@@ -372,8 +372,8 @@ over a temporary cannot outlive that temporary (E0123). Returning a chain derive
 **IT15 Mutable iteration (issue #709).** A loop can write every element of a collection in place. Decisions:
 
 - *Spelling.* Both forms exist and mean the same thing: `xs.iter_mut()` returns an iterator, and `for pattern in mut xs`
-  is `for pattern in xs.iter_mut()`. The `mut` after `in` follows the call-site marker of `mut` arguments (CV2): it says
-  the loop borrows `xs` exclusively. `xs` must be a mutable place (E0113), like any `mut self` receiver.
+  is `for pattern in xs.iter_mut()`. The `mut` after `in` follows the `&mut` of an argument (CV2): it says
+  the loop borrows `xs` exclusively. `xs` must be a mutable place (E0113), like any `&mut self` receiver.
 - *The item is a `&mut T`, not a new kind of place.* The loop binding is an ordinary `&mut T` value, so an element is
   read and written with `*x` (`*x = *x + 1`), and fields and methods work through it without a `*` (RF1). This keeps
   IT2 unchanged (a plain loop binding is still a read-only place) and needs no new binding rule: `Option<&mut T>`
@@ -388,7 +388,7 @@ over a temporary cannot outlive that temporary (E0123). Returning a chain derive
 | `Deque<T>` | `DequeIterMut<&mut Deque<T>, T>` | `&mut T` |
 
   A map's keys stay read-only (assigning through `&K` is E0005), and the order of a map walk is unspecified. `Deque`
-  declares `iter_mut(mut self)` in `std`; a user type joins `for x in mut c` by declaring an `iter_mut(mut self)` method
+  declares `iter_mut(&mut self)` in `std`; a user type joins `for x in mut c` by declaring an `iter_mut(&mut self)` method
   that returns an `Iterator<U>`, with no interface to implement. A type without `iter_mut` is E0002. A slice `[T]`
   has no `iter_mut`: a slice is a read-only view, and a writable slice type does not exist in the language yet.
   `Heap` and `Set` have none either, because writing an element would break their ordering or hashing.
@@ -426,7 +426,7 @@ that exists (`extend_iter`). They live in `std/src/iter.ct` and, for the collect
 
 ```
 interface FromIterator<T> {
-    fn from_iter<I: Iterator<T>>(own iter: I): Self
+    fn from_iter<I: Iterator<T>>(iter: I): Self
 }
 ```
 
@@ -437,8 +437,8 @@ for its own types (`std/src/iter.ct`), and a generic function can build any impl
 matches `I` against the argument (the checker's symbolic call), and a call on a concrete type is an ordinary generic
 associated function.
 
-**IT17 `collect` and its target.** `Iterator<T>` has the default method `collect<C: FromIterator<T>>(own self): C`, which
-is `C.from_iter(self)`. **The target is named in one of two ways.** Either the call gives it as the explicit type
+**IT17 `collect` and its target.** `Iterator<T>` has the default method `collect<C: FromIterator<T>>(self): C`, which
+is `C.from_iter(&self)`. **The target is named in one of two ways.** Either the call gives it as the explicit type
 argument `x.collect<Set<i32>>()` (`arguments.md`, TA5; grammar.md, "member type arguments"), which seeds `C` with that
 type, or the call takes it from the **expected type**: the annotation of a `let`, the declared type of a parameter, the
 return type, a field's type. A call with neither (`let xs = [1, 2].into_iter().collect()`, with no annotation) cannot tell
@@ -459,7 +459,7 @@ Only `collect` takes an explicit target. The other `Iterator<T>` defaults and th
 the block's `from_iter`. `List<T>: FromIterator<T>` and `Map<K, V>: FromIterator<(K, V)> where K: Eq` are in
 `std/src/list.ct` and `std/src/map.ct` (issues #1130, #1132), written for the default allocator only (IT22); `Option`
 and `Result` have theirs in `std/src/option.ct` (IT19). `String: FromIterator<T> where T: TextPiece` is in `std/src/iter.ct`: `TextPiece` is a `std` interface with one
-method, `push_onto(self, mut out: String)`, implemented by `char`, `str`, and `String` (`&String` meets it through its
+method, `push_onto(&self, out: &mut String)`, implemented by `char`, `str`, and `String` (`&String` meets it through its
 target), so one block covers every kind of piece (`spec/impls.md`, IM10, IM11). The compiler implements only
 `List<String>` from `str` items, which cannot be a second block because the `List<T>` block already gives
 `List<String>` its one `from_iter`:
@@ -492,7 +492,7 @@ that takes a chain. Unlike `collect`, `extend_iter` works for every allocator (I
 **IT21 `from` an array.** `List<T>.from([a, b, c])` and `Map<K, V>.from([(k, v), ...])`, and `Set<T>.from`,
 `Deque<T>.from`, and `PriorityHeap<T>.from`, build a collection from an array literal, moving the elements. A list
 reserves enough space for the array's known length before moving any elements, so it need not grow during the
-conversion. Each `from` is an ordinary associated function in `std` (`List<T> { fn from<const N: usize>(own items: [T; N]): List<T> }`, and
+conversion. Each `from` is an ordinary associated function in `std` (`List<T> { fn from<const N: usize>(items: [T; N]): List<T> }`, and
 `Map<K, V> where K: Eq { fn from... }` for the map, issue #1131), so like any associated function of a generic type it
 also works without type arguments, taking them from the array or the expected type; one that sits in a block for the
 default-argument instance (`List<T>` of `List<T, A = Global>`) is found the same way. The elements of the array take

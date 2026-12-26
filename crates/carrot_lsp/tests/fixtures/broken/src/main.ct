@@ -1,6 +1,6 @@
 interface Named {
-    fn name(self): String
-    fn id(self): i32
+    fn name(&self): String
+    fn id(&self): i32
 }
 
 struct Cat {
@@ -8,13 +8,13 @@ struct Cat {
 }
 
 Cat: Named {
-    fn name(self): String {
+    fn name(&self): String {
         String.from("cat")
     }
 }
 
-fn bump(mut n: i32) {
-    n = n + 1
+fn bump(n: &mut i32) {
+    *n = *n + 1
 }
 
 fn main() {

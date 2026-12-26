@@ -47,7 +47,7 @@ every stage 0 gap listed in "Fixes that ship with stage 1" has a registry code a
 | `any` and `impl` | Existential types in signatures, boxing, dynamic dispatch, downcast, object safety rules | L |
 | Errors | `error` declarations with payloads and `from`, generated messages, dynamic `AnyError`, default `Result<T>`, `.context(...)`, traces in debug builds, `fn main(): Result<()>`, typed test failures | L |
 | Arguments | Default arguments, named arguments at call sites, not in interface signatures | S |
-| Extension methods | `fn Type.name(self, ...)` on any local or imported type, resolution order, conflict diagnostics | M |
+| Extension methods | `fn Type.name(&self, ...)` on any local or imported type, resolution order, conflict diagnostics | M |
 | Operators | Overloadable arithmetic, comparison, unary, and `Index`/`IndexMut` through interfaces; built-in operators unchanged | M |
 | Constant evaluation | An interpreter over the typed tree (no MIR, decision 6), `const` evaluation, compile-time `if` conditions, a step budget (milestone 20 first shipped `comptime` forms too; they were removed, see the note below) | L |
 | Reflection and derives | `Self.fields`/`variants`/`name`/`size`/`align`, user-written derive bodies, const generics, `embed` | L |
@@ -173,7 +173,7 @@ with no OS sandbox; the grant is the trust boundary.
 
 Milestone 23 is complete: `tests/m23_allocators` and every earlier folder pass in debug and release, and the
 rules are recorded in `spec/allocators.md` AL1-AL10. The decisions: an allocator is an ordinary generic parameter
-(`A: Allocator`, or `own a: impl Allocator`), monomorphized like any other, and a container stores the allocator
+(`A: Allocator`, or `a: impl Allocator`), monomorphized like any other, and a container stores the allocator
 value it is given as a field it owns; `Global` is the zero-sized default allocator and is stored nowhere, so
 `List<T>`, `Map<K, V>`, and `Heap<T>` keep their stage 0 spelling and layout; a container with a stored
 allocator is made with `new_in` and `new` is E0272 there (E0270 for a type or value that is not an allocator);
@@ -246,7 +246,7 @@ code; do not invent them inside the implementation.
    Stage 1 work.
 
 2. **Iterator protocol.** Stage 0 interfaces have no associated types. Options:
-   - a generic interface `Iterator<T> { fn next(mut self): Option<T> }` with `Iterable<T> { fn iter(self): ... }`
+   - a generic interface `Iterator<T> { fn next(&mut self): Option<T> }` with `Iterable<T> { fn iter(&self): ... }`
      (monomorphizes, no new language feature);
    - associated types, which the design's `Iterator` sketch implies and which are a separate language feature.
 
@@ -275,7 +275,7 @@ code; do not invent them inside the implementation.
    `fn main()` returning unit (issue #32; `stage0-subset.md`).
 
 5. **Allocators — settled with milestone 23.** The allocator is an ordinary generic parameter bound by
-   `Allocator` (`A: Allocator`, or `own a: impl Allocator`), monomorphized like any other, and `List<T, A>`,
+   `Allocator` (`A: Allocator`, or `a: impl Allocator`), monomorphized like any other, and `List<T, A>`,
    `Map<K, V, A>`, and `Heap<T, A>` take it as a trailing type argument defaulting to `Global`. `Global` is a
    zero-sized value stored nowhere, so the stage 0 spellings and layouts are unchanged; any other allocator
    (`Arena`) is stored in the container as an owned field, and `new_in` is the constructor that moves it in.
@@ -323,7 +323,7 @@ code; do not invent them inside the implementation.
    operators were not overloadable at this milestone (issue #277 changed compound assignment, CA5). The rules are `spec/operators.md` OP1-OP13 and the tests are
    `tests/m19_operators/`.
 
-9. **Extension methods — settled with milestone 18.** An extension `fn Type.name(self, ...)` is visible in its
+9. **Extension methods — settled with milestone 18.** An extension `fn Type.name(&self, ...)` is visible in its
    declaring module and in modules that import it by name; importing a module or another item does not bring it.
    A call tries the type's methods (inherent and interface, including compiler-provided ones) before a visible
    extension. A method always wins over a same-named extension, which gets the warning E0215 at its declaration;
@@ -437,7 +437,7 @@ written down.
 | Move the owning and range iterators into `std` | open | `stdlib.md`, "Compiler-known types" | #1075 |
 | Move `Option` and `Result` into `std` | open | `stdlib.md`, "Compiler-known types" | #1076 |
 | Move `List`, `Map`, `Heap`, `Shared`, and `CString` into `std`, and delete the LSP method table | open | `stdlib.md`, "Compiler-known types" | #1077 |
-| Reference parameters and owned-by-default parameters, replacing `own` and the `mut`/read-only conventions, at edition 2027 | decided; the compiler (#1268), the migration (#1269), `std` (#1270), the packages (#1271), the tools (#1272), the default edition with the conformance suite (#1273), and the website (#1274) are implemented; the next edition (#1275) is open | `reference-parameters.md`, BP1-BP13 | #1250 |
+| Reference parameters and owned-by-default parameters, replacing `own` and the `mut`/read-only conventions | done: the compiler (#1268), the migration (#1269), `std` (#1270), the packages (#1271), the tools (#1272), the default edition with the conformance suite (#1273), and the website (#1274) are implemented, and issue #2114 removed the editions and the `own` keyword | `reference-parameters.md`, BP1-BP13 | #1250 |
 | Built-in operators read through references to scalars (`&i32 + i32`) | landed | `operators.md`, OP15 | #1249 |
 
 ## Working on stage 1

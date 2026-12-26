@@ -636,13 +636,16 @@ a value of the wrong type is an error naming the manifest line, with the closest
 kin, `[features]`, `[lint]`, `[lib]`, and `[rust.crates]` - stay open in their keys and are validated for those
 keys by their own rules, as before; `[lint]` reserves `allow = ["<dependency>", ...]` for custom-lint grants
 (`spec/lint.md`, LN48), and a dependency table's *value* keys are closed (PKG2, PKG25). `[workspace.package]`
-may hold only the four inheritable keys (WS15). A value may span lines when its brackets are open (an array or
+may hold only the inheritable keys (WS15). `edition` is left from the time the language had editions
+(`fix.md`, FX11): `"2027"` is accepted, there and in `[package]`, and does nothing, and any other value is an error at
+its line that says editions were removed and, for `"2024"` and `"2026"`, how to migrate. A value may span lines when its brackets are open (an array or
 inline table over several lines is one logical line, reported at its first line); comments run to the end of a
 line outside a string. Top-level dotted keys other than `name.workspace = true` are not part of the subset.
 There is no `toml` crate dependency: the parser is the language's own, shared by the loader, the resolver, and
 the tools that read a manifest without loading a package (`manifest_patches`, `manifest_profiles`). Tests: the
 loader's unit tests (`manifest_schema_is_strict_with_spans_and_suggestions`,
-`comments_are_ignored_but_unknown_sections_are_errors`), `crates/carrot_driver/tests/build_tool_issues.rs`.
+`comments_are_ignored_but_unknown_sections_are_errors`), `crates/carrot_driver/tests/build_tool_issues.rs`; `editions_are_removed` and `carrot_test_driver check_fix` for `edition`,
+and `tests/reference_parameters/edition_2027`.
 
 `[tool.radish]` and its subtables are reserved for the offline Radish app stager (`spec/ui-platform.md`). The
 compiler ignores their values: this namespace cannot declare dependencies, inherit workspace settings, or change

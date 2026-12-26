@@ -339,14 +339,14 @@ pub type MemoryCheck = fn(Bodies<'_>, &mut carrot_diag::Diagnostics);
 #[derive(Clone, Debug)]
 pub struct ParamSig {
     pub ty: Ty,
-    /// The callee sees the caller's place: every parameter except an `own` one (a read-only or `mut` parameter,
-    /// and every receiver except `own self`). Passed by address.
+    /// The callee sees the caller's place: every parameter except a by-value one (a read-only or `&mut` parameter,
+    /// and every receiver except `self`). Passed by address.
     pub by_ref: bool,
-    /// A named `mut` parameter, which the call site writes as `f(mut x)`. (`mut self` needs no marker.)
+    /// A named `&mut` parameter, which the call site writes as `f(&mut x)`. (`&mut self` needs no marker.)
     pub mut_param: bool,
-    /// An `own` parameter (including `own self`): the callee takes ownership and drops the value.
+    /// An by-value parameter (including `self`): the callee takes ownership and drops the value.
     pub own: bool,
-    /// Borrowed exclusively for the duration of the call (`mut` and `own` parameters, `mut self`), so no other
+    /// Borrowed exclusively for the duration of the call (`&mut` and by-value parameters, `&mut self`), so no other
     /// argument of the same call may touch an overlapping place (EX1).
     pub exclusive: bool,
     /// The parameter's name as written, for named arguments (`spec/arguments.md`, AG4). `None` for `self` and
@@ -356,19 +356,18 @@ pub struct ParamSig {
     /// `None` when the parameter is required. A default is a constant expression, so a call may insert it
     /// directly, and it may not mention a type parameter.
     pub default: Option<Expr>,
-    /// How an edition 2027 parameter was written (`spec/reference-parameters.md`, BP14). The conventions above are
-    /// the one internal meaning of every edition, so this field is ignored wherever signatures are compared; it
-    /// only tells a call site written in edition 2027 which spelling the argument takes (BP3), and the origin check
-    /// that a by-value parameter is owned (BP7).
+    /// How the parameter was written (`spec/reference-parameters.md`, BP14). The conventions above are its meaning,
+    /// so this field is ignored wherever signatures are compared; it only tells a call site which spelling the
+    /// argument takes (BP3), and the origin check that a by-value parameter is owned (BP7).
     pub written: ParamSurface,
-    /// How a call site of edition 2027 writes the argument (BP3), whatever edition declared the parameter: `&place` for
+    /// How a call site writes the argument (BP3): `&place` for
     /// a parameter that borrows shared (a read-only parameter whose type is not `Copy` and not a view, and every
-    /// `&T`), `&mut place` for one that borrows exclusively (a `mut` parameter, and every `&mut T`), and the plain
+    /// `&T`), `&mut place` for one that borrows exclusively (a `&mut` parameter, and every `&mut T`), and the plain
     /// value otherwise (BP14).
     pub call_form: ArgForm,
 }
 
-/// How a call site of edition 2027 writes an argument (`spec/reference-parameters.md`, BP3).
+/// How a call site writes an argument (`spec/reference-parameters.md`, BP3).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ArgForm {
     /// A plain argument: the value moves or is copied.
@@ -383,14 +382,14 @@ pub enum ArgForm {
 /// How a parameter was written (`spec/reference-parameters.md`, BP14).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ParamSurface {
-    /// Declared before edition 2027, or built in: the conventions say all there is.
+    /// Built in, or a parameter of a closure or an `extern` function: the conventions say all there is.
     #[default]
-    Legacy,
-    /// `x: &T` or `&self` (edition 2027): read-only, passed by address, a `&T` in the body.
+    Builtin,
+    /// `x: &T` or `&self`: read-only, passed by address, a `&T` in the body.
     Ref,
-    /// `x: &mut T` or `&mut self` (edition 2027): `mut`, passed by address, a `&mut T` in the body.
+    /// `x: &mut T` or `&mut self`: `mut`, passed by address, a `&mut T` in the body.
     RefMut,
-    /// `x: T` or `self` (edition 2027): owned, or a copy when `T` is `Copy`.
+    /// `x: T` or `self`: owned, or a copy when `T` is `Copy`.
     Value,
 }
 
@@ -406,7 +405,7 @@ impl ParamSig {
             exclusive: false,
             name: None,
             default: None,
-            written: ParamSurface::Legacy,
+            written: ParamSurface::Builtin,
             call_form: ArgForm::Value,
         }
     }

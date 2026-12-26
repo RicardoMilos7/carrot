@@ -56,12 +56,12 @@ Rejected alternatives:
   (capacity 0) channels in this milestone; a channel of capacity 1 is the nearest thing, and `select` makes a send arm
   ready as soon as there is room.
 * `Channel<T>.unbounded()` has no limit: `send` never waits and the queue grows with the memory it uses.
-* `len(self): usize` is the number of queued values and `capacity(self): Option<usize>` is the limit (`Option.None` for an
+* `len(&self): usize` is the number of queued values and `capacity(&self): Option<usize>` is the limit (`Option.None` for an
   unbounded channel). Both are a snapshot: another task may change the channel at once.
 
 ## CH3. Closing (decision, issue #208)
 
-`close(self)` marks the channel closed for every handle and wakes every task and thread waiting on it. Closing twice does
+`close(&self)` marks the channel closed for every handle and wakes every task and thread waiting on it. Closing twice does
 nothing.
 
 * The values already queued stay in the channel. `recv` keeps returning them, in order, and returns `Option.None` only when the
@@ -69,7 +69,7 @@ nothing.
 * `send` on a closed channel does not queue anything. It returns `Result.Err(value)`: the value it was given, so nothing is
   lost. (`send` returns `Result.Ok(())` when the value was queued.) A sender that was waiting for room when the channel closed
   gets its value back the same way.
-* `is_closed(self): bool` reports whether `close` has been called.
+* `is_closed(&self): bool` reports whether `close` has been called.
 
 A channel is also freed (CH4) when its last handle is dropped, but dropping handles does not close it for the others: a
 receiver's own handle keeps the channel open, so a loop `for v in rx` ends because somebody called `close`, not because the
@@ -83,7 +83,7 @@ reverse of what `recv` returns.
 
 ## CH4. Ownership, drops, and no sharing (decision, issues #208 and #211)
 
-* `send(self, own value: T)` takes its value by move. The sender cannot use it afterwards (E0100, the ordinary
+* `send(&self, value: T)` takes its value by move. The sender cannot use it afterwards (E0100, the ordinary
   use-after-move), and the channel owns it until a receiver takes it, which moves it out again: the value is dropped
   exactly once, by whoever holds it last (`std/src/channel.ct`).
 * A handle moved into a task, as `task.spawn`'s closure captures it (`tasks.md` TK1), is gone from the code that started
@@ -109,18 +109,18 @@ reverse of what `recv` returns.
 fn Channel<T>.bounded(capacity: usize): Channel<T>
 fn Channel<T>.unbounded(): Channel<T>
 Channel<T> {
-    fn send(self, own value: T): Result<(), T> // Ok(()): queued. Err(value): the channel is closed
-    fn recv(self): Option<T>                    // None: closed and empty
+    fn send(&self, value: T): Result<(), T> // Ok(()): queued. Err(value): the channel is closed
+    fn recv(&self): Option<T>                    // None: closed and empty
     fn recv_timeout(&self, timeout: Duration): TryRecv<T>
     fn recv_until(&self, deadline: Instant): TryRecv<T>
-    fn try_send(self, own value: T): TrySend<T> // never waits
-    fn try_recv(self): TryRecv<T>               // never waits
-    fn close(self)
-    fn is_closed(self): bool
-    fn len(self): usize
-    fn capacity(self): Option<usize>
-    fn clone(self): Channel<T>                  // another handle; cheap
-    fn iter(self): ChannelIter<T>               // Iterable: `for v in ch`
+    fn try_send(&self, value: T): TrySend<T> // never waits
+    fn try_recv(&self): TryRecv<T>               // never waits
+    fn close(&self)
+    fn is_closed(&self): bool
+    fn len(&self): usize
+    fn capacity(&self): Option<usize>
+    fn clone(&self): Channel<T>                  // another handle; cheap
+    fn iter(&self): ChannelIter<T>               // Iterable: `for v in ch`
 }
 enum TrySend<T> { Sent, Full(T), Closed(T) }
 enum TryRecv<T> { Value(T), Empty, Closed }

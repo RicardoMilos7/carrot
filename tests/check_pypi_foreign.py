@@ -21,7 +21,6 @@ REPO = Path(__file__).resolve().parents[1]
 PACKAGE = """[package]
 name = "pypi_fixture_app"
 version = "0.1.0"
-edition = "2027"
 """
 
 MAIN = """use python.{Module, PythonError}

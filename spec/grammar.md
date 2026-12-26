@@ -32,14 +32,14 @@ and `/* ... */` (block comments do not nest).
 
 ```
 any  as  break  const  continue  else  enum  error  extern  false  fn  for  if  impl  in  interface
-let  loop  match  mut  orelse  own  priv  return  self  Self  struct  true  type  unsafe  use  where  while
+let  loop  match  mut  orelse  priv  return  self  Self  struct  true  type  unsafe  use  where  while
 ```
 
 No keyword is an identifier, except
 in a member position, where it is a member name (issue #933). The member positions are a word immediately after a `.`
 and the name of a method declared in an `impl` block or an `interface` (`MemberFnSig`, below). The
 member names are `any`, `impl`, and `error`: the words a `.` already lets stand as names. So
-`.any(...)` reaches the `Iterator` default method `any` (`iterators.md`, IT9), and `fn any(self)` declares it. The
+`.any(...)` reaches the `Iterator` default method `any` (`iterators.md`, IT9), and `fn any(&self)` declares it. The
 name of an extension method follows a `.` in its declaration (`fn Type.name`), so it may be a member name too. A
 keyword is still rejected as the name of a free function or a C function, since no `.` reaches those names.
 
@@ -129,22 +129,16 @@ MemberFnSig   = [ "unsafe" ] "fn" MemberName [ GenericParams ] "(" [ ParamList ]
 MemberName    = IDENT | "any" | "impl" | "error" ;
                                                         (* the words a `.` lets stand as names (Keywords) *)
 
-(* `fn Type.name(self, ...)`: an extension method. The receiver is the type path before the last dot, including
-   the type parameters it declares (`List<T>`), or a slice type (`fn [T].first(self)`, `fn [[T]].concat(self)`);
+(* `fn Type.name(&self, ...)`: an extension method. The receiver is the type path before the last dot, including
+   the type parameters it declares (`List<T>`), or a slice type (`fn [T].first(&self)`, `fn [[T]].concat(&self)`);
    `<...>` after the method name declares method-level parameters. `spec/extensions.md`, EX1. *)
 ExtensionItem = [ "unsafe" ] "fn" ( TypePath | "[" Type "]" ) "." MemberName [ GenericParams ] "(" [ ParamList ] ")" [ ":" Type ] [ WhereClause ] ( Block | ) ;
                                                         (* without a Block, the declaration of a compiler-provided method, written for the tools in `std/src/builtins.ct`; in a program it is E0001. A free `fn` may omit its Block the same way. *)
 ParamList     = Param { "," Param } [ "," ] ;
 Param         = SelfParam | IDENT ":" Type [ "=" Expr ] ;  (* owns its argument; `&T`/`&mut T` borrow it *)
 SelfParam     = [ "&" [ "mut" ] ] "self" ;             (* only as the first parameter, only inside impl/interface *)
-(* Edition 2027, the default (issues #1250, #1273; `reference-parameters.md`, BP1-BP4, BP12): a call passes `&x` or
-   `&mut x` to a reference parameter, and the `mut` argument marker of rule 8.4 does not exist. A package that names an
-   earlier edition (`edition = "2024"` or `"2026"`) has the conventions instead:
-     Param      = SelfParam | [ Convention ] IDENT ":" Type [ "=" Expr ] ;
-     SelfParam  = [ Convention ] "self" ;
-     Convention = "mut" | "own" ;                      (* no convention = read-only *)
-   The parser accepts both forms in every edition; before edition 2027 `&self` and `&mut self` are E0001, and from
-   edition 2027 on `mut`, `own`, and the `mut` marker are. *)
+(* A parameter and a receiver have no marker: `mut x: T`, `mut self`, and `own x: T` are E0001 with the fix, and `own` is an
+   ordinary name (`reference-parameters.md`, BP1-BP4, BP12). *)
 
 GenericParams = "<" GenericParam { "," GenericParam } [ "," ] ">" ;
 GenericParam  = IDENT [ ":" Bounds ] [ "=" Type ]   (* a default: only on a struct's or enum's trailing type
@@ -265,8 +259,8 @@ are E0009 (put a recursive value behind `Heap<T>`).
 AL7): an `Err` prints its message to standard error and exits 1 (`spec/errors.md`, ERR8). A parameter or any other return
 type is E0003, and so is an alias of a `Result` imported from another module.
 
-**`Drop`.** The only way to declare a drop method is `Type: Drop { fn drop(mut self) { ... } }`. The block has
-exactly one method named `drop`; anything else is E0131. `drop` takes `mut self` and returns nothing, and any other
+**`Drop`.** The only way to declare a drop method is `Type: Drop { fn drop(&mut self) { ... } }`. The block has
+exactly one method named `drop`; anything else is E0131. `drop` takes `&mut self` and returns nothing, and any other
 receiver or a return type is E0003. `Drop` is not derivable (E0002) and cannot be combined with `Copy` (E0130); the
 memory rules are in `memory-rules.md` (DR8).
 
@@ -308,8 +302,8 @@ a dependency's root module, and every other module of the dependency is reachabl
 `util.inner.extra()`). A re-export never widens a package-private item: the root may import a `priv` item of its
 package, and it is not re-exported. A public signature or field naming a package-private type is E0150.
 
-**Extension methods.** `fn Type.name(self, ...)` declares an extension method: the receiver is the type path before
-the last dot, including the type arguments that declare its type parameters (`fn List<T>.sum(self)`), and a
+**Extension methods.** `fn Type.name(&self, ...)` declares an extension method: the receiver is the type path before
+the last dot, including the type arguments that declare its type parameters (`fn List<T>.sum(&self)`), and a
 `<...>` list after the method name declares method-level ones (`arguments.md`, GM1-GM6). An extension is visible
 in its declaring module and in modules that import it (`use text` brings every extension `text` declares or
 re-exports; `use text.shout` and `use text.{shout}` bring named ones, and `use text.shout as yell` brings one under
@@ -369,7 +363,7 @@ every interface `I requires`, and is never `Copy`, `Clone`, `Eq`, `Ord`, `Hash`,
 (`existentials.md` AN1, AN8). A concrete value is boxed implicitly wherever an `any I` is the expected type (an
 annotation, an argument, a return, a field, an element, a `.Some`/`.Ok`/`.Err` payload, or a match arm); the value must
 implement `I` (E0141) and be first-class, so a view is E0120 (AN3). `any I` is allowed only for an object-safe
-interface: no generic methods, no method without a `self` receiver, no `own self`, no `Self` outside the receiver, no
+interface: no generic methods, no method without a receiver, no by-value `self`, no `Self` outside the receiver, no
 view return, and every `requires` interface object-safe (E0202; AN2). `I` may be an interface path with type
 arguments (`any Store<i32>`); `any` applied to a type, a type parameter, or a built-in bound such as `Copy` is E0200,
 and a primitive's or built-in container's compiler-provided `Display`/`Debug` implementation can be boxed (AN14).
@@ -436,7 +430,7 @@ UnaryExpr     = ( "-" | "!" | "*" | "&" [ "mut" ] ) UnaryExpr | PostfixExpr ;
 PostfixExpr   = Primary { "?" | "." IDENT [ GenericArgs ] | "." "{" Expr "}" | "." INT | "(" [ ArgList ] ")" | "[" Expr "]" } ;
                                                         (* `x.{name}`: a field chosen by a compile-time string, `spec/reflection.md` RFL5 *)
 ArgList       = Arg { "," Arg } [ "," ] ;
-Arg           = [ "mut" ] [ IDENT ":" ] Expr            (* `IDENT ":"` names the parameter; "mut" marks an argument passed to a mut parameter before edition 2027 (rule 8.4); at 2027 a borrow is the expression `&x` or `&mut x` *)
+Arg           = [ IDENT ":" ] Expr                      (* `IDENT ":"` names the parameter; a borrow is the expression `&x` or `&mut x` *)
               | "for" IDENT "in" Expr "{" Expr "}" ;    (* one positional argument per item of `m.params` or `F.params`, `spec/reflection.md` RFL25; the list's expression takes no struct literal *)
 
 Primary       = Literal | PathExpr | "self" | "Self" | "(" ")" | "(" Expr ")" | TupleExpr
@@ -576,13 +570,10 @@ for byte; the domain of `str` is open, so it never makes a `match` exhaustive wi
    that reads as a list by mistake is `f(a < b, c > (d))`: parenthesize the first comparison (`arguments.md`, TA6).
 3. **Paths in expressions** are parsed as an identifier followed by field accesses. Whether `a.b.c` is a module path,
    an associated function, a variant, or a field access is decided during name resolution, not parsing.
-4. **Call-site markers.** At edition 2027, the default, an argument is written as its parameter takes it: `x` for
-   `x: T`, `&x` for `x: &T`, `&mut x` for `x: &mut T` (`reference-parameters.md`, BP3); a receiver takes no marker,
-   and the `mut` marker below is E0001. Before edition 2027, a named `mut` parameter is passed with `mut` before the
-   argument (`add_to(mut c, 4)`); with a named argument the marker still comes first (`add_to(mut c: value)`). An
-   `own` parameter and every read-only parameter are passed plainly. Receivers of `mut self` methods are borrowed mutably implicitly
-   (`c.bump()`); a `mut` marker in receiver position is a syntax error. A missing marker for a `mut` parameter is
-   E0114; a `mut` marker on an argument whose parameter is not `mut` (including `own`) is E0115.
+4. **Call sites.** An argument is written as its parameter takes it: `x` for `x: T`, `&x` for `x: &T`, `&mut x` for
+   `x: &mut T` (`reference-parameters.md`, BP3); with a named argument the borrow follows the name
+   (`add_to(c: &mut value)`). A receiver is borrowed as the method declares, with nothing written (`c.bump()`). A `mut`
+   before an argument is a syntax error (E0001).
 5. **Closures** (`|x| ...`) are primary expressions (§6, `ClosureExpr`). At the start of an expression `||` is the
    empty parameter list, so `|| 0` is a closure with no parameters.
 6. **An item that starts with an identifier** is an impl block. The parser decides between `Type: Interface {` and

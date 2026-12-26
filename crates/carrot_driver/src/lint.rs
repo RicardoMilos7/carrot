@@ -250,8 +250,7 @@ pub(crate) fn lint_once(
             .collect();
         let input = Input { sources: &front.sources, files, program, config: &config };
         let cache_path = overrides.is_empty().then(|| lint_cache_file(target, &front, options)).flatten();
-        let context = format!("edition:{:?}", front.loaded.packages[front.loaded.entry_package].edition);
-        let cache = cache_path.as_deref().map(|path| carrot_lint::Cache { path, context: &context });
+        let cache = cache_path.as_deref().map(|path| carrot_lint::Cache { path });
         // Custom lints are compiled and run apart from the built-in findings cache (spec/lint.md, LN52).
         let custom = if scripts.is_empty() {
             Vec::new()
@@ -382,7 +381,7 @@ fn check(args: &LintArgs, options: &CompileOptions) -> ExitCode {
 // ----- --fix ----------------------------------------------------------------------------------------------------
 
 fn fix(args: &LintArgs, options: &CompileOptions) -> ExitCode {
-    let result = match crate::fix::fix_loop(&args.target, options, &args.levels, SourceOverrides::new(), None) {
+    let result = match crate::fix::fix_loop(&args.target, options, &args.levels, SourceOverrides::new()) {
         Ok(r) => r,
         Err(code) => return code,
     };

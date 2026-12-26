@@ -521,10 +521,10 @@ impl FnCx<'_> {
             (_, Ty::Ref { mutable: true, .. }) | (tir::ParamSurface::RefMut, _) => "Mut",
             (_, Ty::Ref { .. }) | (tir::ParamSurface::Ref, _) => "Ref",
             (tir::ParamSurface::Value, _) => "Own",
-            (tir::ParamSurface::Legacy, _) if p.own => "Own",
-            (tir::ParamSurface::Legacy, _) if p.mut_param || p.exclusive => "Mut",
-            (tir::ParamSurface::Legacy, ty) if self.globals.is_copy(ty) => "Own",
-            (tir::ParamSurface::Legacy, _) => "Ref",
+            (tir::ParamSurface::Builtin, _) if p.own => "Own",
+            (tir::ParamSurface::Builtin, _) if p.mut_param || p.exclusive => "Mut",
+            (tir::ParamSurface::Builtin, ty) if self.globals.is_copy(ty) => "Own",
+            (tir::ParamSurface::Builtin, _) => "Ref",
         }
     }
 

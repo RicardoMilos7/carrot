@@ -9,7 +9,7 @@ IDs are AL1-AL10.
 List<i32>                       // the default allocator, stored nowhere: the stage 0 layout
 List<i32, Arena>                // a list that stores the arena value it allocates through
 struct Buffer<A: Allocator = Global> { items: List<i32, A> }
-fn build<A: Allocator>(own a: A): List<i32, A> { List<i32>.new_in(a) }
+fn build<A: Allocator>(a: A): List<i32, A> { List<i32>.new_in(a) }
 Shared.new(value)               // an owned reference-counted cell; .clone() shares it
 ```
 
@@ -31,13 +31,13 @@ arena stored in a list lives exactly as long as that list and is freed when the 
 
 ```
 interface Allocator {
-    fn allocate(mut self, size: usize, align: usize): CPtr<u8>
-    fn reallocate(mut self, ptr: CPtr<u8>, old_size: usize, new_size: usize, align: usize): CPtr<u8>
-    fn deallocate(mut self, ptr: CPtr<u8>, size: usize, align: usize)
+    fn allocate(&mut self, size: usize, align: usize): CPtr<u8>
+    fn reallocate(&mut self, ptr: CPtr<u8>, old_size: usize, new_size: usize, align: usize): CPtr<u8>
+    fn deallocate(&mut self, ptr: CPtr<u8>, size: usize, align: usize)
 }
 ```
 
-The methods take `mut self` because an allocator has state: a bump allocator advances a pointer, and a pool
+The methods take `&mut self` because an allocator has state: a bump allocator advances a pointer, and a pool
 keeps free lists. The compiler calls them on the container's stored value, so the calls mutate the stored
 allocator in place.
 
@@ -104,7 +104,7 @@ mismatch), and the reverse.
 ## AL4. Allocator parameters and the constructors
 
 An allocator parameter is an ordinary generic parameter with the `Allocator` bound: `A: Allocator` in a
-declaration, or `own a: impl Allocator` as sugar for one hidden parameter. It is monomorphized per allocator
+declaration, or `a: impl Allocator` as sugar for one hidden parameter. It is monomorphized per allocator
 type as every generic parameter is, so `build(Arena.new())` and `build(Global { })` compile to separate
 functions.
 
@@ -130,7 +130,7 @@ allocator argument stores nothing, so `List<i32, Global>.new()` is the same call
 `collect`, `E0141`) for a stored allocator; a container that stores one is filled with `extend_iter`
 (`iterators.md` IT22).
 
-`fn sum_with(own alloc: impl Allocator)` in `tests/m23_allocators/unit/src/allocator_function_param.ct` passes the same
+`fn sum_with(alloc: impl Allocator)` in `tests/m23_allocators/unit/src/allocator_function_param.ct` passes the same
 parameter to `new_in` and returns the list: the returned `List<i32, A>` carries the allocator value out of the
 function.
 

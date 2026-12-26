@@ -6,7 +6,7 @@ version = 1
 name = "simd"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:b655e12a437864c57fa59d898205899e3fa734519bcd52c2cbf63bf854e22c66"
+checksum = "sha256:89d3aa0375a91c1febb91bf4b443441a30ffdfa4023d51a96e7e4487c175af3e"
 dependencies = []
 
 [[package]]

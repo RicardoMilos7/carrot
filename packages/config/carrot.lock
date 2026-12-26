@@ -11,19 +11,19 @@ dependencies = ["dotenv", "ini", "toml"]
 name = "dotenv"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:1b6a40691d6b457e2e5be0e0d9709ab3b14970833fafadc83bb9e4e76c186fc4"
+checksum = "sha256:95b79efc87aa7818ab8915d903e83798de7c665dff97eeedf2bbf29a5c6932f8"
 dependencies = []
 
 [[package]]
 name = "ini"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:5062b3bd405538bcbe4588f2e1bb3b29adf78afd9adfd4f6372e7af7acc41b89"
+checksum = "sha256:2db83158853075207ccb4d2f5674901b3a2ab0b90cd796bddb290b03fa372fca"
 dependencies = []
 
 [[package]]
 name = "toml"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:521999c065f45cd491afb6fb84c63b220ea3d1234b98c9e5a4b9b7955479db95"
+checksum = "sha256:63a39554e8058fb6973c5a466f812fc99d9631268811982ab597d4322b827538"
 dependencies = []

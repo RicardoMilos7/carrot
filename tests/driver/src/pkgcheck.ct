@@ -204,7 +204,7 @@ PackageCheck {
             driver_name: driver_name.to_string(),
             program: program.to_string(),
             manifest: format(
-                "[package]\nname = \"{}\"\nversion = \"0.1.0\"\nedition = \"2027\"\n{}",
+                "[package]\nname = \"{}\"\nversion = \"0.1.0\"\n{}",
                 driver_name,
                 extra_manifest,
             ),

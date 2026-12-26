@@ -729,7 +729,7 @@ impl FnCx<'_> {
                 exclusive: false,
                 name: None,
                 default: None,
-                written: tir::ParamSurface::Legacy,
+                written: tir::ParamSurface::Builtin,
                 call_form: tir::ArgForm::Value,
             })
             .collect();
@@ -926,11 +926,11 @@ fn walk(e: &tir::Expr, captures: &[tir::Capture], globals: &Globals, usage: &mut
             }
         }
         K::Call(f, args, _) => {
-            // The callee's conventions decide whether a capture moves (`own`) or is only borrowed.
+            // The callee's conventions decide whether a capture moves or is only borrowed.
             let sig = globals.sigs.get(f.0);
             for (i, a) in args.iter().enumerate() {
                 let param = sig.and_then(|s| s.params.get(i));
-                // A `mut` parameter is marked at the call; an exclusive receiver (`out.push(x)`) is not, and
+                // A `&mut` parameter is marked at the call; an exclusive receiver (`out.push(x)`) is not, and
                 // writes the capture just the same (CL3).
                 if param.is_some_and(|p| p.exclusive && !p.own) {
                     mutated_place(a, usage);

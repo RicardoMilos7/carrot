@@ -46,38 +46,38 @@ operands have the receiver's type, so there are no mixed-type operators for a us
 `Add` and convert first). The one built-in mixed pair is a `String` with a `str` (OP14).
 
 ```carrot
-interface Add { fn add(self, other: Self): Self }
-interface Sub { fn sub(self, other: Self): Self }
-interface Mul { fn mul(self, other: Self): Self }
-interface Div { fn div(self, other: Self): Self }
-interface Rem { fn rem(self, other: Self): Self }
-interface BitAnd { fn bitand(self, other: Self): Self }
-interface BitOr { fn bitor(self, other: Self): Self }
-interface BitXor { fn bitxor(self, other: Self): Self }
-interface Neg { fn neg(self): Self }
-interface Not { fn not(self): Self }
+interface Add { fn add(&self, other: &Self): Self }
+interface Sub { fn sub(&self, other: &Self): Self }
+interface Mul { fn mul(&self, other: &Self): Self }
+interface Div { fn div(&self, other: &Self): Self }
+interface Rem { fn rem(&self, other: &Self): Self }
+interface BitAnd { fn bitand(&self, other: &Self): Self }
+interface BitOr { fn bitor(&self, other: &Self): Self }
+interface BitXor { fn bitxor(&self, other: &Self): Self }
+interface Neg { fn neg(&self): Self }
+interface Not { fn not(&self): Self }
 
 interface Eq {
-    fn eq(self, other: Self): bool
-    fn ne(self, other: Self): bool { !self.eq(other) }
+    fn eq(&self, other: &Self): bool
+    fn ne(&self, other: &Self): bool { !self.eq(other) }
 }
 
 interface Ord {
-    fn lt(self, other: Self): bool
-    fn le(self, other: Self): bool { !self.gt(other) }
-    fn gt(self, other: Self): bool { other.lt(self) }
-    fn ge(self, other: Self): bool { !self.lt(other) }
+    fn lt(&self, other: &Self): bool
+    fn le(&self, other: &Self): bool { !self.gt(other) }
+    fn gt(&self, other: &Self): bool { other.lt(&self) }
+    fn ge(&self, other: &Self): bool { !self.lt(other) }
 }
 
-interface Index<T> { fn index(self, i: usize): &T }
-interface IndexMut<T> { fn index_mut(mut self, i: usize): &mut T }
+interface Index<T> { fn index(&self, i: usize): &T }
+interface IndexMut<T> { fn index_mut(&mut self, i: usize): &mut T }
 ```
 
 - The arithmetic, bitwise, unary, and comparison methods take a **read-only** receiver and a read-only second
   operand. The operator borrows both operands and returns a new owned value; neither operand is moved, and both stay
   usable after the expression. `Neg`/`Not` borrow their operand the same way.
 - `Eq` and `Ord` are independent interfaces: a type may implement either alone (an `Ord` without `Eq` has `==` from its order, `spec/derives.md`). `lt` must be a strict order, and
-  the defaults define `le` as `!self.gt(other)`, `gt` as `other.lt(self)`, and `ge` as `!self.lt(other)`. An
+  the defaults define `le` as `!self.gt(other)`, `gt` as `other.lt(&self)`, and `ge` as `!self.lt(other)`. An
   implementation may override any default. `ne` defaults to `!self.eq(other)`.
 - `Index<T>` and `IndexMut<T>` take the **element** type as their parameter; the index type is always `usize`. The
   methods return references (`&T` and `&mut T`), which is what makes `x[i]` a place. `IndexMut` does not require
@@ -201,15 +201,15 @@ reference counts as a loan on `x` for the exclusivity rule (E0110).
 - `i` is `usize`; the old element is dropped before the new value is stored, exactly as for a built-in index (DR4);
 - a missing `IndexMut` is **E0141** (`cannot assign through an index of X: it does not implement IndexMut`);
 - the write lowers through `index_mut` wherever the place is written: the left side of `=`, `&mut x[i]`, a `mut x[i]`
-  argument, and an index inside a written place (`x[i].field = v`, `swap(mut x[i], mut x[j])`). A plain read, a shared
-  borrow, and the index operand itself use `index`. This is how `index_mut` differs from an ordinary `mut self`
+  argument, and an index inside a written place (`x[i].field = v`, `swap(&mut x[i], &mut x[j])`). A plain read, a shared
+  borrow, and the index operand itself use `index`. This is how `index_mut` differs from an ordinary `&mut self`
   method: the compiler selects it from the place's write position.
-- `x[i]` itself is the read-only view of `index`, so calling a `mut self` method directly on it is E0113; take
+- `x[i]` itself is the read-only view of `index`, so calling a `&mut self` method directly on it is E0113; take
   `&mut x[i]` first. `&mut x[i]` gives the writable view that `index_mut` returns.
 
-Indices of a user container are one place for exclusivity (tests/README.md decision 16): `swap(mut x[i], mut x[j])`
+Indices of a user container are one place for exclusivity (tests/README.md decision 16): `swap(&mut x[i], &mut x[j])`
 is E0110, even when `i` and `j` are different constants, because the checker cannot prove them distinct. Two
-different containers (`swap(mut x[i], mut y[j])`) do not overlap.
+different containers (`swap(&mut x[i], &mut y[j])`) do not overlap.
 
 ## OP11: The standard library surface
 
@@ -230,7 +230,7 @@ still short-circuit and accept only `bool`.
 | Code | Cause |
 | --- | --- |
 | E0141 | A struct, enum, or type parameter does not implement the operator interface (`Add`, `Neg`, `Eq`, `Ord`, `Index`, `IndexMut`, ...) the operator needs |
-| E0113 | `IndexMut` is needed through an immutable place, or an index expression is the receiver of a `mut self` method through the read-only `index` view |
+| E0113 | `IndexMut` is needed through an immutable place, or an index expression is the receiver of a `&mut self` method through the read-only `index` view |
 | E0101 | A non-`Copy` element is moved out of `x[i]` |
 | E0003 | Operands or the index have the wrong type; the type has no built-in operator and no overload; a failed `Eq`/`Ord` derive keeps the stage 0 code; a reference that OP15 does not read through |
 

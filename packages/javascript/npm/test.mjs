@@ -220,7 +220,7 @@ test("real Carrot manifest, generated native executable and browser Wasm calls",
   const {execFileSync} = await import("node:child_process");
   const run = (binary,args) => execFileSync(binary,args,{cwd:app,encoding:"utf8",timeout:180000,stdio:["ignore","pipe","pipe"]});
   await mkdir(join(app,"src"),{recursive:true});
-  await writeFile(join(app,"carrot.toml"), `[package]\nname="npm_app"\nversion="1.0.0"\nedition="2027"\n[foreign.npm]\nfixture = { version = "1.0.0", registry = ${JSON.stringify(request.options.registry)} }\n`);
+  await writeFile(join(app,"carrot.toml"), `[package]\nname="npm_app"\nversion="1.0.0"\n[foreign.npm]\nfixture = { version = "1.0.0", registry = ${JSON.stringify(request.options.registry)} }\n`);
   const source = join(app,"src/main.ct");
   await writeFile(source, `use fixture
 fn main() {
@@ -524,7 +524,7 @@ test("real Carrot browser classes: async methods, instance isolation, cancel and
   const {execFileSync} = await import("node:child_process");
   const run = args => execFileSync(compiler,args,{cwd:app,encoding:"utf8",timeout:180000,stdio:["ignore","pipe","pipe"]});
   await mkdir(join(app,"src"),{recursive:true});
-  await writeFile(join(app,"carrot.toml"), `[package]\nname="npc_fixture"\nversion="1.0.0"\nedition="2027"\n[foreign.npm]\ncounter = { package = "counter-class", version = "1.0.0", registry = ${JSON.stringify(request.options.registry)} }\n`);
+  await writeFile(join(app,"carrot.toml"), `[package]\nname="npc_fixture"\nversion="1.0.0"\n[foreign.npm]\ncounter = { package = "counter-class", version = "1.0.0", registry = ${JSON.stringify(request.options.registry)} }\n`);
   await writeFile(join(app,"src/main.ct"), `use counter
 use browser
 priv static mut WAITING: Option<browser.Ticket> = Option.None

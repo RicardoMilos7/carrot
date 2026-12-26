@@ -6,7 +6,7 @@ version = 1
 name = "datetime"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:2cfbe6f8fe69a3af3d9c08a8230d94f52a9f2e3271e6042fa550f4141bc40ce8"
+checksum = "sha256:1d3a6d02a88b47df8c132e155630eb9d790380fd902e5559f9b75843e0f9695e"
 dependencies = []
 
 [[package]]
@@ -18,5 +18,5 @@ dependencies = ["datetime", "unicode"]
 name = "unicode"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:7cbd933aece6db69ba2c412b19199dd0fcfcbfd4a217f430a619ae4a18be5701"
+checksum = "sha256:c5304f06f4626ac0bbb64424d8cac6dfda6b888e4d988812ed40c180d6f58912"
 dependencies = []

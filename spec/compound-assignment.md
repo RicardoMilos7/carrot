@@ -67,7 +67,7 @@ one, that is mutable. A place that is not mutable, or an expression that is not 
 compound assignment writes its place, so it is subject to the same exclusivity rules as `=`: a live borrow of the place
 conflicts with it (E0111).
 
-Witnesses: `tests/compound_assign/immutable_place.ct` (E0005 for a `let` binding and a parameter that is not `mut`),
+Witnesses: `tests/compound_assign/immutable_place.ct` (E0005 for a `let` binding and a parameter),
 `tests/compound_assign/borrow_conflict.ct` (E0111).
 
 ## CA5. User types and type parameters: the operator's interface

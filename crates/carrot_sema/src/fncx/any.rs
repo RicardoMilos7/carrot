@@ -42,7 +42,7 @@ impl FnCx<'_> {
         }
         let sig = method.sig.clone();
         let receiver = sig.params[0].clone();
-        // Only `mut self` borrows the box exclusively; object safety rejects `own self`, and read-only `self`
+        // Only `&mut self` borrows the box exclusively; object safety rejects `self`, and `&self`
         // only reads it.
         if receiver.exclusive && is_place_expr(&recv) && !self.place_mutable(&recv) {
             let local = carrot_tir::place::place_root(&recv).map(|root| self.locals[root.0].name.clone());

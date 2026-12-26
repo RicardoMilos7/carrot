@@ -336,7 +336,7 @@ fn check_new(_args: &List<String>): i32 {
         if is_dir(greet.as_str()) {
             checker.check(
                 read_text(format("{}/carrot.toml", greet).as_str()).as_str() ==
-                    "[package]\nname = \"greet\"\nversion = \"0.1.0\"\nedition = \"2027\"\n",
+                    "[package]\nname = \"greet\"\nversion = \"0.1.0\"\n",
                 "a library's carrot.toml has unexpected contents",
             )
             checker.check(
@@ -495,7 +495,7 @@ fn check_new(_args: &List<String>): i32 {
             )
             checker.check(
                 read_text(format("{}/carrot.toml", proj).as_str()).as_str() ==
-                    "[package]\nname = \"proj\"\nversion = \"0.1.0\"\nedition = \"2027\"\n",
+                    "[package]\nname = \"proj\"\nversion = \"0.1.0\"\n",
                 "`carrot init` wrote unexpected carrot.toml",
             )
             checker.check(

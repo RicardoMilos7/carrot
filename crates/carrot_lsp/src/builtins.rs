@@ -35,7 +35,7 @@ impl Builtins {
         let mut diags = Diagnostics::default();
         let ast = carrot_syntax::parse(FileId(0), SOURCE, &mut diags);
         let mut index = FileIndex::new(&ast, SOURCE);
-        // A method reads `fn push(mut self, ...)` on its type, not `fn List<T>.push(...)` as the file spells it.
+        // A method reads `fn push(&mut self, ...)` on its type, not `fn List<T>.push(...)` as the file spells it.
         for item in &mut index.items {
             if item.owner.is_some()
                 && let Some(rest) = item.detail.strip_prefix("fn ")

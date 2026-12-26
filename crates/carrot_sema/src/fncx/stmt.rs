@@ -29,9 +29,6 @@ impl FnCx<'_> {
                         Some(ty) => self.expr(init, Some(ty)),
                         None => self.handled_operand(init),
                     };
-                    if ty.is_none() {
-                        self.deprecated_copy_of_param(&checked, init);
-                    }
                     let init = checked;
                     let declared = match declared {
                         Some(d) if !infer_vars.is_empty() => {
@@ -345,7 +342,7 @@ impl FnCx<'_> {
 
 #[cfg(test)]
 mod tests {
-    use crate::{Edition, EntryMode, Module, Package, check};
+    use crate::{EntryMode, Module, Package, check};
     use carrot_diag::{Diagnostics, SourceMap};
     use carrot_tir::{ExprKind, Stmt};
 
@@ -368,7 +365,6 @@ fn main() {
         let pkg = Package {
             name: "app".to_string(),
             is_root: true,
-            edition: Edition::E2024,
             deps: Vec::new(),
             root_module: Some(0),
             official: Vec::new(),

@@ -28,7 +28,7 @@ use std::io::{self, Read, Seek, Write};
 pub const MAGIC: [u8; 8] = *b"CTLIB\x00\r\n";
 /// The layout of the records. A reader rejects any other version.
 // Stored-view summaries, closure markers and the native inline String ABI cannot mix with earlier archives.
-pub const VERSION: u32 = 22;
+pub const VERSION: u32 = 23;
 
 const HEADER_LEN: usize = 48;
 const SECTION_ENTRY_LEN: usize = 24;
@@ -174,8 +174,6 @@ pub struct ModuleData {
 pub struct LibraryData {
     /// The package name.
     pub name: String,
-    /// The edition the package is written against (`2027`).
-    pub edition: String,
     /// The module other packages reach as `use <package>`, as an index into `modules`.
     pub root_module: Option<usize>,
     /// What the library was built from and by: a cache uses it to decide whether the library is current.
@@ -237,7 +235,6 @@ pub fn write_to(lib: &LibraryData, out: &mut dyn Write, extra: &[([u8; 4], &[u8]
     let syntax = blobs(lib.modules.iter().map(|m| m.syntax.as_deref()));
 
     let name = strings.id(&lib.name);
-    let edition = strings.id(&lib.edition);
     let key = strings.id(&lib.key);
     for (index, module) in lib.modules.iter().enumerate() {
         let index = to_u32(index, "module count");
@@ -282,10 +279,10 @@ pub fn write_to(lib: &LibraryData, out: &mut dyn Write, extra: &[([u8; 4], &[u8]
         &mut meta,
         &[
             name,
-            edition,
             lib.root_module.map_or(NONE, |m| to_u32(m, "module count")),
             to_u32(lib.modules.len(), "module count"),
             key,
+            0,
             0,
             0,
             0,
@@ -647,16 +644,16 @@ impl<'a> Library<'a> {
             }
         }
         let string = |id: u32| (id as usize) < strings;
-        if !string(self.meta.word(0)) || !string(self.meta.word(1)) || !string(self.meta.word(4)) {
+        if !string(self.meta.word(0)) || !string(self.meta.word(3)) {
             return Err(Error::Malformed("the package record names a missing string"));
         }
         if !self.mods.words().is_multiple_of(MODULE_WORDS)
-            || self.mods.words() / MODULE_WORDS != self.meta.word(3) as usize
+            || self.mods.words() / MODULE_WORDS != self.meta.word(2) as usize
         {
             return Err(Error::Malformed("the module table does not match the package record"));
         }
         let modules = self.module_count();
-        if self.meta.word(2) != NONE && self.meta.word(2) as usize >= modules {
+        if self.meta.word(1) != NONE && self.meta.word(1) as usize >= modules {
             return Err(Error::Malformed("the root module is out of range"));
         }
         for m in 0..modules {
@@ -718,20 +715,15 @@ impl<'a> Library<'a> {
         self.string(self.meta.word(0))
     }
 
-    /// The edition the package is written against.
-    pub fn edition(&self) -> &'a str {
-        self.string(self.meta.word(1))
-    }
-
     /// The module other packages reach as `use <package>`.
     pub fn root_module(&self) -> Option<usize> {
-        let root = self.meta.word(2);
+        let root = self.meta.word(1);
         (root != NONE).then_some(root as usize)
     }
 
     /// What the library was built from and by (its cache key).
     pub fn key(&self) -> &'a str {
-        self.string(self.meta.word(4))
+        self.string(self.meta.word(3))
     }
 
     /// The hash of the package's interface (CL6).
@@ -800,7 +792,6 @@ impl<'a> Library<'a> {
     pub fn to_data(&self) -> LibraryData {
         LibraryData {
             name: self.name().to_string(),
-            edition: self.edition().to_string(),
             root_module: self.root_module(),
             key: self.key().to_string(),
             interface_hash: self.interface_hash(),
@@ -891,7 +882,6 @@ mod tests {
     fn sample() -> LibraryData {
         LibraryData {
             name: "geo".into(),
-            edition: "2027".into(),
             root_module: Some(0),
             key: "key-1".into(),
             interface_hash: [1; 32],

@@ -1,4 +1,4 @@
-// The three parameter conventions: read-only borrows, `mut` borrows with a call-site marker, and `own` moves.
+// The three parameter forms: `&T` borrows, `&mut T` borrows exclusively, and `T` owns.
 
 struct Counter {
     n: i32
@@ -30,7 +30,7 @@ test "conventions on a struct" {
     assert_eq(c.get(), 5)?
     c.bump()
     assert_eq(c.get(), 6)?
-    assert_eq(c.finish(), 60)?    // own self: c is consumed
+    assert_eq(c.finish(), 60)?    // self: c is consumed
 }
 
 test "a mut integer parameter" {

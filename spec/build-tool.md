@@ -223,8 +223,8 @@ A package directory may contain auxiliary targets alongside `src/` (issue #349):
 
 When the package has `src/lib.ct`, each auxiliary target is compiled against the package as a normal library
 dependency, so it imports the package's public API via standard `use <package>.<item>` syntax. Auxiliary targets also
-see the package's `[dependencies]`, `[dev-dependencies]`, target-specific dependencies, `[features]`, `[patch]`, and
-edition (issue #2095).
+see the package's `[dependencies]`, `[dev-dependencies]`, target-specific dependencies, `[features]`, and `[patch]`
+(issue #2095).
 
 ## BT11. Target selection
 

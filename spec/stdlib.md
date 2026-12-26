@@ -4,8 +4,8 @@ The names and signatures a stage 0 program may use. They are a language decision
 change here changes the tests and the compiler together. Issues #28, #29, #30, and #31 settled this surface; the
 tests named under each section witness it.
 
-Signatures are written in Carrot. A parameter without `mut` or `own` is read-only and borrowed for the call; `mut`
-takes `mut` at the call site; `own` moves and takes no marker (`memory-rules.md`, CV). `T` is a value type that can be
+Signatures are written in Carrot. A parameter `x: T` owns its argument, `x: &T` borrows it and
+is called with `&x`, and `x: &mut T` borrows it exclusively and is called with `&mut x` (`reference-parameters.md`). `T` is a value type that can be
 stored (not a second-class view). The one implicit conversion applies throughout: a `String` passed where a `str`
 is expected is borrowed as a `str` (IC1).
 
@@ -58,7 +58,7 @@ language can express it; the issue named moves it), or **blocked** (it needs the
 | `Ty::Chars` | removed | `str.chars()` returns the ordinary, lazy `Chars<str>` iterator in `std/src/text.ct`. It retains a checked view of its text and can itself be stored in a struct; `to_char_list()` collects an owned list. |
 
 Every type, function, and method the compiler provides is declared once, without a body, in `std/src/builtins.ct`
-(`fn List<T>.push(mut self, own x: T)`, `enum Option<T> { Some(T) None }`), each with its `///` documentation. The
+(`fn List<T>.push(&mut self, x: T)`, `enum Option<T> { Some(T) None }`), each with its `///` documentation. The
 compiler never loads that file, and a function or an extension method without a body in a program is E0001. The
 language server parses it like a standard-library module, so hover, completion, signature help, and go to definition
 read one source, and `crates/carrot_lsp/src/builtins.rs` has no table (issue #1017). Moving a type's representation out of
@@ -153,13 +153,13 @@ fn stdout(): Stdout
 fn stderr(): Stderr
 fn stdin(): Stdin
 
-Stdout: Write { }                    // write(mut self, data: [u8]), flush(mut self), and the Write defaults
+Stdout: Write { }                    // write(&mut self, data: [u8]), flush(&mut self), and the Write defaults
 Stderr: Write { }
-Stdin: Read, BufRead { }             // read(mut self, ...), read_until(mut self, ...), read_line, read_to_string
+Stdin: Read, BufRead { }             // read(&mut self, ...), read_until(&mut self, ...), read_line, read_to_string
 
-Stdout { fn is_terminal(self): bool }
-Stderr { fn is_terminal(self): bool }
-Stdin  { fn is_terminal(self): bool }
+Stdout { fn is_terminal(&self): bool }
+Stderr { fn is_terminal(&self): bool }
+Stdin  { fn is_terminal(&self): bool }
 ```
 
 - `Stdout.write` appends all of `data` to the buffer `print` and `println` use, so the bytes of the handle and of
@@ -190,7 +190,7 @@ Stdin  { fn is_terminal(self): bool }
   bytes `read_until` appended before it stay in `buf`.
 - A read error is `IoError.Read` with the path `<stdin>`, the portable kind, and the OS code (`errors.md`,
   ERR10-ERR11).
-- Because the handles implement interfaces whose methods take `mut self`, a handle is bound with `mut`
+- Because the handles implement interfaces whose methods take `&mut self`, a handle is bound with `mut`
   (`let mut out = stdout()`); a temporary such as `stdout().write_line("x")` needs no binding.
 - `is_terminal` asks the operating system whether that stream is a terminal. It is false under the conformance
   runner, for a pipe, and for a file.
@@ -206,60 +206,60 @@ Stdin  { fn is_terminal(self): bool }
 
 ```
 interface Read {
-    fn read(mut self, mut buf: List<u8>, max: usize): Result<usize, IoError>
-    fn read_exact(mut self, mut buf: List<u8>, count: usize): Result<(), IoError>
-    fn read_to_end(mut self, mut buf: List<u8>): Result<usize, IoError>
-    fn read_to_string(mut self): Result<String, IoError>
+    fn read(&mut self, buf: &mut List<u8>, max: usize): Result<usize, IoError>
+    fn read_exact(&mut self, buf: &mut List<u8>, count: usize): Result<(), IoError>
+    fn read_to_end(&mut self, buf: &mut List<u8>): Result<usize, IoError>
+    fn read_to_string(&mut self): Result<String, IoError>
 }
 
 interface Write {
-    fn write(mut self, data: [u8]): Result<usize, IoError>
-    fn flush(mut self): Result<(), IoError>
-    fn write_all(mut self, data: [u8]): Result<(), IoError>
-    fn write_text(mut self, text: str): Result<(), IoError>
-    fn write_line(mut self, text: str): Result<(), IoError>
+    fn write(&mut self, data: [u8]): Result<usize, IoError>
+    fn flush(&mut self): Result<(), IoError>
+    fn write_all(&mut self, data: [u8]): Result<(), IoError>
+    fn write_text(&mut self, text: str): Result<(), IoError>
+    fn write_line(&mut self, text: str): Result<(), IoError>
 }
 
 enum SeekFrom: Clone, Copy, Eq, Debug { Start(u64), End(i64), Current(i64) }
 
 interface Seek {
-    fn seek(mut self, from: SeekFrom): Result<u64, IoError>
-    fn position(mut self): Result<u64, IoError>
-    fn rewind(mut self): Result<(), IoError>
+    fn seek(&mut self, from: SeekFrom): Result<u64, IoError>
+    fn position(&mut self): Result<u64, IoError>
+    fn rewind(&mut self): Result<(), IoError>
 }
 
 interface BufRead requires Read {
-    fn read_until(mut self, delim: u8, mut buf: List<u8>): Result<usize, IoError>
-    fn read_line(mut self): Result<Option<String>, IoError>
-    fn lines(own self): Lines<Self>                  // Iterator<Result<String, IoError>>
+    fn read_until(&mut self, delim: u8, buf: &mut List<u8>): Result<usize, IoError>
+    fn read_line(&mut self): Result<Option<String>, IoError>
+    fn lines(self): Lines<Self>                  // Iterator<Result<String, IoError>>
 }
 
-fn copy<R: Read, W: Write>(mut from: R, mut to: W): Result<u64, IoError>
+fn copy<R: Read, W: Write>(from: &mut R, to: &mut W): Result<u64, IoError>
 
 struct Cursor {                                      // reads, writes, and seeks in a List<u8>
-    fn new(own data: List<u8>): Cursor
+    fn new(data: List<u8>): Cursor
     fn empty(): Cursor
     fn from_text(text: str): Cursor
-    fn get_ref(self): &List<u8>
-    fn into_inner(own self): List<u8>
+    fn get_ref(&self): &List<u8>
+    fn into_inner(self): List<u8>
 }
 
 struct BufReader<R: Read> {                          // Read, BufRead, and Seek when R is Seek
-    fn new(own inner: R): BufReader<R>               // a 4096-byte buffer
-    fn with_capacity(capacity: usize, own inner: R): BufReader<R>
-    fn get_ref(self): &R
-    fn buffered(self): usize
-    fn into_inner(own self): R
+    fn new(inner: R): BufReader<R>               // a 4096-byte buffer
+    fn with_capacity(capacity: usize, inner: R): BufReader<R>
+    fn get_ref(&self): &R
+    fn buffered(&self): usize
+    fn into_inner(self): R
 }
 
 struct BufWriter<W: Write> {                         // Write, and Seek when W is Seek
-    fn new(own inner: W): BufWriter<W>               // a 4096-byte buffer
-    fn with_capacity(capacity: usize, own inner: W): BufWriter<W>
-    fn with_buffer(own buffer: List<u8>, own inner: W): BufWriter<W>
-    fn get_ref(self): &W
-    fn buffered(self): usize
-    fn into_inner(own self): Result<W, IoError>
-    fn into_parts(own self): Result<(W, List<u8>), IoError>
+    fn new(inner: W): BufWriter<W>               // a 4096-byte buffer
+    fn with_capacity(capacity: usize, inner: W): BufWriter<W>
+    fn with_buffer(buffer: List<u8>, inner: W): BufWriter<W>
+    fn get_ref(&self): &W
+    fn buffered(&self): usize
+    fn into_inner(self): Result<W, IoError>
+    fn into_parts(self): Result<(W, List<u8>), IoError>
 }
 ```
 
@@ -353,8 +353,8 @@ fn from_le_bytes(b: [u8; N]): T        fn from_be_bytes(b: [u8; N]): T        fn
 // arithmetic
 fn pow(self, exp: u32): T              // overflow panics in debug, wraps in release, like `*`
 fn wrapping_pow(self, exp: u32): T     fn checked_pow(self, exp: u32): Option<T>     fn saturating_pow(self, exp: u32): T
-fn saturating_add/sub/mul(self, other: T): T
-fn overflowing_add/sub/mul(self, other: T): (T, bool)
+fn saturating_add/sub/mul(&self, other: T): T
+fn overflowing_add/sub/mul(&self, other: T): (T, bool)
 fn checked_div(self, other: T): Option<T>      fn checked_rem(self, other: T): Option<T>   // None for 0, and for MIN / -1
 fn checked_neg(self): Option<T>        fn wrapping_neg(self): T
 fn checked_shl/checked_shr(self, n: u32): Option<T>   // None when n >= BITS
@@ -445,7 +445,7 @@ fn T.hypot(self, other: T): T
 // Written in `std`.
 fn T.is_nan(self): bool              fn T.is_infinite(self): bool       fn T.is_finite(self): bool
 fn T.is_sign_negative(self): bool    fn T.signum(self): T               fn T.fract(self): T
-fn T.log(self, base: T): T           fn T.min(self, other: T): T        fn T.max(self, other: T): T
+fn T.log(&self, base: T): T           fn T.min(self, other: T): T        fn T.max(self, other: T): T
 fn T.clamp(self, min: T, max: T): T  fn T.to_degrees(self): T           fn T.to_radians(self): T
 fn T.total_cmp(self, other: T): Ordering     // the float order; floats have no `cmp`
 
@@ -654,31 +654,31 @@ Tests: `std/src/unicode.ct`.
 type takes part in an operator by implementing one of them (`operators.md`, OP1-OP2):
 
 ```
-interface Add      { fn add(self, other: Self): Self }
-interface Sub      { fn sub(self, other: Self): Self }
-interface Mul      { fn mul(self, other: Self): Self }
-interface Div      { fn div(self, other: Self): Self }
-interface Rem      { fn rem(self, other: Self): Self }
-interface BitAnd   { fn bitand(self, other: Self): Self }
-interface BitOr    { fn bitor(self, other: Self): Self }
-interface BitXor   { fn bitxor(self, other: Self): Self }
-interface Neg      { fn neg(self): Self }
-interface Not      { fn not(self): Self }
+interface Add      { fn add(&self, other: &Self): Self }
+interface Sub      { fn sub(&self, other: &Self): Self }
+interface Mul      { fn mul(&self, other: &Self): Self }
+interface Div      { fn div(&self, other: &Self): Self }
+interface Rem      { fn rem(&self, other: &Self): Self }
+interface BitAnd   { fn bitand(&self, other: &Self): Self }
+interface BitOr    { fn bitor(&self, other: &Self): Self }
+interface BitXor   { fn bitxor(&self, other: &Self): Self }
+interface Neg      { fn neg(&self): Self }
+interface Not      { fn not(&self): Self }
 
 interface Eq {
-    fn eq(self, other: Self): bool
-    fn ne(self, other: Self): bool      // default: !self.eq(other)
+    fn eq(&self, other: &Self): bool
+    fn ne(&self, other: &Self): bool      // default: !self.eq(other)
 }
 
 interface Ord {
-    fn lt(self, other: Self): bool
-    fn le(self, other: Self): bool      // default: !self.gt(other)
-    fn gt(self, other: Self): bool      // default: other.lt(self)
-    fn ge(self, other: Self): bool      // default: !self.lt(other)
+    fn lt(&self, other: &Self): bool
+    fn le(&self, other: &Self): bool      // default: !self.gt(other)
+    fn gt(&self, other: &Self): bool      // default: other.lt(&self)
+    fn ge(&self, other: &Self): bool      // default: !self.lt(other)
 }
 
-interface Index<T>    { fn index(self, i: usize): &T }
-interface IndexMut<T> { fn index_mut(mut self, i: usize): &mut T }
+interface Index<T>    { fn index(&self, i: usize): &T }
+interface IndexMut<T> { fn index_mut(&mut self, i: usize): &mut T }
 ```
 
 The built-in operators and the `Eq`/`Ord` derives always win over an implementation, both operands have the same
@@ -695,14 +695,14 @@ A string literal has type `str`. `str` is a copied, second-class view; `String` 
 struct String {
     fn new(): String                  // associated function: String.new()
     fn from(s: str): String           // associated function: String.from(s); copies
-    fn push_str(mut self, s: str)
-    fn push(mut self, c: char)
-    fn len(self): usize               // bytes, not characters
-    fn starts_with(self, prefix: str): bool
-    fn find(self, c: char): Option<usize>        // byte offset of the first occurrence
-    fn find_str(self, needle: str): Option<usize> // byte offset of the first occurrence
-    fn as_str(self): str
-    fn clone(self): String            // deep copy of the buffer
+    fn push_str(&mut self, s: str)
+    fn push(&mut self, c: char)
+    fn len(&self): usize               // bytes, not characters
+    fn starts_with(&self, prefix: str): bool
+    fn find(&self, c: char): Option<usize>        // byte offset of the first occurrence
+    fn find_str(&self, needle: str): Option<usize> // byte offset of the first occurrence
+    fn as_str(&self): str
+    fn clone(&self): String            // deep copy of the buffer
 }
 ```
 
@@ -728,12 +728,12 @@ E0003.
 ### Bytes, UTF-8, and checked slicing (issue #713)
 
 ```
-fn as_bytes(self): [u8]                 // a view of the UTF-8 bytes; built in, no copy
+fn as_bytes(&self): [u8]                 // a view of the UTF-8 bytes; built in, no copy
 fn bytes(self): [u8]                    // the iterator spelling of as_bytes
-fn String.into_bytes(own self): List<u8> // the bytes as an owned list; the string is consumed
+fn String.into_bytes(self): List<u8> // the bytes as an owned list; the string is consumed
 
 error enum Utf8Error { Invalid { index: usize } "invalid UTF-8 at byte {index}" }
-fn String.from_utf8(own bytes: List<u8>): Result<String, Utf8Error>   // associated function
+fn String.from_utf8(bytes: List<u8>): Result<String, Utf8Error>   // associated function
 fn str.from_utf8(bytes: [u8]): Result<str, Utf8Error>                  // associated function; a view
 fn String.from_utf8_lossy(bytes: [u8]): String                         // associated function
 
@@ -744,7 +744,7 @@ fn rfind(self, c: char): Option<usize>              // byte offset of the last o
 fn rfind_str(self, needle: str): Option<usize>      // "" matches at the end
 fn match_indices(self, needle: str): MatchIndices<str> // lazy iterator of `(usize, str)`; "" panics
 fn find_all(self, needle: str): MatchIndices<str>      // the same as match_indices
-fn get(self, from: usize, to: usize): Option<str>      // the checked, boundary-aware slice
+fn get(&self, from: usize, to: usize): Option<str>      // the checked, boundary-aware slice
 ```
 
 `as_bytes` is a `[u8]` view of the string's storage, so it copies nothing and keeps the string borrowed; `bytes`
@@ -762,7 +762,7 @@ checked slice: it returns `Option.None` when the range is reversed, past the end
 view otherwise.
 
 The unchecked reinterpretation behind `str.from_utf8` is the primitive `__view_as_text(view: [u8]): str`, and the
-unchecked buffer adoption behind `String.from_utf8` is `__bytes_into_string(own bytes: List<u8>): String`; both
+unchecked buffer adoption behind `String.from_utf8` is `__bytes_into_string(bytes: List<u8>): String`; both
 require an `unsafe` block (E0161). `std` calls them only after validating the bytes, so an ordinary program cannot
 make a `str` or `String` that is not UTF-8. `str.from_utf8` and `String.from_utf8` are associated functions resolved
 by name; `as_bytes` is a compiler-provided method.
@@ -784,19 +784,19 @@ Tests: `std/src/text.ct`, and the compile-fail cases `m24_stdlib/string_bytes_se
 
 ```
 fn String.with_capacity(capacity: usize): String   // associated function: an empty string with room for `capacity` bytes
-fn capacity(self): usize                           // the buffer's capacity in bytes
-fn reserve(mut self, additional: usize)            // room for `additional` more bytes; keeps the contents
-fn shrink_to_fit(mut self)                         // shrinks the buffer to the length
-fn clear(mut self)                                 // empties the string; keeps the buffer
-fn truncate(mut self, byte_len: usize)
-fn pop(mut self): Option<char>
-fn insert(mut self, byte_idx: usize, c: char)
-fn insert_str(mut self, byte_idx: usize, s: str)          // built in
-fn remove(mut self, byte_idx: usize): char
-fn retain<F: FnMut(char): bool>(mut self, f: F)
-fn drain(mut self, from: usize, to: usize): String         // the removed bytes, as a new string
-fn replace_range(mut self, from: usize, to: usize, s: str) // built in
-fn split_off(mut self, byte_idx: usize): String            // the text from `byte_idx` on
+fn capacity(&self): usize                           // the buffer's capacity in bytes
+fn reserve(&mut self, additional: usize)            // room for `additional` more bytes; keeps the contents
+fn shrink_to_fit(&mut self)                         // shrinks the buffer to the length
+fn clear(&mut self)                                 // empties the string; keeps the buffer
+fn truncate(&mut self, byte_len: usize)
+fn pop(&mut self): Option<char>
+fn insert(&mut self, byte_idx: usize, c: char)
+fn insert_str(&mut self, byte_idx: usize, s: str)          // built in
+fn remove(&mut self, byte_idx: usize): char
+fn retain<F: FnMut(char): bool>(&mut self, f: F)
+fn drain(&mut self, from: usize, to: usize): String         // the removed bytes, as a new string
+fn replace_range(&mut self, from: usize, to: usize, s: str) // built in
+fn split_off(&mut self, byte_idx: usize): String            // the text from `byte_idx` on
 fn repeat(self, count: usize): String                      // the text `count` times (see "Text helpers")
 ```
 
@@ -848,7 +848,7 @@ fn str.to_char_list(self): List<char>
 fn str.char_indices(self): CharIndices<str>           // lazy double-ended iterator of `(usize, char)`
 fn str.reverse_chars(self): String
 fn str.slice_chars(self, start: usize, end: usize): String   // by character index; an index past the end stops there
-fn List<char>.collect_string(self): String
+fn List<char>.collect_string(&self): String
 ```
 
 Tests: `std/src/text.ct` (a text with one-, two-, and three-byte characters), and the non-ASCII cases of
@@ -879,8 +879,8 @@ receiver (`trim_end` scans backward). `replace`, `repeat`, `reverse_chars`, `sli
 `List<String>.join`, `String.retain`, and `String.into_bytes` reserve their output capacity up front.
 
 ```
-fn str.is_empty(self): bool
-fn str.contains(self, needle: str): bool                // "" is contained everywhere
+fn str.is_empty(&self): bool
+fn str.contains(&self, needle: str): bool                // "" is contained everywhere
 fn str.ends_with(self, suffix: str): bool
 fn str.trim(self): str                                  // also trim_start, trim_end; Unicode white space
 fn str.split(self, sep: str): Split<str>                // keeps empty pieces; an empty `sep` panics
@@ -889,7 +889,7 @@ fn str.rsplit(self, sep: str): RSplit<str>              // backward scan, last p
 fn str.rsplit_char(self, c: char): RSplitChar<str>      // double-ended, backward scan
 fn str.split_whitespace(self): SplitWhitespace<str>     // double-ended; runs of non-white-space characters
 fn str.lines(self): Lines<str>                          // double-ended; at `\n`, stripping preceding `\r`
-fn str.replace(self, from: str, to: str): String        // an empty `from` panics
+fn str.replace(&self, from: str, to: str): String        // an empty `from` panics
 fn str.strip_prefix(self, prefix: str): Option<str>     // a view of the receiver
 fn str.strip_suffix(self, suffix: str): Option<str>
 fn str.repeat(self, count: usize): String
@@ -898,9 +898,9 @@ fn str.to_uppercase(self): String
 fn str.to_ascii_lowercase(self): String
 fn str.to_ascii_uppercase(self): String
 fn str.eq_ignore_ascii_case(self, other: str): bool
-fn String.make_ascii_lowercase(mut self)                // converts ASCII A-Z in place
-fn String.make_ascii_uppercase(mut self)                // converts ASCII a-z in place
-fn List<String>.join(self, sep: str): String
+fn String.make_ascii_lowercase(&mut self)                // converts ASCII A-Z in place
+fn String.make_ascii_uppercase(&mut self)                // converts ASCII a-z in place
+fn List<String>.join(&self, sep: str): String
 ```
 
 When two standard modules extend different receivers under one name (`Option.replace`, `str.replace`), the prelude
@@ -917,7 +917,7 @@ error enum DecodeError : Copy, Clone, Eq, Debug {
     TrailingBits { index: usize }, InvalidInput,
 }
 
-fn str.to_utf8(self): List<u8>             fn String.to_utf8(self): List<u8>
+fn str.to_utf8(&self): List<u8>             fn String.to_utf8(&self): List<u8>
 fn from_utf8(data: [u8]): Result<String, DecodeError>
 fn to_utf16(text: str): List<u16>              fn from_utf16(units: [u16]): Option<String>   // None: unpaired surrogate
 fn from_utf16_lossy(units: [u16]): String      // U+FFFD for each unpaired surrogate (issue #2075)
@@ -952,8 +952,8 @@ fn base58_decode(text: str): Result<List<u8>, DecodeError>
 fn base58_decode_to(text: str, out: &mut List<u8>): Result<usize, DecodeError>
 
 struct AsciiSet : Copy, Clone, Eq, Debug {
-    fn empty(): AsciiSet   fn add(self, b: u8): AsciiSet   fn remove(self, b: u8): AsciiSet
-    fn union(self, other: AsciiSet): AsciiSet   fn contains(self, b: u8): bool
+    fn empty(): AsciiSet   fn add(&self, b: u8): AsciiSet   fn remove(&self, b: u8): AsciiSet
+    fn union(&self, other: AsciiSet): AsciiSet   fn contains(&self, b: u8): bool
 }
 const ASCII_CONTROLS, URL_FRAGMENT, URL_QUERY, URL_PATH, URL_USERINFO, URL_COMPONENT, URL_FORM,
       URL_UNRESERVED, NON_ALPHANUMERIC: AsciiSet
@@ -970,8 +970,8 @@ fn form_decode_lenient(text: str): String
 fn url_encode(text: str): String
 fn url_decode(text: str): Result<String, DecodeError>
 
-fn List<u8>.to_hex(self): String           fn List<u8>.to_base64(self): String
-fn List<u8>.to_base64_url(self): String    fn List<u8>.to_text(self): Result<String, DecodeError>
+fn List<u8>.to_hex(&self): String           fn List<u8>.to_base64(&self): String
+fn List<u8>.to_base64_url(&self): String    fn List<u8>.to_text(&self): Result<String, DecodeError>
 ```
 
 These are the only encoders in the repository: the official packages (`protobuf`'s base64, `http`'s query strings,
@@ -1061,19 +1061,19 @@ generated fixtures are current, and runs 680 seeded random inputs across every s
 ```
 struct BytesMut {                         // a growable, owned buffer
     fn new(): BytesMut                    fn from_list(data: List<u8>): BytesMut     fn from_text(text: str): BytesMut
-    fn len(self): usize                   fn is_empty(self): bool                    fn get(self, i: usize): Option<u8>
-    fn push(mut self, byte: u8)           fn extend(mut self, bytes: [u8])           fn push_text(mut self, text: str)
-    fn truncate(mut self, len: usize)     fn clear(mut self)
-    fn as_slice(self): [u8]               fn to_list(self): List<u8>                 fn into_list(own self): List<u8>
-    fn freeze(own self): Bytes
+    fn len(&self): usize                   fn is_empty(&self): bool                    fn get(&self, i: usize): Option<u8>
+    fn push(&mut self, byte: u8)           fn extend(&mut self, bytes: [u8])           fn push_text(&mut self, text: str)
+    fn truncate(&mut self, len: usize)     fn clear(&mut self)
+    fn as_slice(&self): [u8]               fn to_list(&self): List<u8>                 fn into_list(self): List<u8>
+    fn freeze(self): Bytes
 }
 
 struct Bytes {                            // read-only; clones and slices share storage
     fn new(): Bytes                       fn from_list(data: List<u8>): Bytes        fn from_text(text: str): Bytes
-    fn len(self): usize                   fn is_empty(self): bool                    fn get(self, i: usize): Option<u8>
-    fn as_slice(self): [u8]               fn to_list(self): List<u8>
-    fn slice(self, from: usize, to: usize): Bytes                fn split_at(self, mid: usize): (Bytes, Bytes)
-    fn to_text(self): Result<String, DecodeError>                fn to_hex(self): String
+    fn len(&self): usize                   fn is_empty(&self): bool                    fn get(&self, i: usize): Option<u8>
+    fn as_slice(&self): [u8]               fn to_list(&self): List<u8>
+    fn slice(&self, from: usize, to: usize): Bytes                fn split_at(&self, mid: usize): (Bytes, Bytes)
+    fn to_text(&self): Result<String, DecodeError>                fn to_hex(&self): String
 }
 ```
 
@@ -1095,9 +1095,9 @@ section take `as_slice()`.
 
 ```
 interface Allocator {
-    fn allocate(mut self, size: usize, align: usize): CPtr<u8>
-    fn reallocate(mut self, ptr: CPtr<u8>, old_size: usize, new_size: usize, align: usize): CPtr<u8>
-    fn deallocate(mut self, ptr: CPtr<u8>, size: usize, align: usize)
+    fn allocate(&mut self, size: usize, align: usize): CPtr<u8>
+    fn reallocate(&mut self, ptr: CPtr<u8>, old_size: usize, new_size: usize, align: usize): CPtr<u8>
+    fn deallocate(&mut self, ptr: CPtr<u8>, size: usize, align: usize)
 }
 
 struct Global { }                       // the default allocator; zero-sized, stored nowhere
@@ -1140,35 +1140,35 @@ struct List<T, A = Global> {
     fn new_in(alloc: A): List<T, A>   // takes the allocator value to store (`allocators.md`, AL4)
     fn with_capacity(n: usize): List<T, A>            // only when A is `Global`
     fn with_capacity_in(n: usize, alloc: A): List<T, A>
-    fn push(mut self, value: T)       // takes ownership of the value
-    fn pop(mut self): Option<T>
-    fn len(self): usize
-    fn capacity(self): usize
-    fn is_empty(self): bool
-    fn last(self): Option<&T>
-    fn first(self): Option<&T>
-    fn first_mut(mut self): Option<&mut T>
-    fn last_mut(mut self): Option<&mut T>
-    fn get(self, index: usize): Option<&T>
-    fn get_mut(mut self, index: usize): Option<&mut T>
-    fn reserve(mut self, additional: usize)
-    fn reserve_exact(mut self, additional: usize)
-    fn shrink_to_fit(mut self)
-    fn clone_compact(self): List<T>                  // only Global, needs Clone on T
-    fn insert(mut self, index: usize, value: T)
-    fn remove(mut self, index: usize): T
-    fn swap(mut self, a: usize, b: usize)
-    fn swap_remove(mut self, index: usize): T
-    fn truncate(mut self, len: usize)
-    fn split_off(mut self, index: usize): List<T>
-    fn append(mut self, own other: List<T, A>)
-    fn drain(mut self, range: Range<usize>): ListIntoIter<T>   // also `lo..=hi`
-    fn extend_from_slice(mut self, other: [T])   // needs Clone on T
-    fn clear(mut self)
-    fn contains(self, value: T): bool // needs == on T
-    fn sort(mut self)                 // ascending; needs < on T
-    fn iter(self): [T]                // borrows: `T` if Copy, else `&T`
-    fn into_iter(own self): ListIntoIter<T, A>   // consumes the list, carrying the allocator
+    fn push(&mut self, value: T)       // takes ownership of the value
+    fn pop(&mut self): Option<T>
+    fn len(&self): usize
+    fn capacity(&self): usize
+    fn is_empty(&self): bool
+    fn last(&self): Option<&T>
+    fn first(&self): Option<&T>
+    fn first_mut(&mut self): Option<&mut T>
+    fn last_mut(&mut self): Option<&mut T>
+    fn get(&self, index: usize): Option<&T>
+    fn get_mut(&mut self, index: usize): Option<&mut T>
+    fn reserve(&mut self, additional: usize)
+    fn reserve_exact(&mut self, additional: usize)
+    fn shrink_to_fit(&mut self)
+    fn clone_compact(&self): List<T>                  // only Global, needs Clone on T
+    fn insert(&mut self, index: usize, value: T)
+    fn remove(&mut self, index: usize): T
+    fn swap(&mut self, a: usize, b: usize)
+    fn swap_remove(&mut self, index: usize): T
+    fn truncate(&mut self, len: usize)
+    fn split_off(&mut self, index: usize): List<T>
+    fn append(&mut self, other: List<T, A>)
+    fn drain(&mut self, range: Range<usize>): ListIntoIter<T>   // also `lo..=hi`
+    fn extend_from_slice(&mut self, other: [T])   // needs Clone on T
+    fn clear(&mut self)
+    fn contains(&self, value: &T): bool // needs == on T
+    fn sort(&mut self)                 // ascending; needs < on T
+    fn iter(&self): [T]                // borrows: `T` if Copy, else `&T`
+    fn into_iter(self): ListIntoIter<T, A>   // consumes the list, carrying the allocator
 }
 ```
 
@@ -1207,7 +1207,7 @@ spare room. Use `clone()` to retain the reservation or explicitly `reserve` more
 
 The accessors that answer instead of panicking: `get(i)` and `get_mut(i)` are `Option.Some` only when `i < len`, and
 `first`, `first_mut`, `last`, `last_mut`, and `is_empty` describe the ends and the emptiness. The `get_mut`,
-`first_mut`, and `last_mut` receivers are `mut self`: they hand out a mutable view of an element and keep the list
+`first_mut`, and `last_mut` receivers are `&mut self`: they hand out a mutable view of an element and keep the list
 exclusively borrowed until the view's last use (E0111), so nothing that may move the buffer is allowed while it is
 live.
 
@@ -1246,39 +1246,39 @@ viewed, as in `xs.as_slice().binary_search(...)`. That was the decision
 the issue asked for: an explicit method for lists, an implicit view for arrays.
 
 ```
-fn [T].is_empty(self): bool
-fn [T].first(self): Option<&T>
-fn [T].last(self): Option<&T>
-fn [T].get(self, i: usize): Option<&T>             // checked indexing; `None` when out of bounds
-fn [T].get(self, range): Option<[T]>               // checked slicing; `None` when out of bounds or reversed
-fn [T].contains(self, value: T): bool              // needs `Eq`
-fn [T].starts_with(self, prefix: [T]): bool        // needs `Eq`
+fn [T].is_empty(&self): bool
+fn [T].first(&self): Option<&T>
+fn [T].last(&self): Option<&T>
+fn [T].get(&self, i: usize): Option<&T>             // checked indexing; `None` when out of bounds
+fn [T].get(&self, range): Option<[T]>               // checked slicing; `None` when out of bounds or reversed
+fn [T].contains(&self, value: &T): bool              // needs `Eq`
+fn [T].starts_with(&self, prefix: [T]): bool        // needs `Eq`
 fn [T].ends_with(self, suffix: [T]): bool          // needs `Eq`
-fn [T].split_at(self, mid: usize): ([T], [T])      // panics when `mid > len`
-fn [T].split_at_mut(mut self, mid: usize): ([T], [T])
+fn [T].split_at(&self, mid: usize): ([T], [T])      // panics when `mid > len`
+fn [T].split_at_mut(&mut self, mid: usize): ([T], [T])
 fn [T].split_first(self): Option<(&T, [T])>
 fn [T].split_last(self): Option<(&T, [T])>
-fn [T].binary_search(self, value: T): Result<usize, usize>                  // needs `Ord`
+fn [T].binary_search(self, value: &T): Result<usize, usize>                  // needs `Ord`
 fn [T].binary_search_by<F: FnMut(&T): Ordering>(self, f: F): Result<usize, usize>
-fn [T].binary_search_by_key<K: Ord, F: FnMut(&T): K>(self, key: K, f: F): Result<usize, usize>
-fn [T].to_list(self): List<T>                      // needs `Clone`
+fn [T].binary_search_by_key<K: Ord, F: FnMut(&T): K>(self, key: &K, f: F): Result<usize, usize>
+fn [T].to_list(&self): List<T>                      // needs `Clone`
 fn [T].chunks(self, n: usize): chunks iterator     // panics when `n == 0`
 fn [T].chunks_exact(self, n: usize): chunks iterator
 fn [T].windows(self, n: usize): windows iterator   // panics when `n == 0`
-fn [T].swap(mut self, a: usize, b: usize)          // panics when an index is out of bounds
-fn [T].reverse(mut self)
-fn [T].fill(mut self, value: T)                    // needs `Clone`; drops each old element
-fn [T].copy_from_slice(mut self, other: [T])       // needs `Copy`; panics on a length mismatch
-fn [T].clone_from_slice(mut self, other: [T])      // needs `Clone`; panics on a length mismatch
-fn [T].sort(mut self)                              // needs `Ord`; stable
-fn [T].sort_by<F: FnMut(&T, &T): Ordering>(mut self, f: F)                     // stable
-fn [T].sort_by_key<K: Ord, F: FnMut(&T): K>(mut self, key: F)                  // stable
-fn [T].is_sorted_by<F: FnMut(&T, &T): Ordering>(self, f: F): bool
-fn [T].rotate_left(mut self, mid: usize)           // panics when `mid > len`; a no-op at 0 and `len`
-fn [T].rotate_right(mut self, mid: usize)
+fn [T].swap(&mut self, a: usize, b: usize)          // panics when an index is out of bounds
+fn [T].reverse(&mut self)
+fn [T].fill(&mut self, value: T)                    // needs `Clone`; drops each old element
+fn [T].copy_from_slice(&mut self, other: [T])       // needs `Copy`; panics on a length mismatch
+fn [T].clone_from_slice(&mut self, other: [T])      // needs `Clone`; panics on a length mismatch
+fn [T].sort(&mut self)                              // needs `Ord`; stable
+fn [T].sort_by<F: FnMut(&T, &T): Ordering>(&mut self, f: F)                     // stable
+fn [T].sort_by_key<K: Ord, F: FnMut(&T): K>(&mut self, key: F)                  // stable
+fn [T].is_sorted_by<F: FnMut(&T, &T): Ordering>(&self, f: F): bool
+fn [T].rotate_left(&mut self, mid: usize)           // panics when `mid > len`; a no-op at 0 and `len`
+fn [T].rotate_right(&mut self, mid: usize)
 fn [[T]].concat(self): List<T>                     // needs `Clone`
-fn [String].join(self, sep: str): String
-fn [str].join(self, sep: str): String
+fn [String].join(&self, sep: str): String
+fn [str].join(&self, sep: str): String
 fn [u8].is_ascii(self): bool
 fn [u8].to_ascii_lowercase(self): List<u8>         // copies non-letters unchanged
 fn [u8].to_ascii_uppercase(self): List<u8>
@@ -1286,7 +1286,7 @@ fn [u8].eq_ignore_ascii_case(self, other: [u8]): bool
 fn [u8].find_byte(self, byte: u8): Option<usize>   // index of the first occurrence (memchr); no UTF-8 precondition
 fn [u8].contains_byte(self, byte: u8): bool        // whether `byte` occurs in the slice
 fn [u8].find_bytes(self, needle: [u8]): Option<usize> // index of the first occurrence; empty needle matches at 0
-fn List<T>.as_slice(self): [T]
+fn List<T>.as_slice(&self): [T]
 ```
 
 `len`, `iter`, `get`, `last`, `to_list`, `swap`, `fill`, `copy_from_slice`, `clone_from_slice`, `chunks`,
@@ -1296,7 +1296,7 @@ standard-library extensions. `[T]`'s own `last` and `to_list` win over the `Iter
 the slice's `last` is the view `Option<&T>`, and its `to_list` makes an owned `List<T>` of clones (the iterator
 defaults are reachable on an adapter chain, where the receiver is not a slice).
 
-A method that writes takes `mut self`, so the slice must be a mutable place: `let mut view = xs[0..3]`, then
+A method that writes takes `&mut self`, so the slice must be a mutable place: `let mut view = xs[0..3]`, then
 `view.sort()`. A slice expression is accepted as the receiver when the place it views is mutable
 (`xs[0..2].sort()` and `xs.as_slice().swap(0, 1)` need a mutable `xs`, E0113 otherwise). The swap-based
 algorithms move elements byte for byte, so a non-`Copy` element is never cloned and is dropped exactly once;
@@ -1334,14 +1334,14 @@ Tests: `std/src/slice.ct`, `m24_stdlib/slice_chunks_borrow` (E0111), `m24_stdlib
 struct Map<K, V, A = Global> {
     fn new(): Map<K, V, A>            // only when A is `Global`
     fn new_in(alloc: A): Map<K, V, A> // takes the allocator value to store
-    fn insert(mut self, key: K, value: V)   // replaces an existing key's value
-    fn get(self, key: K): Option<&V>
-    fn remove(mut self, key: K): Option<V>
-    fn contains_key(self, key: K): bool
-    fn clear(mut self)
-    fn len(self): usize
-    fn iter(self): MapEntries<&Map<K, V, A>>   // yields (&K, &V)
-    fn into_iter(own self): MapIntoIter<K, V, A>   // consumes the map, yielding (K, V)
+    fn insert(&mut self, key: K, value: V)   // replaces an existing key's value
+    fn get(&self, key: &K): Option<&V>
+    fn remove(&mut self, key: &K): Option<V>
+    fn contains_key(&self, key: &K): bool
+    fn clear(&mut self)
+    fn len(&self): usize
+    fn iter(&self): MapEntries<&Map<K, V, A>>   // yields (&K, &V)
+    fn into_iter(self): MapIntoIter<K, V, A>   // consumes the map, yielding (K, V)
 }
 ```
 
@@ -1355,11 +1355,11 @@ probe cluster back instead of leaving tombstones. Keys are hashed structurally â
 ### Map in-place operations (issues #482, #1017)
 
 ```
-fn get_mut(mut self, key: K): Option<&mut V>        // a mutable view of the value, or None
-fn get_or_insert(mut self, key: K, value: V): &mut V
-fn get_or_insert_with<F: FnOnce(): V>(mut self, key: K, make: F): &mut V
-fn update<F: FnOnce(&mut V)>(mut self, key: K, change: F): bool
-fn upsert<F: FnOnce(&mut V)>(mut self, key: K, value: V, change: F)
+fn get_mut(&mut self, key: &K): Option<&mut V>        // a mutable view of the value, or None
+fn get_or_insert(&mut self, key: K, value: V): &mut V
+fn get_or_insert_with<F: FnOnce(): V>(&mut self, key: K, make: F): &mut V
+fn update<F: FnOnce(&mut V)>(&mut self, key: &K, change: F): bool
+fn upsert<F: FnOnce(&mut V)>(&mut self, key: K, value: V, change: F)
 ```
 
 The `&mut V` these return keeps the map exclusively borrowed until its last use (a `m.insert(...)` while it is live
@@ -1381,26 +1381,26 @@ bound of the iterator's `size_hint`. Tests: `m24_stdlib/map_single_probe`.
 ### Map views, updates, and construction (issue #712)
 
 ```
-fn is_empty(self): bool
+fn is_empty(&self): bool
 
 // views: the borrowing iterators are second-class like every iterator over borrowed storage
-fn keys(self): MapKeys<...>                    // yields &K, in iteration order
-fn values(self): MapValues<...>                // yields &V
-fn into_keys(own self): MapIntoKeys<...>       // consumes the map; yields K
-fn into_values(own self): MapIntoValues<...>   // consumes the map; yields V
+fn keys(&self): MapKeys<...>                    // yields &K, in iteration order
+fn values(&self): MapValues<...>                // yields &V
+fn into_keys(self): MapIntoKeys<...>       // consumes the map; yields K
+fn into_values(self): MapIntoValues<...>   // consumes the map; yields V
 
 // in-place updates
-fn get_mut(mut self, key: K): Option<&mut V>
-fn get_or(mut self, key: K, default: V): &V
-fn remove_entry(mut self, key: K): Option<(K, V)>
-fn retain<F: FnMut(&K, &V): bool>(mut self, f: F)
-fn drain(mut self): MapIntoIter<K, V>                             // default allocator only
-fn extend<I: Iterator<(K, V)>>(mut self, items: I) where K: Eq
+fn get_mut(&mut self, key: &K): Option<&mut V>
+fn get_or(&mut self, key: K, default: V): &V
+fn remove_entry(&mut self, key: &K): Option<(K, V)>
+fn retain<F: FnMut(&K, &V): bool>(&mut self, f: F)
+fn drain(&mut self): MapIntoIter<K, V>                             // default allocator only
+fn extend<I: Iterator<(K, V)>>(&mut self, items: I) where K: Eq
 
 // capacity: the table keeps a power-of-two slot count and the 3/4 load factor
 fn with_capacity(capacity: usize): Map<K, V>       // associated function; default allocator only
-fn reserve(mut self, additional: usize)
-fn shrink_to_fit(mut self)
+fn reserve(&mut self, additional: usize)
+fn shrink_to_fit(&mut self)
 ```
 
 `keys` and `values` borrow the map for the iterator's whole life and yield views, so the map cannot be changed
@@ -1452,32 +1452,32 @@ takes an allocator as its last type argument and stores it (`allocators.md`).
 ```
 struct Set<T: Eq, A: Allocator = Global> {
     fn new(): Set<T>                               // only when A is `Global`
-    fn new_in(own alloc: A): Set<T, A>
-    fn from_list(own items: List<T>): Set<T>       // a repeated element is stored once
-    fn from<const N: usize>(own items: [T; N]): Set<T>   // from an array (issue #708)
-    fn len(self): usize
-    fn is_empty(self): bool
-    fn contains(self, value: T): bool
-    fn insert(mut self, own value: T): bool        // false (and the new value dropped) when already present
-    fn remove(mut self, value: T): bool
-    fn clear(mut self)
-    fn extend(mut self, own items: List<T>)
-    fn extend_iter<I: Iterator<T>>(mut self, own iter: I)   // issue #708
-    fn into_list(own self): List<T>                // consumes the set, in no particular order
-    fn iter(self): SetIter<MapEntries<&Map<T, bool, A>>, T> // yields &T; `for x in set` borrows the set
+    fn new_in(alloc: A): Set<T, A>
+    fn from_list(items: List<T>): Set<T>       // a repeated element is stored once
+    fn from<const N: usize>(items: [T; N]): Set<T>   // from an array (issue #708)
+    fn len(&self): usize
+    fn is_empty(&self): bool
+    fn contains(&self, value: &T): bool
+    fn insert(&mut self, value: T): bool        // false (and the new value dropped) when already present
+    fn remove(&mut self, value: &T): bool
+    fn clear(&mut self)
+    fn extend(&mut self, items: List<T>)
+    fn extend_iter<I: Iterator<T>>(&mut self, iter: I)   // issue #708
+    fn into_list(self): List<T>                // consumes the set, in no particular order
+    fn iter(&self): SetIter<MapEntries<&Map<T, bool, A>>, T> // yields &T; `for x in set` borrows the set
 }
 
 // with `T: Clone`, the default allocator, and the result uses the default allocator
-fn to_list(self): List<T>
-fn clone(self): Set<T>
-fn union(self, other: Set<T>): Set<T>
-fn intersection(self, other: Set<T>): Set<T>
-fn difference(self, other: Set<T>): Set<T>             // in `self` and not in `other`
-fn symmetric_difference(self, other: Set<T>): Set<T>   // in exactly one of the two
+fn to_list(&self): List<T>
+fn clone(&self): Set<T>
+fn union(&self, other: &Set<T>): Set<T>
+fn intersection(&self, other: &Set<T>): Set<T>
+fn difference(&self, other: &Set<T>): Set<T>             // in `self` and not in `other`
+fn symmetric_difference(&self, other: &Set<T>): Set<T>   // in exactly one of the two
 
-fn is_subset(self, other: Set<T>): bool
-fn is_superset(self, other: Set<T>): bool
-fn is_disjoint(self, other: Set<T>): bool
+fn is_subset(&self, other: &Set<T>): bool
+fn is_superset(&self, other: &Set<T>): bool
+fn is_disjoint(&self, other: &Set<T>): bool
 ```
 
 `Set<T>` implements `Eq` (same elements, regardless of order), `Debug` (`{1, 2, 3}`, in iteration order),
@@ -1509,24 +1509,24 @@ storage, so a `const` initializer and `carrot test --interpret` run it (`const-e
 ```
 struct Deque<T> {
     fn new(): Deque<T>
-    fn from_list(own items: List<T>): Deque<T>
-    fn from<const N: usize>(own items: [T; N]): Deque<T>      // from an array (issue #708)
-    fn len(self): usize
-    fn is_empty(self): bool
-    fn push_front(mut self, own value: T)
-    fn push_back(mut self, own value: T)
-    fn pop_front(mut self): Option<T>
-    fn pop_back(mut self): Option<T>
-    fn front(self): Option<&T>
-    fn back(self): Option<&T>
-    fn get(self, i: usize): Option<&T>
-    fn clear(mut self)
-    fn extend(mut self, own items: List<T>)        // at the back, in order
-    fn extend_iter<I: Iterator<T>>(mut self, own iter: I)   // at the back, in order (issue #708)
-    fn into_list(own self): List<T>                 // front to back
-    fn iter(self): DequeIter<&Deque<T>, T>          // yields &T from the front to the back
-    fn iter_mut(mut self): DequeIterMut<&mut Deque<T>, T>   // yields &mut T from the front to the back (IT15)
-    fn clone(self): Deque<T>                        // T: Clone
+    fn from_list(items: List<T>): Deque<T>
+    fn from<const N: usize>(items: [T; N]): Deque<T>      // from an array (issue #708)
+    fn len(&self): usize
+    fn is_empty(&self): bool
+    fn push_front(&mut self, value: T)
+    fn push_back(&mut self, value: T)
+    fn pop_front(&mut self): Option<T>
+    fn pop_back(&mut self): Option<T>
+    fn front(&self): Option<&T>
+    fn back(&self): Option<&T>
+    fn get(&self, i: usize): Option<&T>
+    fn clear(&mut self)
+    fn extend(&mut self, items: List<T>)        // at the back, in order
+    fn extend_iter<I: Iterator<T>>(&mut self, iter: I)   // at the back, in order (issue #708)
+    fn into_list(self): List<T>                 // front to back
+    fn iter(&self): DequeIter<&Deque<T>, T>          // yields &T from the front to the back
+    fn iter_mut(&mut self): DequeIterMut<&mut Deque<T>, T>   // yields &mut T from the front to the back (IT15)
+    fn clone(&self): Deque<T>                        // T: Clone
 }
 ```
 
@@ -1551,19 +1551,19 @@ with an `Ord` impl also satisfies.
 ```
 struct PriorityHeap<T: Ord> {
     fn new(): PriorityHeap<T>
-    fn from_list(own items: List<T>): PriorityHeap<T>
-    fn from<const N: usize>(own items: [T; N]): PriorityHeap<T>   // from an array (issue #708)
-    fn len(self): usize
-    fn is_empty(self): bool
-    fn push(mut self, own value: T)
-    fn extend(mut self, own items: List<T>)
-    fn extend_iter<I: Iterator<T>>(mut self, own iter: I)   // issue #708
-    fn pop(mut self): Option<T>                       // the greatest element
-    fn peek(self): Option<&T>
-    fn clear(mut self)
-    fn into_sorted_list(own self): List<T>            // highest priority first
-    fn iter(self): PriorityHeapIter<&PriorityHeap<T>, T>   // yields &T, highest priority first; sorts once, O(n log n)
-    fn clone(self): PriorityHeap<T>                   // T: Clone
+    fn from_list(items: List<T>): PriorityHeap<T>
+    fn from<const N: usize>(items: [T; N]): PriorityHeap<T>   // from an array (issue #708)
+    fn len(&self): usize
+    fn is_empty(&self): bool
+    fn push(&mut self, value: T)
+    fn extend(&mut self, items: List<T>)
+    fn extend_iter<I: Iterator<T>>(&mut self, iter: I)   // issue #708
+    fn pop(&mut self): Option<T>                       // the greatest element
+    fn peek(&self): Option<&T>
+    fn clear(&mut self)
+    fn into_sorted_list(self): List<T>            // highest priority first
+    fn iter(&self): PriorityHeapIter<&PriorityHeap<T>, T>   // yields &T, highest priority first; sorts once, O(n log n)
+    fn clone(&self): PriorityHeap<T>                   // T: Clone
 }
 ```
 
@@ -1585,14 +1585,14 @@ comparisons and an O(n) build from a list); benchmarks: `benches/std/src/heap.ct
 
 ```
 struct Once<T> {
-    fn new(): Once<T>                     fn is_set(self): bool                  fn get(self): Option<&T>
-    fn set(mut self, value: T): bool      // false, and `value` dropped, when already set
-    fn get_or_init<F: FnOnce(): T>(mut self, init: F): &T
-    fn take(mut self): Option<T>          // leaves the cell empty
+    fn new(): Once<T>                     fn is_set(&self): bool                  fn get(&self): Option<&T>
+    fn set(&mut self, value: T): bool      // false, and `value` dropped, when already set
+    fn get_or_init<F: FnOnce(): T>(&mut self, init: F): &T
+    fn take(&mut self): Option<T>          // leaves the cell empty
 }
 
 struct Lazy<T, F: FnOnce(): T> {
-    fn is_forced(self): bool              fn force(mut self): &T                 fn peek(self): Option<&T>
+    fn is_forced(&self): bool              fn force(&mut self): &T                 fn peek(&self): Option<&T>
 }
 fn lazy<T, F: FnOnce(): T>(init: F): Lazy<T, F>
 ```
@@ -1600,7 +1600,7 @@ fn lazy<T, F: FnOnce(): T>(init: F): Lazy<T, F>
 `Once` holds a value after the first `set` (or `get_or_init`) and refuses every later one; `get_or_init` runs `init` only
 when the cell is empty, so it runs at most once. `Lazy` runs its closure the first time `force` is called and keeps the
 result; `peek` never computes. The views `get`, `get_or_init`, `force`, and `peek` return keep the cell borrowed, and
-`force` and `get_or_init` take it `mut`, so a cell that is handed out cannot be forced again until the view is gone.
+`force` and `get_or_init` borrow it exclusively, so a cell that is handed out cannot be forced again until the view is gone.
 
 **The static/global story.** Carrot has global variables, declared with `static` (immutable) and `static mut`
 (writable, in `unsafe` code only), with the rules in `globals.md` (issue #485). A `static` holds plain data: a scalar,
@@ -1615,15 +1615,15 @@ instead. A cell several threads can race to fill is a value handed to the tasks 
 struct Path: Clone, Eq {
     fn new(text: str): Path                 // the rules of the system the program is compiled for
     fn unix(text: str): Path                // Unix rules       fn windows(text: str): Path     // Windows rules
-    fn as_str(self): str                    fn separator(self): char
-    fn is_absolute(self): bool              fn is_relative(self): bool       fn drive(self): Option<String>
-    fn components(self): List<String>       // names only: no separators, empty pieces, or `.`; `..` is kept
-    fn join(self, other: str): Path
-    fn parent(self): Option<Path>           fn file_name(self): Option<String>
-    fn file_stem(self): Option<String>      fn extension(self): Option<String>
-    fn with_file_name(self, name: str): Path        fn with_extension(self, extension: str): Path
-    fn normalize(self): Path                fn starts_with(self, base: str): bool
-    fn exists(self): bool                   // the only function that asks the operating system
+    fn as_str(&self): str                    fn separator(&self): char
+    fn is_absolute(&self): bool              fn is_relative(&self): bool       fn drive(&self): Option<String>
+    fn components(&self): List<String>       // names only: no separators, empty pieces, or `.`; `..` is kept
+    fn join(&self, other: str): Path
+    fn parent(&self): Option<Path>           fn file_name(&self): Option<String>
+    fn file_stem(&self): Option<String>      fn extension(&self): Option<String>
+    fn with_file_name(&self, name: str): Path        fn with_extension(&self, extension: str): Path
+    fn normalize(&self): Path                fn starts_with(&self, base: str): bool
+    fn exists(&self): bool                   // the only function that asks the operating system
 }
 Path: Display    Path: Debug                // `Path("a/b")`
 fn path.absolute(path: str): Result<Path, IoError>   // lexical; the path need not exist
@@ -1687,23 +1687,23 @@ struct Metadata: Clone, Copy, Eq, Debug {
     accessed: i64             // seconds since the Unix epoch
     kind: FileKind
 }
-Metadata { fn is_file(self): bool    fn is_dir(self): bool    fn is_symlink(self): bool }
+Metadata { fn is_file(&self): bool    fn is_dir(&self): bool    fn is_symlink(&self): bool }
 
 fn read_dir(path: str): Result<List<String>, IoError>
 fn read_dir_iter(path: str): Result<ReadDir, IoError>
 struct ReadDir                // Iterator<Result<String, IoError>>; dropping it closes the directory
-ReadDir { fn next_batch(mut self, max: usize): List<Result<String, IoError>> }
+ReadDir { fn next_batch(&mut self, max: usize): List<Result<String, IoError>> }
 fn read_dir_entries(path: str): Result<DirEntries, IoError>
 struct DirEntries             // Iterator<Result<DirEntry, IoError>>; dropping it closes the directory
-DirEntries { fn next_batch(mut self, max: usize): List<Result<DirEntry, IoError>> }
+DirEntries { fn next_batch(&mut self, max: usize): List<Result<DirEntry, IoError>> }
 struct DirEntry: Clone, Eq, Debug {
     name: String              // as `read_dir` lists it
     path: String              // the directory's path joined with the name (`Path.join`)
     kind: FileKind            // the entry itself, as the listing reports it
 }
 DirEntry {
-    fn is_file(self): bool    fn is_dir(self): bool    fn is_symlink(self): bool
-    fn metadata(self): Result<Metadata, IoError>
+    fn is_file(&self): bool    fn is_dir(&self): bool    fn is_symlink(&self): bool
+    fn metadata(&self): Result<Metadata, IoError>
 }
 fn create_dir(path: str): Result<(), IoError>          fn create_dir_all(path: str): Result<(), IoError>
 fn remove_dir(path: str): Result<(), IoError>          fn remove_dir_all(path: str): Result<(), IoError>
@@ -1719,12 +1719,12 @@ enum WalkAction: Copy, Clone, Eq, Debug { Continue  Skip  Stop }
 fn walk_with<F: FnMut(str, str, FileKind, usize): WalkAction>(root: str, visit: F): Result<(), IoError>
 
 Path {   // extension methods, the same operations with the receiver as the path
-    fn read_dir(self): Result<List<String>, IoError>        fn read_dir_iter(self): Result<ReadDir, IoError>
-    fn read_dir_entries(self): Result<DirEntries, IoError>
-    fn metadata(self): Result<Metadata, IoError>
-    fn canonicalize(self): Result<String, IoError>          fn walk(self): Result<List<String>, IoError>
-    fn walk_glob(self, pattern: str): Result<List<String>, IoError>
-    fn walk_with<F: FnMut(str, str, FileKind, usize): WalkAction>(self, visit: F): Result<(), IoError>
+    fn read_dir(&self): Result<List<String>, IoError>        fn read_dir_iter(&self): Result<ReadDir, IoError>
+    fn read_dir_entries(&self): Result<DirEntries, IoError>
+    fn metadata(&self): Result<Metadata, IoError>
+    fn canonicalize(&self): Result<String, IoError>          fn walk(&self): Result<List<String>, IoError>
+    fn walk_glob(&self, pattern: str): Result<List<String>, IoError>
+    fn walk_with<F: FnMut(str, str, FileKind, usize): WalkAction>(&self, visit: F): Result<(), IoError>
 }
 ```
 
@@ -1820,24 +1820,24 @@ that is not valid UTF-8 come back exactly as they were written.
 ```
 struct OpenOptions {
     fn new(): OpenOptions
-    fn read(mut self, on: bool)                fn write(mut self, on: bool)
-    fn append(mut self, on: bool)              fn truncate(mut self, on: bool)
-    fn create(mut self, on: bool)              fn create_new(mut self, on: bool)
-    fn open(self, path: str): Result<File, IoError>
+    fn read(&mut self, on: bool)                fn write(&mut self, on: bool)
+    fn append(&mut self, on: bool)              fn truncate(&mut self, on: bool)
+    fn create(&mut self, on: bool)              fn create_new(&mut self, on: bool)
+    fn open(&self, path: str): Result<File, IoError>
 }
 
 struct File {
     fn open(path: str): Result<File, IoError>          // `read` only
     fn create(path: str): Result<File, IoError>        // write, create, and truncate
-    fn sync_all(self): Result<(), IoError>
-    fn set_len(mut self, size: u64): Result<(), IoError>
-    fn set_modified(self, time: SystemTime): Result<(), IoError>
+    fn sync_all(&self): Result<(), IoError>
+    fn set_len(&mut self, size: u64): Result<(), IoError>
+    fn set_modified(&self, time: SystemTime): Result<(), IoError>
     fn copy_range_to(&mut self, source_offset: u64, destination: &mut File,
         destination_offset: u64, length: u64, kernel: bool = true): Result<(u64, bool), IoError>
-    fn as_raw_fd(self): RawFd                          // the C runtime descriptor (io.md IO9)
-    fn close(own self): Result<(), IoError>            // reports the error a drop would discard
+    fn as_raw_fd(&self): RawFd                          // the C runtime descriptor (io.md IO9)
+    fn close(self): Result<(), IoError>            // reports the error a drop would discard
 }
-File: Read     // read(mut buf: List<u8>, max: usize): Result<usize, IoError>
+File: Read     // read(buf: &mut List<u8>, max: usize): Result<usize, IoError>
 File: Write    // write(data: [u8]): Result<usize, IoError>; flush(): Result<(), IoError> (there is no buffer)
 File: Seek     // seek(from: SeekFrom): Result<u64, IoError>; position() and rewind() come from `Seek`
 File: Drop     // closes the descriptor
@@ -1900,7 +1900,7 @@ struct Instant: Copy, Clone, Eq, Ord, Hash, Debug      // a reading of the monot
 struct SystemTime: Copy, Clone, Eq, Ord, Hash, Debug   // a reading of the real-time clock
 struct DateTime: Copy, Clone, Eq, Ord, Hash, Debug     // a calendar date and time of day, in UTC
 enum Weekday: Copy, Clone, Eq, Ord, Hash, Debug        // Monday ... Sunday
-interface Clock { fn now(self): Instant   fn system_time(self): SystemTime }
+interface Clock { fn now(&self): Instant   fn system_time(&self): SystemTime }
 struct SystemClock { }                                          // zero-sized; the operating system's clocks
 struct ManualClock                                              // moves only when told to
 fn sleep(d: Duration)
@@ -1919,7 +1919,7 @@ Duration {
     fn checked_add(self, other: Duration): Option<Duration>
     fn checked_sub(self, other: Duration): Option<Duration>
     fn saturating_sub(self, other: Duration): Duration   fn abs_diff(self, other: Duration): Duration
-    fn times(self, n: u64): Duration                     fn divide(self, n: u64): Duration
+    fn times(&self, n: u64): Duration                     fn divide(self, n: u64): Duration
 }                                                        // and `+`, `-` through Add and Sub; Display and Debug
 
 Instant {
@@ -1949,7 +1949,7 @@ DateTime {   // the fields year: i32, month, day, hour, minute, second, nanoseco
 
 ManualClock {
     fn new(start: SystemTime): ManualClock
-    fn advance(mut self, d: Duration)                    fn set_system_time(mut self, time: SystemTime)
+    fn advance(&mut self, d: Duration)                    fn set_system_time(&mut self, time: SystemTime)
 }
 ```
 
@@ -2009,12 +2009,12 @@ struct Random: Clone, Eq
 
 Random {
     fn seeded(seed: u64): Random                        fn from_entropy(): Random
-    fn next_u64(mut self): u64                          fn next_u32(mut self): u32
-    fn next_bool(mut self): bool                        fn next_f64(mut self): f64
-    fn below(mut self, bound: u64): u64
-    fn range(mut self, low: i64, high: i64): i64        fn range_f64(mut self, low: f64, high: f64): f64
-    fn index(mut self, len: usize): Option<usize>
-    fn shuffle<T>(mut self, mut items: List<T>)
+    fn next_u64(&mut self): u64                          fn next_u32(&mut self): u32
+    fn next_bool(&mut self): bool                        fn next_f64(&mut self): f64
+    fn below(&mut self, bound: u64): u64
+    fn range(&mut self, low: i64, high: i64): i64        fn range_f64(&mut self, low: f64, high: f64): f64
+    fn index(&mut self, len: usize): Option<usize>
+    fn shuffle<T>(&mut self, items: &mut List<T>)
 }
 ```
 
@@ -2091,7 +2091,7 @@ stops after the upper endpoint without computing `upper + 1`, so it does not ove
 `any`, `all`, `find`, `to_list`, and, from issue #708, `collect`; and, from issue #706, `enumerate`, `zip`, `chain`, `flat_map`, `take_while`,
 `skip_while`, `map_while`, `step_by`, `inspect`, and `peekable`; and, from issue #707, `last`, `nth`, `position`,
 `for_each`, `reduce`, `partition`, `min_by`, `max_by`, `min_by_key`, `max_by_key`, `try_fold`, and `try_for_each`), the
-`Iterable<T>` (`type Iter: Iterator<T>` and `fn iter(self): Self.Iter`), and `DoubleEndedIterator<T>` (`next_back`). The adapters that need a particular kind of source are
+`Iterable<T>` (`type Iter: Iterator<T>` and `fn iter(&self): Self.Iter`), and `DoubleEndedIterator<T>` (`next_back`). The adapters that need a particular kind of source are
 compiler-resolved functions on any iterator: `flatten`, `cloned`, `copied`, `cycle`, and `rev` (`iterators.md`, IT13,
 IT14). The compiler implements both for arrays, slices, `List`, `Map`, and ranges; `std` also holds the functions
 behind `min`, `max`, `eq`, and `cmp` between iterators, which need a bound on the item type, and behind `sum` and
@@ -2104,10 +2104,10 @@ work with `for` and the adapters. The rules, the item types, and the second-clas
 ### Mutable iteration (issue #709)
 
 ```
-fn List<T>.iter_mut(mut self): IterMut<&mut List<T, A>>        // in std; yields &mut T
-fn [T; N].iter_mut(mut self): IterMut<&mut [T; N]>             // built in; the array must be a mutable place
-fn Map<K, V>.iter_mut(mut self): MapEntriesMut<&mut Map<K, V, A>>   // in std; yields (&K, &mut V)
-fn Deque<T>.iter_mut(mut self): DequeIterMut<&mut Deque<T>, T>   // in std; yields &mut T
+fn List<T>.iter_mut(&mut self): IterMut<&mut List<T, A>>        // in std; yields &mut T
+fn [T; N].iter_mut(&mut self): IterMut<&mut [T; N]>             // built in; the array must be a mutable place
+fn Map<K, V>.iter_mut(&mut self): MapEntriesMut<&mut Map<K, V, A>>   // in std; yields (&K, &mut V)
+fn Deque<T>.iter_mut(&mut self): DequeIterMut<&mut Deque<T>, T>   // in std; yields &mut T
 for x in mut xs { ... }                                  // the same as `for x in xs.iter_mut() { ... }`
 ```
 
@@ -2123,7 +2123,7 @@ names the module.
 ```
 enum Ordering: Copy, Clone, Eq, Ord, Hash, Debug { Less  Equal  Greater }
 
-fn Ordering.reverse(self): Ordering
+fn Ordering.reverse(&self): Ordering
 fn Ordering.then(self, other: Ordering): Ordering
 fn Ordering.then_with<F: FnOnce(): Ordering>(self, f: F): Ordering
 fn Ordering.is_lt(self): bool      is_le   is_eq   is_ne   is_gt   is_ge
@@ -2171,14 +2171,14 @@ fn x.hash_from(state: u64): u64            // built in: folds `x` into a running
 struct Hasher: Copy, Clone, Eq, Debug     // one `u64` of state
 fn Hasher.new(): Hasher                    // the FNV-1a offset basis
 fn Hasher.with_seed(seed: u64): Hasher     // `new()` followed by `write_u64(seed)`
-fn Hasher.write<T: Hash>(mut self, value: T)   // folds a whole value, as `value.hash()` would
-fn Hasher.write_u8(mut self, x: u8)        fn write_u32(mut self, x: u32)      fn write_u64(mut self, x: u64)
-fn Hasher.write_bytes(mut self, bytes: [u8])    // one word per byte, in order
-fn Hasher.write_str(mut self, text: str)   // the text's UTF-8 bytes, like `write_bytes`
-fn Hasher.finish(self): u64                // the state; `finish` does not consume or reset the hasher
+fn Hasher.write<T: Hash>(&mut self, value: &T)   // folds a whole value, as `value.hash()` would
+fn Hasher.write_u8(&mut self, x: u8)        fn write_u32(&mut self, x: u32)      fn write_u64(&mut self, x: u64)
+fn Hasher.write_bytes(&mut self, bytes: [u8])    // one word per byte, in order
+fn Hasher.write_str(&mut self, text: str)   // the text's UTF-8 bytes, like `write_bytes`
+fn Hasher.finish(&self): u64                // the state; `finish` does not consume or reset the hasher
 
-fn hash_of<T: Hash>(value: T): u64                          // `value.hash()`
-fn hash_seeded<T: Hash>(seed: u64, value: T): u64           // `Hasher.with_seed(seed)`, `write(value)`, `finish()`
+fn hash_of<T: Hash>(value: &T): u64                          // `value.hash()`
+fn hash_seeded<T: Hash>(seed: u64, value: &T): u64           // `Hasher.with_seed(seed)`, `write(value)`, `finish()`
 ```
 
 **HS1. One stable algorithm.** There is one hash, the FNV-1a fold of `derives.md`, and it is stable: the same value
@@ -2265,12 +2265,12 @@ promise nothing about the order of equal elements and use in-place introsort (qu
 insertion sort on small runs, and heapsort fallback) with zero allocations.
 
 ```
-fn List<T>.sort_by<F: FnMut(&T, &T): Ordering>(mut self, f: F)
-fn List<T>.sort_by_key<K: Ord, F: FnMut(&T): K>(mut self, key: F)
-fn List<T>.sort_by_cached_key<K: Ord, F: FnMut(&T): K>(mut self, key: F)
-fn List<T>.sort_unstable_by<F: FnMut(&T, &T): Ordering>(mut self, f: F)
-fn List<T>.sort_unstable_by_key<K: Ord, F: FnMut(&T): K>(mut self, key: F)
-fn List<T>.is_sorted_by<F: FnMut(&T, &T): Ordering>(self, f: F): bool
+fn List<T>.sort_by<F: FnMut(&T, &T): Ordering>(&mut self, f: F)
+fn List<T>.sort_by_key<K: Ord, F: FnMut(&T): K>(&mut self, key: F)
+fn List<T>.sort_by_cached_key<K: Ord, F: FnMut(&T): K>(&mut self, key: F)
+fn List<T>.sort_unstable_by<F: FnMut(&T, &T): Ordering>(&mut self, f: F)
+fn List<T>.sort_unstable_by_key<K: Ord, F: FnMut(&T): K>(&mut self, key: F)
+fn List<T>.is_sorted_by<F: FnMut(&T, &T): Ordering>(&self, f: F): bool
 ```
 
 The comparator receives two views; write `a.cmp(*b)` for whole elements, or compare fields (`a.age.cmp(b.age)`). A
@@ -2283,7 +2283,7 @@ Tests: `std/src/sort.ct`, `m24_stdlib/sort_allocations`, `std/src/sort.ct`.
 
 `std.option` declares them as extension methods (`extensions.md`), which the prelude makes visible in every module;
 the methods the compiler provides (`unwrap`, `expect`, `is_some`, `is_none`, `is_ok`, `is_err`, `context`) win.
-`own self` consumes the value, so `Option<String>.map(...)` moves the payload into the closure; `is_some_and`,
+A by-value `self` consumes the value, so `Option<String>.map(...)` moves the payload into the closure; `is_some_and`,
 `is_none_or`, `is_ok_and`, and `is_err_and` borrow the receiver and give the closure a view (`&T`); `take` and
 `replace` change the receiver in place.
 
@@ -2300,7 +2300,7 @@ becomes an error), `ok`/`err` (drop one side), and the `?` operator, which keeps
 `Option<Option<T>>.flatten()` are provided (issue #930): an extension receiver may nest a type parameter, and
 `Option<Option<T>>` is one. `Option.as_ref` is **not provided**, and the reason is a compiler bug, not a limit of
 extensions. A binding of a borrowed `match` scrutinee is a read-only place (MV8), but the code generator copies its value
-into the binding's own slot, so `Option.Some(&v)` in `fn Option<T>.as_ref(self): Option<&T>` passes the return-origin check
+into the binding's own slot, so `Option.Some(&v)` in `fn Option<T>.as_ref(&self): Option<&T>` passes the return-origin check
 (RT2) and returns a pointer into that slot, which is dead when the function returns. A plain function with the same body,
 `fn f<T>(o: Option<T>): Option<&T> { match o { Option.Some(v) => Option.Some(&v), Option.None => Option.None } }`, returns garbage too. `as_ref`
 stays out until a view of a binding aliases the scrutinee's part; then it is the extension over `Option.Some(v) => Option.Some(&v)`.
@@ -2320,15 +2320,15 @@ the prelude makes them visible everywhere and the compiler's own methods (`push`
 allocating a scratch list, so nothing is cloned unless the name says so, and every element is dropped exactly once.
 
 ```
-fn List<T>.retain<F: FnMut(&T): bool>(mut self, f: F)      // keeps the accepted elements, in order
-fn List<T>.rposition<F: FnMut(&T): bool>(self, f: F): Option<usize>
-fn List<T>.reverse(mut self)
-fn List<T>.dedup(mut self) where T: Eq                      // removes consecutive duplicates
-fn List<T>.dedup_by_key<K: Eq, F: FnMut(&T): K>(mut self, own key: F)   // removes a run whose key repeats
-fn List<T>.extend(mut self, own other: List<T>)             // moves the elements of `other`
-fn List<T, A>.extend_iter<I: Iterator<T>>(mut self, iter: I) where A: Allocator   // issue #708
-fn List<T>.extend_from(mut self, other: List<T>) where T: Clone
-fn List<T>.resize(mut self, new_len: usize, own value: T) where T: Clone
+fn List<T>.retain<F: FnMut(&T): bool>(&mut self, f: F)      // keeps the accepted elements, in order
+fn List<T>.rposition<F: FnMut(&T): bool>(&self, f: F): Option<usize>
+fn List<T>.reverse(&mut self)
+fn List<T>.dedup(&mut self) where T: Eq                      // removes consecutive duplicates
+fn List<T>.dedup_by_key<K: Eq, F: FnMut(&T): K>(&mut self, key: F)   // removes a run whose key repeats
+fn List<T>.extend(&mut self, other: List<T>)             // moves the elements of `other`
+fn List<T, A>.extend_iter<I: Iterator<T>>(&mut self, iter: I) where A: Allocator   // issue #708
+fn List<T>.extend_from(&mut self, other: &List<T>) where T: Clone
+fn List<T>.resize(&mut self, new_len: usize, value: T) where T: Clone
 ```
 
 `is_empty` is a method the compiler provides, so it exists for a list with any allocator argument, and so are
@@ -2350,16 +2350,16 @@ Tests: `std/src/list.ct`, `m24_stdlib/list_dedup_by_key_needs_eq`, `std/src/list
   return type, a field. With neither it is E0003 ("cannot tell what `C` stands for"); a target that is not `FromIterator`
   for the items is E0141, and an explicit list of another length is E0003. A type can also be named on the call itself,
   `Set<i32>.from_iter(it)`. No other built-in method takes explicit type arguments.
-- **The protocol.** `FromIterator<T>` has one method, `from_iter<I: Iterator<T>>(own iter: I): Self`. A user type
+- **The protocol.** `FromIterator<T>` has one method, `from_iter<I: Iterator<T>>(iter: I): Self`. A user type
   implements it (IT16); `Set`, `Deque`, and `PriorityHeap` do in `std`; `List`, `Map`, `String`, `Option`, and
   `Result` do in the compiler (IT18, IT19).
 - **Allocators.** `collect` and `from_iter` build with the default allocator; for another allocator make the container
   with `new_in` and call `extend_iter` (IT22). There is no `collect_in`.
-- **Extending.** `extend_iter` takes any `Iterator<T>`; the older `extend(own List<T>)` is unchanged (IT20).
+- **Extending.** `extend_iter` takes any `Iterator<T>`; the older `extend(items: List<T>)` is unchanged (IT20).
 
 ```
-interface FromIterator<T> { fn from_iter<I: Iterator<T>>(own iter: I): Self }
-fn Iterator<T>.collect<C: FromIterator<T>>(own self): C
+interface FromIterator<T> { fn from_iter<I: Iterator<T>>(iter: I): Self }
+fn Iterator<T>.collect<C: FromIterator<T>>(self): C
 
 List<T>.from_iter(it)       Map<K, V>.from_iter(it)       String.from_iter(it)
 Option<C>.from_iter(it)     Result<C, E>.from_iter(it)    Set<T>.from_iter(it)
@@ -2368,9 +2368,9 @@ Deque<T>.from_iter(it)      PriorityHeap<T>.from_iter(it)
 List<T>.from(array)         Map<K, V>.from(array of pairs)      // also `List.from(...)` and `Map.from(...)`
 Set<T>.from(array)          Deque<T>.from(array)                PriorityHeap<T>.from(array)
 
-fn List<T, A>.extend_iter<I: Iterator<T>>(mut self, iter: I)
-fn Map<K, V, A>.extend_iter<I: Iterator<(K, V)>>(mut self, iter: I) where K: Eq
-fn String.extend_iter<I: Iterator<char>>(mut self, iter: I)
+fn List<T, A>.extend_iter<I: Iterator<T>>(&mut self, iter: I)
+fn Map<K, V, A>.extend_iter<I: Iterator<(K, V)>>(&mut self, iter: I) where K: Eq
+fn String.extend_iter<I: Iterator<char>>(&mut self, iter: I)
 Set<T, A>.extend_iter    Deque<T>.extend_iter    PriorityHeap<T>.extend_iter     // iter: I where I: Iterator<T>
 ```
 
@@ -2423,7 +2423,7 @@ enum IoErrorKind: Copy, Clone, Eq, Debug {
     ConnectionRefused  ConnectionReset  ConnectionAborted  NotConnected
     AddrInUse  AddrNotAvailable  NetworkUnreachable  HostUnreachable  Unsupported  ResourceBusy  Other
 }
-IoErrorKind: Display { fn fmt(self, mut f: Formatter) }   // "not found", "permission denied", ...
+IoErrorKind: Display { fn fmt(&self, f: &mut Formatter) }   // "not found", "permission denied", ...
 
 error enum IoError {
     Read { path: String, kind: IoErrorKind, os_code: Option<i32> }      "cannot read {path}: {kind}"
@@ -2438,8 +2438,8 @@ error enum IoError {
     InvalidInput             "invalid open options"
 }
 IoError {
-    fn kind(self): IoErrorKind
-    fn os_code(self): Option<i32>
+    fn kind(&self): IoErrorKind
+    fn os_code(&self): Option<i32>
 }
 fn io.last_os_error(): IoError        // IoError.Os, from GetLastError or errno
 fn io.os_message(code: i32): String   // the system's text for a code (errors.md, ERR10)
@@ -2475,7 +2475,7 @@ SocketAddr {
     fn ip(self): u32
     fn port(self): u16
     fn octets(self): (u8, u8, u8, u8)
-    fn to_text(self): String                       // "a.b.c.d:port"
+    fn to_text(&self): String                       // "a.b.c.d:port"
     fn parse(text: str): Result<SocketAddr, IoError>   // numeric only
 }
 SocketAddr: Display
@@ -2483,37 +2483,37 @@ SocketAddr: Display
 struct TcpListener {
     fn bind(addr: str): Result<TcpListener, IoError>                                  // the system's longest queue
     fn bind_with_backlog(addr: str, backlog: usize): Result<TcpListener, IoError>     // a chosen queue length
-    fn accept(self): Result<(TcpStream, SocketAddr), IoError>
-    fn local_addr(self): Result<SocketAddr, IoError>
-    fn as_raw_fd(self): RawFd
-    fn close(own self): Result<(), IoError>
+    fn accept(&self): Result<(TcpStream, SocketAddr), IoError>
+    fn local_addr(&self): Result<SocketAddr, IoError>
+    fn as_raw_fd(&self): RawFd
+    fn close(self): Result<(), IoError>
 }
 
 struct TcpStream {
     fn connect(addr: str): Result<TcpStream, IoError>
     fn connect_timeout(addr: str, timeout: Duration): Result<TcpStream, IoError>   // TimedOut after `timeout`
-    fn peer_addr(self): Result<SocketAddr, IoError>
-    fn local_addr(self): Result<SocketAddr, IoError>
-    fn set_read_timeout(mut self, Option<Duration>)
-    fn set_write_timeout(mut self, Option<Duration>)
-    fn configured_write_timeout(self): Option<Duration>
-    fn set_nodelay(self, on: bool): Result<(), IoError>
-    fn shutdown_read(mut self): Result<(), IoError>
-    fn shutdown_write(mut self): Result<(), IoError>
-    fn as_raw_fd(self): RawFd
-    fn close(own self): Result<(), IoError>
+    fn peer_addr(&self): Result<SocketAddr, IoError>
+    fn local_addr(&self): Result<SocketAddr, IoError>
+    fn set_read_timeout(&mut self, Option<Duration>)
+    fn set_write_timeout(&mut self, Option<Duration>)
+    fn configured_write_timeout(&self): Option<Duration>
+    fn set_nodelay(&self, on: bool): Result<(), IoError>
+    fn shutdown_read(&mut self): Result<(), IoError>
+    fn shutdown_write(&mut self): Result<(), IoError>
+    fn as_raw_fd(&self): RawFd
+    fn close(self): Result<(), IoError>
 }
 TcpStream: Read      // read, read_exact, read_to_end, read_to_string
 TcpStream: Write     // write, flush, write_all, write_text, write_line
 
 struct UdpSocket {
     fn bind(addr: str): Result<UdpSocket, IoError>
-    fn recv_from(mut self, mut buf: List<u8>, max: usize): Result<(usize, SocketAddr), IoError>
-    fn send_to(self, data: [u8], addr: str): Result<usize, IoError>
-    fn local_addr(self): Result<SocketAddr, IoError>
-    fn set_read_timeout(mut self, Option<Duration>)
-    fn as_raw_fd(self): RawFd
-    fn close(own self): Result<(), IoError>
+    fn recv_from(&mut self, buf: &mut List<u8>, max: usize): Result<(usize, SocketAddr), IoError>
+    fn send_to(&self, data: [u8], addr: str): Result<usize, IoError>
+    fn local_addr(&self): Result<SocketAddr, IoError>
+    fn set_read_timeout(&mut self, Option<Duration>)
+    fn as_raw_fd(&self): RawFd
+    fn close(self): Result<(), IoError>
 }
 
 fn lookup_host(host: str, port: u16): Result<List<SocketAddr>, IoError>
@@ -2536,7 +2536,7 @@ struct Ipv4Addr: Copy, Clone, Eq, Hash {
     fn to_u32(self): u32
     fn octets(self): (u8, u8, u8, u8)
     fn parse(text: str): Option<Ipv4Addr>
-    fn to_text(self): String
+    fn to_text(&self): String
 }
 Ipv4Addr: Display, Debug
 
@@ -2545,14 +2545,14 @@ struct Ipv6Addr: Copy, Clone, Eq, Hash {
     fn octets(self): [u8; 16]
     fn groups(self): [u16; 8]
     fn parse(text: str): Option<Ipv6Addr>
-    fn to_text(self): String
+    fn to_text(&self): String
 }
 Ipv6Addr: Display, Debug
 
 enum IpAddr: Copy, Clone, Eq, Hash, Debug { V4(Ipv4Addr), V6(Ipv6Addr) }
 IpAddr {
     fn parse(text: str): Option<IpAddr>
-    fn to_text(self): String
+    fn to_text(&self): String
     fn is_v4(self): bool
     fn is_v6(self): bool
 }
@@ -2566,8 +2566,8 @@ Ipv4Prefix {
     fn parse_normalized(text: str): Option<Ipv4Prefix>                      // clears host bits
     fn network(self): Ipv4Addr
     fn prefix_len(self): u8
-    fn to_text(self): String
-    fn contains(self, addr: Ipv4Addr): bool
+    fn to_text(&self): String
+    fn contains(&self, addr: Ipv4Addr): bool
     fn contains_prefix(self, other: Ipv4Prefix): bool
     fn overlaps(self, other: Ipv4Prefix): bool
 }
@@ -2581,8 +2581,8 @@ Ipv6Prefix {
     fn parse_normalized(text: str): Option<Ipv6Prefix>
     fn network(self): Ipv6Addr
     fn prefix_len(self): u8
-    fn to_text(self): String
-    fn contains(self, addr: Ipv6Addr): bool
+    fn to_text(&self): String
+    fn contains(&self, addr: Ipv6Addr): bool
     fn contains_prefix(self, other: Ipv6Prefix): bool
     fn overlaps(self, other: Ipv6Prefix): bool
 }
@@ -2596,10 +2596,10 @@ IpPrefix {
     fn parse_normalized(text: str): Option<IpPrefix>
     fn network(self): IpAddr
     fn prefix_len(self): u8
-    fn to_text(self): String
+    fn to_text(&self): String
     fn is_v4(self): bool
     fn is_v6(self): bool
-    fn contains(self, addr: IpAddr): bool
+    fn contains(&self, addr: IpAddr): bool
     fn contains_prefix(self, other: IpPrefix): bool
     fn overlaps(self, other: IpPrefix): bool
 }
@@ -2727,43 +2727,43 @@ enum Stdio { Inherit  Piped  Null }
 
 Command {
     fn new(program: str): Command
-    fn arg(mut self, value: str)
-    fn args(mut self, own values: List<String>)
-    fn env(mut self, key: str, value: str)
-    fn env_remove(mut self, key: str)
-    fn env_clear(mut self)
-    fn cwd(mut self, directory: str)
-    fn stdin(mut self, mode: Stdio)
-    fn stdout(mut self, mode: Stdio)
-    fn stderr(mut self, mode: Stdio)
-    fn creation_flags(mut self, flags: u32)          // Windows only; CREATE_NO_WINDOW is declared
-    fn spawn(own self): Result<Child, IoError>
-    fn status(own self): Result<ExitStatus, IoError>
-    fn output(own self): Result<Output, IoError>
+    fn arg(&mut self, value: str)
+    fn args(&mut self, values: List<String>)
+    fn env(&mut self, key: str, value: str)
+    fn env_remove(&mut self, key: str)
+    fn env_clear(&mut self)
+    fn cwd(&mut self, directory: str)
+    fn stdin(&mut self, mode: Stdio)
+    fn stdout(&mut self, mode: Stdio)
+    fn stderr(&mut self, mode: Stdio)
+    fn creation_flags(&mut self, flags: u32)          // Windows only; CREATE_NO_WINDOW is declared
+    fn spawn(self): Result<Child, IoError>
+    fn status(self): Result<ExitStatus, IoError>
+    fn output(self): Result<Output, IoError>
 }
 
 Child {
-    fn id(self): i32
-    fn stdin(mut self): Option<ChildStdin>
-    fn stdout(mut self): Option<ChildStdout>
-    fn stderr(mut self): Option<ChildStderr>
-    fn wait(mut self): Result<ExitStatus, IoError>
-    fn try_wait(mut self): Result<Option<ExitStatus>, IoError>
-    fn kill(mut self): Result<(), IoError>
-    fn wait_with_output(mut self): Result<Output, IoError>
+    fn id(&self): i32
+    fn stdin(&mut self): Option<ChildStdin>
+    fn stdout(&mut self): Option<ChildStdout>
+    fn stderr(&mut self): Option<ChildStderr>
+    fn wait(&mut self): Result<ExitStatus, IoError>
+    fn try_wait(&mut self): Result<Option<ExitStatus>, IoError>
+    fn kill(&mut self): Result<(), IoError>
+    fn wait_with_output(&mut self): Result<Output, IoError>
 }
 
-ChildStdin  { fn write(self, text: str): Result<(), IoError> }
+ChildStdin  { fn write(&self, text: str): Result<(), IoError> }
 ChildStdout {
-    fn read_to_string(self): Result<String, IoError>
-    fn read_line(self): Result<Option<String>, IoError>
+    fn read_to_string(&self): Result<String, IoError>
+    fn read_line(&self): Result<Option<String>, IoError>
 }
 ChildStderr { ... the same two readers ... }
 
 struct ExitStatus { fn code(self): Option<i32>   fn signal(self): Option<i32>   fn success(self): bool }
 struct Output {
     status: ExitStatus   stdout: String   stderr: String
-    fn stdout_bytes(self): [u8]            fn stderr_bytes(self): [u8]
+    fn stdout_bytes(&self): [u8]            fn stderr_bytes(&self): [u8]
 }
 ```
 
@@ -2875,21 +2875,20 @@ CE4a); `Profile` is in the prelude. `tests/m20_const/build_debug_on.ct`, `build_
 ## Memory helpers and assertions
 
 ```
-fn mem.swap(mut a: T, mut b: T)
-fn mem.replace(mut place: T, own value: T): T   // moves the value in; returns the old one
-fn mem.take<T: Default>(mut place: T): T        // stores T.default() in the place and returns the old value
-fn mem.drop<T>(own value: T)                    // ends the value's life at the call
+fn mem.swap(a: &mut T, b: &mut T)
+fn mem.replace(place: &mut T, value: T): T   // moves the value in; returns the old one
+fn mem.take<T: Default>(place: &mut T): T        // stores T.default() in the place and returns the old value
+fn mem.drop<T>(value: T)                    // ends the value's life at the call
 fn mem.size_of<T>(): usize                      // T.size(); also at compile time
 fn mem.align_of<T>(): usize                     // T.align()
 fn Type.size(): usize                           // the C layout of a type (also `Type.align()`)
 fn panic(msg: str): !
 fn assert(cond: bool)
-fn assert_eq<T: Eq>(a: T, b: T)
-fn assert_ne<T: Eq>(a: T, b: T)
-fn assert_snapshot<T: Debug>(value: T)          // also (value, @"inline"), and display: true for Display
+fn assert_eq<T: Eq>(a: &T, b: &T)
+fn assert_ne<T: Eq>(a: &T, b: &T)
+fn assert_snapshot<T: Debug>(value: &T)          // also (value, @"inline"), and display: true for Display
 fn unreachable(): !
 fn todo(): !
-fn unimplemented(): !
 ```
 
 `swap`, `replace`, and `take` take places and are checked for exclusivity like any other call. `take` needs
@@ -2898,12 +2897,12 @@ once, which is the explicit spelling of an early drop; using the value afterward
 the layout queries, so `mem` adds no `size_of`/`align_of` aliases (issue #715).
 
 `panic` prints its message and location and aborts (`memory-rules.md`, DR10); `unreachable()` panics with
-`unreachable`; `todo()` and `unimplemented()` panic with `not yet implemented` and `not implemented`; `assert` panics
+`unreachable`; `todo()` panics with `not yet implemented`; `assert` panics
 with `assertion failed`; `assert_eq` panics with `assertion failed: the two values differ` when the values differ, and
 `assert_ne` with `assertion failed: the two values are equal` when they are equal. The compiler compares the two
-values of `assert_eq` and `assert_ne` itself, as it does in a test, so at every edition each is written as a value and
+values of `assert_eq` and `assert_ne` itself, as it does in a test, so each is written as a value and
 neither is moved (`assert_eq(x, 3)`, `assert_eq(s, t)` with `s` still usable after it); a reference on either side reads
-through (`assert_eq(&a, &b)`). `std/src/assert.ct` declares them with `&T` parameters at edition 2027.
+through (`assert_eq(&a, &b)`). `std/src/assert.ct` declares them with `&T` parameters.
 
 **Every assertion has a message form** (`assert(cond, "text {x}")`, `assert_eq(a, b, "text {x}")`,
 `assert_ne(a, b, "text {x}")`): the arguments after the condition (or the two values) are formatted exactly as
@@ -2944,14 +2943,14 @@ bare `black_box` value exists.
 ```
 struct CPtr<T>                       // a raw, Copy pointer; no drop
 fn CPtr.null(): CPtr<T>              // associated function; no arguments; type from the expected type
-fn CPtr.is_null(self): bool
+fn CPtr.is_null(&self): bool
 type CChar = i8
 type CSize = usize
 type CVoid = ()                      // only ever behind a CPtr
 
 struct CString {
     fn from(s: str): CString         // copies the bytes and appends a NUL
-    fn as_ptr(self): CPtr<CChar>
+    fn as_ptr(&self): CPtr<CChar>
 }
 type CStr = CPtr<CChar>              // a std alias
 fn CStr.to_string(ptr: CStr): String // reads the NUL-terminated bytes; associated function
@@ -2966,7 +2965,7 @@ whatever the parameter convention that produced the pointer. `c fn(...): R` is a
 (CF1), and `union Name: C` declares a C union (CU1).
 `CString` owns its buffer, has `Drop`, and `clone` deep-copies the NUL-terminated buffer.
 `WideCString` is its UTF-16 counterpart for the Windows functions whose names end in `W`: `from(text: str)` converts and
-adds a NUL, `as_ptr(self): CPtr<u16>` is the address, and `len(self)` counts the code units without the NUL.
+adds a NUL, `as_ptr(&self): CPtr<u16>` is the address, and `len(&self)` counts the code units without the NUL.
 `WideCString.from_path(path: str)` is `from` for a path: one too long for `MAX_PATH` becomes the `\\?\` form that
 `std.fs` uses (issue #2074), so a program's own Windows calls take the paths `std.fs` does.
 
@@ -2993,7 +2992,7 @@ the C bridge honest: unvalidated bytes are a pointer (`CStr`), and `CString` is 
 `c { fn name(params): ret }` and a bodyless `c fn name(params): ret` declare a C function. Parameters are passed by value and may be integers
 (up to 64 bits), floats, raw pointers, C function pointers (CF1), or C-compatible `: C` records (CA1). A call
 requires `unsafe` (E0161). Structs and unions keep the C layout; packed records use CU2. C `_Bool` parameters and
-results use `u8` (0 or 1). C `char` is `CChar`. Other ABIs, generics, receivers, and `mut`/`own` parameter markers
+results use `u8` (0 or 1). C `char` is `CChar`. Other ABIs, generics, receivers, and reference parameters
 are rejected. A symbol is declared once: identical declarations reuse it, and conflicting signatures are an error.
 Variadic arguments use the C default promotions (`f32` to `f64`, narrow integers to `i32`).
 
@@ -3012,10 +3011,10 @@ with `use json` and no manifest entry, and used as `json.to_string`, `json.to_st
 
 ```
 interface Serialize {
-    fn serialize<S: Serializer>(self, mut s: S): Result<(), DeError>
+    fn serialize<S: Serializer>(&self, s: &mut S): Result<(), DeError>
 }
 interface Deserialize {
-    fn deserialize<D: Deserializer>(mut d: D): Result<Self, DeError>
+    fn deserialize<D: Deserializer>(d: &mut D): Result<Self, DeError>
 }
 
 // The format side: a format implements these two (SER4-SER5).
@@ -3027,7 +3026,7 @@ interface Deserializer { ... }      // the scalar readers, begin_seq/has_next_se
                                     // begin_enum/variant_name/begin_variant_payload/end_variant_payload
 
 struct DeError { message: String, path: String }        // Display; field/index/key/variant; new/syntax
-fn to_text<T: Serialize>(value: T): Result<String, DeError>
+fn to_text<T: Serialize>(value: &T): Result<String, DeError>
 fn from_text<T: Deserialize>(text: str): Result<T, DeError>
 ```
 
@@ -3098,45 +3097,45 @@ groups and bounded worker pools, synchronization, broadcast and watch channels, 
 `std.task` and `std.thread` are specified in [`tasks.md`](tasks.md); this is the surface.
 
 ```
-fn task.spawn<T: Send, F: FnOnce(): T + Send>(own f: F): JoinHandle<T>
-fn task.spawn_with_stack<T: Send, F: FnOnce(): T + Send>(bytes: usize, own f: F): JoinHandle<T>
-fn task.scope<R, F: FnMut(Scope): R>(own f: F): R
+fn task.spawn<T: Send, F: FnOnce(): T + Send>(f: F): JoinHandle<T>
+fn task.spawn_with_stack<T: Send, F: FnOnce(): T + Send>(bytes: usize, f: F): JoinHandle<T>
+fn task.scope<R, F: FnMut(Scope): R>(f: F): R
 fn task.yield()
 fn task.yield_if_needed()
 fn task.set_workers(count: usize)
 fn task.workers(): usize
 JoinHandle<T> {
-    fn join(own self): T
+    fn join(self): T
     fn try_join(&mut self): Option<T>
     fn join_timeout(&mut self, timeout: Duration): Option<T>
     fn is_finished(&self): bool
 }                                                                        // Drop detaches an unjoined task
 Scope {                                                                 // the closure may borrow; see TK7
-    fn spawn<F: FnMut(): () + Send>(&self, own f: F)
-    fn spawn_with_stack<F: FnMut(): () + Send>(&self, bytes: usize, own f: F)
+    fn spawn<F: FnMut(): () + Send>(&self, f: F)
+    fn spawn_with_stack<F: FnMut(): () + Send>(&self, bytes: usize, f: F)
 }
-fn thread.spawn<T: Send, F: FnOnce(): T + Send>(own f: F): Thread<T>
-fn thread.scope<R, F: FnMut(Scope): R>(own f: F): R
+fn thread.spawn<T: Send, F: FnOnce(): T + Send>(f: F): Thread<T>
+fn thread.scope<R, F: FnMut(Scope): R>(f: F): R
 fn thread.pool(workers: usize): ThreadPool
 fn thread.available_parallelism(): usize
 fn thread.yield_now()
 Thread<T> {
-    fn join(own self): T
+    fn join(self): T
     fn try_join(&mut self): Option<T>
     fn join_timeout(&mut self, timeout: Duration): Option<T>
     fn is_finished(&self): bool
 }                                                                        // Drop detaches an unjoined thread
-thread.Scope { fn spawn<F: FnMut(): () + Send>(&self, own f: F) }        // the closure may borrow; see TK13
+thread.Scope { fn spawn<F: FnMut(): () + Send>(&self, f: F) }        // the closure may borrow; see TK13
 ThreadPool {
     fn new(workers: usize): ThreadPool
     fn workers(&self): usize
-    fn submit<T: Send, F: FnOnce(): T + Send>(&self, own f: F): Thread<T>
-    fn scope<R, F: FnMut(PoolScope): R>(&self, own f: F): R
+    fn submit<T: Send, F: FnOnce(): T + Send>(&self, f: F): Thread<T>
+    fn scope<R, F: FnMut(PoolScope): R>(&self, f: F): R
     fn map<T: Sync, U: Send, F: Fn(&T): U + Send + Sync>(&self, items: &List<T>, f: F): List<U>
     fn for_each<T: Sync, F: Fn(&T) + Send + Sync>(&self, items: &List<T>, f: F)
-    fn shutdown(own self)
+    fn shutdown(self)
 }                                                                        // Drop shuts down and joins workers; see TK14
-PoolScope { fn spawn<F: FnMut(): () + Send>(&self, own f: F) }
+PoolScope { fn spawn<F: FnMut(): () + Send>(&self, f: F) }
 ```
 
 Tests: `std/src/task.ct`, `s2_tasks/unit/src/thread_spawn`, and the rest of the
@@ -3150,16 +3149,16 @@ folder (`tasks.md` lists them by rule).
 fn Channel<T>.bounded(capacity: usize): Channel<T>     // capacity >= 1
 fn Channel<T>.unbounded(): Channel<T>
 Channel<T> {
-    fn send(self, own value: T): Result<(), T>         // Ok(()): queued; Err(value): the channel is closed
-    fn recv(self): Option<T>                           // None: closed and empty
-    fn try_send(self, own value: T): TrySend<T>        // Sent | Full(T) | Closed(T)
-    fn try_recv(self): TryRecv<T>                      // Value(T) | Empty | Closed
-    fn close(self)
-    fn is_closed(self): bool
-    fn len(self): usize
-    fn capacity(self): Option<usize>
-    fn clone(self): Channel<T>                         // another handle to the same channel
-    fn iter(self): ChannelIter<T>                      // Iterable<T>: `for v in ch`
+    fn send(&self, value: T): Result<(), T>         // Ok(()): queued; Err(value): the channel is closed
+    fn recv(&self): Option<T>                           // None: closed and empty
+    fn try_send(&self, value: T): TrySend<T>        // Sent | Full(T) | Closed(T)
+    fn try_recv(&self): TryRecv<T>                      // Value(T) | Empty | Closed
+    fn close(&self)
+    fn is_closed(&self): bool
+    fn len(&self): usize
+    fn capacity(&self): Option<usize>
+    fn clone(&self): Channel<T>                         // another handle to the same channel
+    fn iter(&self): ChannelIter<T>                      // Iterable<T>: `for v in ch`
 }
 select { v = rx.recv() => ..., tx.send(x) => ..., default => ... }     // an expression; channels.md CH6-CH8
 ```
@@ -3179,24 +3178,24 @@ interface Sync { }
 AtomicBool, AtomicI32, AtomicU32, AtomicI64, AtomicU64, AtomicIsize, AtomicUsize     // T below is the value type
 fn AtomicT.new(value: T): AtomicT
 AtomicT {
-    fn load(self): T                                   fn store(self, value: T)
-    fn swap(self, value: T): T                         fn compare_exchange(self, current: T, new: T): Result<T, T>
-    fn fetch_add(self, value: T): T                    fn fetch_sub(self, value: T): T       // integers
-    fn fetch_and / fetch_or / fetch_xor(self, value: T): T                                   // all, bool included
-    fn fetch_max / fetch_min(self, value: T): T                                              // integers
+    fn load(&self): T                                   fn store(&self, value: T)
+    fn swap(&self, value: T): T                         fn compare_exchange(&self, current: T, new: T): Result<T, T>
+    fn fetch_add(&self, value: T): T                    fn fetch_sub(&self, value: T): T       // integers
+    fn fetch_and / fetch_or / fetch_xor(&self, value: T): T                                   // all, bool included
+    fn fetch_max / fetch_min(&self, value: T): T                                              // integers
 }
 
-fn Mutex<T>.new(own value: T): Mutex<T>
+fn Mutex<T>.new(value: T): Mutex<T>
 Mutex<T> {
-    fn lock<R, F: FnOnce(&mut T): R>(self, own f: F): R            // waits; runs f with the value
-    fn try_lock<R, F: FnOnce(&mut T): R>(self, own f: F): Option<R> // never waits
-    fn get_mut(mut self): &mut T                       fn into_inner(own self): T
+    fn lock<R, F: FnOnce(&mut T): R>(&self, f: F): R            // waits; runs f with the value
+    fn try_lock<R, F: FnOnce(&mut T): R>(&self, f: F): Option<R> // never waits
+    fn get_mut(&mut self): &mut T                       fn into_inner(self): T
 }
-fn RwLock<T>.new(own value: T): RwLock<T>
+fn RwLock<T>.new(value: T): RwLock<T>
 RwLock<T> {
-    fn read<R, F: FnOnce(&T): R>(self, own f: F): R               fn try_read(...): Option<R>
-    fn write<R, F: FnOnce(&mut T): R>(self, own f: F): R          fn try_write(...): Option<R>
-    fn get_mut(mut self): &mut T                       fn into_inner(own self): T
+    fn read<R, F: FnOnce(&T): R>(&self, f: F): R               fn try_read(...): Option<R>
+    fn write<R, F: FnOnce(&mut T): R>(&self, f: F): R          fn try_write(...): Option<R>
+    fn get_mut(&mut self): &mut T                       fn into_inner(self): T
 }
 ```
 

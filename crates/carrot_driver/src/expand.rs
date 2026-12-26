@@ -106,11 +106,10 @@ pub(crate) fn run(argv: &[String]) -> ExitCode {
     let program = program.expect("no errors means checking produced a program");
 
     // The package and module of each file, numbered the way the front end numbers its files.
-    let mut owners: Vec<(String, String, bool)> = Vec::new();
+    let mut owners: Vec<(String, String)> = Vec::new();
     for package in &loaded.packages {
-        let modern = package.edition >= carrot_query::Edition::E2027;
         for module in &package.modules {
-            owners.push((package.name.clone(), module.path.join("."), modern));
+            owners.push((package.name.clone(), module.path.join(".")));
         }
     }
     let sources_files: Vec<SourceFile> = parsed
@@ -118,9 +117,8 @@ pub(crate) fn run(argv: &[String]) -> ExitCode {
         .filter(|(id, _)| !files.get(id.0 as usize).is_some_and(|(_, embedded)| *embedded))
         .map(|(id, ast)| {
             let file = sources.get(*id);
-            let (package, module, explicit_borrows) =
-                owners.get(id.0 as usize).map_or(("", "", true), |(p, m, modern)| (p.as_str(), m.as_str(), *modern));
-            SourceFile { id: *id, path: &file.path, text: &file.text, ast, package, module, explicit_borrows }
+            let (package, module) = owners.get(id.0 as usize).map_or(("", ""), |(p, m)| (p.as_str(), m.as_str()));
+            SourceFile { id: *id, path: &file.path, text: &file.text, ast, package, module }
         })
         .collect();
 

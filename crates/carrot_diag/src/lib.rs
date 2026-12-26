@@ -235,8 +235,6 @@ impl Code {
     pub const EXCLUSIVITY: Code = Code("E0110");
     pub const BORROW_CONFLICT: Code = Code("E0111");
     pub const MUT_OF_IMMUTABLE: Code = Code("E0113");
-    pub const MISSING_MUT_MARKER: Code = Code("E0114");
-    pub const UNNEEDED_MUT_MARKER: Code = Code("E0115");
     pub const SECOND_CLASS_POSITION: Code = Code("E0120");
     pub const RETURN_LOCAL_ORIGIN: Code = Code("E0122");
     pub const VIEW_OUTLIVES_SOURCE: Code = Code("E0123");
@@ -307,7 +305,7 @@ impl Code {
     /// A missing error conversion: `?` between two error types with no `From` block, or a conversion into the
     /// dynamic `AnyError` from a type that does not implement it.
     pub const ERROR_CONVERSION: Code = Code("E0212");
-    /// An invalid default argument: a default before a required parameter, on a `mut` parameter, in an
+    /// An invalid default argument: a default before a required parameter, on a `&mut` parameter, in an
     /// interface signature, depending on a type parameter, or not a constant expression.
     pub const INVALID_DEFAULT: Code = Code("E0213");
     /// An invalid named argument: a name no parameter has, a parameter named twice, or a positional argument
@@ -412,8 +410,6 @@ impl Code {
     pub const INVALID_SERIALIZE_ATTR: Code = Code("E0291");
     /// A `#!` shebang line anywhere but the first line of a file (`spec/scripts.md`, SC2).
     pub const SHEBANG_PLACEMENT: Code = Code("E0300");
-    /// A warning: a form the package's edition deprecates and the next edition removes (`spec/fix.md`, FX11).
-    pub const DEPRECATED: Code = Code("E0301");
     /// A `static` declared in a function body: statics are module items (`spec/globals.md`, GL1).
     pub const STATIC_ITEM: Code = Code("E0302");
     /// A static whose type is not plain data: it owns memory or has a destructor, so it would need dropping at exit
@@ -2128,14 +2124,14 @@ mod tests {
         let mut sources = SourceMap::default();
         let file = sources.add("a.ct".into(), "mut x\n".into());
         let mut d = Diagnostics::default();
-        d.error(Code::MISSING_MUT_MARKER, Span::new(file, 0, 3), "pass the argument as `mut ...`")
+        d.error(Code::TYPE_MISMATCH, Span::new(file, 0, 3), "pass the argument as `mut ...`")
             .note(Span::new(file, 0, 1), "declared here")
             .suggest(Span::new(file, 0, 0), "add `mut` before this argument", "mut ");
         let rendered = d.render_with(
             &sources,
             &RenderOptions { format: DiagnosticFormat::Short, color: true, ..RenderOptions::default() },
         );
-        assert_eq!(rendered.text, "a.ct:1:1: error[E0114]: pass the argument as `mut ...`\n");
+        assert_eq!(rendered.text, "a.ct:1:1: error[E0003]: pass the argument as `mut ...`\n");
         assert_eq!(d.render(&sources), rendered.text);
     }
 
@@ -2144,14 +2140,14 @@ mod tests {
         let mut sources = SourceMap::default();
         let file = sources.add("a.ct".into(), "mut x\n".into());
         let mut d = Diagnostics::default();
-        d.error(Code::MISSING_MUT_MARKER, Span::new(file, 4, 5), "pass the argument as `mut ...`")
+        d.error(Code::TYPE_MISMATCH, Span::new(file, 4, 5), "pass the argument as `mut ...`")
             .label(Span::new(file, 4, 5), "needs `mut`")
             .note(Span::new(file, 0, 3), "declared here")
             .suggest(Span::new(file, 4, 4), "add `mut` before this argument", "mut ");
         let rendered = d.render_with(&sources, &RenderOptions { width: 0, ..RenderOptions::default() });
         assert_eq!(
             rendered.text,
-            "error[E0114]: pass the argument as `mut ...`\n\
+            "error[E0003]: pass the argument as `mut ...`\n\
              \x20--> a.ct:1:5\n\
              \x20 |\n\
              1 | mut x\n\
@@ -2321,20 +2317,20 @@ mod tests {
         let mut sources = SourceMap::default();
         let file = sources.add("a.ct".into(), "mut x\n".into());
         let mut d = Diagnostics::default();
-        d.error(Code::MISSING_MUT_MARKER, Span::new(file, 4, 5), "pass the argument as `mut ...`")
+        d.error(Code::TYPE_MISMATCH, Span::new(file, 4, 5), "pass the argument as `mut ...`")
             .note(Span::new(file, 0, 3), "declared here")
             .suggest(Span::new(file, 4, 4), "add `mut` before this argument", "mut ");
         let text = json_of(&d, &sources);
         assert!(!text.contains('\x1b'));
         assert_eq!(text.lines().count(), 1);
         let keys = [
-            "\"type\":\"diagnostic\",\"version\":1,\"severity\":\"error\",\"code\":\"E0114\",\"message\":",
-            ",\"url\":\"https://ricardomilos7.github.io/carrot/errors/E0114\",\"span\":{\"file\":\"a.ct\",\"line\":1,",
+            "\"type\":\"diagnostic\",\"version\":1,\"severity\":\"error\",\"code\":\"E0003\",\"message\":",
+            ",\"url\":\"https://ricardomilos7.github.io/carrot/errors/E0003\",\"span\":{\"file\":\"a.ct\",\"line\":1,",
             ",\"labels\":[],\"notes\":[{\"message\":\"declared here\",\"span\":{\"file\":\"a.ct\"",
             ",\"help\":[],\"related\":[{\"span\":{\"file\":\"a.ct\"",
             ",\"children\":[],\"suggestions\":[{\"message\":\"add `mut` before this argument\",\"applicability\":\"manual\",",
             "\"edits\":[{\"span\":{\"file\":\"a.ct\",\"line\":1,\"column\":5,",
-            "\"replacement\":\"mut \"}]}],\"rendered\":\"error[E0114]: pass the argument as `mut ...`\\n",
+            "\"replacement\":\"mut \"}]}],\"rendered\":\"error[E0003]: pass the argument as `mut ...`\\n",
         ];
         let mut from = 0;
         for key in keys {
@@ -2348,7 +2344,7 @@ mod tests {
         let mut sources = SourceMap::default();
         let file = sources.add("a.ct".into(), "mut x\n".into());
         let mut d = Diagnostics::default();
-        d.error(Code::UNNEEDED_MUT_MARKER, Span::new(file, 4, 5), "no marker")
+        d.error(Code::TYPE_MISMATCH, Span::new(file, 4, 5), "no marker")
             .note_without_span("see the guide")
             .suggest_safe(Span::new(file, 0, 4), "remove the `mut` marker", "");
         let text = json_of(&d, &sources);
@@ -2585,7 +2581,7 @@ mod tests {
         let mut sources = SourceMap::default();
         let file = sources.add("src/a.ct".into(), "mut x\n".into());
         let mut d = Diagnostics::default();
-        d.error(Code::MISSING_MUT_MARKER, Span::new(file, 4, 5), "pass the argument as `mut ...`")
+        d.error(Code::TYPE_MISMATCH, Span::new(file, 4, 5), "pass the argument as `mut ...`")
             .note(Span::new(file, 0, 3), "declared here")
             .note_without_span("see the guide")
             .suggest_safe(Span::new(file, 4, 4), "add `mut` before this argument", "mut ");
@@ -2594,11 +2590,7 @@ mod tests {
             name: "carrot".into(),
             version: "1.2.3".into(),
             information_uri: "https://example.test".into(),
-            rules: vec![Rule {
-                id: "E0114".into(),
-                name: "Missing mut marker".into(),
-                help_uri: Code::MISSING_MUT_MARKER.url(),
-            }],
+            rules: vec![Rule { id: "E0003".into(), name: "Type mismatch".into(), help_uri: Code::TYPE_MISMATCH.url() }],
         };
         let rendered = d.render_with(
             &sources,
@@ -2610,11 +2602,11 @@ mod tests {
             "{\"$schema\":\"https://json.schemastore.org/sarif-2.1.0.json\",\"version\":\"2.1.0\",\"runs\":[{"
         ));
         assert!(text.contains("\"tool\":{\"driver\":{\"name\":\"carrot\",\"version\":\"1.2.3\""), "{text}");
-        assert!(text.contains("\"rules\":[{\"id\":\"E0114\",\"name\":\"Missing mut marker\""), "{text}");
-        assert!(text.contains("\"helpUri\":\"https://ricardomilos7.github.io/carrot/errors/E0114\""), "{text}");
+        assert!(text.contains("\"rules\":[{\"id\":\"E0003\",\"name\":\"Type mismatch\""), "{text}");
+        assert!(text.contains("\"helpUri\":\"https://ricardomilos7.github.io/carrot/errors/E0003\""), "{text}");
         // A code the registry does not list gets a rule of its own, so every result can point at one.
         assert!(text.contains("{\"id\":\"L0007\",\"name\":\"L0007\""), "{text}");
-        assert!(text.contains("\"ruleId\":\"E0114\",\"ruleIndex\":0,\"level\":\"error\""), "{text}");
+        assert!(text.contains("\"ruleId\":\"E0003\",\"ruleIndex\":0,\"level\":\"error\""), "{text}");
         assert!(text.contains("\"ruleId\":\"L0007\",\"ruleIndex\":1,\"level\":\"warning\""), "{text}");
         assert!(
             text.contains(

@@ -39,7 +39,7 @@ fn main() {
     let view = &w[0]
     println(view.len().to_string())
 
-    // A `mut self` method needs a mutable place: take `&mut w[i]` first (see `index_mut_receiver.ct`).
+    // A `&mut self` method needs a mutable place: take `&mut w[i]` first (see `index_mut_receiver.ct`).
     let edit = &mut w[0]
     edit.push_str("!")
     println(w[0])

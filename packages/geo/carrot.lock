@@ -11,5 +11,5 @@ dependencies = ["json"]
 name = "json"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:df5c736f1fbbc80a9a90df276f99547a46bfca99d2aee393421651352abde388"
+checksum = "sha256:d0c028d854e04a92bb6c2b96d925864918ebcc1f24a6c6e38d975a990a33ef10"
 dependencies = []

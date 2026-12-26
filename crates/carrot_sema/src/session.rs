@@ -540,7 +540,6 @@ impl<'t> Sema<'t> {
             globals.packages.push(PackageInfo {
                 name: package.name.clone(),
                 is_root: package.is_root,
-                edition: package.edition,
                 deps: package.deps.iter().cloned().collect(),
                 root_module: package.root_module.map(|module| first_module + module),
                 official: package.official.clone(),
@@ -962,8 +961,7 @@ impl<'t> Sema<'t> {
         }
     }
 
-    /// An `c fn` must use the C ABI: ABI "C", no generics or receiver, `own` parameters only (they are
-    /// the by-value ones), no `...`, and only C-ABI types (issues #489 and #490).
+    /// An `c fn` must use the C ABI: ABI "C", no generics or receiver, by-value parameters only, no `...`, and only C-ABI types (issues #489 and #490).
     fn check_export_signatures(&self, diags: &mut Diagnostics) {
         for record in self.globals.structs.iter_from(self.start.strukt).map(|(_, record)| record) {
             if record.packed.is_none() {
@@ -1042,7 +1040,6 @@ impl<'t> Sema<'t> {
                 }
                 continue;
             }
-            let modern = self.globals.edition_of(self.fn_items[func.0].module) >= crate::Edition::E2027;
             if e.abi != "C" {
                 diags.error(Code::C_ABI, e.abi_span, format!("the `{}` ABI cannot be exported; only \"C\"", e.abi));
             }
@@ -1057,8 +1054,8 @@ impl<'t> Sema<'t> {
                     ast::ParamKind::SelfParam => {
                         diags.error(Code::C_ABI, p.span, "an exported function cannot take `self`");
                     }
-                    ast::ParamKind::Named { ty, .. } if modern => {
-                        if p.convention != ast::Convention::Read || matches!(ty.kind, ast::TypeKind::Ref { .. }) {
+                    ast::ParamKind::Named { ty, .. } => {
+                        if p.convention != ast::Convention::Value || matches!(ty.kind, ast::TypeKind::Ref { .. }) {
                             diags.error(
                                 Code::C_ABI,
                                 p.span,
@@ -1066,14 +1063,6 @@ impl<'t> Sema<'t> {
                             );
                         }
                     }
-                    ast::ParamKind::Named { .. } if p.convention != ast::Convention::Own => {
-                        diags.error(
-                            Code::C_ABI,
-                            p.span,
-                            "an exported function parameter is passed by value in C; declare it `own`",
-                        );
-                    }
-                    ast::ParamKind::Named { .. } => {}
                 }
             }
             if let Some(sig) = self.globals.sigs.get(func.0) {
@@ -1094,8 +1083,8 @@ impl<'t> Sema<'t> {
         }
     }
 
-    /// `drop` must be `fn drop(mut self)` and return nothing. `mut self` is the only receiver that is
-    /// passed by address and borrowed exclusively; a read-only `self` is not mutable enough, and `own self`
+    /// `drop` must be `fn drop(&mut self)` and return nothing. `&mut self` is the only receiver that is
+    /// passed by address and borrowed exclusively; a `&self` is not mutable enough, and `self`
     /// would move the value that is being dropped.
     fn check_drop_signatures(&self, diags: &mut Diagnostics) {
         for &(id, span) in &self.drop_checks[self.start.drop_check..] {
@@ -1103,13 +1092,10 @@ impl<'t> Sema<'t> {
             let receiver = sig.params.first();
             let mut_self = receiver.is_some_and(|p| p.by_ref && p.exclusive);
             if !(sig.has_self && sig.params.len() == 1 && mut_self && sig.ret == Ty::Unit) {
-                // Each edition spells the exclusive receiver its own way (`spec/reference-parameters.md`, BP4).
-                let modern = self.globals.edition_of(self.fn_items[id.0].module) >= crate::Edition::E2027;
-                let receiver = if modern { "&mut self" } else { "mut self" };
                 diags.error(
                     Code::TYPE_MISMATCH,
                     span,
-                    format!("`drop` must be declared as `fn drop({receiver})` and return nothing"),
+                    "`drop` must be declared as `fn drop(&mut self)` and return nothing",
                 );
             }
         }

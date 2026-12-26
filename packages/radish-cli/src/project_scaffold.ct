@@ -54,7 +54,7 @@ fn new_project(location: str, requested_name: str): Result<String, String> {
     let source = src.join("main.ct")
     write_new(source.as_str(), MAIN.trim_start())?
     let package = path.join("carrot.toml")
-    let package_text = format("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2027\"\n")
+    let package_text = format("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n")
     write_new(package.as_str(), package_text.as_str())?
     let project = path.join("radish.toml")
     let config = manifest_for(name.as_str(), "src/main.ct")

@@ -141,23 +141,23 @@ affected. The differential check generates no such pattern.
 ```
 Regex.new(pattern: str): Result<Regex, RegexError>
 Regex.escape(text: str): String                   // escapes every metacharacter (RX13)
-re.as_str(self): str                              // the pattern
-re.group_count(self): usize                       // the capturing groups, not counting group 0
-re.group_index(self, name: str): Option<usize>
-re.is_match(self, text: str): bool
-re.find(self, text: str): Option<Match>
-re.find_all(self, text: str): List<Match>
-re.captures(self, text: str): Option<Captures>
-re.captures_all(self, text: str): List<Captures>
-re.replace(self, text: str, replacement: str): String          // the first match
-re.replacen(self, text: str, limit: usize, replacement: str): String
-re.replace_all(self, text: str, replacement: str): String
-re.split(self, text: str): List<String>
-re.splitn(self, text: str, limit: usize): List<String>
+re.as_str(&self): str                              // the pattern
+re.group_count(&self): usize                       // the capturing groups, not counting group 0
+re.group_index(&self, name: str): Option<usize>
+re.is_match(&self, text: str): bool
+re.find(&self, text: str): Option<Match>
+re.find_all(&self, text: str): List<Match>
+re.captures(&self, text: str): Option<Captures>
+re.captures_all(&self, text: str): List<Captures>
+re.replace(&self, text: str, replacement: str): String          // the first match
+re.replacen(&self, text: str, limit: usize, replacement: str): String
+re.replace_all(&self, text: str, replacement: str): String
+re.split(&self, text: str): List<String>
+re.splitn(&self, text: str, limit: usize): List<String>
 
-Match: start(self), end(self): usize; as_str(self): str; len(self): usize; is_empty(self): bool
-Captures: len(self): usize; get(self, index: usize): Option<Match>; name(self, name: str): Option<Match>;
-          expand(self, template: str): String
+Match: start(&self), end(&self): usize; as_str(&self): str; len(&self): usize; is_empty(&self): bool
+Captures: len(&self): usize; get(&self, index: usize): Option<Match>; name(&self, name: str): Option<Match>;
+          expand(&self, template: str): String
 ```
 
 A `Match` owns a copy of its text, so it outlives the searched string. Offsets are byte offsets into the searched string

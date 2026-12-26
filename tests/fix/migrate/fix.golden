@@ -1,2 +1,0 @@
-fixed pkg/src/main.ct:5: [E0301] replace the call with `panic("not implemented")`
-migrated the package to edition 2026

@@ -201,7 +201,7 @@ fn export(f: &FnDecl, types: &mut Types<'_>) -> Result<Export, (Span, String)> {
                 if identifier(&name.name)
                     && names.insert(&name.name)
                     && p.default.is_none()
-                    && matches!(p.convention, Convention::Read | Convention::Own) =>
+                    && p.convention == Convention::Value =>
             {
                 params.push((name.name.clone(), types.wire_type(ty, 0)?));
             }

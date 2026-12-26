@@ -1,4 +1,3 @@
 [package]
 name = "dep"
 version = "9.9.9"
-edition = "2027"

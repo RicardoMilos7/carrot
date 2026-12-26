@@ -12,7 +12,6 @@ mod closure;
 mod constcond;
 mod control;
 pub(crate) mod conversion;
-mod edition;
 mod embed;
 mod expr;
 mod fnvalue;
@@ -152,11 +151,9 @@ struct FnCx<'a> {
     param_locals: Vec<LocalId>,
     /// The hidden caller location parameter of a `#[track_caller]` function (#1233).
     caller_loc: Option<LocalId>,
-    /// The function is generated from a declaration, in the pre-2027 forms whatever the package's edition.
+    /// The function is generated from a declaration: its arguments name places (`FnDecl::is_generated`), and an error
+    /// in it has no text of its own to fix.
     pub(super) generated: bool,
-    /// The parameters written in the forms before edition 2027, with how edition 2027 passes each one: a parameter
-    /// that becomes `&T` or `&mut T` is a reference there (`spec/reference-parameters.md`, BP13).
-    legacy_forms: Vec<(LocalId, tir::ArgForm)>,
     /// For a generic instance, the call that first asked for it: where an error its `str` const arguments cause is
     /// reported (RFL15).
     pub(super) origin: Option<Span>,
@@ -186,7 +183,7 @@ struct FnCx<'a> {
     /// The name of the function being checked, as a trace frame records it (`spec/debug.md`, DBG3).
     fn_name: String,
     /// Set while checking a place that will be written: the left side of `=`, the operand of `&mut`, and the
-    /// argument of a `mut` parameter. An index expression then lowers to `index_mut` (`spec/operators.md`, OP10).
+    /// argument of a `&mut` parameter. An index expression then lowers to `index_mut` (`spec/operators.md`, OP10).
     write_place: bool,
     /// The loop depth just outside the innermost unrolled reflection loop body, which `break`/`continue` cannot
     /// leave (`spec/reflection.md`, RFL4).
@@ -253,7 +250,6 @@ impl<'a> FnCx<'a> {
             param_locals: Vec::new(),
             caller_loc: None,
             generated: false,
-            legacy_forms: Vec::new(),
             origin: None,
             subst: Vec::new(),
             bounds: Vec::new(),
@@ -735,7 +731,7 @@ impl<'a> FnCx<'a> {
     }
 
     /// Checks a call argument for a parameter with the write-place mode its convention needs: the argument of a
-    /// `mut` parameter may assign through an index, so its index expressions lower to `index_mut`.
+    /// `&mut` parameter may assign through an index, so its index expressions lower to `index_mut`.
     pub(super) fn expr_arg(&mut self, e: &ast::Expr, expect: Option<&Ty>, mutable: bool) -> tir::Expr {
         if let ast::ExprKind::EachArg(each) = &e.kind {
             return self.with_each_item(each, e.span, |cx| cx.expr_arg(&each.value, expect, mutable));
@@ -795,11 +791,11 @@ impl<'a> FnCx<'a> {
     }
 
     /// Whether a pattern matching `e` takes ownership of it: a place rooted at an owned local, or a temporary.
-    /// A place rooted at a read-only or `mut` parameter (or a view), or reached through a reference or a slice,
+    /// A place rooted at a read-only or `&mut` parameter (or a view), or reached through a reference or a slice,
     /// is only borrowed (MV8).
     pub(super) fn owns_scrutinee(&self, e: &tir::Expr) -> bool {
         // A slice is a view of elements it does not own, so a pattern on it binds views (`spec/array-patterns.md`,
-        // AP9), whatever holds it: also a by-value `[T]` parameter, which is how edition 2027 writes one.
+        // AP9), whatever holds it: also a by-value `[T]` parameter.
         if through_view(e) || matches!(e.ty, Ty::Slice(_)) {
             return false;
         }
@@ -822,8 +818,8 @@ impl<'a> FnCx<'a> {
 
     pub(super) fn mismatch_with(&mut self, span: Span, expected: &Ty, found: &Ty, origin: Option<(Span, &str)>) {
         let snippet = self.span_snippet(span);
-        // From edition 2027 a reference is written and read explicitly (BP3, BP13).
-        let explicit = !self.generated && self.edition() >= crate::Edition::E2027;
+        // A reference is written and read explicitly (BP3, BP13).
+        let explicit = !self.generated;
         let d = self.type_mismatch_diagnostic(span, expected, found, origin);
         Self::attach_type_conversion_hints(span, snippet.as_deref(), expected, found, explicit, d);
     }
@@ -1186,7 +1182,6 @@ impl<'a> FnCx<'a> {
     /// Like `expect_ty`, but a `String` argument is borrowed where a `str` is expected.
     pub(super) fn coerce_arg(&mut self, e: tir::Expr, want: &Ty) -> tir::Expr {
         if e.ty == Ty::String && *want == Ty::Str {
-            self.deprecated_str_of_param(&e);
             let span = e.span;
             return mk(tir::ExprKind::StringAsStr(Box::new(e)), Ty::Str, span);
         }

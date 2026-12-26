@@ -4,7 +4,7 @@
 //> 2
 //> 9
 
-// Passing `mut x[i]` to a `mut` parameter writes through `index_mut` (spec/operators.md OP10). The same holds
+// Passing `&mut x[i]` to a `&mut` parameter writes through `index_mut` (spec/operators.md OP10). The same holds
 // for an index write inside a generic body with an `IndexMut` bound.
 
 struct Row {
