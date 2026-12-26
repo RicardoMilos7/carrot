@@ -1,11 +1,5 @@
-use std.atomic.AtomicUsize
-use std.channel.Channel
 use std.env
 use std.fs
-use std.thread
-use std.thread.Thread
-
-// Driver checks, batch (issue #1446): diagnostics (presentation, JSON/SARIF formats, schema, links, golden).
 
 use harness.{
     Checker,
@@ -22,6 +16,9 @@ use harness.{
     text_lines,
     write_text,
 }
+// Driver checks, batch (issue #1446): diagnostics (presentation, JSON/SARIF formats, schema, links, golden).
+
+use jobs.{check_workers, each_job}
 use jsonvalue.{Json, JsonMember, parse_json}
 
 fn code59(code: Option<i32>): String {
@@ -1154,11 +1151,6 @@ struct ConfCase59 : Clone {
     rel: String,
 }
 
-struct ConfWork59 {
-    cases: List<ConfCase59>,
-    counter: AtomicUsize,
-}
-
 fn has_directive59(directives: &List<String>, name: str): bool {
     for d in directives.iter() {
         if d.as_str() == name
@@ -1314,7 +1306,14 @@ fn strip_csi59(text: str): String {
 }
 
 /// `check_diagnostics`: diagnostics presentation and tooling formats (issues #434-#436, #642-#644).
-fn check_diagnostics(_args: &List<String>): i32 {
+fn check_diagnostics(args: &List<String>): i32 {
+    let workers = match check_workers(args) {
+        Result.Ok(workers) => workers,
+        Result.Err(problem) => {
+            eprintln("error: {}", problem)
+            return 2
+        }
+    }
     let root = repo_root()
     let carrot = find_carrot(root.as_str())
     if carrot.len() == 0 {
@@ -2201,98 +2200,42 @@ fn check_diagnostics(_args: &List<String>): i32 {
     let cases = discover_cases59(root.as_str())
     let mut validated: i64 = 0
     {
-        let work_shared = Shared.new(ConfWork59 { cases: cases.clone(), counter: AtomicUsize.new(0) })
-        let results_ch: Channel<(usize, i64, String)> = Channel.unbounded()
-        let mut handles = List<Thread<()>>.new()
-        let cpus = thread.available_parallelism()
-        let mut workers: usize = 8
-        if cpus < workers {
-            workers = cpus
-        }
-        if workers < 1 {
-            workers = 1
-        }
-        let mut w: usize = 0
-        let carrot_shared = carrot.clone()
-        while w < workers {
-            let shared = work_shared.clone()
-            let carrot_w = carrot_shared.clone()
-            let ch = results_ch.clone()
-            handles.push(thread.spawn(|| {
-                    loop {
-                        let state = shared.get()
-                        let pos = state.counter.fetch_add(1)
-                        if pos >= state.cases.len() {
-                            break
-                        }
-                        let case = state.cases[pos].clone()
-                        let scratch = temp_dir()
-                        let scratch_path = scratch.path().to_string()
-                        let result = run_command(
-                            carrot_w.as_str(),
-                            &List<String>.from(
-                                [case.mode.clone(), case.target.clone(), "--diagnostic-format=json".to_string()],
-                            ),
-                            scratch_path.as_str(),
-                            &List<String>.new(),
-                            "",
-                            60,
-                        )
-                        let rc = match result.code {
-                            Option.Some(c) => c as i64,
-                            Option.None => -1,
-                        }
-                        let _ = ch.send((pos, rc, err59(&result)))
-                    }
-                }))
-            w = w + 1
-        }
-        let mut slots = List<Option<(i64, String)>>.new()
-        let mut si: usize = 0
-        while si < cases.len() {
-            slots.push(Option.None)
-            si = si + 1
-        }
-        let mut received: usize = 0
-        while received < cases.len() {
-            match results_ch.recv() {
-                Option.Some((pos, rc, stream)) => {
-                    slots[pos] = Option.Some((rc, stream))
-                    received = received + 1
-                }
-                Option.None => break,
-            }
-        }
-        for handle in handles.into_iter() {
-            let _ = handle.join()
-        }
+        let results = each_job(cases.len(), workers, |at| {
+            let case = &cases[at]
+            let scratch = temp_dir()
+            let result = run_command(
+                carrot.as_str(),
+                &List<String>.from([case.mode.clone(), case.target.clone(), "--diagnostic-format=json".to_string()]),
+                scratch.path(),
+                &List<String>.new(),
+                "",
+                60,
+            )
+            (result.code.unwrap_or(-1) as i64, err59(&result))
+        })
         let mut ci3: usize = 0
         while ci3 < cases.len() {
             let case = cases[ci3].clone()
-            match slots[ci3].clone() {
-                Option.Some((returncode, stream)) => {
-                    let objects = json_objects59(&mut checker, case.rel.as_str(), stream.as_str(), true)
-                    let mut diagnostics = List<Json>.new()
-                    for obj in objects.iter() {
-                        if jstr59(&obj, "type").as_str() == "diagnostic" {
-                            diagnostics.push(obj.clone())
-                        }
-                    }
-                    checker.bump()
-                    if returncode == 0 || diagnostics.is_empty() {
-                        checker.problems.push(
-                            format(
-                                "{}: expected a failing compilation with JSON diagnostics (exit {})",
-                                case.rel,
-                                returncode,
-                            ),
-                        )
-                    } else {
-                        validate_objects59(&mut checker, case.rel.as_str(), &objects, &schema)
-                        validated = validated + diagnostics.len() as i64
-                    }
+            let (returncode, stream) = (results[ci3].0, results[ci3].1.clone())
+            let objects = json_objects59(&mut checker, case.rel.as_str(), stream.as_str(), true)
+            let mut diagnostics = List<Json>.new()
+            for obj in objects.iter() {
+                if jstr59(&obj, "type").as_str() == "diagnostic" {
+                    diagnostics.push(obj.clone())
                 }
-                Option.None => {}
+            }
+            checker.bump()
+            if returncode == 0 || diagnostics.is_empty() {
+                checker.problems.push(
+                    format(
+                        "{}: expected a failing compilation with JSON diagnostics (exit {})",
+                        case.rel,
+                        returncode,
+                    ),
+                )
+            } else {
+                validate_objects59(&mut checker, case.rel.as_str(), &objects, &schema)
+                validated = validated + diagnostics.len() as i64
             }
             ci3 = ci3 + 1
         }

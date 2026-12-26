@@ -1,5 +1,6 @@
 use std.env
 use std.fs
+use std.target.{Os, os}
 
 // Driver checks, batch (issue #1446): the `carrot test` runner (attributes, -j, output, isolation,
 // discovery, --list, JSON events, JUnit, --failed, --shard, --slow-threshold, doc tests, snapshots).
@@ -755,6 +756,48 @@ fn check_test_runner(_args: &List<String>): i32 {
     r.expect_status("parallel (-j 1)", 1)
     r.expect_contains("parallel (-j 1)", "FAIL waiter", false)
     r.expect_contains("parallel (-j 1)", "test result: 1 passed, 1 failed", false)
+
+    // `CARROT_JOBS` sets the number when `-j` does not (issue #2109).
+    let one_job = List<String>.from(["CARROT_JOBS=1".to_string()])
+    r.run_driver(&List<String>.from(["test".to_string(), format("{}/parallel", fixtures)]), &one_job, "")
+    r.expect_status("parallel (CARROT_JOBS=1)", 1)
+    r.expect_contains("parallel (CARROT_JOBS=1)", "test result: 1 passed, 1 failed", false)
+    r.run_driver(
+        &List<String>.from(["test".to_string(), format("{}/parallel", fixtures), "-j".to_string(), "2".to_string()]),
+        &one_job,
+        "",
+    )
+    r.expect_status("parallel (CARROT_JOBS=1 -j 2)", 0)
+
+    // --- core dumps (issue #2111) ---
+    let dumps = List<String>.from(["test".to_string(), format("{}/core-dumps", fixtures), "-v".to_string()])
+    r.run_driver(&dumps, &no_env, "")
+    r.expect_status("core dumps", 0)
+    r.expect_contains("core dumps", "test result: 2 passed, 0 failed", false)
+    if os == Os.Linux {
+        r.expect_contains("core dumps", "core limit 1", false)
+    } else if os == Os.MacOs {
+        r.expect_contains("core dumps", "core limit 0", false)
+    }
+    if os == Os.Linux {
+        // `CARROT_CORE_DUMPS` leaves the limit alone. The shell starts the compiler with another one than it would set.
+        let mut words = List<String>.from(
+            ["-c".to_string(), "ulimit -Sc 0; exec \"$0\" \"$@\"".to_string(), r.carrot.clone()],
+        )
+        words.extend(dumps)
+        let kept = run_command(
+            "sh",
+            &words,
+            work.as_str(),
+            &List<String>.from(["CARROT_CORE_DUMPS=1".to_string()]),
+            "",
+            600,
+        )
+        r.checker.check(
+            kept.code == Option.Some(0) && kept.stdout.contains("core limit 0"),
+            format("core dumps (CARROT_CORE_DUMPS=1): {}{}", kept.stdout, kept.stderr).as_str(),
+        )
+    }
 
     // --- discovery and selection ---
     let workspace = format("{}/workspace", fixtures)
@@ -2385,6 +2428,33 @@ fn check_test_runner(_args: &List<String>): i32 {
     )
     r.expect_status("doc tests (--verbose)", 0)
     r.expect_contains("doc tests (--verbose)", "PASS whole_program (line 110)", false)
+
+    // Examples merged into one program (issue #2113).
+    let merged = format("{}/doctests-merged", fixtures)
+    let merged_lib = os65(format("{}/src/lib.ct", merged).as_str())
+    r.run_driver(&List<String>.from(["test".to_string(), merged, "--doc".to_string(), "-v".to_string()]), &no_env, "")
+    r.expect_status("merged doc tests", 1)
+    r.expect_contains("merged doc tests", "test result: 5 passed, 2 failed", false)
+    for name in [
+        "PASS half (line 6)",
+        "PASS half (line 13)",
+        "PASS extended (line 27)",
+        "PASS extended (line 32)",
+        "PASS alone (line 40)",
+        "FAIL broken (line 48)",
+        "FAIL panicking (line 56)",
+    ] {
+        r.expect_contains("merged doc tests", name, false)
+    }
+    r.expect_contains("merged doc tests (the broken one)", format("--> {}:50:23", merged_lib).as_str(), false)
+    r.expect_contains(
+        "merged doc tests (a panic's line)",
+        format("{}:59:1: panic: as written", merged_lib).as_str(),
+        false,
+    )
+    // The two `half` examples and the panicking one share a program, first with the broken one and then without it.
+    r.expect_contains("merged doc tests (the first program)", "doctests-0-4", true)
+    r.expect_contains("merged doc tests (the second program)", "doctests-0-3", true)
 
     let one = format("{}/doctest_one.ct", fixtures)
     r.run_driver(

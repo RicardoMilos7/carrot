@@ -63,7 +63,7 @@ is the return-origin summary of a function it calls, because a changed body chan
 
 The checks run on several threads: each phase checks independent bodies, up to `-j` of them at once (then `CARROT_JOBS`,
 then the machine's parallelism, up to 8), and puts the results together in body order, so diagnostics, inferred origins,
-and libraries are the same for any number of threads. The return-origin fixpoint summarizes together only functions that do not
+and libraries are the same for any number of threads. Each thread holds a slot of the pool in `spec/build-tool.md`, BT15. The return-origin fixpoint summarizes together only functions that do not
 call each other, and in later passes only functions with a callee whose summary changed; each pass still finds what
 going through the functions one by one finds, which the replay needs. `crates/carrot_query/tests/parallel.rs` compares
 1, 2, and 8 threads.

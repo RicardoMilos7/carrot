@@ -292,6 +292,10 @@ jobs:
       - name: Check the test runner
         if: matrix.part == 'tools-run'
         run: target/carrot_test_driver check_test_runner
+      # The driver's own rules: the pool of job slots, the workers, and low memory (issues #2109 and #2112).
+      - name: Run the test driver's unit tests
+        if: matrix.part == 'tools-run'
+        run: target/ci/carrot test --lib tests/driver
       - name: Check property-test seeds, shrinking, and snapshot workflows
         if: matrix.part == 'tools-run'
         run: target/carrot_test_driver check_testing_features
@@ -829,6 +833,15 @@ jobs:
         if: matrix.part == 'tools-pkg-src-debug'
         run: target/carrot_test_driver check_source_tests
 
+      # The package whose tests need the most memory, in a control group with a fixed limit and no swap: the kernel
+      # kills a compiler that needs more (spec/build-tool.md, BT16, issue #2110).
+      - name: Build and run the largest package's tests within 6 GB
+        if: matrix.part == 'tools-pkg-src-debug'
+        run: |
+          sudo -E systemd-run --scope --quiet --uid="$(id -u)" --gid="$(id -g)" \
+            -p MemoryMax=6G -p MemorySwapMax=0 env "PATH=$PATH" "HOME=$HOME" CARROT_NO_VERDICT_CACHE=1 \
+            CARROT_TARGET_DIR="$RUNNER_TEMP/radish-target" target/ci/carrot test --lib packages/radish
+
       - name: Check CPU features and topology against the host
         if: matrix.part == 'tools-pkg-src-debug'
         run: python3 tests/check_cpu.py --carrot target/ci/carrot
@@ -1339,6 +1352,10 @@ jobs:
       - name: Check the test runner
         if: matrix.part == 'tools-run'
         run: target/carrot_test_driver check_test_runner
+      # The driver's own rules: the pool of job slots, the workers, and low memory (issues #2109 and #2112).
+      - name: Run the test driver's unit tests
+        if: matrix.part == 'tools-run'
+        run: target/ci/carrot test --lib tests/driver
       - name: Check property-test seeds, shrinking, and snapshot workflows
         if: matrix.part == 'tools-run'
         run: target/carrot_test_driver check_testing_features
@@ -2305,6 +2322,10 @@ jobs:
       - name: Check the test runner
         if: matrix.part == 'tools-run'
         run: target/carrot_test_driver check_test_runner
+      # The driver's own rules: the pool of job slots, the workers, and low memory (issues #2109 and #2112).
+      - name: Run the test driver's unit tests
+        if: matrix.part == 'tools-run'
+        run: target/ci/carrot test --lib tests/driver
       - name: Check property-test seeds, shrinking, and snapshot workflows
         if: matrix.part == 'tools-run'
         run: target/carrot_test_driver check_testing_features

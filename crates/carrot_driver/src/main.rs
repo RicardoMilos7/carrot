@@ -19,6 +19,7 @@ mod clean;
 mod cli;
 mod compile_fail;
 mod completions;
+mod core_dumps;
 mod cpu_profile;
 mod ctlib_release;
 mod custom_lint;
@@ -976,7 +977,21 @@ pub(crate) fn parse_jobs(
 /// then 0 for the machine's parallelism.
 pub(crate) fn jobs_or_default(jobs: Option<usize>) -> usize {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    carrot_query::config::CarrotConfig::load_or_default(&cwd).effective_jobs(jobs)
+    let jobs = carrot_query::config::CarrotConfig::load_or_default(&cwd).effective_jobs(jobs);
+    // Every command that works on several threads asks here first, so this is where it joins or makes the pool of job
+    // slots (`spec/build-tool.md`, BT15).
+    carrot_jobs::start(carrot_codegen::resolve_jobs(jobs));
+    jobs
+}
+
+/// Runs a build at the priority `CARROT_NICE` or `[build].nice` asks for (`spec/build-tool.md`, BT17). The commands
+/// that run the user's program, measure it, or serve an editor keep the ordinary one: a program would inherit it.
+fn apply_priority(command: &str) {
+    if matches!(command, "run" | "debug" | "bench" | "profile" | "watch" | "repl" | "lsp" | "dap" | "daemon") {
+        return;
+    }
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    carrot_jobs::lower_priority(carrot_query::config::CarrotConfig::load_or_default(&cwd).effective_nice());
 }
 
 /// Whether offline mode is active: `--offline`, then `CARROT_OFFLINE`, then `[net].offline` in `.carrot/config.toml`.
@@ -1059,13 +1074,15 @@ pub(crate) fn parse_number(option: &str, value: &str) -> Result<usize, String> {
 const COMPILER_STACK: usize = 1 << 30;
 
 fn main() -> ExitCode {
-    match std::thread::Builder::new().name("carrot".into()).stack_size(COMPILER_STACK).spawn(driver_main) {
+    let code = match std::thread::Builder::new().name("carrot".into()).stack_size(COMPILER_STACK).spawn(driver_main) {
         Ok(handle) => handle.join().unwrap_or(ExitCode::from(101)),
         Err(e) => {
             eprintln!("error: cannot start the compiler thread: {e}");
             ExitCode::from(2)
         }
-    }
+    };
+    carrot_jobs::finish();
+    code
 }
 
 /// `carrot lsp`: the language server on standard input and output (`spec/lsp.md`). The exit code is the protocol's:
@@ -1118,6 +1135,7 @@ fn driver_main() -> ExitCode {
     };
     // From here on the command's name is its canonical one (`r` is `run`), and an omitted target is `.`.
     argv[0] = command.clone();
+    apply_priority(&command);
     let argv = cli::with_default_target(argv);
     let rest = &argv[1..];
     match command.as_str() {
@@ -1848,6 +1866,8 @@ fn run_example(args: &Args, options: &CompileOptions, name: &str) -> ExitCode {
         }
     };
     cmd.args(&args.program_args);
+    // The program may run for long and be stopped with a signal; the build's pool is not left behind.
+    carrot_jobs::finish();
     match cmd.status() {
         Ok(s) => ExitCode::from(exit_code_of(s)),
         Err(e) => {

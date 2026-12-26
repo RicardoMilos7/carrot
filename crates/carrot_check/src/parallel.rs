@@ -63,6 +63,7 @@ fn map_with<C: Copy, T: Send>(jobs: usize, tables: C, n: usize, work: impl Fn(C,
     let next = AtomicUsize::new(0);
     // Bodies differ a lot in size, so each worker takes the next one nobody has.
     let run = || {
+        let _slot = carrot_jobs::worker();
         let mut done = Vec::new();
         loop {
             let k = next.fetch_add(1, Ordering::Relaxed);
@@ -74,22 +75,25 @@ fn map_with<C: Copy, T: Send>(jobs: usize, tables: C, n: usize, work: impl Fn(C,
     };
     let _readers = carrot_tir::lazy::shared_readers();
     let mut found: Vec<Option<T>> = (0..n).map(|_| None).collect();
-    thread::scope(|scope| {
-        // The caller works too, so a thread that cannot be started only makes the run slower.
-        let workers: Vec<_> = (1..jobs)
-            .map_while(|_| {
-                thread::Builder::new().name("carrot-check".into()).stack_size(STACK).spawn_scoped(scope, run).ok()
-            })
-            .collect();
-        let mut keep = |done: Vec<(usize, T)>| done.into_iter().for_each(|(k, value)| found[k] = Some(value));
-        keep(run());
-        for worker in workers {
-            match worker.join() {
-                Ok(done) => keep(done),
-                Err(panic) => std::panic::resume_unwind(panic),
+    let scoped = || {
+        thread::scope(|scope| {
+            // The caller works too, so a thread that cannot be started only makes the run slower.
+            let workers: Vec<_> = (1..jobs)
+                .map_while(|_| {
+                    thread::Builder::new().name("carrot-check".into()).stack_size(STACK).spawn_scoped(scope, run).ok()
+                })
+                .collect();
+            let mut keep = |done: Vec<(usize, T)>| done.into_iter().for_each(|(k, value)| found[k] = Some(value));
+            keep(run());
+            for worker in workers {
+                match worker.join() {
+                    Ok(done) => keep(done),
+                    Err(panic) => std::panic::resume_unwind(panic),
+                }
             }
-        }
-    });
+        })
+    };
+    carrot_jobs::waiting(scoped);
     found.into_iter().map(|value| value.expect("every body was checked")).collect()
 }
 

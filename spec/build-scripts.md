@@ -52,7 +52,8 @@ release`, [`spec/profiles.md`](profiles.md)), then runs it:
   `carrot bindgen`, BS7);
 - environment: `CARROT_MANIFEST_DIR`, `CARROT_OUT_DIR`, `CARROT_PROFILE` (the profile's output directory: `debug`,
   `release`, or a custom profile's name), and `CARROT` (the
-  driver's path), in addition to the inherited environment;
+  driver's path), in addition to the inherited environment and the pool of job
+  slots in `CARGO_MAKEFLAGS` (`spec/build-tool.md`, BT15), which a script that runs `make` passes on as `MAKEFLAGS`;
 - standard output and standard error: forwarded to the compiler's **stderr**, never its stdout, so `carrot run`'s
   program output stays exact.
 

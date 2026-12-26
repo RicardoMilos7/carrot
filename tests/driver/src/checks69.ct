@@ -1,15 +1,12 @@
-use std.atomic.AtomicUsize
-use std.channel.Channel
 use std.env
 use std.fs
-use std.thread
-use std.thread.Thread
 
 // `check_ctlib` (issue #1490): a build that uses the checked and compiled libraries (`spec/ctlib.md`) says and does
 // what a build from source does.
 
 use checks61.{conformance_cases61, elapsed_masked61}
 use harness.{Checker, ProcOut, find_carrot, head_text, is_file, repo_root, run_command, strip_cr, succeeded, text_lines}
+use jobs.{check_workers, each_job}
 
 /// The environment of a build that checks and compiles the libraries with the program, as if there were none.
 fn from_source69(): List<String> {
@@ -22,11 +19,6 @@ struct Job69 : Clone {
     /// Compare everything the two runs print. Otherwise the runs are tests, and it is enough that the one from source
     /// passes if the other does.
     exact: bool,
-}
-
-struct Work69 {
-    jobs: List<Job69>,
-    next: AtomicUsize,
 }
 
 fn report69(out: &ProcOut): String {
@@ -93,43 +85,12 @@ fn run_job69(carrot: str, root: str, job: &Job69): Option<String> {
     Option.Some(format("{}: {}", job.label, first_difference69(with.as_str(), without.as_str())))
 }
 
-fn run_jobs69(carrot: str, root: str, jobs: List<Job69>, checker: &mut Checker) {
+fn run_jobs69(carrot: str, root: str, jobs: &List<Job69>, workers: usize, checker: &mut Checker) {
     checker.checks = checker.checks + jobs.len() as i64
-    let work = Shared.new(Work69 { jobs: jobs, next: AtomicUsize.new(0) })
-    let found: Channel<Option<String>> = Channel.unbounded()
-    let mut handles = List<Thread<()>>.new()
-    let mut workers = thread.available_parallelism()
-    if workers > 8 {
-        workers = 8
-    }
-    let mut w: usize = 0
-    while w < workers {
-        let work = work.clone()
-        let found = found.clone()
-        let (carrot, root) = (carrot.to_string(), root.to_string())
-        handles.push(thread.spawn(|| {
-                let state = work.get()
-                loop {
-                    let at = state.next.fetch_add(1)
-                    if at >= state.jobs.len() {
-                        break
-                    }
-                    let _ = found.send(run_job69(carrot.as_str(), root.as_str(), &state.jobs[at]))
-                }
-            }))
-        w = w + 1
-    }
-    let mut left = work.get().jobs.len()
-    while left > 0 {
-        match found.recv() {
-            Option.Some(Option.Some(problem)) => checker.problems.push(problem),
-            Option.Some(Option.None) => {}
-            Option.None => break,
+    for found in each_job(jobs.len(), workers, |at| run_job69(carrot, root, &jobs[at])).into_iter() {
+        if let Option.Some(problem) = found {
+            checker.problems.push(problem)
         }
-        left = left - 1
-    }
-    for handle in handles.into_iter() {
-        handle.join()
     }
 }
 
@@ -147,8 +108,15 @@ fn failed69(out: &ProcOut): List<String> {
 }
 
 /// `check_ctlib`: the diagnostics of every conformance test, the conformance suite's runs, and the tests of every
-/// official package, with the libraries and from source.
-fn check_ctlib(_args: &List<String>): i32 {
+/// official package, with the libraries and from source. `-j N` sets how many of them run at once.
+fn check_ctlib(args: &List<String>): i32 {
+    let workers = match check_workers(args) {
+        Result.Ok(workers) => workers,
+        Result.Err(problem) => {
+            eprintln("error: {}", problem)
+            return 2
+        }
+    }
     let root = repo_root()
     let carrot = find_carrot(root.as_str())
     let mut checker = Checker.new()
@@ -166,7 +134,7 @@ fn check_ctlib(_args: &List<String>): i32 {
         checks.push(Job69 { label: format("carrot check {}", case.rel), args: args, exact: true })
     }
     checker.check(checks.len() > 500, format("only {} conformance tests found", checks.len()).as_str())
-    run_jobs69(carrot.as_str(), root.as_str(), checks, &mut checker)
+    run_jobs69(carrot.as_str(), root.as_str(), &checks, workers, &mut checker)
 
     let mut packages = List<Job69>.new()
     match fs.read_dir(format("{}/packages", root).as_str()) {
@@ -185,11 +153,9 @@ fn check_ctlib(_args: &List<String>): i32 {
                     // Radish's source-only build and hundreds of doc examples can exceed the
                     // per-command deadline on a busy runner. The round-robin shards cover
                     // the complete ordinary selection (library, integration and doc tests).
-                    // Bound each subprocess's parallelism because the driver already runs
-                    // several package checks in parallel.
                     let mut shards = List<String>.new()
                     for part in 1..=4 {
-                        shards.push(format("test --shard {}/4 -j2", part))
+                        shards.push(format("test --shard {}/4", part))
                     }
                     shards
                 } else {
@@ -205,13 +171,14 @@ fn check_ctlib(_args: &List<String>): i32 {
         Result.Err(e) => checker.problem(format("packages/ cannot be read: {}", e).as_str()),
     }
     checker.check(packages.len() > 20, format("only {} official packages found", packages.len()).as_str())
-    run_jobs69(carrot.as_str(), root.as_str(), packages, &mut checker)
+    run_jobs69(carrot.as_str(), root.as_str(), &packages, workers, &mut checker)
 
     // The conformance suite itself is this program without arguments.
     let driver = env.args()[0].clone()
     let mut envs = from_source69()
     envs.push(format("CARROT={}", carrot))
-    let suite = run_command(driver.as_str(), &List<String>.new(), root.as_str(), &envs, "", 3600)
+    let jobs = List<String>.from(["-j".to_string(), format("{}", workers)])
+    let suite = run_command(driver.as_str(), &jobs, root.as_str(), &envs, "", 3600)
     let failed = failed69(&suite)
     checker.check(
         succeeded(&suite) || !failed.is_empty(),

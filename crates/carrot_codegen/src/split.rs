@@ -225,35 +225,39 @@ pub(crate) fn emit_units(
     let paths: Vec<PathBuf> = (0..plan.units).map(|index| unit_path(object, index)).collect();
     let results: Mutex<Vec<Option<UnitResult>>> = Mutex::new(vec![None; plan.units]);
     let next = AtomicUsize::new(0);
-    let workers = jobs.clamp(1, plan.units);
-    std::thread::scope(|scope| -> Result<(), String> {
-        let mut handles = Vec::new();
-        for worker in 0..workers {
-            let handle = std::thread::Builder::new()
-                .name(format!("carrot-cgu-{worker}"))
-                .stack_size(UNIT_STACK)
-                .spawn_scoped(scope, || {
-                    loop {
-                        let index = next.fetch_add(1, Ordering::Relaxed);
-                        if index >= plan.units {
-                            break;
+    let workers = crate::unit_workers(jobs, plan.units);
+    let compile = || {
+        std::thread::scope(|scope| -> Result<(), String> {
+            let mut handles = Vec::new();
+            for worker in 0..workers {
+                let handle = std::thread::Builder::new()
+                    .name(format!("carrot-cgu-{worker}"))
+                    .stack_size(UNIT_STACK)
+                    .spawn_scoped(scope, || {
+                        loop {
+                            let _slot = carrot_jobs::heavy_worker();
+                            let index = next.fetch_add(1, Ordering::Relaxed);
+                            if index >= plan.units {
+                                break;
+                            }
+                            let started = Instant::now();
+                            let result = emit_unit(bitcode, &plan, index, level, &paths[index], cache, library_code);
+                            let took = started.elapsed();
+                            results.lock().expect("a unit thread panicked")[index] = Some((result, took));
                         }
-                        let started = Instant::now();
-                        let result = emit_unit(bitcode, &plan, index, level, &paths[index], cache, library_code);
-                        let took = started.elapsed();
-                        results.lock().expect("a unit thread panicked")[index] = Some((result, took));
-                    }
-                })
-                .map_err(|e| format!("cannot start a code generation thread: {e}"))?;
-            handles.push(handle);
-        }
-        for handle in handles {
-            if handle.join().is_err() {
-                return Err("a code generation thread panicked".to_string());
+                    })
+                    .map_err(|e| format!("cannot start a code generation thread: {e}"))?;
+                handles.push(handle);
             }
-        }
-        Ok(())
-    })?;
+            for handle in handles {
+                if handle.join().is_err() {
+                    return Err("a code generation thread panicked".to_string());
+                }
+            }
+            Ok(())
+        })
+    };
+    carrot_jobs::waiting(compile)?;
     let mut times = Vec::with_capacity(plan.units);
     let mut keys = HashSet::new();
     for entry in results.into_inner().expect("a unit thread panicked") {

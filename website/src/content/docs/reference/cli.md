@@ -307,13 +307,23 @@ a member by path or with `-p <member>` alongside `--example`, `--test`, or `--be
 Settings are read with the following precedence (highest to lowest):
 
 1. CLI flags (`-j`, `--offline`, `--registry`, `--color` / `--no-color`, `--token`)
-2. Environment variables (`CARROT_TARGET_DIR`, `CARROT_JOBS`, `CARROT_OFFLINE`, `CARROT_REGISTRY`, `CARROT_COLOR` / `NO_COLOR`, `CARROT_REGISTRY_TOKEN`)
+2. Environment variables (`CARROT_TARGET_DIR`, `CARROT_JOBS`, `CARROT_OFFLINE`, `CARROT_REGISTRY`, `CARROT_NICE`, `CARROT_COLOR` / `NO_COLOR`, `CARROT_REGISTRY_TOKEN`)
 3. `CARROT_CONFIG` (explicit path to a `config.toml` file)
 4. Project `.carrot/config.toml` (package or workspace root)
 5. User `<CARROT_HOME>/config.toml`
 6. Built-in defaults
 
-Supported tables in `config.toml`: `[build]` (`target-dir`, `jobs`), `[net]` (`offline`), `[term]` (`color`), `[registry]` (`default`, `token`), and `[source.*]`.
+Supported tables in `config.toml`: `[build]` (`target-dir`, `jobs`, `nice`), `[net]` (`offline`), `[term]` (`color`), `[registry]` (`default`, `token`), and `[source.*]`.
+
+### Sharing the machine
+
+A `carrot` command and the processes it starts, such as build scripts, `cargo`, and other `carrot` commands, share one
+pool of job slots, so together they use at most `-j` threads (default: the number of CPUs). `carrot` also joins the pool of
+a `make -j` or Cargo build it runs under. When memory is low, or the process is in a container or control group with a
+small limit, fewer code generation units and doc tests are built at once.
+
+Set `CARROT_NICE=10`, or `nice = 10` under `[build]`, to run builds and tests at a lower priority while you use the machine
+for something else.
 
 ## Incremental builds
 

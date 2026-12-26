@@ -59,8 +59,10 @@ declared, so one bad attribute does not cascade into follow-on diagnostics.
 - One test binary is built per selected package. It contains that package's tests in declaration order; the index on
   the command line selects one. Only the selected package's tests are declared and checked, so a dependency's tests
   never leak into the entry package's build.
-- Independent tests run concurrently. `-j N`/`--jobs N` sets the number of test processes at once; the default is
-  the number of available CPUs. `-j 1` is sequential. The same `-j` bounds the threads that compile the test
+- Independent tests run concurrently. `-j N`/`--jobs N` sets the number of test processes at once, then the package's
+  `[test]` settings, then `CARROT_JOBS`, then `[build].jobs` in `config.toml`; the default is the number of available
+  CPUs. `-j 1` is sequential. A running test holds a slot of the pool the command shares with the processes around it
+  (`spec/build-tool.md`, BT15). The same `-j` bounds the threads that compile the test
   binary (parsing and code generation); the report does not depend on it.
 - The report is deterministic: failures and the summary are printed after every test has finished, in package order
   and then declaration order, regardless of completion order.
@@ -98,6 +100,14 @@ Every test process starts with:
 A test may rely on its working directory being empty and private and on the environment above. It must not rely on
 any other variable, on the working directory's path, or on `env.args()`: the runner reserves the arguments (the
 program name and the test index are how the dispatcher finds the test).
+
+### Core dumps
+
+A test that panics ends with `SIGABRT`, as `should_panic` tests do on purpose, and the system may keep a core dump of each
+one. `carrot test` turns them off for the processes it starts (issue #2111): on Linux the soft limit `RLIMIT_CORE` is
+1 byte, because a limit of 0 still sends the dump to a handler such as `systemd-coredump` and 1 does not (`core(5)`); on
+macOS it is 0. The hard limit stays, so a test can raise its own. `CARROT_CORE_DUMPS=1` keeps the limit as it is; an empty
+value and `0` do not. `carrot run` and `carrot debug` never change it. Windows has no such limit.
 
 The runner removes the test binary directory and every test working directory when `carrot test` exits, including
 after a failure.
@@ -423,8 +433,8 @@ no linker, no sanitizer runtime, and no code generation, and a fault points at t
 ## Doc tests
 
 The Carrot code blocks of a package's doc comments are tests too (issues #250, #650, #651, #652): every fenced
-block that holds Carrot code in a `///` or `//!` comment of a selected package is extracted, built as its own
-program, and run with the `test` blocks. `carrot test --doc` runs only them; a plain `carrot test` runs both.
+block that holds Carrot code in a `///` or `//!` comment of a selected package is extracted, built, and run in a process
+of its own with the `test` blocks. Examples that allow it are built together ([Merged doc tests](#merged-doc-tests)). `carrot test --doc` runs only them; a plain `carrot test` runs both.
 The doc-comment reading is the one `carrot doc` uses ([`doc.md`](doc.md), DC1-DC4) and the Markdown is the one it
 renders with (DC5-DC6), so a block a reader sees and the test the runner builds cannot disagree about where the
 block starts or what its fence says.
@@ -459,6 +469,7 @@ block starts or what its fence says.
 | `no_run` | The block is compiled (the front end and the memory checks) but not run. Passing the compile is the whole test. |
 | `should_panic` | The compiled example must end in a panic abort. |
 | `compile_fail` | The example must not compile. `compile_fail E0123` must fail with that code; the failure note names the code it did fail with. |
+| `standalone` | The example is a program of its own, never merged with others ([Merged doc tests](#merged-doc-tests)). `--list` does not show it. |
 | `text` | The fence's language word, not an attribute: a block tagged `text` is not Carrot and not a doc test. |
 
 A word that is none of these warns on standard error, once per block, at the fence's line
@@ -471,7 +482,9 @@ example is an ordinary program with no dispatcher to return an error.
 
 ### Building one doc test
 
-- Each doc test becomes a one-file package of the build directory: a `carrot.toml` whose only dependency is the
+This is a doc test with a program of its own; [Merged doc tests](#merged-doc-tests) says what differs for the others.
+
+- The doc test becomes a one-file package of the build directory: a `carrot.toml` whose only dependency is the
   documented package, and a `src/main.ct` that holds the example. The dependency is what makes the example see the
   package's public API only: a `priv` item, field, or method cannot be named from an example, which is exactly what
   the doc tests are for. A package with no importable root module (`src/<name>.ct` or `src/lib.ct`) cannot be
@@ -503,18 +516,41 @@ example is an ordinary program with no dispatcher to return an error.
   the padding) points at the fence. A failure reports the doc comment's file and line, never a generated path —
   except the raw backtrace of a run-time panic, which names the binary the process ran, while the report's headings
   carry the true location.
-- The doc tests selected (and not ignored) are built in parallel: `-j` bounds how many build at once, and one build
-  alone uses the machine's parallelism. A build whose front end fails decides the test without a process; one whose
+- The programs of the selected (and not ignored) doc tests are built in parallel, half as many at once as `-j` allows
+  threads, because each one uses several itself; one build alone uses them all. While memory is low fewer are started
+  (`spec/build-tool.md`, BT16). A build whose front end fails decides the test without a process; one whose
   example is runnable is linked once and run once. Building never re-runs the documented package's build script
   (the generated manifest grants no `[build] allow`), so a module its script generates is not part of what an
   example can import.
+
+### Merged doc tests
+
+Building hundreds of programs that each load the same package costs far more than running them, so the examples of a
+package that allow it are built as one program, up to 48 in each (issue #2113). Names, order, results, counts, and reports
+are those of examples built alone.
+
+- Each example is a module of the program, so two examples may declare the same names. The program's `main` runs the one
+  example the runner asks for, through the variable `CARROT_DOC_TEST`. Every example still runs in its own process, so one
+  that panics, exits, or changes the process affects no other.
+- An example is **alone** when it is marked `standalone` or `compile_fail`, when it does not parse, and when it holds
+  something that reaches beyond its module or that only a program's own `main` can do: a `main` with a return type or
+  parameters, an extension method, an impl block for a type it does not declare, a `c` block, an annotation
+  declaration, or a `test`, `group`, `bench`, or `fuzz` item. For a browser target and with an explicit
+  `--backend cranelift` every example is alone.
+- When a merged program does not compile, the examples the errors are in are built alone, which gives them their own
+  result and messages, and the others are merged once more. When that program does not compile either, or an error is in
+  no example, every example of it is built alone. A broken example therefore fails only itself.
+- The lines of a merged example are kept, as those of one alone are: its diagnostics and panics name the doc comment's
+  file and line.
+- An example can tell that it is merged only by what names a module: a `std` function that prints a full type path or the
+  raw backtrace. Mark an example `standalone` when it depends on being the whole program.
 
 ### Running and reporting
 
 - A doc test runs exactly like a `test` block: its own process, a fresh working directory, a clean environment with
   `CARROT_TEST` set to its display name, captured output, and the `--timeout` default (it has no `timeout(ms)` of
-  its own). The difference is the argument: a doc test's process takes no test index, because the program is the
-  test. The checking allocator of a `test`-block build does not apply: an example is a normal program with `main`.
+  its own). The differences: a doc test's process takes no test index as an argument, and a merged one also has
+  `CARROT_DOC_TEST`, the number of its example. The checking allocator of a `test`-block build does not apply: an example is a normal program with `main`.
 - A failing doc test is reported with its location in the headings, before its captured output and its `FAIL` line:
 
   ```
@@ -532,8 +568,8 @@ example is an ordinary program with no dispatcher to return an error.
   fields as a `test` block's — `file` and `line` are the doc comment's — and an `attributes` object of its own:
   `ignore`, `should_panic`, `no_run`, `compile_fail`, and `compile_fail_code` (string or `null`).
 - The JSON event stream decides a doc test without a process at its build: a `no_run` or `compile_fail` example,
-  or one that failed to compile, emits its `test_started` and `test_passed`/`test_failed` pair when the build
-  finishes; one that will run emits `test_started` when the runner starts its process, like a `test` block.
+  or one that failed to compile, emits its `test_started` and `test_passed`/`test_failed` pair after the
+  builds, in plan order; one that will run emits `test_started` when the runner starts its process, like a `test` block.
 - The exit statuses are a plain run's: 0 when every built and run example passed, 1 when one failed, 2 for a usage
   error. `--doc` with a package whose `test` blocks do not compile never compiles them: the doc tests are judged on
   their own.
@@ -547,6 +583,9 @@ example is an ordinary program with no dispatcher to return an error.
 | `[timeout(ms)]` | `tests/m10_test_runner/attributes_timeout.ct`, `carrot_test_driver check_test_runner` |
 | Invalid attributes (E0170) | `tests/m10_test_runner/attributes_invalid.ct` (`//@ test-compile-fail`) |
 | Parallel execution and deterministic failure order | `carrot_test_driver check_test_runner` |
+| `CARROT_JOBS`, and `-j` before it (#2109) | `carrot_test_driver check_test_runner` (`tests/runner/parallel/`) |
+| Core dumps are off for test processes, and `CARROT_CORE_DUMPS` (#2111) | `carrot_test_driver check_test_runner` (`tests/runner/core-dumps/`) |
+| Merged doc tests: equal names, examples that are alone, a broken example, the line of a panic (#2113) | `carrot_test_driver check_test_runner` (`tests/runner/doctests-merged/`), unit tests in `doc_tests.rs` |
 | Output capture, `--verbose` | `carrot_test_driver check_test_runner` |
 | Fresh working directory, clean environment, cleanup | `carrot_test_driver check_test_runner` |
 | `-p`, `--workspace`, `--filter`, dependency tests | `carrot_test_driver check_test_runner` |

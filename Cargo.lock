@@ -81,6 +81,7 @@ name = "carrot_check"
 version = "0.12.1"
 dependencies = [
  "carrot_diag",
+ "carrot_jobs",
  "carrot_tir",
 ]
 
@@ -92,6 +93,7 @@ dependencies = [
  "carrot_ctlib",
  "carrot_diag",
  "carrot_interp",
+ "carrot_jobs",
  "carrot_sema",
  "carrot_sha256",
  "carrot_syntax",
@@ -148,6 +150,7 @@ dependencies = [
  "carrot_fmt",
  "carrot_inspect",
  "carrot_interp",
+ "carrot_jobs",
  "carrot_lint",
  "carrot_lsp",
  "carrot_pkg",
@@ -200,6 +203,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "carrot_jobs"
+version = "0.12.1"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "carrot_json"
 version = "0.12.1"
 
@@ -248,6 +258,7 @@ dependencies = [
  "carrot_ctlib",
  "carrot_diag",
  "carrot_interp",
+ "carrot_jobs",
  "carrot_json",
  "carrot_sema",
  "carrot_sha256",

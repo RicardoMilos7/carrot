@@ -77,6 +77,9 @@ buried. The first run, and changes outside the package's `src/` or that reach `m
 order.
 
 Tests run in parallel by default. Use `-j 1` to run them one at a time when they share something outside the program.
+`CARROT_JOBS` sets the number when `-j` is not given.
+
+Test programs leave no core dumps when they panic. Set `CARROT_CORE_DUMPS=1` to keep them.
 
 ## Attributes
 
@@ -121,6 +124,10 @@ on the commit in `carrot.lock` even if the branch moves, and `--locked`, `--offl
 the same way as to ordinary tests. Under `--offline`/`--frozen`, a missing cached dependency is a setup failure rather
 than a compile error that a `compile_fail` example could accept. The project's `carrot.lock` is never rewritten by a
 doc test.
+
+Each example runs in its own process, but examples are compiled together when they can be, which makes them much faster to
+build. They may declare the same names. Add the `standalone` attribute (<code>```carrot,standalone</code>) to an example
+that has to be the whole program.
 
 When testing an official package such as `fonts`, `gpu`, `window`, or `radish` directly, its doc examples resolve
 the same package source as its test blocks. This also works for a copied source-test package: there is no need to

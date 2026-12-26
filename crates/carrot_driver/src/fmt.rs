@@ -254,6 +254,7 @@ fn format_all(files: &[(PathBuf, Options)], jobs: usize) -> Vec<Formatted> {
     std::thread::scope(|scope| {
         for _ in 0..workers {
             scope.spawn(|| {
+                let _slot = carrot_jobs::worker();
                 loop {
                     let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let Some(file) = files.get(index) else { break };

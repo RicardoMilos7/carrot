@@ -18,6 +18,8 @@ pub struct CarrotConfig {
     pub target_dir: Option<PathBuf>,
     /// `[build].jobs`: default parallelism (`>= 1`).
     pub jobs: Option<usize>,
+    /// `[build].nice`: the priority builds run at, from 0 (ordinary) to 19 (lowest).
+    pub nice: Option<u8>,
     /// `[net].offline`: default offline mode.
     pub offline: Option<bool>,
     /// `[term].color`: `"auto"`, `"always"`, or `"never"`.
@@ -71,6 +73,9 @@ impl CarrotConfig {
         }
         if higher.jobs.is_some() {
             self.jobs = higher.jobs;
+        }
+        if higher.nice.is_some() {
+            self.nice = higher.nice;
         }
         if higher.offline.is_some() {
             self.offline = higher.offline;
@@ -146,6 +151,11 @@ impl CarrotConfig {
                     }
                     cfg.jobs = Some(n);
                 }
+                ("build", "nice") => {
+                    let nice = parse_nice(val)
+                        .ok_or_else(|| format!("{}:{line_no}: `nice` must be a number from 0 to 19", path.display()))?;
+                    cfg.nice = Some(nice);
+                }
                 ("net", "offline") => {
                     let b = parse_bool(val)
                         .ok_or_else(|| format!("{}:{line_no}: `offline` must be `true` or `false`", path.display()))?;
@@ -206,6 +216,12 @@ impl CarrotConfig {
         self.jobs.unwrap_or(0)
     }
 
+    /// The nice value a build runs at: `CARROT_NICE`, then config `[build].nice`, then 0 (the ordinary priority).
+    pub fn effective_nice(&self) -> u8 {
+        let from_env = std::env::var("CARROT_NICE").ok().and_then(|value| parse_nice(&value));
+        from_env.or(self.nice).unwrap_or(0)
+    }
+
     /// Resolves effective offline mode: CLI `--offline`, then `CARROT_OFFLINE`, then config `[net].offline`, then `false`.
     pub fn effective_offline(&self, cli_offline: bool) -> bool {
         if cli_offline {
@@ -228,6 +244,11 @@ impl CarrotConfig {
         }
         self.color.clone()
     }
+}
+
+/// A Unix nice value a user may ask for: 0 (the ordinary priority) to 19 (the lowest).
+fn parse_nice(text: &str) -> Option<u8> {
+    text.trim().parse().ok().filter(|nice| *nice <= 19)
 }
 
 /// Parses a boolean environment variable (`1`/`true`/`yes`/`on` => `true`, `0`/`false`/`no`/`off` => `false`).
@@ -353,6 +374,7 @@ mod tests {
 [build]
 target-dir = "out/target"
 jobs = 3
+nice = 10
 
 [net]
 offline = true
@@ -371,6 +393,7 @@ replace-with = "vendored"
         let cfg = CarrotConfig::parse_text(text, base, Path::new("/proj/.carrot/config.toml")).unwrap();
         assert_eq!(cfg.target_dir, Some(base.join("out/target")));
         assert_eq!(cfg.jobs, Some(3));
+        assert_eq!(cfg.nice, Some(10));
         assert_eq!(cfg.offline, Some(true));
         assert_eq!(cfg.color.as_deref(), Some("never"));
         assert_eq!(cfg.registry, Some(base.join("local-reg").display().to_string()));
@@ -382,6 +405,7 @@ replace-with = "vendored"
         let mut user = CarrotConfig {
             target_dir: Some(PathBuf::from("/user/target")),
             jobs: Some(2),
+            nice: Some(5),
             offline: Some(false),
             color: Some("always".to_string()),
             registry: Some("/user/reg".to_string()),
@@ -390,6 +414,7 @@ replace-with = "vendored"
         let project = CarrotConfig {
             target_dir: None,
             jobs: Some(8),
+            nice: None,
             offline: Some(true),
             color: None,
             registry: None,
@@ -398,6 +423,7 @@ replace-with = "vendored"
         user.merge_from(project);
         assert_eq!(user.target_dir, Some(PathBuf::from("/user/target")));
         assert_eq!(user.jobs, Some(8));
+        assert_eq!(user.nice, Some(5));
         assert_eq!(user.offline, Some(true));
         assert_eq!(user.color.as_deref(), Some("always"));
         assert_eq!(user.registry.as_deref(), Some("/user/reg"));
@@ -408,6 +434,8 @@ replace-with = "vendored"
         let base = Path::new("/proj");
         let p = Path::new("/proj/.carrot/config.toml");
         assert!(CarrotConfig::parse_text("[build]\njobs = 0\n", base, p).is_err());
+        assert!(CarrotConfig::parse_text("[build]\nnice = 20\n", base, p).is_err());
+        assert!(CarrotConfig::parse_text("[build]\nnice = -5\n", base, p).is_err());
         assert!(CarrotConfig::parse_text("[net]\noffline = \"yes\"\n", base, p).is_err());
         assert!(CarrotConfig::parse_text("[term]\ncolor = \"rainbow\"\n", base, p).is_err());
     }
