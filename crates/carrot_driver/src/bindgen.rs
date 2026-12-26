@@ -1,15 +1,12 @@
-//! `carrot bindgen`: C headers to Carrot declarations, Carrot exports to a C header (`spec/bindgen.md`), and a Rust
-//! crate to a C-ABI shim plus Carrot declarations (`spec/rust-interop.md`).
-//!
-//! `carrot bindgen <header> --out <file>` reads a C header through libclang (the `carrot_bindgen` crate) and writes a
-//! Carrot module of raw declarations. `carrot bindgen --export <target> --out <header.h>` goes the other way
-//! (`export.rs`), and `carrot bindgen --rust <crate> --out <file> --shim <dir>` reads a Rust crate's rustdoc JSON
-//! (`rust_interop.rs`). This file is the command line: the options, the exit codes, and the files written.
+//! `carrot bindgen`: C headers to Carrot declarations (raw by default, with opt-in `--ownership` managed wrappers),
+//! Carrot exports to a C header (`--export`), target-specific ABI reports & diffs (`--abi-report`, `--abi-diff`),
+//! constrained WebAssembly Component Model WIT + Canonical ABI adapters (`--wit`), and Rust crate interop (`--rust`).
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use crate::DiagnosticOptions;
+use crate::abi::DiffFormat;
 
 /// What the command line asked for.
 struct Request {
@@ -21,6 +18,24 @@ struct Request {
     shim: Option<String>,
     rust_toolchain: Option<String>,
     rustdoc_json: Option<String>,
+    /// `--ownership`: opt-in TOML ownership manifest for managed C wrapper generation (BG13, #1849).
+    ownership: Option<String>,
+    /// `--abi-report`: target-specific ABI inventory for exported `c fn` symbols and `: C` records (BG14, #1848).
+    abi_report: Option<String>,
+    /// `--abi-diff <old.json> <new.json>`: compare two same-target ABI reports (BG14, #1848).
+    abi_diff: Option<(String, String)>,
+    /// `--target`: target triple for `--abi-report`.
+    target_triple: Option<String>,
+    /// `--format`: `human` or `json` for `--abi-diff`.
+    diff_format: Option<DiffFormat>,
+    /// `--wit`: generate WIT + optional Canonical ABI adapter from a Carrot target (WA8, #1846).
+    wit: Option<String>,
+    /// `--wit-adapter`: optional Carrot source path for the Canonical ABI adapter.
+    wit_adapter: Option<String>,
+    /// `--wit-package`: explicit WIT package identifier (`ns:name@ver`).
+    wit_package: Option<String>,
+    /// `--wit-module`: Carrot import path used by the generated WIT adapter.
+    wit_module: Option<String>,
     out: Option<String>,
     guard: Option<String>,
     clang_args: Vec<String>,
@@ -28,7 +43,7 @@ struct Request {
     wrappers: Option<String>,
     wrapper_include: Option<String>,
     inputs: Option<String>,
-    /// How `--export` renders its diagnostics; it is the same group every other command takes.
+    /// How `--export`, `--abi-report`, and `--wit` render diagnostics.
     diagnostics: DiagnosticOptions,
 }
 
@@ -37,9 +52,109 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
         Ok(request) => request,
         Err(message) => return usage_error(&message),
     };
+    let mode_count = usize::from(request.rust.is_some())
+        + usize::from(request.export.is_some())
+        + usize::from(request.abi_report.is_some())
+        + usize::from(request.abi_diff.is_some())
+        + usize::from(request.wit.is_some());
+    if mode_count > 1 {
+        return usage_error(
+            "choose only one mode: C header import, `--export`, `--rust`, `--abi-report`, `--abi-diff`, or `--wit`",
+        );
+    }
+
+    if let Some((old_path, new_path)) = &request.abi_diff {
+        if request.header.is_some()
+            || !request.clang_args.is_empty()
+            || request.wrappers.is_some()
+            || request.wrapper_include.is_some()
+            || request.inputs.is_some()
+            || request.ownership.is_some()
+            || request.guard.is_some()
+            || request.target_triple.is_some()
+            || request.wit_adapter.is_some()
+            || request.wit_package.is_some()
+            || request.wit_module.is_some()
+            || request.shim.is_some()
+            || request.rust_toolchain.is_some()
+            || request.rustdoc_json.is_some()
+        {
+            return usage_error("`--abi-diff` only accepts `--out <file>` and `--format human|json`");
+        }
+        return crate::abi::run_diff(
+            Path::new(old_path),
+            Path::new(new_path),
+            request.out.as_deref().map(Path::new),
+            request.diff_format.unwrap_or(DiffFormat::Human),
+        );
+    }
+    if request.diff_format.is_some() {
+        return usage_error("`--format` only applies to `--abi-diff`");
+    }
+
     let Some(out) = request.out.clone() else {
         return usage_error("missing `--out <file>`");
     };
+
+    if let Some(target) = &request.abi_report {
+        if request.header.is_some()
+            || !request.clang_args.is_empty()
+            || request.wrappers.is_some()
+            || request.wrapper_include.is_some()
+            || request.inputs.is_some()
+            || request.ownership.is_some()
+            || request.guard.is_some()
+            || request.wit_adapter.is_some()
+            || request.wit_package.is_some()
+            || request.wit_module.is_some()
+            || request.shim.is_some()
+            || request.rust_toolchain.is_some()
+            || request.rustdoc_json.is_some()
+        {
+            return usage_error(
+                "`--abi-report` only accepts `--out <file>`, `--target <triple>`, and diagnostic options",
+            );
+        }
+        return crate::abi::run_report(
+            Path::new(target),
+            Path::new(&out),
+            request.target_triple.as_deref(),
+            &request.diagnostics,
+        );
+    }
+    if request.target_triple.is_some() {
+        return usage_error("`--target` only applies to `--abi-report`");
+    }
+
+    if let Some(target) = &request.wit {
+        if request.header.is_some()
+            || !request.clang_args.is_empty()
+            || request.wrappers.is_some()
+            || request.wrapper_include.is_some()
+            || request.inputs.is_some()
+            || request.ownership.is_some()
+            || request.guard.is_some()
+            || request.shim.is_some()
+            || request.rust_toolchain.is_some()
+            || request.rustdoc_json.is_some()
+        {
+            return usage_error(
+                "`--wit` only accepts `--out <file.wit>`, `--wit-adapter <file.ct>`, `--wit-package <pkg>`, `--wit-module <mod>`, and diagnostic options",
+            );
+        }
+        return crate::wit::run(
+            Path::new(target),
+            Path::new(&out),
+            request.wit_adapter.as_deref().map(Path::new),
+            request.wit_package.as_deref(),
+            request.wit_module.as_deref(),
+            &request.diagnostics,
+        );
+    }
+    if request.wit_adapter.is_some() || request.wit_package.is_some() || request.wit_module.is_some() {
+        return usage_error("`--wit-adapter`, `--wit-package`, and `--wit-module` only apply to `--wit`");
+    }
+
     if let Some(krate) = &request.rust {
         if request.header.is_some() || request.export.is_some() {
             return usage_error("`--rust` takes a crate, not a header or `--export`");
@@ -48,6 +163,7 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
             || request.wrappers.is_some()
             || request.wrapper_include.is_some()
             || request.inputs.is_some()
+            || request.ownership.is_some()
         {
             return usage_error("`--rust` takes no C compiler options and no wrapper options");
         }
@@ -67,6 +183,7 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
             || request.wrappers.is_some()
             || request.wrapper_include.is_some()
             || request.inputs.is_some()
+            || request.ownership.is_some()
         {
             return usage_error("`--export` takes no C compiler options and no wrapper options");
         }
@@ -145,18 +262,42 @@ fn import(request: &Request, header: &str, out: &str) -> ExitCode {
         eprintln!("error: cannot read {header}: {e}");
         return ExitCode::from(2);
     }
+    let ownership = match &request.ownership {
+        Some(path) => {
+            let text = match std::fs::read_to_string(path) {
+                Ok(text) => text,
+                Err(e) => {
+                    eprintln!("error: cannot read ownership manifest `{path}`: {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            match carrot_bindgen::ownership::parse_manifest(&text) {
+                Ok(manifest) => Some((path.replace('\\', "/"), manifest)),
+                Err(message) => {
+                    eprintln!("error: invalid ownership manifest `{path}`: {message}");
+                    return ExitCode::from(1);
+                }
+            }
+        }
+        None => None,
+    };
     let wrapper_include = request.wrapper_include.clone().unwrap_or_else(|| header.replace('\\', "/"));
     let options = carrot_bindgen::Options {
         header: PathBuf::from(header),
         clang_args: request.clang_args.clone(),
         wrappers: request.wrappers.as_ref().map(|_| wrapper_include),
         include_headers: request.include_headers.clone(),
+        ownership,
     };
     let generated = match carrot_bindgen::generate(&options) {
         Ok(generated) => generated,
         Err(carrot_bindgen::Error::Load(message)) | Err(carrot_bindgen::Error::Clang(message)) => {
             eprintln!("error: {message}");
             return ExitCode::from(2);
+        }
+        Err(carrot_bindgen::Error::Ownership(message)) => {
+            eprintln!("error: ownership annotation validation failed: {message}");
+            return ExitCode::from(1);
         }
         Err(carrot_bindgen::Error::Parse(errors)) => {
             for error in &errors {
@@ -235,6 +376,15 @@ fn parse(args: &[String]) -> Result<Request, String> {
         shim: None,
         rust_toolchain: None,
         rustdoc_json: None,
+        ownership: None,
+        abi_report: None,
+        abi_diff: None,
+        target_triple: None,
+        diff_format: None,
+        wit: None,
+        wit_adapter: None,
+        wit_package: None,
+        wit_module: None,
         out: None,
         guard: None,
         clang_args: Vec::new(),
@@ -268,6 +418,29 @@ fn parse(args: &[String]) -> Result<Request, String> {
             "--shim" => request.shim = Some(value("--shim")?),
             "--rust-toolchain" => request.rust_toolchain = Some(value("--rust-toolchain")?),
             "--rustdoc-json" => request.rustdoc_json = Some(value("--rustdoc-json")?),
+            "--ownership" => request.ownership = Some(value("--ownership")?),
+            "--abi-report" => request.abi_report = Some(value("--abi-report")?),
+            "--abi-diff" => {
+                let old = value("--abi-diff")?;
+                let new = iterator
+                    .next()
+                    .cloned()
+                    .ok_or_else(|| "`--abi-diff` needs two report paths: `<old.json> <new.json>`".to_string())?;
+                request.abi_diff = Some((old, new));
+            }
+            "--target" => request.target_triple = Some(value("--target")?),
+            "--format" => {
+                let raw_fmt = value("--format")?;
+                request.diff_format = Some(match raw_fmt.as_str() {
+                    "human" => DiffFormat::Human,
+                    "json" => DiffFormat::Json,
+                    other => return Err(format!("unknown `--format` `{other}` (expected `human` or `json`)")),
+                });
+            }
+            "--wit" => request.wit = Some(value("--wit")?),
+            "--wit-adapter" => request.wit_adapter = Some(value("--wit-adapter")?),
+            "--wit-package" => request.wit_package = Some(value("--wit-package")?),
+            "--wit-module" => request.wit_module = Some(value("--wit-module")?),
             "--guard" => request.guard = Some(value("--guard")?),
             "--inputs" => request.inputs = Some(value("--inputs")?),
             "--wrappers" => request.wrappers = Some(value("--wrappers")?),
@@ -357,5 +530,38 @@ mod tests {
         assert!(parse(&args(&["a.h", "--out"])).is_err());
         // `--help` never reaches this parser: the command tree answers it first.
         assert!(parse(&args(&["--help"])).is_err());
+    }
+
+    #[test]
+    fn ownership_abi_and_wit_options_are_read() {
+        let req = parse(&args(&["a.h", "--out", "a.ct", "--ownership", "a.toml"])).unwrap();
+        assert_eq!(req.ownership.as_deref(), Some("a.toml"));
+
+        let req = parse(&args(&["--abi-report", "pkg", "--out", "abi.json", "--target", "x86_64-unknown-linux-gnu"]))
+            .unwrap();
+        assert_eq!(req.abi_report.as_deref(), Some("pkg"));
+        assert_eq!(req.target_triple.as_deref(), Some("x86_64-unknown-linux-gnu"));
+
+        let req = parse(&args(&["--abi-diff", "old.json", "new.json", "--format=json"])).unwrap();
+        assert_eq!(req.abi_diff, Some(("old.json".to_string(), "new.json".to_string())));
+        assert_eq!(req.diff_format, Some(DiffFormat::Json));
+
+        let req = parse(&args(&[
+            "--wit",
+            "api.ct",
+            "--out",
+            "api.wit",
+            "--wit-adapter",
+            "adapter.ct",
+            "--wit-package",
+            "carrot:demo@0.1.0",
+            "--wit-module",
+            "api",
+        ]))
+        .unwrap();
+        assert_eq!(req.wit.as_deref(), Some("api.ct"));
+        assert_eq!(req.wit_adapter.as_deref(), Some("adapter.ct"));
+        assert_eq!(req.wit_package.as_deref(), Some("carrot:demo@0.1.0"));
+        assert_eq!(req.wit_module.as_deref(), Some("api"));
     }
 }

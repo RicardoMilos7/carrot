@@ -72,3 +72,20 @@ build, and exercise target facts, Unicode, argument forwarding,
 explicit file capabilities and error paths. A source refusal is covered
 by a line-marked fixture with its registered diagnostic. Compile-only
 checks alone do not demonstrate WASI runtime support.
+
+## Constrained Component Model WIT & Canonical ABI (issue #1846)
+
+WA8. `carrot bindgen --wit <target> --out <world.wit> [--wit-adapter <adapter.ct>] [--wit-package <ns:name@ver>] [--wit-module <import>]`
+generates a deterministic WIT `package` / `interface` / `world` and an optional Carrot Canonical ABI adapter for a
+strictly constrained portable subset without claiming full WebAssembly platform parity:
+
+- **Supported types:** fixed-width scalars (`bool`, `u8`, `u16`, `u32`, `u64`, `i8`/`s8`, `i16`/`s16`, `i32`/`s32`,
+  `i64`/`s64`, `f32`, `f64`), unit `()` return, owned `String` (`string`), `Result<T, E>` (`result<T, E>`), and
+  tagged enums whose cases are unit or single-payload values in this subset (`variant`).
+- **Explicitly excluded (rejected with diagnostics):** threads, tasks, channels, HTTP/networking, browser host APIs,
+  borrowed references and views (`&T`, `&mut T`, `str`, `[T]`), raw pointers (`CPtr<T>`), pointer-sized integers
+  (`usize`/`isize`), 128-bit integers, closures, `any`, `Heap`, structs, and generic or `unsafe` exports.
+- **Canonical ABI adapter:** emits `cabi_realloc` / `cabi_dealloc` with live allocation/byte accounting, UTF-8 string
+  lifting and lowering `(ptr, len)` with ownership transfer and cleanup on invalid UTF-8, tagged-enum discriminant and
+  payload lifting/lowering with invalid-discriminant rejection, `Result` lowering, and per-function `cabi_post_<fn>`
+  cleanup hooks so round-trip host calls leave zero leaked allocations or dangling pointers.

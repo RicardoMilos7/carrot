@@ -1,0 +1,5 @@
+[package]
+name = "k8s"
+version = "0.1.0"
+edition = "2027"
+description = "Typed local Kubernetes manifest SDK with pinned v1.31 schema validation and deterministic YAML/JSON output"

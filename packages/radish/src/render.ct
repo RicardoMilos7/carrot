@@ -723,6 +723,20 @@ Renderer {
         self.gpu.invalidate()
     }
 
+    /// Release the retained software framebuffer and force a full repaint on the next CPU frame.
+    ///
+    /// ```
+    /// # use radish
+    /// # use radish.Tree
+    /// let mut renderer = radish.Renderer.new()
+    /// renderer.paint(&Tree<i32>.new(8.0, 4.0), 8, 4, 1.0)
+    /// renderer.release_cpu()
+    /// assert_eq(renderer.bytes().len(), 0)
+    /// ```
+    fn release_cpu(&mut self) {
+        self.software.invalidate()
+    }
+
     /// Repaint the software surface in place. Use `bytes` for direct native presentation.
     ///
     /// ```

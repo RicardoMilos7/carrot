@@ -1,0 +1,1073 @@
+//! Versioned, sized, append-only in-process plugin ABI for Carrot applications.
+//!
+//! Designed for trusted app-owned plugins (not sandboxing or global plugin
+//! discovery). See `spec/plugin-abi.md` for the full layout, negotiation, and
+//! allocator/teardown ownership contract.
+
+priv use std.atomic.{AtomicBool, AtomicUsize}
+priv use std.cstring.CStr
+priv use std.dylib.Library
+priv use std.fmt.{Display, Formatter}
+priv use std.mem
+priv use std.sync.Mutex
+
+/// The current host ABI major version supported by this package.
+///
+/// ```
+/// use plugin.PLUGIN_ABI_MAJOR
+/// assert_eq(PLUGIN_ABI_MAJOR, 1)
+/// ```
+const PLUGIN_ABI_MAJOR: u16 = 1
+
+/// The base v1.0 ABI minor version.
+///
+/// ```
+/// use plugin.PLUGIN_ABI_MINOR_V1_0
+/// assert_eq(PLUGIN_ABI_MINOR_V1_0, 0)
+/// ```
+const PLUGIN_ABI_MINOR_V1_0: u16 = 0
+
+/// The append-only v1.1 ABI minor version adding capability description and batch scoring.
+///
+/// ```
+/// use plugin.PLUGIN_ABI_MINOR_V1_1
+/// assert_eq(PLUGIN_ABI_MINOR_V1_1, 1)
+/// ```
+const PLUGIN_ABI_MINOR_V1_1: u16 = 1
+
+/// Feature flag indicating the plugin provides the v1.1 `describe_caps` callback.
+///
+/// ```
+/// use plugin.FLAG_DESCRIBE_CAPS
+/// assert_eq(FLAG_DESCRIBE_CAPS, 1)
+/// ```
+const FLAG_DESCRIBE_CAPS: u32 = 1
+
+/// Feature flag indicating the plugin provides the v1.1 `batch_score` callback.
+///
+/// ```
+/// use plugin.FLAG_BATCH_SCORE
+/// assert_eq(FLAG_BATCH_SCORE, 2)
+/// ```
+const FLAG_BATCH_SCORE: u32 = 2
+
+/// A negotiated `(major, minor)` plugin ABI version pair.
+///
+/// ```
+/// use plugin.PluginAbiVersion
+/// let v = PluginAbiVersion { major: 1, minor: 1 }
+/// assert_eq(format("{}", v).as_str(), "1.1")
+/// ```
+struct PluginAbiVersion : Copy, Clone, Eq, Debug {
+    major: u16,
+    minor: u16,
+}
+
+PluginAbiVersion : Display {
+    /// Formats the ABI version as `<major>.<minor>`.
+    ///
+    /// ```
+    /// use plugin.PluginAbiVersion
+    /// assert_eq(format("{}", PluginAbiVersion { major: 1, minor: 0 }).as_str(), "1.0")
+    /// ```
+    fn fmt(&self, f: &mut Formatter) {
+        f.write_str(format("{}.{}", self.major, self.minor).as_str())
+    }
+}
+
+/// Common C-layout prefix of every versioned plugin function table.
+///
+/// `struct_size` MUST be set to the byte size of the concrete table struct
+/// exported by the plugin (for example `PluginVTableV1.size()` or
+/// `PluginVTableV1_1.size()`).
+///
+/// ```
+/// use plugin.{PluginHeader, PluginVTableV1}
+/// let hdr = PluginHeader {
+///     struct_size: PluginVTableV1.size(),
+///     abi_major: 1,
+///     abi_minor: 0,
+///     feature_flags: 0,
+/// }
+/// assert_eq(hdr.abi_major, 1)
+/// ```
+struct PluginHeader : C, Copy, Clone, Eq, Debug {
+    struct_size: usize,
+    abi_major: u16,
+    abi_minor: u16,
+    feature_flags: u32,
+}
+
+/// Plugin-allocated byte buffer returned across the C ABI boundary.
+///
+/// The host MUST release every non-null `PluginBuffer` by passing it back to
+/// the originating plugin's `free_buffer` callback; the host allocator must
+/// never free plugin-allocated memory.
+///
+/// ```
+/// use plugin.PluginBuffer
+/// let empty = unsafe { PluginBuffer { ptr: CPtr<u8>.null(), len: 0 } }
+/// assert_eq(empty.len, 0)
+/// ```
+struct PluginBuffer : C, Copy, Clone {
+    ptr: CPtr<u8>,
+    len: usize,
+}
+
+/// Base v1.0 C function table exported by every ABI v1.x plugin.
+///
+/// All five callbacks (`name`, `create`, `transform`, `free_buffer`, `destroy`)
+/// are required and must be non-null.
+///
+/// ```
+/// use plugin.PluginVTableV1
+/// assert(PluginVTableV1.size() >= 48)
+/// ```
+struct PluginVTableV1 : C, Copy {
+    header: PluginHeader,
+    name: c fn(): CPtr<CChar>,
+    create: c fn(i64): CPtr<CVoid>,
+    transform: c fn(CPtr<CVoid>, CPtr<u8>, usize, CPtr<PluginBuffer>): i32,
+    free_buffer: c fn(PluginBuffer),
+    destroy: c fn(CPtr<CVoid>),
+}
+
+/// Append-only v1.1 C function table extending `PluginVTableV1`.
+///
+/// Embedding `v1` as the first field guarantees identical field offsets for
+/// every v1.0 member. The host only reads `describe_caps` and `batch_score`
+/// when `header.abi_minor >= 1` and `header.struct_size >= PluginVTableV1_1.size()`.
+///
+/// ```
+/// use plugin.{PluginVTableV1, PluginVTableV1_1}
+/// assert(PluginVTableV1_1.size() > PluginVTableV1.size())
+/// ```
+// lint: allow(non_pascal_case)
+struct PluginVTableV1_1 : C, Copy {
+    v1: PluginVTableV1,
+    describe_caps: c fn(CPtr<CVoid>, CPtr<PluginBuffer>): i32,
+    batch_score: c fn(CPtr<CVoid>, CPtr<i64>, usize): i64,
+}
+
+/// Errors produced during plugin loading, ABI negotiation, invocation, or unloading.
+///
+/// ```
+/// use plugin.{PluginError, PluginHeader, PluginVTableV1, negotiate_abi}
+/// let hdr = PluginHeader { struct_size: PluginVTableV1.size(), abi_major: 2, abi_minor: 0, feature_flags: 0 }
+/// assert_eq(
+///     negotiate_abi(1, 0, hdr, PluginVTableV1.size()),
+///     Result.Err(PluginError.IncompatibleMajor { host_major: 1, plugin_major: 2 }),
+/// )
+/// ```
+error enum PluginError : Eq, Debug {
+    IncompatibleMajor {
+        host_major: u16,
+        plugin_major: u16,
+    } "incompatible plugin ABI major version: host expects {host_major}, plugin provides {plugin_major}",
+    TooOldMinor {
+        required_minor: u16,
+        plugin_minor: u16,
+    } "plugin ABI minor version {plugin_minor} is older than required minor {required_minor}",
+    TruncatedTable {
+        expected_min_bytes: usize,
+        actual_bytes: usize,
+    } "truncated plugin vtable: expected at least {expected_min_bytes} bytes, got {actual_bytes}",
+    NullRequiredCallback { name: String } "plugin vtable is missing required callback `{name}`",
+    StillInUse { active_handles: usize } "cannot unload plugin while {active_handles} handle(s) are still live",
+    LoadFailed { message: String } "failed to load plugin: {message}",
+    OperationFailed { code: i32 } "plugin operation failed with status code {code}",
+    UnsupportedExtension {
+        required_minor: u16,
+        actual_minor: u16,
+    } "plugin ABI minor {actual_minor} does not support extension requiring minor {required_minor}",
+}
+
+/// Validates a plugin table header against the host's expected ABI major version,
+/// minimum minor version, and minimum v1 table byte size.
+///
+/// Checks run in this order:
+/// 1. `header.struct_size < PluginHeader.size()` -> `TruncatedTable`
+/// 2. `header.abi_major != host_major` -> `IncompatibleMajor`
+/// 3. `header.abi_minor < min_minor` -> `TooOldMinor`
+/// 4. `header.struct_size < min_v1_size` -> `TruncatedTable`
+///
+/// ```
+/// use plugin.{PluginAbiVersion, PluginHeader, PluginVTableV1, negotiate_abi}
+/// let hdr = PluginHeader { struct_size: PluginVTableV1.size(), abi_major: 1, abi_minor: 1, feature_flags: 0 }
+/// assert_eq(
+///     negotiate_abi(1, 0, hdr, PluginVTableV1.size()),
+///     Result.Ok(PluginAbiVersion { major: 1, minor: 1 }),
+/// )
+/// ```
+fn negotiate_abi(
+    host_major: u16,
+    min_minor: u16,
+    header: PluginHeader,
+    min_v1_size: usize,
+): Result<PluginAbiVersion, PluginError> {
+    if header.struct_size < PluginHeader.size() {
+        return Result.Err(
+            PluginError.TruncatedTable {
+                expected_min_bytes: PluginHeader.size(),
+                actual_bytes: header.struct_size,
+            },
+        )
+    }
+    if header.abi_major != host_major {
+        return Result.Err(
+            PluginError.IncompatibleMajor {
+                host_major: host_major,
+                plugin_major: header.abi_major,
+            },
+        )
+    }
+    if header.abi_minor < min_minor {
+        return Result.Err(
+            PluginError.TooOldMinor {
+                required_minor: min_minor,
+                plugin_minor: header.abi_minor,
+            },
+        )
+    }
+    if header.struct_size < min_v1_size {
+        return Result.Err(
+            PluginError.TruncatedTable {
+                expected_min_bytes: min_v1_size,
+                actual_bytes: header.struct_size,
+            },
+        )
+    }
+    Result.Ok(PluginAbiVersion { major: header.abi_major, minor: header.abi_minor })
+}
+
+priv struct PluginInner {
+    library: Mutex<Option<Library>>,
+    v1: PluginVTableV1,
+    describe_caps: Option<c fn(CPtr<CVoid>, CPtr<PluginBuffer>): i32>,
+    batch_score: Option<c fn(CPtr<CVoid>, CPtr<i64>, usize): i64>,
+    version: PluginAbiVersion,
+    feature_flags: u32,
+    plugin_name: String,
+    active_handles: AtomicUsize,
+    unloaded: AtomicBool,
+    on_unload: Option<c fn()>,
+}
+
+PluginInner {
+    priv fn perform_unload(&self) {
+        if !self.unloaded.swap(true) {
+            self.library.lock(|slot| { *slot = Option.None })
+            unsafe {
+                match self.on_unload {
+                    Option.Some(hook) => hook(),
+                    Option.None => {}
+                }
+            }
+        }
+    }
+}
+
+PluginInner : Drop {
+    fn drop(&mut self) {
+        self.perform_unload()
+    }
+}
+
+priv fn validate_v1_callbacks(v1: &PluginVTableV1): Result<(), PluginError> {
+    unsafe {
+        if (v1.name as CPtr<CVoid>).is_null() {
+            return Result.Err(PluginError.NullRequiredCallback { name: String.from("name") })
+        }
+        if (v1.create as CPtr<CVoid>).is_null() {
+            return Result.Err(PluginError.NullRequiredCallback { name: String.from("create") })
+        }
+        if (v1.transform as CPtr<CVoid>).is_null() {
+            return Result.Err(PluginError.NullRequiredCallback { name: String.from("transform") })
+        }
+        if (v1.free_buffer as CPtr<CVoid>).is_null() {
+            return Result.Err(PluginError.NullRequiredCallback { name: String.from("free_buffer") })
+        }
+        if (v1.destroy as CPtr<CVoid>).is_null() {
+            return Result.Err(PluginError.NullRequiredCallback { name: String.from("destroy") })
+        }
+    }
+    Result.Ok(())
+}
+
+priv unsafe fn load_from_header_ptr(
+    header_ptr: CPtr<PluginHeader>,
+    library: Option<Library>,
+    min_minor: u16,
+    on_unload: Option<c fn()>,
+): Result<LoadedPlugin, PluginError> {
+    if header_ptr.is_null() {
+        return Result.Err(
+            PluginError.LoadFailed { message: String.from("plugin entry point returned a null vtable pointer") },
+        )
+    }
+    let header = *header_ptr
+    let version = negotiate_abi(PLUGIN_ABI_MAJOR, min_minor, header, PluginVTableV1.size())?
+    let v1 = *(header_ptr as CPtr<PluginVTableV1>)
+    validate_v1_callbacks(&v1)?
+
+    let mut describe_caps: Option<c fn(CPtr<CVoid>, CPtr<PluginBuffer>): i32> = Option.None
+    let mut batch_score: Option<c fn(CPtr<CVoid>, CPtr<i64>, usize): i64> = Option.None
+    if version.minor >= PLUGIN_ABI_MINOR_V1_1 && header.struct_size >= PluginVTableV1_1.size() {
+        let v1_1 = *(header_ptr as CPtr<PluginVTableV1_1>)
+        if !(v1_1.describe_caps as CPtr<CVoid>).is_null() {
+            describe_caps = Option.Some(v1_1.describe_caps)
+        }
+        if !(v1_1.batch_score as CPtr<CVoid>).is_null() {
+            batch_score = Option.Some(v1_1.batch_score)
+        }
+    }
+
+    let raw_name = (v1.name)()
+    let plugin_name = if raw_name.is_null() { String.from("<unnamed>") } else { CStr.to_string(raw_name) }
+
+    let inner = PluginInner {
+        library: Mutex.new(library),
+        v1: v1,
+        describe_caps: describe_caps,
+        batch_score: batch_score,
+        version: version,
+        feature_flags: header.feature_flags,
+        plugin_name: plugin_name,
+        active_handles: AtomicUsize.new(0),
+        unloaded: AtomicBool.new(false),
+        on_unload: on_unload,
+    }
+    Result.Ok(LoadedPlugin { inner: Shared.new(inner) })
+}
+
+priv unsafe fn copy_and_free_plugin_buffer(
+    buf: PluginBuffer,
+    free_fn: c fn(PluginBuffer),
+): Result<String, PluginError> {
+    if buf.ptr.is_null() {
+        if buf.len == 0 {
+            return Result.Ok(String.new())
+        }
+        return Result.Err(PluginError.OperationFailed { code: -2 })
+    }
+    let mut bytes = List<u8>.with_capacity(buf.len)
+    let mut i: usize = 0
+    while i < buf.len {
+        bytes.push(*(buf.ptr + i))
+        i = i + 1
+    }
+    // Always return plugin-allocated memory to the plugin's own free callback.
+    free_fn(buf)
+    match String.from_utf8(bytes) {
+        Result.Ok(text) => Result.Ok(text),
+        Result.Err(_) => Result.Err(PluginError.OperationFailed { code: -3 }),
+    }
+}
+
+/// Safe handle to a validated in-process plugin and its backing dynamic library.
+///
+/// Every `OpaqueHandle` created from a `LoadedPlugin` holds a `Shared`
+/// reference to the same backing plugin state, guaranteeing that the plugin's
+/// code cannot be unloaded while any plugin-owned handle is still live.
+///
+/// ```
+/// use plugin.LoadedPlugin
+/// assert(LoadedPlugin.open("relative-plugin.so", "carrot_plugin_vtable").is_err())
+/// ```
+struct LoadedPlugin {
+    priv inner: Shared<PluginInner>,
+}
+
+LoadedPlugin {
+    /// Opens a native dynamic library from an absolute `path`, resolves the C
+    /// entry-point `symbol` (`c fn(): CPtr<PluginHeader>`), negotiates ABI v1,
+    /// and wraps the library in a reference-counted `LoadedPlugin`.
+    ///
+    /// ```
+    /// use plugin.LoadedPlugin
+    /// assert(LoadedPlugin.open("not-an-absolute-path.dll", "plugin_entry").is_err())
+    /// ```
+    fn open(path: str, symbol: str, min_minor: u16 = 0): Result<LoadedPlugin, PluginError> {
+        let lib = match Library.open(path) {
+            Result.Ok(l) => l,
+            Result.Err(err) => return Result.Err(PluginError.LoadFailed { message: format("{err}") }),
+        }
+        unsafe {
+            let entry_ptr = match lib.symbol(symbol) {
+                Result.Ok(p) => p,
+                Result.Err(err) => return Result.Err(PluginError.LoadFailed { message: format("{err}") }),
+            }
+            let entry = entry_ptr as c fn(): CPtr<PluginHeader>
+            let header_ptr = entry()
+            load_from_header_ptr(header_ptr, Option.Some(lib), min_minor, Option.None)
+        }
+    }
+
+    /// Wraps an in-process v1.0 C function table for host testing or statically
+    /// linked plugins.
+    ///
+    /// The caller guarantees that every function pointer inside `table` stays
+    /// valid until the plugin and all its `OpaqueHandle`s are dropped.
+    ///
+    /// ```
+    /// use plugin.{LoadedPlugin, PluginBuffer, PluginHeader, PluginVTableV1}
+    /// let bad = unsafe {
+    ///     PluginVTableV1 {
+    ///         header: PluginHeader { struct_size: 4, abi_major: 1, abi_minor: 0, feature_flags: 0 },
+    ///         name: CPtr<CVoid>.null() as c fn(): CPtr<CChar>,
+    ///         create: CPtr<CVoid>.null() as c fn(i64): CPtr<CVoid>,
+    ///         transform: CPtr<CVoid>.null() as c fn(CPtr<CVoid>, CPtr<u8>, usize, CPtr<PluginBuffer>): i32,
+    ///         free_buffer: CPtr<CVoid>.null() as c fn(PluginBuffer),
+    ///         destroy: CPtr<CVoid>.null() as c fn(CPtr<CVoid>),
+    ///     }
+    /// }
+    /// assert(unsafe { LoadedPlugin.from_v1(&bad) }.is_err())
+    /// ```
+    unsafe fn from_v1(table: &PluginVTableV1, min_minor: u16 = 0): Result<LoadedPlugin, PluginError> {
+        load_from_header_ptr((table as CPtr<PluginVTableV1>) as CPtr<PluginHeader>, Option.None, min_minor, Option.None)
+    }
+
+    /// Wraps an in-process v1.0 C function table with a teardown hook invoked
+    /// once when the plugin is finally unloaded.
+    ///
+    /// ```
+    /// use plugin.{LoadedPlugin, PluginBuffer, PluginHeader, PluginVTableV1}
+    /// let bad = unsafe {
+    ///     PluginVTableV1 {
+    ///         header: PluginHeader { struct_size: 4, abi_major: 1, abi_minor: 0, feature_flags: 0 },
+    ///         name: CPtr<CVoid>.null() as c fn(): CPtr<CChar>,
+    ///         create: CPtr<CVoid>.null() as c fn(i64): CPtr<CVoid>,
+    ///         transform: CPtr<CVoid>.null() as c fn(CPtr<CVoid>, CPtr<u8>, usize, CPtr<PluginBuffer>): i32,
+    ///         free_buffer: CPtr<CVoid>.null() as c fn(PluginBuffer),
+    ///         destroy: CPtr<CVoid>.null() as c fn(CPtr<CVoid>),
+    ///     }
+    /// }
+    /// assert(unsafe { LoadedPlugin.from_v1_with_unload(&bad, 0, Option.None) }.is_err())
+    /// ```
+    unsafe fn from_v1_with_unload(
+        table: &PluginVTableV1,
+        min_minor: u16,
+        on_unload: Option<c fn()>,
+    ): Result<LoadedPlugin, PluginError> {
+        load_from_header_ptr((table as CPtr<PluginVTableV1>) as CPtr<PluginHeader>, Option.None, min_minor, on_unload)
+    }
+
+    /// Wraps an in-process v1.1 append-only C function table.
+    ///
+    /// The caller guarantees that every function pointer inside `table` stays
+    /// valid until the plugin and all its `OpaqueHandle`s are dropped.
+    ///
+    /// ```
+    /// use plugin.{LoadedPlugin, PluginBuffer, PluginHeader, PluginVTableV1, PluginVTableV1_1}
+    /// let bad = unsafe {
+    ///     PluginVTableV1_1 {
+    ///         v1: PluginVTableV1 {
+    ///             header: PluginHeader { struct_size: PluginVTableV1_1.size(), abi_major: 2, abi_minor: 0, feature_flags: 0 },
+    ///             name: CPtr<CVoid>.null() as c fn(): CPtr<CChar>,
+    ///             create: CPtr<CVoid>.null() as c fn(i64): CPtr<CVoid>,
+    ///             transform: CPtr<CVoid>.null() as c fn(CPtr<CVoid>, CPtr<u8>, usize, CPtr<PluginBuffer>): i32,
+    ///             free_buffer: CPtr<CVoid>.null() as c fn(PluginBuffer),
+    ///             destroy: CPtr<CVoid>.null() as c fn(CPtr<CVoid>),
+    ///         },
+    ///         describe_caps: CPtr<CVoid>.null() as c fn(CPtr<CVoid>, CPtr<PluginBuffer>): i32,
+    ///         batch_score: CPtr<CVoid>.null() as c fn(CPtr<CVoid>, CPtr<i64>, usize): i64,
+    ///     }
+    /// }
+    /// assert(unsafe { LoadedPlugin.from_v1_1(&bad) }.is_err())
+    /// ```
+    unsafe fn from_v1_1(table: &PluginVTableV1_1, min_minor: u16 = 0): Result<LoadedPlugin, PluginError> {
+        load_from_header_ptr(
+            (table as CPtr<PluginVTableV1_1>) as CPtr<PluginHeader>,
+            Option.None,
+            min_minor,
+            Option.None,
+        )
+    }
+
+    /// Wraps an in-process v1.1 append-only C function table with a teardown
+    /// hook invoked once when the plugin is finally unloaded.
+    ///
+    /// ```
+    /// use plugin.{LoadedPlugin, PluginBuffer, PluginHeader, PluginVTableV1, PluginVTableV1_1}
+    /// let bad = unsafe {
+    ///     PluginVTableV1_1 {
+    ///         v1: PluginVTableV1 {
+    ///             header: PluginHeader { struct_size: PluginVTableV1_1.size(), abi_major: 2, abi_minor: 0, feature_flags: 0 },
+    ///             name: CPtr<CVoid>.null() as c fn(): CPtr<CChar>,
+    ///             create: CPtr<CVoid>.null() as c fn(i64): CPtr<CVoid>,
+    ///             transform: CPtr<CVoid>.null() as c fn(CPtr<CVoid>, CPtr<u8>, usize, CPtr<PluginBuffer>): i32,
+    ///             free_buffer: CPtr<CVoid>.null() as c fn(PluginBuffer),
+    ///             destroy: CPtr<CVoid>.null() as c fn(CPtr<CVoid>),
+    ///         },
+    ///         describe_caps: CPtr<CVoid>.null() as c fn(CPtr<CVoid>, CPtr<PluginBuffer>): i32,
+    ///         batch_score: CPtr<CVoid>.null() as c fn(CPtr<CVoid>, CPtr<i64>, usize): i64,
+    ///     }
+    /// }
+    /// assert(unsafe { LoadedPlugin.from_v1_1_with_unload(&bad, 0, Option.None) }.is_err())
+    /// ```
+    unsafe fn from_v1_1_with_unload(
+        table: &PluginVTableV1_1,
+        min_minor: u16,
+        on_unload: Option<c fn()>,
+    ): Result<LoadedPlugin, PluginError> {
+        load_from_header_ptr(
+            (table as CPtr<PluginVTableV1_1>) as CPtr<PluginHeader>,
+            Option.None,
+            min_minor,
+            on_unload,
+        )
+    }
+
+    /// Returns the negotiated plugin ABI version.
+    ///
+    /// ```
+    /// use plugin.{PluginAbiVersion, PluginHeader, PluginVTableV1, negotiate_abi}
+    /// let hdr = PluginHeader { struct_size: PluginVTableV1.size(), abi_major: 1, abi_minor: 0, feature_flags: 0 }
+    /// assert_eq(negotiate_abi(1, 0, hdr, PluginVTableV1.size()).unwrap(), PluginAbiVersion { major: 1, minor: 0 })
+    /// ```
+    fn version(&self): PluginAbiVersion {
+        self.inner.get().version
+    }
+
+    /// Returns the plugin's self-reported name.
+    ///
+    /// ```
+    /// use plugin.LoadedPlugin
+    /// assert(LoadedPlugin.open("missing.so", "entry").is_err())
+    /// ```
+    fn name(&self): str {
+        self.inner.get().plugin_name.as_str()
+    }
+
+    /// Returns the feature flag bitmask advertised in `PluginHeader.feature_flags`.
+    ///
+    /// ```
+    /// use plugin.{FLAG_BATCH_SCORE, FLAG_DESCRIBE_CAPS}
+    /// assert_eq(FLAG_DESCRIBE_CAPS | FLAG_BATCH_SCORE, 3)
+    /// ```
+    fn feature_flags(&self): u32 {
+        self.inner.get().feature_flags
+    }
+
+    /// Reports whether the plugin exposed the v1.1 append-only extension table.
+    ///
+    /// ```
+    /// use plugin.{PLUGIN_ABI_MINOR_V1_0, PLUGIN_ABI_MINOR_V1_1}
+    /// assert(PLUGIN_ABI_MINOR_V1_1 > PLUGIN_ABI_MINOR_V1_0)
+    /// ```
+    fn supports_v1_1(&self): bool {
+        let inner = self.inner.get()
+        inner.describe_caps.is_some() || inner.batch_score.is_some()
+    }
+
+    /// Returns the number of live `OpaqueHandle` instances currently keeping this plugin alive.
+    ///
+    /// ```
+    /// use plugin.PluginError
+    /// let err = PluginError.StillInUse { active_handles: 2 }
+    /// assert_eq(format("{err}").as_str(), "cannot unload plugin while 2 handle(s) are still live")
+    /// ```
+    fn active_handles(&self): usize {
+        self.inner.get().active_handles.load()
+    }
+
+    /// Reports whether this plugin has already been unloaded.
+    ///
+    /// ```
+    /// use plugin.PluginAbiVersion
+    /// assert_eq(PluginAbiVersion { major: 1, minor: 0 }.major, 1)
+    /// ```
+    fn is_unloaded(&self): bool {
+        self.inner.get().unloaded.load()
+    }
+
+    /// Allocates a new plugin-owned `OpaqueHandle` via the plugin's `create` callback.
+    ///
+    /// The returned handle retains a `Shared` guard to the plugin so the plugin
+    /// cannot unload until the handle is destroyed and dropped.
+    ///
+    /// ```
+    /// use plugin.PluginError
+    /// assert_eq(PluginError.OperationFailed { code: -1 }, PluginError.OperationFailed { code: -1 })
+    /// ```
+    fn create_handle(&self, seed: i64): Result<OpaqueHandle, PluginError> {
+        let inner = self.inner.get()
+        if inner.unloaded.load() {
+            return Result.Err(PluginError.LoadFailed { message: String.from("plugin has already been unloaded") })
+        }
+        unsafe {
+            let raw = (inner.v1.create)(seed)
+            if raw.is_null() {
+                return Result.Err(PluginError.OperationFailed { code: -1 })
+            }
+            let _ = inner.active_handles.fetch_add(1)
+            Result.Ok(OpaqueHandle { raw: raw, owner: self.inner.clone() })
+        }
+    }
+
+    /// Attempts to unload the plugin immediately.
+    ///
+    /// Fails with `PluginError.StillInUse` without unloading if any
+    /// `OpaqueHandle` is still alive. Once all handles are dropped, `try_unload`
+    /// releases the backing `Library` and invokes the unload hook exactly once.
+    ///
+    /// ```
+    /// use plugin.PluginError
+    /// let err = PluginError.StillInUse { active_handles: 1 }
+    /// assert(format("{err}").contains("1 handle(s)"))
+    /// ```
+    fn try_unload(&mut self): Result<(), PluginError> {
+        let inner = self.inner.get()
+        if inner.unloaded.load() {
+            return Result.Ok(())
+        }
+        let active = inner.active_handles.load()
+        if active > 0 {
+            return Result.Err(PluginError.StillInUse { active_handles: active })
+        }
+        let extra_refs = self.inner.strong_count()
+        if extra_refs > 1 {
+            return Result.Err(PluginError.StillInUse { active_handles: extra_refs - 1 })
+        }
+        inner.perform_unload()
+        Result.Ok(())
+    }
+}
+
+/// An opaque plugin-owned instance handle.
+///
+/// `OpaqueHandle` is non-`Copy`, invokes the plugin's `destroy` callback
+/// exactly once when dropped, and holds a `Shared` reference to the owning
+/// plugin so the backing library stays loaded until after `destroy` completes.
+///
+/// ```
+/// use plugin.PluginError
+/// assert_eq(
+///     format("{}", PluginError.UnsupportedExtension { required_minor: 1, actual_minor: 0 }).as_str(),
+///     "plugin ABI minor 0 does not support extension requiring minor 1",
+/// )
+/// ```
+struct OpaqueHandle {
+    priv raw: CPtr<CVoid>,
+    priv owner: Shared<PluginInner>,
+}
+
+OpaqueHandle {
+    /// Invokes the required v1.0 `transform` callback on `input`.
+    ///
+    /// Copies the plugin-allocated output buffer into a host-owned `String` and
+    /// immediately returns the buffer to the plugin's `free_buffer` callback.
+    ///
+    /// ```
+    /// use plugin.PluginBuffer
+    /// let b = unsafe { PluginBuffer { ptr: CPtr<u8>.null(), len: 0 } }
+    /// assert_eq(b.len, 0)
+    /// ```
+    fn transform(&self, input: str): Result<String, PluginError> {
+        let inner = self.owner.get()
+        let bytes = input.as_bytes()
+        let len = bytes.len()
+        unsafe {
+            let in_ptr = if len == 0 { CPtr<u8>.null() } else { (&bytes[0]) as CPtr<u8> }
+            let mut out_buf = PluginBuffer { ptr: CPtr<u8>.null(), len: 0 }
+            let code = (inner.v1.transform)(self.raw, in_ptr, len, (&mut out_buf) as CPtr<PluginBuffer>)
+            if code != 0 {
+                if !out_buf.ptr.is_null() {
+                    (inner.v1.free_buffer)(out_buf)
+                }
+                return Result.Err(PluginError.OperationFailed { code: code })
+            }
+            copy_and_free_plugin_buffer(out_buf, inner.v1.free_buffer)
+        }
+    }
+
+    /// Invokes the optional v1.1 `describe_caps` extension callback.
+    ///
+    /// Degrades cleanly to `Result.Ok(Option.None)` when the loaded plugin only
+    /// implements ABI v1.0.
+    ///
+    /// ```
+    /// use plugin.PluginAbiVersion
+    /// assert_eq(PluginAbiVersion { major: 1, minor: 1 }.minor, 1)
+    /// ```
+    fn describe_caps(&self): Result<Option<String>, PluginError> {
+        let inner = self.owner.get()
+        unsafe {
+            let callback = match inner.describe_caps {
+                Option.Some(cb) => cb,
+                Option.None => return Result.Ok(Option.None),
+            }
+            let mut out_buf = PluginBuffer { ptr: CPtr<u8>.null(), len: 0 }
+            let code = callback(self.raw, (&mut out_buf) as CPtr<PluginBuffer>)
+            if code != 0 {
+                if !out_buf.ptr.is_null() {
+                    (inner.v1.free_buffer)(out_buf)
+                }
+                return Result.Err(PluginError.OperationFailed { code: code })
+            }
+            let text = copy_and_free_plugin_buffer(out_buf, inner.v1.free_buffer)?
+            Result.Ok(Option.Some(text))
+        }
+    }
+
+    /// Invokes the optional v1.1 `batch_score` extension callback.
+    ///
+    /// Returns `PluginError.UnsupportedExtension` when the plugin only
+    /// implements ABI v1.0.
+    ///
+    /// ```
+    /// use plugin.PluginError
+    /// let err = PluginError.UnsupportedExtension { required_minor: 1, actual_minor: 0 }
+    /// assert_eq(err, PluginError.UnsupportedExtension { required_minor: 1, actual_minor: 0 })
+    /// ```
+    fn batch_score(&self, values: [i64]): Result<i64, PluginError> {
+        let inner = self.owner.get()
+        let len = values.len()
+        unsafe {
+            let callback = match inner.batch_score {
+                Option.Some(cb) => cb,
+                Option.None => {
+                    return Result.Err(
+                        PluginError.UnsupportedExtension {
+                            required_minor: PLUGIN_ABI_MINOR_V1_1,
+                            actual_minor: inner.version.minor,
+                        },
+                    )
+                }
+            }
+            let ptr = if len == 0 { CPtr<i64>.null() } else { (&values[0]) as CPtr<i64> }
+            Result.Ok(callback(self.raw, ptr, len))
+        }
+    }
+}
+
+OpaqueHandle : Drop {
+    fn drop(&mut self) {
+        let inner = self.owner.get()
+        unsafe { (inner.v1.destroy)(self.raw) }
+        let _ = inner.active_handles.fetch_sub(1)
+    }
+}
+
+// ============================================================================
+// In-process prototype plugins for unit tests (v1.0, v1.1, and v2.0 mismatch)
+// ============================================================================
+
+priv struct TestHandleState : C {
+    seed: i64,
+}
+
+priv static TEST_CREATED: AtomicUsize = AtomicUsize.new(0)
+priv static TEST_DESTROYED: AtomicUsize = AtomicUsize.new(0)
+priv static TEST_BUFFERS_ALLOCED: AtomicUsize = AtomicUsize.new(0)
+priv static TEST_BUFFERS_FREED: AtomicUsize = AtomicUsize.new(0)
+priv static TEST_UNLOADED: AtomicUsize = AtomicUsize.new(0)
+
+priv fn reset_test_counters() {
+    TEST_CREATED.store(0)
+    TEST_DESTROYED.store(0)
+    TEST_BUFFERS_ALLOCED.store(0)
+    TEST_BUFFERS_FREED.store(0)
+    TEST_UNLOADED.store(0)
+}
+
+priv c fn test_on_unload() {
+    let _ = TEST_UNLOADED.fetch_add(1)
+}
+
+priv unsafe fn plugin_alloc_text(text: str): PluginBuffer {
+    let bytes = text.as_bytes()
+    let len = bytes.len()
+    let alloc_size: usize = if len == 0 { 1 } else { len }
+    let ptr = __alloc(alloc_size, 1)
+    let mut i: usize = 0
+    while i < len {
+        *(ptr + i) = bytes[i]
+        i = i + 1
+    }
+    let _ = TEST_BUFFERS_ALLOCED.fetch_add(1)
+    PluginBuffer { ptr: ptr, len: len }
+}
+
+priv c fn test_v1_name(): CPtr<CChar> {
+    let bytes = "demo-plugin-v1.0\0".as_bytes()
+    unsafe { (&bytes[0]) as CPtr<CChar> }
+}
+
+priv c fn test_v1_1_name(): CPtr<CChar> {
+    let bytes = "demo-plugin-v1.1\0".as_bytes()
+    unsafe { (&bytes[0]) as CPtr<CChar> }
+}
+
+priv c fn test_create(seed: i64): CPtr<CVoid> {
+    unsafe {
+        let ptr = __alloc(TestHandleState.size(), 8) as CPtr<TestHandleState>
+        (*ptr).seed = seed
+        let _ = TEST_CREATED.fetch_add(1)
+        ptr as CPtr<CVoid>
+    }
+}
+
+priv c fn test_transform(handle: CPtr<CVoid>, src: CPtr<u8>, len: usize, out: CPtr<PluginBuffer>): i32 {
+    unsafe {
+        if handle.is_null() || out.is_null() {
+            return -1
+        }
+        let state = handle as CPtr<TestHandleState>
+        let mut text = String.new()
+        let mut i: usize = 0
+        while i < len {
+            text.push(*(src + i) as char)
+            i = i + 1
+        }
+        let formatted = format("[seed={}]{}", (*state).seed, text)
+        *out = plugin_alloc_text(formatted.as_str())
+        0
+    }
+}
+
+priv c fn test_free_buffer(buf: PluginBuffer) {
+    unsafe {
+        if !buf.ptr.is_null() {
+            let alloc_size: usize = if buf.len == 0 { 1 } else { buf.len }
+            __dealloc(buf.ptr, alloc_size, 1)
+            let _ = TEST_BUFFERS_FREED.fetch_add(1)
+        }
+    }
+}
+
+priv c fn test_destroy(handle: CPtr<CVoid>) {
+    unsafe {
+        if !handle.is_null() {
+            __dealloc(handle as CPtr<u8>, TestHandleState.size(), 8)
+            let _ = TEST_DESTROYED.fetch_add(1)
+        }
+    }
+}
+
+priv c fn test_describe_caps(handle: CPtr<CVoid>, out: CPtr<PluginBuffer>): i32 {
+    unsafe {
+        if handle.is_null() || out.is_null() {
+            return -1
+        }
+        let state = handle as CPtr<TestHandleState>
+        let caps = format("v1.1:caps+batch(seed={})", (*state).seed)
+        *out = plugin_alloc_text(caps.as_str())
+        0
+    }
+}
+
+priv c fn test_batch_score(handle: CPtr<CVoid>, ptr: CPtr<i64>, len: usize): i64 {
+    unsafe {
+        let state = handle as CPtr<TestHandleState>
+        let mut total = (*state).seed
+        let mut i: usize = 0
+        while i < len {
+            total = total + *(ptr + i)
+            i = i + 1
+        }
+        total
+    }
+}
+
+priv fn make_v1_table(): PluginVTableV1 {
+    unsafe {
+        PluginVTableV1 {
+            header: PluginHeader {
+                struct_size: PluginVTableV1.size(),
+                abi_major: PLUGIN_ABI_MAJOR,
+                abi_minor: PLUGIN_ABI_MINOR_V1_0,
+                feature_flags: 0,
+            },
+            name: test_v1_name,
+            create: test_create,
+            transform: test_transform,
+            free_buffer: test_free_buffer,
+            destroy: test_destroy,
+        }
+    }
+}
+
+priv fn make_v1_1_table(): PluginVTableV1_1 {
+    unsafe {
+        PluginVTableV1_1 {
+            v1: PluginVTableV1 {
+                header: PluginHeader {
+                    struct_size: PluginVTableV1_1.size(),
+                    abi_major: PLUGIN_ABI_MAJOR,
+                    abi_minor: PLUGIN_ABI_MINOR_V1_1,
+                    feature_flags: FLAG_DESCRIBE_CAPS | FLAG_BATCH_SCORE,
+                },
+                name: test_v1_1_name,
+                create: test_create,
+                transform: test_transform,
+                free_buffer: test_free_buffer,
+                destroy: test_destroy,
+            },
+            describe_caps: test_describe_caps,
+            batch_score: test_batch_score,
+        }
+    }
+}
+
+test "compatible v1.0 plugin runs base callbacks and degrades cleanly on v1.1 extensions" {
+    reset_test_counters()
+    let table = make_v1_table()
+    let mut plugin = unsafe { LoadedPlugin.from_v1_with_unload(&table, 0, Option.Some(test_on_unload)) }?
+    assert_eq(plugin.version(), PluginAbiVersion { major: 1, minor: 0 })?
+    assert_eq(plugin.name(), "demo-plugin-v1.0")?
+    assert_eq(plugin.feature_flags(), 0)?
+    assert(!plugin.supports_v1_1())?
+
+    {
+        let h = plugin.create_handle(7)?
+        assert_eq(h.transform("carrot")?.as_str(), "[seed=7]carrot")?
+        // v1.1 extension degrades cleanly on a v1.0 plugin.
+        assert_eq(h.describe_caps()?, Option.None)?
+        let scores: [i64; 2] = [3, 4]
+        assert_eq(
+            h.batch_score(scores[0..2]),
+            Result.Err(PluginError.UnsupportedExtension { required_minor: 1, actual_minor: 0 }),
+        )?
+    }
+
+    assert_eq(plugin.try_unload(), Result.Ok(()))?
+    assert_eq(TEST_CREATED.load(), 1)?
+    assert_eq(TEST_DESTROYED.load(), 1)?
+    assert_eq(TEST_BUFFERS_ALLOCED.load(), 1)?
+    assert_eq(TEST_BUFFERS_FREED.load(), 1)?
+    assert_eq(TEST_UNLOADED.load(), 1)?
+}
+
+test "compatible v1.1 append-only plugin exposes extended callbacks" {
+    reset_test_counters()
+    let table = make_v1_1_table()
+    let mut plugin = unsafe { LoadedPlugin.from_v1_1_with_unload(&table, 0, Option.Some(test_on_unload)) }?
+    assert_eq(plugin.version(), PluginAbiVersion { major: 1, minor: 1 })?
+    assert_eq(plugin.name(), "demo-plugin-v1.1")?
+    assert_eq(plugin.feature_flags(), FLAG_DESCRIBE_CAPS | FLAG_BATCH_SCORE)?
+    assert(plugin.supports_v1_1())?
+
+    {
+        let h = plugin.create_handle(10)?
+        assert_eq(h.transform("hello")?.as_str(), "[seed=10]hello")?
+        assert_eq(h.describe_caps()?, Option.Some(String.from("v1.1:caps+batch(seed=10)")))?
+        let scores: [i64; 3] = [10, 20, 30]
+        assert_eq(h.batch_score(scores[0..3])?, 70)?
+    }
+
+    assert_eq(plugin.try_unload(), Result.Ok(()))?
+    assert_eq(TEST_CREATED.load(), 1)?
+    assert_eq(TEST_DESTROYED.load(), 1)?
+    assert_eq(TEST_BUFFERS_ALLOCED.load(), 2)?
+    assert_eq(TEST_BUFFERS_FREED.load(), 2)?
+    assert_eq(TEST_UNLOADED.load(), 1)?
+}
+
+test "incompatible v2.0 major version, old minor, truncated table, and null callbacks are rejected" {
+    // 1. v2.0 incompatible major version
+    let mut v2 = make_v1_table()
+    v2.header.abi_major = 2
+    assert_eq(
+        unsafe { LoadedPlugin.from_v1(&v2) }.is_err(),
+        true,
+    )?
+    assert_eq(
+        negotiate_abi(PLUGIN_ABI_MAJOR, 0, v2.header, PluginVTableV1.size()),
+        Result.Err(PluginError.IncompatibleMajor { host_major: 1, plugin_major: 2 }),
+    )?
+
+    // 2. Host requiring v1.1 rejects a v1.0 plugin
+    let v1 = make_v1_table()
+    match unsafe { LoadedPlugin.from_v1(&v1, min_minor: 1) } {
+        Result.Ok(_) => assert(false)?,
+        Result.Err(err) => assert_eq(err, PluginError.TooOldMinor { required_minor: 1, plugin_minor: 0 })?,
+    }
+
+    // 3. Truncated struct_size
+    let mut truncated = make_v1_table()
+    truncated.header.struct_size = PluginVTableV1.size() - 8
+    match unsafe { LoadedPlugin.from_v1(&truncated) } {
+        Result.Ok(_) => assert(false)?,
+        Result.Err(err) => {
+            assert_eq(
+                err,
+                PluginError.TruncatedTable {
+                    expected_min_bytes: PluginVTableV1.size(),
+                    actual_bytes: PluginVTableV1.size() - 8,
+                },
+            )?
+        }
+    }
+
+    // 4. Null required callback
+    let mut missing_destroy = make_v1_table()
+    unsafe { missing_destroy.destroy = CPtr<CVoid>.null() as c fn(CPtr<CVoid>) }
+    match unsafe { LoadedPlugin.from_v1(&missing_destroy) } {
+        Result.Ok(_) => assert(false)?,
+        Result.Err(err) => assert_eq(err, PluginError.NullRequiredCallback { name: String.from("destroy") })?,
+    }
+}
+
+test "plugin cannot unload while handles are live and destroys handles before teardown" {
+    reset_test_counters()
+    let table = make_v1_table()
+    let mut plugin = unsafe { LoadedPlugin.from_v1_with_unload(&table, 0, Option.Some(test_on_unload)) }?
+    let h1 = plugin.create_handle(1)?
+    let h2 = plugin.create_handle(2)?
+    assert_eq(plugin.active_handles(), 2)?
+
+    // Refuses unload while 2 handles are live.
+    assert_eq(plugin.try_unload(), Result.Err(PluginError.StillInUse { active_handles: 2 }))?
+    assert(!plugin.is_unloaded())?
+    assert_eq(TEST_UNLOADED.load(), 0)?
+
+    // Drop first handle: still refuses unload with 1 live handle.
+    mem.drop(h1)
+    assert_eq(plugin.active_handles(), 1)?
+    assert_eq(TEST_DESTROYED.load(), 1)?
+    assert_eq(plugin.try_unload(), Result.Err(PluginError.StillInUse { active_handles: 1 }))?
+    assert_eq(TEST_UNLOADED.load(), 0)?
+
+    // Remaining handle still works.
+    assert_eq(h2.transform("ok")?.as_str(), "[seed=2]ok")?
+
+    // Drop final handle: now unload succeeds.
+    mem.drop(h2)
+    assert_eq(plugin.active_handles(), 0)?
+    assert_eq(TEST_DESTROYED.load(), 2)?
+    assert_eq(plugin.try_unload(), Result.Ok(()))?
+    assert(plugin.is_unloaded())?
+    assert_eq(TEST_UNLOADED.load(), 1)?
+
+    // Unloaded plugin refuses new handles.
+    assert(plugin.create_handle(3).is_err())?
+}
+
+test "dropping LoadedPlugin early keeps plugin alive until final OpaqueHandle drops" {
+    reset_test_counters()
+    let table = make_v1_table()
+    let handle = {
+        let plugin = unsafe { LoadedPlugin.from_v1_with_unload(&table, 0, Option.Some(test_on_unload)) }?
+        plugin.create_handle(99)?
+    }
+    // LoadedPlugin has been dropped, but the handle keeps the plugin loaded.
+    assert_eq(TEST_UNLOADED.load(), 0)?
+    assert_eq(TEST_DESTROYED.load(), 0)?
+    assert_eq(handle.transform("alive")?.as_str(), "[seed=99]alive")?
+
+    // Dropping the handle invokes destroy first and unloads the plugin afterwards.
+    mem.drop(handle)
+    assert_eq(TEST_DESTROYED.load(), 1)?
+    assert_eq(TEST_UNLOADED.load(), 1)?
+    assert_eq(TEST_BUFFERS_ALLOCED.load(), 1)?
+    assert_eq(TEST_BUFFERS_FREED.load(), 1)?
+}
+
+test "LoadedPlugin.open reports load failures cleanly" {
+    match LoadedPlugin.open("relative-plugin.so", "carrot_plugin_vtable") {
+        Result.Ok(_) => assert(false)?,
+        Result.Err(PluginError.LoadFailed { message }) => assert(!message.is_empty())?,
+        Result.Err(_) => assert(false)?,
+    }
+}

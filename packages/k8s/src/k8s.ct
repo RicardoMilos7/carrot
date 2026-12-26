@@ -1,0 +1,3064 @@
+//! Typed local Kubernetes manifest SDK with pinned v1.31 schema validation (issue #1835).
+//!
+//! Strictly local artifact generation and schema validation for `apps/v1` `Deployment`,
+//! `v1` `Service`, and `v1` `ConfigMap` manifests — no cluster authentication, no kubeconfig,
+//! no `apply`, and no network access.
+
+priv use std.serialize.{DeError, Serialize, Serializer, serialize_bool, serialize_i32, serialize_str}
+
+priv use json
+priv use yaml
+
+/// Kubernetes schema version pinned by this package.
+///
+/// ```
+/// use k8s
+/// assert_eq(k8s.K8S_SCHEMA_VERSION, "v1.31.0")
+/// ```
+const K8S_SCHEMA_VERSION: str = "v1.31.0"
+
+/// Embedded pinned upstream-derived Kubernetes v1.31 schema subset.
+priv const PINNED_SCHEMA_JSON: str = embed("fixtures/k8s_v1_31_schema.json")
+
+/// One schema or semantic validation diagnostic for a Kubernetes manifest.
+///
+/// ```
+/// use k8s
+/// let issue = k8s.ValidationIssue.new("metadata.name", "must be non-empty")
+/// assert_eq(issue.path.as_str(), "metadata.name")
+/// ```
+struct ValidationIssue : Clone, Eq, Debug {
+    /// Dot/index path to the offending field (for example `spec.template.spec.unknownField`).
+    path: String,
+    /// Human-readable description of the violation.
+    message: String,
+    /// Optional actionable hint (for example the allowed fields on that schema type).
+    hint: Option<String>,
+}
+
+ValidationIssue {
+    /// Creates a validation issue without a hint.
+    ///
+    /// ```
+    /// use k8s
+    /// let issue = k8s.ValidationIssue.new("spec.replicas", "must be >= 0")
+    /// assert(issue.hint.is_none())
+    /// ```
+    fn new(path: str, message: str): ValidationIssue {
+        ValidationIssue { path: path.to_string(), message: message.to_string(), hint: Option.None }
+    }
+
+    /// Creates a validation issue with an actionable hint.
+    ///
+    /// ```
+    /// use k8s
+    /// let issue = k8s.ValidationIssue.with_hint("spec.bad", "unsupported field", "allowed fields: ports, selector, type")
+    /// assert(issue.hint.is_some())
+    /// ```
+    fn with_hint(path: str, message: str, hint: str): ValidationIssue {
+        ValidationIssue {
+            path: path.to_string(),
+            message: message.to_string(),
+            hint: Option.Some(hint.to_string()),
+        }
+    }
+}
+
+/// Collection of all validation issues found for one manifest or a `ManifestBundle`.
+///
+/// ```
+/// use k8s
+/// let report = k8s.ValidationReport.empty()
+/// assert(report.is_valid())
+/// ```
+struct ValidationReport : Clone, Eq, Debug {
+    issues: List<ValidationIssue>,
+}
+
+ValidationReport {
+    /// Creates an empty (passing) validation report.
+    ///
+    /// ```
+    /// use k8s
+    /// assert(k8s.ValidationReport.empty().is_valid())
+    /// ```
+    fn empty(): ValidationReport {
+        ValidationReport { issues: List<ValidationIssue>.new() }
+    }
+
+    /// Returns `true` when no validation issues were recorded.
+    ///
+    /// ```
+    /// use k8s
+    /// assert(k8s.ValidationReport.empty().is_valid())
+    /// ```
+    fn is_valid(&self): bool {
+        self.issues.is_empty()
+    }
+
+    /// Appends an issue to the report.
+    ///
+    /// ```
+    /// use k8s
+    /// let mut report = k8s.ValidationReport.empty()
+    /// report.push(k8s.ValidationIssue.new("metadata.name", "invalid"))
+    /// assert(!report.is_valid())
+    /// ```
+    fn push(&mut self, issue: ValidationIssue) {
+        self.issues.push(issue)
+    }
+
+    /// Extends this report with all issues from `other`, optionally prefixing each path with `prefix`.
+    ///
+    /// ```
+    /// use k8s
+    /// let mut a = k8s.ValidationReport.empty()
+    /// let mut b = k8s.ValidationReport.empty()
+    /// b.push(k8s.ValidationIssue.new("metadata.name", "invalid"))
+    /// a.extend_prefixed("doc[0]", &b)
+    /// assert_eq(a.issues[0].path.as_str(), "doc[0].metadata.name")
+    /// ```
+    fn extend_prefixed(&mut self, prefix: str, other: &ValidationReport) {
+        for issue in other.issues.iter() {
+            let full_path = if prefix.len() == 0 {
+                issue.path.clone()
+            } else if issue.path.len() == 0 {
+                prefix.to_string()
+            } else {
+                format("{prefix}.{}", issue.path)
+            }
+            self.issues.push(
+                ValidationIssue {
+                    path: full_path,
+                    message: issue.message.clone(),
+                    hint: issue.hint.clone(),
+                },
+            )
+        }
+    }
+}
+
+/// Errors returned when parsing, serializing, or validating Kubernetes manifests.
+///
+/// ```
+/// use k8s
+/// assert(k8s.validate_manifest_json("{{").is_err())
+/// ```
+error enum K8sError : Clone, Eq, Debug {
+    Parse(String) "manifest parse error: {0}",
+    Serialize(String) "manifest serialization error: {0}",
+    Validation(String) "manifest validation failed: {0}",
+}
+
+/// Returns `true` when `name` is a valid RFC 1123 DNS subdomain (`[a-z0-9]([-a-z0-9]*[a-z0-9])?`
+/// labels separated by `.`, total length 1..=253).
+///
+/// ```
+/// use k8s
+/// assert(k8s.is_valid_dns_subdomain("web-app.prod"))
+/// assert(!k8s.is_valid_dns_subdomain("Web_App"))
+/// assert(!k8s.is_valid_dns_subdomain("-leading-dash"))
+/// ```
+fn is_valid_dns_subdomain(name: str): bool {
+    if name.len() == 0 || name.len() > 253 {
+        return false
+    }
+    for label in name.split(".") {
+        if !is_valid_dns_label(label) {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns `true` when `label` is a valid RFC 1123 DNS label (1..=63 chars, lowercase
+/// alphanumeric or `-`, starting and ending with `[a-z0-9]`).
+///
+/// ```
+/// use k8s
+/// assert(k8s.is_valid_dns_label("default"))
+/// assert(k8s.is_valid_dns_label("app-1"))
+/// assert(!k8s.is_valid_dns_label("app_1"))
+/// assert(!k8s.is_valid_dns_label(""))
+/// ```
+fn is_valid_dns_label(label: str): bool {
+    let bytes = label.as_bytes()
+    if bytes.len() == 0 || bytes.len() > 63 {
+        return false
+    }
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        let is_lower = b >= 97 && b <= 122
+        let is_digit = b >= 48 && b <= 57
+        let is_dash = b == 45
+        if !is_lower && !is_digit && !is_dash {
+            return false
+        }
+        if (i == 0 || i + 1 == bytes.len()) && is_dash {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns `true` when `key` is a valid ConfigMap data key (`[A-Za-z0-9._-]+`, non-empty).
+priv fn is_valid_configmap_key(key: str): bool {
+    let bytes = key.as_bytes()
+    if bytes.len() == 0 {
+        return false
+    }
+    for b in bytes {
+        let ok = (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 45 || b == 95 || b == 46
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns `true` when `proto` is a supported Kubernetes transport protocol (`TCP`, `UDP`, `SCTP`).
+priv fn is_valid_protocol(proto: str): bool {
+    proto == "TCP" || proto == "UDP" || proto == "SCTP"
+}
+
+/// Deterministic sorted map serializer for `Map<String, String>`.
+priv fn serialize_sorted_map<__S: Serializer>(s: &mut __S, map: &Map<String, String>): Result<(), DeError> {
+    let mut keys = map.keys().cloned().to_list()
+    keys.sort()
+    s.begin_map(keys.len())?
+    for key in keys.iter() {
+        s.map_key(key.as_str())?
+        let val = map.get(&key).unwrap()
+        serialize_str(s, val.as_str())?
+    }
+    s.end_map()
+}
+
+/// Helper that writes a `List<String>` as a sequence.
+priv fn serialize_string_list<__S: Serializer>(s: &mut __S, items: &List<String>): Result<(), DeError> {
+    s.begin_seq(items.len())?
+    for item in items.iter() {
+        serialize_str(s, item.as_str())?
+    }
+    s.end_seq()
+}
+
+// ----- Typed Kubernetes manifest builders ----------------------------------------------------------------------
+
+/// Standard Kubernetes `metadata` block (`name`, optional `namespace`, sorted `labels` and `annotations`).
+///
+/// ```
+/// use k8s
+/// let meta = k8s.ObjectMeta.new("web").with_namespace("prod").with_label("app", "web")
+/// assert_eq(meta.name.as_str(), "web")
+/// assert_eq(meta.namespace, Option.Some(String.from("prod")))
+/// ```
+struct ObjectMeta : Clone, Eq, Debug {
+    name: String,
+    namespace: Option<String>,
+    labels: Map<String, String>,
+    annotations: Map<String, String>,
+}
+
+ObjectMeta {
+    /// Creates `ObjectMeta` with `name` and empty labels and annotations.
+    ///
+    /// ```
+    /// use k8s
+    /// let meta = k8s.ObjectMeta.new("api")
+    /// assert_eq(meta.name.as_str(), "api")
+    /// ```
+    fn new(name: str): ObjectMeta {
+        ObjectMeta {
+            name: name.to_string(),
+            namespace: Option.None,
+            labels: Map<String, String>.new(),
+            annotations: Map<String, String>.new(),
+        }
+    }
+
+    /// Creates anonymous `ObjectMeta` (for example on a `PodTemplateSpec` that only carries labels).
+    ///
+    /// ```
+    /// use k8s
+    /// let meta = k8s.ObjectMeta.empty().with_label("app", "worker")
+    /// assert_eq(meta.labels.len(), 1)
+    /// ```
+    fn empty(): ObjectMeta {
+        ObjectMeta.new("")
+    }
+
+    /// Sets `metadata.namespace`.
+    ///
+    /// ```
+    /// use k8s
+    /// let meta = k8s.ObjectMeta.new("api").with_namespace("staging")
+    /// assert_eq(meta.namespace, Option.Some(String.from("staging")))
+    /// ```
+    fn with_namespace(self, namespace: str): ObjectMeta {
+        let mut next = self
+        next.namespace = Option.Some(namespace.to_string())
+        next
+    }
+
+    /// Inserts a key-value pair into `metadata.labels`.
+    ///
+    /// ```
+    /// use k8s
+    /// let meta = k8s.ObjectMeta.new("api").with_label("tier", "backend")
+    /// assert_eq(meta.labels.len(), 1)
+    /// ```
+    fn with_label(self, key: str, value: str): ObjectMeta {
+        let mut next = self
+        next.labels.insert(key.to_string(), value.to_string())
+        next
+    }
+
+    /// Inserts a key-value pair into `metadata.annotations`.
+    ///
+    /// ```
+    /// use k8s
+    /// let meta = k8s.ObjectMeta.new("api").with_annotation("owner", "platform")
+    /// assert_eq(meta.annotations.len(), 1)
+    /// ```
+    fn with_annotation(self, key: str, value: str): ObjectMeta {
+        let mut next = self
+        next.annotations.insert(key.to_string(), value.to_string())
+        next
+    }
+}
+
+ObjectMeta : Serialize {
+    fn serialize<__S: Serializer>(&self, s: &mut __S): Result<(), DeError> {
+        let mut count: usize = 0
+        if self.name.len() > 0 {
+            count = count + 1
+        }
+        if self.namespace.is_some() {
+            count = count + 1
+        }
+        if !self.labels.is_empty() {
+            count = count + 1
+        }
+        if !self.annotations.is_empty() {
+            count = count + 1
+        }
+        s.begin_struct("ObjectMeta", count)?
+        if self.name.len() > 0 {
+            s.struct_field("name")?
+            serialize_str(s, self.name.as_str())?
+        }
+        if let Option.Some(ns) = self.namespace {
+            s.struct_field("namespace")?
+            serialize_str(s, ns.as_str())?
+        }
+        if !self.labels.is_empty() {
+            s.struct_field("labels")?
+            serialize_sorted_map(s, &self.labels)?
+        }
+        if !self.annotations.is_empty() {
+            s.struct_field("annotations")?
+            serialize_sorted_map(s, &self.annotations)?
+        }
+        s.end_struct()
+    }
+}
+
+/// Container network port declaration (`containerPort`, optional `name` and `protocol`).
+///
+/// ```
+/// use k8s
+/// let p = k8s.ContainerPort.new(8080).with_name("http").with_protocol("TCP")
+/// assert_eq(p.container_port, 8080)
+/// ```
+struct ContainerPort : Clone, Eq, Debug {
+    name: Option<String>,
+    container_port: i32,
+    protocol: Option<String>,
+}
+
+ContainerPort {
+    /// Creates a `ContainerPort` exposing `container_port`.
+    ///
+    /// ```
+    /// use k8s
+    /// assert_eq(k8s.ContainerPort.new(80).container_port, 80)
+    /// ```
+    fn new(container_port: i32): ContainerPort {
+        ContainerPort { name: Option.None, container_port, protocol: Option.None }
+    }
+
+    /// Sets the port's symbolic name.
+    ///
+    /// ```
+    /// use k8s
+    /// assert_eq(k8s.ContainerPort.new(80).with_name("http").name, Option.Some(String.from("http")))
+    /// ```
+    fn with_name(self, name: str): ContainerPort {
+        let mut next = self
+        next.name = Option.Some(name.to_string())
+        next
+    }
+
+    /// Sets the port protocol (`TCP`, `UDP`, or `SCTP`).
+    ///
+    /// ```
+    /// use k8s
+    /// assert_eq(k8s.ContainerPort.new(53).with_protocol("UDP").protocol, Option.Some(String.from("UDP")))
+    /// ```
+    fn with_protocol(self, protocol: str): ContainerPort {
+        let mut next = self
+        next.protocol = Option.Some(protocol.to_string())
+        next
+    }
+}
+
+ContainerPort : Serialize {
+    fn serialize<__S: Serializer>(&self, s: &mut __S): Result<(), DeError> {
+        let mut count: usize = 1
+        if self.name.is_some() {
+            count = count + 1
+        }
+        if self.protocol.is_some() {
+            count = count + 1
+        }
+        s.begin_struct("ContainerPort", count)?
+        if let Option.Some(n) = self.name {
+            s.struct_field("name")?
+            serialize_str(s, n.as_str())?
+        }
+        s.struct_field("containerPort")?
+        serialize_i32(s, self.container_port)?
+        if let Option.Some(p) = self.protocol {
+            s.struct_field("protocol")?
+            serialize_str(s, p.as_str())?
+        }
+        s.end_struct()
+    }
+}
+
+/// Container environment variable (`name` and optional literal `value`).
+///
+/// ```
+/// use k8s
+/// let e = k8s.EnvVar.new("RUST_LOG", "info")
+/// assert_eq(e.name.as_str(), "RUST_LOG")
+/// ```
+struct EnvVar : Clone, Eq, Debug {
+    name: String,
+    value: Option<String>,
+}
+
+EnvVar {
+    /// Creates an environment variable with `name` and literal string `value`.
+    ///
+    /// ```
+    /// use k8s
+    /// let e = k8s.EnvVar.new("PORT", "8080")
+    /// assert_eq(e.value, Option.Some(String.from("8080")))
+    /// ```
+    fn new(name: str, value: str): EnvVar {
+        EnvVar { name: name.to_string(), value: Option.Some(value.to_string()) }
+    }
+}
+
+EnvVar : Serialize {
+    fn serialize<__S: Serializer>(&self, s: &mut __S): Result<(), DeError> {
+        let count: usize = if self.value.is_some() { 2 } else { 1 }
+        s.begin_struct("EnvVar", count)?
+        s.struct_field("name")?
+        serialize_str(s, self.name.as_str())?
+        if let Option.Some(v) = self.value {
+            s.struct_field("value")?
+            serialize_str(s, v.as_str())?
+        }
+        s.end_struct()
+    }
+}
+
+/// Compute `requests` and `limits` for a container (for example `"cpu": "250m"`, `"memory": "128Mi"`).
+///
+/// ```
+/// use k8s
+/// let r = k8s.ResourceRequirements.new().with_request("cpu", "100m").with_limit("memory", "256Mi")
+/// assert_eq(r.requests.len(), 1)
+/// assert_eq(r.limits.len(), 1)
+/// ```
+struct ResourceRequirements : Clone, Eq, Debug {
+    requests: Map<String, String>,
+    limits: Map<String, String>,
+}
+
+ResourceRequirements {
+    /// Creates empty resource requirements.
+    ///
+    /// ```
+    /// use k8s
+    /// assert(k8s.ResourceRequirements.new().limits.is_empty())
+    /// ```
+    fn new(): ResourceRequirements {
+        ResourceRequirements { requests: Map<String, String>.new(), limits: Map<String, String>.new() }
+    }
+
+    /// Adds a resource request entry.
+    ///
+    /// ```
+    /// use k8s
+    /// let r = k8s.ResourceRequirements.new().with_request("memory", "64Mi")
+    /// assert_eq(r.requests.len(), 1)
+    /// ```
+    fn with_request(self, resource: str, quantity: str): ResourceRequirements {
+        let mut next = self
+        next.requests.insert(resource.to_string(), quantity.to_string())
+        next
+    }
+
+    /// Adds a resource limit entry.
+    ///
+    /// ```
+    /// use k8s
+    /// let r = k8s.ResourceRequirements.new().with_limit("cpu", "500m")
+    /// assert_eq(r.limits.len(), 1)
+    /// ```
+    fn with_limit(self, resource: str, quantity: str): ResourceRequirements {
+        let mut next = self
+        next.limits.insert(resource.to_string(), quantity.to_string())
+        next
+    }
+}
+
+ResourceRequirements : Serialize {
+    fn serialize<__S: Serializer>(&self, s: &mut __S): Result<(), DeError> {
+        let mut count: usize = 0
+        if !self.requests.is_empty() {
+            count = count + 1
+        }
+        if !self.limits.is_empty() {
+            count = count + 1
+        }
+        s.begin_struct("ResourceRequirements", count)?
+        if !self.requests.is_empty() {
+            s.struct_field("requests")?
+            serialize_sorted_map(s, &self.requests)?
+        }
+        if !self.limits.is_empty() {
+            s.struct_field("limits")?
+            serialize_sorted_map(s, &self.limits)?
+        }
+        s.end_struct()
+    }
+}
+
+/// One container inside a `PodSpec`.
+///
+/// ```
+/// use k8s
+/// let c = k8s.Container.new("web", "nginx:1.27").with_port(k8s.ContainerPort.new(80))
+/// assert_eq(c.name.as_str(), "web")
+/// assert_eq(c.ports.len(), 1)
+/// ```
+struct Container : Clone, Eq, Debug {
+    name: String,
+    image: String,
+    command: List<String>,
+    args: List<String>,
+    ports: List<ContainerPort>,
+    env: List<EnvVar>,
+    resources: Option<ResourceRequirements>,
+}
+
+Container {
+    /// Creates a container with `name` and container `image`.
+    ///
+    /// ```
+    /// use k8s
+    /// let c = k8s.Container.new("api", "ghcr.io/example/api:1.0")
+    /// assert_eq(c.image.as_str(), "ghcr.io/example/api:1.0")
+    /// ```
+    fn new(name: str, image: str): Container {
+        Container {
+            name: name.to_string(),
+            image: image.to_string(),
+            command: List<String>.new(),
+            args: List<String>.new(),
+            ports: List<ContainerPort>.new(),
+            env: List<EnvVar>.new(),
+            resources: Option.None,
+        }
+    }
+
+    /// Appends a command element.
+    ///
+    /// ```
+    /// use k8s
+    /// let c = k8s.Container.new("api", "img:1").with_command("/bin/api")
+    /// assert_eq(c.command.len(), 1)
+    /// ```
+    fn with_command(self, item: str): Container {
+        let mut next = self
+        next.command.push(item.to_string())
+        next
+    }
+
+    /// Appends an argument element.
+    ///
+    /// ```
+    /// use k8s
+    /// let c = k8s.Container.new("api", "img:1").with_arg("--port=8080")
+    /// assert_eq(c.args.len(), 1)
+    /// ```
+    fn with_arg(self, arg: str): Container {
+        let mut next = self
+        next.args.push(arg.to_string())
+        next
+    }
+
+    /// Appends an exposed `ContainerPort`.
+    ///
+    /// ```
+    /// use k8s
+    /// let c = k8s.Container.new("api", "img:1").with_port(k8s.ContainerPort.new(8080))
+    /// assert_eq(c.ports.len(), 1)
+    /// ```
+    fn with_port(self, port: ContainerPort): Container {
+        let mut next = self
+        next.ports.push(port)
+        next
+    }
+
+    /// Appends a literal `EnvVar`.
+    ///
+    /// ```
+    /// use k8s
+    /// let c = k8s.Container.new("api", "img:1").with_env("MODE", "prod")
+    /// assert_eq(c.env.len(), 1)
+    /// ```
+    fn with_env(self, name: str, value: str): Container {
+        let mut next = self
+        next.env.push(EnvVar.new(name, value))
+        next
+    }
+
+    /// Attaches compute `ResourceRequirements`.
+    ///
+    /// ```
+    /// use k8s
+    /// let c = k8s.Container.new("api", "img:1").with_resources(k8s.ResourceRequirements.new().with_limit("cpu", "1"))
+    /// assert(c.resources.is_some())
+    /// ```
+    fn with_resources(self, resources: ResourceRequirements): Container {
+        let mut next = self
+        next.resources = Option.Some(resources)
+        next
+    }
+}
+
+Container : Serialize {
+    fn serialize<__S: Serializer>(&self, s: &mut __S): Result<(), DeError> {
+        let mut count: usize = 2
+        if !self.command.is_empty() {
+            count = count + 1
+        }
+        if !self.args.is_empty() {
+            count = count + 1
+        }
+        if !self.ports.is_empty() {
+            count = count + 1
+        }
+        if !self.env.is_empty() {
+            count = count + 1
+        }
+        if self.resources.is_some() {
+            count = count + 1
+        }
+        s.begin_struct("Container", count)?
+        s.struct_field("name")?
+        serialize_str(s, self.name.as_str())?
+        s.struct_field("image")?
+        serialize_str(s, self.image.as_str())?
+        if !self.command.is_empty() {
+            s.struct_field("command")?
+            serialize_string_list(s, &self.command)?
+        }
+        if !self.args.is_empty() {
+            s.struct_field("args")?
+            serialize_string_list(s, &self.args)?
+        }
+        if !self.ports.is_empty() {
+            s.struct_field("ports")?
+            s.begin_seq(self.ports.len())?
+            for p in self.ports.iter() {
+                p.serialize(s)?
+            }
+            s.end_seq()?
+        }
+        if !self.env.is_empty() {
+            s.struct_field("env")?
+            s.begin_seq(self.env.len())?
+            for e in self.env.iter() {
+                e.serialize(s)?
+            }
+            s.end_seq()?
+        }
+        if let Option.Some(res) = self.resources {
+            s.struct_field("resources")?
+            res.serialize(s)?
+        }
+        s.end_struct()
+    }
+}
+
+/// Pod specification inside a `PodTemplateSpec`.
+///
+/// ```
+/// use k8s
+/// let spec = k8s.PodSpec.new().with_container(k8s.Container.new("app", "img:1"))
+/// assert_eq(spec.containers.len(), 1)
+/// ```
+struct PodSpec : Clone, Eq, Debug {
+    containers: List<Container>,
+    restart_policy: Option<String>,
+    service_account_name: Option<String>,
+}
+
+PodSpec {
+    /// Creates an empty `PodSpec`.
+    ///
+    /// ```
+    /// use k8s
+    /// assert(k8s.PodSpec.new().containers.is_empty())
+    /// ```
+    fn new(): PodSpec {
+        PodSpec {
+            containers: List<Container>.new(),
+            restart_policy: Option.None,
+            service_account_name: Option.None,
+        }
+    }
+
+    /// Appends a `Container` to `spec.containers`.
+    ///
+    /// ```
+    /// use k8s
+    /// let spec = k8s.PodSpec.new().with_container(k8s.Container.new("app", "img:1"))
+    /// assert_eq(spec.containers.len(), 1)
+    /// ```
+    fn with_container(self, container: Container): PodSpec {
+        let mut next = self
+        next.containers.push(container)
+        next
+    }
+
+    /// Sets `restartPolicy` (`Always`, `OnFailure`, `Never`).
+    ///
+    /// ```
+    /// use k8s
+    /// let spec = k8s.PodSpec.new().with_restart_policy("Always")
+    /// assert_eq(spec.restart_policy, Option.Some(String.from("Always")))
+    /// ```
+    fn with_restart_policy(self, policy: str): PodSpec {
+        let mut next = self
+        next.restart_policy = Option.Some(policy.to_string())
+        next
+    }
+
+    /// Sets `serviceAccountName`.
+    ///
+    /// ```
+    /// use k8s
+    /// let spec = k8s.PodSpec.new().with_service_account("api-sa")
+    /// assert_eq(spec.service_account_name, Option.Some(String.from("api-sa")))
+    /// ```
+    fn with_service_account(self, service_account: str): PodSpec {
+        let mut next = self
+        next.service_account_name = Option.Some(service_account.to_string())
+        next
+    }
+}
+
+PodSpec : Serialize {
+    fn serialize<__S: Serializer>(&self, s: &mut __S): Result<(), DeError> {
+        let mut count: usize = 1
+        if self.restart_policy.is_some() {
+            count = count + 1
+        }
+        if self.service_account_name.is_some() {
+            count = count + 1
+        }
+        s.begin_struct("PodSpec", count)?
+        s.struct_field("containers")?
+        s.begin_seq(self.containers.len())?
+        for c in self.containers.iter() {
+            c.serialize(s)?
+        }
+        s.end_seq()?
+        if let Option.Some(rp) = self.restart_policy {
+            s.struct_field("restartPolicy")?
+            serialize_str(s, rp.as_str())?
+        }
+        if let Option.Some(sa) = self.service_account_name {
+            s.struct_field("serviceAccountName")?
+            serialize_str(s, sa.as_str())?
+        }
+        s.end_struct()
+    }
+}
+
+/// Pod template (`metadata` + `spec`) used inside a `DeploymentSpec`.
+///
+/// ```
+/// use k8s
+/// let tpl = k8s.PodTemplateSpec.new(
+///     k8s.ObjectMeta.empty().with_label("app", "web"),
+///     k8s.PodSpec.new().with_container(k8s.Container.new("web", "nginx:1.27")),
+/// )
+/// assert_eq(tpl.spec.containers.len(), 1)
+/// ```
+struct PodTemplateSpec : Clone, Eq, Debug {
+    metadata: ObjectMeta,
+    spec: PodSpec,
+}
+
+PodTemplateSpec {
+    /// Creates a `PodTemplateSpec` from template `metadata` and `spec`.
+    ///
+    /// ```
+    /// use k8s
+    /// let tpl = k8s.PodTemplateSpec.new(k8s.ObjectMeta.empty(), k8s.PodSpec.new())
+    /// assert(tpl.spec.containers.is_empty())
+    /// ```
+    fn new(metadata: ObjectMeta, spec: PodSpec): PodTemplateSpec {
+        PodTemplateSpec { metadata, spec }
+    }
+}
+
+PodTemplateSpec : Serialize {
+    fn serialize<__S: Serializer>(&self, s: &mut __S): Result<(), DeError> {
+        s.begin_struct("PodTemplateSpec", 2)?
+        s.struct_field("metadata")?
+        self.metadata.serialize(s)?
+        s.struct_field("spec")?
+        self.spec.serialize(s)?
+        s.end_struct()
+    }
+}
+
+/// Label selector (`matchLabels`) for a `DeploymentSpec`.
+///
+/// ```
+/// use k8s
+/// let sel = k8s.LabelSelector.new().with_match_label("app", "web")
+/// assert_eq(sel.match_labels.len(), 1)
+/// ```
+struct LabelSelector : Clone, Eq, Debug {
+    match_labels: Map<String, String>,
+}
+
+LabelSelector {
+    /// Creates an empty `LabelSelector`.
+    ///
+    /// ```
+    /// use k8s
+    /// assert(k8s.LabelSelector.new().match_labels.is_empty())
+    /// ```
+    fn new(): LabelSelector {
+        LabelSelector { match_labels: Map<String, String>.new() }
+    }
+
+    /// Adds one key-value pair to `matchLabels`.
+    ///
+    /// ```
+    /// use k8s
+    /// let sel = k8s.LabelSelector.new().with_match_label("app", "api")
+    /// assert_eq(sel.match_labels.len(), 1)
+    /// ```
+    fn with_match_label(self, key: str, value: str): LabelSelector {
+        let mut next = self
+        next.match_labels.insert(key.to_string(), value.to_string())
+        next
+    }
+}
+
+LabelSelector : Serialize {
+    fn serialize<__S: Serializer>(&self, s: &mut __S): Result<(), DeError> {
+        s.begin_struct("LabelSelector", 1)?
+        s.struct_field("matchLabels")?
+        serialize_sorted_map(s, &self.match_labels)?
+        s.end_struct()
+    }
+}
+
+/// Specification of an `apps/v1` `Deployment`.
+///
+/// ```
+/// use k8s
+/// let spec = k8s.DeploymentSpec.new(
+///     k8s.LabelSelector.new().with_match_label("app", "web"),
+///     k8s.PodTemplateSpec.new(k8s.ObjectMeta.empty().with_label("app", "web"), k8s.PodSpec.new()),
+/// ).with_replicas(3)
+/// assert_eq(spec.replicas, Option.Some(3))
+/// ```
+struct DeploymentSpec : Clone, Eq, Debug {
+    replicas: Option<i32>,
+    selector: LabelSelector,
+    template: PodTemplateSpec,
+}
+
+DeploymentSpec {
+    /// Creates a `DeploymentSpec` with `selector` and `template`.
+    ///
+    /// ```
+    /// use k8s
+    /// let spec = k8s.DeploymentSpec.new(
+    ///     k8s.LabelSelector.new(),
+    ///     k8s.PodTemplateSpec.new(k8s.ObjectMeta.empty(), k8s.PodSpec.new()),
+    /// )
+    /// assert(spec.replicas.is_none())
+    /// ```
+    fn new(selector: LabelSelector, template: PodTemplateSpec): DeploymentSpec {
+        DeploymentSpec { replicas: Option.None, selector, template }
+    }
+
+    /// Sets the desired replica count.
+    ///
+    /// ```
+    /// use k8s
+    /// let spec = k8s.DeploymentSpec.new(
+    ///     k8s.LabelSelector.new(),
+    ///     k8s.PodTemplateSpec.new(k8s.ObjectMeta.empty(), k8s.PodSpec.new()),
+    /// ).with_replicas(2)
+    /// assert_eq(spec.replicas, Option.Some(2))
+    /// ```
+    fn with_replicas(self, replicas: i32): DeploymentSpec {
+        let mut next = self
+        next.replicas = Option.Some(replicas)
+        next
+    }
+}
+
+DeploymentSpec : Serialize {
+    fn serialize<__S: Serializer>(&self, s: &mut __S): Result<(), DeError> {
+        let count: usize = if self.replicas.is_some() { 3 } else { 2 }
+        s.begin_struct("DeploymentSpec", count)?
+        if let Option.Some(r) = self.replicas {
+            s.struct_field("replicas")?
+            serialize_i32(s, r)?
+        }
+        s.struct_field("selector")?
+        self.selector.serialize(s)?
+        s.struct_field("template")?
+        self.template.serialize(s)?
+        s.end_struct()
+    }
+}
+
+/// Typed Kubernetes `apps/v1` `Deployment` manifest.
+///
+/// ```
+/// use k8s
+/// let tpl = k8s.PodTemplateSpec.new(
+///     k8s.ObjectMeta.empty().with_label("app", "web"),
+///     k8s.PodSpec.new().with_container(k8s.Container.new("web", "nginx:1.27")),
+/// )
+/// let dep = k8s.Deployment.new(
+///     "web",
+///     k8s.DeploymentSpec.new(k8s.LabelSelector.new().with_match_label("app", "web"), tpl).with_replicas(2),
+/// )
+/// assert(dep.validate().is_valid())
+/// ```
+struct Deployment : Clone, Eq, Debug {
+    api_version: String,
+    kind: String,
+    metadata: ObjectMeta,
+    spec: DeploymentSpec,
+}
+
+Deployment {
+    /// Creates an `apps/v1` `Deployment` named `name`.
+    ///
+    /// ```
+    /// use k8s
+    /// let dep = k8s.Deployment.new(
+    ///     "web",
+    ///     k8s.DeploymentSpec.new(
+    ///         k8s.LabelSelector.new(),
+    ///         k8s.PodTemplateSpec.new(k8s.ObjectMeta.empty(), k8s.PodSpec.new()),
+    ///     ),
+    /// )
+    /// assert_eq(dep.api_version.as_str(), "apps/v1")
+    /// assert_eq(dep.kind.as_str(), "Deployment")
+    /// ```
+    fn new(name: str, spec: DeploymentSpec): Deployment {
+        Deployment {
+            api_version: String.from("apps/v1"),
+            kind: String.from("Deployment"),
+            metadata: ObjectMeta.new(name),
+            spec,
+        }
+    }
+
+    /// Sets `metadata.namespace`.
+    ///
+    /// ```
+    /// use k8s
+    /// let dep = k8s.Deployment.new(
+    ///     "web",
+    ///     k8s.DeploymentSpec.new(
+    ///         k8s.LabelSelector.new(),
+    ///         k8s.PodTemplateSpec.new(k8s.ObjectMeta.empty(), k8s.PodSpec.new()),
+    ///     ),
+    /// ).with_namespace("prod")
+    /// assert_eq(dep.metadata.namespace, Option.Some(String.from("prod")))
+    /// ```
+    fn with_namespace(self, namespace: str): Deployment {
+        let mut next = self
+        next.metadata = next.metadata.with_namespace(namespace)
+        next
+    }
+
+    /// Adds a top-level metadata label.
+    ///
+    /// ```
+    /// use k8s
+    /// let dep = k8s.Deployment.new(
+    ///     "web",
+    ///     k8s.DeploymentSpec.new(
+    ///         k8s.LabelSelector.new(),
+    ///         k8s.PodTemplateSpec.new(k8s.ObjectMeta.empty(), k8s.PodSpec.new()),
+    ///     ),
+    /// ).with_label("app", "web")
+    /// assert_eq(dep.metadata.labels.len(), 1)
+    /// ```
+    fn with_label(self, key: str, value: str): Deployment {
+        let mut next = self
+        next.metadata = next.metadata.with_label(key, value)
+        next
+    }
+
+    /// Adds a top-level metadata annotation.
+    ///
+    /// ```
+    /// use k8s
+    /// let dep = k8s.Deployment.new(
+    ///     "web",
+    ///     k8s.DeploymentSpec.new(
+    ///         k8s.LabelSelector.new(),
+    ///         k8s.PodTemplateSpec.new(k8s.ObjectMeta.empty(), k8s.PodSpec.new()),
+    ///     ),
+    /// ).with_annotation("team", "core")
+    /// assert_eq(dep.metadata.annotations.len(), 1)
+    /// ```
+    fn with_annotation(self, key: str, value: str): Deployment {
+        let mut next = self
+        next.metadata = next.metadata.with_annotation(key, value)
+        next
+    }
+
+    /// Validates this `Deployment` against the pinned v1.31 schema and semantic rules.
+    ///
+    /// ```
+    /// use k8s
+    /// let tpl = k8s.PodTemplateSpec.new(
+    ///     k8s.ObjectMeta.empty().with_label("app", "web"),
+    ///     k8s.PodSpec.new().with_container(k8s.Container.new("web", "nginx:1.27")),
+    /// )
+    /// let dep = k8s.Deployment.new(
+    ///     "web",
+    ///     k8s.DeploymentSpec.new(k8s.LabelSelector.new().with_match_label("app", "web"), tpl),
+    /// )
+    /// assert(dep.validate().is_valid())
+    /// ```
+    fn validate(&self): ValidationReport {
+        match self.to_json() {
+            Result.Ok(text) => match validate_manifest_json(text.as_str()) {
+                Result.Ok(report) => report,
+                Result.Err(e) => {
+                    let mut rep = ValidationReport.empty()
+                    rep.push(ValidationIssue.new("", format("{e}").as_str()))
+                    rep
+                }
+            }
+            Result.Err(e) => {
+                let mut rep = ValidationReport.empty()
+                rep.push(ValidationIssue.new("", format("{e}").as_str()))
+                rep
+            }
+        }
+    }
+
+    /// Serializes this `Deployment` as deterministic pretty JSON.
+    ///
+    /// ```
+    /// use k8s
+    /// let dep = k8s.Deployment.new(
+    ///     "web",
+    ///     k8s.DeploymentSpec.new(
+    ///         k8s.LabelSelector.new().with_match_label("app", "web"),
+    ///         k8s.PodTemplateSpec.new(k8s.ObjectMeta.empty().with_label("app", "web"), k8s.PodSpec.new()),
+    ///     ),
+    /// )
+    /// assert(dep.to_json().unwrap().contains("\"apiVersion\": \"apps/v1\""))
+    /// ```
+    fn to_json(&self): Result<String, K8sError> {
+        match json.to_string_pretty(self) {
+            Result.Ok(s) => Result.Ok(s),
+            Result.Err(e) => Result.Err(K8sError.Serialize(format("{e}"))),
+        }
+    }
+
+    /// Serializes this `Deployment` as deterministic block YAML.
+    ///
+    /// ```
+    /// use k8s
+    /// let dep = k8s.Deployment.new(
+    ///     "web",
+    ///     k8s.DeploymentSpec.new(
+    ///         k8s.LabelSelector.new().with_match_label("app", "web"),
+    ///         k8s.PodTemplateSpec.new(k8s.ObjectMeta.empty().with_label("app", "web"), k8s.PodSpec.new()),
+    ///     ),
+    /// )
+    /// assert(dep.to_yaml().unwrap().contains("apiVersion: apps/v1"))
+    /// ```
+    fn to_yaml(&self): Result<String, K8sError> {
+        match yaml.to_string(self) {
+            Result.Ok(s) => Result.Ok(s),
+            Result.Err(e) => Result.Err(K8sError.Serialize(format("{e}"))),
+        }
+    }
+}
+
+Deployment : Serialize {
+    fn serialize<__S: Serializer>(&self, s: &mut __S): Result<(), DeError> {
+        s.begin_struct("Deployment", 4)?
+        s.struct_field("apiVersion")?
+        serialize_str(s, self.api_version.as_str())?
+        s.struct_field("kind")?
+        serialize_str(s, self.kind.as_str())?
+        s.struct_field("metadata")?
+        self.metadata.serialize(s)?
+        s.struct_field("spec")?
+        self.spec.serialize(s)?
+        s.end_struct()
+    }
+}
+
+/// Kubernetes `v1` `Service` exposure type.
+///
+/// ```
+/// use k8s
+/// assert_eq(k8s.ServiceType.ClusterIP.as_str(), "ClusterIP")
+/// assert_eq(k8s.ServiceType.NodePort.as_str(), "NodePort")
+/// assert_eq(k8s.ServiceType.LoadBalancer.as_str(), "LoadBalancer")
+/// ```
+enum ServiceType : Copy, Clone, Eq, Debug {
+    ClusterIP,
+    NodePort,
+    LoadBalancer,
+}
+
+ServiceType {
+    /// Returns the canonical Kubernetes string value for this service type.
+    ///
+    /// ```
+    /// use k8s
+    /// assert_eq(k8s.ServiceType.LoadBalancer.as_str(), "LoadBalancer")
+    /// ```
+    fn as_str(self): str {
+        match self {
+            ServiceType.ClusterIP => "ClusterIP",
+            ServiceType.NodePort => "NodePort",
+            ServiceType.LoadBalancer => "LoadBalancer",
+        }
+    }
+}
+
+/// Port mapping entry inside a Kubernetes `ServiceSpec`.
+///
+/// ```
+/// use k8s
+/// let sp = k8s.ServicePort.new(80).with_target_port(8080).with_name("http")
+/// assert_eq(sp.port, 80)
+/// assert_eq(sp.target_port, Option.Some(8080))
+/// ```
+struct ServicePort : Clone, Eq, Debug {
+    name: Option<String>,
+    protocol: Option<String>,
+    port: i32,
+    target_port: Option<i32>,
+    node_port: Option<i32>,
+}
+
+ServicePort {
+    /// Creates a `ServicePort` listening on `port`.
+    ///
+    /// ```
+    /// use k8s
+    /// assert_eq(k8s.ServicePort.new(443).port, 443)
+    /// ```
+    fn new(port: i32): ServicePort {
+        ServicePort {
+            name: Option.None,
+            protocol: Option.None,
+            port,
+            target_port: Option.None,
+            node_port: Option.None,
+        }
+    }
+
+    /// Sets the symbolic port name.
+    ///
+    /// ```
+    /// use k8s
+    /// assert_eq(k8s.ServicePort.new(80).with_name("http").name, Option.Some(String.from("http")))
+    /// ```
+    fn with_name(self, name: str): ServicePort {
+        let mut next = self
+        next.name = Option.Some(name.to_string())
+        next
+    }
+
+    /// Sets the transport protocol (`TCP`, `UDP`, or `SCTP`).
+    ///
+    /// ```
+    /// use k8s
+    /// assert_eq(k8s.ServicePort.new(80).with_protocol("TCP").protocol, Option.Some(String.from("TCP")))
+    /// ```
+    fn with_protocol(self, protocol: str): ServicePort {
+        let mut next = self
+        next.protocol = Option.Some(protocol.to_string())
+        next
+    }
+
+    /// Sets the container `targetPort`.
+    ///
+    /// ```
+    /// use k8s
+    /// assert_eq(k8s.ServicePort.new(80).with_target_port(8080).target_port, Option.Some(8080))
+    /// ```
+    fn with_target_port(self, target_port: i32): ServicePort {
+        let mut next = self
+        next.target_port = Option.Some(target_port)
+        next
+    }
+
+    /// Sets the `nodePort` (valid range 30000..=32767 for `NodePort` / `LoadBalancer`).
+    ///
+    /// ```
+    /// use k8s
+    /// assert_eq(k8s.ServicePort.new(80).with_node_port(30080).node_port, Option.Some(30080))
+    /// ```
+    fn with_node_port(self, node_port: i32): ServicePort {
+        let mut next = self
+        next.node_port = Option.Some(node_port)
+        next
+    }
+}
+
+ServicePort : Serialize {
+    fn serialize<__S: Serializer>(&self, s: &mut __S): Result<(), DeError> {
+        let mut count: usize = 1
+        if self.name.is_some() {
+            count = count + 1
+        }
+        if self.protocol.is_some() {
+            count = count + 1
+        }
+        if self.target_port.is_some() {
+            count = count + 1
+        }
+        if self.node_port.is_some() {
+            count = count + 1
+        }
+        s.begin_struct("ServicePort", count)?
+        if let Option.Some(n) = self.name {
+            s.struct_field("name")?
+            serialize_str(s, n.as_str())?
+        }
+        if let Option.Some(p) = self.protocol {
+            s.struct_field("protocol")?
+            serialize_str(s, p.as_str())?
+        }
+        s.struct_field("port")?
+        serialize_i32(s, self.port)?
+        if let Option.Some(tp) = self.target_port {
+            s.struct_field("targetPort")?
+            serialize_i32(s, tp)?
+        }
+        if let Option.Some(np) = self.node_port {
+            s.struct_field("nodePort")?
+            serialize_i32(s, np)?
+        }
+        s.end_struct()
+    }
+}
+
+/// Specification of a Kubernetes `v1` `Service`.
+///
+/// ```
+/// use k8s
+/// let spec = k8s.ServiceSpec.new().with_selector("app", "web").with_port(k8s.ServicePort.new(80))
+/// assert_eq(spec.ports.len(), 1)
+/// ```
+struct ServiceSpec : Clone, Eq, Debug {
+    service_type: ServiceType,
+    selector: Map<String, String>,
+    ports: List<ServicePort>,
+}
+
+ServiceSpec {
+    /// Creates a `ClusterIP` `ServiceSpec` with no selectors or ports yet.
+    ///
+    /// ```
+    /// use k8s
+    /// assert_eq(k8s.ServiceSpec.new().service_type, k8s.ServiceType.ClusterIP)
+    /// ```
+    fn new(): ServiceSpec {
+        ServiceSpec {
+            service_type: ServiceType.ClusterIP,
+            selector: Map<String, String>.new(),
+            ports: List<ServicePort>.new(),
+        }
+    }
+
+    /// Sets `spec.type`.
+    ///
+    /// ```
+    /// use k8s
+    /// let spec = k8s.ServiceSpec.new().with_type(k8s.ServiceType.NodePort)
+    /// assert_eq(spec.service_type, k8s.ServiceType.NodePort)
+    /// ```
+    fn with_type(self, service_type: ServiceType): ServiceSpec {
+        let mut next = self
+        next.service_type = service_type
+        next
+    }
+
+    /// Inserts a pod selector key-value pair.
+    ///
+    /// ```
+    /// use k8s
+    /// let spec = k8s.ServiceSpec.new().with_selector("app", "api")
+    /// assert_eq(spec.selector.len(), 1)
+    /// ```
+    fn with_selector(self, key: str, value: str): ServiceSpec {
+        let mut next = self
+        next.selector.insert(key.to_string(), value.to_string())
+        next
+    }
+
+    /// Appends a `ServicePort`.
+    ///
+    /// ```
+    /// use k8s
+    /// let spec = k8s.ServiceSpec.new().with_port(k8s.ServicePort.new(8080))
+    /// assert_eq(spec.ports.len(), 1)
+    /// ```
+    fn with_port(self, port: ServicePort): ServiceSpec {
+        let mut next = self
+        next.ports.push(port)
+        next
+    }
+}
+
+ServiceSpec : Serialize {
+    fn serialize<__S: Serializer>(&self, s: &mut __S): Result<(), DeError> {
+        let count: usize = if !self.selector.is_empty() { 3 } else { 2 }
+        s.begin_struct("ServiceSpec", count)?
+        s.struct_field("type")?
+        serialize_str(s, self.service_type.as_str())?
+        if !self.selector.is_empty() {
+            s.struct_field("selector")?
+            serialize_sorted_map(s, &self.selector)?
+        }
+        s.struct_field("ports")?
+        s.begin_seq(self.ports.len())?
+        for p in self.ports.iter() {
+            p.serialize(s)?
+        }
+        s.end_seq()?
+        s.end_struct()
+    }
+}
+
+/// Typed Kubernetes `v1` `Service` manifest.
+///
+/// ```
+/// use k8s
+/// let svc = k8s.Service.new(
+///     "web",
+///     k8s.ServiceSpec.new().with_selector("app", "web").with_port(k8s.ServicePort.new(80).with_target_port(8080)),
+/// )
+/// assert(svc.validate().is_valid())
+/// ```
+struct Service : Clone, Eq, Debug {
+    api_version: String,
+    kind: String,
+    metadata: ObjectMeta,
+    spec: ServiceSpec,
+}
+
+Service {
+    /// Creates a `v1` `Service` named `name`.
+    ///
+    /// ```
+    /// use k8s
+    /// let svc = k8s.Service.new("web", k8s.ServiceSpec.new().with_port(k8s.ServicePort.new(80)))
+    /// assert_eq(svc.kind.as_str(), "Service")
+    /// ```
+    fn new(name: str, spec: ServiceSpec): Service {
+        Service {
+            api_version: String.from("v1"),
+            kind: String.from("Service"),
+            metadata: ObjectMeta.new(name),
+            spec,
+        }
+    }
+
+    /// Sets `metadata.namespace`.
+    ///
+    /// ```
+    /// use k8s
+    /// let svc = k8s.Service.new("web", k8s.ServiceSpec.new()).with_namespace("prod")
+    /// assert_eq(svc.metadata.namespace, Option.Some(String.from("prod")))
+    /// ```
+    fn with_namespace(self, namespace: str): Service {
+        let mut next = self
+        next.metadata = next.metadata.with_namespace(namespace)
+        next
+    }
+
+    /// Adds a metadata label.
+    ///
+    /// ```
+    /// use k8s
+    /// let svc = k8s.Service.new("web", k8s.ServiceSpec.new()).with_label("app", "web")
+    /// assert_eq(svc.metadata.labels.len(), 1)
+    /// ```
+    fn with_label(self, key: str, value: str): Service {
+        let mut next = self
+        next.metadata = next.metadata.with_label(key, value)
+        next
+    }
+
+    /// Adds a metadata annotation.
+    ///
+    /// ```
+    /// use k8s
+    /// let svc = k8s.Service.new("web", k8s.ServiceSpec.new()).with_annotation("team", "net")
+    /// assert_eq(svc.metadata.annotations.len(), 1)
+    /// ```
+    fn with_annotation(self, key: str, value: str): Service {
+        let mut next = self
+        next.metadata = next.metadata.with_annotation(key, value)
+        next
+    }
+
+    /// Validates this `Service` against the pinned v1.31 schema and semantic rules.
+    ///
+    /// ```
+    /// use k8s
+    /// let svc = k8s.Service.new("web", k8s.ServiceSpec.new().with_port(k8s.ServicePort.new(80)))
+    /// assert(svc.validate().is_valid())
+    /// ```
+    fn validate(&self): ValidationReport {
+        match self.to_json() {
+            Result.Ok(text) => match validate_manifest_json(text.as_str()) {
+                Result.Ok(report) => report,
+                Result.Err(e) => {
+                    let mut rep = ValidationReport.empty()
+                    rep.push(ValidationIssue.new("", format("{e}").as_str()))
+                    rep
+                }
+            }
+            Result.Err(e) => {
+                let mut rep = ValidationReport.empty()
+                rep.push(ValidationIssue.new("", format("{e}").as_str()))
+                rep
+            }
+        }
+    }
+
+    /// Serializes this `Service` as deterministic pretty JSON.
+    ///
+    /// ```
+    /// use k8s
+    /// let svc = k8s.Service.new("web", k8s.ServiceSpec.new().with_port(k8s.ServicePort.new(80)))
+    /// assert(svc.to_json().unwrap().contains("\"kind\": \"Service\""))
+    /// ```
+    fn to_json(&self): Result<String, K8sError> {
+        match json.to_string_pretty(self) {
+            Result.Ok(s) => Result.Ok(s),
+            Result.Err(e) => Result.Err(K8sError.Serialize(format("{e}"))),
+        }
+    }
+
+    /// Serializes this `Service` as deterministic block YAML.
+    ///
+    /// ```
+    /// use k8s
+    /// let svc = k8s.Service.new("web", k8s.ServiceSpec.new().with_port(k8s.ServicePort.new(80)))
+    /// assert(svc.to_yaml().unwrap().contains("kind: Service"))
+    /// ```
+    fn to_yaml(&self): Result<String, K8sError> {
+        match yaml.to_string(self) {
+            Result.Ok(s) => Result.Ok(s),
+            Result.Err(e) => Result.Err(K8sError.Serialize(format("{e}"))),
+        }
+    }
+}
+
+Service : Serialize {
+    fn serialize<__S: Serializer>(&self, s: &mut __S): Result<(), DeError> {
+        s.begin_struct("Service", 4)?
+        s.struct_field("apiVersion")?
+        serialize_str(s, self.api_version.as_str())?
+        s.struct_field("kind")?
+        serialize_str(s, self.kind.as_str())?
+        s.struct_field("metadata")?
+        self.metadata.serialize(s)?
+        s.struct_field("spec")?
+        self.spec.serialize(s)?
+        s.end_struct()
+    }
+}
+
+/// Typed Kubernetes `v1` `ConfigMap` manifest.
+///
+/// ```
+/// use k8s
+/// let cm = k8s.ConfigMap.new("app-config").with_entry("LOG_LEVEL", "info").with_immutable(true)
+/// assert(cm.validate().is_valid())
+/// ```
+struct ConfigMap : Clone, Eq, Debug {
+    api_version: String,
+    kind: String,
+    metadata: ObjectMeta,
+    data: Map<String, String>,
+    immutable: Option<bool>,
+}
+
+ConfigMap {
+    /// Creates a `v1` `ConfigMap` named `name`.
+    ///
+    /// ```
+    /// use k8s
+    /// let cm = k8s.ConfigMap.new("settings")
+    /// assert_eq(cm.kind.as_str(), "ConfigMap")
+    /// ```
+    fn new(name: str): ConfigMap {
+        ConfigMap {
+            api_version: String.from("v1"),
+            kind: String.from("ConfigMap"),
+            metadata: ObjectMeta.new(name),
+            data: Map<String, String>.new(),
+            immutable: Option.None,
+        }
+    }
+
+    /// Sets `metadata.namespace`.
+    ///
+    /// ```
+    /// use k8s
+    /// let cm = k8s.ConfigMap.new("settings").with_namespace("prod")
+    /// assert_eq(cm.metadata.namespace, Option.Some(String.from("prod")))
+    /// ```
+    fn with_namespace(self, namespace: str): ConfigMap {
+        let mut next = self
+        next.metadata = next.metadata.with_namespace(namespace)
+        next
+    }
+
+    /// Adds a metadata label.
+    ///
+    /// ```
+    /// use k8s
+    /// let cm = k8s.ConfigMap.new("settings").with_label("app", "web")
+    /// assert_eq(cm.metadata.labels.len(), 1)
+    /// ```
+    fn with_label(self, key: str, value: str): ConfigMap {
+        let mut next = self
+        next.metadata = next.metadata.with_label(key, value)
+        next
+    }
+
+    /// Adds a metadata annotation.
+    ///
+    /// ```
+    /// use k8s
+    /// let cm = k8s.ConfigMap.new("settings").with_annotation("owner", "ops")
+    /// assert_eq(cm.metadata.annotations.len(), 1)
+    /// ```
+    fn with_annotation(self, key: str, value: str): ConfigMap {
+        let mut next = self
+        next.metadata = next.metadata.with_annotation(key, value)
+        next
+    }
+
+    /// Inserts a key-value entry into `data`.
+    ///
+    /// ```
+    /// use k8s
+    /// let cm = k8s.ConfigMap.new("settings").with_entry("app.toml", "debug = false")
+    /// assert_eq(cm.data.len(), 1)
+    /// ```
+    fn with_entry(self, key: str, value: str): ConfigMap {
+        let mut next = self
+        next.data.insert(key.to_string(), value.to_string())
+        next
+    }
+
+    /// Sets the `immutable` flag.
+    ///
+    /// ```
+    /// use k8s
+    /// let cm = k8s.ConfigMap.new("settings").with_immutable(true)
+    /// assert_eq(cm.immutable, Option.Some(true))
+    /// ```
+    fn with_immutable(self, immutable: bool): ConfigMap {
+        let mut next = self
+        next.immutable = Option.Some(immutable)
+        next
+    }
+
+    /// Validates this `ConfigMap` against the pinned v1.31 schema and semantic rules.
+    ///
+    /// ```
+    /// use k8s
+    /// let cm = k8s.ConfigMap.new("settings").with_entry("k", "v")
+    /// assert(cm.validate().is_valid())
+    /// ```
+    fn validate(&self): ValidationReport {
+        match self.to_json() {
+            Result.Ok(text) => match validate_manifest_json(text.as_str()) {
+                Result.Ok(report) => report,
+                Result.Err(e) => {
+                    let mut rep = ValidationReport.empty()
+                    rep.push(ValidationIssue.new("", format("{e}").as_str()))
+                    rep
+                }
+            }
+            Result.Err(e) => {
+                let mut rep = ValidationReport.empty()
+                rep.push(ValidationIssue.new("", format("{e}").as_str()))
+                rep
+            }
+        }
+    }
+
+    /// Serializes this `ConfigMap` as deterministic pretty JSON.
+    ///
+    /// ```
+    /// use k8s
+    /// let cm = k8s.ConfigMap.new("settings").with_entry("a", "1")
+    /// assert(cm.to_json().unwrap().contains("\"kind\": \"ConfigMap\""))
+    /// ```
+    fn to_json(&self): Result<String, K8sError> {
+        match json.to_string_pretty(self) {
+            Result.Ok(s) => Result.Ok(s),
+            Result.Err(e) => Result.Err(K8sError.Serialize(format("{e}"))),
+        }
+    }
+
+    /// Serializes this `ConfigMap` as deterministic block YAML.
+    ///
+    /// ```
+    /// use k8s
+    /// let cm = k8s.ConfigMap.new("settings").with_entry("a", "1")
+    /// assert(cm.to_yaml().unwrap().contains("kind: ConfigMap"))
+    /// ```
+    fn to_yaml(&self): Result<String, K8sError> {
+        match yaml.to_string(self) {
+            Result.Ok(s) => Result.Ok(s),
+            Result.Err(e) => Result.Err(K8sError.Serialize(format("{e}"))),
+        }
+    }
+}
+
+ConfigMap : Serialize {
+    fn serialize<__S: Serializer>(&self, s: &mut __S): Result<(), DeError> {
+        let mut count: usize = 3
+        if !self.data.is_empty() {
+            count = count + 1
+        }
+        if self.immutable.is_some() {
+            count = count + 1
+        }
+        s.begin_struct("ConfigMap", count)?
+        s.struct_field("apiVersion")?
+        serialize_str(s, self.api_version.as_str())?
+        s.struct_field("kind")?
+        serialize_str(s, self.kind.as_str())?
+        s.struct_field("metadata")?
+        self.metadata.serialize(s)?
+        if !self.data.is_empty() {
+            s.struct_field("data")?
+            serialize_sorted_map(s, &self.data)?
+        }
+        if let Option.Some(imm) = self.immutable {
+            s.struct_field("immutable")?
+            serialize_bool(s, imm)?
+        }
+        s.end_struct()
+    }
+}
+
+/// Any supported Kubernetes resource manifest in a `ManifestBundle`.
+///
+/// ```
+/// use k8s
+/// let m = k8s.Manifest.ConfigMap(k8s.ConfigMap.new("cfg"))
+/// assert(m.to_yaml().unwrap().contains("kind: ConfigMap"))
+/// ```
+enum Manifest : Clone, Eq, Debug {
+    Deployment(Deployment),
+    Service(Service),
+    ConfigMap(ConfigMap),
+}
+
+Manifest {
+    /// Serializes this manifest to deterministic pretty JSON.
+    ///
+    /// ```
+    /// use k8s
+    /// let m = k8s.Manifest.ConfigMap(k8s.ConfigMap.new("cfg"))
+    /// assert(m.to_json().unwrap().contains("\"ConfigMap\""))
+    /// ```
+    fn to_json(&self): Result<String, K8sError> {
+        match *self {
+            Manifest.Deployment(d) => d.to_json(),
+            Manifest.Service(s) => s.to_json(),
+            Manifest.ConfigMap(c) => c.to_json(),
+        }
+    }
+
+    /// Serializes this manifest to deterministic block YAML.
+    ///
+    /// ```
+    /// use k8s
+    /// let m = k8s.Manifest.ConfigMap(k8s.ConfigMap.new("cfg"))
+    /// assert(m.to_yaml().unwrap().contains("kind: ConfigMap"))
+    /// ```
+    fn to_yaml(&self): Result<String, K8sError> {
+        match *self {
+            Manifest.Deployment(d) => d.to_yaml(),
+            Manifest.Service(s) => s.to_yaml(),
+            Manifest.ConfigMap(c) => c.to_yaml(),
+        }
+    }
+
+    /// Validates this manifest against the pinned v1.31 schema and semantic rules.
+    ///
+    /// ```
+    /// use k8s
+    /// let m = k8s.Manifest.ConfigMap(k8s.ConfigMap.new("cfg"))
+    /// assert(m.validate().is_valid())
+    /// ```
+    fn validate(&self): ValidationReport {
+        match *self {
+            Manifest.Deployment(d) => d.validate(),
+            Manifest.Service(s) => s.validate(),
+            Manifest.ConfigMap(c) => c.validate(),
+        }
+    }
+}
+
+Manifest : Serialize {
+    fn serialize<__S: Serializer>(&self, s: &mut __S): Result<(), DeError> {
+        match *self {
+            Manifest.Deployment(d) => d.serialize(s),
+            Manifest.Service(svc) => svc.serialize(s),
+            Manifest.ConfigMap(cm) => cm.serialize(s),
+        }
+    }
+}
+
+/// Ordered collection of manifests emitted as deterministic multi-document YAML (`---` separated)
+/// or as a deterministic JSON array.
+///
+/// ```
+/// use k8s
+/// let mut bundle = k8s.ManifestBundle.new()
+/// bundle.add_config_map(k8s.ConfigMap.new("a"))
+/// bundle.add_config_map(k8s.ConfigMap.new("b"))
+/// assert(bundle.to_yaml().unwrap().contains("---\n"))
+/// assert(bundle.validate().is_valid())
+/// ```
+struct ManifestBundle : Clone, Eq, Debug {
+    manifests: List<Manifest>,
+}
+
+ManifestBundle {
+    /// Creates an empty `ManifestBundle`.
+    ///
+    /// ```
+    /// use k8s
+    /// assert(k8s.ManifestBundle.new().manifests.is_empty())
+    /// ```
+    fn new(): ManifestBundle {
+        ManifestBundle { manifests: List<Manifest>.new() }
+    }
+
+    /// Appends any `Manifest` to the bundle.
+    ///
+    /// ```
+    /// use k8s
+    /// let mut b = k8s.ManifestBundle.new()
+    /// b.add(k8s.Manifest.ConfigMap(k8s.ConfigMap.new("cfg")))
+    /// assert_eq(b.manifests.len(), 1)
+    /// ```
+    fn add(&mut self, manifest: Manifest) {
+        self.manifests.push(manifest)
+    }
+
+    /// Appends a `Deployment` to the bundle.
+    ///
+    /// ```
+    /// use k8s
+    /// let mut b = k8s.ManifestBundle.new()
+    /// b.add_deployment(k8s.Deployment.new(
+    ///     "web",
+    ///     k8s.DeploymentSpec.new(
+    ///         k8s.LabelSelector.new(),
+    ///         k8s.PodTemplateSpec.new(k8s.ObjectMeta.empty(), k8s.PodSpec.new()),
+    ///     ),
+    /// ))
+    /// assert_eq(b.manifests.len(), 1)
+    /// ```
+    fn add_deployment(&mut self, deployment: Deployment) {
+        self.manifests.push(Manifest.Deployment(deployment))
+    }
+
+    /// Appends a `Service` to the bundle.
+    ///
+    /// ```
+    /// use k8s
+    /// let mut b = k8s.ManifestBundle.new()
+    /// b.add_service(k8s.Service.new("web", k8s.ServiceSpec.new()))
+    /// assert_eq(b.manifests.len(), 1)
+    /// ```
+    fn add_service(&mut self, service: Service) {
+        self.manifests.push(Manifest.Service(service))
+    }
+
+    /// Appends a `ConfigMap` to the bundle.
+    ///
+    /// ```
+    /// use k8s
+    /// let mut b = k8s.ManifestBundle.new()
+    /// b.add_config_map(k8s.ConfigMap.new("cfg"))
+    /// assert_eq(b.manifests.len(), 1)
+    /// ```
+    fn add_config_map(&mut self, config_map: ConfigMap) {
+        self.manifests.push(Manifest.ConfigMap(config_map))
+    }
+
+    /// Validates every manifest in the bundle, prefixing each issue path with `manifests[i]`.
+    ///
+    /// ```
+    /// use k8s
+    /// let mut b = k8s.ManifestBundle.new()
+    /// b.add_config_map(k8s.ConfigMap.new("cfg"))
+    /// assert(b.validate().is_valid())
+    /// ```
+    fn validate(&self): ValidationReport {
+        let mut combined = ValidationReport.empty()
+        for i in 0..self.manifests.len() {
+            let sub = self.manifests[i].validate()
+            combined.extend_prefixed(format("manifests[{i}]").as_str(), &sub)
+        }
+        combined
+    }
+
+    /// Emits deterministic multi-document YAML separated by `---`.
+    ///
+    /// ```
+    /// use k8s
+    /// let mut b = k8s.ManifestBundle.new()
+    /// b.add_config_map(k8s.ConfigMap.new("cfg1"))
+    /// b.add_config_map(k8s.ConfigMap.new("cfg2"))
+    /// let text = b.to_yaml().unwrap()
+    /// assert(text.contains("---\n"))
+    /// ```
+    fn to_yaml(&self): Result<String, K8sError> {
+        let mut out = String.new()
+        for i in 0..self.manifests.len() {
+            if i > 0 {
+                out.push_str("---\n")
+            }
+            let doc = self.manifests[i].to_yaml()?
+            out.push_str(doc.as_str())
+            if !out.ends_with("\n") {
+                out.push('\n')
+            }
+        }
+        Result.Ok(out)
+    }
+
+    /// Emits deterministic pretty JSON as an array of manifests.
+    ///
+    /// ```
+    /// use k8s
+    /// let mut b = k8s.ManifestBundle.new()
+    /// b.add_config_map(k8s.ConfigMap.new("cfg"))
+    /// assert(b.to_json().unwrap().starts_with("["))
+    /// ```
+    fn to_json(&self): Result<String, K8sError> {
+        match json.to_string_pretty(&self.manifests) {
+            Result.Ok(s) => Result.Ok(s),
+            Result.Err(e) => Result.Err(K8sError.Serialize(format("{e}"))),
+        }
+    }
+}
+
+// ----- Local schema-driven validator (JSON and YAML) -----------------------------------------------------------
+
+/// Internal untyped tree shared by both the JSON and YAML manifest validators.
+priv enum RawNode : Clone {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Str(String),
+    Seq(List<RawNode>),
+    Map(List<(String, RawNode)>),
+}
+
+priv fn raw_get(node: &RawNode, key: str): Option<RawNode> {
+    match *node {
+        RawNode.Map(entries) => {
+            for i in 0..entries.len() {
+                if entries[i].0.as_str() == key {
+                    return Option.Some(entries[i].1.clone())
+                }
+            }
+            Option.None
+        }
+        _ => Option.None,
+    }
+}
+
+priv fn raw_as_str(node: &RawNode): Option<str> {
+    match *node {
+        RawNode.Str(s) => Option.Some(s.as_str()),
+        _ => Option.None,
+    }
+}
+
+priv fn raw_as_int(node: &RawNode): Option<i64> {
+    match *node {
+        RawNode.Int(n) => Option.Some(n),
+        _ => Option.None,
+    }
+}
+
+/// Converts a `json.Value` tree into `RawNode`.
+priv fn from_json_value(v: &json.Value): Result<RawNode, K8sError> {
+    match *v {
+        json.Value.Null => Result.Ok(RawNode.Null),
+        json.Value.Bool(b) => Result.Ok(RawNode.Bool(b)),
+        json.Value.Number(n) => match n.as_i64() {
+            Option.Some(i) => Result.Ok(RawNode.Int(i)),
+            Option.None => Result.Ok(RawNode.Str(n.text().to_string())),
+        }
+        json.Value.String(s) => Result.Ok(RawNode.Str(s.clone())),
+        json.Value.Array(items) => {
+            let mut out = List<RawNode>.new()
+            for item in items.iter() {
+                out.push(from_json_value(&item)?)
+            }
+            Result.Ok(RawNode.Seq(out))
+        }
+        json.Value.Object(entries) => {
+            let mut out = List<(String, RawNode)>.new()
+            for pair in entries.iter() {
+                let converted = from_json_value(&pair.1)?
+                out.push((pair.0.clone(), converted))
+            }
+            Result.Ok(RawNode.Map(out))
+        }
+    }
+}
+
+/// One parsed line of a YAML document for our local manifest YAML tree loader.
+priv struct YamlLine : Clone {
+    indent: usize,
+    text: String,
+    line_no: usize,
+}
+
+/// Strips trailing unquoted `# ...` comment from a YAML line.
+priv fn strip_yaml_comment(line: str): String {
+    let bytes = line.as_bytes()
+    let mut in_single = false
+    let mut in_double = false
+    let mut escaped = false
+    let mut end = bytes.len()
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if in_double {
+            if escaped {
+                escaped = false
+            } else if b == 92 {
+                escaped = true
+            } else if b == 34 {
+                in_double = false
+            }
+        } else if in_single {
+            if b == 39 {
+                in_single = false
+            }
+        } else if b == 34 {
+            in_double = true
+        } else if b == 39 {
+            in_single = true
+        } else if b == 35 && (i == 0 || bytes[i - 1] == 32 || bytes[i - 1] == 9) {
+            end = i
+            break
+        }
+    }
+    let slice = line[0..end]
+    slice.trim_end().to_string()
+}
+
+/// Unquotes a single-quoted or double-quoted YAML scalar, or parses plain bool/null/int/string scalars.
+priv fn parse_yaml_scalar(raw: str): Result<RawNode, K8sError> {
+    let t = raw.trim()
+    if t.len() == 0 || t == "null" || t == "~" || t == "Null" || t == "NULL" {
+        return Result.Ok(RawNode.Null)
+    }
+    if t == "[]" {
+        return Result.Ok(RawNode.Seq(List<RawNode>.new()))
+    }
+    if t == "{{}}" {
+        return Result.Ok(RawNode.Map(List<(String, RawNode)>.new()))
+    }
+    if t.starts_with("\"") && t.ends_with("\"") && t.len() >= 2 {
+        match json.from_str<String>(t) {
+            Result.Ok(s) => return Result.Ok(RawNode.Str(s)),
+            Result.Err(e) => return Result.Err(K8sError.Parse(format("invalid double-quoted YAML scalar: {e}"))),
+        }
+    }
+    if t.starts_with("'") && t.ends_with("'") && t.len() >= 2 {
+        let inner = t[1..t.len() - 1]
+        return Result.Ok(RawNode.Str(inner.replace("''", "'")))
+    }
+    if t == "true" || t == "True" || t == "TRUE" {
+        return Result.Ok(RawNode.Bool(true))
+    }
+    if t == "false" || t == "False" || t == "FALSE" {
+        return Result.Ok(RawNode.Bool(false))
+    }
+    match i64.parse(t) {
+        Result.Ok(n) => Result.Ok(RawNode.Int(n)),
+        Result.Err(_) => Result.Ok(RawNode.Str(t.to_string())),
+    }
+}
+
+/// Finds the `:` separator for a YAML mapping key on `text`, ignoring colons inside quotes.
+priv fn find_yaml_colon(text: str): Option<usize> {
+    let bytes = text.as_bytes()
+    let mut in_single = false
+    let mut in_double = false
+    let mut escaped = false
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if in_double {
+            if escaped {
+                escaped = false
+            } else if b == 92 {
+                escaped = true
+            } else if b == 34 {
+                in_double = false
+            }
+        } else if in_single {
+            if b == 39 {
+                in_single = false
+            }
+        } else if b == 34 {
+            in_double = true
+        } else if b == 39 {
+            in_single = true
+        } else if b == 58 {
+            if i + 1 == bytes.len() || bytes[i + 1] == 32 || bytes[i + 1] == 9 {
+                return Option.Some(i)
+            }
+        }
+    }
+    Option.None
+}
+
+/// Unquotes a YAML mapping key.
+priv fn parse_yaml_key(raw: str): Result<String, K8sError> {
+    let t = raw.trim()
+    if t.starts_with("\"") && t.ends_with("\"") && t.len() >= 2 {
+        match json.from_str<String>(t) {
+            Result.Ok(s) => return Result.Ok(s),
+            Result.Err(e) => return Result.Err(K8sError.Parse(format("invalid quoted YAML key: {e}"))),
+        }
+    }
+    if t.starts_with("'") && t.ends_with("'") && t.len() >= 2 {
+        let inner = t[1..t.len() - 1]
+        return Result.Ok(inner.replace("''", "'"))
+    }
+    Result.Ok(t.to_string())
+}
+
+/// Parses a block YAML node starting at `idx` with minimum indent `min_indent`.
+priv fn parse_yaml_block(lines: &List<YamlLine>, idx: &mut usize, min_indent: usize): Result<RawNode, K8sError> {
+    if *idx >= lines.len() {
+        return Result.Ok(RawNode.Null)
+    }
+    let first = &lines[*idx]
+    if first.indent < min_indent {
+        return Result.Ok(RawNode.Null)
+    }
+    let base_indent = first.indent
+    if first.text.as_str() == "-" || first.text.starts_with("- ") {
+        parse_yaml_seq(lines, idx, base_indent)
+    } else {
+        parse_yaml_map(lines, idx, base_indent)
+    }
+}
+
+priv fn parse_yaml_seq(lines: &List<YamlLine>, idx: &mut usize, base_indent: usize): Result<RawNode, K8sError> {
+    let mut items = List<RawNode>.new()
+    while *idx < lines.len() {
+        let line = &lines[*idx]
+        if line.indent < base_indent {
+            break
+        }
+        if line.indent > base_indent {
+            return Result.Err(K8sError.Parse(format("line {}: unexpected indentation in YAML sequence", line.line_no)))
+        }
+        let rest_opt = if line.text.as_str() == "-" { Option.Some("") } else { line.text.strip_prefix("- ") }
+        let rest = match rest_opt {
+            Option.Some(r) => r.trim(),
+            Option.None => break,
+        }
+        let item_line_no = line.line_no
+        *idx = *idx + 1
+        if rest.len() == 0 {
+            let child = parse_yaml_block(lines, idx, base_indent + 1)?
+            items.push(child)
+        } else if let Option.Some(colon) = find_yaml_colon(rest) {
+            // Compact mapping item: `- key: value` followed by optional indented sibling keys.
+            let key = parse_yaml_key(rest[0..colon])?
+            let after = rest[colon + 1..rest.len()].trim()
+            let val = if after.len() == 0 {
+                if *idx < lines.len() && lines[*idx].indent > base_indent + 2 {
+                    parse_yaml_block(lines, idx, base_indent + 3)?
+                } else if *idx < lines.len()
+                    && lines[*idx].indent == base_indent + 2
+                    && (lines[*idx].text.starts_with("- ") || lines[*idx].text.as_str() == "-") {
+                    parse_yaml_block(lines, idx, base_indent + 2)?
+                } else {
+                    RawNode.Null
+                }
+            } else {
+                parse_yaml_scalar(after)?
+            }
+            let mut entries = List<(String, RawNode)>.new()
+            entries.push((key, val))
+            let nested_indent = base_indent + 2
+            while *idx < lines.len() && lines[*idx].indent == nested_indent {
+                let sub = &lines[*idx]
+                if sub.text.starts_with("- ") || sub.text.as_str() == "-" {
+                    break
+                }
+                let (k2, v2) = parse_yaml_map_entry(lines, idx, nested_indent)?
+                entries.push((k2, v2))
+            }
+            if *idx < lines.len() && lines[*idx].indent > nested_indent {
+                return Result.Err(
+                    K8sError.Parse(
+                        format(
+                            "line {}: unexpected indentation after sequence item at line {item_line_no}",
+                            lines[*idx].line_no,
+                        ),
+                    ),
+                )
+            }
+            items.push(RawNode.Map(entries))
+        } else {
+            items.push(parse_yaml_scalar(rest)?)
+        }
+    }
+    Result.Ok(RawNode.Seq(items))
+}
+
+priv fn parse_yaml_map_entry(lines: &List<YamlLine>, idx: &mut usize, base_indent: usize): Result<
+    (String, RawNode),
+    K8sError,
+> {
+    let line = &lines[*idx]
+    let colon = match find_yaml_colon(line.text.as_str()) {
+        Option.Some(pos) => pos,
+        Option.None => return Result.Err(
+            K8sError.Parse(format("line {}: expected 'key: value' mapping entry", line.line_no)),
+        ),
+    }
+    let key = parse_yaml_key(line.text[0..colon])?
+    let after = line.text[colon + 1..line.text.len()].trim()
+    *idx = *idx + 1
+    let val = if after.len() == 0 {
+        if *idx < lines.len() {
+            let next_indent = lines[*idx].indent
+            let next_is_seq = lines[*idx].text.starts_with("- ") || lines[*idx].text.as_str() == "-"
+            if next_indent > base_indent || (next_indent == base_indent && next_is_seq) {
+                parse_yaml_block(lines, idx, next_indent)?
+            } else {
+                RawNode.Null
+            }
+        } else {
+            RawNode.Null
+        }
+    } else {
+        parse_yaml_scalar(after)?
+    }
+    Result.Ok((key, val))
+}
+
+priv fn parse_yaml_map(lines: &List<YamlLine>, idx: &mut usize, base_indent: usize): Result<RawNode, K8sError> {
+    let mut entries = List<(String, RawNode)>.new()
+    let mut seen = Set<String>.new()
+    while *idx < lines.len() {
+        let line = &lines[*idx]
+        if line.indent < base_indent {
+            break
+        }
+        if line.indent > base_indent {
+            return Result.Err(K8sError.Parse(format("line {}: unexpected indentation in YAML mapping", line.line_no)))
+        }
+        if line.text.starts_with("- ") || line.text.as_str() == "-" {
+            break
+        }
+        let line_no = line.line_no
+        let (k, v) = parse_yaml_map_entry(lines, idx, base_indent)?
+        if seen.contains(&k) {
+            return Result.Err(K8sError.Parse(format("line {line_no}: duplicate YAML key '{k}'")))
+        }
+        seen.insert(k.clone())
+        entries.push((k, v))
+    }
+    Result.Ok(RawNode.Map(entries))
+}
+
+/// Splits multi-document YAML text on top-level `---` separators and parses each document into a `RawNode`.
+priv fn parse_yaml_documents(text: str): Result<List<RawNode>, K8sError> {
+    let normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    let mut chunks = List<List<YamlLine>>.new()
+    let mut current = List<YamlLine>.new()
+    let mut line_no: usize = 0
+    for raw_line in normalized.split("\n") {
+        line_no = line_no + 1
+        let trimmed_all = raw_line.trim()
+        if trimmed_all == "---" || trimmed_all == "..." {
+            if !current.is_empty() {
+                chunks.push(current)
+                current = List<YamlLine>.new()
+            }
+            continue
+        }
+        let cleaned = strip_yaml_comment(raw_line)
+        if cleaned.trim().len() == 0 {
+            continue
+        }
+        let bytes = cleaned.as_bytes()
+        let mut indent: usize = 0
+        while indent < bytes.len() && bytes[indent] == 32 {
+            indent = indent + 1
+        }
+        if indent < bytes.len() && bytes[indent] == 9 {
+            return Result.Err(K8sError.Parse(format("line {line_no}: tab indentation is not allowed in YAML")))
+        }
+        let body = cleaned[indent..cleaned.len()].to_string()
+        current.push(YamlLine { indent, text: body, line_no })
+    }
+    if !current.is_empty() {
+        chunks.push(current)
+    }
+    let mut docs = List<RawNode>.new()
+    for chunk in chunks.iter() {
+        // Also validate syntax with the official `yaml.Loader` so malformed YAML constructs fail cleanly.
+        let mut rebuilt = String.new()
+        for yl in chunk.iter() {
+            for _ in 0..yl.indent {
+                rebuilt.push(' ')
+            }
+            rebuilt.push_str(yl.text.as_str())
+            rebuilt.push('\n')
+        }
+        let mut loader = yaml.Loader.new(rebuilt.as_str())
+        if let Result.Err(e) = loader.load() {
+            return Result.Err(K8sError.Parse(format("{e}")))
+        }
+        let mut idx: usize = 0
+        let node = parse_yaml_block(&chunk, &mut idx, 0)?
+        docs.push(node)
+    }
+    Result.Ok(docs)
+}
+
+/// Joins field path segments (`base` + `field`).
+priv fn join_path(base: str, field: str): String {
+    if base.len() == 0 {
+        field.to_string()
+    } else {
+        format("{base}.{field}")
+    }
+}
+
+/// Formats sorted allowed field names from a pinned schema type definition.
+priv fn allowed_fields_list(fields_obj: &json.Value): String {
+    let mut names = List<String>.new()
+    if let Option.Some(entries) = fields_obj.as_object() {
+        for pair in entries.iter() {
+            names.push(pair.0.clone())
+        }
+    }
+    names.sort()
+    let mut out = String.new()
+    for i in 0..names.len() {
+        if i > 0 {
+            out.push_str(", ")
+        }
+        out.push_str(names[i].as_str())
+    }
+    out
+}
+
+/// Recursively validates `node` against `type_name` inside the pinned v1.31 schema `types` object.
+priv fn validate_against_schema(
+    node: &RawNode,
+    types: &json.Value,
+    type_name: str,
+    resource_label: str,
+    path: str,
+    report: &mut ValidationReport,
+) {
+    let entries = match *node {
+        RawNode.Map(m) => m.clone(),
+        _ => {
+            report.push(ValidationIssue.new(path, format("expected object for {type_name}").as_str()))
+            return
+        }
+    }
+    let type_def = match types.get(type_name) {
+        Option.Some(v) => v,
+        Option.None => return,
+    }
+    let fields_def = match type_def.get("fields") {
+        Option.Some(v) => v,
+        Option.None => return,
+    }
+    let allowed = allowed_fields_list(&fields_def)
+
+    // 1. Check required fields.
+    if let Option.Some(req_val) = type_def.get("required") {
+        if let Option.Some(req_items) = req_val.as_array() {
+            for r in req_items.iter() {
+                if let Option.Some(req_name) = r.as_str() {
+                    let found = raw_get(node, req_name)
+                    let missing = match found {
+                        Option.None => true,
+                        Option.Some(RawNode.Null) => true,
+                        Option.Some(_) => false,
+                    }
+                    if missing {
+                        report.push(
+                            ValidationIssue.with_hint(
+                                join_path(path, req_name).as_str(),
+                                format(
+                                    "missing required field '{req_name}' in {type_name} ({resource_label})",
+                                ).as_str(),
+                                format("allowed fields: {allowed}").as_str(),
+                            ),
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Check every present field against the schema (flagging unknown/unsupported fields!).
+    for pair in entries.iter() {
+        let field_name = pair.0.as_str()
+        let field_path = join_path(path, field_name)
+        let fspec = match fields_def.get(field_name) {
+            Option.Some(s) => s,
+            Option.None => {
+                report.push(
+                    ValidationIssue.with_hint(
+                        field_path.as_str(),
+                        format("unsupported field '{field_name}' on {resource_label} ({type_name})").as_str(),
+                        format("allowed fields: {allowed}").as_str(),
+                    ),
+                )
+                continue
+            }
+        }
+        let kind = match fspec.get("type") {
+            Option.Some(t) => match t.as_str() {
+                Option.Some(s) => s.to_string(),
+                Option.None => String.new(),
+            }
+            Option.None => String.new(),
+        }
+        validate_field_value(&pair.1, &fspec, kind.as_str(), types, resource_label, field_path.as_str(), report)
+    }
+}
+
+priv fn validate_field_value(
+    val: &RawNode,
+    fspec: &json.Value,
+    kind: str,
+    types: &json.Value,
+    resource_label: str,
+    path: str,
+    report: &mut ValidationReport,
+) {
+    if kind == "string" {
+        match *val {
+            RawNode.Str(_) => {}
+            _ => report.push(ValidationIssue.new(path, "expected string value")),
+        }
+    } else if kind == "integer" {
+        match *val {
+            RawNode.Int(_) => {}
+            _ => report.push(ValidationIssue.new(path, "expected integer value")),
+        }
+    } else if kind == "boolean" {
+        match *val {
+            RawNode.Bool(_) => {}
+            _ => report.push(ValidationIssue.new(path, "expected boolean value")),
+        }
+    } else if kind == "stringList" {
+        match *val {
+            RawNode.Seq(items) => {
+                for i in 0..items.len() {
+                    match items[i] {
+                        RawNode.Str(_) => {}
+                        _ => report.push(ValidationIssue.new(format("{path}[{i}]").as_str(), "expected string item")),
+                    }
+                }
+            }
+            _ => report.push(ValidationIssue.new(path, "expected list of strings")),
+        }
+    } else if kind == "stringMap" {
+        match *val {
+            RawNode.Map(entries) => {
+                for pair in entries.iter() {
+                    match pair.1 {
+                        RawNode.Str(_) => {}
+                        _ => report.push(
+                            ValidationIssue.new(
+                                join_path(path, pair.0.as_str()).as_str(),
+                                "expected string value in map",
+                            ),
+                        ),
+                    }
+                }
+            }
+            _ => report.push(ValidationIssue.new(path, "expected string-to-string map")),
+        }
+    } else if kind == "object" {
+        let ref_name = match fspec.get("ref") {
+            Option.Some(r) => match r.as_str() {
+                Option.Some(s) => s.to_string(),
+                Option.None => String.new(),
+            }
+            Option.None => String.new(),
+        }
+        validate_against_schema(val, types, ref_name.as_str(), resource_label, path, report)
+    } else if kind == "array" {
+        let item_type = match fspec.get("items") {
+            Option.Some(r) => match r.as_str() {
+                Option.Some(s) => s.to_string(),
+                Option.None => String.new(),
+            }
+            Option.None => String.new(),
+        }
+        match *val {
+            RawNode.Seq(items) => {
+                for i in 0..items.len() {
+                    validate_against_schema(
+                        &items[i],
+                        types,
+                        item_type.as_str(),
+                        resource_label,
+                        format("{path}[{i}]").as_str(),
+                        report,
+                    )
+                }
+            }
+            _ => report.push(ValidationIssue.new(path, format("expected list of {item_type}").as_str())),
+        }
+    }
+}
+
+/// Validates semantic Kubernetes rules for one parsed manifest `RawNode`.
+priv fn validate_semantics(node: &RawNode, api_version: str, kind: str, report: &mut ValidationReport) {
+    if let Option.Some(meta) = raw_get(node, "metadata") {
+        if let Option.Some(name_node) = raw_get(&meta, "name") {
+            if let Option.Some(name) = raw_as_str(&name_node) {
+                if !is_valid_dns_subdomain(name) {
+                    report.push(
+                        ValidationIssue.with_hint(
+                            "metadata.name",
+                            format("invalid DNS-1123 subdomain name '{name}'").as_str(),
+                            "must be 1..253 lowercase alphanumeric characters, '-' or '.', starting and ending with an alphanumeric character",
+                        ),
+                    )
+                }
+            }
+        }
+        if let Option.Some(ns_node) = raw_get(&meta, "namespace") {
+            if let Option.Some(ns) = raw_as_str(&ns_node) {
+                if !is_valid_dns_label(ns) {
+                    report.push(
+                        ValidationIssue.with_hint(
+                            "metadata.namespace",
+                            format("invalid DNS-1123 namespace label '{ns}'").as_str(),
+                            "must be 1..63 lowercase alphanumeric characters or '-', starting and ending with an alphanumeric character",
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    if api_version == "apps/v1" && kind == "Deployment" {
+        validate_deployment_semantics(node, report)
+    } else if api_version == "v1" && kind == "Service" {
+        validate_service_semantics(node, report)
+    } else if api_version == "v1" && kind == "ConfigMap" {
+        validate_configmap_semantics(node, report)
+    }
+}
+
+priv fn validate_deployment_semantics(node: &RawNode, report: &mut ValidationReport) {
+    let spec = match raw_get(node, "spec") {
+        Option.Some(s) => s,
+        Option.None => return,
+    }
+    if let Option.Some(rep_node) = raw_get(&spec, "replicas") {
+        if let Option.Some(n) = raw_as_int(&rep_node) {
+            if n < 0 {
+                report.push(ValidationIssue.new("spec.replicas", format("replicas must be >= 0, found {n}").as_str()))
+            }
+        }
+    }
+
+    // Selector matchLabels must be non-empty and a subset of template.metadata.labels.
+    let sel_labels = match raw_get(&spec, "selector") {
+        Option.Some(sel) => match raw_get(&sel, "matchLabels") {
+            Option.Some(RawNode.Map(entries)) => entries,
+            _ => List<(String, RawNode)>.new(),
+        }
+        Option.None => List<(String, RawNode)>.new(),
+    }
+    if sel_labels.is_empty() {
+        report.push(ValidationIssue.new("spec.selector.matchLabels", "selector.matchLabels must not be empty"))
+    }
+    let tpl_labels = match raw_get(&spec, "template") {
+        Option.Some(tpl) => match raw_get(&tpl, "metadata") {
+            Option.Some(tmeta) => match raw_get(&tmeta, "labels") {
+                Option.Some(RawNode.Map(entries)) => entries,
+                _ => List<(String, RawNode)>.new(),
+            }
+            Option.None => List<(String, RawNode)>.new(),
+        }
+        Option.None => List<(String, RawNode)>.new(),
+    }
+    for sel_pair in sel_labels.iter() {
+        let want_val = match sel_pair.1 {
+            RawNode.Str(s) => s.clone(),
+            _ => continue,
+        }
+        let mut matched = false
+        for tpl_pair in tpl_labels.iter() {
+            if tpl_pair.0 == sel_pair.0 {
+                if let RawNode.Str(got_val) = tpl_pair.1 {
+                    if got_val == want_val {
+                        matched = true
+                    }
+                }
+            }
+        }
+        if !matched {
+            report.push(
+                ValidationIssue.with_hint(
+                    format("spec.selector.matchLabels.{}", sel_pair.0).as_str(),
+                    format(
+                        "selector label '{}={}' does not match spec.template.metadata.labels",
+                        sel_pair.0,
+                        want_val,
+                    ).as_str(),
+                    "ensure spec.template.metadata.labels contains every key/value in spec.selector.matchLabels",
+                ),
+            )
+        }
+    }
+
+    // Containers & ports checks.
+    if let Option.Some(tpl) = raw_get(&spec, "template") {
+        if let Option.Some(pspec) = raw_get(&tpl, "spec") {
+            if let Option.Some(rp_node) = raw_get(&pspec, "restartPolicy") {
+                if let Option.Some(rp) = raw_as_str(&rp_node) {
+                    if rp != "Always" {
+                        report.push(
+                            ValidationIssue.with_hint(
+                                "spec.template.spec.restartPolicy",
+                                format("Deployment pod restartPolicy must be 'Always', found '{rp}'").as_str(),
+                                "allowed value for Deployment: Always",
+                            ),
+                        )
+                    }
+                }
+            }
+            if let Option.Some(RawNode.Seq(containers)) = raw_get(&pspec, "containers") {
+                if containers.is_empty() {
+                    report.push(ValidationIssue.new("spec.template.spec.containers", "containers must not be empty"))
+                }
+                for i in 0..containers.len() {
+                    let c = &containers[i]
+                    let cpath = format("spec.template.spec.containers[{i}]")
+                    if let Option.Some(cname_node) = raw_get(c, "name") {
+                        if let Option.Some(cname) = raw_as_str(&cname_node) {
+                            if !is_valid_dns_label(cname) {
+                                report.push(
+                                    ValidationIssue.new(
+                                        format("{cpath}.name").as_str(),
+                                        format("invalid container name '{cname}' (must be DNS-1123 label)").as_str(),
+                                    ),
+                                )
+                            }
+                        }
+                    }
+                    if let Option.Some(img_node) = raw_get(c, "image") {
+                        if let Option.Some(img) = raw_as_str(&img_node) {
+                            if img.trim().len() == 0 {
+                                report.push(
+                                    ValidationIssue.new(format("{cpath}.image").as_str(), "image must not be empty"),
+                                )
+                            }
+                        }
+                    }
+                    if let Option.Some(RawNode.Seq(ports)) = raw_get(c, "ports") {
+                        for j in 0..ports.len() {
+                            let p = &ports[j]
+                            let ppath = format("{cpath}.ports[{j}]")
+                            if let Option.Some(cp_node) = raw_get(p, "containerPort") {
+                                if let Option.Some(port_num) = raw_as_int(&cp_node) {
+                                    if port_num < 1 || port_num > 65535 {
+                                        report.push(
+                                            ValidationIssue.new(
+                                                format("{ppath}.containerPort").as_str(),
+                                                format(
+                                                    "containerPort {port_num} out of valid range 1..=65535",
+                                                ).as_str(),
+                                            ),
+                                        )
+                                    }
+                                }
+                            }
+                            if let Option.Some(proto_node) = raw_get(p, "protocol") {
+                                if let Option.Some(proto) = raw_as_str(&proto_node) {
+                                    if !is_valid_protocol(proto) {
+                                        report.push(
+                                            ValidationIssue.with_hint(
+                                                format("{ppath}.protocol").as_str(),
+                                                format("unsupported protocol '{proto}'").as_str(),
+                                                "allowed protocols: TCP, UDP, SCTP",
+                                            ),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn validate_service_semantics(node: &RawNode, report: &mut ValidationReport) {
+    let spec = match raw_get(node, "spec") {
+        Option.Some(s) => s,
+        Option.None => return,
+    }
+    let mut svc_type = String.from("ClusterIP")
+    if let Option.Some(t_node) = raw_get(&spec, "type") {
+        if let Option.Some(t) = raw_as_str(&t_node) {
+            svc_type = t.to_string()
+            if t != "ClusterIP" && t != "NodePort" && t != "LoadBalancer" {
+                report.push(
+                    ValidationIssue.with_hint(
+                        "spec.type",
+                        format("unsupported Service type '{t}'").as_str(),
+                        "allowed values: ClusterIP, NodePort, LoadBalancer",
+                    ),
+                )
+            }
+        }
+    }
+    if let Option.Some(RawNode.Seq(ports)) = raw_get(&spec, "ports") {
+        if ports.is_empty() {
+            report.push(ValidationIssue.new("spec.ports", "Service must declare at least one port"))
+        }
+        for i in 0..ports.len() {
+            let p = &ports[i]
+            let ppath = format("spec.ports[{i}]")
+            if let Option.Some(port_node) = raw_get(p, "port") {
+                if let Option.Some(n) = raw_as_int(&port_node) {
+                    if n < 1 || n > 65535 {
+                        report.push(
+                            ValidationIssue.new(
+                                format("{ppath}.port").as_str(),
+                                format("port {n} out of valid range 1..=65535").as_str(),
+                            ),
+                        )
+                    }
+                }
+            }
+            if let Option.Some(tp_node) = raw_get(p, "targetPort") {
+                if let Option.Some(n) = raw_as_int(&tp_node) {
+                    if n < 1 || n > 65535 {
+                        report.push(
+                            ValidationIssue.new(
+                                format("{ppath}.targetPort").as_str(),
+                                format("targetPort {n} out of valid range 1..=65535").as_str(),
+                            ),
+                        )
+                    }
+                }
+            }
+            if let Option.Some(np_node) = raw_get(p, "nodePort") {
+                if let Option.Some(n) = raw_as_int(&np_node) {
+                    if svc_type.as_str() == "ClusterIP" {
+                        report.push(
+                            ValidationIssue.with_hint(
+                                format("{ppath}.nodePort").as_str(),
+                                "nodePort cannot be specified on a ClusterIP Service",
+                                "set spec.type to NodePort or LoadBalancer",
+                            ),
+                        )
+                    } else if n < 30000 || n > 32767 {
+                        report.push(
+                            ValidationIssue.new(
+                                format("{ppath}.nodePort").as_str(),
+                                format("nodePort {n} out of valid range 30000..=32767").as_str(),
+                            ),
+                        )
+                    }
+                }
+            }
+            if let Option.Some(proto_node) = raw_get(p, "protocol") {
+                if let Option.Some(proto) = raw_as_str(&proto_node) {
+                    if !is_valid_protocol(proto) {
+                        report.push(
+                            ValidationIssue.with_hint(
+                                format("{ppath}.protocol").as_str(),
+                                format("unsupported protocol '{proto}'").as_str(),
+                                "allowed protocols: TCP, UDP, SCTP",
+                            ),
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn validate_configmap_semantics(node: &RawNode, report: &mut ValidationReport) {
+    if let Option.Some(RawNode.Map(entries)) = raw_get(node, "data") {
+        for pair in entries.iter() {
+            if !is_valid_configmap_key(pair.0.as_str()) {
+                report.push(
+                    ValidationIssue.with_hint(
+                        format("data.{}", pair.0).as_str(),
+                        format("invalid ConfigMap data key '{}'", pair.0).as_str(),
+                        "keys must consist of alphanumeric characters, '-', '_', or '.'",
+                    ),
+                )
+            }
+        }
+    }
+}
+
+/// Validates a single parsed manifest node against the embedded pinned v1.31 schema.
+priv fn validate_single_node(node: &RawNode, schema_root: &json.Value): ValidationReport {
+    let mut report = ValidationReport.empty()
+    let api_version = match raw_get(node, "apiVersion") {
+        Option.Some(v) => match raw_as_str(&v) {
+            Option.Some(s) => s.to_string(),
+            Option.None => {
+                report.push(ValidationIssue.new("apiVersion", "apiVersion must be a string"))
+                return report
+            }
+        }
+        Option.None => {
+            report.push(ValidationIssue.new("apiVersion", "missing required field 'apiVersion'"))
+            return report
+        }
+    }
+    let kind = match raw_get(node, "kind") {
+        Option.Some(v) => match raw_as_str(&v) {
+            Option.Some(s) => s.to_string(),
+            Option.None => {
+                report.push(ValidationIssue.new("kind", "kind must be a string"))
+                return report
+            }
+        }
+        Option.None => {
+            report.push(ValidationIssue.new("kind", "missing required field 'kind'"))
+            return report
+        }
+    }
+    let lookup_key = format("{api_version}/{kind}")
+    let resources = match schema_root.get("resources") {
+        Option.Some(r) => r,
+        Option.None => return report,
+    }
+    let root_type = match resources.get(lookup_key.as_str()) {
+        Option.Some(t) => match t.as_str() {
+            Option.Some(s) => s.to_string(),
+            Option.None => return report,
+        }
+        Option.None => {
+            report.push(
+                ValidationIssue.with_hint(
+                    "kind",
+                    format(
+                        "unsupported resource '{api_version} {kind}' in pinned Kubernetes {K8S_SCHEMA_VERSION} schema",
+                    ).as_str(),
+                    "supported resources: apps/v1 Deployment, v1 Service, v1 ConfigMap",
+                ),
+            )
+            return report
+        }
+    }
+    let types = match schema_root.get("types") {
+        Option.Some(t) => t,
+        Option.None => return report,
+    }
+    let label = format("{api_version} {kind}")
+    validate_against_schema(node, &types, root_type.as_str(), label.as_str(), "", &mut report)
+    validate_semantics(node, api_version.as_str(), kind.as_str(), &mut report)
+    report
+}
+
+/// Validates a raw JSON Kubernetes manifest (or a JSON array of manifests) against the pinned
+/// v1.31 schema and semantic rules, reporting unsupported fields with exact field paths.
+///
+/// ```
+/// use k8s
+/// let cm = k8s.ConfigMap.new("demo").with_entry("k", "v")
+/// let report = k8s.validate_manifest_json(cm.to_json().unwrap().as_str()).unwrap()
+/// assert(report.is_valid())
+/// ```
+fn validate_manifest_json(text: str): Result<ValidationReport, K8sError> {
+    let doc = match json.Document.parse(text) {
+        Result.Ok(d) => d,
+        Result.Err(e) => return Result.Err(K8sError.Parse(format("{e}"))),
+    }
+    let schema_doc = match json.Document.parse(PINNED_SCHEMA_JSON) {
+        Result.Ok(d) => d,
+        Result.Err(e) => return Result.Err(K8sError.Parse(format("loading pinned schema: {e}"))),
+    }
+    let raw = from_json_value(doc.root())?
+    match raw {
+        RawNode.Seq(items) => {
+            let mut combined = ValidationReport.empty()
+            for i in 0..items.len() {
+                let sub = validate_single_node(&items[i], schema_doc.root())
+                combined.extend_prefixed(format("manifests[{i}]").as_str(), &sub)
+            }
+            Result.Ok(combined)
+        }
+        single => Result.Ok(validate_single_node(&single, schema_doc.root())),
+    }
+}
+
+/// Validates a raw YAML Kubernetes manifest (single document or `---`-separated multi-document
+/// stream) against the pinned v1.31 schema and semantic rules, reporting unsupported fields with
+/// exact field paths.
+///
+/// ```
+/// use k8s
+/// let cm = k8s.ConfigMap.new("demo").with_entry("k", "v")
+/// let report = k8s.validate_manifest_yaml(cm.to_yaml().unwrap().as_str()).unwrap()
+/// assert(report.is_valid())
+/// ```
+fn validate_manifest_yaml(text: str): Result<ValidationReport, K8sError> {
+    let docs = parse_yaml_documents(text)?
+    if docs.is_empty() {
+        return Result.Err(K8sError.Parse(String.from("empty YAML document")))
+    }
+    let schema_doc = match json.Document.parse(PINNED_SCHEMA_JSON) {
+        Result.Ok(d) => d,
+        Result.Err(e) => return Result.Err(K8sError.Parse(format("loading pinned schema: {e}"))),
+    }
+    if docs.len() == 1 {
+        return Result.Ok(validate_single_node(&docs[0], schema_doc.root()))
+    }
+    let mut combined = ValidationReport.empty()
+    for i in 0..docs.len() {
+        let sub = validate_single_node(&docs[i], schema_doc.root())
+        combined.extend_prefixed(format("doc[{i}]").as_str(), &sub)
+    }
+    Result.Ok(combined)
+}
+
+// ----- tests ---------------------------------------------------------------------------------------------------
+
+test "generate and validate Deployment, Service, and ConfigMap bundle deterministically" {
+    let make_bundle = ||: ManifestBundle {
+        let container = Container
+            .new("web", "ghcr.io/carrot/web:1.0.0")
+            .with_port(ContainerPort.new(8080).with_name("http").with_protocol("TCP"))
+            .with_env("APP_ENV", "production")
+            .with_resources(
+                ResourceRequirements
+                    .new()
+                    .with_request("memory", "128Mi")
+                    .with_request("cpu", "100m")
+                    .with_limit("memory", "256Mi")
+                    .with_limit("cpu", "500m"),
+            )
+        let tpl = PodTemplateSpec.new(
+            ObjectMeta.empty().with_label("tier", "frontend").with_label("app", "web"),
+            PodSpec.new().with_container(container).with_restart_policy("Always").with_service_account("web-sa"),
+        )
+        let dep = Deployment
+            .new(
+                "web-app",
+                DeploymentSpec.new(LabelSelector.new().with_match_label("app", "web"), tpl).with_replicas(3),
+            )
+            .with_namespace("default")
+            .with_label("z-label", "2")
+            .with_label("a-label", "1")
+            .with_annotation("owner", "platform")
+
+        let svc = Service
+            .new(
+                "web-svc",
+                ServiceSpec
+                    .new()
+                    .with_type(ServiceType.ClusterIP)
+                    .with_selector("app", "web")
+                    .with_port(ServicePort.new(80).with_name("http").with_target_port(8080).with_protocol("TCP")),
+            )
+            .with_namespace("default")
+
+        let cm = ConfigMap
+            .new("web-config")
+            .with_namespace("default")
+            .with_entry("z.conf", "2")
+            .with_entry("a.conf", "1")
+            .with_immutable(true)
+
+        let mut bundle = ManifestBundle.new()
+        bundle.add_deployment(dep)
+        bundle.add_service(svc)
+        bundle.add_config_map(cm)
+        bundle
+    }
+
+    let b1 = make_bundle()
+    let b2 = make_bundle()
+
+    assert(b1.validate().is_valid())?
+    let y1 = b1.to_yaml()?
+    let y2 = b2.to_yaml()?
+    let j1 = b1.to_json()?
+    let j2 = b2.to_json()?
+
+    // Byte-for-byte determinism across repeated runs.
+    assert_eq(y1, y2)?
+    assert_eq(j1, j2)?
+    assert(y1.contains("---\n"))?
+
+    // Round-trip validation through both YAML and JSON validators.
+    let ry = validate_manifest_yaml(y1.as_str())?
+    assert(ry.is_valid())?
+    let rj = validate_manifest_json(j1.as_str())?
+    assert(rj.is_valid())?
+}
+
+test "semantic validation catches invalid DNS names, selector mismatches, negative replicas, and bad ports" {
+    let bad_container = Container
+        .new("Bad_Container", "nginx:1.27")
+        .with_port(ContainerPort.new(70000).with_protocol("ICMP"))
+    let bad_tpl = PodTemplateSpec.new(
+        ObjectMeta.empty().with_label("app", "other"),
+        PodSpec.new().with_container(bad_container),
+    )
+    let bad_dep = Deployment.new(
+        "Invalid_Name",
+        DeploymentSpec.new(LabelSelector.new().with_match_label("app", "web"), bad_tpl).with_replicas(-1),
+    )
+    let dep_report = bad_dep.validate()
+    assert(!dep_report.is_valid())?
+
+    let mut saw_name = false
+    let mut saw_replicas = false
+    let mut saw_selector = false
+    let mut saw_port = false
+    let mut saw_proto = false
+    for issue in dep_report.issues.iter() {
+        if issue.path.as_str() == "metadata.name" {
+            saw_name = true
+        }
+        if issue.path.as_str() == "spec.replicas" {
+            saw_replicas = true
+        }
+        if issue.path.as_str() == "spec.selector.matchLabels.app" {
+            saw_selector = true
+        }
+        if issue.path.as_str() == "spec.template.spec.containers[0].ports[0].containerPort" {
+            saw_port = true
+        }
+        if issue.path.as_str() == "spec.template.spec.containers[0].ports[0].protocol" {
+            saw_proto = true
+        }
+    }
+    assert(saw_name)?
+    assert(saw_replicas)?
+    assert(saw_selector)?
+    assert(saw_port)?
+    assert(saw_proto)?
+
+    // Service with nodePort on ClusterIP and out-of-range port.
+    let bad_svc = Service.new(
+        "web",
+        ServiceSpec.new().with_type(ServiceType.ClusterIP).with_port(ServicePort.new(0).with_node_port(30080)),
+    )
+    let svc_report = bad_svc.validate()
+    assert(!svc_report.is_valid())?
+    assert_eq(svc_report.issues.len(), 2)?
+}
+
+test "schema validator reports exact field paths and allowed-field hints for unsupported fields in JSON and YAML" {
+    let yaml_with_unknown = "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: web\n  template:\n    metadata:\n      labels:\n        app: web\n    spec:\n      unknownField: true\n      containers:\n        - name: web\n          image: nginx:1.27\n          bogusOption: 42\n"
+    let report = validate_manifest_yaml(yaml_with_unknown)?
+    assert(!report.is_valid())?
+    assert_eq(report.issues.len(), 2)?
+    assert_eq(report.issues[0].path.as_str(), "spec.template.spec.unknownField")?
+    assert(report.issues[0].message.contains("unsupported field 'unknownField'"))?
+    match report.issues[0].hint {
+        Option.Some(h) => assert(h.contains("containers"))?,
+        Option.None => panic("expected allowed fields hint"),
+    }
+    assert_eq(report.issues[1].path.as_str(), "spec.template.spec.containers[0].bogusOption")?
+    assert(report.issues[1].message.contains("unsupported field 'bogusOption'"))?
+
+    let json_with_unknown = r#"{"apiVersion":"v1","kind":"Service","metadata":{"name":"web"},"spec":{"type":"ClusterIP","extraField":123,"ports":[{"port":80}]}}"#
+    let jreport = validate_manifest_json(json_with_unknown)?
+    assert(!jreport.is_valid())?
+    assert_eq(jreport.issues[0].path.as_str(), "spec.extraField")?
+    match jreport.issues[0].hint {
+        Option.Some(h) => assert(h.contains("ports"))?,
+        Option.None => panic("expected allowed fields hint"),
+    }
+}

@@ -348,3 +348,46 @@ lines and omits duplicate paths; it is not a Makefile depfile. Paths containing 
 as an input line fail with status 2. This option is invalid with `--export` and `--rust`. It does not change which
 included declarations are emitted (`--include-header` remains independent). `build.Bindgen` uses it for the ordinary
 BS5 cache; see BS9 for its explicit file, target, wrapper and library-link policy.
+
+## BG13. Opt-in ownership annotations (`--ownership`, issue #1849)
+
+Default `carrot bindgen <header> --out <file>` remains 100% raw declarations. Bindgen never infers ownership,
+deleters, or buffer lifetimes from C symbol names.
+
+Passing `--ownership <manifest.toml>` opts into explicit, auditable managed wrapper generation on top of the raw
+declarations. The manifest requires `schema_version = 1` and supports two explicit entry tables:
+
+- `[[handle]]`: wraps an opaque or `: C` raw pointer handle with explicit `name`, `raw_type`, `factory`, `deleter`,
+  optional `constructor` (default `"new"`), optional `null_error`, and optional `ownership = "owned"`. Generates a
+  Carrot struct owning `priv raw: CPtr<RawType>` with a null-checking constructor returning
+  `Result<Name, BindgenOwnershipError>`, `is_open(&self)`, idempotent `close(&mut self)` (which nulls `self.raw`
+  before calling `deleter` so double-free is impossible), `unsafe fn as_raw`, `unsafe fn into_raw`, and `Drop`
+  calling `close()`.
+- `[[view]]`: wraps a C `(ptr, len)` parameter pair with explicit `name`, `function`, `ptr_param`, `len_param`,
+  `max_len` (`> 0` and within the positive range of `len_param`'s integer type), optional `non_null` (default `true`),
+  and optional `call_wrapper` (default `<function>_checked`). Generates a bounded view struct with private `ptr`/`len`,
+  `from_raw(ptr, len): Result<Name, BindgenOwnershipError>` enforcing `len <= max_len` and non-null when `len > 0`,
+  `len(&self)`, `is_empty(&self)`, `as_slice(&self): [Elem]`, and the safe call wrapper forwarding the validated view
+  to the C function without leaking raw pointers.
+
+Unknown symbols, missing deleters, mismatched signatures, out-of-range or duplicate parameter indices, invalid
+ownership tags, and conflicting annotations fail with status 1 and write no output.
+
+## BG14. Target-specific ABI reports and compatibility diffs (`--abi-report`, `--abi-diff`, issue #1848)
+
+A C header documents declarations but cannot prove a release preserves its target ABI when layout, packing, or integer
+widths change.
+
+- `carrot bindgen --abi-report <target> --out <report.json> [--target <triple>]` checks the package for the active
+  target (default: host) and emits a deterministic JSON inventory (`schema_version: 1`, `target`, `pointer_width`,
+  `endianness`, `functions`, `records`, `enums`, `constants`) recording calling conventions, exact integer widths and
+  signedness, `: C` struct/union sizes, alignments, packing caps, per-field byte offsets/sizes/alignments, and enum
+  representations and discriminants.
+- `carrot bindgen --abi-diff <old.json> <new.json> [--out <file>] [--format human|json]` compares two ABI inventories:
+  - Comparing reports with different `target` triples is a hard error (exit status 2).
+  - Compatible additions (new exported `c fn`s, new records/enums/constants, new enum variants) are reported under
+    `compatible_additions` and exit 0 when no breaking changes exist.
+  - Breaking changes (removed symbols/records/enums/constants, calling-convention or variadic changes, parameter count
+    or type/width/signedness changes, return type changes, struct/union kind, opacity, packing, size, alignment, or
+    field offset/size/alignment/type/membership changes, enum repr or discriminant changes) are reported under
+    `breaking_changes` and exit 1.

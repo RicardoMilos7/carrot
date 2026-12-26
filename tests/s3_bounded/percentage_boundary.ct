@@ -1,0 +1,46 @@
+//@ run
+
+use bounded.{ChannelIndex, Percentage, RangeError, channel_index, percentage}
+
+const FULL: Percentage = Percentage.checked_const(100)
+const ZERO: Percentage = Percentage.checked_const(0)
+
+fn apply_discount(price: i32, discount: Percentage): i32 {
+    price - (price * discount.get()) / 100
+}
+
+fn describe_channel(ch: ChannelIndex<4>): String {
+    format("channel {}/{}", ch, ChannelIndex<4>.count())
+}
+
+fn parse_dynamic_percent(raw: i32): Result<Percentage, RangeError> {
+    Percentage.try_new(raw)
+}
+
+fn main() {
+    println("full={apply_discount(200, FULL)} zero={apply_discount(200, ZERO)}")
+    let quarter = percentage<25>()
+    println("quarter={apply_discount(200, quarter)}")
+
+    let runtime_ok = parse_dynamic_percent(40).unwrap()
+    println("runtime_ok={apply_discount(200, runtime_ok)}")
+
+    match parse_dynamic_percent(120) {
+        Result.Ok(p) => println("unexpected={p}"),
+        Result.Err(err) => println("runtime_err={err}"),
+    }
+
+    let ch = channel_index<4, 2>()
+    println("{describe_channel(ch)}")
+    match ChannelIndex<4>.try_new(4) {
+        Result.Ok(bad) => println("unexpected={bad}"),
+        Result.Err(err) => println("channel_err={err}"),
+    }
+}
+
+//> full=0 zero=200
+//> quarter=150
+//> runtime_ok=120
+//> runtime_err=value 120 is outside [0, 100]
+//> channel 2/4
+//> channel_err=value 4 is outside [0, 3]

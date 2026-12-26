@@ -1,0 +1,1294 @@
+//! Read-only, bounded OOXML `.xlsx` workbook reader built on `archive` and `xml` (issue #1837).
+//!
+//! Reads workbook metadata, ordered sheet info, shared strings (including rich-text runs and
+//! preserved whitespace), date number formats from `xl/styles.xml`, and sparse worksheet cells
+//! with cached formula values and preserved formula text without executing formulas or following
+//! external workbook links.
+
+use std.fs
+use std.rw.Cursor
+
+use archive.{ZipArchive, ZipWriter}
+use xml
+
+priv const REL_NS: str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+
+/// Errors returned while opening or parsing an `.xlsx` workbook.
+///
+/// ```
+/// use xlsx
+/// let bad: [u8; 4] = [0, 1, 2, 3]
+/// assert(xlsx.Workbook.from_bytes(bad[0..4]).is_err())
+/// ```
+error enum XlsxError : Clone, Eq, Debug {
+    InvalidArchive(String) "invalid XLSX ZIP archive: {0}",
+    MissingPart(String) "missing required XLSX part: {0}",
+    InvalidXml(String) "malformed XLSX XML: {0}",
+    InvalidCellRef(String) "invalid cell reference: {0}",
+    InvalidValue(String) "invalid XLSX cell or style value: {0}",
+    UnsafePath(String) "unsafe XLSX relationship target path: {0}",
+    ExternalLinkRejected(String) "external workbook link target rejected: {0}",
+    LimitExceeded(String) "XLSX input exceeds configured limit: {0}",
+    Io(String) "I/O error reading XLSX file: {0}",
+}
+
+/// Configurable decompression, XML nesting, and workbook size limits.
+///
+/// ```
+/// use xlsx
+/// let limits = xlsx.XlsxLimits.default()
+/// assert_eq(limits.max_xml_depth, 64)
+/// assert_eq(limits.max_cells, 1000000)
+/// ```
+struct XlsxLimits : Copy, Clone, Eq, Debug {
+    max_entry_bytes: usize,
+    max_total_uncompressed_bytes: usize,
+    max_cells: usize,
+    max_shared_strings: usize,
+    max_xml_depth: usize,
+}
+
+XlsxLimits {
+    /// Default limits: 16 MiB per ZIP entry, 64 MiB total uncompressed, 1,000,000 cells,
+    /// 250,000 shared strings, and XML nesting depth 64.
+    ///
+    /// ```
+    /// use xlsx
+    /// let limits = xlsx.XlsxLimits.default()
+    /// assert_eq(limits.max_entry_bytes, 16777216)
+    /// assert_eq(limits.max_shared_strings, 250000)
+    /// ```
+    fn default(): XlsxLimits {
+        XlsxLimits {
+            max_entry_bytes: 16 * 1024 * 1024,
+            max_total_uncompressed_bytes: 64 * 1024 * 1024,
+            max_cells: 1000000,
+            max_shared_strings: 250000,
+            max_xml_depth: 64,
+        }
+    }
+}
+
+/// A calendar date decoded from an Excel date serial number.
+///
+/// ```
+/// use xlsx
+/// let d = xlsx.excel_serial_to_ymd(45292.0).unwrap()
+/// assert_eq(d, xlsx.ExcelDate { year: 2024, month: 1, day: 1 })
+/// ```
+struct ExcelDate : Copy, Clone, Eq, Debug {
+    year: i32,
+    month: u8,
+    day: u8,
+}
+
+/// Converts an Excel date serial number to `(year, month, day)`.
+///
+/// Supports both the standard 1900 date system (accounting for Excel's Lotus 1-2-3 leap-day serial
+/// `60` = 1900-02-29) and the Macintosh `date1904` system (`serial 0` = 1904-01-01). Returns
+/// `Option.None` for non-finite or out-of-range serial numbers.
+///
+/// ```
+/// use xlsx
+/// let d1900 = xlsx.excel_serial_to_ymd(45292.0, date1904: false).unwrap()
+/// assert_eq(d1900.year, 2024)
+/// assert_eq(d1900.month, 1)
+/// assert_eq(d1900.day, 1)
+/// let d1904 = xlsx.excel_serial_to_ymd(43830.0, date1904: true).unwrap()
+/// assert_eq(d1904, d1900)
+/// ```
+fn excel_serial_to_ymd(serial: f64, date1904: bool = false): Option<ExcelDate> {
+    if !serial.is_finite() {
+        return Option.None
+    }
+    let days = serial.floor() as i64
+    if !date1904 {
+        if days < 1 || days > 2958465 {
+            return Option.None
+        }
+        if days == 60 {
+            return Option.Some(ExcelDate { year: 1900, month: 2, day: 29 })
+        }
+        let unix_days = if days < 60 { days - 25568 } else { days - 25569 }
+        return Option.Some(civil_from_unix_days(unix_days))
+    }
+    if days < 0 || days > 2957003 {
+        return Option.None
+    }
+    let unix_days = days - 24107
+    Option.Some(civil_from_unix_days(unix_days))
+}
+
+priv fn civil_from_unix_days(z: i64): ExcelDate {
+    let z2 = z + 719468
+    let era = if z2 >= 0 { z2 / 146097 } else { (z2 - 146096) / 146097 }
+    let doe = z2 - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = if m <= 2 { y + 1 } else { y }
+    ExcelDate { year: year as i32, month: m as u8, day: d as u8 }
+}
+
+/// Parses an A1-style Excel cell reference into 1-based `(row, col)` coordinates.
+///
+/// ```
+/// use xlsx
+/// assert_eq(xlsx.parse_cell_ref("A1").unwrap(), (1 as usize, 1 as usize))
+/// assert_eq(xlsx.parse_cell_ref("Z10").unwrap(), (10 as usize, 26 as usize))
+/// assert_eq(xlsx.parse_cell_ref("AA10").unwrap(), (10 as usize, 27 as usize))
+/// assert(xlsx.parse_cell_ref("123").is_err())
+/// ```
+fn parse_cell_ref(reference: str): Result<(usize, usize), XlsxError> {
+    let bytes = reference.as_bytes()
+    if bytes.is_empty() {
+        return Result.Err(XlsxError.InvalidCellRef(String.from("empty reference")))
+    }
+    let mut i: usize = 0
+    let mut col: usize = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b >= 65 && b <= 90 {
+            col = col * 26 + ((b - 64) as usize)
+            if col > 16384 {
+                return Result.Err(XlsxError.InvalidCellRef(reference.to_string()))
+            }
+            i = i + 1
+        } else if b >= 97 && b <= 122 {
+            col = col * 26 + ((b - 96) as usize)
+            if col > 16384 {
+                return Result.Err(XlsxError.InvalidCellRef(reference.to_string()))
+            }
+            i = i + 1
+        } else {
+            break
+        }
+    }
+    if col == 0 || i >= bytes.len() {
+        return Result.Err(XlsxError.InvalidCellRef(reference.to_string()))
+    }
+    let mut row: usize = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b < 48 || b > 57 {
+            return Result.Err(XlsxError.InvalidCellRef(reference.to_string()))
+        }
+        row = row * 10 + ((b - 48) as usize)
+        if row > 1048576 {
+            return Result.Err(XlsxError.InvalidCellRef(reference.to_string()))
+        }
+        i = i + 1
+    }
+    if row == 0 {
+        return Result.Err(XlsxError.InvalidCellRef(reference.to_string()))
+    }
+    Result.Ok((row, col))
+}
+
+/// The typed scalar or cached value stored in a worksheet cell.
+///
+/// ```
+/// use xlsx
+/// let v = xlsx.CellValue.Text(String.from("hello"))
+/// assert_eq(v.as_text(), Option.Some("hello"))
+/// assert(!v.is_empty())
+/// ```
+enum CellValue : Clone, Debug {
+    Empty,
+    Text(String),
+    Number(f64),
+    Bool(bool),
+    DateSerial(f64),
+    Error(String),
+}
+
+CellValue {
+    /// Returns `true` when this cell holds `CellValue.Empty`.
+    ///
+    /// ```
+    /// use xlsx
+    /// assert(xlsx.CellValue.Empty.is_empty())
+    /// assert(!xlsx.CellValue.Bool(true).is_empty())
+    /// ```
+    fn is_empty(&self): bool {
+        match *self {
+            CellValue.Empty => true,
+            _ => false,
+        }
+    }
+
+    /// Returns the text slice when this cell holds `CellValue.Text`.
+    ///
+    /// ```
+    /// use xlsx
+    /// let v = xlsx.CellValue.Text(String.from("Summary"))
+    /// assert_eq(v.as_text(), Option.Some("Summary"))
+    /// ```
+    fn as_text(&self): Option<str> {
+        match *self {
+            CellValue.Text(s) => Option.Some(s.as_str()),
+            _ => Option.None,
+        }
+    }
+
+    /// Returns the numeric value when this cell holds `CellValue.Number`.
+    ///
+    /// ```
+    /// use xlsx
+    /// let v = xlsx.CellValue.Number(42.5)
+    /// assert_eq(v.as_number(), Option.Some(42.5))
+    /// ```
+    fn as_number(&self): Option<f64> {
+        match *self {
+            CellValue.Number(n) => Option.Some(n),
+            _ => Option.None,
+        }
+    }
+
+    /// Returns the boolean value when this cell holds `CellValue.Bool`.
+    ///
+    /// ```
+    /// use xlsx
+    /// assert_eq(xlsx.CellValue.Bool(true).as_bool(), Option.Some(true))
+    /// ```
+    fn as_bool(&self): Option<bool> {
+        match *self {
+            CellValue.Bool(b) => Option.Some(b),
+            _ => Option.None,
+        }
+    }
+
+    /// Returns the Excel date serial number when this cell holds `CellValue.DateSerial`.
+    ///
+    /// ```
+    /// use xlsx
+    /// assert_eq(xlsx.CellValue.DateSerial(45292.0).as_date_serial(), Option.Some(45292.0))
+    /// ```
+    fn as_date_serial(&self): Option<f64> {
+        match *self {
+            CellValue.DateSerial(d) => Option.Some(d),
+            _ => Option.None,
+        }
+    }
+
+    /// Returns the Excel error code (e.g. `#N/A`, `#DIV/0!`) when this cell holds `CellValue.Error`.
+    ///
+    /// ```
+    /// use xlsx
+    /// let v = xlsx.CellValue.Error(String.from("#N/A"))
+    /// assert_eq(v.as_error(), Option.Some("#N/A"))
+    /// ```
+    fn as_error(&self): Option<str> {
+        match *self {
+            CellValue.Error(e) => Option.Some(e.as_str()),
+            _ => Option.None,
+        }
+    }
+}
+
+/// One sparse worksheet cell with 1-based `(row, col)` coordinates, A1 reference, cached value,
+/// and optional unexecuted formula text.
+///
+/// ```
+/// use xlsx
+/// let c = xlsx.Cell {
+///     row: 5,
+///     col: 2,
+///     reference: String.from("B5"),
+///     value: xlsx.CellValue.Number(40.0),
+///     formula: Option.Some(String.from("SUM(B2:B3)")),
+/// }
+/// assert_eq(c.reference.as_str(), "B5")
+/// assert_eq(c.formula.unwrap().as_str(), "SUM(B2:B3)")
+/// ```
+struct Cell : Clone, Debug {
+    row: usize,
+    col: usize,
+    reference: String,
+    value: CellValue,
+    formula: Option<String>,
+}
+
+/// Ordered workbook sheet metadata parsed from `xl/workbook.xml` and `xl/_rels/workbook.xml.rels`.
+///
+/// ```
+/// use xlsx
+/// let info = xlsx.SheetInfo {
+///     name: String.from("Summary"),
+///     sheet_id: String.from("1"),
+///     rel_id: String.from("rId1"),
+///     path: String.from("xl/worksheets/sheet1.xml"),
+/// }
+/// assert_eq(info.name.as_str(), "Summary")
+/// ```
+struct SheetInfo : Clone, Eq, Debug {
+    name: String,
+    sheet_id: String,
+    rel_id: String,
+    path: String,
+}
+
+/// A parsed worksheet containing its metadata and sparse non-empty cells in document order.
+///
+/// ```
+/// use xlsx
+/// let sheet = xlsx.Sheet {
+///     info: xlsx.SheetInfo {
+///         name: String.from("Data"),
+///         sheet_id: String.from("1"),
+///         rel_id: String.from("rId1"),
+///         path: String.from("xl/worksheets/sheet1.xml"),
+///     },
+///     cells: List<xlsx.Cell>.new(),
+/// }
+/// assert_eq(sheet.name(), "Data")
+/// ```
+struct Sheet : Clone, Debug {
+    info: SheetInfo,
+    cells: List<Cell>,
+}
+
+Sheet {
+    /// Returns the worksheet display name.
+    ///
+    /// ```
+    /// use xlsx
+    /// let sheet = xlsx.Sheet {
+    ///     info: xlsx.SheetInfo {
+    ///         name: String.from("Notes"),
+    ///         sheet_id: String.from("2"),
+    ///         rel_id: String.from("rId2"),
+    ///         path: String.from("xl/worksheets/sheet2.xml"),
+    ///     },
+    ///     cells: List<xlsx.Cell>.new(),
+    /// }
+    /// assert_eq(sheet.name(), "Notes")
+    /// ```
+    fn name(&self): str {
+        self.info.name.as_str()
+    }
+
+    /// Returns all parsed sparse cells in this worksheet.
+    ///
+    /// ```
+    /// use xlsx
+    /// let sheet = xlsx.Sheet {
+    ///     info: xlsx.SheetInfo {
+    ///         name: String.from("Empty"),
+    ///         sheet_id: String.from("1"),
+    ///         rel_id: String.from("rId1"),
+    ///         path: String.from("xl/worksheets/sheet1.xml"),
+    ///     },
+    ///     cells: List<xlsx.Cell>.new(),
+    /// }
+    /// assert_eq(sheet.cells().len(), 0)
+    /// ```
+    fn cells(&self): [Cell] {
+        self.cells.as_slice()
+    }
+
+    /// Looks up a cell by A1 reference (case-insensitive, e.g. `"B5"`).
+    ///
+    /// ```
+    /// use xlsx
+    /// let sheet = xlsx.Sheet {
+    ///     info: xlsx.SheetInfo {
+    ///         name: String.from("S"),
+    ///         sheet_id: String.from("1"),
+    ///         rel_id: String.from("rId1"),
+    ///         path: String.from("xl/worksheets/sheet1.xml"),
+    ///     },
+    ///     cells: List.from([xlsx.Cell {
+    ///         row: 1,
+    ///         col: 1,
+    ///         reference: String.from("A1"),
+    ///         value: xlsx.CellValue.Number(7.0),
+    ///         formula: Option.None,
+    ///     }]),
+    /// }
+    /// assert_eq(sheet.cell("A1").unwrap().value.as_number(), Option.Some(7.0))
+    /// ```
+    fn cell(&self, reference: str): Option<Cell> {
+        for c in self.cells.iter() {
+            if c.reference.as_str().eq_ignore_ascii_case(reference) {
+                return Option.Some(c.clone())
+            }
+        }
+        Option.None
+    }
+
+    /// Looks up a cell by 1-based `(row, col)` coordinates.
+    ///
+    /// ```
+    /// use xlsx
+    /// let sheet = xlsx.Sheet {
+    ///     info: xlsx.SheetInfo {
+    ///         name: String.from("S"),
+    ///         sheet_id: String.from("1"),
+    ///         rel_id: String.from("rId1"),
+    ///         path: String.from("xl/worksheets/sheet1.xml"),
+    ///     },
+    ///     cells: List.from([xlsx.Cell {
+    ///         row: 2,
+    ///         col: 3,
+    ///         reference: String.from("C2"),
+    ///         value: xlsx.CellValue.Bool(true),
+    ///         formula: Option.None,
+    ///     }]),
+    /// }
+    /// assert_eq(sheet.cell_at(2, 3).unwrap().value.as_bool(), Option.Some(true))
+    /// ```
+    fn cell_at(&self, row: usize, col: usize): Option<Cell> {
+        for c in self.cells.iter() {
+            if c.row == row && c.col == col {
+                return Option.Some(c.clone())
+            }
+        }
+        Option.None
+    }
+}
+
+/// A parsed read-only `.xlsx` workbook.
+///
+/// ```
+/// use xlsx
+/// assert(xlsx.Workbook.open("nonexistent-workbook.xlsx").is_err())
+/// ```
+struct Workbook : Clone, Debug {
+    priv sheet_infos: List<SheetInfo>,
+    priv sheets: List<Sheet>,
+    priv shared_strings: List<String>,
+    priv date1904: bool,
+    priv external_links_ignored: usize,
+}
+
+priv struct RelEntry {
+    id: String,
+    rel_type: String,
+    target: String,
+    is_external: bool,
+}
+
+priv fn check_xml_depth(elem: &xml.Element, current: usize, max_depth: usize): Result<(), XlsxError> {
+    if current > max_depth {
+        return Result.Err(XlsxError.LimitExceeded(format("XML depth exceeds max_xml_depth {max_depth}")))
+    }
+    for child in elem.elements().iter() {
+        check_xml_depth(&child, current + 1, max_depth)?
+    }
+    Result.Ok(())
+}
+
+priv fn read_zip_utf8(
+    zip: &mut ZipArchive<Cursor>,
+    path: str,
+    limits: XlsxLimits,
+    total_read: &mut usize,
+): Result<Option<String>, XlsxError> {
+    let idx = match zip.find(path) {
+        Option.Some(i) => i,
+        Option.None => return Result.Ok(Option.None),
+    }
+    let entry = zip.entries()[idx].clone()
+    if entry.size > (limits.max_entry_bytes as u64) {
+        return Result.Err(
+            XlsxError.LimitExceeded(
+                format(
+                    "entry '{path}' uncompressed size {} exceeds max_entry_bytes {}",
+                    entry.size,
+                    limits.max_entry_bytes,
+                ),
+            ),
+        )
+    }
+    if (*total_read as u64) + entry.size > (limits.max_total_uncompressed_bytes as u64) {
+        return Result.Err(
+            XlsxError.LimitExceeded(
+                format(
+                    "total uncompressed size exceeds max_total_uncompressed_bytes {}",
+                    limits.max_total_uncompressed_bytes,
+                ),
+            ),
+        )
+    }
+    let data = match zip.read(idx) {
+        Result.Ok(b) => b,
+        Result.Err(e) => return Result.Err(XlsxError.InvalidArchive(e.to_string())),
+    }
+    if data.len() > limits.max_entry_bytes {
+        return Result.Err(
+            XlsxError.LimitExceeded(
+                format(
+                    "entry '{path}' decoded length {} exceeds max_entry_bytes {}",
+                    data.len(),
+                    limits.max_entry_bytes,
+                ),
+            ),
+        )
+    }
+    if *total_read + data.len() > limits.max_total_uncompressed_bytes {
+        return Result.Err(
+            XlsxError.LimitExceeded(
+                format(
+                    "total uncompressed bytes exceed max_total_uncompressed_bytes {}",
+                    limits.max_total_uncompressed_bytes,
+                ),
+            ),
+        )
+    }
+    *total_read = *total_read + data.len()
+    match String.from_utf8(data) {
+        Result.Ok(s) => Result.Ok(Option.Some(s)),
+        Result.Err(_) => Result.Err(XlsxError.InvalidXml(format("entry '{path}' is not valid UTF-8"))),
+    }
+}
+
+priv fn parse_bounded_xml(text: str, part: str, limits: XlsxLimits): Result<xml.Document, XlsxError> {
+    let doc = match xml.parse(text) {
+        Result.Ok(d) => d,
+        Result.Err(e) => return Result.Err(XlsxError.InvalidXml(format("{part}: {e}"))),
+    }
+    check_xml_depth(&doc.root, 1, limits.max_xml_depth)?
+    Result.Ok(doc)
+}
+
+priv fn normalize_xl_target(target: str): Result<String, XlsxError> {
+    if target.is_empty()
+        || target.contains("..")
+        || target.contains("\\")
+        || target.contains("://")
+        || target.starts_with("file:") {
+        return Result.Err(XlsxError.UnsafePath(target.to_string()))
+    }
+    if target.starts_with("/xl/") {
+        return Result.Ok(target[1..target.len()].to_string())
+    }
+    if target.starts_with("/") {
+        return Result.Err(XlsxError.UnsafePath(target.to_string()))
+    }
+    if target.starts_with("xl/") {
+        return Result.Ok(target.to_string())
+    }
+    Result.Ok(format("xl/{target}"))
+}
+
+priv fn is_builtin_date_fmt(num_fmt_id: u32): bool {
+    (num_fmt_id >= 14 && num_fmt_id <= 22) || (num_fmt_id >= 45 && num_fmt_id <= 47)
+}
+
+priv fn is_custom_date_format(code: str): bool {
+    let mut in_quotes = false
+    let mut in_brackets = false
+    let mut escaped = false
+    let mut has_date_token = false
+    for ch in code.chars() {
+        if escaped {
+            escaped = false
+            continue
+        }
+        if ch == '\\' {
+            escaped = true
+            continue
+        }
+        if ch == '"' {
+            in_quotes = !in_quotes
+            continue
+        }
+        if in_quotes {
+            continue
+        }
+        if ch == '[' {
+            in_brackets = true
+            continue
+        }
+        if ch == ']' {
+            in_brackets = false
+            continue
+        }
+        if in_brackets {
+            continue
+        }
+        let lower = ch.to_ascii_lowercase()
+        if lower == 'y' || lower == 'd' || lower == 'm' || lower == 'h' || lower == 's' {
+            has_date_token = true
+        }
+    }
+    has_date_token
+}
+
+priv fn extract_ooxml_text(elem: &xml.Element): String {
+    let mut out = String.new()
+    for child in elem.elements().iter() {
+        let lname = child.local_name()
+        if lname.as_str() == "t" {
+            out.push_str(child.text().as_str())
+        } else if lname.as_str() == "r" {
+            for sub in child.elements().iter() {
+                if sub.local_name().as_str() == "t" {
+                    out.push_str(sub.text().as_str())
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn parse_shared_strings(doc: &xml.Document, limits: XlsxLimits): Result<List<String>, XlsxError> {
+    let mut out = List<String>.new()
+    for child in doc.root.elements().iter() {
+        if child.local_name().as_str() == "si" {
+            if out.len() >= limits.max_shared_strings {
+                return Result.Err(
+                    XlsxError.LimitExceeded(
+                        format(
+                            "shared strings exceed max_shared_strings {}",
+                            limits.max_shared_strings,
+                        ),
+                    ),
+                )
+            }
+            out.push(extract_ooxml_text(&child))
+        }
+    }
+    Result.Ok(out)
+}
+
+priv fn parse_date_styles(doc: &xml.Document): Result<List<bool>, XlsxError> {
+    let mut custom_date_ids = Map<u32, bool>.new()
+    let mut xf_is_date = List<bool>.new()
+
+    // First pass: custom <numFmts>
+    for section in doc.root.elements().iter() {
+        if section.local_name().as_str() == "numFmts" {
+            for nf in section.elements().iter() {
+                if nf.local_name().as_str() == "numFmt" {
+                    match (nf.attr("numFmtId"), nf.attr("formatCode")) {
+                        (Option.Some(id_s), Option.Some(code)) => {
+                            match u32.parse(id_s.as_str()) {
+                                Result.Ok(id) => { custom_date_ids.insert(id, is_custom_date_format(code.as_str())) }
+                                Result.Err(_) => {}
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    // Second pass: <cellXfs>
+    for section in doc.root.elements().iter() {
+        if section.local_name().as_str() == "cellXfs" {
+            for xf in section.elements().iter() {
+                if xf.local_name().as_str() == "xf" {
+                    let is_date = match xf.attr("numFmtId") {
+                        Option.Some(id_s) => {
+                            match u32.parse(id_s.as_str()) {
+                                Result.Ok(id) => {
+                                    if is_builtin_date_fmt(id) {
+                                        true
+                                    } else {
+                                        match custom_date_ids.get(&id) {
+                                            Option.Some(flag) => *flag,
+                                            Option.None => false,
+                                        }
+                                    }
+                                }
+                                Result.Err(_) => false,
+                            }
+                        }
+                        Option.None => false,
+                    }
+                    xf_is_date.push(is_date)
+                }
+            }
+        }
+    }
+    Result.Ok(xf_is_date)
+}
+
+priv fn parse_rels(doc: &xml.Document): (List<RelEntry>, usize) {
+    let mut rels = List<RelEntry>.new()
+    let mut external_count: usize = 0
+    for child in doc.root.elements().iter() {
+        if child.local_name().as_str() == "Relationship" {
+            let id = child.attr("Id") orelse String.new()
+            let rel_type = child.attr("Type") orelse String.new()
+            let target = child.attr("Target") orelse String.new()
+            let target_mode = child.attr("TargetMode") orelse String.new()
+            let is_ext =
+                target_mode.as_str().eq_ignore_ascii_case("External")
+                || rel_type.as_str().contains("externalLink")
+                || target.as_str().contains("externalLinks/")
+            if is_ext {
+                external_count = external_count + 1
+            }
+            rels.push(RelEntry {
+                id: id,
+                rel_type: rel_type,
+                target: target,
+                is_external: is_ext,
+            })
+        }
+    }
+    (rels, external_count)
+}
+
+priv fn find_rel(rels: [RelEntry], id: str): Option<RelEntry> {
+    let mut i: usize = 0
+    while i < rels.len() {
+        if rels[i].id.as_str() == id {
+            return Option.Some(RelEntry {
+                id: rels[i].id.clone(),
+                rel_type: rels[i].rel_type.clone(),
+                target: rels[i].target.clone(),
+                is_external: rels[i].is_external,
+            })
+        }
+        i = i + 1
+    }
+    Option.None
+}
+
+priv fn parse_sheet_cells(
+    doc: &xml.Document,
+    shared_strings: [String],
+    xf_is_date: [bool],
+    limits: XlsxLimits,
+    total_cells: &mut usize,
+): Result<List<Cell>, XlsxError> {
+    let mut cells = List<Cell>.new()
+    for section in doc.root.elements().iter() {
+        if section.local_name().as_str() == "sheetData" {
+            let mut r_idx: usize = 0
+            for row_el in section.elements().iter() {
+                if row_el.local_name().as_str() == "row" {
+                    let row_num_attr: usize = match row_el.attr("r") {
+                        Option.Some(rs) => usize.parse(rs.as_str()) orelse (r_idx + 1),
+                        Option.None => r_idx + 1,
+                    }
+                    let mut col_fallback: usize = 0
+                    for c_el in row_el.elements().iter() {
+                        if c_el.local_name().as_str() == "c" {
+                            if *total_cells >= limits.max_cells {
+                                return Result.Err(
+                                    XlsxError.LimitExceeded(
+                                        format(
+                                            "cell count exceeds max_cells {}",
+                                            limits.max_cells,
+                                        ),
+                                    ),
+                                )
+                            }
+                            col_fallback = col_fallback + 1
+                            let (row_num, col_num, reference) = match c_el.attr("r") {
+                                Option.Some(ref_s) => {
+                                    let (rn, cn) = parse_cell_ref(ref_s.as_str())?
+                                    (rn, cn, ref_s)
+                                }
+                                Option.None => {
+                                    (row_num_attr, col_fallback, format("R{row_num_attr}C{col_fallback}"))
+                                }
+                            }
+                            let cell_type = c_el.attr("t") orelse String.new()
+                            let style_idx: Option<usize> = match c_el.attr("s") {
+                                Option.Some(ss) => usize.parse(ss.as_str()).ok(),
+                                Option.None => Option.None,
+                            }
+
+                            let mut formula: Option<String> = Option.None
+                            let mut v_text: Option<String> = Option.None
+                            let mut inline_text: Option<String> = Option.None
+                            for sub in c_el.elements().iter() {
+                                let sub_name = sub.local_name()
+                                if sub_name.as_str() == "f" {
+                                    formula = Option.Some(sub.text_content())
+                                } else if sub_name.as_str() == "v" {
+                                    v_text = Option.Some(sub.text_content())
+                                } else if sub_name.as_str() == "is" {
+                                    inline_text = Option.Some(extract_ooxml_text(&sub))
+                                }
+                            }
+
+                            let value = if cell_type.as_str() == "s" {
+                                match v_text {
+                                    Option.Some(idx_s) => {
+                                        let s_idx = match usize.parse(idx_s.trim()) {
+                                            Result.Ok(n) => n,
+                                            Result.Err(_) => {
+                                                return Result.Err(
+                                                    XlsxError.InvalidValue(
+                                                        format(
+                                                            "invalid shared string index '{idx_s}' at {reference}",
+                                                        ),
+                                                    ),
+                                                )
+                                            }
+                                        }
+                                        if s_idx >= shared_strings.len() {
+                                            return Result.Err(
+                                                XlsxError.InvalidValue(
+                                                    format(
+                                                        "shared string index {s_idx} out of bounds at {reference}",
+                                                    ),
+                                                ),
+                                            )
+                                        }
+                                        CellValue.Text(shared_strings[s_idx].clone())
+                                    }
+                                    Option.None => CellValue.Empty,
+                                }
+                            } else if cell_type.as_str() == "inlineStr" {
+                                match inline_text {
+                                    Option.Some(t) => CellValue.Text(t),
+                                    Option.None => CellValue.Empty,
+                                }
+                            } else if cell_type.as_str() == "str" {
+                                match v_text {
+                                    Option.Some(t) => CellValue.Text(t),
+                                    Option.None => CellValue.Empty,
+                                }
+                            } else if cell_type.as_str() == "b" {
+                                match v_text {
+                                    Option.Some(bs) => {
+                                        let trimmed = bs.trim()
+                                        if trimmed == "1" || trimmed.eq_ignore_ascii_case("true") {
+                                            CellValue.Bool(true)
+                                        } else if trimmed == "0" || trimmed.eq_ignore_ascii_case("false") {
+                                            CellValue.Bool(false)
+                                        } else {
+                                            return Result.Err(
+                                                XlsxError.InvalidValue(
+                                                    format(
+                                                        "invalid boolean '{bs}' at {reference}",
+                                                    ),
+                                                ),
+                                            )
+                                        }
+                                    }
+                                    Option.None => CellValue.Empty,
+                                }
+                            } else if cell_type.as_str() == "e" {
+                                match v_text {
+                                    Option.Some(es) => CellValue.Error(es),
+                                    Option.None => CellValue.Empty,
+                                }
+                            } else {
+                                match v_text {
+                                    Option.Some(ns) => {
+                                        let trimmed = ns.trim()
+                                        if trimmed.is_empty() {
+                                            CellValue.Empty
+                                        } else {
+                                            let num = match f64.parse(trimmed) {
+                                                Result.Ok(n) => n,
+                                                Result.Err(_) => {
+                                                    return Result.Err(
+                                                        XlsxError.InvalidValue(
+                                                            format(
+                                                                "invalid number '{ns}' at {reference}",
+                                                            ),
+                                                        ),
+                                                    )
+                                                }
+                                            }
+                                            let is_date = match style_idx {
+                                                Option.Some(si) if si < xf_is_date.len() => xf_is_date[si],
+                                                _ => false,
+                                            }
+                                            if is_date {
+                                                CellValue.DateSerial(num)
+                                            } else {
+                                                CellValue.Number(num)
+                                            }
+                                        }
+                                    }
+                                    Option.None => CellValue.Empty,
+                                }
+                            }
+
+                            *total_cells = *total_cells + 1
+                            cells.push(Cell {
+                                row: row_num,
+                                col: col_num,
+                                reference: reference,
+                                value: value,
+                                formula: formula,
+                            })
+                        }
+                    }
+                }
+                r_idx = r_idx + 1
+            }
+        }
+    }
+    Result.Ok(cells)
+}
+
+Workbook {
+    /// Parses an `.xlsx` workbook from in-memory bytes under `limits`.
+    ///
+    /// Never executes formulas and never follows external workbook links.
+    ///
+    /// ```
+    /// use xlsx
+    /// assert(xlsx.Workbook.from_bytes("not a zip".as_bytes()).is_err())
+    /// ```
+    fn from_bytes(bytes: [u8], limits: XlsxLimits = XlsxLimits.default()): Result<Workbook, XlsxError> {
+        let mut owned = List<u8>.with_capacity(bytes.len())
+        for b in bytes {
+            owned.push(b)
+        }
+        let mut zip = match ZipArchive.new(Cursor.new(owned)) {
+            Result.Ok(z) => z,
+            Result.Err(e) => return Result.Err(XlsxError.InvalidArchive(e.to_string())),
+        }
+
+        let mut total_read: usize = 0
+        let wb_xml = match read_zip_utf8(&mut zip, "xl/workbook.xml", limits, &mut total_read)? {
+            Option.Some(s) => s,
+            Option.None => return Result.Err(XlsxError.MissingPart(String.from("xl/workbook.xml"))),
+        }
+        let rels_xml = match read_zip_utf8(&mut zip, "xl/_rels/workbook.xml.rels", limits, &mut total_read)? {
+            Option.Some(s) => s,
+            Option.None => return Result.Err(XlsxError.MissingPart(String.from("xl/_rels/workbook.xml.rels"))),
+        }
+
+        let wb_doc = parse_bounded_xml(wb_xml.as_str(), "xl/workbook.xml", limits)?
+        let rels_doc = parse_bounded_xml(rels_xml.as_str(), "xl/_rels/workbook.xml.rels", limits)?
+        let (rels, external_links_ignored) = parse_rels(&rels_doc)
+
+        let mut date1904 = false
+        let mut sheet_infos = List<SheetInfo>.new()
+        for child in wb_doc.root.elements().iter() {
+            let lname = child.local_name()
+            if lname.as_str() == "workbookPr" {
+                match child.attr("date1904") {
+                    Option.Some(v) => { date1904 = v.as_str() == "1" || v.as_str().eq_ignore_ascii_case("true") }
+                    Option.None => {}
+                }
+            } else if lname.as_str() == "sheets" {
+                for sh in child.elements().iter() {
+                    if sh.local_name().as_str() == "sheet" {
+                        let name = sh.attr("name") orelse String.new()
+                        let sheet_id = sh.attr("sheetId") orelse String.new()
+                        let rel_id = match sh.attr_ns(REL_NS, "id") {
+                            Option.Some(v) => v,
+                            Option.None => match sh.attr("r:id") {
+                                Option.Some(v) => v,
+                                Option.None => sh.attr("id") orelse String.new(),
+                            }
+                        }
+                        let rel = match find_rel(rels.as_slice(), rel_id.as_str()) {
+                            Option.Some(r) => r,
+                            Option.None => {
+                                return Result.Err(
+                                    XlsxError.MissingPart(
+                                        format(
+                                            "relationship '{rel_id}' for sheet '{name}'",
+                                        ),
+                                    ),
+                                )
+                            }
+                        }
+                        if rel.is_external {
+                            return Result.Err(
+                                XlsxError.ExternalLinkRejected(
+                                    format(
+                                        "sheet '{name}' references external target '{}'",
+                                        rel.target,
+                                    ),
+                                ),
+                            )
+                        }
+                        let path = normalize_xl_target(rel.target.as_str())?
+                        sheet_infos.push(SheetInfo {
+                            name: name,
+                            sheet_id: sheet_id,
+                            rel_id: rel_id,
+                            path: path,
+                        })
+                    }
+                }
+            }
+        }
+
+        // Optional xl/sharedStrings.xml
+        let shared_strings = match read_zip_utf8(&mut zip, "xl/sharedStrings.xml", limits, &mut total_read)? {
+            Option.Some(ss_xml) => {
+                let ss_doc = parse_bounded_xml(ss_xml.as_str(), "xl/sharedStrings.xml", limits)?
+                parse_shared_strings(&ss_doc, limits)?
+            }
+            Option.None => List<String>.new(),
+        }
+
+        // Optional xl/styles.xml
+        let xf_is_date = match read_zip_utf8(&mut zip, "xl/styles.xml", limits, &mut total_read)? {
+            Option.Some(st_xml) => {
+                let st_doc = parse_bounded_xml(st_xml.as_str(), "xl/styles.xml", limits)?
+                parse_date_styles(&st_doc)?
+            }
+            Option.None => List<bool>.new(),
+        }
+
+        // Parse each worksheet
+        let mut sheets = List<Sheet>.with_capacity(sheet_infos.len())
+        let mut total_cells: usize = 0
+        for info in sheet_infos.iter() {
+            let ws_xml = match read_zip_utf8(&mut zip, info.path.as_str(), limits, &mut total_read)? {
+                Option.Some(s) => s,
+                Option.None => return Result.Err(XlsxError.MissingPart(info.path.clone())),
+            }
+            let ws_doc = parse_bounded_xml(ws_xml.as_str(), info.path.as_str(), limits)?
+            let cells = parse_sheet_cells(
+                &ws_doc,
+                shared_strings.as_slice(),
+                xf_is_date.as_slice(),
+                limits,
+                &mut total_cells,
+            )?
+            sheets.push(Sheet { info: info.clone(), cells: cells })
+        }
+
+        Result.Ok(Workbook {
+            sheet_infos: sheet_infos,
+            sheets: sheets,
+            shared_strings: shared_strings,
+            date1904: date1904,
+            external_links_ignored: external_links_ignored,
+        })
+    }
+
+    /// Reads and parses an `.xlsx` file from disk under `limits`.
+    ///
+    /// ```
+    /// use xlsx
+    /// assert(xlsx.Workbook.open("missing.xlsx").is_err())
+    /// ```
+    fn open(path: str, limits: XlsxLimits = XlsxLimits.default()): Result<Workbook, XlsxError> {
+        let bytes = match fs.read(path) {
+            Result.Ok(b) => b,
+            Result.Err(e) => return Result.Err(XlsxError.Io(e.to_string())),
+        }
+        Workbook.from_bytes(bytes.as_slice(), limits)
+    }
+
+    /// Returns ordered sheet metadata for every worksheet in the workbook.
+    ///
+    /// ```
+    /// use xlsx
+    /// assert_eq(xlsx.XlsxLimits.default().max_xml_depth, 64)
+    /// ```
+    fn sheet_infos(&self): [SheetInfo] {
+        self.sheet_infos.as_slice()
+    }
+
+    /// Returns the ordered list of worksheet names.
+    ///
+    /// ```
+    /// use xlsx
+    /// assert_eq(xlsx.parse_cell_ref("B2").unwrap(), (2 as usize, 2 as usize))
+    /// ```
+    fn sheet_names(&self): List<String> {
+        let mut names = List<String>.with_capacity(self.sheet_infos.len())
+        for info in self.sheet_infos.iter() {
+            names.push(info.name.clone())
+        }
+        names
+    }
+
+    /// Returns the number of worksheets in the workbook.
+    ///
+    /// ```
+    /// use xlsx
+    /// assert_eq(xlsx.XlsxLimits.default().max_cells, 1000000)
+    /// ```
+    fn sheet_count(&self): usize {
+        self.sheets.len()
+    }
+
+    /// Looks up a worksheet by its display name.
+    ///
+    /// ```
+    /// use xlsx
+    /// assert_eq(xlsx.parse_cell_ref("A1").unwrap(), (1 as usize, 1 as usize))
+    /// ```
+    fn sheet(&self, name: str): Option<Sheet> {
+        for s in self.sheets.iter() {
+            if s.info.name.as_str() == name {
+                return Option.Some(s.clone())
+            }
+        }
+        Option.None
+    }
+
+    /// Returns the worksheet at zero-based workbook order `index`.
+    ///
+    /// ```
+    /// use xlsx
+    /// assert_eq(xlsx.excel_serial_to_ymd(1.0).unwrap().year, 1900)
+    /// ```
+    fn sheet_by_index(&self, index: usize): Option<Sheet> {
+        if index < self.sheets.len() {
+            Option.Some(self.sheets[index].clone())
+        } else {
+            Option.None
+        }
+    }
+
+    /// Returns all parsed shared strings from `xl/sharedStrings.xml`.
+    ///
+    /// ```
+    /// use xlsx
+    /// assert_eq(xlsx.XlsxLimits.default().max_shared_strings, 250000)
+    /// ```
+    fn shared_strings(&self): [String] {
+        self.shared_strings.as_slice()
+    }
+
+    /// Returns `true` when the workbook uses the 1904 date epoch (`<workbookPr date1904="1"/>`).
+    ///
+    /// ```
+    /// use xlsx
+    /// assert_eq(xlsx.excel_serial_to_ymd(0.0, date1904: true).unwrap().year, 1904)
+    /// ```
+    fn is_date1904(&self): bool {
+        self.date1904
+    }
+
+    /// Returns the number of external workbook link relationships safely ignored without following.
+    ///
+    /// ```
+    /// use xlsx
+    /// assert(xlsx.Workbook.from_bytes([0 as u8, 1, 2][0..3]).is_err())
+    /// ```
+    fn external_links_ignored(&self): usize {
+        self.external_links_ignored
+    }
+}
+
+// ----- synthetic XLSX fixture builder for tests -----
+
+priv fn build_sample_xlsx(include_external_link: bool, malicious_sheet_rel: bool): List<u8> {
+    let mut w = ZipWriter.new(Cursor.empty())
+    let wb_xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><workbookPr date1904=\"0\"/><sheets><sheet name=\"Summary\" sheetId=\"1\" r:id=\"rId1\"/><sheet name=\"Notes\" sheetId=\"2\" r:id=\"rId2\"/></sheets></workbook>"
+    let mut rels = String.from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">",
+    )
+    if malicious_sheet_rel {
+        rels.push_str(
+            "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"https://evil.example/sheet.xml\" TargetMode=\"External\"/>",
+        )
+    } else {
+        rels.push_str(
+            "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/>",
+        )
+    }
+    rels.push_str(
+        "<Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet2.xml\"/>",
+    )
+    rels.push_str(
+        "<Relationship Id=\"rId3\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/>",
+    )
+    rels.push_str(
+        "<Relationship Id=\"rId4\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings\" Target=\"sharedStrings.xml\"/>",
+    )
+    if include_external_link {
+        rels.push_str(
+            "<Relationship Id=\"rId5\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/externalLink\" Target=\"externalLinks/externalLink1.xml\"/>",
+        )
+    }
+    rels.push_str("</Relationships>")
+
+    let ss_xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><sst xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" count=\"4\" uniqueCount=\"4\"><si><t>Item</t></si><si><t>Amount</t></si><si><r><t xml:space=\"preserve\">  Widget </t></r><r><t>A</t></r></si><si><t>Widget B</t></si></sst>"
+    let styles_xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><numFmts count=\"1\"><numFmt numFmtId=\"164\" formatCode=\"yyyy-mm-dd\"/></numFmts><cellXfs count=\"3\"><xf numFmtId=\"0\"/><xf numFmtId=\"14\"/><xf numFmtId=\"164\"/></cellXfs></styleSheet>"
+    let sheet1_xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData><row r=\"1\"><c r=\"A1\" t=\"s\"><v>0</v></c><c r=\"B1\" t=\"s\"><v>1</v></c><c r=\"C1\" t=\"inlineStr\"><is><t>Active</t></is></c><c r=\"D1\" t=\"inlineStr\"><is><t>Date</t></is></c></row><row r=\"2\"><c r=\"A2\" t=\"s\"><v>2</v></c><c r=\"B2\"><v>12.5</v></c><c r=\"C2\" t=\"b\"><v>1</v></c><c r=\"D2\" s=\"1\"><v>45292</v></c></row><row r=\"3\"><c r=\"A3\" t=\"s\"><v>3</v></c><c r=\"B3\"><v>27.5</v></c><c r=\"C3\" t=\"b\"><v>0</v></c><c r=\"D3\" s=\"2\"><v>45323</v></c></row><row r=\"5\"><c r=\"B5\"><f>SUM(B2:B3)</f><v>40</v></c></row></sheetData></worksheet>"
+    let sheet2_xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData><row r=\"10\"><c r=\"Z10\" t=\"inlineStr\"><is><t xml:space=\"preserve\"> sparse note </t></is></c><c r=\"AA10\" t=\"e\"><v>#N/A</v></c></row></sheetData></worksheet>"
+
+    w.add_file("xl/workbook.xml", wb_xml.as_bytes()).unwrap()
+    w.add_file("xl/_rels/workbook.xml.rels", rels.as_bytes()).unwrap()
+    w.add_file("xl/sharedStrings.xml", ss_xml.as_bytes()).unwrap()
+    w.add_file("xl/styles.xml", styles_xml.as_bytes()).unwrap()
+    w.add_file("xl/worksheets/sheet1.xml", sheet1_xml.as_bytes()).unwrap()
+    w.add_file("xl/worksheets/sheet2.xml", sheet2_xml.as_bytes()).unwrap()
+    w.finish().unwrap().into_inner()
+}
+
+test "Parses multi-sheet XLSX metadata, shared strings, dates, sparse cells, and cached formulas" {
+    let bytes = build_sample_xlsx(false, false)
+    fs.write("sample_test.xlsx", bytes.as_slice()).unwrap()
+    let wb = Workbook.open("sample_test.xlsx").unwrap()
+    fs.remove_file("sample_test.xlsx").unwrap()
+
+    assert_eq(wb.sheet_count(), 2)?
+    assert(!wb.is_date1904())?
+    assert_eq(wb.external_links_ignored(), 0)?
+    let names = wb.sheet_names()
+    assert_eq(names[0].as_str(), "Summary")?
+    assert_eq(names[1].as_str(), "Notes")?
+
+    let summary = wb.sheet("Summary").unwrap()
+    assert_eq(summary.cell("A1").unwrap().value.as_text(), Option.Some("Item"))?
+    // Rich-text shared string with xml:space="preserve"
+    assert_eq(summary.cell("A2").unwrap().value.as_text(), Option.Some("  Widget A"))?
+    assert_eq(summary.cell("B2").unwrap().value.as_number(), Option.Some(12.5))?
+    assert_eq(summary.cell("C2").unwrap().value.as_bool(), Option.Some(true))?
+    assert_eq(summary.cell("C3").unwrap().value.as_bool(), Option.Some(false))?
+
+    // Built-in date format (numFmtId 14) and custom date format (yyyy-mm-dd)
+    let d2 = summary.cell("D2").unwrap().value.as_date_serial().unwrap()
+    assert_eq(excel_serial_to_ymd(d2, wb.is_date1904()).unwrap(), ExcelDate { year: 2024, month: 1, day: 1 })?
+    let d3 = summary.cell("D3").unwrap().value.as_date_serial().unwrap()
+    assert_eq(excel_serial_to_ymd(d3, wb.is_date1904()).unwrap(), ExcelDate { year: 2024, month: 2, day: 1 })?
+
+    // Preserved formula text + cached formula value without executing formulas
+    let sum_cell = summary.cell("B5").unwrap()
+    assert_eq(sum_cell.row, 5)?
+    assert_eq(sum_cell.col, 2)?
+    assert_eq(sum_cell.formula.unwrap().as_str(), "SUM(B2:B3)")?
+    assert_eq(sum_cell.value.as_number(), Option.Some(40.0))?
+
+    // Sparse second sheet with multi-letter columns and preserved inline whitespace
+    let notes = wb.sheet("Notes").unwrap()
+    let z10 = notes.cell_at(10, 26).unwrap()
+    assert_eq(z10.reference.as_str(), "Z10")?
+    assert_eq(z10.value.as_text(), Option.Some(" sparse note "))?
+    let aa10 = notes.cell("AA10").unwrap()
+    assert_eq(aa10.col, 27)?
+    assert_eq(aa10.value.as_error(), Option.Some("#N/A"))?
+}
+
+test "Enforces decompression, cell, shared-string, XML depth limits, and external link safety" {
+    let bytes = build_sample_xlsx(true, false)
+    // Workbook with externalLink rel parses safely without following external links
+    let wb = Workbook.from_bytes(bytes.as_slice()).unwrap()
+    assert_eq(wb.external_links_ignored(), 1)?
+    assert_eq(wb.sheet_count(), 2)?
+
+    // Sheet pointing directly to an External target is rejected
+    let mal = build_sample_xlsx(false, true)
+    assert(Workbook.from_bytes(mal.as_slice()).is_err())?
+
+    // Enforce max_entry_bytes
+    let mut lim = XlsxLimits.default()
+    lim.max_entry_bytes = 64
+    assert(Workbook.from_bytes(bytes.as_slice(), lim).is_err())?
+
+    // Enforce max_shared_strings
+    let mut lim_ss = XlsxLimits.default()
+    lim_ss.max_shared_strings = 2
+    assert(Workbook.from_bytes(bytes.as_slice(), lim_ss).is_err())?
+
+    // Enforce max_cells
+    let mut lim_cells = XlsxLimits.default()
+    lim_cells.max_cells = 3
+    assert(Workbook.from_bytes(bytes.as_slice(), lim_cells).is_err())?
+
+    // Enforce max_xml_depth
+    let mut lim_depth = XlsxLimits.default()
+    lim_depth.max_xml_depth = 2
+    assert(Workbook.from_bytes(bytes.as_slice(), lim_depth).is_err())?
+}

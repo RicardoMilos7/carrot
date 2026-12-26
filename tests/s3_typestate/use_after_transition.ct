@@ -1,0 +1,41 @@
+//@ compile-fail
+
+// Using a writer after `commit` or `cancel` consumes it is rejected by Carrot's move checker (E0100).
+
+struct Draft {}
+struct Committed {}
+struct Cancelled {}
+
+struct Writer<S> {
+    buffer: String,
+    state: S,
+}
+
+Writer<Draft> {
+    fn new(): Writer<Draft> {
+        Writer<Draft> { buffer: String.new(), state: Draft {} }
+    }
+
+    fn write(&mut self, chunk: str) {
+        self.buffer.push_str(chunk)
+    }
+
+    fn commit(self): Writer<Committed> {
+        Writer<Committed> { buffer: self.buffer, state: Committed {} }
+    }
+
+    fn cancel(self): Writer<Cancelled> {
+        Writer<Cancelled> { buffer: self.buffer, state: Cancelled {} }
+    }
+}
+
+fn main() {
+    let mut a = Writer<Draft>.new()
+    a.write("one")
+    let _done = a.commit()
+    a.write("two") //~ E0100
+
+    let mut b = Writer<Draft>.new()
+    let _aborted = b.cancel()
+    b.write("late") //~ E0100
+}

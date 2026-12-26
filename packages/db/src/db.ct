@@ -22,6 +22,20 @@ use decode.{
 }
 use dialect
 use dialect.{Dialect}
+use drift
+use drift.{
+    Classification,
+    ColumnDiff,
+    ColumnRef,
+    ColumnSchema,
+    DataCopyStep,
+    DatabaseSchema,
+    MigrationPreview,
+    MigrationPreviewItem,
+    Reversibility,
+    SchemaDriftReport,
+    TableSchema,
+}
 use errors
 use errors.{DbError, io_error}
 use migrate

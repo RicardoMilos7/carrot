@@ -1,0 +1,137 @@
+{
+  "kubernetesVersion": "v1.31.0",
+  "resources": {
+    "apps/v1/Deployment": "Deployment",
+    "v1/Service": "Service",
+    "v1/ConfigMap": "ConfigMap"
+  },
+  "types": {
+    "ObjectMeta": {
+      "required": ["name"],
+      "fields": {
+        "annotations": { "type": "stringMap" },
+        "labels": { "type": "stringMap" },
+        "name": { "type": "string" },
+        "namespace": { "type": "string" }
+      }
+    },
+    "PodTemplateObjectMeta": {
+      "required": [],
+      "fields": {
+        "annotations": { "type": "stringMap" },
+        "labels": { "type": "stringMap" },
+        "name": { "type": "string" },
+        "namespace": { "type": "string" }
+      }
+    },
+    "LabelSelector": {
+      "required": ["matchLabels"],
+      "fields": {
+        "matchLabels": { "type": "stringMap" }
+      }
+    },
+    "ContainerPort": {
+      "required": ["containerPort"],
+      "fields": {
+        "containerPort": { "type": "integer" },
+        "name": { "type": "string" },
+        "protocol": { "type": "string" }
+      }
+    },
+    "EnvVar": {
+      "required": ["name"],
+      "fields": {
+        "name": { "type": "string" },
+        "value": { "type": "string" }
+      }
+    },
+    "ResourceRequirements": {
+      "required": [],
+      "fields": {
+        "limits": { "type": "stringMap" },
+        "requests": { "type": "stringMap" }
+      }
+    },
+    "Container": {
+      "required": ["image", "name"],
+      "fields": {
+        "args": { "type": "stringList" },
+        "command": { "type": "stringList" },
+        "env": { "type": "array", "items": "EnvVar" },
+        "image": { "type": "string" },
+        "name": { "type": "string" },
+        "ports": { "type": "array", "items": "ContainerPort" },
+        "resources": { "type": "object", "ref": "ResourceRequirements" }
+      }
+    },
+    "PodSpec": {
+      "required": ["containers"],
+      "fields": {
+        "containers": { "type": "array", "items": "Container" },
+        "restartPolicy": { "type": "string" },
+        "serviceAccountName": { "type": "string" }
+      }
+    },
+    "PodTemplateSpec": {
+      "required": ["metadata", "spec"],
+      "fields": {
+        "metadata": { "type": "object", "ref": "PodTemplateObjectMeta" },
+        "spec": { "type": "object", "ref": "PodSpec" }
+      }
+    },
+    "DeploymentSpec": {
+      "required": ["selector", "template"],
+      "fields": {
+        "replicas": { "type": "integer" },
+        "selector": { "type": "object", "ref": "LabelSelector" },
+        "template": { "type": "object", "ref": "PodTemplateSpec" }
+      }
+    },
+    "Deployment": {
+      "required": ["apiVersion", "kind", "metadata", "spec"],
+      "fields": {
+        "apiVersion": { "type": "string" },
+        "kind": { "type": "string" },
+        "metadata": { "type": "object", "ref": "ObjectMeta" },
+        "spec": { "type": "object", "ref": "DeploymentSpec" }
+      }
+    },
+    "ServicePort": {
+      "required": ["port"],
+      "fields": {
+        "name": { "type": "string" },
+        "nodePort": { "type": "integer" },
+        "port": { "type": "integer" },
+        "protocol": { "type": "string" },
+        "targetPort": { "type": "integer" }
+      }
+    },
+    "ServiceSpec": {
+      "required": ["ports"],
+      "fields": {
+        "ports": { "type": "array", "items": "ServicePort" },
+        "selector": { "type": "stringMap" },
+        "type": { "type": "string" }
+      }
+    },
+    "Service": {
+      "required": ["apiVersion", "kind", "metadata", "spec"],
+      "fields": {
+        "apiVersion": { "type": "string" },
+        "kind": { "type": "string" },
+        "metadata": { "type": "object", "ref": "ObjectMeta" },
+        "spec": { "type": "object", "ref": "ServiceSpec" }
+      }
+    },
+    "ConfigMap": {
+      "required": ["apiVersion", "kind", "metadata"],
+      "fields": {
+        "apiVersion": { "type": "string" },
+        "data": { "type": "stringMap" },
+        "immutable": { "type": "boolean" },
+        "kind": { "type": "string" },
+        "metadata": { "type": "object", "ref": "ObjectMeta" }
+      }
+    }
+  }
+}

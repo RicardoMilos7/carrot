@@ -1,0 +1,1190 @@
+//! Bounded, deterministic OpenAPI 3.1 / 3.0 parser and typed Carrot HTTP client code generator (issue #1833).
+//!
+//! Supports local RFC 6901 JSON Pointer `$ref` resolution (`#/...`), deterministic edition-2027 Carrot
+//! client generation with JSON bodies, URL-encoded path/query parameters, and explicit auth hooks.
+//! Remote or external `$ref` targets are rejected without network or filesystem access.
+
+priv use std.encoding.url_encode
+
+priv use json
+
+priv const MAX_SPEC_BYTES: usize = 2 * 1024 * 1024
+priv const MAX_SCHEMAS: usize = 512
+priv const MAX_OPERATIONS: usize = 512
+priv const MAX_REF_DEPTH: usize = 32
+
+/// Errors produced when parsing an OpenAPI document or generating a Carrot client.
+///
+/// ```
+/// use openapi
+/// assert(openapi.parse_spec("not json").is_err())
+/// ```
+error enum OpenApiError : Clone, Eq, Debug {
+    InvalidJson(String) "invalid OpenAPI JSON: {0}",
+    UnsupportedVersion(String) "unsupported OpenAPI version: {0}",
+    InvalidSpec(String) "invalid OpenAPI specification: {0}",
+    RemoteRefRejected(String) "remote or external `$ref` is rejected: {0}",
+    InvalidRef(String) "invalid local `$ref`: {0}",
+    RefCycle(String) "cyclic `$ref` detected: {0}",
+    LimitExceeded(String) "OpenAPI limit exceeded: {0}",
+}
+
+/// Supported HTTP verbs for generated client operations.
+///
+/// ```
+/// use openapi.HttpVerb
+/// assert_eq(HttpVerb.Get.as_str(), "GET")
+/// ```
+enum HttpVerb : Copy, Clone, Eq, Debug {
+    Get,
+    Post,
+    Put,
+    Patch,
+    Delete,
+}
+
+HttpVerb {
+    /// Returns the uppercase HTTP method string.
+    ///
+    /// ```
+    /// use openapi.HttpVerb
+    /// assert_eq(HttpVerb.Post.as_str(), "POST")
+    /// ```
+    fn as_str(&self): str {
+        match *self {
+            HttpVerb.Get => "GET",
+            HttpVerb.Post => "POST",
+            HttpVerb.Put => "PUT",
+            HttpVerb.Patch => "PATCH",
+            HttpVerb.Delete => "DELETE",
+        }
+    }
+
+    /// Returns the `http.Method` variant name for generated Carrot code.
+    ///
+    /// ```
+    /// use openapi.HttpVerb
+    /// assert_eq(HttpVerb.Delete.carrot_method(), "Method.Delete")
+    /// ```
+    fn carrot_method(&self): str {
+        match *self {
+            HttpVerb.Get => "Method.Get",
+            HttpVerb.Post => "Method.Post",
+            HttpVerb.Put => "Method.Put",
+            HttpVerb.Patch => "Method.Patch",
+            HttpVerb.Delete => "Method.Delete",
+        }
+    }
+}
+
+/// Location of an operation parameter.
+///
+/// ```
+/// use openapi.ParamLocation
+/// assert_eq(ParamLocation.Path, ParamLocation.Path)
+/// ```
+enum ParamLocation : Copy, Clone, Eq, Debug {
+    Path,
+    Query,
+    Header,
+}
+
+/// Supported schema types for generated Carrot models and operation signatures.
+///
+/// ```
+/// use openapi.SchemaType
+/// assert_eq(SchemaType.Str.carrot_type().as_str(), "String")
+/// ```
+enum SchemaType : Clone, Debug {
+    Str,
+    Int64,
+    Float64,
+    Bool,
+    Array(Heap<SchemaType>),
+    Ref(String),
+}
+
+SchemaType {
+    /// Returns the Carrot type spelling for this schema type.
+    ///
+    /// ```
+    /// use openapi.SchemaType
+    /// assert_eq(SchemaType.Int64.carrot_type().as_str(), "i64")
+    /// ```
+    fn carrot_type(&self): String {
+        match *self {
+            SchemaType.Str => "String".to_string(),
+            SchemaType.Int64 => "i64".to_string(),
+            SchemaType.Float64 => "f64".to_string(),
+            SchemaType.Bool => "bool".to_string(),
+            SchemaType.Array(inner) => format("List<{}>", (*inner).carrot_type()),
+            SchemaType.Ref(name) => name.clone(),
+        }
+    }
+}
+
+/// One field of a component object schema.
+///
+/// ```
+/// use openapi.{SchemaProperty, SchemaType}
+/// let prop = SchemaProperty {
+///     wire_name: "petTag".to_string(),
+///     field_name: "pet_tag".to_string(),
+///     ty: SchemaType.Str,
+///     required: false,
+/// }
+/// assert_eq(prop.field_name.as_str(), "pet_tag")
+/// ```
+struct SchemaProperty : Clone, Debug {
+    wire_name: String,
+    field_name: String,
+    ty: SchemaType,
+    required: bool,
+}
+
+/// One named object schema from `components.schemas`.
+///
+/// ```
+/// use openapi.{ObjectSchema, SchemaProperty}
+/// let schema = ObjectSchema { name: "Item".to_string(), properties: List<SchemaProperty>.new() }
+/// assert_eq(schema.name.as_str(), "Item")
+/// ```
+struct ObjectSchema : Clone, Debug {
+    name: String,
+    properties: List<SchemaProperty>,
+}
+
+/// One parameter of an OpenAPI operation.
+///
+/// ```
+/// use openapi.{OperationParam, ParamLocation, SchemaType}
+/// let param = OperationParam {
+///     wire_name: "petId".to_string(),
+///     param_name: "pet_id".to_string(),
+///     location: ParamLocation.Path,
+///     required: true,
+///     ty: SchemaType.Str,
+/// }
+/// assert(param.required)
+/// ```
+struct OperationParam : Clone, Debug {
+    wire_name: String,
+    param_name: String,
+    location: ParamLocation,
+    required: bool,
+    ty: SchemaType,
+}
+
+/// One parsed OpenAPI path operation.
+///
+/// ```
+/// use openapi.{HttpVerb, Operation, OperationParam}
+/// let op = Operation {
+///     operation_id: "ping".to_string(),
+///     method_name: "ping".to_string(),
+///     verb: HttpVerb.Get,
+///     path: "/ping".to_string(),
+///     summary: Option.None,
+///     params: List<OperationParam>.new(),
+///     request_body: Option.None,
+///     response_body: Option.None,
+///     expected_status: 200,
+/// }
+/// assert_eq(op.method_name.as_str(), "ping")
+/// ```
+struct Operation : Clone, Debug {
+    operation_id: String,
+    method_name: String,
+    verb: HttpVerb,
+    path: String,
+    summary: Option<String>,
+    params: List<OperationParam>,
+    request_body: Option<SchemaType>,
+    response_body: Option<SchemaType>,
+    expected_status: u16,
+}
+
+/// Parsed, normalized, and validated OpenAPI specification.
+///
+/// ```
+/// use openapi.parse_spec
+/// let raw = r#"{"openapi":"3.1.0","info":{"title":"Mini","version":"1.0"},"paths":{}}"#
+/// let spec = parse_spec(raw).unwrap()
+/// assert_eq(spec.title.as_str(), "Mini")
+/// ```
+struct OpenApiSpec : Clone, Debug {
+    openapi: String,
+    title: String,
+    version: String,
+    schemas: List<ObjectSchema>,
+    operations: List<Operation>,
+}
+
+/// Options controlling generated Carrot client code.
+///
+/// ```
+/// use openapi.CodegenOptions
+/// let opts = CodegenOptions.default()
+/// assert_eq(opts.client_name.as_str(), "ApiClient")
+/// ```
+struct CodegenOptions : Clone, Eq, Debug {
+    client_name: String,
+}
+
+CodegenOptions {
+    /// Returns the default code generation options (`ApiClient`).
+    ///
+    /// ```
+    /// use openapi.CodegenOptions
+    /// assert_eq(CodegenOptions.default().client_name.as_str(), "ApiClient")
+    /// ```
+    fn default(): CodegenOptions {
+        CodegenOptions { client_name: "ApiClient".to_string() }
+    }
+
+    /// Creates options with a custom generated client struct name.
+    ///
+    /// ```
+    /// use openapi.CodegenOptions
+    /// assert_eq(CodegenOptions.named("PetClient").client_name.as_str(), "PetClient")
+    /// ```
+    fn named(client_name: str): CodegenOptions {
+        CodegenOptions { client_name: client_name.to_string() }
+    }
+}
+
+priv fn obj_get(v: &json.Value, key: str): Option<json.Value> {
+    match *v {
+        json.Value.Object(entries) => {
+            for pair in entries.iter() {
+                if pair.0.as_str() == key {
+                    return Option.Some(pair.1.clone())
+                }
+            }
+            Option.None
+        }
+        _ => Option.None,
+    }
+}
+
+priv fn as_str_val(v: &json.Value): Option<String> {
+    match *v {
+        json.Value.String(s) => Option.Some(s.clone()),
+        _ => Option.None,
+    }
+}
+
+priv fn as_bool_val(v: &json.Value): Option<bool> {
+    match *v {
+        json.Value.Bool(b) => Option.Some(b),
+        _ => Option.None,
+    }
+}
+
+priv fn unescape_pointer_segment(seg: str): String {
+    let mut out = String.new()
+    let bytes = seg.as_bytes()
+    let mut i: usize = 0
+    while i < bytes.len() {
+        if bytes[i] == 126 && i + 1 < bytes.len() {
+            if bytes[i + 1] == 49 {
+                out.push('/')
+                i += 2
+                continue
+            }
+            if bytes[i + 1] == 48 {
+                out.push('~')
+                i += 2
+                continue
+            }
+        }
+        out.push(bytes[i] as char)
+        i += 1
+    }
+    out
+}
+
+priv fn resolve_local_ref(root: &json.Value, ref_str: str, visited: &mut List<String>): Result<
+    json.Value,
+    OpenApiError,
+> {
+    if !ref_str.starts_with("#/") {
+        return Result.Err(OpenApiError.RemoteRefRejected(ref_str.to_string()))
+    }
+    for seen in visited.iter() {
+        if seen.as_str() == ref_str {
+            return Result.Err(OpenApiError.RefCycle(ref_str.to_string()))
+        }
+    }
+    if visited.len() >= MAX_REF_DEPTH {
+        return Result.Err(OpenApiError.LimitExceeded("JSON Pointer `$ref` depth exceeded".to_string()))
+    }
+    visited.push(ref_str.to_string())
+    let tail = ref_str.get(2, ref_str.len()).unwrap()
+    let mut current = (*root).clone()
+    for seg in tail.split("/") {
+        let key = unescape_pointer_segment(seg)
+        match obj_get(&current, key.as_str()) {
+            Option.Some(next) => current = next,
+            Option.None => return Result.Err(OpenApiError.InvalidRef(ref_str.to_string())),
+        }
+    }
+    if let Option.Some(nested_val) = obj_get(&current, "$ref") {
+        if let Option.Some(nested_ref) = as_str_val(&nested_val) {
+            return resolve_local_ref(root, nested_ref.as_str(), visited)
+        }
+    }
+    Result.Ok(current)
+}
+
+priv fn check_all_refs(root: &json.Value, v: &json.Value, depth: usize): Result<(), OpenApiError> {
+    if depth > 64 {
+        return Result.Err(OpenApiError.LimitExceeded("JSON nesting depth exceeded".to_string()))
+    }
+    match *v {
+        json.Value.Object(entries) => {
+            for pair in entries.iter() {
+                if pair.0.as_str() == "$ref" {
+                    let target =
+                        as_str_val(&pair.1)
+                        orelse return Result.Err(
+                            OpenApiError.InvalidRef("`$ref` must be a string".to_string()),
+                        )
+                    let mut visited = List<String>.new()
+                    let _ = resolve_local_ref(root, target.as_str(), &mut visited)?
+                } else {
+                    check_all_refs(root, &pair.1, depth + 1)?
+                }
+            }
+            Result.Ok(())
+        }
+        json.Value.Array(items) => {
+            for item in items.iter() {
+                check_all_refs(root, &item, depth + 1)?
+            }
+            Result.Ok(())
+        }
+        _ => Result.Ok(()),
+    }
+}
+
+priv fn to_snake_case(raw: str): String {
+    let mut out = String.new()
+    let mut prev_lower_or_digit = false
+    for ch in raw.chars() {
+        let code = ch as u32
+        if code >= 65 && code <= 90 {
+            if prev_lower_or_digit && !out.is_empty() && !out.ends_with("_") {
+                out.push('_')
+            }
+            out.push(((code + 32) as u8) as char)
+            prev_lower_or_digit = false
+        } else if (code >= 97 && code <= 122) || (code >= 48 && code <= 57) {
+            out.push(ch)
+            prev_lower_or_digit = true
+        } else if !out.is_empty() && !out.ends_with("_") {
+            out.push('_')
+            prev_lower_or_digit = false
+        }
+    }
+    if out.is_empty() {
+        return "field".to_string()
+    }
+    let first = out.as_bytes()[0]
+    if first >= 48 && first <= 57 {
+        out = format("f_{out}")
+    }
+    if is_carrot_keyword(out.as_str()) {
+        out.push_str("_val")
+    }
+    out
+}
+
+priv fn is_carrot_keyword(name: str): bool {
+    name == "type"
+        || name == "fn"
+        || name == "let"
+        || name == "mut"
+        || name == "if"
+        || name == "else"
+        || name == "for"
+        || name == "in"
+        || name == "while"
+        || name == "loop"
+        || name == "match"
+        || name == "return"
+        || name == "struct"
+        || name == "enum"
+        || name == "interface"
+        || name == "use"
+        || name == "priv"
+        || name == "const"
+        || name == "static"
+        || name == "self"
+        || name == "true"
+        || name == "false"
+        || name == "as"
+        || name == "unsafe"
+        || name == "error"
+}
+
+priv fn is_valid_type_ident(name: str): bool {
+    if name.is_empty() {
+        return false
+    }
+    let bytes = name.as_bytes()
+    let first = bytes[0]
+    if !((first >= 65 && first <= 90) || (first >= 97 && first <= 122) || first == 95) {
+        return false
+    }
+    for i in 1..bytes.len() {
+        let b = bytes[i]
+        if !((b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_schema_type(root: &json.Value, schema: &json.Value, depth: usize): Result<SchemaType, OpenApiError> {
+    if depth > MAX_REF_DEPTH {
+        return Result.Err(OpenApiError.LimitExceeded("schema nesting depth exceeded".to_string()))
+    }
+    if let Option.Some(ref_val) = obj_get(schema, "$ref") {
+        let target =
+            as_str_val(&ref_val)
+            orelse return Result.Err(
+                OpenApiError.InvalidRef("`$ref` must be a string".to_string()),
+            )
+        let mut visited = List<String>.new()
+        let resolved = resolve_local_ref(root, target.as_str(), &mut visited)?
+        if target.starts_with("#/components/schemas/") {
+            let name = target.get(21, target.len()).unwrap()
+            if !is_valid_type_ident(name) {
+                return Result.Err(OpenApiError.InvalidSpec(format("invalid schema name `{name}`")))
+            }
+            return Result.Ok(SchemaType.Ref(name.to_string()))
+        }
+        return parse_schema_type(root, &resolved, depth + 1)
+    }
+    let ty_str = match obj_get(schema, "type") {
+        Option.Some(v) => match v {
+            json.Value.String(s) => s,
+            json.Value.Array(arr) => {
+                // OpenAPI 3.1 allows type arrays like ["string", "null"].
+                let mut picked = "".to_string()
+                for item in arr.iter() {
+                    if let Option.Some(s) = as_str_val(&item) {
+                        if s.as_str() != "null" {
+                            picked = s
+                            break
+                        }
+                    }
+                }
+                if picked.is_empty() {
+                    return Result.Err(OpenApiError.InvalidSpec("schema type array had no concrete type".to_string()))
+                }
+                picked
+            }
+            _ => return Result.Err(OpenApiError.InvalidSpec("schema `type` must be a string".to_string())),
+        }
+        Option.None => return Result.Err(OpenApiError.InvalidSpec("schema missing `type` or `$ref`".to_string())),
+    }
+    match ty_str.as_str() {
+        "string" => Result.Ok(SchemaType.Str),
+        "integer" => Result.Ok(SchemaType.Int64),
+        "number" => Result.Ok(SchemaType.Float64),
+        "boolean" => Result.Ok(SchemaType.Bool),
+        "array" => {
+            let items =
+                obj_get(schema, "items")
+                orelse return Result.Err(
+                    OpenApiError.InvalidSpec("array schema missing `items`".to_string()),
+                )
+            let inner = parse_schema_type(root, &items, depth + 1)?
+            Result.Ok(SchemaType.Array(Heap.new(inner)))
+        }
+        other => Result.Err(OpenApiError.InvalidSpec(format("unsupported inline schema type `{other}`"))),
+    }
+}
+
+priv fn sort_strings(items: &mut List<String>) {
+    items.sort_by(|a: &String, b: &String|: Ordering { a.as_str().cmp(&b.as_str()) })
+}
+
+priv fn parse_verb(name: str): Option<HttpVerb> {
+    match name {
+        "get" => Option.Some(HttpVerb.Get),
+        "post" => Option.Some(HttpVerb.Post),
+        "put" => Option.Some(HttpVerb.Put),
+        "patch" => Option.Some(HttpVerb.Patch),
+        "delete" => Option.Some(HttpVerb.Delete),
+        _ => Option.None,
+    }
+}
+
+priv fn verb_order(v: HttpVerb): u8 {
+    match v {
+        HttpVerb.Get => 0,
+        HttpVerb.Post => 1,
+        HttpVerb.Put => 2,
+        HttpVerb.Patch => 3,
+        HttpVerb.Delete => 4,
+    }
+}
+
+priv fn parse_status_code(key: str): Option<u16> {
+    if key.len() != 3 {
+        return Option.None
+    }
+    let mut val: u16 = 0
+    for b in key.as_bytes() {
+        if b < 48 || b > 57 {
+            return Option.None
+        }
+        val = val * 10 + ((b - 48) as u16)
+    }
+    Option.Some(val)
+}
+
+/// Parses and validates a local OpenAPI 3.1 / 3.0 JSON specification.
+///
+/// Rejects remote or external `$ref` targets and cyclic local `$ref` chains.
+///
+/// ```
+/// use openapi.parse_spec
+/// let raw = r#"{"openapi":"3.1.0","info":{"title":"Demo","version":"1.0"},"paths":{}}"#
+/// let spec = parse_spec(raw).unwrap()
+/// assert_eq(spec.openapi.as_str(), "3.1.0")
+/// ```
+fn parse_spec(source: str): Result<OpenApiSpec, OpenApiError> {
+    if source.len() > MAX_SPEC_BYTES {
+        return Result.Err(OpenApiError.LimitExceeded("OpenAPI specification exceeds 2 MiB".to_string()))
+    }
+    let doc = match json.Document.parse(source) {
+        Result.Ok(d) => d,
+        Result.Err(e) => return Result.Err(OpenApiError.InvalidJson(format("{e}"))),
+    }
+    let root = doc.root()
+    check_all_refs(root, root, 0)?
+
+    let openapi = match obj_get(root, "openapi") {
+        Option.Some(v) =>
+            as_str_val(&v)
+            orelse return Result.Err(
+                OpenApiError.InvalidSpec("`openapi` must be a string".to_string()),
+            ),
+        Option.None => return Result.Err(OpenApiError.InvalidSpec("missing `openapi` version field".to_string())),
+    }
+    if !openapi.starts_with("3.1.") && !openapi.starts_with("3.0.") {
+        return Result.Err(OpenApiError.UnsupportedVersion(openapi))
+    }
+
+    let info =
+        obj_get(root, "info")
+        orelse return Result.Err(
+            OpenApiError.InvalidSpec("missing `info` object".to_string()),
+        )
+    let title = match obj_get(&info, "title") {
+        Option.Some(v) =>
+            as_str_val(&v)
+            orelse return Result.Err(
+                OpenApiError.InvalidSpec("`info.title` must be a string".to_string()),
+            ),
+        Option.None => return Result.Err(OpenApiError.InvalidSpec("missing `info.title`".to_string())),
+    }
+    let version = match obj_get(&info, "version") {
+        Option.Some(v) =>
+            as_str_val(&v)
+            orelse return Result.Err(
+                OpenApiError.InvalidSpec("`info.version` must be a string".to_string()),
+            ),
+        Option.None => return Result.Err(OpenApiError.InvalidSpec("missing `info.version`".to_string())),
+    }
+
+    // Parse components.schemas in deterministic sorted order.
+    let mut schemas = List<ObjectSchema>.new()
+    if let Option.Some(components) = obj_get(root, "components") {
+        if let Option.Some(schemas_val) = obj_get(&components, "schemas") {
+            let schemas_copy = schemas_val.clone()
+            if let json.Value.Object(entries) = schemas_val {
+                if entries.len() > MAX_SCHEMAS {
+                    return Result.Err(OpenApiError.LimitExceeded("too many component schemas".to_string()))
+                }
+                let mut names = List<String>.new()
+                for pair in entries.iter() {
+                    names.push(pair.0.clone())
+                }
+                sort_strings(&mut names)
+                for name in names.iter() {
+                    if !is_valid_type_ident(name.as_str()) {
+                        return Result.Err(OpenApiError.InvalidSpec(format("invalid schema name `{name}`")))
+                    }
+                    let schema_val = obj_get(&schemas_copy, name.as_str()).unwrap()
+                    let mut req_names = List<String>.new()
+                    if let Option.Some(req_val) = obj_get(&schema_val, "required") {
+                        if let json.Value.Array(arr) = req_val {
+                            for r in arr.iter() {
+                                if let Option.Some(s) = as_str_val(&r) {
+                                    req_names.push(s)
+                                }
+                            }
+                        }
+                    }
+                    let mut props = List<SchemaProperty>.new()
+                    if let Option.Some(props_val) = obj_get(&schema_val, "properties") {
+                        let props_copy = props_val.clone()
+                        if let json.Value.Object(pentries) = props_val {
+                            let mut pnames = List<String>.new()
+                            for pair in pentries.iter() {
+                                pnames.push(pair.0.clone())
+                            }
+                            sort_strings(&mut pnames)
+                            for pname in pnames.iter() {
+                                let pval = obj_get(&props_copy, pname.as_str()).unwrap()
+                                let pty = parse_schema_type(root, &pval, 0)?
+                                let mut is_req = false
+                                for rn in req_names.iter() {
+                                    if rn.as_str() == pname.as_str() {
+                                        is_req = true
+                                        break
+                                    }
+                                }
+                                props.push(
+                                    SchemaProperty {
+                                        wire_name: pname.clone(),
+                                        field_name: to_snake_case(pname.as_str()),
+                                        ty: pty,
+                                        required: is_req,
+                                    },
+                                )
+                            }
+                        }
+                    }
+                    schemas.push(ObjectSchema { name: name.clone(), properties: props })
+                }
+            }
+        }
+    }
+
+    // Parse paths in deterministic sorted order.
+    let mut operations = List<Operation>.new()
+    let paths_val =
+        obj_get(root, "paths")
+        orelse return Result.Err(
+            OpenApiError.InvalidSpec("missing `paths` object".to_string()),
+        )
+    let paths_copy = paths_val.clone()
+    if let json.Value.Object(path_entries) = paths_val {
+        let mut path_keys = List<String>.new()
+        for pair in path_entries.iter() {
+            path_keys.push(pair.0.clone())
+        }
+        sort_strings(&mut path_keys)
+        for path_str in path_keys.iter() {
+            let item = obj_get(&paths_copy, path_str.as_str()).unwrap()
+            let verbs: [str; 5] = ["get", "post", "put", "patch", "delete"]
+            for vname in verbs {
+                let op_val = match obj_get(&item, vname) {
+                    Option.Some(v) => v,
+                    Option.None => continue,
+                }
+                if operations.len() >= MAX_OPERATIONS {
+                    return Result.Err(OpenApiError.LimitExceeded("too many OpenAPI operations".to_string()))
+                }
+                let verb = parse_verb(vname).unwrap()
+                let op_id = match obj_get(&op_val, "operationId") {
+                    Option.Some(v) => as_str_val(&v) orelse format("{vname}_{path_str}"),
+                    Option.None => format("{vname}_{path_str}"),
+                }
+                let summary = match obj_get(&op_val, "summary") {
+                    Option.Some(v) => as_str_val(&v),
+                    Option.None => Option.None,
+                }
+                let mut params = List<OperationParam>.new()
+                if let Option.Some(params_val) = obj_get(&op_val, "parameters") {
+                    if let json.Value.Array(parr) = params_val {
+                        for raw_p in parr.iter() {
+                            let resolved_p = if let Option.Some(rv) = obj_get(&raw_p, "$ref") {
+                                let t = as_str_val(&rv).unwrap()
+                                let mut vis = List<String>.new()
+                                resolve_local_ref(root, t.as_str(), &mut vis)?
+                            } else {
+                                raw_p.clone()
+                            }
+                            let pname = match obj_get(&resolved_p, "name") {
+                                Option.Some(v) =>
+                                    as_str_val(&v)
+                                    orelse return Result.Err(
+                                        OpenApiError.InvalidSpec("parameter missing `name`".to_string()),
+                                    ),
+                                Option.None => return Result.Err(
+                                    OpenApiError.InvalidSpec("parameter missing `name`".to_string()),
+                                ),
+                            }
+                            let in_str = match obj_get(&resolved_p, "in") {
+                                Option.Some(v) => as_str_val(&v) orelse "query".to_string(),
+                                Option.None => "query".to_string(),
+                            }
+                            let loc = match in_str.as_str() {
+                                "path" => ParamLocation.Path,
+                                "query" => ParamLocation.Query,
+                                "header" => ParamLocation.Header,
+                                other => return Result.Err(
+                                    OpenApiError.InvalidSpec(format("unsupported parameter location `{other}`")),
+                                ),
+                            }
+                            let required = match obj_get(&resolved_p, "required") {
+                                Option.Some(v) => as_bool_val(&v) orelse (loc == ParamLocation.Path),
+                                Option.None => loc == ParamLocation.Path,
+                            }
+                            let pschema =
+                                obj_get(&resolved_p, "schema")
+                                orelse return Result.Err(
+                                    OpenApiError.InvalidSpec(format("parameter `{pname}` missing `schema`")),
+                                )
+                            let pty = parse_schema_type(root, &pschema, 0)?
+                            params.push(
+                                OperationParam {
+                                    wire_name: pname.clone(),
+                                    param_name: to_snake_case(pname.as_str()),
+                                    location: loc,
+                                    required,
+                                    ty: pty,
+                                },
+                            )
+                        }
+                    }
+                }
+
+                // Request body (application/json).
+                let mut req_body: Option<SchemaType> = Option.None
+                if let Option.Some(rb_raw) = obj_get(&op_val, "requestBody") {
+                    let rb = if let Option.Some(rv) = obj_get(&rb_raw, "$ref") {
+                        let t = as_str_val(&rv).unwrap()
+                        let mut vis = List<String>.new()
+                        resolve_local_ref(root, t.as_str(), &mut vis)?
+                    } else {
+                        rb_raw
+                    }
+                    if let Option.Some(content) = obj_get(&rb, "content") {
+                        if let Option.Some(app_json) = obj_get(&content, "application/json") {
+                            if let Option.Some(s) = obj_get(&app_json, "schema") {
+                                req_body = Option.Some(parse_schema_type(root, &s, 0)?)
+                            }
+                        }
+                    }
+                }
+
+                // Responses: pick lowest 2xx status code deterministically.
+                let mut expected_status: u16 = 200
+                let mut resp_body: Option<SchemaType> = Option.None
+                if let Option.Some(responses) = obj_get(&op_val, "responses") {
+                    let responses_copy = responses.clone()
+                    if let json.Value.Object(rentries) = responses {
+                        let mut best_code: u16 = 999
+                        let mut best_key = "".to_string()
+                        for rpair in rentries.iter() {
+                            if let Option.Some(code) = parse_status_code(rpair.0.as_str()) {
+                                if code >= 200 && code < 300 && code < best_code {
+                                    best_code = code
+                                    best_key = rpair.0.clone()
+                                }
+                            }
+                        }
+                        if best_code < 999 {
+                            expected_status = best_code
+                            let r_raw = obj_get(&responses_copy, best_key.as_str()).unwrap()
+                            let r = if let Option.Some(rv) = obj_get(&r_raw, "$ref") {
+                                let t = as_str_val(&rv).unwrap()
+                                let mut vis = List<String>.new()
+                                resolve_local_ref(root, t.as_str(), &mut vis)?
+                            } else {
+                                r_raw
+                            }
+                            if let Option.Some(content) = obj_get(&r, "content") {
+                                if let Option.Some(app_json) = obj_get(&content, "application/json") {
+                                    if let Option.Some(s) = obj_get(&app_json, "schema") {
+                                        resp_body = Option.Some(parse_schema_type(root, &s, 0)?)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                operations.push(
+                    Operation {
+                        operation_id: op_id.clone(),
+                        method_name: to_snake_case(op_id.as_str()),
+                        verb,
+                        path: path_str.clone(),
+                        summary,
+                        params,
+                        request_body: req_body,
+                        response_body: resp_body,
+                        expected_status,
+                    },
+                )
+            }
+        }
+    }
+
+    operations.sort_by(|a: &Operation, b: &Operation|: Ordering {
+        let p = a.path.as_str().cmp(&b.path.as_str())
+        if p != Ordering.Equal {
+            return p
+        }
+        verb_order(a.verb).cmp(&verb_order(b.verb))
+    })
+
+    Result.Ok(OpenApiSpec { openapi, title, version, schemas, operations })
+}
+
+priv fn escape_carrot_str(s: str): String {
+    let mut out = String.new()
+    for ch in s.chars() {
+        if ch == '\\' {
+            out.push_str(r#"\\"#)
+        } else if ch == '"' {
+            out.push_str(r#"\""#)
+        } else if ch == '{' {
+            out.push_str(r#"{{"#)
+        } else if ch == '}' {
+            out.push_str(r#"}}"#)
+        } else if ch == '\n' {
+            out.push_str(r#"\n"#)
+        } else {
+            out.push(ch)
+        }
+    }
+    out
+}
+
+priv fn param_sig_type(p: &OperationParam): String {
+    match p.ty {
+        SchemaType.Str => if p.required { "str".to_string() } else { "Option<String>".to_string() }
+        _ => {
+            let t = p.ty.carrot_type()
+            if p.required {
+                t
+            } else {
+                format("Option<{t}>")
+            }
+        }
+    }
+}
+
+priv fn value_to_str_expr(name: str, ty: &SchemaType, is_str_view: bool): String {
+    match *ty {
+        SchemaType.Str => if is_str_view { name.to_string() } else { format("{name}.as_str()") }
+        _ => format("format(\"{{}}\", {name}).as_str()"),
+    }
+}
+
+/// Generates deterministic edition-2027 Carrot HTTP client source code from a parsed `OpenApiSpec`.
+///
+/// The generated module includes typed `Serialize, Deserialize` model structs, an explicit `AuthConfig`
+/// hook (no hardcoded or logged credentials), URL-encoded path/query parameters, and typed JSON methods.
+///
+/// ```
+/// use openapi.{CodegenOptions, generate_client, parse_spec}
+/// let raw = r#"{"openapi":"3.1.0","info":{"title":"Mini","version":"1.0"},"paths":{}}"#
+/// let spec = parse_spec(raw).unwrap()
+/// let code = generate_client(&spec, &CodegenOptions.default()).unwrap()
+/// assert(code.contains("struct ApiClient"))
+/// ```
+fn generate_client(spec: &OpenApiSpec, options: &CodegenOptions): Result<String, OpenApiError> {
+    if !is_valid_type_ident(options.client_name.as_str()) {
+        return Result.Err(OpenApiError.InvalidSpec(format("invalid client name `{}`", options.client_name)))
+    }
+    let mut out = String.new()
+    out.push_str(format("//! Generated typed Carrot client for {} ({}).\n", spec.title, spec.version).as_str())
+    out.push_str("//! Generated deterministically by the `openapi` package. Do not edit by hand.\n\n")
+    out.push_str("use std.encoding.url_encode\n")
+    out.push_str("use std.serialize.rename\n\n")
+    out.push_str(r#"use http.{Client, Method, Request}"#)
+    out.push('\n')
+    out.push_str("use json\n\n")
+
+    out.push_str("/// Explicit authentication hook applied to outgoing requests.\n")
+    out.push_str("enum AuthConfig : Clone {{\n")
+    out.push_str("    None,\n")
+    out.push_str("    Bearer(String),\n")
+    out.push_str("    Header(String, String),\n")
+    out.push_str("}}\n\n")
+
+    out.push_str("/// Typed client error returned by generated API calls.\n")
+    out.push_str("error enum ClientError : Debug {{\n")
+    out.push_str("    Http(String) \"HTTP request failed: {{0}}\",\n")
+    out.push_str("    Status(u16, String) \"unexpected HTTP status {{0}}: {{1}}\",\n")
+    out.push_str("    Json(String) \"JSON codec failed: {{0}}\",\n")
+    out.push_str("}}\n\n")
+
+    // Emit sorted component structs.
+    for schema in spec.schemas.iter() {
+        out.push_str(format("struct {} : Clone, Eq, Debug, Serialize, Deserialize {{\n", schema.name).as_str())
+        for prop in schema.properties.iter() {
+            if prop.wire_name != prop.field_name {
+                out.push_str(format("    #[rename(\"{}\")]\n", escape_carrot_str(prop.wire_name.as_str())).as_str())
+            }
+            let base = prop.ty.carrot_type()
+            let ty_str = if prop.required { base } else { format("Option<{base}>") }
+            out.push_str(format("    {}: {},\n", prop.field_name, ty_str).as_str())
+        }
+        out.push_str("}}\n\n")
+    }
+
+    let cname = options.client_name.as_str()
+    out.push_str(format("struct {cname} {{\n").as_str())
+    out.push_str("    base_url: String,\n")
+    out.push_str("    client: Client,\n")
+    out.push_str("    auth: AuthConfig,\n")
+    out.push_str("}}\n\n")
+
+    out.push_str(format("{cname} {{\n").as_str())
+    out.push_str(format("    fn new(base_url: str): {cname} {{\n").as_str())
+    out.push_str(format("        {cname}.with_auth(base_url, AuthConfig.None)\n").as_str())
+    out.push_str("    }}\n\n")
+    out.push_str(format("    fn with_auth(base_url: str, auth: AuthConfig): {cname} {{\n").as_str())
+    out.push_str("        let mut client = Client.new()\n")
+    out.push_str("        client.proxy_from_env = false\n")
+    out.push_str("        let trimmed = match base_url.strip_suffix(\"/\") {{\n")
+    out.push_str("            Option.Some(s) => s.to_string(),\n")
+    out.push_str("            Option.None => base_url.to_string(),\n")
+    out.push_str("        }}\n")
+    out.push_str(format("        {cname} {{ base_url: trimmed, client, auth }}\n").as_str())
+    out.push_str("    }}\n\n")
+    out.push_str("    priv fn apply_auth(&self, req: Request): Request {{\n")
+    out.push_str("        match self.auth {{\n")
+    out.push_str("            AuthConfig.None => req,\n")
+    out.push_str(
+        "            AuthConfig.Bearer(token) => req.header(\"Authorization\", format(\"Bearer {{token}}\").as_str()),\n",
+    )
+    out.push_str("            AuthConfig.Header(name, value) => req.header(name.as_str(), value.as_str()),\n")
+    out.push_str("        }}\n")
+    out.push_str("    }}\n")
+
+    for op in spec.operations.iter() {
+        out.push_str("\n")
+        if let Option.Some(sum) = op.summary {
+            out.push_str(format("    /// {sum}\n").as_str())
+        }
+        let mut sig_params = "&mut self".to_string()
+        for p in op.params.iter() {
+            sig_params.push_str(format(", {}: {}", p.param_name, param_sig_type(&p)).as_str())
+        }
+        if let Option.Some(rb) = op.request_body {
+            sig_params.push_str(format(", body: &{}", rb.carrot_type()).as_str())
+        }
+        let ret_ty = match op.response_body {
+            Option.Some(rt) => rt.carrot_type(),
+            Option.None => "()".to_string(),
+        }
+        out.push_str(format("    fn {}({sig_params}): Result<{ret_ty}, ClientError> {{\n", op.method_name).as_str())
+
+        // Build URL with path parameter substitution.
+        out.push_str(
+            format(
+                "        let mut url = format(\"{{}}{{}}\", self.base_url, \"{}\")\n",
+                escape_carrot_str(op.path.as_str()),
+            ).as_str(),
+        )
+        for p in op.params.iter() {
+            if p.location == ParamLocation.Path {
+                let placeholder = format("{{{}}}", p.wire_name)
+                let val_expr = value_to_str_expr(p.param_name.as_str(), &p.ty, p.required)
+                out.push_str(
+                    format(
+                        "        url = url.replace(\"{}\", url_encode({val_expr}).as_str())\n",
+                        escape_carrot_str(placeholder.as_str()),
+                    ).as_str(),
+                )
+            }
+        }
+
+        // Append query parameters.
+        let mut has_query = false
+        for p in op.params.iter() {
+            if p.location == ParamLocation.Query {
+                has_query = true
+                break
+            }
+        }
+        if has_query {
+            out.push_str("        let mut sep = \"?\"\n")
+            for p in op.params.iter() {
+                if p.location == ParamLocation.Query {
+                    let key_enc = url_encode(p.wire_name.as_str())
+                    if p.required {
+                        let val_expr = value_to_str_expr(p.param_name.as_str(), &p.ty, true)
+                        out.push_str(
+                            format(
+                                "        url.push_str(format(\"{{sep}}{key_enc}={{}}\", url_encode({val_expr})).as_str())\n",
+                            ).as_str(),
+                        )
+                        out.push_str("        sep = \"&\"\n")
+                    } else {
+                        let val_expr = value_to_str_expr("v", &p.ty, false)
+                        out.push_str(format("        if let Option.Some(v) = {} {{\n", p.param_name).as_str())
+                        out.push_str(
+                            format(
+                                "            url.push_str(format(\"{{sep}}{key_enc}={{}}\", url_encode({val_expr})).as_str())\n",
+                            ).as_str(),
+                        )
+                        out.push_str("            sep = \"&\"\n")
+                        out.push_str("        }}\n")
+                    }
+                }
+            }
+        }
+
+        out.push_str(
+            format(
+                "        let mut req = Request.new({}, url.as_str()).map_err(|e| ClientError.Http(format(\"{{e}}\")))?\n",
+                op.verb.carrot_method(),
+            ).as_str(),
+        )
+        out.push_str("        req = self.apply_auth(req)\n")
+        for p in op.params.iter() {
+            if p.location == ParamLocation.Header {
+                let hname = escape_carrot_str(p.wire_name.as_str())
+                if p.required {
+                    let val_expr = value_to_str_expr(p.param_name.as_str(), &p.ty, true)
+                    out.push_str(format("        req = req.header(\"{hname}\", {val_expr})\n").as_str())
+                } else {
+                    let val_expr = value_to_str_expr("v", &p.ty, false)
+                    out.push_str(format("        if let Option.Some(v) = {} {{\n", p.param_name).as_str())
+                    out.push_str(format("            req = req.header(\"{hname}\", {val_expr})\n").as_str())
+                    out.push_str("        }}\n")
+                }
+            }
+        }
+        if op.request_body.is_some() {
+            out.push_str(
+                "        let payload = json.to_string(body).map_err(|e| ClientError.Json(format(\"{{e}}\")))?\n",
+            )
+            out.push_str(
+                "        req = req.header(\"Content-Type\", \"application/json\").body_text(payload.as_str())\n",
+            )
+        }
+        out.push_str(
+            "        let mut resp = self.client.send(&req).map_err(|e| ClientError.Http(format(\"{{e}}\")))?\n",
+        )
+        out.push_str("        let text = resp.text().map_err(|e| ClientError.Http(format(\"{{e}}\")))?\n")
+        out.push_str("        if resp.status < 200 || resp.status >= 300 {{\n")
+        out.push_str("            return Result.Err(ClientError.Status(resp.status, text))\n")
+        out.push_str("        }}\n")
+        match op.response_body {
+            Option.Some(rt) => {
+                out.push_str(
+                    format(
+                        "        json.from_str<{}>(text.as_str()).map_err(|e| ClientError.Json(format(\"{{e}}\")))\n",
+                        rt.carrot_type(),
+                    ).as_str(),
+                )
+            }
+            Option.None => {
+                out.push_str("        let _ = text\n")
+                out.push_str("        Result.Ok(())\n")
+            }
+        }
+        out.push_str("    }}\n")
+    }
+    out.push_str("}}\n")
+    Result.Ok(out)
+}
+
+priv const PETSTORE_FIXTURE: str = embed("fixtures/petstore.openapi.json")
+
+test "parses pinned OpenAPI 3.1 fixture and generates deterministic Carrot client" {
+    let spec = parse_spec(PETSTORE_FIXTURE)?
+    assert_eq(spec.openapi.as_str(), "3.1.0")?
+    assert_eq(spec.title.as_str(), "Carrot Petstore")?
+    assert_eq(spec.schemas.len(), 3)?
+    assert_eq(spec.schemas[0].name.as_str(), "NewPet")?
+    assert_eq(spec.schemas[1].name.as_str(), "Pet")?
+    assert_eq(spec.schemas[2].name.as_str(), "PetTag")?
+    assert_eq(spec.operations.len(), 5)?
+
+    let opts = CodegenOptions.named("PetstoreClient")
+    let first = generate_client(&spec, &opts)?
+    let second = generate_client(&spec, &opts)?
+    assert_eq(first.as_str(), second.as_str())?
+
+    assert(first.contains("struct PetstoreClient"))?
+    assert(first.contains("#[rename(\"petTag\")]"))?
+    assert(
+        first.contains(
+            "fn list_pets(&mut self, limit: Option<i64>, tag: Option<String>): Result<List<Pet>, ClientError>",
+        ),
+    )?
+    assert(first.contains("fn create_pet(&mut self, body: &NewPet): Result<Pet, ClientError>"))?
+    assert(first.contains("fn get_pet(&mut self, pet_id: str): Result<Pet, ClientError>"))?
+    assert(first.contains("fn update_pet(&mut self, pet_id: str, body: &NewPet): Result<Pet, ClientError>"))?
+    assert(first.contains("fn delete_pet(&mut self, pet_id: str): Result<(), ClientError>"))?
+    assert(first.contains("AuthConfig.Bearer"))?
+}
+
+test "rejects remote and cyclic $ref targets without network access" {
+    let remote = r#"{
+        "openapi": "3.1.0",
+        "info": { "title": "Bad", "version": "1.0.0" },
+        "paths": {
+            "/x": {
+                "get": {
+                    "operationId": "getX",
+                    "responses": {
+                        "200": {
+                            "description": "ok",
+                            "content": { "application/json": { "schema": { "$ref": "https://example.com/evil.json#/A" } } }
+                        }
+                    }
+                }
+            }
+        }
+    }"#
+    match parse_spec(remote) {
+        Result.Err(OpenApiError.RemoteRefRejected(r)) => assert(r.contains("https://example.com"))?,
+        other => panic(format("expected RemoteRefRejected, got {other:?}")),
+    }
+
+    let file_ref = r#"{
+        "openapi": "3.1.0",
+        "info": { "title": "Bad", "version": "1.0.0" },
+        "paths": {},
+        "components": {
+            "schemas": {
+                "A": { "$ref": "./other.json#/A" }
+            }
+        }
+    }"#
+    match parse_spec(file_ref) {
+        Result.Err(OpenApiError.RemoteRefRejected(_)) => {}
+        other => panic(format("expected RemoteRefRejected for relative file ref, got {other:?}")),
+    }
+
+    let cyclic = r##"{
+        "openapi": "3.1.0",
+        "info": { "title": "Loop", "version": "1.0.0" },
+        "paths": {},
+        "components": {
+            "schemas": {
+                "A": { "$ref": "#/components/schemas/B" },
+                "B": { "$ref": "#/components/schemas/A" }
+            }
+        }
+    }"##
+    match parse_spec(cyclic) {
+        Result.Err(OpenApiError.RefCycle(_)) => {}
+        other => panic(format("expected RefCycle, got {other:?}")),
+    }
+}
+
+test "rejects unsupported OpenAPI versions" {
+    let swagger2 = r#"{"openapi":"2.0","info":{"title":"Old","version":"1.0"},"paths":{}}"#
+    match parse_spec(swagger2) {
+        Result.Err(OpenApiError.UnsupportedVersion(v)) => assert_eq(v.as_str(), "2.0")?,
+        other => panic(format("expected UnsupportedVersion, got {other:?}")),
+    }
+}

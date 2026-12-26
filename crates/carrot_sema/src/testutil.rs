@@ -15,7 +15,7 @@ pub(crate) fn lang_globals() -> Globals {
 pub(crate) fn settled(mut g: Globals) -> Globals {
     let requests: Vec<Request> = g.requests.borrow_mut().drain(..).collect();
     for request in requests {
-        if let Request::Adt(template, args) = request {
+        if let Request::Adt(template, args, _) = request {
             g.test_instance(template, args);
         }
     }
