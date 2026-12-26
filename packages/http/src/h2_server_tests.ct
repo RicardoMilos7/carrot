@@ -710,6 +710,12 @@ test "a handler that does not read an upload does not stop the connection" {
     let mut peer = Peer.connect(server.addr.as_str())
     for i in 0..4 {
         let id = (2 * i + 1) as u32
+        // The answer to the last request may come before the credit of its bytes.
+        while peer.window < 32768 {
+            let frame = peer.next()
+            assert(frame.kind != GOAWAY)?
+            peer.account(&frame)
+        }
         let fields = request_fields("POST", "/refuse")
         peer.headers(id, &fields, false)
         let chunk = filled(16384)

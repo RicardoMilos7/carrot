@@ -1,0 +1,797 @@
+//! The CPU form of every step a `Pipeline` runs. Each mirrors a shader in `shaders/`, in the same `f32` arithmetic,
+//! and works on packed RGBA8. The raw loops stay inside buffers sized from the same width and height.
+
+priv use par.{address, par_rows, slice_address, unwritten}
+
+/// Packed RGBA8 pixels between two steps.
+priv struct Pixels {
+    w: usize,
+    h: usize,
+    data: List<u8>,
+}
+
+/// The pixels a kernel reads.
+priv struct View : Copy, Clone {
+    w: usize,
+    h: usize,
+    data: [u8],
+}
+
+Pixels {
+    priv fn view(&self): View {
+        View { w: self.w, h: self.h, data: self.data.as_slice() }
+    }
+}
+
+/// What each output position of one axis reads: `taps` weights starting at `first`.
+priv struct Weights : Clone {
+    first: List<u32>,
+    taps: usize,
+    values: List<f32>,
+}
+
+/// A rounded channel; the conversion saturates to `0..=255`.
+priv fn byte(v: f32): u8 {
+    (v + 0.5) as u8
+}
+
+priv unsafe fn write_straight(at: CPtr<u8>, r: f32, g: f32, b: f32, a: f32) {
+    if a <= 0.0 {
+        *(at as CPtr<u32>) = 0
+        return
+    }
+    let k = 255.0 / a
+    *at = byte(r * k)
+    *(at + 1) = byte(g * k)
+    *(at + 2) = byte(b * k)
+    *(at + 3) = byte(a)
+}
+
+priv fn separable(src: View, w: usize, h: usize, x: &Weights, y: &Weights, premultiply: bool): Pixels {
+    let sw = src.w
+    let from = slice_address(src.data)
+    let middle = unsafe { unwritten<f32>(w * src.h * 4) }
+    let mid = address(&middle)
+    let (x_first, x_values, x_taps) = (address(&x.first), address(&x.values), x.taps)
+    par_rows(src.h, w * x_taps + sw, |lo, hi| {
+        unsafe {
+            let row = unwritten<f32>(sw * 4)
+            let line = address(&row) as CPtr<f32>
+            let first = x_first as CPtr<u32>
+            let values = x_values as CPtr<f32>
+            for at_y in lo..hi {
+                let input = (from as CPtr<u8>) + at_y * sw * 4
+                if premultiply {
+                    for i in 0..sw {
+                        let p = i * 4
+                        let a = *(input + p + 3) as f32
+                        let k = a / 255.0
+                        *(line + p) = *(input + p) as f32 * k
+                        *(line + p + 1) = *(input + p + 1) as f32 * k
+                        *(line + p + 2) = *(input + p + 2) as f32 * k
+                        *(line + p + 3) = a
+                    }
+                } else {
+                    for i in 0..sw * 4 {
+                        *(line + i) = *(input + i) as f32
+                    }
+                }
+                let out = (mid as CPtr<f32>) + at_y * w * 4
+                for i in 0..w {
+                    let mut p = line + *(first + i) as usize * 4
+                    let mut k = values + i * x_taps
+                    let end = k + x_taps
+                    let mut r: f32 = 0.0
+                    let mut g: f32 = 0.0
+                    let mut b: f32 = 0.0
+                    let mut a: f32 = 0.0
+                    while k != end {
+                        let weight = *k
+                        r = r + *p * weight
+                        g = g + *(p + 1) * weight
+                        b = b + *(p + 2) * weight
+                        a = a + *(p + 3) * weight
+                        p = p + 4
+                        k = k + 1
+                    }
+                    *(out + i * 4) = r
+                    *(out + i * 4 + 1) = g
+                    *(out + i * 4 + 2) = b
+                    *(out + i * 4 + 3) = a
+                }
+            }
+        }
+    })
+    let out = unsafe { unwritten<u8>(w * h * 4) }
+    let to = address(&out)
+    let (y_first, y_values, y_taps) = (address(&y.first), address(&y.values), y.taps)
+    par_rows(h, w * (y_taps + 2), |lo, hi| {
+        unsafe {
+            let row = unwritten<f32>(w * 4)
+            let sum = address(&row) as CPtr<f32>
+            for at_y in lo..hi {
+                let first = *((y_first as CPtr<u32>) + at_y) as usize
+                let values = (y_values as CPtr<f32>) + at_y * y_taps
+                for i in 0..w * 4 {
+                    *(sum + i) = 0.0
+                }
+                for k in 0..y_taps {
+                    let weight = *(values + k)
+                    if weight != 0.0 {
+                        let line = (mid as CPtr<f32>) + (first + k) * w * 4
+                        for i in 0..w * 4 {
+                            *(sum + i) = *(sum + i) + *(line + i) * weight
+                        }
+                    }
+                }
+                let output = (to as CPtr<u8>) + at_y * w * 4
+                if premultiply {
+                    for i in 0..w {
+                        let p = sum + i * 4
+                        write_straight(output + i * 4, *p, *(p + 1), *(p + 2), *(p + 3))
+                    }
+                } else {
+                    for i in 0..w * 4 {
+                        *(output + i) = byte(*(sum + i))
+                    }
+                }
+            }
+        }
+    })
+    Pixels { w: w, h: h, data: out }
+}
+
+/// Calls `f(source pixel address, output pixel address, x, y)` for every pixel, writing an image of the same size.
+priv fn each_pixel<F: Fn(CPtr<u8>, CPtr<u8>, usize, usize) + Send + Sync>(src: View, work: usize, f: F): Pixels {
+    let w = src.w
+    let from = slice_address(src.data)
+    let out = unsafe { unwritten<u8>(w * src.h * 4) }
+    let to = address(&out)
+    let run = &f
+    par_rows(src.h, w * work, |lo, hi| {
+        for y in lo..hi {
+            for x in 0..w {
+                let at = (y * w + x) * 4
+                unsafe { run((from as CPtr<u8>) + at, (to as CPtr<u8>) + at, x, y) }
+            }
+        }
+    })
+    Pixels { w: w, h: src.h, data: out }
+}
+
+priv fn nearest(src: View, w: usize, h: usize): Pixels {
+    let from = slice_address(src.data)
+    let out = unsafe { unwritten<u8>(w * h * 4) }
+    let to = address(&out)
+    let (sw, sh) = (src.w, src.h)
+    par_rows(h, w * 2, |lo, hi| {
+        unsafe {
+            for y in lo..hi {
+                let line = (from as CPtr<u32>) + y * sh / h * sw
+                let output = (to as CPtr<u32>) + y * w
+                for x in 0..w {
+                    *(output + x) = *(line + x * sw / w)
+                }
+            }
+        }
+    })
+    Pixels { w: w, h: h, data: out }
+}
+
+/// Moves whole pixels: output `(x, y)` reads `(m0*x + m1*y + m2, m3*x + m4*y + m5)`, which is always in bounds.
+priv fn relocate(src: View, w: usize, h: usize, m: [i32; 6]): Pixels {
+    let from = slice_address(src.data)
+    let out = unsafe { unwritten<u8>(w * h * 4) }
+    let to = address(&out)
+    let sw = src.w as isize
+    let step = m[0] as isize + m[3] as isize * sw
+    par_rows(h, w * 2, |lo, hi| {
+        unsafe {
+            for y in lo..hi {
+                let x0 = m[1] as isize * y as isize + m[2] as isize
+                let y0 = m[4] as isize * y as isize + m[5] as isize
+                let mut at = y0 * sw + x0
+                let output = (to as CPtr<u32>) + y * w
+                for x in 0..w {
+                    *(output + x) = *((from as CPtr<u32>) + at as usize)
+                    at = at + step
+                }
+            }
+        }
+    })
+    Pixels { w: w, h: h, data: out }
+}
+
+priv fn matrix(src: View, m: [f32; 20]): Pixels {
+    each_pixel(src, 8, |p, q, _x, _y| {
+        unsafe {
+            let r = *p as f32
+            let g = *(p + 1) as f32
+            let b = *(p + 2) as f32
+            let a = *(p + 3) as f32
+            *q = byte(m[0] * r + m[1] * g + m[2] * b + m[3] * a + m[4])
+            *(q + 1) = byte(m[5] * r + m[6] * g + m[7] * b + m[8] * a + m[9])
+            *(q + 2) = byte(m[10] * r + m[11] * g + m[12] * b + m[13] * a + m[14])
+            *(q + 3) = byte(m[15] * r + m[16] * g + m[17] * b + m[18] * a + m[19])
+        }
+    })
+}
+
+/// `table` has 256 entries for red, then green, blue, and alpha.
+priv fn table(src: View, table: &List<u8>): Pixels {
+    let t = address(table)
+    each_pixel(src, 4, |p, q, _x, _y| {
+        unsafe {
+            let map = t as CPtr<u8>
+            *q = *(map + *p as usize)
+            *(q + 1) = *(map + 256 + *(p + 1) as usize)
+            *(q + 2) = *(map + 512 + *(p + 2) as usize)
+            *(q + 3) = *(map + 768 + *(p + 3) as usize)
+        }
+    })
+}
+
+priv fn luma(r: f32, g: f32, b: f32): f32 {
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+priv fn mix_bits(v: u32): u32 {
+    let state = v.wrapping_mul(747796405).wrapping_add(2891336453)
+    let word = ((state >> ((state >> 28) + 4)) ^ state).wrapping_mul(277803737)
+    (word >> 22) ^ word
+}
+
+priv fn vibrance(src: View, amount: f32): Pixels {
+    each_pixel(src, 12, |p, q, _x, _y| {
+        unsafe {
+            let r = *p as f32
+            let g = *(p + 1) as f32
+            let b = *(p + 2) as f32
+            let high = r.max(g.max(b))
+            let low = r.min(g.min(b))
+            let gray = luma(r, g, b)
+            let k = 1.0 + amount * (1.0 - (high - low) / 255.0)
+            *q = byte(gray + (r - gray) * k)
+            *(q + 1) = byte(gray + (g - gray) * k)
+            *(q + 2) = byte(gray + (b - gray) * k)
+            *(q + 3) = *(p + 3)
+        }
+    })
+}
+
+priv fn vignette(src: View, amount: f32, start: f32): Pixels {
+    let hw = src.w as f32 * 0.5
+    let hh = src.h as f32 * 0.5
+    each_pixel(src, 12, |p, q, x, y| {
+        unsafe {
+            let dx = (x as f32 + 0.5 - hw) / hw
+            let dy = (y as f32 + 0.5 - hh) / hh
+            let r = ((dx * dx + dy * dy) * 0.5).sqrt()
+            let t = ((r - start) / (1.0 - start).max(0.000001)).clamp(0.0, 1.0)
+            let k = 1.0 - amount * t * t * (3.0 - 2.0 * t)
+            *q = byte(*p as f32 * k)
+            *(q + 1) = byte(*(p + 1) as f32 * k)
+            *(q + 2) = byte(*(p + 2) as f32 * k)
+            *(q + 3) = *(p + 3)
+        }
+    })
+}
+
+priv fn noise(src: View, amount: u32, seed: u32, monochrome: bool): Pixels {
+    let span = amount * 2 + 1
+    each_pixel(src, 16, |p, q, x, y| {
+        unsafe {
+            let key = mix_bits(seed.wrapping_add(mix_bits((x as u32).wrapping_add(mix_bits(y as u32)))))
+            for c in 0..3 as u32 {
+                let bits = if monochrome { key } else { key.wrapping_add(c) }
+                let shift = (mix_bits(bits) % span) as i32 - amount as i32
+                *(q + c as usize) = byte((*(p + c as usize) as i32 + shift) as f32)
+            }
+            *(q + 3) = *(p + 3)
+        }
+    })
+}
+
+priv fn chroma_key(src: View, key: [f32; 3], tolerance: f32, softness: f32): Pixels {
+    each_pixel(src, 16, |p, q, _x, _y| {
+        unsafe {
+            let r = *p as f32 - key[0]
+            let g = *(p + 1) as f32 - key[1]
+            let b = *(p + 2) as f32 - key[2]
+            let y = 0.299 * r + 0.587 * g + 0.114 * b
+            let cb = (b - y) * 0.564
+            let cr = (r - y) * 0.713
+            let k = (((cb * cb + cr * cr).sqrt() - tolerance) / softness.max(0.000001)).clamp(0.0, 1.0)
+            *(q as CPtr<u32>) = *(p as CPtr<u32>)
+            *(q + 3) = byte(*(p + 3) as f32 * k)
+        }
+    })
+}
+
+priv fn edge(i: isize, len: usize): usize {
+    if i < 0 {
+        0
+    } else if i as usize >= len {
+        len - 1
+    } else {
+        i as usize
+    }
+}
+
+priv struct Tap : Copy, Clone {
+    x: isize,
+    y: isize,
+    weight: f32,
+}
+
+priv fn convolve(src: View, radius: usize, weights: &List<f32>, bias: f32): Pixels {
+    let (w, h) = (src.w, src.h)
+    let from = slice_address(src.data)
+    let side = radius * 2 + 1
+    let mut taps = List<Tap>.new()
+    for i in 0..side * side {
+        if weights[i] != 0.0 {
+            taps.push(
+                Tap {
+                    x: (i % side) as isize - radius as isize,
+                    y: (i / side) as isize - radius as isize,
+                    weight: weights[i],
+                },
+            )
+        }
+    }
+    let count = taps.len()
+    let taps_at = address(&taps)
+    each_pixel(src, count * 4, |p, q, x, y| {
+        unsafe {
+            let mut r: f32 = 0.0
+            let mut g: f32 = 0.0
+            let mut b: f32 = 0.0
+            for i in 0..count {
+                let tap = (taps_at as CPtr<Tap>) + i
+                let row = edge(y as isize + (*tap).y, h)
+                let at = (from as CPtr<u8>) + (row * w + edge(x as isize + (*tap).x, w)) * 4
+                let weight = (*tap).weight
+                r = r + *at as f32 * weight
+                g = g + *(at + 1) as f32 * weight
+                b = b + *(at + 2) as f32 * weight
+            }
+            *q = byte(r + bias)
+            *(q + 1) = byte(g + bias)
+            *(q + 2) = byte(b + bias)
+            *(q + 3) = *(p + 3)
+        }
+    })
+}
+
+priv fn sobel(src: View, scale: f32): Pixels {
+    let (w, h) = (src.w, src.h)
+    let from = slice_address(src.data)
+    let gray = unsafe { unwritten<f32>(w * h) }
+    let plane = address(&gray)
+    par_rows(h, w * 3, |lo, hi| {
+        unsafe {
+            for i in lo * w..hi * w {
+                let p = (from as CPtr<u8>) + i * 4
+                *((plane as CPtr<f32>) + i) = luma(*p as f32, *(p + 1) as f32, *(p + 2) as f32)
+            }
+        }
+    })
+    each_pixel(src, 16, |p, q, x, y| {
+        unsafe {
+            let up = (plane as CPtr<f32>) + edge(y as isize - 1, h) * w
+            let mid = (plane as CPtr<f32>) + y * w
+            let down = (plane as CPtr<f32>) + edge(y as isize + 1, h) * w
+            let l = edge(x as isize - 1, w)
+            let r = edge(x as isize + 1, w)
+            let gx = *(up + r) + 2.0 * *(mid + r) + *(down + r) - *(up + l) - 2.0 * *(mid + l) - *(down + l)
+            let gy = *(down + l) + 2.0 * *(down + x) + *(down + r) - *(up + l) - 2.0 * *(up + x) - *(up + r)
+            let v = byte((gx * gx + gy * gy).sqrt() * scale)
+            *q = v
+            *(q + 1) = v
+            *(q + 2) = v
+            *(q + 3) = *(p + 3)
+        }
+    })
+}
+
+/// The middle value of a square, from a histogram that slides along the row: only two columns change per pixel.
+priv fn median(src: View, radius: usize): Pixels {
+    let (w, h) = (src.w, src.h)
+    let from = slice_address(src.data)
+    let out = unsafe { unwritten<u8>(w * h * 4) }
+    let to = address(&out)
+    let side = radius * 2 + 1
+    let rank = (side * side / 2) as i32
+    par_rows(h, w * side * 16, |lo, hi| {
+        let mut counts: [i32; 256] = [0; 256]
+        unsafe {
+            for y in lo..hi {
+                for c in 0..4 as usize {
+                    for v in 0..256 as usize {
+                        counts[v] = 0
+                    }
+                    let column = |x: isize, change: i32, counts: &mut [i32; 256]| {
+                        let at = edge(x, w) * 4 + c
+                        for j in 0..side {
+                            let line = edge((y + j) as isize - radius as isize, h) * w * 4
+                            let v = *((from as CPtr<u8>) + line + at) as usize
+                            counts[v] = counts[v] + change
+                        }
+                    }
+                    for i in 0..side {
+                        column(i as isize - radius as isize, 1, &mut counts)
+                    }
+                    // `below` counts the values under `middle`; both move only as far as the change needs.
+                    let mut middle: usize = 0
+                    let mut below = 0
+                    for x in 0..w {
+                        if x > 0 {
+                            let leaving = x as isize - radius as isize - 1
+                            let entering = (x + radius) as isize
+                            for j in 0..side {
+                                let line = edge((y + j) as isize - radius as isize, h) * w * 4 + c
+                                let gone = *((from as CPtr<u8>) + line + edge(leaving, w) * 4) as usize
+                                let come = *((from as CPtr<u8>) + line + edge(entering, w) * 4) as usize
+                                counts[gone] = counts[gone] - 1
+                                counts[come] = counts[come] + 1
+                                if gone < middle {
+                                    below = below - 1
+                                }
+                                if come < middle {
+                                    below = below + 1
+                                }
+                            }
+                        }
+                        while below > rank {
+                            middle = middle - 1
+                            below = below - counts[middle]
+                        }
+                        while below + counts[middle] <= rank {
+                            below = below + counts[middle]
+                            middle = middle + 1
+                        }
+                        *((to as CPtr<u8>) + (y * w + x) * 4 + c) = middle as u8
+                    }
+                }
+            }
+        }
+    })
+    Pixels { w: w, h: h, data: out }
+}
+
+/// One axis of a square minimum or maximum.
+priv fn extreme(src: View, radius: usize, vertical: bool, maximum: bool): Pixels {
+    let (w, h) = (src.w, src.h)
+    let from = slice_address(src.data)
+    let out = unsafe { unwritten<u8>(w * h * 4) }
+    let to = address(&out)
+    par_rows(h, w * (radius * 2 + 1), |lo, hi| {
+        unsafe {
+            for y in lo..hi {
+                let output = (to as CPtr<u8>) + y * w * 4
+                let line = (from as CPtr<u8>) + y * w * 4
+                for i in 0..w * 4 {
+                    *(output + i) = *(line + i)
+                }
+                for step in 1..radius + 1 {
+                    for side in 0..2 as usize {
+                        let shift = if side == 0 { step as isize } else { -(step as isize) }
+                        if vertical {
+                            let other = (from as CPtr<u8>) + edge(y as isize + shift, h) * w * 4
+                            fold_row(output, other, w * 4, maximum)
+                        } else {
+                            // The part of the row whose neighbor is inside it, then the part that reads the edge pixel.
+                            let inside = if step < w { w - step } else { 0 }
+                            if side == 0 {
+                                fold_row(output, line + step * 4, inside * 4, maximum)
+                                for x in inside..w {
+                                    fold_row(output + x * 4, line + (w - 1) * 4, 4, maximum)
+                                }
+                            } else {
+                                let skip = w - inside
+                                fold_row(output + skip * 4, line, inside * 4, maximum)
+                                for x in 0..skip {
+                                    fold_row(output + x * 4, line, 4, maximum)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    })
+    Pixels { w: w, h: h, data: out }
+}
+
+priv unsafe fn fold_row(output: CPtr<u8>, other: CPtr<u8>, len: usize, maximum: bool) {
+    if maximum {
+        for i in 0..len {
+            let a = *(output + i)
+            let b = *(other + i)
+            *(output + i) = if b > a { b } else { a }
+        }
+    } else {
+        for i in 0..len {
+            let a = *(output + i)
+            let b = *(other + i)
+            *(output + i) = if b < a { b } else { a }
+        }
+    }
+}
+
+/// `space` and `color` are `1 / (2 sigma^2)`.
+priv fn bilateral(src: View, radius: usize, space: f32, color: f32): Pixels {
+    let (w, h) = (src.w, src.h)
+    let from = slice_address(src.data)
+    let side = radius * 2 + 1
+    let mut near = List<f32>.with_capacity(side * side)
+    for j in 0..side {
+        for i in 0..side {
+            let dx = i as f32 - radius as f32
+            let dy = j as f32 - radius as f32
+            near.push((-(dx * dx + dy * dy) * space).exp())
+        }
+    }
+    let mut alike = List<f32>.with_capacity(195076)
+    for d in 0..195076 {
+        alike.push((-(d as f32) * color).exp())
+    }
+    let (near_at, alike_at) = (address(&near), address(&alike))
+    each_pixel(src, side * side * 6, |p, q, x, y| {
+        unsafe {
+            let (r0, g0, b0) = (*p as i32, *(p + 1) as i32, *(p + 2) as i32)
+            let mut r: f32 = 0.0
+            let mut g: f32 = 0.0
+            let mut b: f32 = 0.0
+            let mut total: f32 = 0.0
+            let mut k = near_at as CPtr<f32>
+            for j in 0..side {
+                let line = (from as CPtr<u8>) + edge((y + j) as isize - radius as isize, h) * w * 4
+                for i in 0..side {
+                    let at = line + edge((x + i) as isize - radius as isize, w) * 4
+                    let (r1, g1, b1) = (*at as i32, *(at + 1) as i32, *(at + 2) as i32)
+                    let d = (r1 - r0) * (r1 - r0) + (g1 - g0) * (g1 - g0) + (b1 - b0) * (b1 - b0)
+                    let weight = *k * *((alike_at as CPtr<f32>) + d as usize)
+                    r = r + r1 as f32 * weight
+                    g = g + g1 as f32 * weight
+                    b = b + b1 as f32 * weight
+                    total = total + weight
+                    k = k + 1
+                }
+            }
+            *q = byte(r / total)
+            *(q + 1) = byte(g / total)
+            *(q + 2) = byte(b / total)
+            *(q + 3) = *(p + 3)
+        }
+    })
+}
+
+priv fn unsharp(src: View, blurred: &Pixels, amount: f32, threshold: f32): Pixels {
+    let from = slice_address(src.data)
+    let soft = address(&blurred.data)
+    each_pixel(src, 8, |p, q, _x, _y| {
+        unsafe {
+            let s = (soft as CPtr<u8>) + ((p as usize) - from)
+            for c in 0..3 as usize {
+                let v = *(p + c) as f32
+                let d = v - *(s + c) as f32
+                *(q + c) = if d.abs() >= threshold { byte(v + d * amount) } else { *(p + c) }
+            }
+            *(q + 3) = *(p + 3)
+        }
+    })
+}
+
+/// The parameters of a warp; see `shaders/warp.wgsl` for what each kind reads from `f`.
+priv struct Warp : Copy, Clone {
+    kind: u32,
+    filter: u32,
+    background: u32,
+    f: [f32; 12],
+}
+
+/// Color premultiplied by alpha, or the background outside the source.
+priv unsafe fn sample(from: usize, w: usize, h: usize, x: i64, y: i64, background: u32): [f32; 4] {
+    let mut bits = background
+    if x >= 0 && y >= 0 && x < w as i64 && y < h as i64 {
+        bits = *((from as CPtr<u32>) + y as usize * w + x as usize)
+    }
+    let a = (bits >> 24) as f32
+    let k = a / 255.0
+    [(bits & 255) as f32 * k, ((bits >> 8) & 255) as f32 * k, ((bits >> 16) & 255) as f32 * k, a]
+}
+
+priv fn cubic(t: f32): [f32; 4] {
+    let t2 = t * t
+    let t3 = t2 * t
+    [
+        -0.5 * t + t2 - 0.5 * t3,
+        1.0 - 2.5 * t2 + 1.5 * t3,
+        0.5 * t + 2.0 * t2 - 1.5 * t3,
+        -0.5 * t2 + 0.5 * t3,
+    ]
+}
+
+priv fn warp(src: View, w: usize, h: usize, warp: Warp): Pixels {
+    let (sw, sh) = (src.w, src.h)
+    let from = slice_address(src.data)
+    let out = unsafe { unwritten<u8>(w * h * 4) }
+    let to = address(&out)
+    let f = warp.f
+    let background = warp.background
+    par_rows(h, w * (warp.filter as usize * 20 + 8), |lo, hi| {
+        unsafe {
+            for row in lo..hi {
+                let y = row as f32 + 0.5
+                for column in 0..w {
+                    let x = column as f32 + 0.5
+                    let output = (to as CPtr<u8>) + (row * w + column) * 4
+                    let mut u = x
+                    let mut v = y
+                    let mut visible = true
+                    if warp.kind == 0 {
+                        let z = f[8] * x + f[9] * y + f[10]
+                        visible = z > 0.0000001
+                        u = (f[0] * x + f[1] * y + f[2]) / z
+                        v = (f[4] * x + f[5] * y + f[6]) / z
+                    } else if warp.kind == 3 {
+                        u = x + f[0] * (y * f[1] + f[2]).sin()
+                        v = y + f[4] * (x * f[5] + f[6]).sin()
+                    } else {
+                        let dx = x - f[0]
+                        let dy = y - f[1]
+                        let k = 1.0 - (dx * dx + dy * dy).sqrt() / f[2]
+                        if k > 0.0 && warp.kind == 1 {
+                            let angle = f[3] * k * k
+                            u = f[0] + dx * angle.cos() - dy * angle.sin()
+                            v = f[1] + dx * angle.sin() + dy * angle.cos()
+                        } else if k > 0.0 {
+                            u = f[0] + dx * (1.0 - f[3] * k * k)
+                            v = f[1] + dy * (1.0 - f[3] * k * k)
+                        }
+                    }
+                    if !visible {
+                        *(output as CPtr<u32>) = background
+                        continue
+                    }
+                    if warp.kind != 0 {
+                        // These effects continue the edge instead of showing a background.
+                        u = u.max(0.5).min(sw as f32 - 0.5)
+                        v = v.max(0.5).min(sh as f32 - 0.5)
+                    }
+                    if warp.filter == 0 {
+                        let s = sample(from, sw, sh, u.floor() as i64, v.floor() as i64, background)
+                        write_straight(output, s[0], s[1], s[2], s[3])
+                        continue
+                    }
+                    u = u - 0.5
+                    v = v - 0.5
+                    let x0 = u.floor() as i64
+                    let y0 = v.floor() as i64
+                    let tx = u - u.floor()
+                    let ty = v - v.floor()
+                    let mut sum: [f32; 4] = [0.0; 4]
+                    if warp.filter == 1 {
+                        let a = sample(from, sw, sh, x0, y0, background)
+                        let b = sample(from, sw, sh, x0 + 1, y0, background)
+                        let c = sample(from, sw, sh, x0, y0 + 1, background)
+                        let d = sample(from, sw, sh, x0 + 1, y0 + 1, background)
+                        for i in 0..4 as usize {
+                            let top = a[i] * (1.0 - tx) + b[i] * tx
+                            let bottom = c[i] * (1.0 - tx) + d[i] * tx
+                            sum[i] = top * (1.0 - ty) + bottom * ty
+                        }
+                    } else {
+                        let kx = cubic(tx)
+                        let ky = cubic(ty)
+                        for j in 0..4 as usize {
+                            for i in 0..4 as usize {
+                                let s = sample(from, sw, sh, x0 + i as i64 - 1, y0 + j as i64 - 1, background)
+                                let k = kx[i] * ky[j]
+                                for c in 0..4 as usize {
+                                    sum[c] = sum[c] + s[c] * k
+                                }
+                            }
+                        }
+                    }
+                    write_straight(output, sum[0], sum[1], sum[2], sum[3])
+                }
+            }
+        }
+    })
+    Pixels { w: w, h: h, data: out }
+}
+
+priv fn hard_light(b: f32, s: f32): f32 {
+    if s <= 0.5 {
+        return b * 2.0 * s
+    }
+    let k = 2.0 * s - 1.0
+    b + k - b * k
+}
+
+/// The separable blend function of each mode, by the number `BlendMode` gives it.
+priv fn blend_channel(mode: u32, b: f32, s: f32): f32 {
+    match mode {
+        1 => b * s,
+        2 => b + s - b * s,
+        3 => hard_light(s, b),
+        4 => b.min(s),
+        5 => b.max(s),
+        6 => if b <= 0.0 { 0.0 } else if s >= 1.0 { 1.0 } else { (b / (1.0 - s)).min(1.0) }
+        7 => if b >= 1.0 { 1.0 } else if s <= 0.0 { 0.0 } else { 1.0 - ((1.0 - b) / s).min(1.0) }
+        8 => hard_light(b, s),
+        9 => if s <= 0.5 {
+            b - (1.0 - 2.0 * s) * b * (1.0 - b)
+        } else {
+            let d = if b <= 0.25 { ((16.0 * b - 12.0) * b + 4.0) * b } else { b.sqrt() }
+            b + (2.0 * s - 1.0) * (d - b)
+        }
+        10 => (b - s).abs(),
+        11 => b + s - 2.0 * b * s,
+        12 => (b + s).min(1.0),
+        13 => (b - s).max(0.0),
+        14 => if s <= 0.0 { 1.0 } else { (b / s).min(1.0) }
+        _ => s,
+    }
+}
+
+/// Composites `top` over `src` at `(left, top_edge)`. Mode 15 multiplies the alpha by the luma of `top` instead.
+priv fn blend(src: View, top: &Pixels, left: i32, top_edge: i32, mode: u32, opacity: f32): Pixels {
+    let (tw, th) = (top.w, top.h)
+    let over = address(&top.data)
+    each_pixel(src, 24, |p, q, x, y| {
+        unsafe {
+            let tx = x as i64 - left as i64
+            let ty = y as i64 - top_edge as i64
+            *(q as CPtr<u32>) = *(p as CPtr<u32>)
+            if tx >= 0 && ty >= 0 && tx < tw as i64 && ty < th as i64 {
+                let t = (over as CPtr<u8>) + (ty as usize * tw + tx as usize) * 4
+                let ta = *(t + 3) as f32 / 255.0 * opacity
+                let ba = *(p + 3) as f32 / 255.0
+                if mode == 15 {
+                    let k = luma(*t as f32 / 255.0, *(t + 1) as f32 / 255.0, *(t + 2) as f32 / 255.0)
+                    *(q + 3) = byte(ba * (1.0 - opacity + k * ta) * 255.0)
+                } else if ta > 0.0 {
+                    let alpha = ta + ba * (1.0 - ta)
+                    for c in 0..3 as usize {
+                        let b = *(p + c) as f32 / 255.0
+                        let s = *(t + c) as f32 / 255.0
+                        let mixed = blend_channel(mode, b, s)
+                        let sum = ta * (1.0 - ba) * s + ta * ba * mixed + (1.0 - ta) * ba * b
+                        *(q + c) = byte(sum / alpha * 255.0)
+                    }
+                    *(q + 3) = byte(alpha * 255.0)
+                }
+            }
+        }
+    })
+}
+
+/// Puts `src` over the alpha of `blurred`, moved and colored.
+priv fn shadow(src: View, blurred: &Pixels, dx: i32, dy: i32, color: [f32; 4]): Pixels {
+    let (w, h) = (src.w as i64, src.h as i64)
+    let soft = address(&blurred.data)
+    each_pixel(src, 16, |p, q, x, y| {
+        unsafe {
+            let sx = x as i64 - dx as i64
+            let sy = y as i64 - dy as i64
+            let mut below: f32 = 0.0
+            if sx >= 0 && sy >= 0 && sx < w && sy < h {
+                below = *((soft as CPtr<u8>) + (sy * w + sx) as usize * 4 + 3) as f32 / 255.0 * color[3] / 255.0
+            }
+            let a = *(p + 3) as f32 / 255.0
+            let alpha = a + below * (1.0 - a)
+            if alpha <= 0.0 {
+                *(q as CPtr<u32>) = 0
+            } else {
+                for c in 0..3 as usize {
+                    *(q + c) = byte((*(p + c) as f32 * a + color[c] * below * (1.0 - a)) / alpha)
+                }
+                *(q + 3) = byte(alpha * 255.0)
+            }
+        }
+    })
+}

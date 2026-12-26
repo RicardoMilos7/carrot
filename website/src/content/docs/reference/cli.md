@@ -292,7 +292,9 @@ $ man carrot-build
 ## Examples, integration tests, and benches
 
 A package can place auxiliary targets under `examples/`, `tests/`, and `benches/` (`<name>.ct` or `<name>/main.ct`).
-When the package has `src/lib.ct`, each target imports the package's public library API with `use <package>.<item>`:
+When the package has `src/lib.ct`, each target imports the package's public library API with `use <package>.<item>`,
+and all auxiliary targets can import the package's `[dependencies]` and `[dev-dependencies]`. In a workspace, select
+a member by path or with `-p <member>` alongside `--example`, `--test`, or `--bench`:
 
 - `carrot build --example <name>` (or `--examples` for all) builds example executables into `target/carrot/<profile>/examples/`.
 - `carrot run --example <name> [-- <args>...]` builds and runs the named example.
@@ -493,6 +495,8 @@ indirect calls and platform runtime routines are not analyzed. Spills without ba
 
 To guard a hot path without relying on wall-clock timing, run `carrot test --max-heap-allocs 0`, or
 `carrot bench --metrics --save-baseline main` followed by `carrot bench --baseline main --fail-on-regression 5`.
+A baseline is saved in the package's `target/carrot/bench/<name>.json`, or the workspace root's for a member.
+Saving with `--bench <target>` updates that target's entries and keeps the others.
 An allocation budget is per test or bench invocation, not the sum of the suite. `--max-heap-bytes` limits
 requested bytes and `--max-buffer-copies` limits nonempty copy operations. For benches, counters come from
 one invocation of a separate executable; they never include warmup or change the timed binary.

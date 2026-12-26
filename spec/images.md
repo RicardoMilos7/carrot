@@ -1,0 +1,46 @@
+# Image processing
+
+The processing half of the official `images` package: where it runs, what it computes, and how exact it is. The codecs
+are described in [`packages/images/README.md`](../packages/images/README.md).
+
+**IP1. Where work runs.** `Accelerator.Cpu` uses every core of the CPU. `Accelerator.Gpu` uses the GPU through the `gpu`
+package. `Accelerator.Auto`, the default, uses the GPU for work that is likely to finish sooner there, transfers
+included, and never fails because of it: without a hardware adapter, a wgpu library, or native GPU support on the target
+(every WebAssembly target), and after a GPU error, the CPU does the work. A software adapter does not count as a GPU.
+Opening a device takes some 0.4 s, so `Auto` opens one only after a program has done enough work to have gained as much.
+`set_accelerator` chooses for the process, the `CARROT_ACCELERATOR` environment variable (`auto`, `cpu`, or `gpu`) sets
+the starting choice, and `Pipeline.on` chooses for one pipeline. `Gpu` fails with `ImageError.Accelerator` when the GPU
+cannot do the work; it does not fall back.
+
+**IP2. The device.** The package opens one device for the process, on first use, and keeps it with its pipelines until
+`release_gpu` or the end. Tasks take turns. `with_gpu_device` and `with_gpu_pipeline` run other code on the same device;
+that code must not call an image operation. A device that fails is closed, and the next use opens another.
+
+**IP3. Pipelines.** A `Pipeline` is a list of operations; building one does no work and cannot fail. `run` checks every
+parameter against the size the image has at that point and returns `ImageError.InvalidParameter` before computing
+anything if one is out of range, NaN included. The operations work in RGBA8 and round to the nearest byte after each one.
+The result has the input's color type, or that of `convert`. Alpha takes part in the operations even if the result does
+not keep it. An empty pipeline returns the image converted. `resize` (the function) and `Pipeline.resize` compute the
+same, except that the function does not weight colors by alpha.
+
+**IP4. Exactness.** The CPU's result is the same on every machine with IEEE 754 arithmetic. The GPU computes the same
+formulas with 32-bit floats: after one operation a channel, weighted by its alpha, differs from the CPU's by at most 2,
+and longer chains add up. Moves of whole pixels (`crop`, flips, quarter turns), lookup tables, `median`, `dilate`,
+`erode`, and `noise` do not differ.
+
+**IP5. Edges.** Blurs, sharpening, and every neighborhood operation read the nearest edge pixel for positions outside.
+`resize` leaves such positions out and normalizes the rest. `rotate` and `perspective` read `background` there, and
+`swirl`, `bulge`, and `wave` read the edge. Blurs weight colors by alpha.
+
+**IP6. Blending.** `Blend` has the separable modes of W3C Compositing and Blending Level 1 with its formulas, and `Add`,
+`Subtract`, and `Divide`. The top image may lie partly or wholly outside.
+
+**IP7. Histograms.** `Histogram.of` counts each channel and the BT.709 luma. `percentile(share)` is the smallest luma
+that at least that share of the pixels do not exceed. `split` maximizes the variance between the two sides (Otsu).
+`auto_contrast` maps the `clip` and `1 - clip` percentiles to black and white, and `equalize` flattens the cumulative
+histogram of the luma; both use one curve for the three color channels.
+
+## Verification
+
+`packages/images/src/pipeline_tests.ct` has known answers for the operations, compares every operation on the GPU with
+the CPU (skipped, and reported so, without a GPU), and checks the parameter errors. `tests.ct` covers the functions.

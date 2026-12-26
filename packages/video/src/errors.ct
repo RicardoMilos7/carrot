@@ -1,0 +1,46 @@
+/// Why a video operation failed.
+///
+/// ```
+/// use video.VideoError
+/// let e = VideoError.Invalid(String.from("the width is zero"))
+/// assert("{e}" == "invalid argument: the width is zero")
+/// ```
+error enum VideoError : Clone, Eq, Debug {
+    /// The FFmpeg libraries were not found, or are not a supported version.
+    Missing(String) "FFmpeg is not available: {0}",
+    /// FFmpeg reported an error. `code` is its `AVERROR` value, which `raw` has names for.
+    FFmpeg { code: i32, action: String, message: String } "{action}: {message}",
+    /// An argument cannot be used.
+    Invalid(String) "invalid argument: {0}",
+    /// This FFmpeg build has no codec, format, filter, or device of that name, or cannot do this.
+    Unsupported(String) "not supported: {0}",
+    /// A stream passed in or out failed.
+    Io(String) "input or output: {0}",
+}
+
+VideoError {
+    /// True for the error of FFmpeg that says a time limit ran out or the operation was cancelled.
+    ///
+    /// ```
+    /// use video.VideoError
+    /// assert(!VideoError.Invalid(String.from("size")).is_interrupted())
+    /// ```
+    fn is_interrupted(&self): bool {
+        match *self {
+            VideoError.FFmpeg { code, .. } => code == EXIT,
+            _ => false,
+        }
+    }
+}
+
+priv const EXIT: i32 = -1414092869
+priv const END: i32 = -541478725
+priv const NO_MEMORY: i32 = -12
+
+priv fn invalid<T>(message: str): Result<T, VideoError> {
+    Result.Err(VideoError.Invalid(message.to_string()))
+}
+
+priv fn unsupported<T>(message: str): Result<T, VideoError> {
+    Result.Err(VideoError.Unsupported(message.to_string()))
+}

@@ -107,7 +107,20 @@ more than `tolerance` (0 to 255), `max_channel_difference` is the largest absolu
 `mean_channel_difference` is the average absolute delta over all channels. `ImageDiff.matches()` is true when the
 sizes are equal and no pixel differs; `images_within_tolerance` returns that boolean.
 
+**GR11. Where a canvas draws.** `use_accelerator` chooses the CPU, the GPU, or `Auto` for one canvas; it starts with
+`images.accelerator()` (IP1 in [`images.md`](images.md)). On the CPU a draw happens at once, over the shape's bounds
+only, and its result does not depend on the number of cores. On the GPU, draws are collected and run in order when
+something reads the pixels: `pixel`, `set_pixel`, `to_image`, `into_image`, compositing, or `use_accelerator`. `clear`
+drops them. `Auto` collects the draws of canvases with at least 1,048,576 pixels and picks a side when they run. Asking
+for `Accelerator.Gpu` without a GPU is a `GraphicsError.Accelerator`; when the GPU fails later, the CPU runs the collected
+draws. Spans are computed the same way on both sides, and paints and blending with 32-bit floats on the GPU: a channel,
+weighted by its alpha, may differ by up to 3 values, and more at the seam of a repeated gradient or where a nearest
+sample falls exactly between two pixels.
+
 ## Verification
+
+- `packages/graphics/src/batch_tests.ct` — the same drawing on the CPU and the GPU, with every paint, spread, and mode;
+  reads and writes between draws; and concurrent readers.
 
 - `packages/graphics/src/tests.ct` — geometry, paths, curves, arcs, rounded corners, fill rules, anti-aliasing,
   strokes, caps, joins, dashes, linear/radial/focal gradients, spreads, bilinear and nearest patterns, all Porter-Duff

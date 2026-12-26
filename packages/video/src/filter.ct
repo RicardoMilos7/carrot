@@ -1,0 +1,733 @@
+//! FFmpeg's filters for pictures, sound, and packets.
+priv use std.cstring.CString
+
+priv use errors.{END, VideoError}
+priv use frame.Frame
+priv use input.{Parameters, Stream}
+priv use library
+priv use memory.{again, allocated, at, c_text, check, text}
+priv use packet.Packet
+priv use raw
+priv use scaler.{Resampler, ScaleQuality, Scaler}
+priv use values.{
+    AudioSpec,
+    ChannelLayout,
+    ColorInfo,
+    MediaKind,
+    PixelFormat,
+    Rational,
+    SampleFormat,
+    VideoSpec,
+    rational,
+}
+
+/// The form of what goes into a filter graph.
+///
+/// ```
+/// use video.{FilterInput, PixelFormat, Rational, VideoSpec}
+/// let input = FilterInput.Video(VideoSpec.new(640, 480, PixelFormat.yuv420p(), Rational.new(25, 1)))
+/// match input {
+///     FilterInput.Video(spec) => assert_eq(spec.width, 640),
+///     FilterInput.Audio(_) => {}
+/// }
+/// ```
+enum FilterInput : Clone, Debug {
+    Video(VideoSpec),
+    Audio(AudioSpec),
+}
+
+/// A chain or a graph of filters in FFmpeg's notation, such as `scale=640:-2,hflip` or
+/// `[0][1]overlay=10:10,format=rgba`. There are more than 400 (`registry.filters`).
+///
+/// ```
+/// use video.{FilterGraph, Frame, PixelFormat, is_available}
+/// if is_available() {
+///     let frame = Frame.video(64, 48, PixelFormat.yuv420p()).unwrap()
+///     let mut graph = FilterGraph.for_frame(&frame, "transpose=clock").unwrap()
+///     let turned = graph.filter(&frame).unwrap()
+///     assert_eq((turned[0].width(), turned[0].height()), (48, 64))
+/// }
+/// ```
+struct FilterGraph {
+    priv raw: CPtr<raw.AVFilterGraph>,
+    priv sources: List<(CPtr<raw.AVFilterContext>, Rational)>,
+    priv sinks: List<CPtr<raw.AVFilterContext>>,
+    priv forms: List<Form>,
+}
+
+// What an input takes, and the converter for frames that are not like that.
+priv struct Form {
+    wanted: FilterInput,
+    scaler: Option<Scaler>,
+    resampler: Option<Resampler>,
+}
+
+unsafe FilterGraph : Send {}
+
+FilterGraph : Drop {
+    fn drop(&mut self) {
+        unsafe { raw.avfilter_graph_free(at(&mut self.raw)) }
+    }
+}
+
+Form {
+    // The frame in the wanted form, or none if a resampler keeps all of it for now.
+    fn convert(&mut self, frame: &Frame): Result<Option<Frame>, VideoError> {
+        match self.wanted {
+            FilterInput.Video(spec) => {
+                if frame.kind() != MediaKind.Video {
+                    return errors.invalid("the input of the filters takes pictures, not {frame:?}")
+                }
+                let is_same =
+                    frame.pixel_format() == spec.format && frame.width() == spec.width && frame.height() == spec.height
+                if is_same || spec.format.is_hardware() {
+                    return Result.Ok(Option.Some((*frame).clone()))
+                }
+                if self.scaler.is_none() {
+                    self.scaler = Option.Some(
+                        Scaler.unchecked(spec.width, spec.height, spec.format, ScaleQuality.Bicubic)?,
+                    )
+                }
+                match self.scaler {
+                    Option.Some(mut scaler) => Result.Ok(Option.Some(scaler.scale(frame)?)),
+                    Option.None => Result.Ok(Option.None),
+                }
+            }
+            FilterInput.Audio(spec) => {
+                let is_same = match frame.audio_spec() {
+                    Option.Some(form) => form == spec,
+                    Option.None => return errors.invalid("the input of the filters takes sound, not {frame:?}"),
+                }
+                if self.resampler.is_none() {
+                    if is_same {
+                        return Result.Ok(Option.Some((*frame).clone()))
+                    }
+                    self.resampler = Option.Some(Resampler.new(&spec)?)
+                }
+                // Once there is a resampler, all frames go through it, as it keeps the end of each.
+                match self.resampler {
+                    Option.Some(mut resampler) => resampler.convert(frame),
+                    Option.None => Result.Ok(Option.None),
+                }
+            }
+        }
+    }
+}
+
+// The lists of open ends that the parser of the graph gives.
+priv struct Ends {
+    inputs: CPtr<raw.AVFilterInOut>,
+    outputs: CPtr<raw.AVFilterInOut>,
+}
+
+Ends : Drop {
+    fn drop(&mut self) {
+        unsafe {
+            raw.avfilter_inout_free(at(&mut self.inputs))
+            raw.avfilter_inout_free(at(&mut self.outputs))
+        }
+    }
+}
+
+FilterGraph {
+    /// A graph with any number of inputs and outputs. The inputs are the open ends of the description in order, or
+    /// by number if they are labeled `[0]`, `[1]`, and so on. A graph that makes its own frames, such as
+    /// `testsrc=duration=5`, has none.
+    ///
+    /// ```
+    /// use video.{FilterGraph, is_available}
+    /// if is_available() {
+    ///     let mut bars = FilterGraph.new(List.new(), "smptebars=size=320x240:rate=25:duration=1").unwrap()
+    ///     let mut frames: usize = 0
+    ///     while let Option.Some(_) = bars.pull().unwrap() {
+    ///         frames += 1
+    ///     }
+    ///     assert_eq(frames, 25)
+    /// }
+    /// ```
+    fn new(inputs: List<FilterInput>, description: str): Result<FilterGraph, VideoError> {
+        FilterGraph.build(inputs, unsafe { CPtr.null() }, description)
+    }
+
+    /// A graph with one input for frames like the given one, which may be in the memory of a graphics card.
+    ///
+    /// ```
+    /// use video.{ChannelLayout, FilterGraph, Frame, is_available}
+    /// if is_available() {
+    ///     let sound = Frame.from_f32([0.5 as f32, 0.5][0..2], 8000, &ChannelLayout.mono()).unwrap()
+    ///     let mut quiet = FilterGraph.for_frame(&sound, "volume=0.5").unwrap()
+    ///     assert_eq(quiet.filter(&sound).unwrap()[0].to_f32().unwrap()[0], 0.25)
+    /// }
+    /// ```
+    fn for_frame(frame: &Frame, description: str): Result<FilterGraph, VideoError> {
+        let input = match frame.audio_spec() {
+            Option.Some(spec) => FilterInput.Audio(spec),
+            Option.None => {
+                let base = frame.time_base()
+                FilterInput.Video(
+                    VideoSpec {
+                        width: frame.width(),
+                        height: frame.height(),
+                        format: frame.pixel_format(),
+                        frame_rate: Rational.new(0, 1),
+                        time_base: if base.num == 0 { Rational.new(1, 1000000) } else { base },
+                        pixel_aspect: frame.pixel_aspect(),
+                        color: frame.color(),
+                    },
+                )
+            }
+        }
+        FilterGraph.build(List.from([input]), unsafe { (*frame.raw).hw_frames_ctx }, description)
+    }
+
+    priv fn build(
+        inputs: List<FilterInput>,
+        device: CPtr<raw.AVBufferRef>,
+        description: str,
+    ): Result<FilterGraph, VideoError> {
+        library.load()?
+        let c_description = c_text(description, "description of the filters")?
+        unsafe {
+            let mut graph = FilterGraph {
+                raw: allocated(raw.avfilter_graph_alloc(), "allocate a filter graph")?,
+                sources: .new(),
+                sinks: .new(),
+                forms: .new(),
+            }
+            let mut ends = Ends { inputs: CPtr.null(), outputs: CPtr.null() }
+            let _ = check(
+                raw.avfilter_graph_parse2(
+                    graph.raw,
+                    c_description.as_ptr(),
+                    at(&mut ends.inputs),
+                    at(&mut ends.outputs),
+                ),
+                "read the filters {description}",
+            )?
+            for (i, input) in inputs.iter().enumerate() {
+                let source = graph.source(i, input, device)?
+                graph.sources.push(source)
+                graph.forms.push(
+                    Form { wanted: (*input).clone(), scaler: Option.None, resampler: Option.None },
+                )
+            }
+            let mut used: List<bool> = inputs.iter().map(|_| false).collect()
+            let mut end = ends.inputs
+            while !end.is_null() {
+                let label = text((*end).name)
+                let index = match usize.parse(label) {
+                    Result.Ok(number) => number,
+                    Result.Err(_) => used.iter().position(|u| !u) orelse used.len(),
+                }
+                if index >= used.len() || used[index] {
+                    let what = if label.is_empty() { String.from("an input") } else { "the input [{label}]" }
+                    return errors.invalid("nothing is connected to {what} of the filters {description}")
+                }
+                used[index] = true
+                let _ = check(
+                    raw.avfilter_link(graph.sources[index].0, 0, (*end).filter_ctx, (*end).pad_idx as u32),
+                    "connect the input {index} of the filters",
+                )?
+                end = (*end).next
+            }
+            if used.iter().any(|u| !u) {
+                return errors.invalid("the filters {description} do not use all of the {inputs.len()} inputs")
+            }
+            let mut end = ends.outputs
+            while !end.is_null() {
+                let index = graph.sinks.len()
+                let kind = raw.avfilter_pad_get_type((*(*end).filter_ctx).output_pads, (*end).pad_idx)
+                let name = if kind == raw.AVMEDIA_TYPE_AUDIO { "abuffersink" } else { "buffersink" }
+                let mut sink: CPtr<raw.AVFilterContext> = CPtr.null()
+                let c_kind = CString.from(name)
+                let c_name = CString.from("out{index}")
+                let _ = check(
+                    raw.avfilter_graph_create_filter(
+                        at(&mut sink),
+                        raw.avfilter_get_by_name(c_kind.as_ptr()),
+                        c_name.as_ptr(),
+                        CPtr.null(),
+                        CPtr.null(),
+                        graph.raw,
+                    ),
+                    "add an output to the filters",
+                )?
+                let _ = check(
+                    raw.avfilter_link((*end).filter_ctx, (*end).pad_idx as u32, sink, 0),
+                    "connect the output {index} of the filters",
+                )?
+                graph.sinks.push(sink)
+                end = (*end).next
+            }
+            if graph.sinks.is_empty() {
+                return errors.invalid("the filters {description} have no output")
+            }
+            let _ = check(raw.avfilter_graph_config(graph.raw, CPtr.null()), "set up the filters {description}")?
+            Result.Ok(graph)
+        }
+    }
+
+    priv unsafe fn source(
+        &self,
+        index: usize,
+        input: &FilterInput,
+        device: CPtr<raw.AVBufferRef>,
+    ): Result<(CPtr<raw.AVFilterContext>, Rational), VideoError> {
+        let c_kind = CString.from(
+            match *input {
+                FilterInput.Video(_) => "buffer",
+                FilterInput.Audio(_) => "abuffer",
+            },
+        )
+        let c_name = CString.from("in{index}")
+        let context = allocated(
+            raw.avfilter_graph_alloc_filter(self.raw, raw.avfilter_get_by_name(c_kind.as_ptr()), c_name.as_ptr()),
+            "add an input to the filters",
+        )?
+        let parameters = allocated(raw.av_buffersrc_parameters_alloc(), "add an input to the filters")?
+        let mut layout = Result<(), VideoError>.Ok(())
+        let base = match *input {
+            FilterInput.Video(spec) => {
+                (*parameters).format = spec.format.id
+                (*parameters).width = spec.width as i32
+                (*parameters).height = spec.height as i32
+                (*parameters).time_base = spec.time_base.to_raw()
+                (*parameters).frame_rate = spec.frame_rate.to_raw()
+                (*parameters).sample_aspect_ratio = spec.pixel_aspect.to_raw()
+                (*parameters).hw_frames_ctx = device
+                match spec.color.to_raw() {
+                    Result.Ok(color) => {
+                        (*parameters).color_range = color.0
+                        (*parameters).color_space = color.1
+                    }
+                    Result.Err(e) => { layout = Result.Err(e) }
+                }
+                spec.time_base
+            }
+            FilterInput.Audio(spec) => {
+                let base = Rational.new(1, spec.rate as i32)
+                (*parameters).format = spec.format.to_raw()
+                (*parameters).sample_rate = spec.rate as i32
+                (*parameters).time_base = base.to_raw()
+                layout = spec.layout.write(at(&mut (*parameters).ch_layout))
+                base
+            }
+        }
+        let code = raw.av_buffersrc_parameters_set(context, parameters)
+        raw.av_channel_layout_uninit(at(&mut (*parameters).ch_layout))
+        raw.av_free(parameters as CPtr<CVoid>)
+        layout?
+        let _ = check(code, "describe the input {index} of the filters")?
+        let _ = check(raw.avfilter_init_str(context, CPtr.null()), "describe the input {index} of the filters")?
+        Result.Ok((context, base))
+    }
+
+    /// Puts a frame into the first input, and gives the frames that come out of the first output.
+    ///
+    /// ```
+    /// use video.{FilterGraph, Frame, PixelFormat, is_available}
+    /// if is_available() {
+    ///     let frame = Frame.video(8, 8, PixelFormat.gray8()).unwrap()
+    ///     let mut negate = FilterGraph.for_frame(&frame, "negate").unwrap()
+    ///     assert_eq(negate.filter(&frame).unwrap().len(), 1)
+    /// }
+    /// ```
+    fn filter(&mut self, frame: &Frame): Result<List<Frame>, VideoError> {
+        self.push(0, frame)?
+        self.pull_all()
+    }
+
+    /// Says that no frames follow, and gives those that the filters kept back.
+    ///
+    /// ```
+    /// use video.{FilterGraph, Frame, PixelFormat, is_available}
+    /// if is_available() {
+    ///     let frame = Frame.video(8, 8, PixelFormat.gray8()).unwrap()
+    ///     let mut backwards = FilterGraph.for_frame(&frame, "reverse").unwrap()
+    ///     assert_eq(backwards.filter(&frame).unwrap().len(), 0)
+    ///     assert_eq(backwards.finish().unwrap().len(), 1)
+    /// }
+    /// ```
+    fn finish(&mut self): Result<List<Frame>, VideoError> {
+        for i in 0..self.sources.len() {
+            self.end(i)?
+        }
+        self.pull_all()
+    }
+
+    priv fn pull_all(&mut self): Result<List<Frame>, VideoError> {
+        let mut frames = List<Frame>.new()
+        while let Option.Some(frame) = self.pull()? {
+            frames.push(frame)
+        }
+        Result.Ok(frames)
+    }
+
+    /// Puts a frame into an input. Its time is changed to the unit of the input, and a frame of another form, such as
+    /// one that a graphics card decoded, is converted to that of the input.
+    ///
+    /// ```
+    /// use video.{FilterGraph, FilterInput, Frame, PixelFormat, Rational, VideoSpec, is_available}
+    /// if is_available() {
+    ///     let form = FilterInput.Video(VideoSpec.new(8, 8, PixelFormat.gray8(), Rational.new(25, 1)))
+    ///     let mut side = FilterGraph.new(List.from([form.clone(), form]), "[0][1]hstack").unwrap()
+    ///     let mut frame = Frame.video(8, 8, PixelFormat.gray8()).unwrap()
+    ///     frame.set_pts(0)
+    ///     side.push(0, &frame).unwrap()
+    ///     side.push(1, &frame).unwrap()
+    ///     assert_eq(side.pull().unwrap().unwrap().width(), 16)
+    /// }
+    /// ```
+    fn push(&mut self, input: usize, frame: &Frame): Result<(), VideoError> {
+        if input >= self.sources.len() {
+            return errors.invalid("the filters have no input {input}")
+        }
+        let copy = match self.forms[input].convert(frame)? {
+            Option.Some(frame) => frame,
+            Option.None => return Result.Ok(()),
+        }
+        self.add(input, copy)
+    }
+
+    priv fn add(&mut self, input: usize, frame: Frame): Result<(), VideoError> {
+        let mut copy = frame
+        let (source, base) = unsafe { self.sources[input] }
+        let from = copy.time_base()
+        if from.num != 0 && from != base {
+            if let Option.Some(pts) = copy.pts() {
+                copy.set_pts(base.rescale(pts, from))
+            }
+            unsafe { (*copy.raw).duration = base.rescale((*copy.raw).duration, from) }
+        }
+        copy.set_time_base(base)
+        let _ = check(unsafe { raw.av_buffersrc_add_frame_flags(source, copy.raw, 0) }, "filter a frame")?
+        Result.Ok(())
+    }
+
+    /// Says that no frames follow for an input.
+    ///
+    /// ```
+    /// use video.{FilterGraph, Frame, PixelFormat, is_available}
+    /// if is_available() {
+    ///     let frame = Frame.video(8, 8, PixelFormat.gray8()).unwrap()
+    ///     let mut graph = FilterGraph.for_frame(&frame, "null").unwrap()
+    ///     graph.end(0).unwrap()
+    ///     assert(graph.pull().unwrap().is_none())
+    /// }
+    /// ```
+    fn end(&mut self, input: usize): Result<(), VideoError> {
+        if input >= self.sources.len() {
+            return errors.invalid("the filters have no input {input}")
+        }
+        let rest = match self.forms[input].resampler.take() {
+            Option.Some(mut resampler) => resampler.finish()?,
+            Option.None => Option.None,
+        }
+        if let Option.Some(frame) = rest {
+            self.add(input, frame)?
+        }
+        let code = unsafe { raw.av_buffersrc_add_frame_flags(self.sources[input].0, CPtr.null(), 0) }
+        if code != END {
+            let _ = check(code, "finish filtering")?
+        }
+        Result.Ok(())
+    }
+
+    /// The next frame of the first output, or none if the filters need more frames or have come to the end.
+    ///
+    /// ```
+    /// use video.{FilterGraph, is_available}
+    /// if is_available() {
+    ///     let mut tone = FilterGraph.new(List.new(), "sine=frequency=440:duration=1").unwrap()
+    ///     assert(tone.pull().unwrap().unwrap().samples() > 0)
+    /// }
+    /// ```
+    fn pull(&mut self): Result<Option<Frame>, VideoError> {
+        self.pull_from(0)
+    }
+
+    /// The next frame of an output.
+    ///
+    /// ```
+    /// use video.{FilterGraph, is_available}
+    /// if is_available() {
+    ///     let mut two = FilterGraph.new(List.new(), "testsrc=duration=1,split").unwrap()
+    ///     assert_eq(two.outputs(), 2)
+    ///     assert(two.pull_from(1).unwrap().is_some())
+    /// }
+    /// ```
+    fn pull_from(&mut self, output: usize): Result<Option<Frame>, VideoError> {
+        if output >= self.sinks.len() {
+            return errors.invalid("the filters have no output {output}")
+        }
+        unsafe {
+            let sink = self.sinks[output]
+            let frame = Frame.empty(MediaKind.from_raw(raw.av_buffersink_get_type(sink)))?
+            let code = raw.av_buffersink_get_frame_flags(sink, frame.raw, 0)
+            if code == again() || code == END {
+                return Result.Ok(Option.None)
+            }
+            let _ = check(code, "filter a frame")?
+            (*frame.raw).time_base = raw.av_buffersink_get_time_base(sink)
+            Result.Ok(Option.Some(frame))
+        }
+    }
+
+    /// How many outputs there are.
+    ///
+    /// ```
+    /// use video.{FilterGraph, is_available}
+    /// if is_available() {
+    ///     assert_eq(FilterGraph.new(List.new(), "testsrc").unwrap().outputs(), 1)
+    /// }
+    /// ```
+    fn outputs(&self): usize {
+        self.sinks.len()
+    }
+
+    /// The form of the frames of an output.
+    ///
+    /// ```
+    /// use video.{FilterGraph, FilterInput, is_available}
+    /// if is_available() {
+    ///     let graph = FilterGraph.new(List.new(), "testsrc=size=320x240,scale=160:-1").unwrap()
+    ///     match graph.output(0).unwrap() {
+    ///         FilterInput.Video(spec) => assert_eq((spec.width, spec.height), (160, 120)),
+    ///         FilterInput.Audio(_) => assert(false),
+    ///     }
+    /// }
+    /// ```
+    fn output(&self, index: usize): Option<FilterInput> {
+        if index >= self.sinks.len() {
+            return Option.None
+        }
+        unsafe {
+            let sink = self.sinks[index]
+            if raw.av_buffersink_get_type(sink) == raw.AVMEDIA_TYPE_AUDIO {
+                let mut layout = values.no_layout()
+                let _ = raw.av_buffersink_get_ch_layout(sink, at(&mut layout))
+                let spec = AudioSpec {
+                    rate: raw.av_buffersink_get_sample_rate(sink) as u32,
+                    layout: ChannelLayout.from_raw(at(&mut layout)),
+                    format: SampleFormat.from_raw(raw.av_buffersink_get_format(sink))?,
+                }
+                raw.av_channel_layout_uninit(at(&mut layout))
+                Option.Some(FilterInput.Audio(spec))
+            } else {
+                Option.Some(
+                    FilterInput.Video(
+                        VideoSpec {
+                            width: raw.av_buffersink_get_w(sink) as u32,
+                            height: raw.av_buffersink_get_h(sink) as u32,
+                            format: PixelFormat { id: raw.av_buffersink_get_format(sink) },
+                            frame_rate: rational(raw.av_buffersink_get_frame_rate(sink)),
+                            time_base: rational(raw.av_buffersink_get_time_base(sink)),
+                            pixel_aspect: rational(raw.av_buffersink_get_sample_aspect_ratio(sink)),
+                            color: ColorInfo.from_raw(
+                                raw.av_buffersink_get_color_range(sink),
+                                raw.av_buffersink_get_colorspace(sink),
+                                2,
+                                2,
+                            ),
+                        },
+                    ),
+                )
+            }
+        }
+    }
+
+    /// Makes an output of audio give frames of a number of samples, the last one excepted.
+    ///
+    /// ```
+    /// use video.{FilterGraph, is_available}
+    /// if is_available() {
+    ///     let mut tone = FilterGraph.new(List.new(), "sine=duration=1").unwrap()
+    ///     tone.set_frame_samples(0, 256).unwrap()
+    ///     assert_eq(tone.pull().unwrap().unwrap().samples(), 256)
+    /// }
+    /// ```
+    fn set_frame_samples(&mut self, output: usize, samples: u32): Result<(), VideoError> {
+        if output >= self.sinks.len() {
+            return errors.invalid("the filters have no output {output}")
+        }
+        unsafe { raw.av_buffersink_set_frame_size(self.sinks[output], samples) }
+        Result.Ok(())
+    }
+
+    /// Changes a filter while it runs, and gives its answer. `filter` is the name of a filter, of one instance
+    /// (`volume@a`), or `all`.
+    ///
+    /// ```
+    /// use video.{FilterGraph, is_available}
+    /// if is_available() {
+    ///     let mut graph = FilterGraph.new(List.new(), "sine=duration=1,volume=1").unwrap()
+    ///     let _ = graph.command("volume", "volume", "0.5").unwrap()
+    ///     assert(graph.command("volume", "no such command", "1").is_err())
+    /// }
+    /// ```
+    fn command(&mut self, filter: str, command: str, argument: str): Result<String, VideoError> {
+        let c_filter = c_text(filter, "filter")?
+        let c_command = c_text(command, "command")?
+        let c_argument = c_text(argument, "argument")?
+        let mut answer: [u8; 4096] = [0; 4096]
+        unsafe {
+            let start = (&mut answer[0]) as CPtr<CChar>
+            let code = raw.avfilter_graph_send_command(
+                self.raw,
+                c_filter.as_ptr(),
+                c_command.as_ptr(),
+                c_argument.as_ptr(),
+                start,
+                4096,
+                0,
+            )
+            let _ = check(code, "send {command} to {filter}")?
+            Result.Ok(text(start))
+        }
+    }
+
+    /// A drawing of the graph in text, with the formats that the filters agreed on.
+    ///
+    /// ```
+    /// use video.{FilterGraph, is_available}
+    /// if is_available() {
+    ///     assert(FilterGraph.new(List.new(), "testsrc").unwrap().describe().contains("testsrc"))
+    /// }
+    /// ```
+    fn describe(&self): String {
+        unsafe {
+            let drawing = raw.avfilter_graph_dump(self.raw, CPtr.null())
+            let copy = text(drawing)
+            raw.av_free(drawing as CPtr<CVoid>)
+            copy
+        }
+    }
+}
+
+/// Filters that change packets without decoding them, in FFmpeg's notation: `h264_mp4toannexb`,
+/// `h264_metadata=level=4.1`, or several with commas (`registry.packet_filters`).
+///
+/// ```
+/// use video.{Input, PacketFilter}
+/// if let Result.Ok(mut input) = Input.open("movie.mp4") {
+///     let mut filter = PacketFilter.new("h264_mp4toannexb", &input.streams()[0]).unwrap()
+///     if let Option.Some(packet) = input.read().unwrap() {
+///         println("{filter.filter(&packet).unwrap()[0].data().len()}")
+///     }
+/// }
+/// ```
+struct PacketFilter {
+    priv raw: CPtr<raw.AVBSFContext>,
+    priv parameters: Parameters,
+}
+
+unsafe PacketFilter : Send {}
+
+PacketFilter : Drop {
+    fn drop(&mut self) {
+        unsafe { raw.av_bsf_free(at(&mut self.raw)) }
+    }
+}
+
+PacketFilter {
+    /// Filters for the packets of a stream of an input.
+    ///
+    /// ```
+    /// use video.{Input, PacketFilter}
+    /// if let Result.Ok(input) = Input.open("movie.mp4") {
+    ///     assert(PacketFilter.new("no such filter", &input.streams()[0]).is_err())
+    /// }
+    /// ```
+    fn new(description: str, stream: &Stream): Result<PacketFilter, VideoError> {
+        PacketFilter.open(description, stream.parameters(), stream.time_base())
+    }
+
+    /// Filters for packets from elsewhere, such as an encoder.
+    ///
+    /// ```
+    /// use video.{Encoder, PacketFilter, Rational, VideoSettings, is_available}
+    /// if is_available() {
+    ///     let encoder = Encoder.video("mpeg4", &VideoSettings.new(64, 48, Rational.new(25, 1))).unwrap()
+    ///     assert(PacketFilter.open("dump_extra", encoder.parameters(), encoder.time_base()).is_ok())
+    /// }
+    /// ```
+    fn open(description: str, parameters: &Parameters, time_base: Rational): Result<PacketFilter, VideoError> {
+        library.load()?
+        let c_description = c_text(description, "description of the filters")?
+        unsafe {
+            let mut filter = PacketFilter { raw: CPtr.null(), parameters: Parameters.empty()? }
+            let code = raw.av_bsf_list_parse_str(c_description.as_ptr(), at(&mut filter.raw))
+            let _ = check(code, "read the packet filters {description}")?
+            let _ = check(raw.avcodec_parameters_copy((*filter.raw).par_in, parameters.raw), "set up {description}")?
+            (*filter.raw).time_base_in = time_base.to_raw()
+            let _ = check(raw.av_bsf_init(filter.raw), "set up the packet filters {description}")?
+            let _ = check(
+                raw.avcodec_parameters_copy(filter.parameters.raw, (*filter.raw).par_out),
+                "set up {description}",
+            )?
+            Result.Ok(filter)
+        }
+    }
+
+    /// What becomes of a packet: usually one packet, but it may be none or several.
+    ///
+    /// ```
+    /// use video.{Encoder, Packet, PacketFilter, Rational, VideoSettings, is_available}
+    /// if is_available() {
+    ///     let encoder = Encoder.video("mpeg4", &VideoSettings.new(64, 48, Rational.new(25, 1))).unwrap()
+    ///     let mut same = PacketFilter.open("null", encoder.parameters(), encoder.time_base()).unwrap()
+    ///     let packet = Packet.new("abc".as_bytes()).unwrap()
+    ///     assert_eq(same.filter(&packet).unwrap()[0].data().len(), 3)
+    /// }
+    /// ```
+    fn filter(&mut self, packet: &Packet): Result<List<Packet>, VideoError> {
+        let copy = (*packet).clone()
+        let _ = check(unsafe { raw.av_bsf_send_packet(self.raw, copy.raw) }, "filter a packet")?
+        self.receive()
+    }
+
+    /// The packets that are left at the end.
+    ///
+    /// ```
+    /// use video.{Encoder, PacketFilter, Rational, VideoSettings, is_available}
+    /// if is_available() {
+    ///     let encoder = Encoder.video("mpeg4", &VideoSettings.new(64, 48, Rational.new(25, 1))).unwrap()
+    ///     let mut same = PacketFilter.open("null", encoder.parameters(), encoder.time_base()).unwrap()
+    ///     assert(same.finish().unwrap().is_empty())
+    /// }
+    /// ```
+    fn finish(&mut self): Result<List<Packet>, VideoError> {
+        let _ = check(unsafe { raw.av_bsf_send_packet(self.raw, CPtr.null()) }, "finish filtering packets")?
+        self.receive()
+    }
+
+    priv fn receive(&mut self): Result<List<Packet>, VideoError> {
+        let mut packets = List<Packet>.new()
+        loop {
+            let packet = Packet.empty()?
+            unsafe {
+                let code = raw.av_bsf_receive_packet(self.raw, packet.raw)
+                if code == again() || code == END {
+                    return Result.Ok(packets)
+                }
+                let _ = check(code, "filter a packet")?
+                (*packet.raw).time_base = (*self.raw).time_base_out
+            }
+            packets.push(packet)
+        }
+    }
+
+    /// What an output must know of the filtered packets.
+    ///
+    /// ```
+    /// use video.{Encoder, PacketFilter, Rational, VideoSettings, is_available}
+    /// if is_available() {
+    ///     let encoder = Encoder.video("mpeg4", &VideoSettings.new(64, 48, Rational.new(25, 1))).unwrap()
+    ///     let same = PacketFilter.open("null", encoder.parameters(), encoder.time_base()).unwrap()
+    ///     assert(same.parameters().codec() == "mpeg4")
+    /// }
+    /// ```
+    fn parameters(&self): &Parameters {
+        &self.parameters
+    }
+}

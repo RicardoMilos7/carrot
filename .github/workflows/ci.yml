@@ -819,6 +819,12 @@ jobs:
         if: matrix.part == 'tools-pkg-data'
         run: target/carrot_test_driver check_regex
 
+      # The `video` package loads FFmpeg at run time; without it, its tests are skipped (spec/video.md, VI1).
+      - name: Install the pinned FFmpeg for the video package's tests
+        if: matrix.part == 'tools-pkg-src-debug' || matrix.part == 'tools-pkg-src-release'
+        shell: bash
+        run: echo "CARROT_FFMPEG_DIR=$(python3 packages/video/tools/ffmpeg.py target/ffmpeg | tr -d '\r')" >> "$GITHUB_ENV"
+
       - name: Run the tests in the std and package sources (debug)
         if: matrix.part == 'tools-pkg-src-debug'
         run: target/carrot_test_driver check_source_tests
@@ -2726,6 +2732,12 @@ jobs:
       - name: Check the regex package
         if: matrix.part == 'tools-pkg-data'
         run: target/carrot_test_driver check_regex
+
+      # The `video` package loads FFmpeg at run time; without it, its tests are skipped (spec/video.md, VI1).
+      - name: Install the pinned FFmpeg for the video package's tests
+        if: matrix.part == 'tools-pkg-src-debug' || matrix.part == 'tools-pkg-src-release'
+        shell: bash
+        run: echo "CARROT_FFMPEG_DIR=$(python packages/video/tools/ffmpeg.py target/ffmpeg | tr -d '\r')" >> "$GITHUB_ENV"
 
       - name: Run the tests in the std and package sources (debug)
         if: matrix.part == 'tools-pkg-src-debug'

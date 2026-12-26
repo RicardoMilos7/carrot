@@ -1,10 +1,18 @@
-use images.{ColorType, Image, Rgba}
+priv use std.atomic.AtomicU32
+priv use std.target.{Arch, arch}
+
+use images.{Accelerator, ColorType, Image, Rgba}
 
 // Anti-aliased scanline rasterization, Porter-Duff blending, and the drawing canvas.
 
+priv use batch
+priv use draw
+priv use draw.{Clip, Draw, clip_of, paint_shape}
 use errors.GraphicsError
 use geometry.{Path, Point, Transform, flatten_contours}
-use paint.{Paint, eval_paint}
+use paint.Paint
+priv use par.{address, par_rows}
+priv use scan.{Bounds, Shape, outline}
 use stroke.{Stroke, stroke_contours}
 
 /// Which points count as inside a filled path.
@@ -139,71 +147,19 @@ fn blend(mode: BlendMode, src: Rgba, dst: Rgba): Rgba {
     blend_scaled(mode, src, 1.0, dst)
 }
 
-priv struct Edge : Copy, Clone {
-    x0: f64,
-    y0: f64,
-    x1: f64,
-    y1: f64,
-}
+/// From this many pixels on, `Accelerator.Auto` collects a canvas's draws, to choose a side when their total is known.
+priv const BATCH_AREA: usize = 1048576
+/// Pending draws run when there are this many, so that they do not take ever more memory.
+priv const BATCH_DRAWS: usize = 16384
 
-priv struct Crossing : Copy, Clone {
-    x: f64,
-    dir: i32,
-}
+// What the pending draws are doing.
+priv const CLEAN: u32 = 0
+priv const PENDING: u32 = 1
+priv const RUNNING: u32 = 2
 
-priv fn signed_area(points: &List<Point>): f64 {
-    if points.len() < 3 {
-        return 0.0
-    }
-    let mut area = 0.0
-    let n = points.len()
-    let mut i: usize = 0
-    while i < n {
-        let a = points[i]
-        let b = points[(i + 1) % n]
-        area = area + a.x * b.y - b.x * a.y
-        i = i + 1
-    }
-    area * 0.5
-}
-
-priv fn reversed_points(points: &List<Point>): List<Point> {
-    let mut out = List<Point>.with_capacity(points.len())
-    let mut i = points.len()
-    while i > 0 {
-        i = i - 1
-        out.push(points[i])
-    }
-    out
-}
-
-priv fn add_interval(row_cov: &mut List<f64>, width: usize, x0: f64, x1: f64, weight: f64) {
-    if x1 <= x0 || width == 0 {
-        return
-    }
-    let w = width as f64
-    let a = if x0 < 0.0 { 0.0 } else { x0 }
-    let b = if x1 > w { w } else { x1 }
-    if b <= a {
-        return
-    }
-    let first = a.floor() as usize
-    let last = b.ceil() as usize
-    let mut px = first
-    while px < width && px < last {
-        let left = if a > (px as f64) { a } else { px as f64 }
-        let right_edge = (px as f64) + 1.0
-        let right = if b < right_edge { b } else { right_edge }
-        if right > left {
-            row_cov[px] = row_cov[px] + (right - left) * weight
-        }
-        px = px + 1
-    }
-}
-
-priv struct CanvasState : Clone {
+priv struct CanvasState {
     transform: Transform,
-    clip: List<f64>,
+    clip: Option<Shared<Clip>>,
 }
 
 /// A two-dimensional RGBA8 drawing surface: paths filled and stroked with anti-aliasing, gradients, patterns, and
@@ -216,13 +172,21 @@ priv struct CanvasState : Clone {
 /// let image = canvas.to_image()
 /// assert_eq(image.width(), 32)
 /// ```
+///
+/// Draws use every core. A canvas may instead collect its draws and run them on the GPU when its pixels are read; see
+/// `use_accelerator`.
 struct Canvas {
     priv width: u32,
     priv height: u32,
     priv pixels: List<u8>,
     priv transform: Transform,
     priv saved: List<CanvasState>,
-    priv clip: List<f64>,
+    priv clip: Option<Shared<Clip>>,
+    priv accelerator: Accelerator,
+    // Draws not yet in `pixels`, and whether there are any. Reading the pixels through `&self` runs them; `state` lets
+    // one reader do so while others wait.
+    priv pending: List<Draw>,
+    priv state: AtomicU32,
 }
 
 Canvas {
@@ -242,13 +206,8 @@ Canvas {
         if total > (usize.MAX as u64) {
             return Result.Err(GraphicsError.InvalidCanvas("canvas is too large".to_string()))
         }
-        let count = total as usize
-        let mut pixels = List<u8>.with_capacity(count)
-        let mut i: usize = 0
-        while i < count {
-            pixels.push(0)
-            i = i + 1
-        }
+        let mut pixels = List<u8>.new()
+        pixels.resize(total as usize, 0)
         Result.Ok(
             Canvas {
                 width: width,
@@ -256,7 +215,10 @@ Canvas {
                 pixels: pixels,
                 transform: Transform.identity(),
                 saved: List<CanvasState>.new(),
-                clip: List<f64>.new(),
+                clip: Option.None,
+                accelerator: images.accelerator(),
+                pending: List<Draw>.new(),
+                state: AtomicU32.new(CLEAN),
             },
         )
     }
@@ -272,6 +234,53 @@ Canvas {
         let mut canvas = Canvas.new(width, height)?
         canvas.clear(color)
         Result.Ok(canvas)
+    }
+
+    /// Chooses where this canvas draws, instead of `images.set_accelerator`'s choice when it was made. The draws of a
+    /// canvas on the GPU run together when something reads its pixels, and round a little differently: a channel may
+    /// differ by a few values from the CPU's. `Auto` keeps canvases under a million pixels on the CPU, and larger ones
+    /// too unless their draws are worth the transfers. Fails when `Accelerator.Gpu` is asked for and there is no GPU; a
+    /// GPU that fails later leaves the work to the CPU.
+    ///
+    /// ```
+    /// # use graphics
+    /// let mut canvas = graphics.Canvas.new(9, 4).unwrap()
+    /// canvas.use_accelerator(graphics.Accelerator.Cpu).unwrap()
+    /// ```
+    fn use_accelerator(&mut self, choice: Accelerator): Result<(), GraphicsError> {
+        if choice == Accelerator.Gpu {
+            if let Result.Err(problem) = images.with_gpu_device(|_device, _queue| ()) {
+                return Result.Err(GraphicsError.Accelerator("{problem}"))
+            }
+        }
+        self.settle()
+        self.accelerator = choice
+        Result.Ok(())
+    }
+
+    /// Runs the pending draws. Everything that reads `pixels` calls this first.
+    priv fn settle(&self) {
+        while self.state.load() != CLEAN {
+            if self.state.compare_exchange(PENDING, RUNNING).is_ok() {
+                // Only this reader is past the exchange, and a writer would need `&mut self`.
+                unsafe {
+                    let pixels = (&self.pixels) as CPtr<List<u8>>
+                    let pending = (&self.pending) as CPtr<List<Draw>>
+                    run_pending(&*pending, &mut *pixels, self.width as usize, self.accelerator)
+                    (*pending).clear()
+                }
+                self.state.store(CLEAN)
+            } else if arch != Arch.Wasm32 {
+                task.yield()
+            }
+        }
+    }
+
+    priv fn limits(&self): Bounds {
+        match self.clip {
+            Option.Some(clip) => clip.get().bounds,
+            Option.None => Bounds { x0: 0, y0: 0, x1: self.width as usize, y1: self.height as usize },
+        }
     }
 
     /// The canvas width in pixels.
@@ -303,6 +312,7 @@ Canvas {
     /// assert_eq(image.color_type(), graphics.ColorType.Rgba8)
     /// ```
     fn to_image(&self): Image {
+        self.settle()
         Image.from_raw(self.width, self.height, ColorType.Rgba8, self.pixels.clone()).unwrap()
     }
 
@@ -314,6 +324,7 @@ Canvas {
     /// assert_eq(image.height(), 2)
     /// ```
     fn into_image(self): Image {
+        self.settle()
         Image.from_raw(self.width, self.height, ColorType.Rgba8, self.pixels).unwrap()
     }
 
@@ -329,6 +340,7 @@ Canvas {
         if x >= self.width || y >= self.height {
             return Option.None
         }
+        self.settle()
         let idx = ((y as usize) * (self.width as usize) + (x as usize)) * 4
         Option.Some(
             Rgba.new(self.pixels[idx], self.pixels[idx + 1], self.pixels[idx + 2], self.pixels[idx + 3]),
@@ -347,6 +359,7 @@ Canvas {
         if x >= self.width || y >= self.height {
             return
         }
+        self.settle()
         let idx = ((y as usize) * (self.width as usize) + (x as usize)) * 4
         self.pixels[idx] = color.r
         self.pixels[idx + 1] = color.g
@@ -363,16 +376,16 @@ Canvas {
     /// assert_eq(canvas.pixel(0, 0).unwrap(), graphics.Rgba.rgb(9, 8, 7))
     /// ```
     fn clear(&mut self, color: Rgba) {
-        let count = (self.width as usize) * (self.height as usize)
-        let mut i: usize = 0
-        while i < count {
-            let idx = i * 4
-            self.pixels[idx] = color.r
-            self.pixels[idx + 1] = color.g
-            self.pixels[idx + 2] = color.b
-            self.pixels[idx + 3] = color.a
-            i = i + 1
-        }
+        // Nothing drawn before can show.
+        self.pending.clear()
+        self.state.store(CLEAN)
+        let w = self.width as usize
+        let to = address(&self.pixels)
+        par_rows(self.height as usize, w, |lo, hi| {
+            for i in lo * w..hi * w {
+                unsafe { *((to as CPtr<Rgba>) + i) = color }
+            }
+        })
     }
 
     /// The transform applied to subsequent paths, paints, and strokes.
@@ -468,22 +481,15 @@ Canvas {
     /// ```
     fn clip_path(&mut self, path: &Path, rule: FillRule) {
         let contours = flatten_contours(path, 0.1)
-        let cov = self.raster_coverage(&contours, rule, false)
-        let mut next = List<f64>.with_capacity(cov.len())
-        if self.clip.len() == cov.len() {
-            let mut i: usize = 0
-            while i < cov.len() {
-                next.push(self.clip[i] * cov[i])
-                i = i + 1
-            }
-        } else {
-            let mut i: usize = 0
-            while i < cov.len() {
-                next.push(cov[i])
-                i = i + 1
-            }
-        }
-        self.clip = next
+        let shape = outline(&contours, &self.transform, rule == FillRule.EvenOdd, false, self.limits())
+        self.clip = Option.Some(
+            Shared.new(
+                match shape {
+                    Option.Some(shape) => clip_of(&shape, &self.clip),
+                    Option.None => Clip.empty(),
+                },
+            ),
+        )
     }
 
     /// Intersects the current clip region with an axis-aligned rectangle expressed in user coordinates.
@@ -498,14 +504,7 @@ Canvas {
     /// ```
     fn clip_rect(&mut self, x: f64, y: f64, width: f64, height: f64) {
         if width <= 0.0 || height <= 0.0 {
-            let total = (self.width as usize) * (self.height as usize)
-            let mut zeros = List<f64>.with_capacity(total)
-            let mut i: usize = 0
-            while i < total {
-                zeros.push(0.0)
-                i = i + 1
-            }
-            self.clip = zeros
+            self.clip = Option.Some(Shared.new(Clip.empty()))
             return
         }
         self.clip_path(&Path.rect(x, y, width, height), FillRule.NonZero)
@@ -522,7 +521,7 @@ Canvas {
     /// assert_eq(canvas.pixel(3, 3).unwrap(), graphics.Rgba.rgb(255, 0, 0))
     /// ```
     fn reset_clip(&mut self) {
-        self.clip = List<f64>.new()
+        self.clip = Option.None
     }
 
     /// Fills `path` with `paint` using the non-zero rule and source-over blending.
@@ -581,151 +580,6 @@ Canvas {
         self.rasterize(&contours, FillRule.NonZero, paint, mode, true)
     }
 
-    priv fn raster_coverage(&self, contours: &List<List<Point>>, rule: FillRule, normalize: bool): List<f64> {
-        let w = self.width as usize
-        let h = self.height as usize
-        let total = w * h
-        let mut cov_map = List<f64>.with_capacity(total)
-        let mut zi: usize = 0
-        while zi < total {
-            cov_map.push(0.0)
-            zi = zi + 1
-        }
-        let mut device = List<List<Point>>.new()
-        let mut min_x = f64.INFINITY
-        let mut min_y = f64.INFINITY
-        let mut max_x = f64.NEG_INFINITY
-        let mut max_y = f64.NEG_INFINITY
-        for c in contours.iter() {
-            let mut pts = List<Point>.with_capacity(c.len())
-            for p in c.iter() {
-                let q = self.transform.apply(&p)
-                if q.x < min_x {
-                    min_x = q.x
-                }
-                if q.y < min_y {
-                    min_y = q.y
-                }
-                if q.x > max_x {
-                    max_x = q.x
-                }
-                if q.y > max_y {
-                    max_y = q.y
-                }
-                pts.push(q)
-            }
-            if normalize && signed_area(&pts) < 0.0 {
-                pts = reversed_points(&pts)
-            }
-            if pts.len() >= 3 {
-                device.push(pts)
-            }
-        }
-        if device.is_empty() || min_x > max_x || min_y > max_y {
-            return cov_map
-        }
-        let mut edges = List<Edge>.new()
-        for c in device.iter() {
-            let n = c.len()
-            let mut i: usize = 0
-            while i < n {
-                let a = c[i]
-                let b = c[(i + 1) % n]
-                if a.y != b.y {
-                    edges.push(Edge { x0: a.x, y0: a.y, x1: b.x, y1: b.y })
-                }
-                i = i + 1
-            }
-        }
-        if edges.is_empty() {
-            return cov_map
-        }
-        let start_y_f = min_y.floor()
-        let end_y_f = max_y.ceil()
-        let start_y: i64 = if start_y_f < 0.0 {
-            0
-        } else if start_y_f > (h as f64) {
-            h as i64
-        } else {
-            start_y_f as i64
-        }
-        let end_y: i64 = if end_y_f < 0.0 { 0 } else if end_y_f > (h as f64) { h as i64 } else { end_y_f as i64 }
-        if start_y >= end_y {
-            return cov_map
-        }
-        let min_x_clip = if min_x < 0.0 { 0.0 } else { min_x }
-        let max_x_clip = if max_x > w as f64 { w as f64 } else { max_x }
-        if max_x_clip <= min_x_clip {
-            return cov_map
-        }
-        let mut row_cov = List<f64>.with_capacity(w)
-        let mut cxi: usize = 0
-        while cxi < w {
-            row_cov.push(0.0)
-            cxi = cxi + 1
-        }
-        let mut crossings = List<Crossing>.new()
-        let subs: usize = 4
-        let weight = 1.0 / (subs as f64)
-        let mut y: i64 = start_y
-        while y < end_y {
-            let mut xi: usize = 0
-            while xi < w {
-                row_cov[xi] = 0.0
-                xi = xi + 1
-            }
-            let mut sub: usize = 0
-            while sub < subs {
-                let sy = (y as f64) + ((sub as f64) + 0.5) * weight
-                crossings.clear()
-                for e in edges.iter() {
-                    let up = e.y0 <= sy && sy < e.y1
-                    let down = e.y1 <= sy && sy < e.y0
-                    if up || down {
-                        let t = (sy - e.y0) / (e.y1 - e.y0)
-                        let x = e.x0 + (e.x1 - e.x0) * t
-                        let dir: i32 = if e.y1 > e.y0 { 1 } else { -1 }
-                        crossings.push(Crossing { x: x, dir: dir })
-                    }
-                }
-                crossings.sort_by(|a: &Crossing, b: &Crossing|: Ordering { a.x.total_cmp(b.x) })
-                let mut inside = false
-                let mut winding: i32 = 0
-                let mut parity: usize = 0
-                let mut start_x = 0.0
-                let mut ci: usize = 0
-                while ci < crossings.len() {
-                    let c = crossings[ci]
-                    if inside && c.x > start_x {
-                        add_interval(&mut row_cov, w, start_x, c.x, weight)
-                    }
-                    if rule == FillRule.NonZero {
-                        winding = winding + c.dir
-                        inside = winding != 0
-                    } else {
-                        parity = parity + 1
-                        inside = parity % 2 == 1
-                    }
-                    if inside {
-                        start_x = c.x
-                    }
-                    ci = ci + 1
-                }
-                sub = sub + 1
-            }
-            let row = y as usize
-            let base = row * w
-            let mut px = min_x_clip.floor() as usize
-            let end_px = if max_x_clip.ceil() as usize > w { w } else { max_x_clip.ceil() as usize }
-            while px < end_px && px < w {
-                cov_map[base + px] = row_cov[px]
-                px = px + 1
-            }
-            y = y + 1
-        }
-        cov_map
-    }
-
     priv fn rasterize(
         &mut self,
         contours: &List<List<Point>>,
@@ -734,45 +588,43 @@ Canvas {
         mode: BlendMode,
         normalize: bool,
     ) {
-        let inv = match self.transform.inverse() {
-            Option.Some(t) => t,
-            Option.None => return,
+        let Option.Some(inverse) = self.transform.inverse() else {
+            return
         }
-        let cov_map = self.raster_coverage(contours, rule, normalize)
-        let clip_copy = self.clip.clone()
-        let w = self.width as usize
-        let h = self.height as usize
-        let mut y: usize = 0
-        while y < h {
-            let mut x: usize = 0
-            while x < w {
-                let p_idx = y * w + x
-                let mut cov = cov_map[p_idx]
-                if clip_copy.len() > p_idx {
-                    cov = cov * clip_copy[p_idx]
-                }
-                if cov > 0.0001 {
-                    cov = if cov > 1.0 { 1.0 } else { cov }
-                    let user = inv.apply(&Point.new((x as f64) + 0.5, (y as f64) + 0.5))
-                    let color = eval_paint(paint, user.x, user.y)
-                    if color.a > 0 {
-                        let idx = p_idx * 4
-                        let dst = Rgba.new(
-                            self.pixels[idx],
-                            self.pixels[idx + 1],
-                            self.pixels[idx + 2],
-                            self.pixels[idx + 3],
-                        )
-                        let out = blend_scaled(mode, color, cov, dst)
-                        self.pixels[idx] = out.r
-                        self.pixels[idx + 1] = out.g
-                        self.pixels[idx + 2] = out.b
-                        self.pixels[idx + 3] = out.a
-                    }
-                }
-                x = x + 1
+        let outlined = outline(contours, &self.transform, rule == FillRule.EvenOdd, normalize, self.limits())
+        let Option.Some(shape) = outlined else {
+            return
+        }
+        if self.collects(&shape, paint) {
+            self.pending.push(Draw { shape, inverse, paint: (*paint).clone(), mode, clip: self.clip.clone() })
+            self.state.store(PENDING)
+            if self.pending.len() >= BATCH_DRAWS {
+                self.settle()
             }
-            y = y + 1
+            return
+        }
+        self.settle()
+        let pixels = address(&self.pixels)
+        paint_shape(pixels, self.width as usize, &shape, &inverse, paint, mode, &self.clip)
+    }
+
+    /// Whether a draw waits for others instead of running on the CPU now.
+    priv fn collects(&self, shape: &Shape, paint: &Paint): bool {
+        if arch != Arch.Wasm32 {
+            if self.accelerator == Accelerator.Gpu {
+                return true
+            }
+            if self.accelerator == Accelerator.Cpu || self.pixels.len() / 4 < BATCH_AREA {
+                return false
+            }
+            // Copying a large image for a small draw costs more than drawing it.
+            let b = shape.bounds
+            match *paint {
+                Paint.Pattern(p) => { p.width() as usize * p.height() as usize <= (b.x1 - b.x0) * (b.y1 - b.y0) * 2 }
+                _ => true,
+            }
+        } else {
+            false
         }
     }
 
@@ -781,20 +633,21 @@ Canvas {
         if mask.width != self.width || mask.height != self.height {
             return
         }
-        let total = (self.width as usize) * (self.height as usize)
-        let mut next = List<f64>.with_capacity(total)
-        let have_old = self.clip.len() == total
-        let mut i: usize = 0
-        while i < total {
-            let a = (mask.pixels[i * 4 + 3] as f64) / 255.0
-            if have_old {
-                next.push(self.clip[i] * a)
-            } else {
-                next.push(a)
+        mask.settle()
+        let b = self.limits()
+        let mut cover = List<f64>.with_capacity((b.x1 - b.x0) * (b.y1 - b.y0))
+        for y in b.y0..b.y1 {
+            for x in b.x0..b.x1 {
+                let a = (mask.pixels[(y * self.width as usize + x) * 4 + 3] as f64) / 255.0
+                cover.push(
+                    match self.clip {
+                        Option.Some(clip) => clip.get().at(x, y) * a,
+                        Option.None => a,
+                    },
+                )
             }
-            i = i + 1
         }
-        self.clip = next
+        self.clip = Option.Some(Shared.new(Clip.new(b, cover)))
     }
 
     /// Composites another canvas of the same size onto this one, optionally through a mask canvas and a uniform
@@ -810,59 +663,94 @@ Canvas {
         if source.width != self.width || source.height != self.height {
             return
         }
+        self.settle()
+        source.settle()
+        let opacity = opacity.clamp(0.0, 1.0)
+        let mut mask_at: usize = 0
+        if let Option.Some(m) = mask {
+            if m.width != self.width || m.height != self.height {
+                return
+            }
+            m.settle()
+            mask_at = address(&m.pixels)
+        }
         let w = self.width as usize
-        let h = self.height as usize
-        let total = w * h
-        let clip_copy = self.clip.clone()
-        let mut i: usize = 0
-        while i < total {
-            let idx = i * 4
-            let sa = source.pixels[idx + 3]
-            if sa > 0 {
-                let mut cover = opacity.clamp(0.0, 1.0)
-                match mask {
-                    Option.Some(m) => {
-                        if m.width == self.width && m.height == self.height {
-                            let ma = (m.pixels[idx + 3] as f64) / 255.0
-                            if mask_alpha_only {
-                                cover = cover * ma
-                            } else {
-                                let r = m.pixels[idx] as f64
-                                let g = m.pixels[idx + 1] as f64
-                                let b = m.pixels[idx + 2] as f64
-                                let lum = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255.0
-                                cover = cover * lum * ma
-                            }
+        let (from, to) = (address(&source.pixels), address(&self.pixels))
+        let clip = &self.clip
+        let b = self.limits()
+        par_rows(b.y1 - b.y0, (b.x1 - b.x0) * 16, |lo, hi| {
+            for y in b.y0 + lo..b.y0 + hi {
+                for x in b.x0..b.x1 {
+                    let i = y * w + x
+                    let src = unsafe { *((from as CPtr<Rgba>) + i) }
+                    if src.a == 0 {
+                        continue
+                    }
+                    let mut cover = opacity
+                    if mask_at != 0 {
+                        let m = unsafe { *((mask_at as CPtr<Rgba>) + i) }
+                        let ma = (m.a as f64) / 255.0
+                        if mask_alpha_only {
+                            cover = cover * ma
                         } else {
-                            cover = 0.0
+                            let lum = (0.2126 * m.r as f64 + 0.7152 * m.g as f64 + 0.0722 * m.b as f64) / 255.0
+                            cover = cover * lum * ma
                         }
                     }
-                    Option.None => {}
-                }
-                if clip_copy.len() > i {
-                    cover = cover * clip_copy[i]
-                }
-                if cover > 0.0001 {
-                    let src = Rgba.new(
-                        source.pixels[idx],
-                        source.pixels[idx + 1],
-                        source.pixels[idx + 2],
-                        source.pixels[idx + 3],
-                    )
-                    let dst = Rgba.new(
-                        self.pixels[idx],
-                        self.pixels[idx + 1],
-                        self.pixels[idx + 2],
-                        self.pixels[idx + 3],
-                    )
-                    let out = blend_scaled(mode, src, cover, dst)
-                    self.pixels[idx] = out.r
-                    self.pixels[idx + 1] = out.g
-                    self.pixels[idx + 2] = out.b
-                    self.pixels[idx + 3] = out.a
+                    if let Option.Some(region) = *clip {
+                        cover = cover * region.get().at(x, y)
+                    }
+                    if cover > 0.0001 {
+                        unsafe {
+                            let at = (to as CPtr<Rgba>) + i
+                            *at = blend_scaled(mode, src, cover, *at)
+                        }
+                    }
                 }
             }
-            i = i + 1
+        })
+    }
+}
+
+/// Runs draws where `choice` says, or for `Auto` where they are likely to finish first.
+priv fn run_pending(draws: &List<Draw>, pixels: &mut List<u8>, width: usize, choice: Accelerator) {
+    if arch != Arch.Wasm32 {
+        let mut on_gpu = choice == Accelerator.Gpu
+        if choice == Accelerator.Auto {
+            let (cpu, gpu) = estimate(draws, width)
+            on_gpu = images.prefers_gpu(cpu, gpu)
+        }
+        if on_gpu {
+            if batch.run(draws, pixels, width).is_ok() {
+                return
+            }
         }
     }
+    for item in draws.iter() {
+        draw.run(&item, &*pixels, width)
+    }
+}
+
+/// Microseconds the draws take on the CPU and on the GPU, transfers included.
+priv fn estimate(draws: &List<Draw>, width: usize): (u64, u64) {
+    let (top, end) = batch.touched(draws)
+    let mut nanos: usize = 0
+    let mut area: usize = 0
+    for draw in draws.iter() {
+        let b = draw.shape.bounds
+        let pixels = (b.x1 - b.x0) * (b.y1 - b.y0)
+        area = area + pixels
+        nanos =
+            nanos +
+            pixels *
+                match draw.paint {
+                    Paint.Solid(_) => 6,
+                    Paint.Linear(_) => 30,
+                    Paint.Radial(_) => 40,
+                    Paint.Pattern(_) => 90,
+                }
+    }
+    let workers = task.workers().max(1).min(12)
+    let moved = (end - top) * width
+    ((nanos / 1000 / workers) as u64, (2000 + moved / 800 + area / 20000 + draws.len() * 4) as u64)
 }

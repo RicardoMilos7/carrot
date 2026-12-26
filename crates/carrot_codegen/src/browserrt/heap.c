@@ -210,12 +210,13 @@ Size strlen(const char *text) {
     return i;
 }
 
+/* LLVM merges a `malloc` and a zeroing `memset` into this call, so it must exist
+ * even though no Carrot code names it. A reused block holds old bytes: clear it. */
 void *calloc(Size count, Size size) {
-    U64 total = (U64)count * (U64)size;
-    if (total > (U64)HEAP_LIMIT) return (void *)0;
-    Size bytes = (Size)total;
+    Size bytes;
+    if (__builtin_mul_overflow(count, size, &bytes)) return (void *)0;
     void *ptr = malloc(bytes);
-    if (ptr != (void *)0 && bytes != 0) memset(ptr, 0, bytes);
+    if (ptr != (void *)0) memset(ptr, 0, bytes);
     return ptr;
 }
 

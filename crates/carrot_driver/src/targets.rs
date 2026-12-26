@@ -105,15 +105,12 @@ pub(crate) fn find_by_name(pkg_dir: &Path, kind: TargetKind, name: &str) -> Resu
 /// Stages a synthetic wrapper package for `target` under `stage_root/<kind>/<name>` and returns its directory.
 ///
 /// If `pkg_dir` has `src/lib.ct`, the wrapper's `carrot.toml` adds `<pkg_name> = { path = "<abs_pkg_dir>" }` under
-/// `[dependencies]`, so the target can `use <pkg_name>::...` as a normal library dependency.
+/// `[dependencies]`, so the target can `use <pkg_name>.<item>` as a normal library dependency. It also forwards the
+/// package's edition, `[dependencies]`, `[dev-dependencies]`, target-specific dependencies, `[features]`, `[patch]`,
+/// and build/lint allowlists (issue #2095).
 pub(crate) fn stage_wrapper(pkg_dir: &Path, target: &DiscoveredTarget, stage_root: &Path) -> Result<PathBuf, String> {
     let manifest_path = pkg_dir.join("carrot.toml");
-    let pkg_name = if manifest_path.is_file() {
-        let manifest = package::parse_manifest(&manifest_path)?;
-        Some(manifest.name)
-    } else {
-        None
-    };
+    let manifest = if manifest_path.is_file() { Some(package::parse_manifest(&manifest_path)?) } else { None };
 
     let stage_dir = stage_root.join(target.kind.dir_name()).join(&target.name);
     let src_dir = stage_dir.join("src");
@@ -134,18 +131,120 @@ pub(crate) fn stage_wrapper(pkg_dir: &Path, target: &DiscoveredTarget, stage_roo
     // Write wrapper `carrot.toml`.
     let wrapper_name = format!("__carrot_{}_{}", target.kind.dir_name(), sanitize_ident(&target.name));
     let mut toml = format!("[package]\nname = \"{wrapper_name}\"\nversion = \"0.1.0\"\n");
+    if let Some(ref m) = manifest {
+        toml.push_str(&format!("edition = \"{}\"\n", m.edition.as_str()));
+    }
 
+    let abs_pkg = pkg_dir.canonicalize().unwrap_or_else(|_| pkg_dir.to_path_buf());
     let has_lib = pkg_dir.join("src").join("lib.ct").is_file();
-    if has_lib && let Some(ref name) = pkg_name {
-        let abs_pkg = pkg_dir.canonicalize().unwrap_or_else(|_| pkg_dir.to_path_buf());
-        let escaped = abs_pkg.display().to_string().replace('\\', "\\\\").replace('"', "\\\"");
-        toml.push_str(&format!("\n[dependencies]\n{name} = {{ path = \"{escaped}\" }}\n"));
+
+    let mut plain_deps: Vec<String> = Vec::new();
+    let mut target_deps: std::collections::BTreeMap<&'static str, Vec<String>> = std::collections::BTreeMap::new();
+
+    if has_lib && let Some(ref m) = manifest {
+        let escaped = escape_toml_str(&abs_pkg.display().to_string());
+        plain_deps.push(format!("{} = {{ path = \"{escaped}\" }}", m.name));
+    }
+
+    if let Some(ref m) = manifest {
+        for dep in m.deps.iter().chain(m.dev_deps.iter()) {
+            if has_lib && dep.name == m.name {
+                continue;
+            }
+            let Some(line) = format_dep(dep, &abs_pkg) else { continue };
+            match dep.target {
+                None => plain_deps.push(line),
+                Some(platform) => target_deps.entry(platform.as_str()).or_default().push(line),
+            }
+        }
+    }
+
+    if !plain_deps.is_empty() {
+        toml.push_str("\n[dependencies]\n");
+        for line in &plain_deps {
+            toml.push_str(line);
+            toml.push('\n');
+        }
+    }
+
+    for (platform, lines) in &target_deps {
+        toml.push_str(&format!("\n[target.{platform}.dependencies]\n"));
+        for line in lines {
+            toml.push_str(line);
+            toml.push('\n');
+        }
+    }
+
+    if let Some(ref m) = manifest {
+        if !m.features.is_empty() {
+            toml.push_str("\n[features]\n");
+            for feat in &m.features {
+                let items: Vec<String> = feat.items.iter().map(|s| format!("\"{}\"", escape_toml_str(s))).collect();
+                toml.push_str(&format!("{} = [{}]\n", feat.name, items.join(", ")));
+            }
+        }
+        if !m.patches.is_empty() {
+            toml.push_str("\n[patch]\n");
+            for patch in &m.patches {
+                if let Some(line) = format_dep(patch, &abs_pkg) {
+                    toml.push_str(&line);
+                    toml.push('\n');
+                }
+            }
+        }
+        if !m.build_allow.is_empty() {
+            let items: Vec<String> = m.build_allow.iter().map(|s| format!("\"{}\"", escape_toml_str(s))).collect();
+            toml.push_str(&format!("\n[build]\nallow = [{}]\n", items.join(", ")));
+        }
+        if !m.lint_allow.is_empty() {
+            let items: Vec<String> = m.lint_allow.iter().map(|s| format!("\"{}\"", escape_toml_str(s))).collect();
+            toml.push_str(&format!("\n[lint]\nallow = [{}]\n", items.join(", ")));
+        }
     }
 
     std::fs::write(stage_dir.join("carrot.toml"), toml)
         .map_err(|e| format!("cannot write wrapper carrot.toml: {e}"))?;
 
     Ok(stage_dir)
+}
+
+fn escape_toml_str(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn format_dep(dep: &package::Dependency, abs_pkg: &Path) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    match &dep.source {
+        package::DepSource::Path(rel) => {
+            let joined = abs_pkg.join(rel);
+            let resolved = joined.canonicalize().unwrap_or(joined);
+            parts.push(format!("path = \"{}\"", escape_toml_str(&resolved.display().to_string())));
+        }
+        package::DepSource::Git { url, reference, subdir } => {
+            parts.push(format!("git = \"{}\"", escape_toml_str(url)));
+            if let Some((k, v)) = reference.key_value() {
+                parts.push(format!("{k} = \"{}\"", escape_toml_str(v)));
+            }
+            if let Some(sub) = subdir {
+                parts.push(format!("subdir = \"{}\"", escape_toml_str(sub)));
+            }
+        }
+        package::DepSource::Official => return None,
+    }
+    if let Some(ref version) = dep.version {
+        parts.push(format!("version = \"{}\"", escape_toml_str(&version.to_string())));
+    }
+    if dep.optional {
+        parts.push("optional = true".to_string());
+    }
+    if !dep.default_features {
+        parts.push("default-features = false".to_string());
+    }
+    if !dep.features.is_empty() {
+        let items: Vec<String> = dep.features.iter().map(|s| format!("\"{}\"", escape_toml_str(s))).collect();
+        parts.push(format!("features = [{}]", items.join(", ")));
+    }
+    Some(format!("{} = {{ {} }}", dep.name, parts.join(", ")))
 }
 
 fn sanitize_ident(name: &str) -> String {

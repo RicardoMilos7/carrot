@@ -1,0 +1,168 @@
+//! Options and metadata: FFmpeg's dictionaries.
+priv use errors.VideoError
+priv use memory.{c_text, check, text}
+priv use raw
+
+/// Names and values: the options of a codec, a format, a filter, or a device, or the metadata of a file. Setting a
+/// name again replaces its value.
+///
+/// ```
+/// use video.Options
+/// let x264 = Options.new().with("preset", "slow").with("crf", 20)
+/// assert_eq(x264.get("crf"), Option.Some("20"))
+/// ```
+struct Options : Clone, Eq, Debug, Default {
+    priv entries: List<(String, String)>,
+}
+
+Options {
+    /// No options.
+    ///
+    /// ```
+    /// use video.Options
+    /// assert(Options.new().is_empty())
+    /// ```
+    fn new(): Options {
+        Options { entries: .new() }
+    }
+
+    /// The options with one more. The value is anything that can be printed.
+    ///
+    /// ```
+    /// use video.Options
+    /// assert_eq(Options.new().with("threads", 4).len(), 1)
+    /// ```
+    fn with<T: Display>(self, name: str, value: T): Options {
+        let mut options = self
+        options.set(name, "{value}")
+        options
+    }
+
+    /// Sets an option.
+    ///
+    /// ```
+    /// use video.Options
+    /// let mut tags = Options.new()
+    /// tags.set("title", "First")
+    /// tags.set("title", "Second")
+    /// assert_eq(tags.get("title"), Option.Some("Second"))
+    /// ```
+    fn set(&mut self, name: str, value: str) {
+        for entry in self.entries.iter_mut() {
+            if entry.0 == name {
+                entry.1 = value.to_string()
+                return
+            }
+        }
+        self.entries.push((name.to_string(), value.to_string()))
+    }
+
+    /// The value of an option, whose name is compared without regard to case as FFmpeg does for metadata.
+    ///
+    /// ```
+    /// use video.Options
+    /// assert_eq(Options.new().with("TITLE", "x").get("title"), Option.Some("x"))
+    /// ```
+    fn get(&self, name: str): Option<str> {
+        for entry in self.entries.iter() {
+            if entry.0.eq_ignore_ascii_case(name) {
+                return Option.Some(entry.1.as_str())
+            }
+        }
+        Option.None
+    }
+
+    /// The names and the values, in order.
+    ///
+    /// ```
+    /// use video.Options
+    /// for (name, value) in Options.new().with("crf", 20).entries() {
+    ///     assert("{name}={value}" == "crf=20")
+    /// }
+    /// ```
+    fn entries(&self): [(String, String)] {
+        self.entries.as_slice()
+    }
+
+    /// How many options there are.
+    ///
+    /// ```
+    /// use video.Options
+    /// assert_eq(Options.new().len(), 0)
+    /// ```
+    fn len(&self): usize {
+        self.entries.len()
+    }
+
+    /// True if there are none.
+    ///
+    /// ```
+    /// use video.Options
+    /// assert(!Options.new().with("a", 1).is_empty())
+    /// ```
+    fn is_empty(&self): bool {
+        self.entries.is_empty()
+    }
+
+    // Reads a dictionary of FFmpeg.
+    priv unsafe fn read(dictionary: CPtr<raw.AVDictionary>): Options {
+        let mut entries = List<(String, String)>.new()
+        let mut entry: CPtr<raw.AVDictionaryEntry> = CPtr.null()
+        loop {
+            entry = raw.av_dict_iterate(dictionary, entry)
+            if entry.is_null() {
+                return Options { entries }
+            }
+            entries.push((text((*entry).key), text((*entry).value)))
+        }
+    }
+
+    // Replaces the dictionary at `place`.
+    priv unsafe fn write(&self, place: CPtr<CPtr<raw.AVDictionary>>): Result<(), VideoError> {
+        raw.av_dict_free(place)
+        for (name, value) in self.entries.iter() {
+            let c_name = c_text(name, "name of an option")?
+            let c_value = c_text(value, "value of {name}")?
+            let _ = check(raw.av_dict_set(place, c_name.as_ptr(), c_value.as_ptr(), 0), "set the option {name}")?
+        }
+        Result.Ok(())
+    }
+}
+
+// A dictionary that a call takes its options from. FFmpeg removes those it knows, so what stays is a mistake.
+priv struct Dictionary {
+    pointer: CPtr<raw.AVDictionary>,
+}
+
+Dictionary {
+    fn from(options: &Options): Result<Dictionary, VideoError> {
+        unsafe {
+            let mut dictionary = Dictionary { pointer: CPtr.null() }
+            options.write(dictionary.place())?
+            Result.Ok(dictionary)
+        }
+    }
+
+    fn place(&mut self): CPtr<CPtr<raw.AVDictionary>> {
+        unsafe { (&mut self.pointer) as CPtr<CPtr<raw.AVDictionary>> }
+    }
+
+    fn all_used(&self, of: str): Result<(), VideoError> {
+        let left = unsafe { Options.read(self.pointer) }
+        if left.is_empty() {
+            return Result.Ok(())
+        }
+        let names: List<String> = left.entries.iter().map(|entry| entry.0.clone()).collect()
+        errors.unsupported("{of} has no option {names.join(", ")}")
+    }
+}
+
+Dictionary : Drop {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.pointer.is_null() {
+                raw.av_dict_free(self.place())
+            }
+        }
+    }
+}

@@ -62,3 +62,28 @@ test "resource limits describe adapter capacity and actual enabled device bounds
             && enabled.max_compute_workgroup_size_x <= advertised.max_compute_workgroup_size_x,
     )?
 }
+
+#[
+    pass_env("CARROT_WGPU_LIBRARY"),
+    pass_env("LIBGL_ALWAYS_SOFTWARE"),
+    pass_env("LD_LIBRARY_PATH"),
+]
+test "a larger buffer limit raises the storage binding limit with it" {
+    let instance = match Instance.new() {
+        Result.Ok(value) => value,
+        Result.Err(_) => skip("no GPU provider"),
+    }
+    let adapter = match instance.request_adapter() {
+        Result.Ok(value) => value,
+        Result.Err(_) => skip("no GPU adapter"),
+    }
+    let supported = adapter.limits()
+    let wanted = supported.max_buffer_size.min(1 << 30)
+    let device = adapter.request_device(max_buffer_size: wanted)?
+    let enabled = device.limits()
+    assert(enabled.max_buffer_size >= wanted)?
+    assert(
+        enabled.max_storage_buffer_binding_size as u64 >=
+            (wanted - wanted % 4).min(supported.max_storage_buffer_binding_size as u64),
+    )?
+}

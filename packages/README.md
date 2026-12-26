@@ -57,12 +57,17 @@ Official packages today:
   OpenSSL; an experiment, not a security claim.
 - `images` — pure-Carrot image decoding, encoding, format detection, safety limits, and processing: PNG, baseline JPEG,
   GIF (including animations), lossless WebP, BMP, ICO/CUR, QOI, PNM (P1–P7), and baseline TIFF, plus resize, crop,
-  flips/rotations, and color conversion, with PNG and TIFF compression from `compress` (issues #267, #325, #326, #327, #617;
-  `packages/images/README.md`).
+  flips/rotations, color conversion, and a `Pipeline` of some 60 effects that runs on every core or on the GPU, with PNG
+  and TIFF compression from `compress` (issues #267, #325, #326, #327, #617; `packages/images/README.md`,
+  `spec/images.md`).
+- `video` — video, audio, and subtitles through FFmpeg 8 or 9, which it loads at run time: reading, writing,
+  converting, filters, graphics-card codecs, network streams, and devices, with FFmpeg's C API in `video.raw`
+  (`packages/video/README.md`, `spec/video.md`).
 - `graphics` — two-dimensional vector graphics and rasterization: paths with lines, quadratic/cubic Béziers and
   arcs, affine transforms, non-zero and even-odd fills, strokes with caps/joins/dashes, solid/linear/radial gradient
   and image-pattern paints, an anti-aliased scanline rasterizer with Porter-Duff blending, SVG path data parsing and
-  a minimal SVG renderer, and tolerance-based image comparison, in pure Carrot on `images`, `math`, and `xml`
+  a minimal SVG renderer, and tolerance-based image comparison, in pure Carrot on `images`, `math`, and `xml`, and on
+  the GPU for large scenes
   (issue #619; `packages/graphics/README.md`, `spec/graphics.md`).
 - [`audio`](audio/README.md) — PCM16 sample mixing, WAVE bytes, and seeking or looping a clip in memory; no device
   playback or recording yet (issue #627; `spec/audio.md`).

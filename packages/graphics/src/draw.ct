@@ -1,0 +1,133 @@
+//! One drawing operation, and running it on the CPU.
+
+priv use std.atomic.AtomicU64
+
+priv use images.Rgba
+
+priv use geometry.{Point, Transform}
+priv use paint.{Paint, eval_prepared, pattern_inverse}
+priv use par.{address, par_rows, unwritten}
+priv use raster.{BlendMode, blend_scaled}
+priv use scan.{Bounds, Scratch, Shape}
+
+/// How much of each pixel later draws may touch: nothing outside the bounds.
+priv struct Clip {
+    /// Tells clips apart, so that a batch uploads each one once.
+    id: u64,
+    bounds: Bounds,
+    cover: List<f64>,
+}
+
+priv static CLIPS: AtomicU64 = AtomicU64.new(0)
+
+Clip {
+    priv fn new(bounds: Bounds, cover: List<f64>): Clip {
+        Clip { id: CLIPS.fetch_add(1), bounds, cover }
+    }
+
+    priv fn empty(): Clip {
+        Clip.new(Bounds { x0: 0, y0: 0, x1: 0, y1: 0 }, List<f64>.new())
+    }
+
+    priv fn at(&self, x: usize, y: usize): f64 {
+        let b = self.bounds
+        if x < b.x0 || x >= b.x1 || y < b.y0 || y >= b.y1 {
+            return 0.0
+        }
+        self.cover[(y - b.y0) * (b.x1 - b.x0) + x - b.x0]
+    }
+}
+
+/// A shape to paint. `inverse` maps device space to the paint's user space.
+priv struct Draw {
+    shape: Shape,
+    inverse: Transform,
+    paint: Paint,
+    mode: BlendMode,
+    clip: Option<Shared<Clip>>,
+}
+
+/// The coverage of a whole shape, times that of the clip it adds to.
+priv fn clip_of(shape: &Shape, old: &Option<Shared<Clip>>): Clip {
+    let b = shape.bounds
+    let w = b.x1 - b.x0
+    let cover = unsafe { unwritten<f64>(w * (b.y1 - b.y0)) }
+    let to = address(&cover)
+    par_rows(b.y1 - b.y0, w * 8, |lo, hi| {
+        let mut scratch = Scratch.new()
+        let mut row = List<f64>.new()
+        for y in b.y0 + lo..b.y0 + hi {
+            shape.row_coverage(y, &mut scratch, &mut row)
+            for i in 0..w {
+                let mut value = row[i]
+                if let Option.Some(clip) = *old {
+                    value = clip.get().at(b.x0 + i, y) * value
+                }
+                unsafe { *((to as CPtr<f64>) + (y - b.y0) * w + i) = value }
+            }
+        }
+    })
+    Clip.new(b, cover)
+}
+
+/// Paints `shape` on the RGBA8 pixels at the address `pixels`, `stride` pixels to a row.
+priv fn paint_shape(
+    pixels: usize,
+    stride: usize,
+    shape: &Shape,
+    inverse: &Transform,
+    paint: &Paint,
+    mode: BlendMode,
+    clip: &Option<Shared<Clip>>,
+) {
+    let b = shape.bounds
+    let solid = match *paint {
+        Paint.Solid(color) => Option.Some(color),
+        _ => Option.None,
+    }
+    // A pixel wholly covered by an opaque color just takes it.
+    let opaque = mode == BlendMode.SourceOver && solid.is_some_and(|color: &Rgba| color.a == 255)
+    let ready = pattern_inverse(paint)
+    par_rows(b.y1 - b.y0, (b.x1 - b.x0) * 16, |lo, hi| {
+        let mut scratch = Scratch.new()
+        let mut cover = List<f64>.new()
+        for y in b.y0 + lo..b.y0 + hi {
+            shape.row_coverage(y, &mut scratch, &mut cover)
+            for i in 0..cover.len() {
+                let mut cov = cover[i]
+                if cov <= 0.0001 {
+                    continue
+                }
+                let x = b.x0 + i
+                if let Option.Some(region) = *clip {
+                    cov = cov * region.get().at(x, y)
+                }
+                if cov <= 0.0001 {
+                    continue
+                }
+                let at = unsafe { (pixels as CPtr<Rgba>) + y * stride + x }
+                let color = match solid {
+                    Option.Some(color) => color,
+                    Option.None => {
+                        let user = inverse.apply(&Point.new((x as f64) + 0.5, (y as f64) + 0.5))
+                        eval_prepared(paint, &ready, user.x, user.y)
+                    }
+                }
+                if color.a > 0 {
+                    unsafe {
+                        *at = if opaque && cov >= 1.0 {
+                            color
+                        } else {
+                            blend_scaled(mode, color, if cov > 1.0 { 1.0 } else { cov }, *at)
+                        }
+                    }
+                }
+            }
+        }
+    })
+}
+
+/// Paints a draw on the CPU.
+priv fn run(draw: &Draw, pixels: &List<u8>, stride: usize) {
+    paint_shape(address(pixels), stride, &draw.shape, &draw.inverse, &draw.paint, draw.mode, &draw.clip)
+}

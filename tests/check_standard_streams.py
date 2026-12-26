@@ -9,9 +9,11 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
+# What standard output shows first on the console in each mode of tests/stdio/output.ct.
+CONSOLE_TEXT = {"console": "éΩ", "console-large": "ñΩ"}
 
 
-def windows_console(exe, basic_only=False):
+def windows_console(exe, modes):
     """This process has its own new console: never change the user's code page."""
     import ctypes as c
     from ctypes import wintypes as w
@@ -39,8 +41,8 @@ def windows_console(exe, basic_only=False):
             fd = msvcrt.open_osfhandle(h, os.O_WRONLY | os.O_BINARY)
             return h, stack.enter_context(os.fdopen(fd, "wb", buffering=0))
 
-        cases = (("console", "éΩ"),) if basic_only else (("console", "éΩ"), ("console-large", "ñΩ"))
-        for mode, text in cases:
+        for mode in modes:
+            text = CONSOLE_TEXT[mode]
             out, stdout = make_screen()
             err, stderr = make_screen()
             subprocess.run([exe, mode], stdout=stdout, stderr=stderr, check=True, timeout=30)
@@ -159,10 +161,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--carrot", type=Path, default=ROOT / "target" / "ci" / ("carrot.exe" if os.name == "nt" else "carrot"))
     parser.add_argument("--console-child", type=Path, help=argparse.SUPPRESS)
-    parser.add_argument("--console-basic", action="store_true", help=argparse.SUPPRESS)
+    # A program that ignores its arguments, as the Cranelift test's does, can only be checked in one mode.
+    parser.add_argument("--console-mode", choices=CONSOLE_TEXT, action="append", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.console_child is not None:
-        windows_console(args.console_child, basic_only=args.console_basic)
+        windows_console(args.console_child, args.console_mode or CONSOLE_TEXT)
         return
     with tempfile.TemporaryDirectory(prefix="carrot-stdio-") as raw_dir:
         tmp = Path(raw_dir)

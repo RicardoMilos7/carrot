@@ -14,6 +14,8 @@ priv struct ElementExtra<M> {
     thresholds: List<f64>,
     branches: Option<Fn(usize): Element<M>>,
     cursor: Option<CursorIcon>,
+    // Announced instead of the tooltip text; empty means none.
+    description: String,
 }
 
 ElementExtra<M> {
@@ -26,6 +28,7 @@ ElementExtra<M> {
             thresholds: List<f64>.new(),
             branches: Option.None,
             cursor: Option.None,
+            description: String.new(),
         }
     }
 }
@@ -92,6 +95,37 @@ Element<M> {
             return self
         }
         self.edit_extra(|extra: &mut ElementExtra<M>| { extra.sticky = enabled })
+    }
+
+    /// Describe an element to assistive technology without showing a tooltip.
+    ///
+    /// The description is read after the name. With a `tooltip` too, the
+    /// tooltip is still shown and this text is announced in its place. A
+    /// field's validation error is announced first in either case.
+    ///
+    /// ```
+    /// # use radish.{Tree, accessibility, button}
+    /// let mut tree = Tree<i32>.new(120.0, 40.0)
+    /// tree.rebuild(button("Delete").on_press(1).described("Removes the file for good"))
+    /// assert_eq(accessibility(&tree).nodes[0].description.as_str(), "Removes the file for good")
+    /// assert(tree.nodes[0].element.hint.is_empty())
+    /// ```
+    fn described(self, description: str): Element<M> {
+        if description.is_empty() && self.extra.is_none() {
+            return self
+        }
+        let text = description.to_string()
+        self.edit_extra(|extra: &mut ElementExtra<M>| { extra.description = text })
+    }
+
+    // What assistive technology reads: the description, or else the tooltip.
+    priv fn announced_description(&self): str {
+        if let Option.Some(extra) = self.extra {
+            if !(*extra).description.is_empty() {
+                return (*extra).description.as_str()
+            }
+        }
+        self.hint.as_str()
     }
 
     priv fn ratio(&self): f64 {

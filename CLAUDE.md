@@ -13,6 +13,8 @@ workflow. Process rules live in `AGENTS.md`; behavior lives in `tests/` and `spe
 ## Sources of truth, in this order
 
 The portable SIMD package is specified in [`spec/simd.md`](spec/simd.md) (SIMD1–SIMD5).
+`spec/images.md` is the processing half of the `images` package (IP1–IP7): CPU and GPU, pipelines, and exactness.
+`spec/video.md` is the `video` package (VI1–VI9): loading FFmpeg, hardware, time, and conversion.
 
 The files in this repository are the only maintained copies. Documents hosted on claude.ai are historical: they are
 not updated and may disagree with the repository.

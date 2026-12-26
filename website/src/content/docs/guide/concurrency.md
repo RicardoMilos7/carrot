@@ -337,6 +337,20 @@ pipeline must be `Fn + Send + Sync`, so captures must be safe to share. The task
 lets idle workers steal waiting halves. A pipeline over shared references can use `map` to produce owned items for
 `collect`, `find`, `reduce`, and the minimum and maximum consumers.
 
+By default, a pipeline keeps at least 32 items in each chunk, so a pipeline with fewer than 64 items runs on the calling
+task without splitting. When each item is expensive (such as a few dozen image strips or files), call `with_max_len(n)`
+or `with_min_len(n)` to override those bounds—for example, `strips.par_iter_mut().with_max_len(1)` splits down to single
+items. Both methods work on every parallel iterator and on `par_iter_mut()`, and compose in any order with `on_threads`.
+
+```carrot
+fn main() {
+    let mut strips = [1, 2, 3, 4, 5, 6, 7, 8].to_list()
+    strips.par_iter_mut().with_max_len(1).for_each(|s| { *s = *s * 10 })
+    let total = par_range(0, 12).with_min_len(1).fold(0 as i64, |a, x| a + x, |a, b| a + b)
+    println("{strips[7]}, {total}")
+}
+```
+
 ### Blocking and fallible work
 
 Use `on_threads(workers)` for blocking work such as reading files. It runs the whole pipeline on up to that many scoped

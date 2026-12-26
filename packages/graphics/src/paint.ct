@@ -536,23 +536,27 @@ priv fn eval_linear(grad: &LinearGradient, x: f64, y: f64): Rgba {
     sample_stops(&grad.stops, t, grad.spread_mode)
 }
 
+/// The focal point, kept inside the outer circle.
+priv fn focal_point(grad: &RadialGradient): (f64, f64) {
+    let ox = grad.fx - grad.cx
+    let oy = grad.fy - grad.cy
+    if ox == 0.0 && oy == 0.0 {
+        return (grad.fx, grad.fy)
+    }
+    let off = ox.hypot(oy)
+    let max_off = grad.radius * 0.999
+    if off > max_off && off > 1e-12 {
+        let k = max_off / off
+        return (grad.cx + ox * k, grad.cy + oy * k)
+    }
+    (grad.fx, grad.fy)
+}
+
 priv fn eval_radial(grad: &RadialGradient, x: f64, y: f64): Rgba {
     if grad.radius <= 0.0 {
         return sample_stops(&grad.stops, 1.0, grad.spread_mode)
     }
-    let mut fx = grad.fx
-    let mut fy = grad.fy
-    if fx != grad.cx || fy != grad.cy {
-        let ox = fx - grad.cx
-        let oy = fy - grad.cy
-        let off = ox.hypot(oy)
-        let max_off = grad.radius * 0.999
-        if off > max_off && off > 1e-12 {
-            let k = max_off / off
-            fx = grad.cx + ox * k
-            fy = grad.cy + oy * k
-        }
-    }
+    let (fx, fy) = focal_point(grad)
     if fx == grad.cx && fy == grad.cy {
         let t = (x - grad.cx).hypot(y - grad.cy) / grad.radius
         return sample_stops(&grad.stops, t, grad.spread_mode)
@@ -631,13 +635,13 @@ priv fn mix_rgba(a: Rgba, b: Rgba, t: f64): Rgba {
     Rgba.new(clamp_u8_case(r), clamp_u8_case(g), clamp_u8_case(bl), clamp_u8_case(out_a * 255.0))
 }
 
-priv fn eval_pattern(pattern: &Pattern, x: f64, y: f64): Rgba {
+priv fn eval_pattern(pattern: &Pattern, inverse: &Option<Transform>, x: f64, y: f64): Rgba {
     let w = pattern.image.width() as usize
     let h = pattern.image.height() as usize
     if w == 0 || h == 0 {
         return Rgba.transparent()
     }
-    let inv = match pattern.matrix.inverse() {
+    let inv = match *inverse {
         Option.Some(t) => t,
         Option.None => return Rgba.transparent(),
     }
@@ -664,13 +668,25 @@ priv fn eval_pattern(pattern: &Pattern, x: f64, y: f64): Rgba {
     mix_rgba(top, bottom, ty)
 }
 
-priv fn eval_paint(paint: &Paint, x: f64, y: f64): Rgba {
+/// What `eval_prepared` needs besides the paint: the inverse of a pattern's transform.
+priv fn pattern_inverse(paint: &Paint): Option<Transform> {
+    match *paint {
+        Paint.Pattern(p) => p.matrix.inverse(),
+        _ => Option.None,
+    }
+}
+
+priv fn eval_prepared(paint: &Paint, inverse: &Option<Transform>, x: f64, y: f64): Rgba {
     match *paint {
         Paint.Solid(c) => c,
         Paint.Linear(g) => eval_linear(&g, x, y),
         Paint.Radial(g) => eval_radial(&g, x, y),
-        Paint.Pattern(p) => eval_pattern(&p, x, y),
+        Paint.Pattern(p) => eval_pattern(&p, inverse, x, y),
     }
+}
+
+priv fn eval_paint(paint: &Paint, x: f64, y: f64): Rgba {
+    eval_prepared(paint, &pattern_inverse(paint), x, y)
 }
 
 priv fn scale_color_alpha(color: &Rgba, factor: f64): Rgba {

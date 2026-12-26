@@ -18,4 +18,6 @@ error enum GraphicsError : Clone, Eq, Debug {
     Unsupported(String) "unsupported graphics feature: {0}",
     /// An embedded image could not be decoded.
     Decode(String) "image decode failed: {0}",
+    /// The GPU asked for cannot be used.
+    Accelerator(String) "canvas on the GPU: {0}",
 }

@@ -1,0 +1,46 @@
+//! One image of 16 moments of a video: `contact_sheet VIDEO SHEET.png`.
+use std.env
+use std.fs
+use std.process
+
+use images
+use images.{Format, Image, Rgba}
+use video.{Input, ReaderOptions, VideoReader}
+
+const COLUMNS: u32 = 4
+const ROWS: u32 = 4
+const WIDTH: u32 = 320
+const GAP: u32 = 8
+
+fn sheet(path: str): Result<Image> {
+    let options = ReaderOptions { width: Option.Some(WIDTH), ..ReaderOptions.default() }
+    let mut reader = VideoReader.new(Input.open(path)?, options)?
+    let length = reader.duration() orelse 0.0
+    let height = reader.height()
+    let mut out = Image.filled(
+        COLUMNS * (WIDTH + GAP) + GAP,
+        ROWS * (height + GAP) + GAP,
+        Rgba.rgb(24, 24, 28),
+    )?
+    for i in 0..COLUMNS * ROWS {
+        reader.seek(length * (i as f64 + 0.5) / (COLUMNS * ROWS) as f64)?
+        if let Option.Some(picture) = reader.read()? {
+            let x = GAP + (i % COLUMNS) * (WIDTH + GAP)
+            let y = GAP + (i / COLUMNS) * (height + GAP)
+            images.overlay(&mut out, &picture.image, x as i32, y as i32)
+        }
+    }
+    Result.Ok(out)
+}
+
+fn main(): Result<()> {
+    let arguments = env.args()
+    if arguments.len() != 3 {
+        eprintln("usage: contact_sheet VIDEO SHEET.png")
+        process.exit(2)
+    }
+    let image = sheet(arguments[1])?
+    fs.write(arguments[2], images.encode(&image, Format.Png)?.as_slice())?
+    println("{image.width()}x{image.height()}")
+    Result.Ok(())
+}

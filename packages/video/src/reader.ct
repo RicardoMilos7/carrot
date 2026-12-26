@@ -1,0 +1,542 @@
+//! Pictures and sound of a file, without packets and decoders.
+priv use images.Image
+
+priv use decoder.{Decoder, DecoderOptions}
+priv use errors.VideoError
+priv use filter.FilterGraph
+priv use frame.Frame
+priv use hardware.Hardware
+priv use input.{Chapter, Input, SeekTo, Stream}
+priv use options.Options
+priv use scaler.{Resampler, ScaleQuality, Scaler}
+priv use values.{AudioSpec, MediaKind, PixelFormat, Rational, SampleFormat}
+
+/// What a file has.
+///
+/// ```
+/// use video
+/// match video.probe("movie.mkv") {
+///     Result.Ok(info) => println("{info.format}, {info.streams.len()} streams"),
+///     Result.Err(e) => println("{e}"),
+/// }
+/// ```
+struct MediaInfo : Clone, Debug {
+    /// FFmpeg's names of the format, separated by commas.
+    format: String,
+    /// The length in seconds, or none for a live stream.
+    duration: Option<f64>,
+    /// Bits in a second, or 0 if it is not known.
+    bit_rate: u64,
+    streams: List<Stream>,
+    chapters: List<Chapter>,
+    metadata: Options,
+}
+
+/// Reads what a file has, without decoding all of it.
+///
+/// ```
+/// use video
+/// assert(video.probe("missing.mp4").is_err())
+/// ```
+fn probe(url: str): Result<MediaInfo, VideoError> {
+    let input = Input.open(url)?
+    Result.Ok(
+        MediaInfo {
+            format: input.format(),
+            duration: input.duration(),
+            bit_rate: input.bit_rate(),
+            streams: input.streams().to_list(),
+            chapters: input.chapters(),
+            metadata: input.metadata(),
+        },
+    )
+}
+
+/// One picture of a video.
+///
+/// ```
+/// use video.VideoReader
+/// if let Result.Ok(mut reader) = VideoReader.open("movie.mkv") {
+///     if let Option.Some(picture) = reader.read().unwrap() {
+///         println("{picture.image.width()}x{picture.image.height()} at {picture.seconds}")
+///     }
+/// }
+/// ```
+struct Picture : Clone, Debug {
+    image: Image,
+    /// When it is shown, in seconds from the start of the video.
+    seconds: f64,
+}
+
+/// How to read the pictures of a video.
+///
+/// ```
+/// use video.{Hardware, ReaderOptions}
+/// let small = ReaderOptions { width: Option.Some(320), hardware: Hardware.Cpu, ..ReaderOptions.default() }
+/// assert_eq(small.height, Option.None)
+/// ```
+struct ReaderOptions : Clone, Default {
+    /// The size of the pictures. With only one of them, the other follows from the shape of the video.
+    width: Option<u32>,
+    height: Option<u32>,
+    hardware: Hardware,
+    /// Filters for the pictures, such as `yadif` or `crop=100:100`, before their size is changed.
+    filters: Option<String>,
+    /// The number of the stream, or the one a player would choose.
+    stream: Option<usize>,
+    /// Leaves pictures the way they are stored, for example those of a phone that was turned.
+    keep_rotation: bool,
+}
+
+/// The pictures of a video, one after the other, as images. Pixels that are not square are made square.
+///
+/// ```
+/// use video.VideoReader
+/// if let Result.Ok(reader) = VideoReader.open("movie.mkv") {
+///     for picture in reader {
+///         println("{picture.unwrap().seconds}")
+///     }
+/// }
+/// ```
+struct VideoReader {
+    priv input: Input,
+    priv stream: Stream,
+    priv decoder: Decoder,
+    priv filters: String,
+    priv graph: Option<(FilterGraph, u32, u32, PixelFormat)>,
+    priv scaler: Option<Scaler>,
+    priv width: Option<u32>,
+    priv height: Option<u32>,
+    priv ready: List<Frame>,
+    priv next: usize,
+    priv ended: bool,
+    priv skip_to: f64,
+}
+
+// The filters that turn a picture upright, by the degrees counterclockwise that the file gives.
+priv fn upright(rotation: f64): str {
+    let turns = (((rotation / 90.0).round() as i64 % 4) + 4) % 4
+    match turns {
+        1 => "transpose=cclock",
+        2 => "hflip,vflip",
+        3 => "transpose=clock",
+        _ => "",
+    }
+}
+
+VideoReader {
+    /// Opens the video of a file or a URL.
+    ///
+    /// ```
+    /// use video.VideoReader
+    /// assert(VideoReader.open("missing.mp4").is_err())
+    /// ```
+    fn open(url: str): Result<VideoReader, VideoError> {
+        VideoReader.new(Input.open(url)?, ReaderOptions.default())
+    }
+
+    /// Reads the video of an input that is open.
+    ///
+    /// ```
+    /// use video.{Input, ReaderOptions, VideoReader}
+    /// if let Result.Ok(input) = Input.open("movie.mkv") {
+    ///     let options = ReaderOptions { width: Option.Some(640), ..ReaderOptions.default() }
+    ///     assert_eq(VideoReader.new(input, options).unwrap().width(), 640)
+    /// }
+    /// ```
+    fn new(input: Input, options: ReaderOptions): Result<VideoReader, VideoError> {
+        let mut input = input
+        let stream = match options.stream {
+            Option.Some(index) => {
+                if index >= input.streams().len() || input.streams()[index].kind() != MediaKind.Video {
+                    return errors.invalid("the stream {index} is not video")
+                }
+                input.streams()[index].clone()
+            }
+            Option.None => {
+                match input.best(MediaKind.Video) {
+                    Option.Some(stream) => stream,
+                    Option.None => return errors.invalid("there is no video in the input"),
+                }
+            }
+        }
+        let count = input.streams().len()
+        for i in 0..count {
+            input.set_enabled(i, i == stream.index())
+        }
+        if (options.width orelse 1) == 0 || (options.height orelse 1) == 0 {
+            return errors.invalid("a width or a height of 0")
+        }
+        let decoder = Decoder.with_options(
+            &stream,
+            DecoderOptions { hardware: options.hardware.clone(), ..DecoderOptions.default() },
+        )?
+        let mut filters = List<String>.new()
+        if !options.keep_rotation {
+            let turn = upright(stream.rotation())
+            if !turn.is_empty() {
+                filters.push(turn.to_string())
+            }
+        }
+        if let Option.Some(wanted) = options.filters {
+            if !wanted.trim().is_empty() {
+                filters.push(wanted)
+            }
+        }
+        Result.Ok(
+            VideoReader {
+                input,
+                stream,
+                decoder,
+                filters: filters.join(","),
+                graph: Option.None,
+                scaler: Option.None,
+                width: options.width,
+                height: options.height,
+                ready: .new(),
+                next: 0,
+                ended: false,
+                skip_to: f64.NEG_INFINITY,
+            },
+        )
+    }
+
+    /// What the file says about the stream that is read.
+    ///
+    /// ```
+    /// use video.VideoReader
+    /// if let Result.Ok(reader) = VideoReader.open("movie.mkv") {
+    ///     println(reader.stream().codec())
+    /// }
+    /// ```
+    fn stream(&self): &Stream {
+        &self.stream
+    }
+
+    /// The length in seconds, or none for a live stream.
+    ///
+    /// ```
+    /// use video.VideoReader
+    /// if let Result.Ok(reader) = VideoReader.open("movie.mkv") {
+    ///     println("{reader.duration():?}")
+    /// }
+    /// ```
+    fn duration(&self): Option<f64> {
+        match self.stream.duration() {
+            Option.Some(seconds) => Option.Some(seconds),
+            Option.None => self.input.duration(),
+        }
+    }
+
+    /// Pictures in a second, or 0 if it is not known.
+    ///
+    /// ```
+    /// use video.VideoReader
+    /// if let Result.Ok(reader) = VideoReader.open("movie.mkv") {
+    ///     println("{reader.frame_rate()}")
+    /// }
+    /// ```
+    fn frame_rate(&self): f64 {
+        self.stream.frame_rate().value()
+    }
+
+    // The size of the pictures for frames of a size.
+    priv fn target(&self, width: u32, height: u32, aspect: Rational): (u32, u32) {
+        let shape = if aspect.num > 0 && aspect.den > 0 { aspect.value() } else { 1.0 }
+        let wide = width as f64 * shape
+        let tall = height as f64
+        match (self.width, self.height) {
+            (Option.Some(w), Option.Some(h)) => (w, h),
+            (Option.Some(w), Option.None) => (w, ((w as f64 * tall / wide).round() as u32).max(1)),
+            (Option.None, Option.Some(h)) => (((h as f64 * wide / tall).round() as u32).max(1), h),
+            (Option.None, Option.None) => ((wide.round() as u32).max(1), height),
+        }
+    }
+
+    /// The width of the pictures. Filters may change it with the first picture.
+    ///
+    /// ```
+    /// use video.VideoReader
+    /// if let Result.Ok(reader) = VideoReader.open("movie.mkv") {
+    ///     println("{reader.width()}x{reader.height()}")
+    /// }
+    /// ```
+    fn width(&self): u32 {
+        self.size().0
+    }
+
+    /// The height of the pictures. Filters may change it with the first picture.
+    ///
+    /// ```
+    /// use video.VideoReader
+    /// if let Result.Ok(reader) = VideoReader.open("movie.mkv") {
+    ///     assert(reader.height() > 0)
+    /// }
+    /// ```
+    fn height(&self): u32 {
+        self.size().1
+    }
+
+    priv fn size(&self): (u32, u32) {
+        if let Option.Some(scaler) = self.scaler {
+            return (scaler.width, scaler.height)
+        }
+        match self.stream.parameters().video() {
+            Option.Some(spec) => {
+                if self.filters.starts_with("transpose") {
+                    self.target(spec.height, spec.width, spec.pixel_aspect.inverse())
+                } else {
+                    self.target(spec.width, spec.height, spec.pixel_aspect)
+                }
+            }
+            Option.None => (0, 0),
+        }
+    }
+
+    /// The next picture, or none at the end.
+    ///
+    /// ```
+    /// use video.VideoReader
+    /// if let Result.Ok(mut reader) = VideoReader.open("movie.mkv") {
+    ///     let mut pictures: usize = 0
+    ///     while let Option.Some(_) = reader.read().unwrap() {
+    ///         pictures += 1
+    ///     }
+    ///     println("{pictures}")
+    /// }
+    /// ```
+    fn read(&mut self): Result<Option<Picture>, VideoError> {
+        let frame = match self.read_frame()? {
+            Option.Some(frame) => frame,
+            Option.None => return Result.Ok(Option.None),
+        }
+        let (width, height) = self.target(frame.width(), frame.height(), frame.pixel_aspect())
+        let fits = match self.scaler {
+            Option.Some(scaler) => scaler.width == width && scaler.height == height,
+            Option.None => false,
+        }
+        if !fits {
+            // Without another size only the colors are spread, where the faster method looks the same.
+            let is_same = width == frame.width() && height == frame.height()
+            let quality = if is_same { ScaleQuality.Bilinear } else { ScaleQuality.Bicubic }
+            self.scaler = Option.Some(Scaler.new(width, height, PixelFormat.rgba(), quality)?)
+        }
+        let seconds = self.time_of(&frame)
+        match self.scaler {
+            Option.Some(mut scaler) => {
+                Result.Ok(Option.Some(Picture { image: scaler.scale(&frame)?.to_image()?, seconds }))
+            }
+            Option.None => Result.Ok(Option.None),
+        }
+    }
+
+    priv fn time_of(&self, frame: &Frame): f64 {
+        (frame.seconds() orelse 0.0) - self.input.start()
+    }
+
+    /// The next frame in its own size and pixel format, after the filters, or none at the end. Its times are those of
+    /// the file.
+    ///
+    /// ```
+    /// use video.VideoReader
+    /// if let Result.Ok(mut reader) = VideoReader.open("movie.mkv") {
+    ///     if let Option.Some(frame) = reader.read_frame().unwrap() {
+    ///         println("{frame.pixel_format()}")
+    ///     }
+    /// }
+    /// ```
+    fn read_frame(&mut self): Result<Option<Frame>, VideoError> {
+        loop {
+            while self.next < self.ready.len() {
+                let frame = self.ready[self.next].clone()
+                self.next += 1
+                // A frame is shown until the next one, so the one that covers the time is the wanted one.
+                if self.time_of(&frame) + self.frame_seconds() * 0.999 > self.skip_to {
+                    self.skip_to = f64.NEG_INFINITY
+                    return Result.Ok(Option.Some(frame))
+                }
+            }
+            self.ready.clear()
+            self.next = 0
+            if self.ended {
+                return Result.Ok(Option.None)
+            }
+            let frames = match self.input.read()? {
+                Option.Some(packet) => {
+                    if packet.stream() != self.stream.index() {
+                        continue
+                    }
+                    self.decoder.decode(&packet)?
+                }
+                Option.None => {
+                    self.ended = true
+                    self.decoder.finish()?
+                }
+            }
+            for frame in frames.into_iter() {
+                self.add(frame)?
+            }
+            if self.ended {
+                if let Option.Some(mut graph) = self.graph {
+                    self.ready.append(graph.0.finish()?)
+                }
+            }
+        }
+    }
+
+    priv fn frame_seconds(&self): f64 {
+        let rate = self.frame_rate()
+        if rate > 0.0 {
+            1.0 / rate
+        } else {
+            0.0
+        }
+    }
+
+    priv fn add(&mut self, frame: Frame): Result<(), VideoError> {
+        if self.filters.is_empty() {
+            self.ready.push(frame)
+            return Result.Ok(())
+        }
+        let form = (frame.width(), frame.height(), frame.pixel_format())
+        let same = match self.graph {
+            Option.Some(graph) => graph.1 == form.0 && graph.2 == form.1 && graph.3 == form.2,
+            Option.None => false,
+        }
+        if !same {
+            if let Option.Some(mut graph) = self.graph.take() {
+                self.ready.append(graph.0.finish()?)
+            }
+            self.graph = Option.Some((FilterGraph.for_frame(&frame, self.filters)?, form.0, form.1, form.2))
+        }
+        if let Option.Some(mut graph) = self.graph {
+            self.ready.append(graph.0.filter(&frame)?)
+        }
+        Result.Ok(())
+    }
+
+    /// Goes to a time in seconds. The next picture is the one that is shown then.
+    ///
+    /// ```
+    /// use video.VideoReader
+    /// if let Result.Ok(mut reader) = VideoReader.open("movie.mkv") {
+    ///     reader.seek(60.0).unwrap()
+    ///     let picture = reader.read().unwrap().unwrap()
+    ///     assert(picture.seconds <= 60.0)
+    /// }
+    /// ```
+    fn seek(&mut self, seconds: f64): Result<(), VideoError> {
+        let time = seconds.max(0.0)
+        let place = self.input.start() + time
+        self.input.seek(place, SeekTo.Before)?
+        self.decoder.reset()
+        self.graph = Option.None
+        self.ready.clear()
+        self.next = 0
+        self.ended = false
+        self.skip_to = time
+        Result.Ok(())
+    }
+}
+
+VideoReader : Iterator<Result<Picture, VideoError>> {
+    fn next(&mut self): Option<Result<Picture, VideoError>> {
+        match self.read() {
+            Result.Ok(Option.Some(picture)) => Option.Some(Result.Ok(picture)),
+            Result.Ok(Option.None) => Option.None,
+            Result.Err(e) => {
+                self.ended = true
+                self.ready.clear()
+                self.next = 0
+                Option.Some(Result.Err(e))
+            }
+        }
+    }
+}
+
+/// The picture of a video at a time in seconds, no larger than a size and with the shape of the video.
+///
+/// ```
+/// use video
+/// match video.thumbnail("movie.mkv", 10.0, 320, 320) {
+///     Result.Ok(image) => assert(image.width() <= 320 && image.height() <= 320),
+///     Result.Err(e) => println("{e}"),
+/// }
+/// ```
+fn thumbnail(url: str, seconds: f64, max_width: u32, max_height: u32): Result<Image, VideoError> {
+    if max_width == 0 || max_height == 0 {
+        return errors.invalid("a thumbnail of {max_width}x{max_height}")
+    }
+    let input = Input.open(url)?
+    let mut options = ReaderOptions { hardware: Hardware.Cpu, ..ReaderOptions.default() }
+    let (width, height) = VideoReader.new(input, options.clone())?.size()
+    if width > max_width || height > max_height {
+        if width as u64 * max_height as u64 > height as u64 * max_width as u64 {
+            options.width = Option.Some(max_width)
+        } else {
+            options.height = Option.Some(max_height)
+        }
+    }
+    let mut reader = VideoReader.new(Input.open(url)?, options)?
+    if seconds > 0.0 {
+        reader.seek(seconds)?
+    }
+    if let Option.Some(picture) = reader.read()? {
+        return Result.Ok(picture.image)
+    }
+    // Past the end, the last picture is the nearest.
+    let end = reader.duration() orelse 0.0
+    reader.seek((end - 1.0).max(0.0))?
+    let mut last = Option<Image>.None
+    while let Option.Some(picture) = reader.read()? {
+        last = Option.Some(picture.image)
+    }
+    match last {
+        Option.Some(image) => Result.Ok(image),
+        Option.None => errors.invalid("{url} has no pictures"),
+    }
+}
+
+/// All the sound of a file as numbers between -1 and 1, at a rate and with a number of channels. The channels of a
+/// moment are next to each other.
+///
+/// ```
+/// use video
+/// match video.read_audio("song.mp3", 16000, 1) {
+///     Result.Ok(samples) => println("{samples.len() / 16000} seconds"),
+///     Result.Err(e) => println("{e}"),
+/// }
+/// ```
+fn read_audio(url: str, rate: u32, channels: u32): Result<List<f32>, VideoError> {
+    let mut input = Input.open(url)?
+    let stream = match input.best(MediaKind.Audio) {
+        Option.Some(stream) => stream,
+        Option.None => return errors.invalid("there is no sound in {url}"),
+    }
+    let count = input.streams().len()
+    for i in 0..count {
+        input.set_enabled(i, i == stream.index())
+    }
+    let mut decoder = Decoder.new(&stream)?
+    let mut resampler = Resampler.new(&AudioSpec.new(rate, channels, SampleFormat.F32)?)?
+    let mut samples = List<f32>.new()
+    loop {
+        let packet = input.read()?
+        let ended = packet.is_none()
+        let frames = match packet {
+            Option.Some(packet) => if packet.stream() == stream.index() { decoder.decode(&packet)? } else { .new() }
+            Option.None => decoder.finish()?,
+        }
+        for frame in frames {
+            if let Option.Some(sound) = resampler.convert(&frame)? {
+                sound.append_f32(&mut samples)?
+            }
+        }
+        if ended {
+            if let Option.Some(rest) = resampler.finish()? {
+                rest.append_f32(&mut samples)?
+            }
+            return Result.Ok(samples)
+        }
+    }
+}

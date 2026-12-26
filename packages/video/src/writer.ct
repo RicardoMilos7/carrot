@@ -1,0 +1,782 @@
+//! Files of pictures and sound, and conversion from file to file.
+priv use images.Image
+
+priv use decoder.{Decoder, DecoderOptions}
+priv use encoder.{AudioSettings, Encoder, VideoSettings}
+priv use errors.VideoError
+priv use filter.{FilterGraph, FilterInput}
+priv use frame.Frame
+priv use hardware.Hardware
+priv use input.{Chapter, Input, SeekTo, Stream}
+priv use options.Options
+priv use output.{Output, OutputOptions}
+priv use packet.Packet
+priv use raw
+priv use reader.upright
+priv use values.{ChannelLayout, MediaKind, PixelFormat, Rational}
+
+/// What a `VideoWriter` makes.
+///
+/// ```
+/// use video.{Hardware, Rational, WriterOptions}
+/// let options = WriterOptions { hardware: Hardware.Auto, ..WriterOptions.new(1280, 720, Rational.new(30, 1)) }
+/// assert(options.sound.is_none())
+/// ```
+struct WriterOptions : Clone {
+    video: VideoSettings,
+    /// The codec of the pictures, or the usual one of the format.
+    video_codec: Option<String>,
+    hardware: Hardware,
+    /// The form of the sound, or none for a silent film.
+    sound: Option<AudioSettings>,
+    /// The codec of the sound, or the usual one of the format.
+    audio_codec: Option<String>,
+    output: OutputOptions,
+}
+
+WriterOptions {
+    /// Pictures without sound, in the usual codec of the format.
+    ///
+    /// ```
+    /// use video.{Rational, WriterOptions}
+    /// assert_eq(WriterOptions.new(640, 480, Rational.new(25, 1)).video.width, 640)
+    /// ```
+    fn new(width: u32, height: u32, frame_rate: Rational): WriterOptions {
+        WriterOptions {
+            video: VideoSettings.new(width, height, frame_rate),
+            video_codec: Option.None,
+            hardware: Hardware.Cpu,
+            sound: Option.None,
+            audio_codec: Option.None,
+            output: OutputOptions.default(),
+        }
+    }
+}
+
+/// Makes a video of images and samples.
+///
+/// ```
+/// use images.{Image, Rgba}
+/// use video.{Rational, VideoWriter, WriterOptions, is_available}
+/// if is_available() {
+///     let mut film = VideoWriter.create("fade.avi", WriterOptions.new(64, 48, Rational.new(25, 1))).unwrap()
+///     for i in 0..25 {
+///         film.write_image(&Image.filled(64, 48, Rgba.rgb((i * 10) as u8, 0, 0)).unwrap()).unwrap()
+///     }
+///     let _ = film.finish().unwrap()
+/// }
+/// ```
+struct VideoWriter {
+    priv output: Output,
+    priv video: Encoder,
+    priv audio: Option<(Encoder, AudioSettings)>,
+    priv frame_rate: Rational,
+    priv pictures: i64,
+    priv samples: i64,
+}
+
+VideoWriter {
+    /// Creates a file in the format that the end of its name tells.
+    ///
+    /// ```
+    /// use video.{Rational, VideoWriter, WriterOptions}
+    /// assert(VideoWriter.create("film.no_such_format", WriterOptions.new(64, 48, Rational.new(25, 1))).is_err())
+    /// ```
+    fn create(url: str, options: WriterOptions): Result<VideoWriter, VideoError> {
+        VideoWriter.new(Output.create_with(url, options.output.clone())?, options)
+    }
+
+    /// Writes to an output that has no streams yet, such as one in memory.
+    ///
+    /// ```
+    /// use video.{Output, OutputOptions, Rational, VideoWriter, WriterOptions, is_available}
+    /// if is_available() {
+    ///     let output = Output.to_memory("matroska", OutputOptions.default()).unwrap()
+    ///     assert(VideoWriter.new(output, WriterOptions.new(64, 48, Rational.new(25, 1))).is_ok())
+    /// }
+    /// ```
+    fn new(output: Output, options: WriterOptions): Result<VideoWriter, VideoError> {
+        let mut output = output
+        let format = output.format()
+        let codec = match options.video_codec {
+            Option.Some(name) => name,
+            Option.None => {
+                match output.default_codec(MediaKind.Video) {
+                    Option.Some(name) => name,
+                    Option.None => return errors.unsupported("video in the format {format}"),
+                }
+            }
+        }
+        let video = output.add_video_on(codec, &options.video, options.hardware.clone())?
+        let audio = match options.sound {
+            Option.Some(settings) => {
+                let codec = match options.audio_codec {
+                    Option.Some(name) => name,
+                    Option.None => {
+                        match output.default_codec(MediaKind.Audio) {
+                            Option.Some(name) => name,
+                            Option.None => return errors.unsupported("sound in the format {format}"),
+                        }
+                    }
+                }
+                Option.Some((output.add_audio(codec, &settings)?, settings))
+            }
+            Option.None => Option.None,
+        }
+        Result.Ok(
+            VideoWriter { output, video, audio, frame_rate: options.video.frame_rate, pictures: 0, samples: 0 },
+        )
+    }
+
+    /// Adds an image as the next picture. An image of another size is scaled.
+    ///
+    /// ```
+    /// use images.{Image, Rgba}
+    /// use video.{Output, OutputOptions, Rational, VideoWriter, WriterOptions, is_available}
+    /// if is_available() {
+    ///     let output = Output.to_memory("avi", OutputOptions.default()).unwrap()
+    ///     let mut film = VideoWriter.new(output, WriterOptions.new(64, 48, Rational.new(25, 1))).unwrap()
+    ///     film.write_image(&Image.filled(128, 96, Rgba.black()).unwrap()).unwrap()
+    /// }
+    /// ```
+    fn write_image(&mut self, image: &Image): Result<(), VideoError> {
+        let seconds = self.frame_rate.inverse().seconds(self.pictures)
+        self.write_image_at(image, seconds)
+    }
+
+    /// Adds an image that is shown from a time in seconds. Times must grow; one that falls on the picture before is
+    /// left out.
+    ///
+    /// ```
+    /// use images.{Image, Rgba}
+    /// use video.{Output, OutputOptions, Rational, VideoWriter, WriterOptions, is_available}
+    /// if is_available() {
+    ///     let output = Output.to_memory("matroska", OutputOptions.default()).unwrap()
+    ///     let mut film = VideoWriter.new(output, WriterOptions.new(64, 48, Rational.new(25, 1))).unwrap()
+    ///     film.write_image_at(&Image.filled(64, 48, Rgba.white()).unwrap(), 2.0).unwrap()
+    /// }
+    /// ```
+    fn write_image_at(&mut self, image: &Image, seconds: f64): Result<(), VideoError> {
+        let mut frame = Frame.from_image(image)?
+        let base = Rational.new(1, 1000000)
+        frame.set_time_base(base)
+        frame.set_pts(base.ticks(seconds))
+        self.write_frame(&frame)
+    }
+
+    /// Adds a frame of pictures or of sound.
+    ///
+    /// ```
+    /// use video.{Frame, Output, OutputOptions, PixelFormat, Rational, VideoWriter, WriterOptions, is_available}
+    /// if is_available() {
+    ///     let output = Output.to_memory("avi", OutputOptions.default()).unwrap()
+    ///     let mut film = VideoWriter.new(output, WriterOptions.new(64, 48, Rational.new(25, 1))).unwrap()
+    ///     film.write_frame(&Frame.video(64, 48, PixelFormat.yuv420p()).unwrap()).unwrap()
+    /// }
+    /// ```
+    fn write_frame(&mut self, frame: &Frame): Result<(), VideoError> {
+        if frame.kind() == MediaKind.Audio {
+            return match self.audio {
+                Option.Some(mut audio) => self.output.write_all(audio.0.encode(frame)?),
+                Option.None => errors.invalid("the video has no sound: set `WriterOptions.sound`"),
+            }
+        }
+        self.pictures += 1
+        self.output.write_all(self.video.encode(frame)?)
+    }
+
+    /// Adds samples between -1 and 1 after those before, at the rate and with the channels of `WriterOptions.sound`.
+    ///
+    /// ```
+    /// use video.{AudioSettings, Output, OutputOptions, Rational, VideoWriter, WriterOptions, is_available}
+    /// if is_available() {
+    ///     let output = Output.to_memory("matroska", OutputOptions.default()).unwrap()
+    ///     let options = WriterOptions {
+    ///         sound: Option.Some(AudioSettings.new(48000, 1).unwrap()),
+    ///         audio_codec: Option.Some(String.from("aac")),
+    ///         ..WriterOptions.new(64, 48, Rational.new(25, 1))
+    ///     }
+    ///     let mut film = VideoWriter.new(output, options).unwrap()
+    ///     let tone: List<f32> = (0..4800).map(|i| (i as f32 * 0.06).sin()).collect()
+    ///     film.write_samples(tone.as_slice()).unwrap()
+    /// }
+    /// ```
+    fn write_samples(&mut self, samples: [f32]): Result<(), VideoError> {
+        if samples.is_empty() {
+            return Result.Ok(())
+        }
+        let mut frame = match self.audio {
+            Option.Some(audio) => Frame.from_f32(samples, audio.1.rate, &audio.1.layout)?,
+            Option.None => return errors.invalid("the video has no sound: set `WriterOptions.sound`"),
+        }
+        let rate = frame.sample_rate()
+        frame.set_time_base(Rational.new(1, rate as i32))
+        frame.set_pts(self.samples)
+        self.samples += frame.samples() as i64
+        self.write_frame(&frame)
+    }
+
+    /// The output, to set its tags before the first picture.
+    ///
+    /// ```
+    /// use video.{Options, Output, OutputOptions, Rational, VideoWriter, WriterOptions, is_available}
+    /// if is_available() {
+    ///     let output = Output.to_memory("avi", OutputOptions.default()).unwrap()
+    ///     let mut film = VideoWriter.new(output, WriterOptions.new(64, 48, Rational.new(25, 1))).unwrap()
+    ///     film.output().set_metadata(&Options.new().with("title", "Test")).unwrap()
+    /// }
+    /// ```
+    fn output(&mut self): &mut Output {
+        &mut self.output
+    }
+
+    /// Writes the end of the video. Gives the bytes of an output in memory, and an empty list otherwise.
+    ///
+    /// ```
+    /// use images.{Image, Rgba}
+    /// use video.{Output, OutputOptions, Rational, VideoWriter, WriterOptions, is_available}
+    /// if is_available() {
+    ///     let output = Output.to_memory("avi", OutputOptions.default()).unwrap()
+    ///     let mut film = VideoWriter.new(output, WriterOptions.new(64, 48, Rational.new(25, 1))).unwrap()
+    ///     film.write_image(&Image.filled(64, 48, Rgba.black()).unwrap()).unwrap()
+    ///     assert(film.finish().unwrap().as_slice().starts_with("RIFF".as_bytes()))
+    /// }
+    /// ```
+    fn finish(self): Result<List<u8>, VideoError> {
+        let mut writer = self
+        writer.output.write_all(writer.video.finish()?)?
+        if let Option.Some(mut audio) = writer.audio {
+            writer.output.write_all(audio.0.finish()?)?
+        }
+        writer.output.finish()
+    }
+}
+
+/// What to do with one kind of stream.
+///
+/// ```
+/// use video.Track
+/// let opus = Track.Encode(String.from("opus"))
+/// assert(opus != Track.Copy)
+/// ```
+enum Track : Clone, Eq, Debug, Default {
+    /// Encodes it in the usual codec of the format.
+    default Usual,
+    /// Takes the packets as they are: fast and without loss, but without filters or another size.
+    Copy,
+    /// Encodes it with a codec or an encoder of a name.
+    Encode(String),
+    /// Leaves it out.
+    Leave,
+}
+
+/// How to convert a file.
+///
+/// ```
+/// use video.{Hardware, TranscodeOptions}
+/// let phone = TranscodeOptions {
+///     max_height: Option.Some(720),
+///     quality: Option.Some(24),
+///     hardware: Hardware.Auto,
+///     ..TranscodeOptions.default()
+/// }
+/// assert_eq(phone.start, 0.0)
+/// ```
+struct TranscodeOptions : Clone, Default {
+    video: Track,
+    audio: Track,
+    /// Copies the subtitles that the output format can hold.
+    subtitles: bool,
+    /// The largest size: a larger video is made smaller and keeps its shape.
+    max_width: Option<u32>,
+    max_height: Option<u32>,
+    /// Pictures in a second, or those of the input. The pictures always come at a steady rate.
+    frame_rate: Option<Rational>,
+    /// See `VideoSettings.quality`.
+    quality: Option<u32>,
+    /// Bits in a second for the pictures and for the sound, 0 for the encoder's own choice.
+    video_bit_rate: u64,
+    audio_bit_rate: u64,
+    /// Filters for the pictures and for the sound, in the notation of `FilterGraph`.
+    video_filters: Option<String>,
+    audio_filters: Option<String>,
+    /// The part to convert, in seconds from the start of the input. Copied pictures start at the last one before that
+    /// decoding can start at.
+    start: f64,
+    duration: Option<f64>,
+    /// Where to decode and to encode the pictures. With `Auto`, a graphics card encodes if it has the codec.
+    hardware: Hardware,
+    /// Options of the encoders and of the output format.
+    video_options: Options,
+    audio_options: Options,
+    output_options: OutputOptions,
+    /// Leaves out the tags and the chapters.
+    without_metadata: bool,
+}
+
+/// How far a conversion is.
+///
+/// ```
+/// use video.Progress
+/// assert_eq(Progress { seconds: 5.0, total: Option.Some(20.0) }.fraction(), Option.Some(0.25))
+/// ```
+struct Progress : Copy, Clone, Debug {
+    /// The seconds that are done.
+    seconds: f64,
+    /// The seconds that there are, if it is known.
+    total: Option<f64>,
+}
+
+Progress {
+    /// The part that is done, from 0 to 1, if it is known.
+    ///
+    /// ```
+    /// use video.Progress
+    /// assert_eq(Progress { seconds: 5.0, total: Option.None }.fraction(), Option.None)
+    /// ```
+    fn fraction(&self): Option<f64> {
+        match self.total {
+            Option.Some(total) if total > 0.0 => Option.Some((self.seconds / total).max(0.0).min(1.0)),
+            _ => Option.None,
+        }
+    }
+}
+
+/// Converts a file to another, whose format the end of its name tells. The best stream of pictures and that of sound
+/// are taken, and turned pictures are made upright.
+///
+/// ```
+/// use video.{TranscodeOptions, transcode}
+/// match transcode("movie.mkv", "movie.mp4", TranscodeOptions.default()) {
+///     Result.Ok(_) => println("done"),
+///     Result.Err(e) => println("{e}"),
+/// }
+/// ```
+fn transcode(from: str, to: str, options: TranscodeOptions): Result<(), VideoError> {
+    let input = Input.open(from)?
+    let output = Output.create_with(to, options.output_options.clone())?
+    let _ = transcode_streams(input, output, options, |_: Progress| {})?
+    Result.Ok(())
+}
+
+/// Converts an open input to an output without streams, and says now and then how far it is. Gives the bytes of an
+/// output in memory. A `Cancel` in the options of the input stops it.
+///
+/// ```
+/// use video.{Input, Output, OutputOptions, Progress, TranscodeOptions, transcode_streams}
+/// if let Result.Ok(input) = Input.open("clip.mp4") {
+///     let output = Output.to_memory("gif", OutputOptions.default()).unwrap()
+///     let gif = transcode_streams(input, output, TranscodeOptions.default(), |progress: Progress| {
+///         println("{progress.fraction():?}")
+///     })
+///     println("{gif.unwrap().len()} bytes")
+/// }
+/// ```
+fn transcode_streams<F: FnMut(Progress)>(
+    input: Input,
+    output: Output,
+    options: TranscodeOptions,
+    progress: F,
+): Result<List<u8>, VideoError> {
+    let mut input = input
+    let mut output = output
+    let mut progress = progress
+    if !(options.start >= 0.0) || !((options.duration orelse 1.0) > 0.0) {
+        return errors.invalid("a part from {options.start} for {options.duration:?} seconds")
+    }
+    let origin = input.start() + options.start
+    let mut lanes = List<Lane>.new()
+    let mut routes: List<Option<usize>> = input.streams().iter().map(|_| Option<usize>.None).collect()
+    if let Option.Some(stream) = input.best(MediaKind.Video) {
+        if !stream.is_cover() && options.video != Track.Leave && output.default_codec(MediaKind.Video).is_some() {
+            routes[stream.index()] = Option.Some(lanes.len())
+            lanes.push(video_lane(&stream, &mut output, &options)?)
+        }
+    }
+    if let Option.Some(stream) = input.best(MediaKind.Audio) {
+        if options.audio != Track.Leave && output.default_codec(MediaKind.Audio).is_some() {
+            routes[stream.index()] = Option.Some(lanes.len())
+            lanes.push(audio_lane(&stream, &mut output, &options)?)
+        }
+    }
+    if options.subtitles {
+        for stream in input.streams() {
+            if stream.kind() == MediaKind.Subtitle && holds(&output, &stream) {
+                routes[stream.index()] = Option.Some(lanes.len())
+                lanes.push(Lane { stream: output.add_copy(&stream)?, work: Work.Copy, ended: false })
+            }
+        }
+    }
+    if lanes.is_empty() {
+        return errors.invalid("the input has nothing that the options and the format {output.format()} take")
+    }
+    for (i, route) in routes.iter().enumerate() {
+        input.set_enabled(i, route.is_some())
+    }
+    let start = options.start
+    let whole = input.duration().map(|seconds| (seconds - start).max(0.0))
+    let total = match (options.duration, whole) {
+        (Option.Some(wanted), Option.Some(whole)) => Option.Some(wanted.min(whole)),
+        (Option.Some(wanted), Option.None) => Option.Some(wanted),
+        (Option.None, whole) => whole,
+    }
+    if !options.without_metadata {
+        let mut tags = Options.new()
+        for (name, value) in input.metadata().entries() {
+            // These describe the old file.
+            if !["encoder", "major_brand", "minor_version", "compatible_brands", "duration"].contains(&name.as_str()) {
+                tags.set(name, value)
+            }
+        }
+        output.set_metadata(&tags)?
+        output.set_chapters(shifted(input.chapters(), origin, options.duration))?
+    }
+    if options.start > 0.0 {
+        input.seek(origin, SeekTo.Before)?
+    }
+    let end = options.duration orelse f64.INFINITY
+    let mut reported = -1.0
+    while let Option.Some(packet) = input.read()? {
+        let lane = match routes.get(packet.stream()) {
+            Option.Some(route) => {
+                match *route {
+                    Option.Some(lane) => lane,
+                    Option.None => continue,
+                }
+            }
+            Option.None => continue,
+        }
+        let time = (packet.seconds() orelse origin) - origin
+        // Frames may be stored after ones that are shown later, so go on a little past the end.
+        if time > end + 2.0 {
+            lanes[lane].ended = true
+            if lanes.iter().all(|lane| lane.ended) {
+                break
+            }
+            continue
+        }
+        lanes[lane].take(&packet, origin, end, &mut output)?
+        if time > reported + 0.25 {
+            reported = time
+            progress(Progress { seconds: time.min(total orelse time), total })
+        }
+    }
+    for i in 0..lanes.len() {
+        lanes[i].finish(origin, end, &mut output)?
+    }
+    let bytes = output.finish()?
+    if let Option.Some(seconds) = total {
+        progress(Progress { seconds, total })
+    }
+    Result.Ok(bytes)
+}
+
+priv fn shifted(chapters: List<Chapter>, origin: f64, duration: Option<f64>): List<Chapter> {
+    let end = duration orelse f64.INFINITY
+    let mut out = List<Chapter>.new()
+    for chapter in chapters.into_iter() {
+        let first = (chapter.start - origin).max(0.0)
+        let last = (chapter.end - origin).min(end)
+        if last > first {
+            out.push(Chapter { start: first, end: last, metadata: chapter.metadata })
+        }
+    }
+    out
+}
+
+// Whether the output format can hold the codec of a stream.
+priv fn holds(output: &Output, stream: &Stream): bool {
+    unsafe { raw.avformat_query_codec((*output.raw).oformat, (*stream.parameters().raw).codec_id, 0) == 1 }
+}
+
+// What happens to the packets of one stream.
+priv struct Lane {
+    stream: usize,
+    work: Work,
+    ended: bool,
+}
+
+priv enum Work {
+    Copy,
+    Convert(Conversion),
+}
+
+priv struct Conversion {
+    decoder: Decoder,
+    filters: String,
+    graph: Option<FilterGraph>,
+    // The form of the frames that the graph is for.
+    form: Option<(u32, u32, PixelFormat)>,
+    encoder: Encoder,
+}
+
+priv fn video_lane(stream: &Stream, output: &mut Output, options: &TranscodeOptions): Result<Lane, VideoError> {
+    let codec = match options.video {
+        Track.Copy => return Result.Ok(Lane { stream: output.add_copy(stream)?, work: Work.Copy, ended: false }),
+        Track.Encode(name) => name.clone(),
+        _ => output.default_codec(MediaKind.Video) orelse String.from("h264"),
+    }
+    let decoder = Decoder.with_options(
+        stream,
+        DecoderOptions { hardware: options.hardware.clone(), ..DecoderOptions.default() },
+    )?
+    let mut spec = match stream.parameters().video() {
+        Option.Some(spec) => spec,
+        Option.None => return errors.invalid("the stream {stream.index()} is not video"),
+    }
+    let mut rate = options.frame_rate orelse stream.frame_rate()
+    if rate.num <= 0 || rate.den <= 0 {
+        rate = Rational.new(25, 1)
+    }
+    let is_gif = codec == "gif"
+    if is_gif && options.frame_rate.is_none() && rate.value() > 15.0 {
+        // Browsers slow down a GIF that is faster than its hundredths of a second allow.
+        rate = Rational.new(15, 1)
+    }
+    let mut filters = List<String>.new()
+    let turn = upright(stream.rotation())
+    if !turn.is_empty() {
+        filters.push(turn.to_string())
+    }
+    if let Option.Some(wanted) = options.video_filters {
+        if !wanted.trim().is_empty() {
+            filters.push(wanted.clone())
+        }
+    }
+    filters.push("fps={rate}")
+    if options.max_width.is_some() || options.max_height.is_some() {
+        let (width, height) = (options.max_width orelse 65536, options.max_height orelse 65536)
+        // Most encoders want even sizes.
+        filters.push(
+            "scale=w='min(iw,{width})':h='min(ih,{height})':force_original_aspect_ratio=decrease:force_divisible_by=2",
+        )
+    } else if !is_gif {
+        filters.push(String.from("scale=w='trunc(iw/2)*2':h='trunc(ih/2)*2'"))
+    }
+    if is_gif {
+        filters.push(String.from("split[a][b];[a]palettegen[p];[b][p]paletteuse"))
+    }
+    let filters = filters.join(",")
+    spec.time_base = stream.time_base()
+    spec.frame_rate = stream.frame_rate()
+    // The form of what comes out only shows once the filters are connected.
+    let graph = FilterGraph.new(List.from([FilterInput.Video(spec.clone())]), filters)?
+    let made = match graph.output(0) {
+        Option.Some(FilterInput.Video(made)) => made,
+        _ => return errors.invalid("the video filters do not give pictures"),
+    }
+    let mut settings = VideoSettings.new(made.width, made.height, rate)
+    settings.bit_rate = options.video_bit_rate
+    settings.quality = options.quality
+    settings.options = options.video_options.clone()
+    if made.pixel_aspect.num > 0 {
+        settings.pixel_aspect = made.pixel_aspect
+    }
+    settings.color = made.color.clone()
+    settings.color.primaries = spec.color.primaries.clone()
+    settings.color.transfer = spec.color.transfer.clone()
+    if is_gif {
+        settings.format = Option.Some(PixelFormat.named("pal8")?)
+        settings.color = values.ColorInfo.default()
+    }
+    let encoder = output.add_video_on(codec, &settings, options.hardware.clone())?
+    if !options.without_metadata {
+        output.set_stream_metadata(encoder.stream(), &kept(stream))?
+    }
+    Result.Ok(
+        Lane {
+            stream: encoder.stream(),
+            work: Work.Convert(
+                Conversion {
+                    decoder,
+                    filters,
+                    graph: Option.Some(graph),
+                    form: Option.Some((spec.width, spec.height, spec.format)),
+                    encoder,
+                },
+            ),
+            ended: false,
+        },
+    )
+}
+
+// The tags of a stream that stay true for its conversion.
+priv fn kept(stream: &Stream): Options {
+    let mut tags = Options.new()
+    for name in ["language", "title"] {
+        if let Option.Some(value) = stream.metadata().get(name) {
+            tags.set(name, value)
+        }
+    }
+    tags
+}
+
+priv fn audio_lane(stream: &Stream, output: &mut Output, options: &TranscodeOptions): Result<Lane, VideoError> {
+    let codec = match options.audio {
+        Track.Copy => return Result.Ok(Lane { stream: output.add_copy(stream)?, work: Work.Copy, ended: false }),
+        Track.Encode(name) => name.clone(),
+        _ => output.default_codec(MediaKind.Audio) orelse String.from("aac"),
+    }
+    let spec = match stream.parameters().audio() {
+        Option.Some(spec) => spec,
+        Option.None => return errors.invalid("the stream {stream.index()} is not sound"),
+    }
+    let mut filters = List<String>.new()
+    // Fills the holes that damaged and cut files have, so sound and pictures stay together.
+    filters.push(String.from("aresample=async=1000"))
+    if let Option.Some(wanted) = options.audio_filters {
+        if !wanted.trim().is_empty() {
+            filters.push(wanted.clone())
+        }
+    }
+    let filters = filters.join(",")
+    let graph = FilterGraph.new(List.from([FilterInput.Audio(spec)]), filters)?
+    let made = match graph.output(0) {
+        Option.Some(FilterInput.Audio(made)) => made,
+        _ => return errors.invalid("the audio filters do not give sound"),
+    }
+    let layout = if made.layout.name().contains("channels") {
+        ChannelLayout.of(made.layout.channels())?
+    } else {
+        made.layout
+    }
+    let settings = AudioSettings {
+        rate: made.rate,
+        layout,
+        format: Option.None,
+        bit_rate: options.audio_bit_rate,
+        options: options.audio_options.clone(),
+    }
+    let encoder = output.add_audio(codec, &settings)?
+    if !options.without_metadata {
+        output.set_stream_metadata(encoder.stream(), &kept(stream))?
+    }
+    Result.Ok(
+        Lane {
+            stream: encoder.stream(),
+            work: Work.Convert(
+                Conversion {
+                    decoder: Decoder.new(stream)?,
+                    filters,
+                    // The decoder may give another form than the file says, so the first frame makes the graph.
+                    graph: Option.None,
+                    form: Option.None,
+                    encoder,
+                },
+            ),
+            ended: false,
+        },
+    )
+}
+
+Lane {
+    fn take(&mut self, packet: &Packet, origin: f64, end: f64, output: &mut Output): Result<(), VideoError> {
+        match self.work {
+            Work.Copy => {
+                let time = (packet.seconds() orelse origin) - origin
+                if time >= end {
+                    return Result.Ok(())
+                }
+                let mut copy = (*packet).clone()
+                let shift = packet.time_base().ticks(origin)
+                copy.set_times(packet.pts().map(|t| t - shift), packet.dts().map(|t| t - shift))
+                copy.set_stream(self.stream)
+                output.write(&copy)
+            }
+            Work.Convert(mut conversion) => {
+                for frame in conversion.decoder.decode(packet)?.into_iter() {
+                    conversion.frame(frame, origin, end, output)?
+                }
+                Result.Ok(())
+            }
+        }
+    }
+
+    fn finish(&mut self, origin: f64, end: f64, output: &mut Output): Result<(), VideoError> {
+        if let Work.Convert(mut conversion) = self.work {
+            for frame in conversion.decoder.finish()?.into_iter() {
+                conversion.frame(frame, origin, end, output)?
+            }
+            conversion.end_graph(output)?
+            output.write_all(conversion.encoder.finish()?)?
+        }
+        Result.Ok(())
+    }
+}
+
+Conversion {
+    fn frame(&mut self, frame: Frame, origin: f64, end: f64, output: &mut Output): Result<(), VideoError> {
+        let mut frame = frame
+        if let Option.Some(seconds) = frame.seconds() {
+            let time = seconds - origin
+            // Half a millisecond, for times that are rounded.
+            if time < -0.0005 || time >= end - 0.0005 {
+                return Result.Ok(())
+            }
+        }
+        if let Option.Some(pts) = frame.pts() {
+            let shift = frame.time_base().ticks(origin)
+            frame.set_pts(pts - shift)
+        }
+        let form = if frame.kind() == MediaKind.Audio {
+            (frame.sample_rate(), frame.channels() as u32, PixelFormat { id: unsafe { (*frame.raw).format } })
+        } else {
+            (frame.width(), frame.height(), frame.pixel_format())
+        }
+        if self.form != Option.Some(form) || self.graph.is_none() {
+            self.end_graph(output)?
+            self.graph = Option.Some(FilterGraph.for_frame(&frame, self.filters)?)
+            self.form = Option.Some(form)
+        }
+        if let Option.Some(mut graph) = self.graph {
+            for filtered in graph.filter(&frame)? {
+                output.write_all(self.encoder.encode(&filtered)?)?
+            }
+        }
+        Result.Ok(())
+    }
+
+    fn end_graph(&mut self, output: &mut Output): Result<(), VideoError> {
+        if let Option.Some(mut graph) = self.graph.take() {
+            // A graph without frames has nothing to say, and some filters fail then.
+            if self.form.is_some() {
+                for filtered in graph.finish()? {
+                    output.write_all(self.encoder.encode(&filtered)?)?
+                }
+            }
+        }
+        Result.Ok(())
+    }
+}
+
+/// Puts the streams of a file into another format without decoding them: fast, and without loss.
+///
+/// ```
+/// use video
+/// match video.remux("movie.mkv", "movie.mp4") {
+///     Result.Ok(_) => println("done"),
+///     Result.Err(e) => println("{e}"),
+/// }
+/// ```
+fn remux(from: str, to: str): Result<(), VideoError> {
+    let options = TranscodeOptions {
+        video: Track.Copy,
+        audio: Track.Copy,
+        subtitles: true,
+        ..TranscodeOptions.default()
+    }
+    transcode(from, to, options)
+}
+
+/// Writes only the sound of a file, in the usual codec of the format that the end of the name tells.
+///
+/// ```
+/// use video
+/// match video.extract_audio("movie.mkv", "movie.flac") {
+///     Result.Ok(_) => println("done"),
+///     Result.Err(e) => println("{e}"),
+/// }
+/// ```
+fn extract_audio(from: str, to: str): Result<(), VideoError> {
+    transcode(from, to, TranscodeOptions { video: Track.Leave, ..TranscodeOptions.default() })
+}

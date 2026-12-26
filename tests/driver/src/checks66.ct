@@ -4,11 +4,12 @@ use std.fs
 use std.fs.set_permissions
 use std.time.{Duration, sleep}
 
+use crypto.{sha256}
+
 // Driver checks, batch (issue #1446): the release pipeline (release.yml, build_release packaging,
 // the installers, the version report). build_release is implemented in tests/driver/src/build_release.ct.
 
 use build_release.{bundle_workers_br, merge_library_cache_br, std_libraries_br}
-use crypto.{sha256}
 use harness.{
     Checker,
     ProcOut,

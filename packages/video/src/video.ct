@@ -1,0 +1,58 @@
+//! Video and audio files, streams, and devices, through FFmpeg.
+//!
+//! The package loads FFmpeg's shared libraries at run time (`version`), so programs build without them. It has three
+//! levels:
+//!
+//! - **Whole files:** `probe`, `transcode`, `remux`, `extract_audio`, `thumbnail`, `read_audio`, `VideoReader` for the
+//!   pictures of a video, and `VideoWriter` for a video of pictures and samples.
+//! - **Parts:** `Input` and `Output` for packets, `Decoder` and `Encoder`, `FilterGraph` and `PacketFilter`, `Scaler`
+//!   and `Resampler`, `SubtitleDecoder` and `SubtitleEncoder`. Frames, packets, and all else are freed by themselves.
+//! - **Everything else:** `video.registry` lists what the loaded FFmpeg has, and `video.raw` is its whole C API.
+//!
+//! Decoding uses a graphics card where that pays, and encoding does if it is asked to (`Hardware`).
+//!
+//! ```
+//! use video.{Hardware, TranscodeOptions, VideoReader, transcode}
+//!
+//! fn main() {
+//!     let options = TranscodeOptions { max_height: Option.Some(720), hardware: Hardware.Auto, ..TranscodeOptions.default() }
+//!     if let Result.Err(e) = transcode("holiday.mov", "holiday.mp4", options) {
+//!         println("{e}")
+//!     }
+//!     if let Result.Ok(reader) = VideoReader.open("holiday.mp4") {
+//!         for picture in reader {
+//!             println("{picture.unwrap().seconds}")
+//!         }
+//!     }
+//! }
+//! ```
+use decoder.{Decoder, DecoderOptions}
+use encoder.{AudioSettings, Encoder, VideoSettings}
+use errors.VideoError
+use filter.{FilterGraph, FilterInput, PacketFilter}
+use frame.Frame
+use hardware.Hardware
+use input.{Chapter, Input, InputOptions, Parameters, Program, SeekTo, Stream}
+use library.{Version, is_available, version}
+use options.Options
+use output.{Output, OutputOptions}
+use packet.Packet
+use raw
+use reader.{MediaInfo, Picture, ReaderOptions, VideoReader, probe, read_audio, thumbnail}
+use registry
+use registry.{CodecInfo, DeviceInfo, FilterInfo, FormatInfo, LogLevel, OptionInfo, set_log_level}
+use scaler.{Resampler, ScaleQuality, Scaler}
+use streams.Cancel
+use subtitle.{Subtitle, SubtitleDecoder, SubtitleEncoder, SubtitlePart}
+use values.{AudioSpec, ChannelLayout, ColorInfo, MediaKind, PixelFormat, Rational, SampleFormat, VideoSpec}
+use writer.{
+    Progress,
+    Track,
+    TranscodeOptions,
+    VideoWriter,
+    WriterOptions,
+    extract_audio,
+    remux,
+    transcode,
+    transcode_streams,
+}

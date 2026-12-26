@@ -1,0 +1,66 @@
+//! The boundary to C: strings and results.
+priv use std.cstring.{CStr, CString}
+priv use std.target.{Os, os}
+
+priv use errors.{EXIT, NO_MEMORY, VideoError}
+priv use raw
+
+priv unsafe fn text(value: CPtr<CChar>): String {
+    if value.is_null() {
+        String.new()
+    } else {
+        CStr.to_string(value)
+    }
+}
+
+// The meaning of a negative result.
+priv fn failure(code: i32, action: str): VideoError {
+    let message = if code == EXIT {
+        String.from("the time limit ran out or the operation was cancelled")
+    } else {
+        unsafe {
+            let mut buffer: [u8; 128] = [0; 128]
+            let start = (&mut buffer[0]) as CPtr<CChar>
+            let _ = raw.av_strerror(code, start, 128)
+            CStr.to_string(start)
+        }
+    }
+    VideoError.FFmpeg { code, action: action.to_string(), message }
+}
+
+priv fn check(code: i32, action: str): Result<i32, VideoError> {
+    if code < 0 {
+        Result.Err(failure(code, action))
+    } else {
+        Result.Ok(code)
+    }
+}
+
+priv unsafe fn allocated<T>(pointer: CPtr<T>, action: str): Result<CPtr<T>, VideoError> {
+    if pointer.is_null() {
+        Result.Err(failure(NO_MEMORY, action))
+    } else {
+        Result.Ok(pointer)
+    }
+}
+
+// C's EAGAIN, which macOS numbers differently.
+priv fn again(): i32 {
+    if os == Os.MacOs {
+        -35
+    } else {
+        -11
+    }
+}
+
+// A C string, or an error for text with a NUL inside, which C would cut short.
+priv fn c_text(value: str, what: str): Result<CString, VideoError> {
+    if value.contains("\0") {
+        return errors.invalid("the {what} contains a NUL character")
+    }
+    Result.Ok(CString.from(value))
+}
+
+priv unsafe fn at<T>(value: &mut T): CPtr<T> {
+    value as CPtr<T>
+}

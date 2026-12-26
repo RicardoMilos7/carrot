@@ -1,0 +1,54 @@
+//! Converts a video or a sound file: `convert INPUT OUTPUT [MAX_HEIGHT]`.
+use std.env
+use std.process
+
+use video.{
+    Hardware,
+    Input,
+    InputOptions,
+    Output,
+    OutputOptions,
+    Progress,
+    TranscodeOptions,
+    VideoError,
+    transcode_streams,
+    version,
+}
+
+fn convert(from: str, to: str, height: Option<u32>): Result<(), VideoError> {
+    let ffmpeg = version()?
+    eprintln("FFmpeg {ffmpeg.text}, {ffmpeg.license}")
+    let input = Input.open_with(from, InputOptions.default())?
+    let output = Output.create_with(to, OutputOptions.default())?
+    let options = TranscodeOptions { max_height: height, hardware: Hardware.Auto, ..TranscodeOptions.default() }
+    let _ = transcode_streams(input, output, options, |progress: Progress| {
+        match progress.fraction() {
+            Option.Some(part) => eprint("\r{part * 100.0:.0} %   "),
+            Option.None => eprint("\r{progress.seconds:.0} s   "),
+        }
+    })?
+    eprintln("")
+    Result.Ok(())
+}
+
+fn main() {
+    let arguments = env.args()
+    if arguments.len() < 3 {
+        eprintln("usage: convert INPUT OUTPUT [MAX_HEIGHT]")
+        process.exit(2)
+    }
+    let mut height = Option<u32>.None
+    if arguments.len() > 3 {
+        match u32.parse(arguments[3]) {
+            Result.Ok(value) => height = Option.Some(value),
+            Result.Err(_) => {
+                eprintln("MAX_HEIGHT must be a number")
+                process.exit(2)
+            }
+        }
+    }
+    if let Result.Err(e) = convert(arguments[1], arguments[2], height) {
+        eprintln("{e}")
+        process.exit(1)
+    }
+}

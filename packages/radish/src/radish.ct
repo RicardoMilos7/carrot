@@ -159,6 +159,7 @@ use platform_bridge.{
     accessibility_diagnostics,
     accessibility_status,
     accesskit_provider_status,
+    link_accesskit,
     probe_accesskit_provider,
     update_accessibility,
 }

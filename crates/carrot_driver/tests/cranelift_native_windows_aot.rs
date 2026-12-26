@@ -106,7 +106,7 @@ fn main() {
             .arg(helper)
             .arg("--console-child")
             .arg(&exe)
-            .arg("--console-basic")
+            .args(["--console-mode", "console"])
             .creation_flags(0x10) // CREATE_NEW_CONSOLE
             .output()
             .expect("run the private Windows console test");

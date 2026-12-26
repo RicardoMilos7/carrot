@@ -1,0 +1,113 @@
+//! What a `Pipeline` does once its image is known: a list of steps that the CPU and the GPU both run.
+
+priv use kernels
+priv use kernels.{Pixels, View, Warp, Weights}
+
+priv enum Step {
+    /// A weighted sum along each axis: smooth scaling and blurs.
+    Separable { w: usize, h: usize, x: Weights, y: Weights, premultiply: bool },
+    Nearest { w: usize, h: usize },
+    /// Whole pixels moved by an integer affine map from output to source.
+    Relocate { w: usize, h: usize, m: [i32; 6] },
+    /// Four rows of five: weights for red, green, blue, and alpha, then an offset in 0..255.
+    Matrix([f32; 20]),
+    /// 256 entries for each channel.
+    Table(List<u8>),
+    Vibrance(f32),
+    Vignette { amount: f32, start: f32 },
+    Noise { amount: u32, seed: u32, monochrome: bool },
+    ChromaKey { key: [f32; 3], tolerance: f32, softness: f32 },
+    Convolve { radius: usize, weights: List<f32>, bias: f32 },
+    Sobel(f32),
+    Median(usize),
+    Extreme { radius: usize, maximum: bool },
+    Bilateral { radius: usize, space: f32, color: f32 },
+    Unsharp { x: Weights, y: Weights, amount: f32, threshold: f32 },
+    Shadow { x: Weights, y: Weights, dx: i32, dy: i32, color: [f32; 4] },
+    Warp { w: usize, h: usize, warp: Warp },
+    Blend { top: Pixels, x: i32, y: i32, mode: u32, opacity: f32 },
+}
+
+/// The size of a step's output for a `w` by `h` input.
+priv fn output_size(step: &Step, w: usize, h: usize): (usize, usize) {
+    match *step {
+        Step.Separable { w, h, .. } => (w, h),
+        Step.Nearest { w, h } => (w, h),
+        Step.Relocate { w, h, .. } => (w, h),
+        Step.Warp { w, h, .. } => (w, h),
+        _ => (w, h),
+    }
+}
+
+/// How many pixels a step reads for each one it writes, as (CPU, GPU) work: a median slides on the CPU and searches on
+/// the GPU, for example. One unit is one weighted sample.
+priv fn work(step: &Step): (usize, usize) {
+    match *step {
+        Step.Separable { x, y, .. } => (x.taps + y.taps + 6, x.taps + y.taps),
+        Step.Nearest { .. } => (1, 1),
+        Step.Relocate { .. } => (1, 1),
+        Step.Matrix(_) => (6, 1),
+        Step.Table(_) => (3, 1),
+        Step.Vibrance(_) => (8, 1),
+        Step.Vignette { .. } => (8, 1),
+        Step.Noise { .. } => (10, 2),
+        Step.ChromaKey { .. } => (8, 1),
+        Step.Convolve { radius, weights, .. } => {
+            let side = radius * 2 + 1
+            let mut used: usize = 0
+            for weight in weights.iter() {
+                if weight != 0.0 {
+                    used = used + 1
+                }
+            }
+            (used * 7, side * side)
+        }
+        Step.Sobel(_) => (12, 9),
+        Step.Median(radius) => {
+            let side = radius * 2 + 1
+            (side * 24 + 20, side * side * 8)
+        }
+        Step.Extreme { radius, .. } => (radius * 2 + 4, radius * 4 + 2),
+        Step.Bilateral { radius, .. } => {
+            let side = radius * 2 + 1
+            (side * side * 4, side * side * 2)
+        }
+        Step.Unsharp { x, y, .. } => (x.taps + y.taps + 14, x.taps + y.taps + 1),
+        Step.Shadow { x, y, .. } => (x.taps + y.taps + 14, x.taps + y.taps + 1),
+        Step.Warp { warp, .. } => if warp.filter == 2 { (90, 16) } else { (30, 4) }
+        Step.Blend { .. } => (20, 2),
+    }
+}
+
+/// Runs one step on the CPU.
+priv fn execute(step: &Step, src: View): Pixels {
+    match *step {
+        Step.Separable { w, h, x, y, premultiply } => kernels.separable(src, w, h, &x, &y, premultiply),
+        Step.Nearest { w, h } => kernels.nearest(src, w, h),
+        Step.Relocate { w, h, m } => kernels.relocate(src, w, h, m),
+        Step.Matrix(m) => kernels.matrix(src, m),
+        Step.Table(table) => kernels.table(src, &table),
+        Step.Vibrance(amount) => kernels.vibrance(src, amount),
+        Step.Vignette { amount, start } => kernels.vignette(src, amount, start),
+        Step.Noise { amount, seed, monochrome } => kernels.noise(src, amount, seed, monochrome),
+        Step.ChromaKey { key, tolerance, softness } => kernels.chroma_key(src, key, tolerance, softness),
+        Step.Convolve { radius, weights, bias } => kernels.convolve(src, radius, &weights, bias),
+        Step.Sobel(scale) => kernels.sobel(src, scale),
+        Step.Median(radius) => kernels.median(src, radius),
+        Step.Extreme { radius, maximum } => {
+            let across = kernels.extreme(src, radius, false, maximum)
+            kernels.extreme(across.view(), radius, true, maximum)
+        }
+        Step.Bilateral { radius, space, color } => kernels.bilateral(src, radius, space, color),
+        Step.Unsharp { x, y, amount, threshold } => {
+            let soft = kernels.separable(src, src.w, src.h, &x, &y, true)
+            kernels.unsharp(src, &soft, amount, threshold)
+        }
+        Step.Shadow { x, y, dx, dy, color } => {
+            let soft = kernels.separable(src, src.w, src.h, &x, &y, true)
+            kernels.shadow(src, &soft, dx, dy, color)
+        }
+        Step.Warp { w, h, warp } => kernels.warp(src, w, h, warp),
+        Step.Blend { top, x, y, mode, opacity } => kernels.blend(src, &top, x, y, mode, opacity),
+    }
+}

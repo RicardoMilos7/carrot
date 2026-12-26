@@ -1674,7 +1674,7 @@ fn run(args: &Args, options: &CompileOptions) -> ExitCode {
                 ),
             );
         };
-        if !member.dir.join("src").join("main.ct").is_file() {
+        if args.example.is_none() && args.bin_target.is_none() && !member.dir.join("src").join("main.ct").is_file() {
             eprintln!("error: `{}` has no src/main.ct to run", member.name);
             return ExitCode::from(1);
         }
@@ -4150,6 +4150,12 @@ fn is_library_path(lib: &str) -> bool {
         || [".a", ".o", ".obj", ".lib", ".so", ".dylib", ".dll"].iter().any(|extension| lower.ends_with(extension))
 }
 
+/// The framework a `--link-lib` value names on an Apple target: `AppKit` for `AppKit.framework` (`spec/packages.md`,
+/// PKG34).
+fn framework_name(lib: &str) -> Option<&str> {
+    lib.strip_suffix(".framework").filter(|name| platform::darwin() && !name.is_empty() && !name.contains('/'))
+}
+
 fn unix_link_args(
     objects: &[PathBuf],
     output: &Path,
@@ -4200,6 +4206,10 @@ fn unix_link_args(
         }
     }
     for lib in libs {
+        if let Some(framework) = framework_name(lib) {
+            args.extend(["-framework".into(), framework.into()]);
+            continue;
+        }
         if is_library_path(lib) {
             args.push(lib.into());
             continue;
@@ -4555,6 +4565,21 @@ mod tests {
         assert!(msvc.contains(&"build/wrappers.a".to_string()), "{msvc:?}");
         assert!(msvc.contains(&"extra.o".to_string()), "{msvc:?}");
         assert!(msvc.contains(&"z.lib".to_string()), "{msvc:?}");
+    }
+
+    #[test]
+    fn a_link_lib_that_names_a_framework_is_one_on_apple_targets() {
+        let args = as_strings(unix_link_args(
+            &[PathBuf::from("program.o")],
+            Path::new("out"),
+            &["AppKit.framework".to_string()],
+            &LinkOptions::default(),
+            None,
+        ));
+        let linked: &[&str] = if platform::darwin() { &["-framework", "AppKit"] } else { &["-lAppKit.framework"] };
+        assert_eq!(args[3..args.len() - 1], *linked);
+        assert_eq!(framework_name("vendor/AppKit.framework"), None);
+        assert_eq!(framework_name("AppKit"), None);
     }
 
     #[test]

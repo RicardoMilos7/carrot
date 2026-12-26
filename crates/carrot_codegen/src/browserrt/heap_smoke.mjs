@@ -2,7 +2,7 @@ import {readFile} from 'node:fs/promises';
 import assert from 'node:assert/strict';
 const wasm = await WebAssembly.compile(await readFile(process.argv[2]));
 assert.deepEqual(WebAssembly.Module.imports(wasm), []);
-const { memory, carrot_alloc: alloc, carrot_free: free, realloc, memcpy, memmove, memset } = (await WebAssembly.instantiate(wasm)).exports;
+const { memory, carrot_alloc: alloc, carrot_free: free, realloc, calloc, memcpy, memmove, memset } = (await WebAssembly.instantiate(wasm)).exports;
 const view = (p, n) => new Uint8Array(memory.buffer, p, n);
 const p = alloc(240); const q = alloc(80000); const r = alloc(300);
 assert(p > 0 && q > 0 && r > 0);
@@ -31,6 +31,12 @@ assert.equal(memcpy(0, 0, 0), 0);
 assert.equal(memmove(0, 0, 0), 0);
 assert.equal(memset(0, 0, 0), 0);
 free(s);
+const z = calloc(4, 8);
+assert.equal(z, s);
+assert(view(z, 32).every(x=>x===0));
+free(z);
+assert.equal(calloc(0x10000, 0x10001), 0);
+assert.equal(calloc(1, 0x7ffffff0), 0);
 let seed=12345678, active=[];
 function rand(m) {seed=(Math.imul(seed,1664525)+1013904223)>>>0;return seed%m;}
 for(let k=0;k<20000;k++){
