@@ -1112,3 +1112,62 @@ test "condvar" {
         assert_eq!(few[0], 2, "{profile:?}");
     }
 }
+
+#[test]
+fn workspace_bin_and_lib_honor_output_flag() {
+    let root = temp_dir("2135-ws-output");
+    let home = root.join("home");
+
+    // 1. Single-member workspace with `[[bin]]` honors `--bin <name> -o <path>`.
+    let single = root.join("single");
+    write_file(
+        &single.join("carrot.toml"),
+        "[package]\nname = \"dash_o\"\nversion = \"0.1.0\"\n\n[[bin]]\nname = \"tool\"\npath = \"src/tool.ct\"\n\n[workspace]\n",
+    );
+    write_file(&single.join("src/tool.ct"), "fn main() {\n    println(\"hi\")\n}\n");
+    let bin_out = single.join(if cfg!(windows) { "one.exe" } else { "one" });
+    let out = carrot(&["build", ".", "--bin", "tool", "-o", bin_out.to_str().unwrap()], &single, &home);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(bin_out.is_file(), "expected -o output at {}", bin_out.display());
+    let ran = std::process::Command::new(&bin_out).output().unwrap();
+    assert!(ran.status.success());
+    assert_eq!(stdout(&ran).trim(), "hi");
+
+    // 2. Single-member workspace library honors `--lib -o <path>`.
+    let lib = root.join("libws");
+    write_file(&lib.join("carrot.toml"), "[package]\nname = \"mylib\"\nversion = \"0.1.0\"\n\n[workspace]\n");
+    write_file(&lib.join("src/lib.ct"), "fn answer(): i64 { 42 }\n");
+    let lib_out = lib.join("custom.ctlib");
+    let out = carrot(&["build", ".", "--lib", "-o", lib_out.to_str().unwrap()], &lib, &home);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(lib_out.is_file(), "expected -o library output at {}", lib_out.display());
+
+    // 3. Multi-member workspace rejects one-file flags across multiple members, and honors `-o` with `-p`.
+    let multi = root.join("multi");
+    write_file(&multi.join("carrot.toml"), "[workspace]\nmembers = [\"a\", \"b\"]\n");
+    write_file(&multi.join("a/carrot.toml"), "[package]\nname = \"a\"\nversion = \"0.1.0\"\n");
+    write_file(&multi.join("a/src/main.ct"), "fn main() { println(\"from a\") }\n");
+    write_file(&multi.join("b/carrot.toml"), "[package]\nname = \"b\"\nversion = \"0.1.0\"\n");
+    write_file(&multi.join("b/src/main.ct"), "fn main() { println(\"from b\") }\n");
+
+    let multi_out = multi.join(if cfg!(windows) { "out.exe" } else { "out" });
+    let err = carrot(&["build", "--bin", "a", "-o", multi_out.to_str().unwrap()], &multi, &home);
+    assert_eq!(err.status.code(), Some(2), "{}", stderr(&err));
+    assert!(stderr(&err).contains("`-o`, `--emit-ir`, and `--emit-deps` name one file"), "{}", stderr(&err));
+
+    let ir_out = multi.join("out.ll");
+    let err = carrot(&["build", "--bin", "a", "--emit-ir", ir_out.to_str().unwrap()], &multi, &home);
+    assert_eq!(err.status.code(), Some(2), "{}", stderr(&err));
+    assert!(stderr(&err).contains("`-o`, `--emit-ir`, and `--emit-deps` name one file"), "{}", stderr(&err));
+
+    let deps_out = multi.join("out.d");
+    let err = carrot(&["build", "--lib", "--emit-deps", deps_out.to_str().unwrap()], &multi, &home);
+    assert_eq!(err.status.code(), Some(2), "{}", stderr(&err));
+    assert!(stderr(&err).contains("`-o`, `--emit-ir`, and `--emit-deps` name one file"), "{}", stderr(&err));
+
+    let one = carrot(&["build", "-p", "a", "--bin", "a", "-o", multi_out.to_str().unwrap()], &multi, &home);
+    assert!(one.status.success(), "{}", stderr(&one));
+    assert!(multi_out.is_file(), "expected -o output at {}", multi_out.display());
+
+    let _ = std::fs::remove_dir_all(&root);
+}
