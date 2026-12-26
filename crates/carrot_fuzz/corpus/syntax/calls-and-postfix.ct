@@ -1,7 +1,7 @@
 // Calls, fields, tuple fields, indexing, and postfix chains on every base.
 fn main() {
     let a = f(1, 2,)
-    let b = f(mut x, mut y)
+    let b = f(&mut x, &mut y)
     let c = f(,)
     let d = f(1,,2)
     let e = f(1 2)

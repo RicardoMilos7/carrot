@@ -20,11 +20,7 @@ fn temp_dir(name: &str) -> PathBuf {
 fn write_pkg(dir: &Path, name: &str, lib_src: &str) {
     let src_dir = dir.join("src");
     std::fs::create_dir_all(&src_dir).unwrap();
-    std::fs::write(
-        dir.join("carrot.toml"),
-        format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2027\"\n"),
-    )
-    .unwrap();
+    std::fs::write(dir.join("carrot.toml"), format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n")).unwrap();
     std::fs::write(src_dir.join(format!("{name}.ct")), lib_src).unwrap();
 }
 
@@ -245,11 +241,7 @@ fn openapi_generated_client_compiles_and_runs_against_local_httpmock() {
     let fixture_text = std::fs::read_to_string(&fixture_src).expect("read petstore fixture");
     std::fs::write(gen_pkg.join("petstore.json"), &fixture_text).unwrap();
 
-    std::fs::write(
-        gen_pkg.join("carrot.toml"),
-        "[package]\nname = \"gen_runner\"\nversion = \"0.1.0\"\nedition = \"2027\"\n",
-    )
-    .unwrap();
+    std::fs::write(gen_pkg.join("carrot.toml"), "[package]\nname = \"gen_runner\"\nversion = \"0.1.0\"\n").unwrap();
     let out_ct = client_pkg.join("src/petstore.ct");
     std::fs::write(
         gen_pkg.join("src/main.ct"),
@@ -276,11 +268,7 @@ fn main(): Result<()> {{
     assert!(gen_run.status.success(), "openapi generator failed:\n{}", String::from_utf8_lossy(&gen_run.stderr));
     assert!(out_ct.is_file(), "generated petstore.ct missing");
 
-    std::fs::write(
-        client_pkg.join("carrot.toml"),
-        "[package]\nname = \"client_app\"\nversion = \"0.1.0\"\nedition = \"2027\"\n",
-    )
-    .unwrap();
+    std::fs::write(client_pkg.join("carrot.toml"), "[package]\nname = \"client_app\"\nversion = \"0.1.0\"\n").unwrap();
     std::fs::write(
         client_pkg.join("src/main.ct"),
         r##"use http.{Method, ServerResponse}

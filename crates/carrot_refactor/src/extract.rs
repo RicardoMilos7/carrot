@@ -1,7 +1,7 @@
 //! Extracting an expression into a local, and a stretch of statements into a function (RF9, RF10). The parameters of
-//! an extracted function follow the memory rules from what the selection does to each local it uses: a local it moves
-//! becomes `own`, one it writes or borrows exclusively becomes `mut`, and every other one is read, which is the
-//! default convention (`spec/memory-rules.md`, MV1). A selection that cannot become a function without changing what
+//! an extracted function follow the memory rules from what the selection does to each local it uses: a local it moves is
+//! taken by value, one it writes or borrows exclusively becomes `&mut T`, and every other one is read through `&T`
+//! (`spec/reference-parameters.md`, BP1). A selection that cannot become a function without changing what
 //! the program does is refused with the reason.
 
 use crate::tree;
@@ -198,25 +198,12 @@ pub fn function(engine: &mut Engine<'_>, path: &str, lo: u32, hi: u32, name: &st
         _ => None,
     };
     // The call, and the function that is called.
-    // Edition 2027 writes a borrow in the type and at the call (`&T`, `&x`), and a value plainly; earlier editions write
-    // the convention before the name and mark a `mut` argument (`spec/reference-parameters.md`, BP1-BP3).
-    let references = engine.db.edition_of(path) >= carrot_query::Edition::E2027;
     let mut call_args: Vec<String> = Vec::new();
     let mut param_text: Vec<String> = Vec::new();
     for (name, ty, convention, copy) in &params {
-        if references {
-            let (param, arg) = reference_param(convention, ty, *copy);
-            param_text.push(format!("{name}: {param}"));
-            call_args.push(format!("{arg}{name}"));
-            continue;
-        }
-        let marker = match convention.as_str() {
-            "own" => "own ",
-            "mut" => "mut ",
-            _ => "",
-        };
-        param_text.push(format!("{marker}{name}: {ty}"));
-        call_args.push(if convention == "mut" { format!("mut {name}") } else { name.clone() });
+        let (param, arg) = reference_param(convention, ty, *copy);
+        param_text.push(format!("{name}: {param}"));
+        call_args.push(format!("{arg}{name}"));
     }
     let call = format!("{name}({})", call_args.join(", "));
     let signature = match &tail {
@@ -271,7 +258,7 @@ fn convention(engine: &Engine<'_>, path: &str, lo: u32, hi: u32, name: &str, mut
     }
 }
 
-/// How edition 2027 writes a parameter of an extracted function and its argument (BP1-BP3): a moved local is taken by
+/// How a parameter of an extracted function and its argument are written (`spec/reference-parameters.md`, BP1-BP3): a moved local is taken by
 /// value; a written one by `&mut`; a read one by `&`, unless its type is `Copy`, which is read by value; and a local
 /// that already holds a reference is passed as it is.
 fn reference_param(convention: &str, ty: &str, copy: bool) -> (String, &'static str) {

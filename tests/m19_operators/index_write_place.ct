@@ -4,7 +4,7 @@
 //> 6
 
 // Every written place selects `index_mut`: the left side of `=`, a field of an indexed element, `&mut x[i]`, and
-// the argument of a `mut` parameter (spec/operators.md OP10).
+// the argument of a `&mut` parameter (spec/operators.md OP10).
 
 struct Cell {
     v: i32

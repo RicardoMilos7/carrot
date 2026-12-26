@@ -4,9 +4,9 @@ An extension method is a function with a receiver that is called with dot syntax
 without an impl block and without ownership of the type:
 
 ```carrot
-fn String.to_user(self): User { ... }
-fn String.shout(mut self) { ... }
-fn List<T>.sum(self): T where T: Copy + Ord { ... }
+fn String.to_user(&self): User { ... }
+fn String.shout(&mut self) { ... }
+fn List<T>.sum(&self): T where T: Copy + Ord { ... }
 
 "alice".to_user()
 ```
@@ -23,20 +23,20 @@ normative; `tests/m18_extension/` is their executable form.
 
 An extension is declared at module scope. The text before the last `.` is the receiver type, a type path resolved in
 the declaring module: a local struct or enum, an imported type, or a built-in type (`String`, `str`, an integer,
-`List<T>`, `Option<T>`, ...). A slice receiver is written as the slice type: `fn [T].first(self)` declares an
-extension on every slice, and `fn [[T]].concat(self)` one on slices of slices. The text after the last `.` is the
+`List<T>`, `Option<T>`, ...). A slice receiver is written as the slice type: `fn [T].first(&self)` declares an
+extension on every slice, and `fn [[T]].concat(&self)` one on slices of slices. The text after the last `.` is the
 method name.
 
-- `self` must be the first parameter. `self`, `mut self`, and `own self` mean what they mean on a method: a read-only
-  receiver is borrowed, `mut self` borrows the caller's place exclusively, and `own self` takes the value. A
+- `self` must be the first parameter. `&self`, `&mut self`, and `self` mean what they mean on a method: `&self`
+  borrows the receiver, `&mut self` borrows the caller's place exclusively, and `self` takes the value. A
   declaration without `self` first is E0216.
 - Type arguments written on the receiver are the extension's type parameters when they are ordinary names that no
-  type in scope binds: `fn Pair<T>.first(self)` has one parameter `T`, and `fn Option<i32>.or_zero(self)` has none
+  type in scope binds: `fn Pair<T>.first(&self)` has one parameter `T`, and `fn Option<i32>.or_zero(&self)` has none
   (its receiver is exactly `Option<i32>`). Writing a parameter twice is E0007.
 - A `<...>` list after the method name declares method-level type parameters, as on a generic method:
-  `fn Holder.pair<U>(self, other: U)`. Their inline bounds follow the ordinary rules.
+  `fn Holder.pair<U>(&self, other: U)`. Their inline bounds follow the ordinary rules.
 - Bounds on any parameter come from the method's inline `<...>` bounds and from `where` predicates
-  (`fn List<T>.largest(self): T where T: Copy + Ord`). A `where` predicate that names something other than one of the
+  (`fn List<T>.largest(&self): T where T: Copy + Ord`). A `where` predicate that names something other than one of the
   extension's type parameters is E0216.
 - An extension may be `unsafe fn`; calling it requires an `unsafe` block or an `unsafe fn`. `priv` makes the
   extension's name package-private, like every other declaration.
@@ -126,12 +126,12 @@ the type's impl blocks declare.
 
 The receiver follows the method conventions exactly:
 
-- A read-only `self` is borrowed for the call, so the receiver stays usable and a returned view may derive from it
+- `&self` is borrowed for the call, so the receiver stays usable and a returned view may derive from it
   (RT1-RT4). Storing a view derived from a temporary is E0123 (RT5).
-- `mut self` borrows the receiver exclusively; the receiver must be a mutable place (E0113), and the ordinary
+- `&mut self` borrows the receiver exclusively; the receiver must be a mutable place (E0113), and the ordinary
   exclusivity and borrow rules apply to the call as a whole (EX1).
-- `own self` moves the receiver; using it afterwards is E0100.
-- The other arguments follow the ordinary function rules: `mut`/`own` conventions with their call-site markers,
+- `self` moves the receiver; using it afterwards is E0100.
+- The other arguments follow the ordinary function rules: call sites written as the parameter takes the argument (BP3),
   defaults, named arguments (AG1-AG7), and exclusivity between the receiver and the arguments.
 - An unsafe extension needs an `unsafe` context (E0161).
 - Generic arguments are inferred first from the receiver's type, then from the other arguments in parameter order,
@@ -142,7 +142,7 @@ The receiver follows the method conventions exactly:
 
 An extension method becomes an ordinary Carrot function whose first parameter is the receiver:
 
-- `self` is passed by address, `mut self` by address and exclusively, `own self` by value, exactly like a method's
+- `&self` is passed by address, `&mut self` by address and exclusively, `self` by value, exactly like a method's
   receiver.
 - The function's internal name is module-qualified and marked as an extension
   (`<module>.ext.<Receiver>.<name>`, and the instance name adds the type arguments), so it can never collide with a
@@ -150,7 +150,7 @@ An extension method becomes an ordinary Carrot function whose first parameter is
 - A generic extension is monomorphized per receiver/argument instantiation, like a generic function. A non-generic
   one is emitted once.
 - Reachability, drop flags, drop glue, and clone glue are the ordinary ones for a function with these parameters: the
-  receiver is dropped where its convention says, and `own self` drops the value inside the extension.
+  receiver is dropped where its convention says, and `self` drops the value inside the extension.
 
 ## EX8: Not a function value
 
@@ -174,7 +174,7 @@ i32.doubled(21)
   receiver's argument is checked against the extension's receiver, so `Point.manhattan(s)` with a `String` `s` is a
   type mismatch (E0003).
 - The receiver follows the receiver conventions of a method call: it takes no call-site marker (`Counter.bump(c)`; a
-  `mut` marker on it is E0115), and a `mut self` extension needs a mutable place (E0113).
+  `mut` marker on it is E0001), and a `&mut self` extension needs a mutable place (E0113).
 - `Type` is written in full: a type name, a built-in type, or a generic type with its arguments (`List<i32>`). The
   form is not a template: a generic type written without its arguments is not a receiver here.
 - Resolution: the type's own functions come first. An associated function or variant of `Type` with the name (an

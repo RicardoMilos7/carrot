@@ -88,7 +88,7 @@ fn check_i18n(_args: &List<String>): i32 {
 
     write_text(
         format("{}/carrot.toml", app).as_str(),
-        "[package]\nname = \"i18n_fixture\"\nversion = \"0.1.0\"\nedition = \"2027\"\n",
+        "[package]\nname = \"i18n_fixture\"\nversion = \"0.1.0\"\n",
     )
     let program = read_text(format("{}/tests/driver/src/programs/i18n.txt", root).as_str())
     write_text(format("{}/src/main.ct", app).as_str(), program.as_str())

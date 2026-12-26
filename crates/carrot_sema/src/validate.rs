@@ -278,8 +278,8 @@ pub(crate) fn check_impl_signatures(
     }
 }
 
-/// Two parameters written by value at edition 2027 (`self`, `x: T`) where one maps to the read-only convention, as a
-/// `Copy` type's does, and the other to `own`, as a type parameter's does (BP14): a copy is a move of a `Copy` value,
+/// Two parameters written by value (`self`, `x: T`) where one maps to the read-only convention, as a
+/// `Copy` type's does, and the other to ownership, as a type parameter's does (BP14): a copy is a move of a `Copy` value,
 /// so an impl for a `Copy` type matches an interface whose `Self` or parameter is generic.
 fn same_by_value(g: &carrot_tir::ParamSig, w: &carrot_tir::ParamSig) -> bool {
     use carrot_tir::ParamSurface as S;

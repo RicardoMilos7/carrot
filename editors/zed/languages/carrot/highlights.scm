@@ -126,7 +126,6 @@
 [
   "any"
   "mut"
-  "own"
   "priv"
   "unsafe"
   "where"

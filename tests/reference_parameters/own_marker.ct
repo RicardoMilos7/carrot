@@ -1,0 +1,24 @@
+//@ compile-fail
+//@ suggest: E0001 machine-applicable: delete `own`: a parameter owns its argument
+//@ suggest: E0001 machine-applicable: delete `own`: a parameter owns its argument
+
+// BP1, BP4, BP12: `own` is not a parameter marker, so a name or `self` after it is a syntax error. The fix deletes it.
+// `own: T` stays an ordinary parameter (`own_name`).
+
+struct Counter {
+    n: i32
+}
+
+Counter {
+    fn finish(own self): i32 { //~ E0001
+        self.n
+    }
+}
+
+fn eat(own s: String): usize { //~ E0001
+    s.len()
+}
+
+fn main() {
+    println("unused")
+}

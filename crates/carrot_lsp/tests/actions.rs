@@ -39,7 +39,7 @@ fn quick_fixes_for_the_errors_of_a_file() {
             "add the missing method `id`",
             "make `count` mutable",
             "import `helpers.triple`",
-            "add `mut` before this argument"
+            "borrow the argument exclusively"
         ]
     );
     for fix in &fixes {
@@ -50,9 +50,9 @@ fn quick_fixes_for_the_errors_of_a_file() {
     let all: Vec<Json> =
         fixes.iter().flat_map(|f| f.at(&["edit", "changes"]).as_object()[0].1.as_array().to_vec()).collect();
     let fixed = apply(&text, &all, client.encoding);
-    assert!(fixed.contains("    fn id(self): i32 {\n        todo()\n    }\n}"));
+    assert!(fixed.contains("    fn id(&self): i32 {\n        todo()\n    }\n}"));
     assert!(fixed.starts_with("use helpers.triple\n"));
-    assert!(fixed.contains("let mut count = 1") && fixed.contains("bump(mut k)"));
+    assert!(fixed.contains("let mut count = 1") && fixed.contains("bump(&mut k)"));
     client.change(&uri, 2, &fixed);
     let left = client.diagnostics(&uri, |p| p.get("version").as_i64() == Some(2));
     let codes: Vec<&str> = left.iter().map(|d| d.get("code").as_str().unwrap()).collect();

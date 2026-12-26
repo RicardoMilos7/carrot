@@ -18,7 +18,7 @@ fn every_error_of_a_file_is_published_with_its_code_and_span() {
     let mut client = Client::new(&[&root]);
     let (uri, text) = client.open(&root.join("src/main.ct"));
     let diagnostics = client.diagnostics(&uri, |_| true);
-    assert_eq!(codes(&diagnostics), ["E0140", "E0005", "E0003", "E0002", "E0114"]);
+    assert_eq!(codes(&diagnostics), ["E0140", "E0005", "E0003", "E0002", "E0003"]);
     let spans: Vec<String> = diagnostics.iter().map(|d| slice(&text, d.get("range"), client.encoding)).collect();
     assert_eq!(spans[1], "count");
     assert_eq!(spans[2], "\"text\"");
@@ -91,11 +91,11 @@ fn a_fix_clears_the_diagnostics_and_a_syntax_error_is_reported() {
     let (uri, text) = client.open(&root.join("src/main.ct"));
     assert_eq!(client.diagnostics(&uri, |_| true).len(), 5);
     let fixed = text
-        .replace("    fn name(self): String {\n        String.from(\"cat\")\n    }\n", "    fn name(self): String {\n        String.from(\"cat\")\n    }\n\n    fn id(self): i32 {\n        7\n    }\n")
+        .replace("    fn name(&self): String {\n        String.from(\"cat\")\n    }\n", "    fn name(&self): String {\n        String.from(\"cat\")\n    }\n\n    fn id(&self): i32 {\n        7\n    }\n")
         .replace("let count = 1", "let mut count = 1")
         .replace("let text: i32 = \"text\"", "let text: i32 = 3")
         .replace("let tripled = triple(count)", "let tripled = count * 3")
-        .replace("bump(k)", "bump(mut k)");
+        .replace("bump(k)", "bump(&mut k)");
     client.change(&uri, 2, &fixed);
     let published = client.wait_for("textDocument/publishDiagnostics", |p| {
         p.get("uri").as_str() == Some(uri.as_str()) && p.get("version").as_i64() == Some(2)
@@ -140,7 +140,7 @@ fn rapid_edits_publish_once_for_the_latest_version() {
     client.send_all(&messages);
     let published = client.wait_for("textDocument/publishDiagnostics", |p| p.get("uri").as_str() == Some(uri.as_str()));
     assert_eq!(published.get("version").as_i64(), Some(6), "only the last version is published");
-    assert_eq!(codes(published.get("diagnostics").as_array()), ["E0140", "E0005", "E0002", "E0114"]);
+    assert_eq!(codes(published.get("diagnostics").as_array()), ["E0140", "E0005", "E0002", "E0003"]);
     // Requests are answered while the analysis waits: a status needs no analysis.
     client.call("carrot/status", Json::Null);
     assert!(
@@ -251,7 +251,7 @@ fn labels_and_spanned_notes_map_to_lsp_related_information() {
     let src = dir.join("related.ct");
     std::fs::write(
         &src,
-        "struct Item { id: i32 }\nfn consume(own x: Item) {}\nfn main() {\n    let a = Item { id: 1 }\n    consume(a)\n    let b = a\n}\n",
+        "struct Item { id: i32 }\nfn consume(x: Item) {}\nfn main() {\n    let a = Item { id: 1 }\n    consume(a)\n    let b = a\n}\n",
     )
     .unwrap();
     let mut client = Client::new(&[]);

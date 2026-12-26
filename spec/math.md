@@ -135,19 +135,19 @@ semantics like a number.
 | Member | Result |
 | --- | --- |
 | `Vector<N>.zero()`, `Vector<N>.from_array(values: [f64; N])` | the zero vector and the vector of the given values |
-| `len(self): usize` | `N` |
-| `get(self, i: usize): f64` | the component; an out-of-range `i` panics as an array index does |
-| `dot(self, other: Vector<N>): f64` | the dot product |
-| `norm_squared(self): f64`, `norm(self): f64` | the squared length and the length |
-| `distance(self, other: Vector<N>): f64` | the length of the difference |
-| `scale(self, k: f64): Vector<N>` | each component times `k` |
-| `map<F: Fn(f64): f64>(self, f: F): Vector<N>` | `f` applied to each component |
-| `normalized(self): Option<Vector<N>>` | the vector of length one in the same direction; `Option.None` for the zero vector |
-| `angle(self, other: Vector<N>): Option<f64>` | the angle between the vectors in radians; `Option.None` when either is zero |
-| `approx_eq(self, other: Vector<N>, tolerance: f64): bool` | every component differs by at most `tolerance` |
+| `len(&self): usize` | `N` |
+| `get(&self, i: usize): f64` | the component; an out-of-range `i` panics as an array index does |
+| `dot(&self, other: &Vector<N>): f64` | the dot product |
+| `norm_squared(&self): f64`, `norm(&self): f64` | the squared length and the length |
+| `distance(&self, other: &Vector<N>): f64` | the length of the difference |
+| `scale(&self, k: f64): Vector<N>` | each component times `k` |
+| `map<F: Fn(f64): f64>(&self, f: F): Vector<N>` | `f` applied to each component |
+| `normalized(&self): Option<Vector<N>>` | the vector of length one in the same direction; `Option.None` for the zero vector |
+| `angle(&self, other: &Vector<N>): Option<f64>` | the angle between the vectors in radians; `Option.None` when either is zero |
+| `approx_eq(&self, other: &Vector<N>, tolerance: f64): bool` | every component differs by at most `tolerance` |
 | `+`, `-`, unary `-` | componentwise (`Add`, `Sub`, `Neg`) |
 | `v[i]` | `Index<f64>`: read a component; `IndexMut<f64>` writes one |
-| `Vector<3>.cross(self, other: Vector<3>): Vector<3>` | the cross product (a specific-instance impl, `spec/impls.md`) |
+| `Vector<3>.cross(&self, other: Vector<3>): Vector<3>` | the cross product (a specific-instance impl, `spec/impls.md`) |
 
 `*` is not overloaded for vectors: a vector times a vector has no single meaning, so the scalar product is `scale` and
 the dot product is `dot`. `angle` clamps the cosine to `[-1, 1]` before `acos`, so rounding never makes it NaN.
@@ -163,17 +163,17 @@ product of mismatched shapes is a compile-time error (E0003), not a run-time one
 | Member | Result |
 | --- | --- |
 | `Matrix<R, C>.zero()`, `Matrix<R, C>.from_array(data: [f64; R * C])` | the zero matrix and a matrix from row-major values |
-| `rows(self): usize`, `cols(self): usize` | `R` and `C` |
-| `get(self, row: usize, col: usize): f64` | the element; an out-of-range index panics |
-| `set(mut self, row: usize, col: usize, value: f64)` | writes one element |
-| `transpose(self): Matrix<C, R>` | the transpose |
-| `times<const K: usize>(self, other: Matrix<C, K>): Matrix<R, K>` | the matrix product |
-| `mul_vector(self, v: Vector<C>): Vector<R>` | the matrix times a column vector |
-| `scale(self, k: f64): Matrix<R, C>` | each element times `k` |
-| `frobenius_norm(self): f64` | the square root of the sum of the squares of the elements |
+| `rows(&self): usize`, `cols(&self): usize` | `R` and `C` |
+| `get(&self, row: usize, col: usize): f64` | the element; an out-of-range index panics |
+| `set(&mut self, row: usize, col: usize, value: f64)` | writes one element |
+| `transpose(&self): Matrix<C, R>` | the transpose |
+| `times<const K: usize>(&self, other: &Matrix<C, K>): Matrix<R, K>` | the matrix product |
+| `mul_vector(&self, v: &Vector<C>): Vector<R>` | the matrix times a column vector |
+| `scale(&self, k: f64): Matrix<R, C>` | each element times `k` |
+| `frobenius_norm(&self): f64` | the square root of the sum of the squares of the elements |
 | `+`, `-`, unary `-` | elementwise (`Add`, `Sub`, `Neg`) |
 | `identity(): Matrix<R, C>` | the identity; panics when `R != C` |
-| `trace(self): f64`, `det(self): f64`, `inverse(self): Option<Matrix<R, C>>`, `solve<const K: usize>(self, b: Matrix<R, K>): Option<Matrix<R, K>>` | the square-matrix operations of MA8, through a `DynMatrix` |
+| `trace(&self): f64`, `det(&self): f64`, `inverse(&self): Option<Matrix<R, C>>`, `solve<const K: usize>(&self, b: &Matrix<R, K>): Option<Matrix<R, K>>` | the square-matrix operations of MA8, through a `DynMatrix` |
 
 **Square-only operations check at run time.** A square matrix is not a type the language can express here: a
 `Matrix<N, N>` impl header is E0007, because a const parameter may not appear twice. So `identity`, `trace`, `det`,
@@ -199,12 +199,12 @@ MA7 convert to it, so one correct implementation serves both.
 | `DynMatrix.zeros(rows: usize, cols: usize)`, `DynMatrix.identity(n: usize)` | the zero matrix and the identity |
 | `DynMatrix.from_list(rows: usize, cols: usize, data: List<f64>)` | a matrix from row-major values; panics when the count is not `rows * cols` |
 | `get`, `set`, `rows`, `cols`, `is_square` | as for `Matrix` |
-| `transpose(self)`, `scale(self, k: f64)`, `mul_vector(self, v: [f64]): List<f64>` | as for `Matrix` |
-| `times(self, other: DynMatrix): DynMatrix` | the matrix product; panics when `self.cols() != other.rows()` |
+| `transpose(&self)`, `scale(&self, k: f64)`, `mul_vector(&self, v: [f64]): List<f64>` | as for `Matrix` |
+| `times(&self, other: &DynMatrix): DynMatrix` | the matrix product; panics when `self.cols() != other.rows()` |
 | `+`, `-`, unary `-` | elementwise; panics when the shapes differ |
-| `trace(self)`, `det(self)` | a square matrix; panics when not square |
-| `inverse(self): Option<DynMatrix>` | the inverse; `Option.None` when singular |
-| `solve(self, b: DynMatrix): Option<DynMatrix>` | the `x` with `self * x = b`; `Option.None` when singular; panics when `self` is not square or when `b.rows()` differs from `self.rows()` |
+| `trace(&self)`, `det(&self)` | a square matrix; panics when not square |
+| `inverse(&self): Option<DynMatrix>` | the inverse; `Option.None` when singular |
+| `solve(&self, b: &DynMatrix): Option<DynMatrix>` | the `x` with `self * x = b`; `Option.None` when singular; panics when `self` is not square or when `b.rows()` differs from `self.rows()` |
 
 **The algorithm (MA8 is the decision).** `det`, `inverse`, and `solve` use Gaussian elimination with partial pivoting: at
 each column the row with the largest absolute value, from the diagonal down, is the pivot (the first one on a tie).

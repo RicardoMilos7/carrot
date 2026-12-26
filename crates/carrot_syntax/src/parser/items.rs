@@ -1438,23 +1438,38 @@ impl Parser<'_> {
         }
     }
 
+    /// `own x: T` and `own self`: `own` is an ordinary name, so another name or `self` right after it is a syntax
+    /// error. The fix deletes it, and the parameter is read without it.
+    fn old_own_marker(&mut self) {
+        let marker = matches!(self.kind(), TokenKind::Ident(name) if name == "own")
+            && matches!(self.nth_kind(1), TokenKind::Ident(_) | TokenKind::SelfValue);
+        if !marker {
+            return;
+        }
+        let own = self.bump().span;
+        let next = self.span();
+        let found = if self.at(&TokenKind::SelfValue) { "`self`" } else { "a name" };
+        self.diags
+            .error(Code::SYNTAX, next, format!("expected `:`, found {found}: `own` is not a parameter marker"))
+            .label(next, "expected `:`")
+            .label(own, "read as the parameter's name")
+            .suggest_safe(Span::new(own.file, own.lo, next.lo), "delete `own`: a parameter owns its argument", "");
+    }
+
     pub(super) fn param(&mut self) -> PResult<Param> {
         let start = self.span();
         let annotations = self.annotation_lists()?;
-        // `&self` and `&mut self` (BP4): the receiver spellings of edition 2027. The parser accepts them in every
-        // edition; the checker reports one where the edition does not have it.
         let convention_start = self.span();
         let convention = if self.at(&TokenKind::Amp) && self.receiver_ref_ahead() {
             self.bump();
             if self.eat(&TokenKind::Mut) { Convention::RefMut } else { Convention::Ref }
         } else if self.eat(&TokenKind::Mut) {
             Convention::Mut
-        } else if self.eat(&TokenKind::Own) {
-            Convention::Own
         } else {
-            Convention::Read
+            self.old_own_marker();
+            Convention::Value
         };
-        let convention_span = if convention == Convention::Read {
+        let convention_span = if convention == Convention::Value {
             Span::new(convention_start.file, convention_start.lo, convention_start.lo)
         } else {
             convention_start.to(self.prev_span())
@@ -1491,7 +1506,7 @@ impl Parser<'_> {
     fn desugar_impl_params(&mut self, mut generics: Vec<GenericParam>, params: &mut [Param]) -> Vec<GenericParam> {
         for p in params {
             let ParamKind::Named { ty, .. } = &mut p.kind else { continue };
-            // `x: &impl Interface` (edition 2027's borrowed spelling) is the same sugar under the reference.
+            // `x: &impl Interface` (the borrowed spelling) is the same sugar under the reference.
             let ty = match &mut ty.kind {
                 TypeKind::Ref { ty: inner, .. } if matches!(inner.kind, TypeKind::Impl(_)) => &mut **inner,
                 _ => ty,

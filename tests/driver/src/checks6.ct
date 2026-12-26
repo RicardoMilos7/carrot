@@ -170,13 +170,13 @@ FixDriver {
     }
 
     /// The dt_check variant (datetime/log): the temp root itself is the package
-    /// (`{pkg}_check`, edition 2027), built with `-o`, and the lock pin is a single
+    /// (`{pkg}_check`), built with `-o`, and the lock pin is a single
     /// combined check (a missing lockfile reads as empty).
     fn build_dt(&mut self, work: str, pkg: str, program: str) {
         self.app = work.to_string()
         write_text(
             format("{}/carrot.toml", work).as_str(),
-            format("[package]\nname = \"{}_check\"\nversion = \"0.1.0\"\nedition = \"2027\"\n", pkg).as_str(),
+            format("[package]\nname = \"{}_check\"\nversion = \"0.1.0\"\n", pkg).as_str(),
         )
         write_text(format("{}/src/main.ct", work).as_str(), program)
         let out_bin = format("{}/{}_check", work, pkg)
@@ -420,7 +420,7 @@ fn check_collections(_args: &List<String>): i32 {
     let app = format("{}/app", work.path())
     write_text(
         format("{}/carrot.toml", app).as_str(),
-        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2027\"\n",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
     )
     let main_program: str = embed("programs/collections_main.txt")
     write_text(format("{}/src/main.ct", app).as_str(), main_program)

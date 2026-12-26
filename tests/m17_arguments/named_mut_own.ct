@@ -5,7 +5,7 @@
 //> 4
 //> 4
 
-// A named `mut` argument still needs its call-site marker, and a named `own` argument still moves its value
+// A named argument of a `&mut` parameter is still written with `&mut`, and one of a by-value parameter still moves its value
 // (spec/arguments.md, AG4; spec/memory-rules.md CV2-CV4).
 
 struct Counter { value: i32 }

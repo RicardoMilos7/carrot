@@ -99,7 +99,7 @@ fn a_fuzz_target_keeps_its_signature_and_body() {
 fn a_type_pattern_of_a_match_arm_keeps_its_colon() {
     // `name: T` and `_: T` are the type patterns of an `any` scrutinee (spec/existentials.md, AN15).
     let out = format(
-        "fn f(own s: any Shape) {\n    match s {\n        c : Circle => 1,\n        _:Square => 2,\n        other => 3,\n    }\n}\n",
+        "fn f(s: any Shape) {\n    match s {\n        c : Circle => 1,\n        _:Square => 2,\n        other => 3,\n    }\n}\n",
     );
     assert!(out.contains("c: Circle => 1,") && out.contains("_: Square => 2,"), "{out}");
 }

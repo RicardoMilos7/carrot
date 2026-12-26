@@ -15,7 +15,7 @@ task.scope(|s| {
 })
 
 let mut socket = net.UdpSocket.bind("127.0.0.1:0")?
-let (n, from) = socket.recv_from(mut bytes, 4096)?       // parks until a datagram arrives
+let (n, from) = socket.recv_from(&mut bytes, 4096)?       // parks until a datagram arrives
 
 let addrs = net.lookup_host("localhost", 8080)?          // parks while the system resolves the name
 
@@ -100,14 +100,14 @@ wakes the reactor; the reactor thread wakes the task.
 `std/src/reactor.ct` wraps this as one function:
 
 ```
-fn offload<T, F: FnMut(): T>(own f: F): T
+fn offload<T, F: FnMut(): T>(f: F): T
 ```
 
 It runs `f` on a helper thread and waits for it, parking the task or blocking the thread. `f` needs **no `Send`
 bound**, and the reason is the whole argument for its soundness: the call does not return until the helper is done, so
 
 * everything `f` borrows outlives the call, and
-* nothing else can reach those places during it, because the closure is passed to an exclusive (`own`) parameter and
+* nothing else can reach those places during it, because the closure is passed to a by-value parameter and
   the caller is parked.
 
 The closure is relabelled as an owned `FnOnce` with the same unsafe primitive scoped tasks use (`__closure_own`,
@@ -234,7 +234,7 @@ fn lookup_host(host: str, port: u16): Result<List<SocketAddr>, IoError>
   so the pause is a guard. The pause adds at most 10 ms to a real wake-up. The test `write waits for room` in `std/src/net.ct`
   covers a write with no timeout that waits on a peer which shuts its write side and reads later: it must finish, with
   every byte delivered.
-* Dropping a socket closes it; `close(own self)` does the same and reports a failure. `TcpListener`/`TcpStream`/
+* Dropping a socket closes it; `close(self)` does the same and reports a failure. `TcpListener`/`TcpStream`/
   `UdpSocket` are `Send` and `Sync` because every field is (SH4): a descriptor is an integer, and the socket's state
   lives in the kernel. A `TcpStream` cannot be `Copy`: closing is a destructor.
 * Errors are `IoError.Net { op, addr, kind, os_code }` (`spec/errors.md`, ERR10). The portable kinds gained
@@ -306,8 +306,8 @@ enum Interest { Readable, Writable, Both }
 struct Ready { readable: bool, writable: bool }
 fn wait_ready(fd: RawFd, interest: Interest, timeout: Option<Duration>): Result<Ready, IoError>
 fn set_nonblocking(fd: RawFd, on: bool): Result<(), IoError>
-TcpListener.as_raw_fd(self): RawFd    TcpStream.as_raw_fd(self): RawFd
-UdpSocket.as_raw_fd(self): RawFd      File.as_raw_fd(self): RawFd
+TcpListener.as_raw_fd(&self): RawFd    TcpStream.as_raw_fd(&self): RawFd
+UdpSocket.as_raw_fd(&self): RawFd      File.as_raw_fd(&self): RawFd
 ```
 
 ```

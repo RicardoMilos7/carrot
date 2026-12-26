@@ -25,8 +25,8 @@
 //!     let mut i: usize = 2                // the arm that ran; 2 (the number of arms) means none yet
 //!     while i == 2 {
 //!         let seen = sel.epoch()          // read before the cases are looked at, so no change is missed
-//!         if c0.__try_recv_slot(mut s0) { i = 0 }       // the first arm that can run, in source order
-//!         else if c1.__try_send_slot(mut s1) { i = 1 }  // (a guard: `g0 && c0.__try_recv_slot(mut s0)`)
+//!         if c0.__try_recv_slot(&mut s0) { i = 0 }       // the first arm that can run, in source order
+//!         else if c1.__try_send_slot(&mut s1) { i = 1 }  // (a guard: `g0 && c0.__try_recv_slot(&mut s0)`)
 //!         else { sel.wait(seen) }                       // with `default`: `i = <the default arm>` instead
 //!     }
 //!     match i {
@@ -213,11 +213,6 @@ fn arg(expr: Expr) -> Arg {
     Arg { name: None, mut_marker: false, synthetic: true, mut_span: None, expr }
 }
 
-fn mut_arg(expr: Expr) -> Arg {
-    let span = expr.span;
-    Arg { name: None, mut_marker: true, synthetic: true, mut_span: Some(span), expr }
-}
-
 /// `recv.method(args)`.
 fn method(recv: Expr, method: &str, args: Vec<Arg>, span: Span) -> Expr {
     let field = Expr { kind: ExprKind::Field(Box::new(recv), Ident { name: method.to_string(), span }), span };
@@ -327,7 +322,7 @@ fn lower(id: usize, arms: Vec<Arm>, span: Span) -> Expr {
         let c = name(&temp(&format!("c{i}")), a_span);
         let s = name(&temp(&format!("s{i}")), a_span);
         let attempt = if arms[i].kind == Kind::Send { "__try_send_slot" } else { "__try_recv_slot" };
-        let mut cond = method(c, attempt, vec![mut_arg(s)], a_span);
+        let mut cond = method(c, attempt, vec![arg(s)], a_span);
         if guarded[i] {
             let g = name(&temp(&format!("g{i}")), a_span);
             cond = Expr { kind: ExprKind::Binary(BinOp::And, Box::new(g), Box::new(cond)), span: a_span };
@@ -359,7 +354,7 @@ fn lower(id: usize, arms: Vec<Arm>, span: Span) -> Expr {
             let s = name(&temp(&format!("s{i}")), a_span);
             // A send arm binds the `Result<(), T>` that `send` returns; a receive arm binds the `Option<T>` of `recv`.
             let taken_by = if a.kind == Kind::Send { "__send_outcome" } else { "__take" };
-            let taken = method(c, taken_by, vec![mut_arg(s)], a_span);
+            let taken = method(c, taken_by, vec![arg(s)], a_span);
             let pattern = a.binding.unwrap_or(Pattern { kind: PatternKind::Wild, span: a_span });
             body_stmts.push(let_stmt(pattern, taken, a_span));
         }

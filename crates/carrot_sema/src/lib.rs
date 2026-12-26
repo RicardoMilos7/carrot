@@ -84,54 +84,10 @@ pub struct Module<'a> {
     pub ast: &'a ast::File,
 }
 
-/// A language edition (`docs/releasing.md`, "Editions and migrations"; `spec/fix.md`, FX10): the meaning of the
-/// language a package is written against. Each package names its own in `carrot.toml`; packages of different
-/// editions link together, and every rule an edition changes is checked with the edition of the package whose
-/// source is being checked.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Edition {
-    /// The first edition.
-    E2024,
-    /// Removes the forms edition 2024 deprecates (`spec/fix.md`, FX11).
-    E2026,
-    /// Reference parameters and owned-by-default parameters (`spec/reference-parameters.md`, BP12): `x: T` owns its
-    /// argument, `x: &T` and `x: &mut T` borrow it, receivers are `self`, `&self`, and `&mut self`, and `own`, the
-    /// `mut` parameter and receiver conventions, and the `mut` argument marker are errors. The default of a package
-    /// whose manifest names none, and of a one-file target (`spec/reference-parameters.md`, step 6; issue #1273).
-    #[default]
-    E2027,
-}
-
-impl Edition {
-    /// Every edition this compiler knows, oldest first.
-    pub const ALL: [Edition; 3] = [Edition::E2024, Edition::E2026, Edition::E2027];
-    /// The newest edition: what `carrot fix --migrate` moves a package to.
-    pub const LATEST: Edition = Edition::E2027;
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Edition::E2024 => "2024",
-            Edition::E2026 => "2026",
-            Edition::E2027 => "2027",
-        }
-    }
-
-    pub fn parse(text: &str) -> Option<Edition> {
-        Edition::ALL.into_iter().find(|e| e.as_str() == text)
-    }
-
-    /// The edition after this one, if there is one.
-    pub fn next(self) -> Option<Edition> {
-        Edition::ALL.into_iter().find(|e| *e > self)
-    }
-}
-
 /// One package of the compilation. The package being built is marked `is_root`; its dependencies are the rest.
 pub struct Package<'a> {
     pub name: String,
     pub is_root: bool,
-    /// The edition the package's source is written against.
-    pub edition: Edition,
     /// The packages this one may import from, by the name its `use` items write.
     pub deps: Vec<(String, usize)>,
     /// The module other packages reach as `use <package>` (an index into `modules`).
@@ -306,7 +262,6 @@ fn reached_only<'a>(packages: &[Package<'a>], entry_package: usize) -> (Vec<Pack
             Package {
                 name: p.name.clone(),
                 is_root: p.is_root,
-                edition: p.edition,
                 deps: p.deps.iter().map(|(name, dep)| (name.clone(), new_index[*dep])).collect(),
                 root_module: p.root_module,
                 official: p.official.clone(),
@@ -377,7 +332,6 @@ fn library_chain(packages: &[Package], sources: &SourceMap) -> library::Chain {
             is_root: p.is_root,
             library: p.library,
             content: p.content.as_deref(),
-            edition: p.edition,
             deps: &p.deps,
             root_module: p.root_module,
             modules: (p.modules.iter())
@@ -415,7 +369,6 @@ fn libraries_first<'a>(
             Package {
                 name: p.name.clone(),
                 is_root: p.is_root,
-                edition: p.edition,
                 deps: p.deps.iter().map(|(name, dep)| (name.clone(), new_index[*dep])).collect(),
                 root_module: p.root_module,
                 official: p.official.clone(),
@@ -681,27 +634,4 @@ fn library_only(mut sema: Sema, layer: usize, diags: &mut Diagnostics, cache: &m
     sema.declare_all(diags);
     let (functions, consts, closures) = sema.settle(diags, cache)?;
     Some(sema.finish(functions, consts, closures, diags))
-}
-
-#[cfg(test)]
-mod edition_tests {
-    use super::Edition;
-
-    #[test]
-    fn editions_are_ordered_and_2027_is_the_newest() {
-        assert_eq!(Edition::ALL, [Edition::E2024, Edition::E2026, Edition::E2027]);
-        assert_eq!(Edition::LATEST, Edition::E2027);
-        assert_eq!(Edition::default(), Edition::E2027);
-        assert!(Edition::E2026 < Edition::E2027);
-        assert_eq!(Edition::E2026.next(), Some(Edition::E2027));
-        assert_eq!(Edition::E2027.next(), None);
-    }
-
-    #[test]
-    fn an_edition_round_trips_through_its_name() {
-        for edition in Edition::ALL {
-            assert_eq!(Edition::parse(edition.as_str()), Some(edition));
-        }
-        assert_eq!(Edition::parse("2025"), None);
-    }
 }

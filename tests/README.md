@@ -109,9 +109,9 @@ tests/
                        `bad_snapshot_sql` rejects a raw query naming a column outside its migrated schema (E0222).
   target_typing/       target-typed initializers `.name`, `.name(args)`, and `.{ ... }`, whose type is the expected type
                        of their position (spec/target-typing.md): run and compile-fail programs
-  edition2027/         edition 2027's reference parameters (spec/reference-parameters.md, BP1-BP14): `x: T` owns, `&T` and
-                       `&mut T` borrow, the `&self`/`&mut self` receivers, call sites written as the parameter takes them,
-                       the `own`/`mut` errors, the 2026 deprecations, and the 2026/2027 call bridge between path dependencies
+  reference_parameters/  reference parameters (spec/reference-parameters.md, BP1-BP14): `x: T` owns, `&T` and `&mut T`
+                       borrow, the `&self`/`&mut self` receivers, call sites written as the parameter takes them, the
+                       `own`/`mut` marker errors, `own` as an ordinary name, and a manifest that names edition 2027
 ```
 
 Stage 3 also has black-box checks for driver commands and tools under `tests/`.
@@ -252,7 +252,7 @@ package holds new tests while the folder's programs have not moved yet.
 | `m23_allocators` | `m23_allocators/unit` | all |
 | `array_patterns` | `array_patterns/unit` | all |
 | `compound_assign` | `compound_assign/unit` | all |
-| `edition2027` | `edition2027/unit` | new tests |
+| `reference_parameters` | `reference_parameters/unit` | new tests |
 | `int128` | `int128/unit` | all |
 | `rest_patterns` | `rest_patterns/unit` | all |
 | `s2_io` | `s2_io/unit` | all |
@@ -398,6 +398,8 @@ a missing registry cache makes that verification a note, unless `CARROT_DEPS_REQ
 every CI job sets, after `cargo build`). The policy and the review are
 [`docs/dependencies.md`](../docs/dependencies.md).
 
+E0114 and E0115 (the errors of the `mut` argument marker) and E0301 (the edition deprecations) were retired with editions
+(issue #2114); their numbers are never reused.
 E0121 was retired: RT3 now infers the full set of possible parameters even for a single returned view.
 
 ## Error codes
@@ -412,9 +414,9 @@ unassigned, stale, or owned by a milestone that has shipped.
 
 | Code | Meaning |
 | --- | --- |
-| E0001 | Syntax error (lexing or parsing); at edition 2027, a `mut` parameter, a `mut self` receiver, or a `mut` argument marker (`spec/reference-parameters.md`, BP1, BP3, BP4), and before it a `&self` or `&mut self` receiver |
-| E0002 | Unknown name (variable, function, type, module, or imported item); a `break` or `continue` label that no enclosing loop has (`spec/grammar.md`, rule 8.9); at edition 2027, `own` (BP1) |
-| E0003 | Type mismatch; at edition 2027, an argument not written as its parameter takes it: a plain place for `&T` or `&mut T`, a borrow of the other kind, or a `&x` for a `T` (BP3) |
+| E0001 | Syntax error (lexing or parsing); a `mut` or `own` marker on a parameter or a receiver, or a `mut` argument marker (`spec/reference-parameters.md`, BP3, BP12) |
+| E0002 | Unknown name (variable, function, type, module, or imported item); a `break` or `continue` label that no enclosing loop has (`spec/grammar.md`, rule 8.9) |
+| E0003 | Type mismatch; an argument not written as its parameter takes it: a plain place for `&T` or `&mut T`, a borrow of the other kind, or a `&x` for a `T` (BP3) |
 | E0004 | Wrong number of arguments |
 | E0005 | Assignment to an immutable binding, or mutation through a read-only parameter |
 | E0006 | Non-exhaustive `match` (reported at the `match` line) |
@@ -432,11 +434,9 @@ unassigned, stale, or owned by a milestone that has shipped.
 | E0101 | Move out of borrowed content (for example returning a read-only parameter by value) |
 | E0103 | Partial move out of a type that implements `Drop` |
 | E0104 | Value moved in a previous loop iteration |
-| E0110 | Exclusivity violation in a call (a `mut` argument also reachable through another argument) |
+| E0110 | Exclusivity violation in a call (a `&mut` argument also reachable through another argument) |
 | E0111 | Conflicting borrow (write, `&mut`, or move while a reference is still used later; a place a scoped task borrows stays borrowed until its scope body ends, and a mutable borrow in a task started in a loop conflicts with itself) |
-| E0113 | Mutable use of an immutable place: a `mut` argument or `&mut` taken from an immutable binding |
-| E0114 | Missing `mut` marker at the call site for a `mut` parameter |
-| E0115 | `mut` marker on an argument whose parameter is not `mut` |
+| E0113 | Mutable use of an immutable place: a `&mut` taken from an immutable binding |
 | E0120 | Reference or view stored where no local owner can carry its lifetime (e.g. C layout or a channel) |
 | E0122 | Returned reference or view points to a local |
 | E0123 | A view stored in a binding, projected holder, or mutable out parameter would outlive its source (RT5; `m06_conventions/holder_{field_scope,call_scope,caller_escape}`) |
@@ -473,7 +473,7 @@ unassigned, stale, or owned by a milestone that has shipped.
 | E0210 | Invalid `error` declaration: a `from` variant that is not a tuple variant with exactly one field, `from` on a generic error enum, or a message placeholder that does not name a payload field |
 | E0211 | Two conversions into one type take the same source type: two variants of one error enum, or two `From` or two `TryFrom` blocks |
 | E0212 | An error conversion is missing: `?` between two error types with no `From` block, an implicit conversion into `AnyError` from a type that does not implement `Error`, or `.context` on a `Result` whose error type is not an error type |
-| E0213 | Invalid default argument: a default before a required parameter, on a `mut` parameter, in an interface signature or an `extern` declaration, or depending on a type parameter |
+| E0213 | Invalid default argument: a default before a required parameter, on a `&mut` parameter, in an interface signature or an `extern` declaration, or depending on a type parameter |
 | E0214 | Invalid named argument: a name no parameter has, a parameter named more than once, a positional argument after a named one, or a name on a callee that takes none |
 | E0215 | Warning: an extension method is shadowed by a method of its receiver type; calls use the method |
 | E0216 | Invalid extension method declaration: no `self` first parameter, or a receiver path with type arguments on a segment other than the type, or a `where` clause naming something that is not one of its type parameters |
@@ -510,7 +510,6 @@ unassigned, stale, or owned by a milestone that has shipped.
 | E0290 | An invalid `blocking` marker: on a declaration that is not a `c` function, on a variadic declaration, or two declarations of one C symbol that disagree about it |
 | E0291 | An invalid serialization derive annotation: an unknown `rename_all` / `rename_all_fields` case convention, duplicate serialized or deserialized field/variant names after renaming or aliasing, `#[transparent]` on a struct without exactly one non-skipped field, conflicting enum representation annotations (`#[tag]` with `#[untagged]`, `#[content]` without `#[tag]`), `#[other]` on a non-unit variant or repeated, or an empty function/type path |
 | E0300 | A `#!` shebang line anywhere but the first line of a file |
-| E0301 | Warning: a form the package's edition deprecates and the next edition removes; the fix writes the replacement (`spec/fix.md`, FX11). In the edition that removes the form, a use is E0002 with the same fix |
 | E0302 | A `static` or `static mut` declaration in a function body; a static is a module item (`spec/globals.md`, GL1) |
 | E0303 | A `static` whose type is not plain data: it owns memory, or has a destructor, so it would have to be dropped (`spec/globals.md`, GL2) |
 | E0304 | A borrow of a `static mut`, shared, mutable, or a method's `self`: no reference may alias it (`spec/globals.md`, GL4) |
@@ -541,7 +540,6 @@ here names an unknown code, a code that already has a test, or no reason.
 | E0215 | A warning, so compilation continues. `m18_extension/shadowed_method.ct`, `shadowed_builtin_method.ct`, and `shadowed_interface_method.ct` assert it with `//@ stderr: warning[E0215]`. |
 | E0263 | Reported by `carrot bindgen --export`, which checks a package after the compiler is done; the conformance runner only builds and runs programs. `carrot_test_driver check_bindgen` runs the fixture in `tests/bindgen/export_invalid` and checks every report. |
 | E0265 | Reported by `carrot build` and `carrot check` from the package's manifest, before any source is checked for a library (spec/library.md, LB1 and LB4). The conformance runner builds programs, not library packages. `carrot_test_driver check_library` runs the fixtures in `tests/library/with_main` and the invalid manifests and checks every report. |
-| E0301 | A warning, so compilation continues. `m24_stdlib/unimplemented_deprecated` asserts it with `//@ stderr: warning[E0301]`, and `carrot_test_driver check_fix` migrates a package that uses the deprecated form. At edition 2026 it is also the deprecation of the parameter and receiver conventions and of the call sites edition 2027 changes (`edition2027/deprecated_2026`, `edition2027/deprecated_2026_receivers`, `tests/fix/migrate_2027`). |
 | E0316 | A foreign dependency diagnostic points into `carrot.toml`, not a standalone Carrot source file. `tests/check_foreign_dependency_flow.py` checks the manifest and target refusal; the multi-file E0316 example is verified by `check_error_docs`. |
 
 ### Codes with suggestions
@@ -552,18 +550,15 @@ checks both. A machine-applicable suggestion is one `carrot fix` applies on its 
 
 | Code | Suggestion | Applicability | Tests |
 | --- | --- | --- | --- |
-| E0001 | At edition 2027, a `mut` argument marker becomes `&mut` (or is deleted where the parameter takes a value), and a `mut` parameter or `mut self` becomes `&mut T` or `&mut self` | machine-applicable | `edition2027/call_site_errors`, `edition2027/convention_errors` |
-| E0002 | The one name in scope a misspelled name is close to; the one `use` that imports an unknown name from another module of the package; and for a function an edition removed, its replacement | machine-applicable | `m03_typecheck/suggest_misspelled_name.ct`, `suggest_misspelled_function.ct`, `m08_modules/suggest_missing_import`, `m24_stdlib/edition_2026_removes_unimplemented` |
-| E0002 | At edition 2027, deleting `own` | machine-applicable | `edition2027/convention_errors` |
+| E0001 | A `mut` argument marker becomes `&mut` (or is deleted where the parameter takes a value), and a `mut` parameter or `mut self` becomes `&mut T` or `&mut self` | machine-applicable | `reference_parameters/call_site_errors`, `reference_parameters/convention_errors` |
+| E0002 | The one name in scope a misspelled name is close to; the one `use` that imports an unknown name from another module of the package | machine-applicable | `m03_typecheck/suggest_misspelled_name.ct`, `suggest_misspelled_function.ct`, `m08_modules/suggest_missing_import` |
+| E0001 | Deleting an `own` before a parameter's name or `self` | machine-applicable | `reference_parameters/own_marker.ct` |
 | E0003 | Removing the parentheses from a call of a constant that takes no arguments (`target.os()` to `target.os`, issue #398) | machine-applicable | `m20_const/suggest_target_fact_call.ct` |
-| E0003 | At edition 2027, the `&` or `&mut` an argument is missing, the borrow of the right kind in place of the wrong one, or removing the `&` from an argument for a parameter that takes a value (BP3) | machine-applicable | `edition2027/call_site_errors` |
-| E0003 | Dereference a cloned shared reference before cloning when the exact owned referent type is expected and implements `Clone` | maybe-incorrect | `edition2027/ref_clone_mismatch` |
+| E0003 | The `&` or `&mut` an argument is missing, the borrow of the right kind in place of the wrong one, or removing the `&` from an argument for a parameter that takes a value (BP3) | machine-applicable | `reference_parameters/call_site_errors` |
+| E0003 | Dereference a cloned shared reference before cloning when the exact owned referent type is expected and implements `Clone` | maybe-incorrect | `reference_parameters/ref_clone_mismatch` |
 | E0005 | `mut` on the binding an assignment writes | machine-applicable | `m06_conventions/suggest_mut_on_assigned_binding.ct` |
 | E0100 | `.clone()` at the move, when the moved value's type is `Clone` | maybe-incorrect | `m05_ownership/suggest_clone_before_move.ct` |
-| E0113 | `mut` on the binding a `mut` argument or `&mut` borrows | machine-applicable | `m06_conventions/suggest_mut_on_borrowed_binding`, `edition2027/exclusive_args` |
-| E0114 | the missing `mut` marker at the call | machine-applicable | `m06_conventions/suggest_mut_marker` |
-| E0115 | removing a `mut` marker the parameter does not take | machine-applicable | `m06_conventions/suggest_remove_mut_marker` |
-| E0301 | the replacement of a deprecated form | machine-applicable | `m24_stdlib/unimplemented_deprecated`, `edition2027/deprecated_2026` |
+| E0113 | `mut` on the binding a `&mut` borrows | machine-applicable | `m06_conventions/suggest_mut_on_borrowed_binding.ct`, `reference_parameters/exclusive_args` |
 | E0305 | `Option.` or `Result.` before a bare `Some`, `None`, `Ok`, or `Err` | machine-applicable | `target_typing/bare_prelude_names.ct` |
 | E0306 | `?` after a discarded test-mode assertion (or `Result<(), AssertError>` call) | machine-applicable | `m10_test_runner/assert_discarded_result.ct` |
 
@@ -573,14 +568,10 @@ These were the 16 open assumptions of the original suite. Issue #21 settled them
 language decision recorded in `spec/`, and the tests below (and the decision tests in the next section) are its
 executable form. The design document leaves them open; where a rule says "deviation", stage 0 deliberately differs.
 
-1. **Call sites.** At edition 2027, the default (decision 41), a call writes what the parameter takes: `f(x)` for
-   `x: T`, which moves (or copies) the value, `f(&x)` for `x: &T`, and `f(&mut x)` for `x: &mut T`; any other form
-   is E0003 with the borrow that fits (`spec/reference-parameters.md`, BP3). A receiver takes no marker. Before 2027
-   (a package that names `edition = "2024"` or `"2026"`), a named `mut` parameter is passed with a `mut` marker
-   (`push(mut list, 1)`); a missing marker is E0114 and a marker on a non-`mut` (including `own`) parameter is E0115.
-   An `own` parameter is passed plainly and moves the value. A read-only parameter is passed plainly and borrows. A
-   `mut self` receiver takes no marker (a marker there is a syntax error, E0001). `spec/grammar.md` 8.4,
-   `spec/memory-rules.md` CV2-CV4.
+1. **Call sites.** A call writes what the parameter takes (decision 41): `f(x)` for `x: T`, which moves (or copies) the
+   value, `f(&x)` for `x: &T`, and `f(&mut x)` for `x: &mut T`; any other form is E0003 with the borrow that fits
+   (`spec/reference-parameters.md`, BP3). A receiver takes no marker. `spec/grammar.md` 8.4, `spec/memory-rules.md`
+   CV1-CV4.
 2. **One implicit coercion.** A `String` passed where `str` is expected is borrowed as a `str` and stays usable.
    This is the only implicit conversion, and it applies at every position that has a `str` type (call arguments,
    `Option.Some`/`Result.Ok`/`Result.Err` payloads, `assert_eq`, `mem.replace`, a `let` annotation, assignment, `return` and a function's
@@ -615,7 +606,7 @@ executable form. The design document leaves them open; where a rule says "deviat
    status; no drops run. `spec/memory-rules.md` DR10.
 10. **File I/O is binary-safe** on Windows (no newline translation) and treats text as UTF-8 bytes without
     normalization. `spec/stdlib.md`.
-11. **`Drop`** is `Type: Drop { fn drop(mut self) { ... } }` and nothing else: `mut self` and a unit return are
+11. **`Drop`** is `Type: Drop { fn drop(&mut self) { ... } }` and nothing else: `&mut self` and a unit return are
     required (E0003), and `Drop` cannot be derived (E0234) or combined with `Copy` (E0130).
     `spec/grammar.md`, `spec/memory-rules.md` DR8.
 12. **Integer literals** have no suffixes (E0001 if one is written). Their type comes from context, else the other
@@ -634,7 +625,7 @@ executable form. The design document leaves them open; where a rule says "deviat
     the interface (issue #918; the former `PartialEq`/`PartialOrd` are gone): `Ord` implies `Eq` in the derive and in the
     bound, and an `Eq`/`Ord` block on a type that derives the same one is E0007.
 16. **Exclusivity works on places.** A place is a local or parameter followed by struct fields (`p.a`, `o.inner.b`).
-    Different places do not overlap, so `swap_vals(mut p.a, mut p.b)` is allowed. A place never continues through
+    Different places do not overlap, so `swap_vals(&mut p.a, &mut p.b)` is allowed. A place never continues through
     indexing, a `Heap` dereference, a reference dereference, or a method call, so `xs[0].a` and `xs[1].a` are one
     place and are rejected (E0110), as is a whole value together with one of its fields.
     `spec/memory-rules.md` EX1-EX3.
@@ -657,7 +648,7 @@ These extend the list above; they are settled in `spec/` and witnessed by the st
     `|args| local.name(args)` (CL11, method values).
     `spec/grammar.md` section 4, `spec/memory-rules.md` CL1-CL11, `tests/m12_closures/`.
 
-18. **Iteration.** `std` declares `interface Iterator<T> { fn next(mut self): Option<T> }` and the marker
+18. **Iteration.** `std` declares `interface Iterator<T> { fn next(&mut self): Option<T> }` and the marker
     `interface Iterable<T> { }`. The compiler knows the protocol for arrays, slices, `List`, `Map`, and
     ranges: `iter()` borrows and yields `T` when it is `Copy` and `&T` otherwise (a map yields `(&K, &V)`), while
     `into_iter()` consumes and yields owned items (a map yields `(K, V)`). `for` over a user type uses `iter()` when
@@ -683,8 +674,8 @@ These extend the list above; they are settled in `spec/` and witnessed by the st
     implicitly wherever an expected type is known (an annotation, an argument, a return, a field, an element, a
     `Option.Some`/`Result.Ok`/`Result.Err` payload, a match arm). `any I` satisfies `I` and every interface `I requires` and converts to `any J` for each such `J`, is never
     `Copy`, `Clone`, `Eq`, `Ord`, `Hash`, or `Default`, and calls `I`'s methods through the vtable (so `any Display`
-    prints through it). It is allowed only for an object-safe `I`: no generic method, no method without a `self`
-    receiver, no `own self`, no `Self` outside the receiver, no view return, and object-safe `requires` interfaces
+    prints through it). It is allowed only for an object-safe `I`: no generic method, no method without a
+    receiver, no by-value `self`, no `Self` outside the receiver, no view return, and object-safe `requires` interfaces
     (E0202). `impl Interface` is accepted in a parameter list and as a return type (E0201 anywhere else; the compiler reports a
     return type as E0201 until #926) and is sugar for one hidden generic parameter with the interface as its bound. `x.is<T>(): bool` and `x.downcast<T>(): Option<T>` are
     compiler-known on `any I`, written with member type arguments; the downcast consumes the box. The boxed type
@@ -709,7 +700,7 @@ These extend the list above; they are settled in `spec/` and witnessed by the st
     default is a compile-time constant expression checked and evaluated once at the declaration with the same rules
     as `const` (parameters, `self`, and locals are not in scope; any pure expression of a materializable type is
     accepted, E0221 if not materializable, E0222/E0224/E0225 on compile-time panic/impurity/budget), it cannot
-    depend on a type parameter, and only trailing parameters may have one; a `mut` parameter, an interface method
+    depend on a type parameter, and only trailing parameters may have one; a `&mut` parameter, an interface method
     signature, and an `extern` declaration cannot declare one (E0213). A call may write `name: value` for any
     function, method, interface method, associated function, or generic function/method; positional arguments fill
     the leading parameters and may not follow a named one, an unknown or repeated name is E0214, and a missing
@@ -718,9 +709,9 @@ These extend the list above; they are settled in `spec/` and witnessed by the st
     any method receiver; omitted defaults are compile-time constants with no side effects.
     `spec/arguments.md` AG1-AG7, `tests/m17_arguments/`.
 
-23. **Extension methods.** `fn Type.name(self, ...)` at module scope declares a method on any type name in scope,
-    local, imported, or built-in; the receiver's type arguments declare its type parameters (`fn List<T>.sum(self)`),
-    and a `<...>` after the method name adds method-level ones. `self` must be first, and `mut self`/`own self`
+23. **Extension methods.** `fn Type.name(&self, ...)` at module scope declares a method on any type name in scope,
+    local, imported, or built-in; the receiver's type arguments declare its type parameters (`fn List<T>.sum(&self)`),
+    and a `<...>` after the method name adds method-level ones. `self` must be first, and `&self`, `&mut self`, and `self`
     follow the method conventions. An extension is visible in its declaring module and in modules that import it by
     name (`use text.shout`, `use text.{shout}`), and `use text` brings every extension the module declares or
     re-exports (only a package's root module re-exports, with a `use` that is not `priv use`); `use text.shout as
@@ -740,7 +731,7 @@ These extend the list above; they are settled in `spec/` and witnessed by the st
     first (a derive is the type's own `Eq`/`Ord` implementation, so a block of the same interface next to it is E0007, issue #918); a
     user struct or enum then uses its interface implementation, and a type parameter its bounds. Comparisons
     use the `Eq`/`Ord` interfaces, which the derives implement. `Index<T>`/`IndexMut<T>` name the element type, take a `usize`, and return `&T`/`&mut T`, so
-    `x[i]` is a place; a write (assignment, `&mut x[i]`, `mut x[i]`, or an index inside a written place) selects
+    `x[i]` is a place; a write (assignment, `&mut x[i]`, or an index inside a written place) selects
     `index_mut` and needs a mutable receiver. A literal never adopts a user type, so `v + 1` is E0003. A missing
     operator or index implementation is E0141, `index_mut` through an immutable place is E0113, and moving a
     non-`Copy` element out is E0101. The shifts are not overloadable, and `&&`, `||`, and `=` remain non-overloadable.
@@ -827,7 +818,7 @@ These extend the list above; they are settled in `spec/` and witnessed by the st
     object-like `#define`s. `spec/build-scripts.md` BS1-BS8, `tests/m22_build/`.
 
 30. **Allocators, arenas, and `Shared`.** The allocator is an ordinary value and an ordinary generic parameter:
-    `std.alloc.Allocator` has `allocate`, `reallocate`, and `deallocate` (all `mut self`), and
+    `std.alloc.Allocator` has `allocate`, `reallocate`, and `deallocate` (all `&mut self`), and
     `List<T, A = Global>`, `Map<K, V, A = Global>`, and `Heap<T, A = Global>` take it as their last type
     argument. `Global` is zero-sized and stored nowhere, so the stage 0 spellings and layouts are unchanged;
     any other allocator (`Arena`) is stored in the container as a field the container owns. A container with a
@@ -929,15 +920,14 @@ These extend the list above; they are settled in `spec/` and witnessed by the st
     any other type keeps the same-type rule (E0003), and no other position converts: IC1 stays the only implicit
     conversion. Operator impls for references (Rust's `Add<&i32> for i32`) and keeping `*` everywhere were the options
     not chosen. `spec/operators.md` OP15, `m19_operators/ref_operands_read_through`, `ref_operands_not_scalar`.
-41. **Reference parameters replace the conventions (implemented; edition 2027 is the default).** At edition 2027 a parameter `x: T`
-    owns its argument (today's `own`), `x: &T` and `x: &mut T` borrow, receivers are `self` (moves), `&self`, and
-    `&mut self`, call sites write `f(x)`, `f(&x)`, and `f(&mut x)`, and `own`, the `mut` convention, and the `mut`
-    argument marker are removed (issue #1250). References stay out of struct and enum fields, `str` and `[T]` stay the
-    borrowed views (IC1 unchanged), and the checker stays local. The change reaches code through edition 2027 with
-    `carrot fix --migrate` and a cross-edition call bridge. Edition 2027 is the default for a one-file target and a
-    manifest without an `edition` line (#1273), so the suite is written in it; the tests that pin the older rules
-    (decision 1 before 2027, the bridge, the deprecations) are packages that name their edition.
-    `spec/reference-parameters.md` BP1-BP14 and its plan.
+41. **Reference parameters replace the conventions (issue #1250).** A parameter `x: T` owns its argument, `x: &T` and
+    `x: &mut T` borrow, receivers are `self` (moves), `&self`, and `&mut self`, and call sites write `f(x)`, `f(&x)`, and
+    `f(&mut x)`. The `own` and `mut` conventions and the `mut` argument marker are gone, and `own` is an ordinary name.
+    `str` and `[T]` stay the borrowed views (IC1 unchanged), and the checker stays local. `spec/reference-parameters.md`
+    BP1-BP14.
+42. **One language, no editions (issue #2114).** The rules are those of the former edition 2027. A manifest needs no
+    `edition`; `"2027"` is accepted and does nothing, and any other value is an error. A breaking change comes with a
+    compiler release and is listed in its notes. `spec/fix.md` FX11, `docs/releasing.md`.
 
 ## Review of the expected outputs
 
@@ -962,7 +952,7 @@ m04_ m05_ m06_ m07_ m08_ m09_ m10_ m11_` prints them; fixtures outside those fol
 | `m03_typecheck` | 10 | inference from context, `as`, E0002/E0003/E0004/E0005/E0008 |
 | `m04_data` | 9 | structs, methods, tuples, aliases, enums, patterns, E0006 exhaustiveness |
 | `m05_ownership` | 18 | moves, reassignment, partial and conditional moves, drop order and flags, `Heap` |
-| `m06_conventions` | 43 | `mut`/`own`, exclusivity, borrows, views, return origins, E0120/E0122 |
+| `m06_conventions` | 43 | parameter forms, exclusivity, borrows, views, return origins, E0120/E0122 |
 | `m07_generics` | 12 | monomorphization, bounds, interfaces, defaults, `requires`, derives, E0140/E0141/E0142 |
 | `m08_modules` | 6 | files and folders as modules, `use`, `priv` in and across packages, `c`, E0150/E0161 |
 | `m09_stdlib` | 15 | `Option`/`Result`/`?`, `String`, `List`, `Map`, file I/O, process and environment |
@@ -977,7 +967,7 @@ rule; the existing tests listed in that section remain the main coverage, and th
 
 | Decision | Tests added |
 | --- | --- |
-| 1. Call-site markers (#22) | `m06_conventions/unit/src/call_site_markers`, `receiver_mut_marker`, `own_mut_marker` |
+| 1. Call-site markers (#22) | `m06_conventions/unit/src/call_site_markers`, `receiver_mut_marker` |
 | 2. One implicit conversion (#23) | `m06_conventions/unit/src/string_str_conversion`, `m06_conventions/unit/src/let_string_to_str`, `mut_ref_to_shared_ref`, `ref_string_to_str`, `string_to_slice` |
 | 3. Views are copyable (#24) | `m06_conventions/unit/src/views_are_copy`, `mut_ref_move_then_use` |
 | 4. Static literals (#25) | `m06_conventions/unit/src/static_literals`, `const_is_not_a_place` |
@@ -997,7 +987,7 @@ rule; the existing tests listed in that section remain the main coverage, and th
 | 15. Derive outputs (#39) | `m07_generics/unit/src/derive_values` |
 | 16. Exclusivity places (#40) | the existing `m06_conventions/exclusivity_*` and `m06_conventions/unit/src/disjoint_field_borrows` |
 
-Settling them also fixed four implementation gaps: `Drop` now rejects a read-only or `own` receiver (E0003),
+Settling them also fixed four implementation gaps: `Drop` now rejects a `&self` or `self` receiver (E0003),
 `CPtr.null` rejects arguments (E0004), `<`/`<=`/`>`/`>=` work on `str` and `String` (they previously crashed in
 code generation; `std/src/text`), and an invalid `c` type or convention has its own code, E0162
 (`m08_modules/extern_signature`).
@@ -1012,10 +1002,9 @@ illustrative fragment, the `Drop` declaration with `...`, is marked as such in d
 
 ### Language and memory
 
-- **Read-only parameters are borrowed; returning one by value needs `own`.** The design's
-  `fn max<T: Ord>(a: T, b: T): T` sketches a signature, but a read-only parameter is a borrow in stage 0, so the test
-  writes `fn max_of<T: Ord>(own a: T, own b: T): T` (`m07_generics/unit/src/generic_functions.ct`). Returning a read-only
-  parameter is E0101 (`m06_conventions/move_out_of_readonly_param.ct`; CV1, RT2).
+- **A `&T` parameter is borrowed; returning one by value needs `x: T`.** The test writes
+  `fn max_of<T: Ord>(a: T, b: T): T` (`m07_generics/unit/src/generic_functions.ct`). Returning a borrowed parameter's
+  value is E0101 (`m06_conventions/move_out_of_readonly_param.ct`; CV1, RT2).
 - **One implicit conversion (deviation).** A `String` passed where `str` is expected is borrowed as a `str`; no other
   conversion is implicit, and it applies at every position that has a `str` type. The design says "no implicit conversions".
   Decision 2; [memory rules](../spec/memory-rules.md) IC1; `m06_conventions/unit/src/str_views.ct`,
@@ -1032,14 +1021,14 @@ illustrative fragment, the `Drop` declaration with `...`, is marked as such in d
   `m06_conventions/unit/src/match_borrowed_binding.ct`, `m05_ownership/match_borrowed_binding_readonly.ct`,
   `m05_ownership/unit/src/heap_tree_eval.ct`, `m05_ownership/unit/src/heap_move_whole_then_field.ct`, `m05_ownership/unit/src/move_heap_field.ct`; MV6, MV8.
 - **`for` borrows its collection for the whole loop.** The design's `for` runs through a borrowing iterator, and
-  stage 0 makes the borrow last until the loop ends, so a `mut` call on the same collection in the body is E0111.
+  stage 0 makes the borrow last until the loop ends, so a `&mut` call on the same collection in the body is E0111.
   Decision 6; `m09_stdlib/for_borrows_list.ct`, `m06_conventions/unit/src/for_borrow_forms.ct`. Appending while iterating
   returns with the stage 1 iteration protocol.
 - **Owned parameters drop after locals, in reverse declaration order.** The design fixes the order of locals and
   fields but not parameters. DR3; `m05_ownership/unit/src/drop_params_and_let_underscore.ct`.
 - **Derived `Ord` orders enum variants by declaration.** The design's `Ord` rule covers field order; it does not
   define variant order. `m07_generics/unit/src/derives.ct` pins `Low < Mid < High`.
-- **`Drop` is spelled as an interface block.** `Type: Drop { fn drop(mut self) { ... } }`. `mut self` and a unit
+- **`Drop` is spelled as an interface block.** `Type: Drop { fn drop(&mut self) { ... } }`. `&mut self` and a unit
   return are required (E0003), and `Drop` cannot be derived. Decision 11; every `m05_ownership` drop test,
   `drop_signature.ct`, `drop_derive.ct`.
 - **Derive method forms.** `Hash` provides `hash(self): u64` with the exact FNV-1a values in

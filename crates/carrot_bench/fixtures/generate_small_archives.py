@@ -18,7 +18,7 @@ def write(path, text):
 
 
 def manifest(name):
-    return f'[package]\nname = "{name}"\nversion = "0.1.0"\nedition = "2027"\n'
+    return f'[package]\nname = "{name}"\nversion = "0.1.0"\n'
 
 
 def salt(package, function, step):

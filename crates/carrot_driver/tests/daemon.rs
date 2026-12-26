@@ -223,8 +223,7 @@ fn ordinary_package_checks_preserve_cli_semantics() {
     let pkg = temp.0.join("app");
     let source = pkg.join("src/main.ct");
     std::fs::create_dir_all(source.parent().unwrap()).unwrap();
-    std::fs::write(pkg.join("carrot.toml"), "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2027\"\n")
-        .unwrap();
+    std::fs::write(pkg.join("carrot.toml"), "[package]\nname = \"sample\"\nversion = \"0.1.0\"\n").unwrap();
     std::fs::write(&source, "fn main() {}\ntest \"in tests only\" { let n: i32 = \"oops\" }\n").unwrap();
     // A package with nothing to pin gets no lockfile, but one that is there is kept current (PKG6).
     let lock = pkg.join("carrot.lock");
@@ -317,8 +316,7 @@ fn stdio_package_profile_and_test_mode_match_the_standalone_frontend() {
     let pkg = temp.0.join("app");
     let source = pkg.join("src/main.ct");
     std::fs::create_dir_all(source.parent().unwrap()).unwrap();
-    std::fs::write(pkg.join("carrot.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2027\"\n")
-        .unwrap();
+    std::fs::write(pkg.join("carrot.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\n").unwrap();
     let write = |text| std::fs::write(&source, text).unwrap();
     write("fn value(): i32 { 4 }\nfn main() { println(\"{value()}\") }\ntest \"works\" { assert(value() == 4) }\n");
     let mut child =
@@ -546,8 +544,7 @@ fn stdio_verdicts_check_config_batch_order_and_revocation() {
     let pkg = temp.0.join("application");
     let target = temp.0.join("separate target");
     std::fs::create_dir(&pkg).unwrap();
-    std::fs::write(pkg.join("carrot.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2027\"\n")
-        .unwrap();
+    std::fs::write(pkg.join("carrot.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\n").unwrap();
     let mut child = cmd(&temp.0)
         .env("CARROT_TARGET_DIR", &target)
         .args(["daemon", "serve", "--stdio"])

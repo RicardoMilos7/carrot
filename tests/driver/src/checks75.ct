@@ -181,7 +181,7 @@ fn turnip_fixtures(run: &TurnipRun, checker: &mut Checker) {
     let markers = format("{}/invalid_hook_markers", work_path)
     write_text(
         format("{}/carrot.toml", markers).as_str(),
-        "[package]\nname = \"hook_markers\"\nversion = \"0.1.0\"\nedition = \"2027\"\n",
+        "[package]\nname = \"hook_markers\"\nversion = \"0.1.0\"\n",
     )
     write_text(
         format("{}/src/main.ct", markers).as_str(),

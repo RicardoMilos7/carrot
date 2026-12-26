@@ -54,7 +54,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             )?;
         let thunk_ptr = thunk.as_global_value().as_pointer_value();
         // The shim takes its two pointers the way its signature says: by value, or, for a parameter passed by address
-        // (an edition 2027 by-value `Copy` parameter is read-only internally, `spec/reference-parameters.md` BP14),
+        // (a by-value `Copy` parameter is read-only internally, `spec/reference-parameters.md` BP14),
         // through a slot that holds the pointer.
         let mut shim_args: Vec<BasicMetadataValueEnum<'ctx>> = Vec::new();
         for (i, value) in [thunk_ptr, env].into_iter().enumerate() {

@@ -156,7 +156,6 @@ struct LayoutPackage {
     root_module: Option<usize>,
     /// The official packages the package does not declare, for the help on an unresolved `use` (PKG18).
     official: Vec<String>,
-    edition: carrot_sema::Edition,
     /// Whether the package is checked once and stored as a library (`spec/ctlib.md`, CL13).
     library: Library,
     /// The native libraries its manifest links on this target.
@@ -187,7 +186,6 @@ impl Layout {
                 is_root: index == self.entry_package,
                 library: package.library,
                 content: package.content.as_deref(),
-                edition: package.edition,
                 deps: &package.deps,
                 root_module: package.root_module,
                 modules: (package.modules.iter())
@@ -332,7 +330,6 @@ impl Db {
                     .filter(|name| !package.deps.iter().any(|(dep, _)| dep == *name))
                     .cloned()
                     .collect(),
-                edition: package.edition,
                 library: if overridden { Library::No } else { library_kind(package) },
                 link_libs: package.link_libs.clone(),
                 content: None,
@@ -391,14 +388,12 @@ impl Db {
         // The layout with the packages added, before any of their files: its chain must be the bundle's.
         let mut planned = self.layout.clone();
         for layer in &missing {
-            let Some(edition) = carrot_sema::Edition::parse(&layer.edition) else { return };
             planned.packages.push(LayoutPackage {
                 name: layer.name.clone(),
                 dir: None,
                 deps: Vec::new(),
                 root_module: layer.root_module,
                 official: Vec::new(),
-                edition,
                 library: Library::Bundled,
                 link_libs: layer.link_libs.clone(),
                 content: Some(layer.content.clone()),
@@ -578,18 +573,6 @@ impl Db {
             }
         }
         out
-    }
-
-    /// The edition of the package that holds the file at `path` (`spec/fix.md`, FX11): how a tool writes code into
-    /// it, such as the parameters and the call of an extracted function (`spec/reference-parameters.md`, BP12). A
-    /// path no package holds is at the default edition.
-    pub fn edition_of(&self, path: &str) -> carrot_sema::Edition {
-        self.layout
-            .packages
-            .iter()
-            .find(|p| p.modules.iter().any(|m| self.files[m.file.0 as usize].path == path))
-            .map(|p| p.edition)
-            .unwrap_or_default()
     }
 
     /// The packages of the program, in the order [`crate::navigate::ModuleInfo::package`] indexes them.
@@ -1351,7 +1334,6 @@ fn sema_packages<'a>(layout: &Layout, ast: impl Fn(FileId) -> &'a ast::File + Co
         .map(|(id, package)| carrot_sema::Package {
             name: package.name.clone(),
             is_root: id == layout.entry_package,
-            edition: package.edition,
             deps: package.deps.clone(),
             root_module: package.root_module,
             official: package.official.clone(),

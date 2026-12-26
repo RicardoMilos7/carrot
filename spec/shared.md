@@ -98,7 +98,7 @@ the compiler derives them from what the type is made of:
   drop guarantees to fit a weaker callback type, but nested types (including lists) stay invariant. The guarantees
   participate in type identity but not in value representation: no new vtable, handle, lock or runtime check is needed.
   A function used as a value provides both guarantees.
-* A type parameter `T` is `Send` or `Sync` only through a bound, `fn run<T: Send>(own value: T)`; calling such a
+* A type parameter `T` is `Send` or `Sync` only through a bound, `fn run<T: Send>(value: T)`; calling such a
   function with a type that is not is E0280 at the call (`s2_shared/generic_send_bound`).
 * `Shared<T>` follows SH2, `Mutex<T>` and `RwLock<T>` follow SH8 and SH10, and the atomics, `Channel<T>` (when `T` is
   `Send`), and the task types are `Send` through explicit declarations (SH5) in the standard library.
@@ -208,7 +208,7 @@ A `Mutex<T>` owns a `T` and lets one task at a time use it.
 Mutex.new(value): Mutex<T>
 m.lock(|v| ...): R              // waits for the value, runs the closure with `&mut T`, lets go, returns the closure's result
 m.try_lock(|v| ...): Option<R>  // None if the value is taken right now; never waits
-m.get_mut(): &mut T             // `mut self`: nobody else can hold the mutex, so no lock is needed
+m.get_mut(): &mut T             // `&mut self`: nobody else can hold the mutex, so no lock is needed
 m.into_inner(): T               // takes the value out
 ```
 

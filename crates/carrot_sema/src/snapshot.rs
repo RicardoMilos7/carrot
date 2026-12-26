@@ -11,6 +11,7 @@
 //! The big tables (functions, signatures, checked bodies, the methods of each type) are lists of parts that can each be
 //! read alone, so a program reads the entries it uses.
 
+use crate::EntryMode;
 use crate::aliases::GenericAlias;
 use crate::annotations::{AnnotationInfo, AnnotationUse, DeclField, DeclFieldKind};
 use crate::any::AnyState;
@@ -28,7 +29,6 @@ use crate::session::{
     AdtSrc, AdtSrcEntry, DefaultConst, DeferredMethod, ExtensionSrc, FnHeader, FnItem, FrozenBody, ImplTemplate,
     MethodTemplate, NamedSrc, PendingAssoc, Sema, Start, Templates,
 };
-use crate::{Edition, EntryMode};
 use carrot_ctlib::codec::{Context, DResult, Decode, Decoder, Encode, EncodedParts, Encoder, Leaked, Parts};
 use carrot_ctlib::format::Error;
 use carrot_diag::{FileId, SourceMap};
@@ -165,7 +165,7 @@ carrot_ctlib::codec_struct!(ExtensionInfo {
     from_impl
 });
 carrot_ctlib::codec_struct!(Prelude { aliases, exports });
-carrot_ctlib::codec_struct!(PackageInfo { name, is_root, edition, deps, root_module, official });
+carrot_ctlib::codec_struct!(PackageInfo { name, is_root, deps, root_module, official });
 carrot_ctlib::codec_struct!(ExternInfo { symbol, sig, vararg, blocking });
 carrot_ctlib::codec_struct!(OpaqueRet { fn_index, bound, span, struct_id, concrete });
 carrot_ctlib::codec_struct!(FromImpl { target, source, func, span });
@@ -322,11 +322,6 @@ carrot_ctlib::codec_enum!(DeriveQuery {
     3 => Hash,
     4 => Default,
     5 => KeyHash,
-});
-carrot_ctlib::codec_enum!(Edition {
-    0 => E2024,
-    1 => E2026,
-    2 => E2027,
 });
 carrot_ctlib::codec_enum!(EntryMode {
     0 => Build,

@@ -100,7 +100,7 @@ impl FnCx<'_> {
         }
     }
 
-    /// [`Self::pattern`] for a pattern that matches the value of `written`. From edition 2027 a parameter that borrows is
+    /// [`Self::pattern`] for a pattern that matches the value of `written`. A parameter that borrows is
     /// a reference, and a pattern does not see through one, so a pattern that names a variant or a struct against a
     /// reference is E0003; the one fix is to match on the referent, `*written` (`spec/reference-parameters.md`, BP13).
     pub(super) fn pattern_on(
@@ -116,7 +116,6 @@ impl FnCx<'_> {
         let pat = self.pattern(p, ty, owned);
         if self.diags.len() > before
             && !self.generated
-            && self.edition() >= crate::Edition::E2027
             && matches!(ty, Ty::Ref { .. })
             && super::borrow_args::prefix_safe(written)
             && let Some(d) = self.diags.get_mut(before)

@@ -55,7 +55,7 @@ This replaces the integer-literal-only rule of stage 0.
 ## CG5. Using a const parameter as a value
 
 Inside the declaration, the name of a const parameter is an expression with the parameter's type, so
-`fn rows(self): usize { R }` returns the number. The value is known per instance: the function body is checked once
+`fn rows(&self): usize { R }` returns the number. The value is known per instance: the function body is checked once
 symbolically, where the parameter stands for an unknown number, and once for each instance, where it is the number.
 The symbolic check treats an array length that mentions a parameter (`R * C`) as the written expression: two lengths
 are the same type there only when they are written the same way, so `[T; R * C]` does not match `[T; C * R]`.

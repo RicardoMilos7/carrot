@@ -202,11 +202,9 @@ impl Globals {
                     m.name
                 ));
             }
-            if let Some(p) = m.sig.params.first().filter(|p| p.own) {
-                // Edition 2027 writes the consuming receiver as `self` (`spec/reference-parameters.md`, BP4).
-                let receiver = if p.written == carrot_tir::ParamSurface::Value { "self" } else { "own self" };
+            if m.sig.params.first().is_some_and(|p| p.own) {
                 return Some(format!(
-                    "the method `{}` of interface `{name}` takes `{receiver}`, so the interface cannot be used as `any`",
+                    "the method `{}` of interface `{name}` takes `self`, so the interface cannot be used as `any`",
                     m.name
                 ));
             }

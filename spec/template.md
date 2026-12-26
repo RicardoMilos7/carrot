@@ -20,7 +20,7 @@ struct Environment {
     fn missing(&mut self, name: str, ctx: &Context): Result<List<String>, TemplateError>
 }
 
-struct Context { fn new(): Context; fn set(&mut self, name: str, v: Value); fn with(self, name: str, v: Value): Context;
+struct Context { fn new(): Context; fn set(&mut self, name: str, v: Value); fn with(&self, name: str, v: Value): Context;
                  fn from_json(text: str): Result<Context, TemplateError>;
                  fn from_value<T: Serialize>(data: &T): Result<Context, TemplateError> }
 

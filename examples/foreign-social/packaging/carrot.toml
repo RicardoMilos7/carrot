@@ -1,7 +1,6 @@
 [package]
 name = "foreign_python_packaging_example"
 version = "0.1.0"
-edition = "2027"
 
 [foreign.pypi]
 packaging = { version = "25.0", python = "3.12.16", module = "packaging.version" }

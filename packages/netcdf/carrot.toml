@@ -1,5 +1,4 @@
 [package]
 name = "netcdf"
 version = "0.1.0"
-edition = "2027"
 description = "Read-only NetCDF-3 (classic and 64-bit offset) scientific gridded dataset reader"

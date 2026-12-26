@@ -182,7 +182,6 @@ pub const KEYWORDS: &[&str] = &[
     "match",
     "mut",
     "orelse",
-    "own",
     "priv",
     "return",
     "self",
@@ -438,7 +437,7 @@ impl FileIndex {
             let prev = &self.tokens[j - 1].kind;
             if t.lo < body {
                 // A parameter of the signature: `(x: T`, `, mut x: T`.
-                matches!(prev, Tk::LParen | Tk::Comma | Tk::Keyword("mut" | "own"))
+                matches!(prev, Tk::LParen | Tk::Comma | Tk::Keyword("mut"))
                     && self.tokens.get(j + 1).is_some_and(|c| c.kind == Tk::Colon)
             } else {
                 // `let x`, `let mut x`, `for x`.
@@ -514,7 +513,7 @@ impl FileIndex {
                     _ => None,
                 };
             }
-            if !matches!(t.kind, Tk::Keyword("mut" | "own")) {
+            if !matches!(t.kind, Tk::Keyword("mut")) {
                 at_start = false;
             }
         }
@@ -1241,7 +1240,7 @@ mod tests {
 
     #[test]
     fn a_value_is_declared_with_a_generic_parameter_until_a_let_hides_it() {
-        let text = "fn f<T: Named>(mut x: T, n: i32) {\n    x.name()\n    let y: T = x\n    y.name()\n    \
+        let text = "fn f<T: Named>(x: &mut T, n: i32) {\n    x.name()\n    let y: T = x\n    y.name()\n    \
                     let x = 1\n    x.abs()\n    g(n)\n    n.abs()\n}\n";
         let ix = index(text);
         let at = |needle: &str| text.find(needle).unwrap() as u32 + 1;

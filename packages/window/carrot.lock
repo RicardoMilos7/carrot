@@ -11,5 +11,5 @@ dependencies = ["window_handles"]
 name = "window_handles"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:6988e7aceb3080682d521e80664106c841415fe69918bfa9c66bbded94441f07"
+checksum = "sha256:1280ed3afeace545e0e0d9c9a739604cf2d78b56cc7a20603882ce621e5b3834"
 dependencies = []

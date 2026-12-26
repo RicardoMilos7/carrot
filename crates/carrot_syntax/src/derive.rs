@@ -129,7 +129,7 @@ fn named_fields(name: &str, fields: &[String], value: &dyn Fn(usize) -> String) 
     for (i, field) in fields.iter().enumerate() {
         let lead = if i == 0 { format!("{name} {{{{ ") } else { ", ".to_string() };
         out.push_str(&format!("        f.write_str(\"{lead}{field}: \")\n"));
-        out.push_str(&format!("        {}.debug(mut f)\n", value(i)));
+        out.push_str(&format!("        {}.debug(f)\n", value(i)));
     }
     out.push_str("        f.write_str(\" }}\")\n");
     out
@@ -141,7 +141,7 @@ fn tuple_fields(name: &str, count: usize, value: &dyn Fn(usize) -> String) -> St
         if i > 0 {
             out.push_str("        f.write_str(\", \")\n");
         }
-        out.push_str(&format!("        {}.debug(mut f)\n", value(i)));
+        out.push_str(&format!("        {}.debug(f)\n", value(i)));
     }
     out.push_str("        f.write_str(\")\")\n");
     out
@@ -151,7 +151,7 @@ fn struct_impl(s: &StructDecl) -> String {
     let name = &s.name.name;
     let fields: Vec<String> = s.fields.iter().map(|f| f.name.name.clone()).collect();
     let body = named_fields(name, &fields, &|i| format!("self.{}", fields[i]));
-    format!("{} {{\n    fn debug(self, mut f: Formatter) {{\n{body}    }}\n}}\n", head(name, &s.generics, "Debug"))
+    format!("{} {{\n    fn debug(&self, f: &mut Formatter) {{\n{body}    }}\n}}\n", head(name, &s.generics, "Debug"))
 }
 
 fn enum_impl(e: &EnumDecl) -> String {
@@ -185,7 +185,7 @@ fn enum_impl(e: &EnumDecl) -> String {
         arms.push_str("        else => {}\n");
     }
     format!(
-        "{} {{\n    fn debug(self, mut f: Formatter) {{\n        match self {{\n{arms}        }}\n    }}\n}}\n",
+        "{} {{\n    fn debug(&self, f: &mut Formatter) {{\n        match *self {{\n{arms}        }}\n    }}\n}}\n",
         head(name, &e.generics, "Debug")
     )
 }
@@ -323,19 +323,19 @@ fn is_bytes(t: &Type) -> bool {
 /// The expression that writes `value` (a place of type `t`) with `s`, without the trailing `?`.
 fn write_call(t: &Type, value: &str) -> String {
     if let Some(name) = scalar_helper(t) {
-        return format!("serialize_{name}(mut s, {value})");
+        return format!("serialize_{name}(s, {value})");
     }
     if bare_name(t) == Some("String") {
-        return format!("serialize_str(mut s, {value}.as_str())");
+        return format!("serialize_str(s, {value}.as_str())");
     }
     if matches!(t.kind, TypeKind::Unit) {
-        return "serialize_unit(mut s)".to_string();
+        return "serialize_unit(s)".to_string();
     }
     if is_bytes(t) {
-        return format!("serialize_bytes(mut s, {value}.as_slice())");
+        return format!("serialize_bytes(s, {value}.as_slice())");
     }
     // A path to a user type, a type alias, or a type parameter: that type implements `Serialize`.
-    format!("{value}.serialize(mut s)")
+    format!("{value}.serialize(s)")
 }
 
 /// The expression that reads a value of type `t` from `d`, without the trailing `?`. Only the scalars, strings,
@@ -343,18 +343,18 @@ fn write_call(t: &Type, value: &str) -> String {
 /// and `read_value`.
 fn read_call(t: &Type) -> String {
     if let Some(name) = scalar_helper(t) {
-        return format!("deserialize_{name}(mut d)");
+        return format!("deserialize_{name}(d)");
     }
     if bare_name(t) == Some("String") {
-        return "deserialize_str(mut d)".to_string();
+        return "deserialize_str(d)".to_string();
     }
     if matches!(t.kind, TypeKind::Unit) {
-        return "deserialize_unit(mut d)".to_string();
+        return "deserialize_unit(d)".to_string();
     }
     if is_bytes(t) {
-        return "deserialize_bytes(mut d)".to_string();
+        return "deserialize_bytes(d)".to_string();
     }
-    format!("{}.deserialize(mut d)", type_text(t))
+    format!("{}.deserialize(d)", type_text(t))
 }
 
 /// The type arguments of a one-segment path, or an empty slice.
@@ -693,9 +693,9 @@ fn serialize_struct_impl_with(s: &StructDecl, cattrs: &ContainerAttrs, fattrs: &
     let name = &s.name.name;
     let header = head_with_bound(name, &s.generics, "Serialize", cattrs.bound_ser.as_deref());
     if let Some(ref into_ty) = cattrs.into {
-        let body = format!("        let __converted = {into_ty}.from(self)\n        __converted.serialize(mut s)\n");
+        let body = format!("        let __converted = {into_ty}.from(self)\n        __converted.serialize(s)\n");
         return format!(
-            "{header} {{\n    fn serialize<__S: Serializer>(self, mut s: __S): Result<(), DeError> {{\n{body}    }}\n}}\n"
+            "{header} {{\n    fn serialize<__S: Serializer>(&self, s: &mut __S): Result<(), DeError> {{\n{body}    }}\n}}\n"
         );
     }
     if cattrs.transparent.is_some()
@@ -707,14 +707,14 @@ fn serialize_struct_impl_with(s: &StructDecl, cattrs: &ContainerAttrs, fattrs: &
             None => format!("self.{field}"),
         };
         let body = if let Some(ref sw) = fa.serialize_with {
-            format!("        {sw}({val_expr}, mut s)\n")
+            format!("        {sw}({val_expr}, s)\n")
         } else {
             let mut b = write_value(&f.ty, &val_expr, "        ");
             b.push_str("        Result.Ok(())\n");
             b
         };
         return format!(
-            "{header} {{\n    fn serialize<__S: Serializer>(self, mut s: __S): Result<(), DeError> {{\n{body}    }}\n}}\n"
+            "{header} {{\n    fn serialize<__S: Serializer>(&self, s: &mut __S): Result<(), DeError> {{\n{body}    }}\n}}\n"
         );
     }
     let ser_struct_name = escape_str(cattrs.rename_ser.as_deref().unwrap_or(name));
@@ -767,7 +767,7 @@ fn serialize_struct_impl_with(s: &StructDecl, cattrs: &ContainerAttrs, fattrs: &
         }
         body.push_str(&format!("{indent}s.struct_field(\"{ser_name}\")?\n"));
         if let Some(ref sw) = fa.serialize_with {
-            body.push_str(&format!("{indent}{sw}({val_expr}, mut s)?\n"));
+            body.push_str(&format!("{indent}{sw}({val_expr}, s)?\n"));
         } else {
             body.push_str(&write_value(&f.ty, &val_expr, indent));
         }
@@ -777,7 +777,7 @@ fn serialize_struct_impl_with(s: &StructDecl, cattrs: &ContainerAttrs, fattrs: &
     }
     body.push_str("        s.end_struct()\n");
     format!(
-        "{header} {{\n    fn serialize<__S: Serializer>(self, mut s: __S): Result<(), DeError> {{\n{body}    }}\n}}\n"
+        "{header} {{\n    fn serialize<__S: Serializer>(&self, s: &mut __S): Result<(), DeError> {{\n{body}    }}\n}}\n"
     )
 }
 
@@ -792,9 +792,9 @@ fn serialize_enum_impl_with(e: &EnumDecl, cattrs: &ContainerAttrs, vattrs: &[Var
     let name = &e.name.name;
     let header = head_with_bound(name, &e.generics, "Serialize", cattrs.bound_ser.as_deref());
     if let Some(ref into_ty) = cattrs.into {
-        let body = format!("        let __converted = {into_ty}.from(self)\n        __converted.serialize(mut s)\n");
+        let body = format!("        let __converted = {into_ty}.from(self)\n        __converted.serialize(s)\n");
         return format!(
-            "{header} {{\n    fn serialize<__S: Serializer>(self, mut s: __S): Result<(), DeError> {{\n{body}    }}\n}}\n"
+            "{header} {{\n    fn serialize<__S: Serializer>(&self, s: &mut __S): Result<(), DeError> {{\n{body}    }}\n}}\n"
         );
     }
     let ser_enum_name = escape_str(cattrs.rename_ser.as_deref().unwrap_or(name));
@@ -831,7 +831,7 @@ fn serialize_enum_impl_with(e: &EnumDecl, cattrs: &ContainerAttrs, vattrs: &[Var
         }
         if let Some(ref sw) = va.serialize_with {
             let arg = if types.is_empty() { "()" } else { "__a0" };
-            arms.push_str(&format!("            {pattern} => {sw}({arg}, mut s),\n"));
+            arms.push_str(&format!("            {pattern} => {sw}({arg}, s),\n"));
             continue;
         }
         let field_rule = va.rename_all.or(cattrs.rename_all_fields);
@@ -987,12 +987,12 @@ fn serialize_enum_impl_with(e: &EnumDecl, cattrs: &ContainerAttrs, vattrs: &[Var
     }
     let body = if e.variants.is_empty() {
         // An empty enum has no value to write; the `else` arm keeps the match well-formed.
-        "        match self {\n            else => {}\n        }\n        Result.Ok(())\n".to_string()
+        "        match *self {\n            else => {}\n        }\n        Result.Ok(())\n".to_string()
     } else {
-        format!("        match self {{\n{arms}        }}\n")
+        format!("        match *self {{\n{arms}        }}\n")
     };
     format!(
-        "{header} {{\n    fn serialize<__S: Serializer>(self, mut s: __S): Result<(), DeError> {{\n{body}    }}\n}}\n"
+        "{header} {{\n    fn serialize<__S: Serializer>(&self, s: &mut __S): Result<(), DeError> {{\n{body}    }}\n}}\n"
     )
 }
 
@@ -1009,21 +1009,21 @@ fn deserialize_struct_impl_with(s: &StructDecl, cattrs: &ContainerAttrs, fattrs:
     let name = &s.name.name;
     let header = head_with_bound(name, &s.generics, "Deserialize", cattrs.bound_de.as_deref());
     if let Some(ref from_ty) = cattrs.from {
-        let body = format!("        let __raw = {from_ty}.deserialize(mut d)?\n        Result.Ok(Self.from(__raw))\n");
+        let body = format!("        let __raw = {from_ty}.deserialize(d)?\n        Result.Ok(Self.from(__raw))\n");
         return format!(
-            "{header} {{\n    fn deserialize<__D: Deserializer>(mut d: __D): Result<Self, DeError> {{\n{body}    }}\n}}\n"
+            "{header} {{\n    fn deserialize<__D: Deserializer>(d: &mut __D): Result<Self, DeError> {{\n{body}    }}\n}}\n"
         );
     }
     if let Some(ref try_from_ty) = cattrs.try_from {
         let body = format!(
-            "        let __raw = {try_from_ty}.deserialize(mut d)?\n\
+            "        let __raw = {try_from_ty}.deserialize(d)?\n\
              \x20       match Self.try_from(__raw) {{\n\
              \x20           Result.Ok(__v) => Result.Ok(__v),\n\
              \x20           Result.Err(__e) => Result.Err(DeError.new(format(\"{{}}\", __e))),\n\
              \x20       }}\n"
         );
         return format!(
-            "{header} {{\n    fn deserialize<__D: Deserializer>(mut d: __D): Result<Self, DeError> {{\n{body}    }}\n}}\n"
+            "{header} {{\n    fn deserialize<__D: Deserializer>(d: &mut __D): Result<Self, DeError> {{\n{body}    }}\n}}\n"
         );
     }
     if cattrs.transparent.is_some()
@@ -1032,7 +1032,7 @@ fn deserialize_struct_impl_with(s: &StructDecl, cattrs: &ContainerAttrs, fattrs:
     {
         let mut body = String::new();
         if let Some(ref dw) = fa.deserialize_with {
-            body.push_str(&format!("        let __v{idx} = {dw}(mut d)?\n"));
+            body.push_str(&format!("        let __v{idx} = {dw}(d)?\n"));
         } else {
             body.push_str(&read_value(&f.ty, &format!("__v{idx}"), "", "        "));
         }
@@ -1046,7 +1046,7 @@ fn deserialize_struct_impl_with(s: &StructDecl, cattrs: &ContainerAttrs, fattrs:
         let init: Vec<String> = s.fields.iter().enumerate().map(|(i, f)| format!("{}: __v{i}", f.name.name)).collect();
         body.push_str(&format!("        Result.Ok({name} {{ {} }})\n", init.join(", ")));
         return format!(
-            "{header} {{\n    fn deserialize<__D: Deserializer>(mut d: __D): Result<Self, DeError> {{\n{body}    }}\n}}\n"
+            "{header} {{\n    fn deserialize<__D: Deserializer>(d: &mut __D): Result<Self, DeError> {{\n{body}    }}\n}}\n"
         );
     }
     let de_struct_name = escape_str(cattrs.rename_de.as_deref().unwrap_or(name));
@@ -1062,7 +1062,7 @@ fn deserialize_struct_impl_with(s: &StructDecl, cattrs: &ContainerAttrs, fattrs:
         let de_name = escape_str(&field_de_name(f, fa, cattrs.rename_all));
         if let Some(ref dw) = fa.deserialize_with {
             body.push_str(&format!(
-                "            let __v{i} = match {dw}(mut d) {{\n\
+                "            let __v{i} = match {dw}(d) {{\n\
                  \x20               Result.Ok(value) => value,\n\
                  \x20               Result.Err(e) => return Result.Err(e.field(\"{de_name}\")),\n\
                  \x20           }}\n"
@@ -1145,7 +1145,7 @@ fn deserialize_struct_impl_with(s: &StructDecl, cattrs: &ContainerAttrs, fattrs:
             body.push_str("                }\n");
             if let Some(ref dw) = fa.deserialize_with {
                 body.push_str(&format!(
-                    "                let __value = match {dw}(mut d) {{\n\
+                    "                let __value = match {dw}(d) {{\n\
                      \x20                   Result.Ok(value) => value,\n\
                      \x20                   Result.Err(e) => return Result.Err(e.field(\"{de_name}\")),\n\
                      \x20               }}\n"
@@ -1205,7 +1205,7 @@ fn deserialize_struct_impl_with(s: &StructDecl, cattrs: &ContainerAttrs, fattrs:
     let init: Vec<String> = s.fields.iter().enumerate().map(|(i, f)| format!("{}: __v{i}", f.name.name)).collect();
     body.push_str(&format!("        Result.Ok({name} {{ {} }})\n", init.join(", ")));
     format!(
-        "{header} {{\n    fn deserialize<__D: Deserializer>(mut d: __D): Result<Self, DeError> {{\n{body}    }}\n}}\n"
+        "{header} {{\n    fn deserialize<__D: Deserializer>(d: &mut __D): Result<Self, DeError> {{\n{body}    }}\n}}\n"
     )
 }
 
@@ -1309,21 +1309,21 @@ fn deserialize_enum_impl_with(e: &EnumDecl, cattrs: &ContainerAttrs, vattrs: &[V
     let name = &e.name.name;
     let header = head_with_bound(name, &e.generics, "Deserialize", cattrs.bound_de.as_deref());
     if let Some(ref from_ty) = cattrs.from {
-        let body = format!("        let __raw = {from_ty}.deserialize(mut d)?\n        Result.Ok(Self.from(__raw))\n");
+        let body = format!("        let __raw = {from_ty}.deserialize(d)?\n        Result.Ok(Self.from(__raw))\n");
         return format!(
-            "{header} {{\n    fn deserialize<__D: Deserializer>(mut d: __D): Result<Self, DeError> {{\n{body}    }}\n}}\n"
+            "{header} {{\n    fn deserialize<__D: Deserializer>(d: &mut __D): Result<Self, DeError> {{\n{body}    }}\n}}\n"
         );
     }
     if let Some(ref try_from_ty) = cattrs.try_from {
         let body = format!(
-            "        let __raw = {try_from_ty}.deserialize(mut d)?\n\
+            "        let __raw = {try_from_ty}.deserialize(d)?\n\
              \x20       match Self.try_from(__raw) {{\n\
              \x20           Result.Ok(__v) => Result.Ok(__v),\n\
              \x20           Result.Err(__e) => Result.Err(DeError.new(format(\"{{}}\", __e))),\n\
              \x20       }}\n"
         );
         return format!(
-            "{header} {{\n    fn deserialize<__D: Deserializer>(mut d: __D): Result<Self, DeError> {{\n{body}    }}\n}}\n"
+            "{header} {{\n    fn deserialize<__D: Deserializer>(d: &mut __D): Result<Self, DeError> {{\n{body}    }}\n}}\n"
         );
     }
     let de_enum_name = escape_str(cattrs.rename_de.as_deref().unwrap_or(name));
@@ -1362,7 +1362,7 @@ fn deserialize_enum_impl_with(e: &EnumDecl, cattrs: &ContainerAttrs, vattrs: &[V
             body.push_str(&format!(" else {{\n            {fallback}\n        }}\n"));
         }
         return format!(
-            "{header} {{\n    fn deserialize<__D: Deserializer>(mut d: __D): Result<Self, DeError> {{\n{body}    }}\n}}\n"
+            "{header} {{\n    fn deserialize<__D: Deserializer>(d: &mut __D): Result<Self, DeError> {{\n{body}    }}\n}}\n"
         );
     }
 
@@ -1535,7 +1535,7 @@ fn deserialize_enum_impl_with(e: &EnumDecl, cattrs: &ContainerAttrs, vattrs: &[V
             body.push_str(&format!(" else {{\n            {fallback}\n        }}\n"));
         }
         return format!(
-            "{header} {{\n    fn deserialize<__D: Deserializer>(mut d: __D): Result<Self, DeError> {{\n{body}    }}\n}}\n"
+            "{header} {{\n    fn deserialize<__D: Deserializer>(d: &mut __D): Result<Self, DeError> {{\n{body}    }}\n}}\n"
         );
     }
 
@@ -1566,7 +1566,7 @@ fn deserialize_enum_impl_with(e: &EnumDecl, cattrs: &ContainerAttrs, vattrs: &[V
         }
         body.push_str(&format!("        Result.Err(DeError.new(\"{expecting}\"))\n"));
         return format!(
-            "{header} {{\n    fn deserialize<__D: Deserializer>(mut d: __D): Result<Self, DeError> {{\n{body}    }}\n}}\n"
+            "{header} {{\n    fn deserialize<__D: Deserializer>(d: &mut __D): Result<Self, DeError> {{\n{body}    }}\n}}\n"
         );
     }
 
@@ -1651,7 +1651,7 @@ fn deserialize_enum_impl_with(e: &EnumDecl, cattrs: &ContainerAttrs, vattrs: &[V
                 body.push_str(&format!(" else if {cond} {{\n"));
             }
             if let Some(ref dw) = va.deserialize_with {
-                body.push_str(&format!("            {dw}(mut d)\n        }}"));
+                body.push_str(&format!("            {dw}(d)\n        }}"));
                 continue;
             }
             let (ctor, types): (String, Vec<Type>) = match &v.kind {
@@ -1692,7 +1692,7 @@ fn deserialize_enum_impl_with(e: &EnumDecl, cattrs: &ContainerAttrs, vattrs: &[V
         body.push_str("        }\n");
     }
     format!(
-        "{header} {{\n    fn deserialize<__D: Deserializer>(mut d: __D): Result<Self, DeError> {{\n{body}    }}\n}}\n"
+        "{header} {{\n    fn deserialize<__D: Deserializer>(d: &mut __D): Result<Self, DeError> {{\n{body}    }}\n}}\n"
     )
 }
 
@@ -1749,12 +1749,12 @@ mod tests {
         assert_eq!(
             serialize_struct_impl(&s),
             "Point: Serialize {\n\
-             \x20   fn serialize<__S: Serializer>(self, mut s: __S): Result<(), DeError> {\n\
+             \x20   fn serialize<__S: Serializer>(&self, s: &mut __S): Result<(), DeError> {\n\
              \x20       s.begin_struct(\"Point\", 2)?\n\
              \x20       s.struct_field(\"x\")?\n\
-             \x20       serialize_i32(mut s, self.x)?\n\
+             \x20       serialize_i32(s, self.x)?\n\
              \x20       s.struct_field(\"y\")?\n\
-             \x20       serialize_i32(mut s, self.y)?\n\
+             \x20       serialize_i32(s, self.y)?\n\
              \x20       s.end_struct()\n\
              \x20   }\n\
              }\n"
@@ -1762,14 +1762,14 @@ mod tests {
         assert_eq!(
             deserialize_struct_impl(&s),
             "Point: Deserialize {\n\
-             \x20   fn deserialize<__D: Deserializer>(mut d: __D): Result<Self, DeError> {\n\
+             \x20   fn deserialize<__D: Deserializer>(d: &mut __D): Result<Self, DeError> {\n\
              \x20       d.begin_struct(\"Point\")?\n\
              \x20       if d.is_positional() {\n\
-             \x20           let __v0: i32 = match deserialize_i32(mut d) {\n\
+             \x20           let __v0: i32 = match deserialize_i32(d) {\n\
              \x20               Result.Ok(value) => value,\n\
              \x20               Result.Err(e) => return Result.Err(e.field(\"x\")),\n\
              \x20           }\n\
-             \x20           let __v1: i32 = match deserialize_i32(mut d) {\n\
+             \x20           let __v1: i32 = match deserialize_i32(d) {\n\
              \x20               Result.Ok(value) => value,\n\
              \x20               Result.Err(e) => return Result.Err(e.field(\"y\")),\n\
              \x20           }\n\
@@ -1789,7 +1789,7 @@ mod tests {
              \x20                   let failure = duplicate_field(\"x\")\n\
              \x20                   return Result.Err(failure.field(\"x\"))\n\
              \x20               }\n\
-             \x20               let __value: i32 = match deserialize_i32(mut d) {\n\
+             \x20               let __value: i32 = match deserialize_i32(d) {\n\
              \x20                   Result.Ok(value) => value,\n\
              \x20                   Result.Err(e) => return Result.Err(e.field(\"x\")),\n\
              \x20               }\n\
@@ -1799,7 +1799,7 @@ mod tests {
              \x20                   let failure = duplicate_field(\"y\")\n\
              \x20                   return Result.Err(failure.field(\"y\"))\n\
              \x20               }\n\
-             \x20               let __value: i32 = match deserialize_i32(mut d) {\n\
+             \x20               let __value: i32 = match deserialize_i32(d) {\n\
              \x20                   Result.Ok(value) => value,\n\
              \x20                   Result.Err(e) => return Result.Err(e.field(\"y\")),\n\
              \x20               }\n\
@@ -1836,12 +1836,12 @@ mod tests {
         assert_eq!(
             serialize_struct_impl(&s),
             "Pair<T>: Serialize where T: Serialize {\n\
-             \x20   fn serialize<__S: Serializer>(self, mut s: __S): Result<(), DeError> {\n\
+             \x20   fn serialize<__S: Serializer>(&self, s: &mut __S): Result<(), DeError> {\n\
              \x20       s.begin_struct(\"Pair\", 2)?\n\
              \x20       s.struct_field(\"a\")?\n\
-             \x20       self.a.serialize(mut s)?\n\
+             \x20       self.a.serialize(s)?\n\
              \x20       s.struct_field(\"b\")?\n\
-             \x20       self.b.serialize(mut s)?\n\
+             \x20       self.b.serialize(s)?\n\
              \x20       s.end_struct()\n\
              \x20   }\n\
              }\n"
@@ -1849,14 +1849,14 @@ mod tests {
         assert_eq!(
             deserialize_struct_impl(&s),
             "Pair<T>: Deserialize where T: Deserialize {\n\
-             \x20   fn deserialize<__D: Deserializer>(mut d: __D): Result<Self, DeError> {\n\
+             \x20   fn deserialize<__D: Deserializer>(d: &mut __D): Result<Self, DeError> {\n\
              \x20       d.begin_struct(\"Pair\")?\n\
              \x20       if d.is_positional() {\n\
-             \x20           let __v0: T = match T.deserialize(mut d) {\n\
+             \x20           let __v0: T = match T.deserialize(d) {\n\
              \x20               Result.Ok(value) => value,\n\
              \x20               Result.Err(e) => return Result.Err(e.field(\"a\")),\n\
              \x20           }\n\
-             \x20           let __v1: T = match T.deserialize(mut d) {\n\
+             \x20           let __v1: T = match T.deserialize(d) {\n\
              \x20               Result.Ok(value) => value,\n\
              \x20               Result.Err(e) => return Result.Err(e.field(\"b\")),\n\
              \x20           }\n\
@@ -1876,7 +1876,7 @@ mod tests {
              \x20                   let failure = duplicate_field(\"a\")\n\
              \x20                   return Result.Err(failure.field(\"a\"))\n\
              \x20               }\n\
-             \x20               let __value: T = match T.deserialize(mut d) {\n\
+             \x20               let __value: T = match T.deserialize(d) {\n\
              \x20                   Result.Ok(value) => value,\n\
              \x20                   Result.Err(e) => return Result.Err(e.field(\"a\")),\n\
              \x20               }\n\
@@ -1886,7 +1886,7 @@ mod tests {
              \x20                   let failure = duplicate_field(\"b\")\n\
              \x20                   return Result.Err(failure.field(\"b\"))\n\
              \x20               }\n\
-             \x20               let __value: T = match T.deserialize(mut d) {\n\
+             \x20               let __value: T = match T.deserialize(d) {\n\
              \x20                   Result.Ok(value) => value,\n\
              \x20                   Result.Err(e) => return Result.Err(e.field(\"b\")),\n\
              \x20               }\n\
@@ -1923,22 +1923,22 @@ mod tests {
         assert_eq!(
             serialize_enum_impl(&e),
             "E: Serialize {\n\
-             \x20   fn serialize<__S: Serializer>(self, mut s: __S): Result<(), DeError> {\n\
-             \x20       match self {\n\
+             \x20   fn serialize<__S: Serializer>(&self, s: &mut __S): Result<(), DeError> {\n\
+             \x20       match *self {\n\
              \x20           E.A => {\n\
              \x20               s.begin_variant(\"E\", \"A\", 0, 0)?\n\
              \x20               s.end_variant(0)\n\
              \x20           }\n\
              \x20           E.B(__a0, __a1) => {\n\
              \x20               s.begin_variant(\"E\", \"B\", 1, 2)?\n\
-             \x20               serialize_i32(mut s, __a0)?\n\
-             \x20               serialize_str(mut s, __a1.as_str())?\n\
+             \x20               serialize_i32(s, __a0)?\n\
+             \x20               serialize_str(s, __a1.as_str())?\n\
              \x20               s.end_variant(2)\n\
              \x20           }\n\
              \x20           E.C { x: __a0, y: __a1 } => {\n\
              \x20               s.begin_variant(\"E\", \"C\", 2, 2)?\n\
-             \x20               serialize_bool(mut s, __a0)?\n\
-             \x20               serialize_f64(mut s, __a1)?\n\
+             \x20               serialize_bool(s, __a0)?\n\
+             \x20               serialize_f64(s, __a1)?\n\
              \x20               s.end_variant(2)\n\
              \x20           }\n\
              \x20       }\n\
@@ -1948,7 +1948,7 @@ mod tests {
         assert_eq!(
             deserialize_enum_impl(&e),
             "E: Deserialize {\n\
-             \x20   fn deserialize<__D: Deserializer>(mut d: __D): Result<Self, DeError> {\n\
+             \x20   fn deserialize<__D: Deserializer>(d: &mut __D): Result<Self, DeError> {\n\
              \x20       d.begin_enum(\"E\")?\n\
              \x20       if d.is_positional() {\n\
              \x20           let __idx = d.variant_index()?\n\
@@ -1959,12 +1959,12 @@ mod tests {
              \x20           } else if __idx == 1 {\n\
              \x20               d.begin_variant_payload(2)?\n\
              \x20               d.variant_payload_field(0)?\n\
-             \x20               let __value0: i32 = match deserialize_i32(mut d) {\n\
+             \x20               let __value0: i32 = match deserialize_i32(d) {\n\
              \x20                   Result.Ok(value) => value,\n\
              \x20                   Result.Err(e) => return Result.Err(e.index(0).variant(\"B\")),\n\
              \x20               }\n\
              \x20               d.variant_payload_field(1)?\n\
-             \x20               let __value1: String = match deserialize_str(mut d) {\n\
+             \x20               let __value1: String = match deserialize_str(d) {\n\
              \x20                   Result.Ok(value) => value,\n\
              \x20                   Result.Err(e) => return Result.Err(e.index(1).variant(\"B\")),\n\
              \x20               }\n\
@@ -1973,12 +1973,12 @@ mod tests {
              \x20           } else if __idx == 2 {\n\
              \x20               d.begin_variant_payload(2)?\n\
              \x20               d.variant_payload_field(0)?\n\
-             \x20               let __value0: bool = match deserialize_bool(mut d) {\n\
+             \x20               let __value0: bool = match deserialize_bool(d) {\n\
              \x20                   Result.Ok(value) => value,\n\
              \x20                   Result.Err(e) => return Result.Err(e.index(0).variant(\"C\")),\n\
              \x20               }\n\
              \x20               d.variant_payload_field(1)?\n\
-             \x20               let __value1: f64 = match deserialize_f64(mut d) {\n\
+             \x20               let __value1: f64 = match deserialize_f64(d) {\n\
              \x20                   Result.Ok(value) => value,\n\
              \x20                   Result.Err(e) => return Result.Err(e.index(1).variant(\"C\")),\n\
              \x20               }\n\
@@ -1997,12 +1997,12 @@ mod tests {
              \x20       } else if __variant.as_str() == \"B\" {\n\
              \x20           d.begin_variant_payload(2)?\n\
              \x20           d.variant_payload_field(0)?\n\
-             \x20           let __value0: i32 = match deserialize_i32(mut d) {\n\
+             \x20           let __value0: i32 = match deserialize_i32(d) {\n\
              \x20               Result.Ok(value) => value,\n\
              \x20               Result.Err(e) => return Result.Err(e.index(0).variant(\"B\")),\n\
              \x20           }\n\
              \x20           d.variant_payload_field(1)?\n\
-             \x20           let __value1: String = match deserialize_str(mut d) {\n\
+             \x20           let __value1: String = match deserialize_str(d) {\n\
              \x20               Result.Ok(value) => value,\n\
              \x20               Result.Err(e) => return Result.Err(e.index(1).variant(\"B\")),\n\
              \x20           }\n\
@@ -2011,12 +2011,12 @@ mod tests {
              \x20       } else if __variant.as_str() == \"C\" {\n\
              \x20           d.begin_variant_payload(2)?\n\
              \x20           d.variant_payload_field(0)?\n\
-             \x20           let __value0: bool = match deserialize_bool(mut d) {\n\
+             \x20           let __value0: bool = match deserialize_bool(d) {\n\
              \x20               Result.Ok(value) => value,\n\
              \x20               Result.Err(e) => return Result.Err(e.index(0).variant(\"C\")),\n\
              \x20           }\n\
              \x20           d.variant_payload_field(1)?\n\
-             \x20           let __value1: f64 = match deserialize_f64(mut d) {\n\
+             \x20           let __value1: f64 = match deserialize_f64(d) {\n\
              \x20               Result.Ok(value) => value,\n\
              \x20               Result.Err(e) => return Result.Err(e.index(1).variant(\"C\")),\n\
              \x20           }\n\

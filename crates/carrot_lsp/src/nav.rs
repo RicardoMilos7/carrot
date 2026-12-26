@@ -521,7 +521,7 @@ impl<'a> Resolver<'a> {
             {
                 return Some(m);
             }
-            // A parameter of the function, read from its signature when no analysis answers (`s: S` in `fn f(mut s: S)`).
+            // A parameter of the function, read from its signature when no analysis answers (`s: S` in `fn f(s: S)`).
             if let Tk::Ident(r) = &receiver.kind
                 && !receiver_is_member
                 && let Some(ty) = ix.parameter_type(receiver.lo, r)

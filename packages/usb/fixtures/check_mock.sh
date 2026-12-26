@@ -59,7 +59,6 @@ usb = json.dumps(str(Path(sys.argv[1]).resolve()), ensure_ascii=False)
 Path(sys.argv[2]).write_text(f'''[package]
 name = "usb_linked_check"
 version = "0.1.0"
-edition = "2027"
 
 [dependencies]
 usb = {{ path = {usb}, features = ["linked"] }}

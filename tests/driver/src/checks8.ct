@@ -78,7 +78,7 @@ fn build_app(
 ): String {
     write_text(
         format("{}/carrot.toml", work).as_str(),
-        format("[package]\nname = \"{}\"\nversion = \"0.1.0\"\nedition = \"2027\"\n", toml_name).as_str(),
+        format("[package]\nname = \"{}\"\nversion = \"0.1.0\"\n", toml_name).as_str(),
     )
     write_text(format("{}/src/main.ct", work).as_str(), program)
     let out_bin = format("{}/{}", work, out_name)
@@ -382,7 +382,7 @@ fn check_charset(_args: &List<String>): i32 {
     let app = format("{}/app", work.path())
     write_text(
         format("{}/carrot.toml", app).as_str(),
-        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2027\"\n",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
     )
     write_text(format("{}/src/main.ct", app).as_str(), program)
     let exe = format("{}/app", app)

@@ -76,7 +76,7 @@ fn edit_arithmetic_inside_a_local_reuses_unchanged_units_and_matches_fresh_objec
     fs::create_dir(tmp.0.join("src")).unwrap();
     fs::write(
         tmp.0.join("carrot.toml"),
-        "[package]\nname=\"probe\"\nversion=\"0.1.0\"\nedition=\"2027\"\n[profile.dev]\ndebug-assertions=false\n",
+        "[package]\nname=\"probe\"\nversion=\"0.1.0\"\n[profile.dev]\ndebug-assertions=false\n",
     )
     .unwrap();
     let src = tmp.0.join("src/main.ct");
@@ -105,8 +105,7 @@ fn edit_arithmetic_inside_a_local_reuses_unchanged_units_and_matches_fresh_objec
 fn branch_and_call_edits_with_debug_snippets_reuse_only_other_owners() {
     let dir = Fixture(std::env::temp_dir().join(format!("carrot-unit-ir-source-{}", std::process::id())));
     fs::create_dir_all(dir.0.join("src")).unwrap();
-    fs::write(dir.0.join("carrot.toml"), "[package]\nname=\"snippets\"\nversion=\"0.1.0\"\nedition=\"2027\"\n")
-        .unwrap();
+    fs::write(dir.0.join("carrot.toml"), "[package]\nname=\"snippets\"\nversion=\"0.1.0\"\n").unwrap();
     let src = dir.0.join("src/main.ct");
     let text = |choose: &str| {
         let mut s = String::from("// compiler generated zero spans also point to this line\n");
@@ -138,7 +137,7 @@ fn release_cold_shard_preserves_initialization_and_calls_at_a_different_level() 
     fs::create_dir(dir.0.join("src")).unwrap();
     fs::write(
         dir.0.join("carrot.toml"),
-        "[package]\nname=\"tiers\"\nversion=\"0.1.0\"\nedition=\"2027\"\n[profile.release]\ncold-units=true\n",
+        "[package]\nname=\"tiers\"\nversion=\"0.1.0\"\n[profile.release]\ncold-units=true\n",
     )
     .unwrap();
     fs::write(dir.0.join("src/main.ct"), "static mut VALUE: i32 = 31\nfn fail() { panic(\"bad input\") }\nfn inc(v: i32): i32 { v + 1 }\nfn main() {\n let v = unsafe { VALUE }\n if v == 0 { fail() }\n println(\"{}\", inc(v))\n}\n").unwrap();

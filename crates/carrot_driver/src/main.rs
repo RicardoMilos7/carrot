@@ -39,7 +39,6 @@ mod library;
 mod library_code;
 mod linker;
 mod lint;
-mod migrate;
 mod msvc;
 mod new;
 mod pack;
@@ -2343,21 +2342,6 @@ fn open_front_end_impl(
     }
     phases.mark("build scripts");
 
-    // An override of a package's manifest is read for its edition: `carrot fix --migrate` checks the package under
-    // the edition it is about to write before it writes anything (`spec/fix.md`, FX10).
-    for package in &mut loaded.packages {
-        let Some(dir) = &package.dir else { continue };
-        let manifest = dir.join("carrot.toml");
-        if let Some(text) = overrides.get(&manifest) {
-            match package::parse_manifest_text(text, &manifest) {
-                Ok(parsed) => package.edition = parsed.edition,
-                Err(message) => {
-                    eprintln!("error: {message}");
-                    return Err(ExitCode::from(1));
-                }
-            }
-        }
-    }
     if source_library {
         loaded.add_library_program();
     }

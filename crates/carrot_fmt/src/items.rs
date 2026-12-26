@@ -413,7 +413,7 @@ impl Fmt<'_> {
                 parts.push(self.tok_doc());
                 parts.push(space());
             }
-        } else if matches!(self.kind(), TokenKind::Mut | TokenKind::Own) {
+        } else if self.at(&TokenKind::Mut) {
             parts.push(self.tok_doc());
             parts.push(space());
         }

@@ -27,11 +27,11 @@ impl FnCx<'_> {
         mk(tir::ExprKind::Assign(Box::new(place), Box::new(rhs)), Ty::Unit, span)
     }
 
-    /// From edition 2027 a `&mut T` parameter is a reference, so writing the place it points to is `*x = v`; a write
+    /// A `&mut T` parameter is a reference, so writing the place it points to is `*x = v`; a write
     /// to the parameter itself is refused. Every diagnostic recorded since `before` that this write caused gets the
     /// one fix, a `*` before the name (`spec/reference-parameters.md`, BP13).
     fn suggest_write_through(&mut self, before: usize, place: &tir::Expr, lhs: &ast::Expr) {
-        if self.generated || self.edition() < crate::Edition::E2027 {
+        if self.generated {
             return;
         }
         let tir::ExprKind::Local(id) = &place.kind else { return };
@@ -260,7 +260,7 @@ impl FnCx<'_> {
         }
     }
 
-    /// [`Self::binary_checked`] for operands written in the source. From edition 2027 an operand that is a reference to
+    /// [`Self::binary_checked`] for operands written in the source. An operand that is a reference to
     /// something other than a scalar is not read through (OP15), so a comparison or an operator of two references,
     /// or a reference and a value, is E0003; when the referents agree, the one fix is a `*` before each reference
     /// (`spec/reference-parameters.md`, BP13).
@@ -298,7 +298,7 @@ impl FnCx<'_> {
         l: &tir::Expr,
         r: &tir::Expr,
     ) -> Option<Vec<carrot_diag::Edit>> {
-        if self.generated || self.edition() < crate::Edition::E2027 {
+        if self.generated {
             return None;
         }
         let peel = |t: &Ty| -> (usize, Ty) {
@@ -661,7 +661,6 @@ impl FnCx<'_> {
             }
             ast::UnOp::Deref => {
                 let e = self.expr(operand, None);
-                self.deprecated_deref_of_param(&e, operand, span);
                 match &e.ty {
                     Ty::Heap(inner, _) => {
                         let inner = (**inner).clone();
@@ -741,7 +740,6 @@ impl FnCx<'_> {
                 return error_expr(span);
             }
         } else {
-            self.deprecated_borrow_of_param(&place, operand, mutable, span);
             if self.static_mut_borrowed(&place, span) {
                 return error_expr(span);
             }

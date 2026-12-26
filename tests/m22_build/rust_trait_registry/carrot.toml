@@ -1,7 +1,6 @@
 [package]
 name = "rust_trait_registry"
 version = "0.1.0"
-edition = "2027"
 
 [rust]
 toolchain = "1.100.0"

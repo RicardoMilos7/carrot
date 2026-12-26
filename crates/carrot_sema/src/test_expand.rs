@@ -60,8 +60,8 @@ pub(crate) fn type_text(ty: &ast::Type) -> String {
 }
 
 /// The text of a parameter's type for matching a fixture or `TestContext`: a reference parameter (`t: &mut
-/// TestContext`, `s: &Seeded`, edition 2027) matches by the type it points to, as the parameter conventions before 2027
-/// did; the wrapper passes the value with the call forms before 2027, which reach either signature (BP12).
+/// TestContext`, `s: &Seeded`) matches by the type it points to; the wrapper is the compiler's code, whose arguments
+/// name the value and are passed as the parameter takes them.
 fn param_type_text(ty: &ast::Type) -> String {
     match &ty.kind {
         ast::TypeKind::Ref { ty: inner, .. } => type_text(inner),
@@ -219,7 +219,7 @@ fn property_gen_expr(param: &ast::Param, ttxt: &str) -> String {
             }
         }
         if let Some(f) = with_fn {
-            return format!("{f}(mut __g)");
+            return format!("{f}(__g)");
         }
         if let Some(r) = range_spec
             && let Some((lo, hi)) = parse_int_range(&r)
@@ -236,12 +236,12 @@ fn property_gen_expr(param: &ast::Param, ttxt: &str) -> String {
             }
             if ttxt == "List<i32>" {
                 return format!(
-                    "{{ let __n = __g.range_usize({lo} as usize, {hi} as usize); let mut __v: List<i32> = List.new(); let mut __j: usize = 0; while __j < __n {{ __v.push(i32.arbitrary(mut __g)); __j = __j + 1 }}; __v }}"
+                    "{{ let __n = __g.range_usize({lo} as usize, {hi} as usize); let mut __v: List<i32> = List.new(); let mut __j: usize = 0; while __j < __n {{ __v.push(i32.arbitrary(__g)); __j = __j + 1 }}; __v }}"
                 );
             }
         }
     }
-    format!("{ttxt}.arbitrary(mut __g)")
+    format!("{ttxt}.arbitrary(__g)")
 }
 
 fn parse_int_range(spec: &str) -> Option<(i64, i64)> {
@@ -381,8 +381,8 @@ unsafe fn parse_wrapper<'t>(src: &str, file_id: FileId, arena: &crate::session::
     let parsed = carrot_syntax::parse(file_id, src, &mut dummy);
     for item in parsed.into_tree().items {
         if let ast::Item::Fn(mut f) = item {
-            // The wrapper is the compiler's code, written in the forms before 2027 (`mut __t` at a call) whatever
-            // the package's edition: marking it generated checks it that way and never deprecates it (BP12).
+            // The wrapper is the compiler's code: marked generated, its arguments name places and are borrowed as
+            // their parameters take them (`FnDecl::is_generated`).
             f.name.span = f.body.span;
             return Some(unsafe { arena.alloc_fn(f) });
         }
@@ -512,7 +512,7 @@ impl<'t> Sema<'t> {
                 match role {
                     ParamRole::Context => {
                         gen_lines.push("        let mut __t = testing.TestContext.new()".to_string());
-                        call_args.push("mut __t".to_string());
+                        call_args.push("__t".to_string());
                     }
                     ParamRole::Fixture(ttxt, alias) => {
                         let mut visiting = Vec::new();
@@ -979,7 +979,7 @@ priv fn {fuzz_fn_name}(data: [u8]) {{
                     ParamRole::Context => {
                         has_ctx = true;
                         setup_lines.push("    let mut __carrot_t = testing.TestContext.new()".to_string());
-                        call_args.push("mut __carrot_t".to_string());
+                        call_args.push("__carrot_t".to_string());
                     }
                     ParamRole::Fixture(ttxt, alias) => {
                         let mut visiting = Vec::new();

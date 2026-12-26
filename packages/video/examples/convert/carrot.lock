@@ -6,7 +6,7 @@ version = 1
 name = "compress"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:0b7e5927c1d38f0b1a5c7f29dd8ef71dcdc8e3419bba206e41de79b3dc4b5f53"
+checksum = "sha256:dd0dccc96f0fed84c21966b90617d429502f843632a15a877c791be0fb62f966"
 dependencies = []
 
 [[package]]
@@ -18,26 +18,26 @@ dependencies = ["video"]
 name = "gpu"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:14873e5bd6b499d8dd4f0a6e94c6661f24019720ec45bdeb50ff9be7041fee3c"
+checksum = "sha256:79a4c30ad01c3282094dbc90b2c3e8fa43da3af8adef0f017cd5319d18ee655c"
 dependencies = ["window_handles"]
 
 [[package]]
 name = "images"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:2b6a2d7e35af6d2b5adc47e0e2695909e4724a692598043c3ca73a1b5e0f3f1b"
+checksum = "sha256:67efbf04ca2d8399f8fce8273f1f4a5ddb10d13b7555e31acfac290a89f6d8ff"
 dependencies = ["compress", "gpu"]
 
 [[package]]
 name = "video"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:f9dacf3defbd65236b8a76a34529b70fc2e5868f683ca592b90439e86026fb35"
+checksum = "sha256:bdb1209951d143bd4dd055d97067a0bfcc9c44eb540d4bf5f7cda6f3f60d3149"
 dependencies = ["images"]
 
 [[package]]
 name = "window_handles"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:6988e7aceb3080682d521e80664106c841415fe69918bfa9c66bbded94441f07"
+checksum = "sha256:1280ed3afeace545e0e0d9c9a739604cf2d78b56cc7a20603882ce621e5b3834"
 dependencies = []

@@ -6,7 +6,7 @@ version = 1
 name = "html"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:226823169aa29f97372ea190267dc6d40222c0b3989030b46c84e55a952f7ccb"
+checksum = "sha256:b2855c8e19a469bf1812a11b63134c3cf046e29f912031f7989a9faf20ea2dca"
 dependencies = []
 
 [[package]]

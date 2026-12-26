@@ -35,13 +35,13 @@ directly without becoming infinitely sized.
    monomorphized at run time;
 2. no method mentions `Self` outside its receiver (in a parameter or in the return type), because the vtable does
    not know the concrete type's spelling;
-3. no method takes `own self`: an `own` receiver is passed by value, and a boxed value is reached through a
+3. no method takes `self`: a by-value receiver is passed by value, and a boxed value is reached through a
    pointer (every other receiver is already passed by address);
 4. every interface `I requires` is itself object-safe.
 
 `Display` and `Debug` (`std/src/fmt.ct`) are object-safe; `Iterator<T>` is not, because of its generic adapters.
 
-A method whose signature mentions the interface's own type parameters is fine: `interface Store<T> { fn get(self): T }`
+A method whose signature mentions the interface's own type parameters is fine: `interface Store<T> { fn get(&self): T }`
 is object-safe, and `any Store<i32>` fixes `T = i32`.
 
 The vtable contains one slot for every method of `I`, including default methods, followed by the methods of every
@@ -67,12 +67,12 @@ This is an implicit conversion that produces an **owned** value, so like the `St
 allowed in every position where an expected type is known. Boxing moves a
 non-`Copy` value and copies a `Copy` value; the source is left moved.
 
-A borrow is not boxed. At edition 2027, `&place` or `&mut place` of a concrete type passed to a parameter `&any I` or
+A borrow is not boxed. `&place` or `&mut place` of a concrete type passed to a parameter `&any I` or
 `&mut any I` views the place as an `any I`: the callee sees the place's own storage through the type's vtable, nothing
 is allocated, and nothing is moved, so `greet(&dog)` leaves `dog` usable after the call. The place is borrowed for the
 call like any other borrowed argument: `&mut place` needs a mutable place (E0113) and excludes the call's other
 arguments from it (E0110). A borrow of a value that is not a place (`greet(&Dog.new())`) boxes the temporary, which is
-dropped at the end of the statement. Tests: `tests/edition2027/unit/src/any_views.ct`, `tests/edition2027/any_view_errors`.
+dropped at the end of the statement. Tests: `tests/reference_parameters/unit/src/any_views.ct`, `tests/reference_parameters/any_view_errors`.
 
 The value must implement `I` (E0141) and must be first-class: boxing a view (`str`, `[T]`, `&T`, `&mut T`, a closure
 with borrow captures, or a type containing one) is E0120, because the box would outlive the borrow. Boxing an
@@ -92,9 +92,9 @@ annotation, a field, a container element, a bound, or an `extern` signature. In 
 type parameter with the interface as its bound:
 
 ```
-fn draw(shape: impl Shape)          // fn draw<T: Shape>(shape: T)
-fn scale(mut shape: impl Shape)     // fn scale<T: Shape>(mut shape: T)
-fn take(own shape: impl Shape)      // fn take<T: Shape>(own shape: T)
+fn draw(shape: &impl Shape)       // fn draw<T: Shape>(shape: &T)
+fn scale(shape: &mut impl Shape)  // fn scale<T: Shape>(shape: &mut T)
+fn take(shape: impl Shape)        // fn take<T: Shape>(shape: T)
 ```
 
 The hidden parameter is inferred from the argument at the call site and monomorphized, so dispatch is static and
@@ -128,12 +128,12 @@ returns, whatever the order of the functions in the file.
 - the slot's function is the concrete type's method implementation, which is the same function a static call would
   use (a default method is instantiated per concrete type like any other);
 - the receiver is passed as the `data` pointer: every object-safe receiver is passed by address already;
-- the other arguments follow the interface's parameter conventions (`mut` and `own`), and the call-site marker,
+- the other arguments follow the interface's parameter forms (`&T`, `&mut T`, and `T`), and the call-site,
   exclusivity, and `unsafe` rules are the same as for a static method call;
-- `self` borrows the box shared and `mut self` borrows it exclusively for the duration of the call.
+- `&self` borrows the box shared and `&mut self` borrows it exclusively for the duration of the call.
 
 An unknown method name is E0002, a wrong argument type or count is E0003/E0004, and the interface's
-`mut`/`own`/`unsafe` rules apply as written. `x.m(args)` on an `any I` value can never reach a method that `I` does
+parameter and `unsafe` rules apply as written. `x.m(args)` on an `any I` value can never reach a method that `I` does
 not declare, even if the concrete type has it: the static type is the interface.
 
 ## AN6: `downcast` and `is`
@@ -148,7 +148,7 @@ x.downcast<T>(): Option<T>  // the value, or None when the box holds another typ
 `T` must implement `I` (E0141) and be first-class (E0120). Type identity is the identity of the **monomorphized**
 type: `Pair<i32>` and `Pair<i64>` are different types, and each generic instance has its own identity.
 
-`is` borrows the box and reads its type identity. `downcast` consumes the box (`own self`): on a match it moves the
+`is` borrows the box and reads its type identity. `downcast` consumes the box (`self`): on a match it moves the
 value out of the allocation and frees the allocation without running the drop, so the value is dropped exactly once
 by its new owner; on a mismatch it drops the boxed value through the vtable and frees the allocation, and returns
 `Option.None`. There is no borrow-returning downcast: a value moved out of the box is owned, so `List<any I>` can be
@@ -207,7 +207,7 @@ monomorphized types), `drop` is `T`'s drop glue (`void(ptr)`), and each method s
 function, whose first parameter is the `self` pointer. Each `super_i` points at the `(T, J_i)` vtable for one interface `J_i`
 that `I` requires (AN13). The compiler emits one private constant per pair and reuses
 it. An interface with no methods (a marker) needs only the type id and drop slots, so any type that satisfies it
-can be boxed. A box's `data` pointer is the address of the value; a `self` or `mut self` method receives it as its `self`
+can be boxed. A box's `data` pointer is the address of the value; a `&self` or `&mut self` method receives it as its `self`
 parameter. No run-time support beyond `malloc`/`free` is needed.
 
 ## AN12: Object safety is reported where the existential appears
@@ -293,8 +293,8 @@ match err {
 the value moved out of the box, with type `T`; `_` binds nothing, and the value is dropped at the end of the arm.
 
 1. **The scrutinee is consumed.** A `match` that has a type arm moves its scrutinee into a hidden local, like `let`
-   (AN7), so a named `any I` is moved and using it afterwards is E0100. A borrowed `any I` (a parameter that is not
-   `own`) cannot be matched this way: moving out of a borrow is already an error. There is no borrowing type pattern,
+   (AN7), so a named `any I` is moved and using it afterwards is E0100. A borrowed `any I` (a `&any I`
+   parameter) cannot be matched this way: moving out of a borrow is already an error. There is no borrowing type pattern,
    for the reason there is no borrowing `downcast` (AN6).
 2. **Only the arm that matches moves out of the box.** The first type arm, in order, whose `T` the box holds runs
    with `name` bound to the moved value, and the box's allocation is freed without running the drop (as `downcast`

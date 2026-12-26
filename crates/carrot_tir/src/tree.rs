@@ -144,9 +144,9 @@ pub struct MovedPlace {
 /// How a local came to be, which decides whether and when it is dropped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LocalKind {
-    /// A read-only or `mut` parameter: borrowed, never dropped by the callee.
+    /// A read-only or `&mut` parameter: borrowed, never dropped by the callee.
     BorrowedParam,
-    /// An `own` parameter: owned by the callee and dropped when it returns.
+    /// An by-value parameter: owned by the callee and dropped when it returns.
     OwnParam,
     /// A `let` or pattern binding that takes ownership: dropped at the end of its scope.
     Owned,
@@ -163,9 +163,9 @@ pub struct Local {
     pub name: String,
     pub ty: Ty,
     pub mutable: bool,
-    /// A parameter passed by address (a `mut self` receiver): the local is the caller's place.
+    /// A parameter passed by address (a `&mut self` receiver): the local is the caller's place.
     pub by_ref: bool,
-    /// An edition 2027 `&T` or `&mut T` parameter (`spec/reference-parameters.md`, BP14): the caller passes the
+    /// A `&T` or `&mut T` parameter (`spec/reference-parameters.md`, BP14): the caller passes the
     /// address of its place, as it does for a `by_ref` parameter, and the local holds that address as a reference
     /// of type `&T` (so it is not itself `by_ref`).
     pub ref_param: bool,
@@ -239,11 +239,11 @@ impl Block {
 /// How an argument is passed at a call (`spec/memory-rules.md`, CV1-CV3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CallConvention {
-    /// A read-only borrow: no marker.
+    /// A read-only borrow.
     Read,
-    /// `mut`: borrowed exclusively for the call.
+    /// Borrowed exclusively for the call.
     Mut,
-    /// `own`: the value is moved into the callee.
+    /// The value is moved into the callee.
     Own,
 }
 
@@ -254,13 +254,13 @@ pub enum OwnershipEventKind {
     /// The local comes into being: a `let` or pattern binding, or a parameter.
     Declare,
     /// A non-Copy place is moved out. `target` names the destination when the move has one: the local a `let`
-    /// binds, the parameter an `own` argument fills, or the place an assignment writes.
+    /// binds, the parameter an owned argument fills, or the place an assignment writes.
     Move { target: Option<String> },
     /// A Copy place is read in a move context.
     Copy,
     /// A shared borrow is taken (`&place`, a slice, `as_str`, a `for` loop, or an argument the callee borrows).
     BorrowRead,
-    /// An exclusive borrow is taken (`&mut place`, a `mut` argument, or a mutating method's receiver).
+    /// An exclusive borrow is taken (`&mut place`, a `&mut` argument, or a mutating method's receiver).
     BorrowMut,
     /// The value is dropped when its scope ends. `conditional` is set when the compiler keeps a runtime drop flag
     /// because the value may already have been moved on some path (DR7).

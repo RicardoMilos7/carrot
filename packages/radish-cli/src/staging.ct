@@ -1270,7 +1270,6 @@ fn stage_project_source(
 priv const SAMPLE: str = r#"[package]
 name = "ordinary_package"
 version = { workspace = true }
-edition = "2027"
 
 [tool.radish]
 name = "field_notes"
@@ -1415,7 +1414,6 @@ test "native staging builds and verifies a deterministic bundle without launchin
 priv const WINDOWS_SAMPLE: str = r#"[package]
 name = "Poppy"
 version = "2.0.1"
-edition = "2027"
 
 [tool.radish]
 identifier = "org.example.poppy"
@@ -1558,7 +1556,6 @@ test "Windows native staging copies the entire PE payload on Linux without launc
 priv const MACOS_SAMPLE: str = r#"[package]
 name = "Field"
 version = "1.2.3"
-edition = "2027"
 
 [tool.radish]
 identifier = "org.example.field"

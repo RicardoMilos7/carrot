@@ -122,7 +122,7 @@ pub enum Convention {
     Read,
     /// `mut`: borrowed exclusively, and written.
     Mut,
-    /// `own`: ownership moves to the callee.
+    /// Ownership moves to the callee.
     Own,
 }
 
@@ -178,7 +178,7 @@ pub struct MoveEvent {
 pub struct OwnedLocal {
     pub name: String,
     pub ty: String,
-    /// A parameter taken with `own`, rather than a `let` or a pattern binding.
+    /// An owned parameter, rather than a `let` or a pattern binding.
     pub is_parameter: bool,
 }
 
@@ -1003,9 +1003,8 @@ pub(crate) fn param_infos(sig: &carrot_tir::Signature) -> Vec<ParamInfo> {
         .collect()
 }
 
-/// `fn add(a: i32, b: i32): i32`, from a name and a checked signature. A parameter is shown as its edition wrote it
-/// (`spec/reference-parameters.md`, BP14): `&T`, `&mut T`, or `T` from edition 2027, and with the conventions `mut`
-/// and `own` before it.
+/// `fn add(a: i32, b: i32): i32`, from a name and a checked signature. A parameter is shown as it is
+/// written (`spec/reference-parameters.md`, BP1): `&T`, `&mut T`, or `T`.
 pub(crate) fn signature_display(name: &str, sig: &carrot_tir::Signature) -> String {
     use carrot_tir::ParamSurface as S;
     let mut out = format!("fn {}(", source_text(name));
@@ -1016,31 +1015,16 @@ pub(crate) fn signature_display(name: &str, sig: &carrot_tir::Signature) -> Stri
         let borrow = match param.written {
             S::Ref => "&",
             S::RefMut => "&mut ",
-            S::Value | S::Legacy => "",
+            S::Value | S::Builtin => "",
         };
         match (&param.name, index == 0 && sig.has_self) {
             (Some(name), _) => {
-                if param.written == S::Legacy {
-                    if param.mut_param {
-                        out.push_str("mut ");
-                    }
-                    if param.own {
-                        out.push_str("own ");
-                    }
-                }
                 out.push_str(name);
                 out.push_str(": ");
                 out.push_str(borrow);
                 out.push_str(&type_text(&param.ty));
             }
             (None, true) => {
-                if param.written == S::Legacy {
-                    if param.own {
-                        out.push_str("own ");
-                    } else if param.exclusive {
-                        out.push_str("mut ");
-                    }
-                }
                 out.push_str(borrow);
                 out.push_str("self");
             }

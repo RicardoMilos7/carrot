@@ -1,7 +1,7 @@
 //@ compile-fail
 
 // Only integers, floats, and `CPtr` may cross the C ABI, and an extern declaration
-// takes no `mut`, `own`, or `self`. A non-C struct cannot cross by value, and C `_Bool`
+// takes no `mut` or `self`. A non-C struct cannot cross by value, and C `_Bool`
 // is a one-byte integer, declared `u8` (issues #73 and #490).
 
 struct Point {

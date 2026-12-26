@@ -6,14 +6,14 @@ version = 1
 name = "bincode"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:4e48e504a23f86526c1ab838bc33b998f60c6d4b0de8b1a442c9258fe305e2fd"
+checksum = "sha256:8fa669d0288c37ea8fd8855ca0f5ca1ef67c531b6ba98aca86be896a103fcb77"
 dependencies = []
 
 [[package]]
 name = "filelock"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:43d3a2b3a9d103da04a1251b234d9043db1be05cf263bcf6ad6b09b59f99de28"
+checksum = "sha256:874d1f7dc71a96b0fc5d1f3b6e4b24af06e6508a9aefb5b5d7fe6c11040b0b4a"
 dependencies = ["linux", "macos", "windows"]
 
 [[package]]
@@ -25,19 +25,19 @@ dependencies = ["bincode", "filelock"]
 name = "linux"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:fcbc3e138a0f60ada078f2476a2a339cbba8b887217a8c15bc843bf55ca7a44a"
+checksum = "sha256:50164eabce26d9ea8feb64ba4b907e3906112a77c01fe044cd7a4d73fc1b3561"
 dependencies = []
 
 [[package]]
 name = "macos"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:aa6baea991b3ee5ae243ba1761ccc0e2053b8e75096cc39a7bd1555f20b6cf04"
+checksum = "sha256:6e3d640c045f508be11b56c9c8c45edb1277d2e22ae02431db297cd2d5a1599c"
 dependencies = []
 
 [[package]]
 name = "windows"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:247ab354b9ea65123b21aa65df26a8caee9a49862e4e53283b66005a5006d94f"
+checksum = "sha256:b64bf2c9f45543108be3ed902c25bc41700c59f818f05e67da5fdde2f08f0745"
 dependencies = []

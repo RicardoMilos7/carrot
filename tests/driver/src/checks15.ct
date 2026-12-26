@@ -777,7 +777,7 @@ fn check_images(_args: &List<String>): i32 {
     let app = format("{}/app", work_path)
     write_text(
         format("{}/carrot.toml", app).as_str(),
-        "[package]\nname = \"imgapp\"\nversion = \"0.1.0\"\nedition = \"2027\"\n",
+        "[package]\nname = \"imgapp\"\nversion = \"0.1.0\"\n",
     )
     write_text(format("{}/src/main.ct", app).as_str(), program)
     let run_out = run_command_r(

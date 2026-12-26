@@ -37,7 +37,7 @@ fn rust_typed_values_roundtrip_in_native_carrot_and_reject_duplicate_ownership()
     fs::copy(source.join("typed_values_program.ct"), dir.0.join("src/main.ct")).unwrap();
     fs::write(
         dir.0.join("carrot.toml"),
-        "[package]\nname=\"rust_typed_test\"\nversion=\"0.1.0\"\nedition=\"2027\"\n[rust]\ntoolchain=\"1.100.0\"\n[rust.crates]\ntyped_values={path=\"fixture\"}\n",
+        "[package]\nname=\"rust_typed_test\"\nversion=\"0.1.0\"\n[rust]\ntoolchain=\"1.100.0\"\n[rust.crates]\ntyped_values={path=\"fixture\"}\n",
     )
     .unwrap();
     for args in [vec!["run", "."], vec!["run", ".", "--release"]] {

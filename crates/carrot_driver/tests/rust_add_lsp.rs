@@ -97,11 +97,8 @@ fn rust_add_refreshes_unsaved_editor_from_real_generated_bindings_without_build(
     const MAIN: &str = "fn main() {}\n";
     const EDIT: &str = "use arithmetic_fixture\nfn sum_it(): i32 { arithmetic_fixture.add(3, 5) }\n";
     fs::write(&main, MAIN).unwrap();
-    fs::write(
-        app.join("carrot.toml"),
-        "[package]\nname=\"app\"\nversion=\"0.1.0\"\nedition=\"2027\"\n[rust]\ntoolchain=\"1.100.0\"\n",
-    )
-    .unwrap();
+    fs::write(app.join("carrot.toml"), "[package]\nname=\"app\"\nversion=\"0.1.0\"\n[rust]\ntoolchain=\"1.100.0\"\n")
+        .unwrap();
 
     let mut client = Client::with_project_target(&[&app]);
     let document = uri(&app.join("src/scratch.ct"));

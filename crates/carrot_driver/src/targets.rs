@@ -106,7 +106,7 @@ pub(crate) fn find_by_name(pkg_dir: &Path, kind: TargetKind, name: &str) -> Resu
 ///
 /// If `pkg_dir` has `src/lib.ct`, the wrapper's `carrot.toml` adds `<pkg_name> = { path = "<abs_pkg_dir>" }` under
 /// `[dependencies]`, so the target can `use <pkg_name>.<item>` as a normal library dependency. It also forwards the
-/// package's edition, `[dependencies]`, `[dev-dependencies]`, target-specific dependencies, `[features]`, `[patch]`,
+/// `[dependencies]`, `[dev-dependencies]`, target-specific dependencies, `[features]`, `[patch]`,
 /// and build/lint allowlists (issue #2095).
 pub(crate) fn stage_wrapper(pkg_dir: &Path, target: &DiscoveredTarget, stage_root: &Path) -> Result<PathBuf, String> {
     let manifest_path = pkg_dir.join("carrot.toml");
@@ -131,9 +131,6 @@ pub(crate) fn stage_wrapper(pkg_dir: &Path, target: &DiscoveredTarget, stage_roo
     // Write wrapper `carrot.toml`.
     let wrapper_name = format!("__carrot_{}_{}", target.kind.dir_name(), sanitize_ident(&target.name));
     let mut toml = format!("[package]\nname = \"{wrapper_name}\"\nversion = \"0.1.0\"\n");
-    if let Some(ref m) = manifest {
-        toml.push_str(&format!("edition = \"{}\"\n", m.edition.as_str()));
-    }
 
     let abs_pkg = pkg_dir.canonicalize().unwrap_or_else(|_| pkg_dir.to_path_buf());
     let has_lib = pkg_dir.join("src").join("lib.ct").is_file();

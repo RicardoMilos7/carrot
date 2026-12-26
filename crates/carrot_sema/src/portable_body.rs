@@ -33,7 +33,7 @@ pub(crate) fn domain(
     let mut h = Fingerprinter::new();
     (keys, lazy, entry, mode, traces, tir::target::current().triple()).hash(&mut h);
     for pkg in packages {
-        (&pkg.name, pkg.edition, pkg.is_root, &pkg.deps, pkg.root_module).hash(&mut h);
+        (&pkg.name, pkg.is_root, &pkg.deps, pkg.root_module).hash(&mut h);
         for module in &pkg.modules {
             let file = sources.get(module.file);
             (&module.path, &file.path).hash(&mut h);

@@ -87,17 +87,17 @@ line, column, record index, and field path.
 
 ```
 interface Serialize {
-    fn serialize<S: Serializer>(self, mut s: S): Result<(), DeError>
+    fn serialize<S: Serializer>(&self, s: &mut S): Result<(), DeError>
 }
 
 interface Deserialize {
-    fn deserialize<D: Deserializer>(mut d: D): Result<Self, DeError>
+    fn deserialize<D: Deserializer>(d: &mut D): Result<Self, DeError>
 }
 ```
 
 `Serialize::serialize` borrows the value (`self`) and borrows the serializer exclusively for the call (`mut s`). It
 writes exactly one value and returns `Result.Ok(())`. `Deserialize::deserialize` is an associated function: an impl block for
-`T` returns `Result<T, DeError>`, and a call is written `T.deserialize(mut d)`. Both methods are generic over the
+`T` returns `Result<T, DeError>`, and a call is written `T.deserialize(&mut d)`. Both methods are generic over the
 format type, so dispatch is static and a format is monomorphized like any other generic argument. The interfaces are
 ordinary `std` interfaces; a user or a package writes an impl block by hand, and the compiler generates one for a
 type that derives the interface (SER12). The built-in types implement the interfaces without a block (SER14).
@@ -111,51 +111,50 @@ Syslog<T>: Deserialize where T: Deserialize { ... }
 
 ## SER4. `Serializer`: how a format writes
 
-A format implements `Serializer`. Every method takes `mut self` (the format is state) and returns `Result<(), DeError>`.
+A format implements `Serializer`. Every method takes `&mut self` (the format is state) and returns `Result<(), DeError>`.
 
 ```
 interface Serializer {
-    fn serialize_unit(mut self): Result<(), DeError>
-    fn serialize_bool(mut self, value: bool): Result<(), DeError>
+    fn serialize_unit(&mut self): Result<(), DeError>
+    fn serialize_bool(&mut self, value: bool): Result<(), DeError>
 
-    fn serialize_i8(mut self, value: i8): Result<(), DeError>
-    fn serialize_i16(mut self, value: i16): Result<(), DeError>
-    fn serialize_i32(mut self, value: i32): Result<(), DeError>
-    fn serialize_i64(mut self, value: i64): Result<(), DeError>
-    fn serialize_isize(mut self, value: isize): Result<(), DeError>
+    fn serialize_i8(&mut self, value: i8): Result<(), DeError>
+    fn serialize_i16(&mut self, value: i16): Result<(), DeError>
+    fn serialize_i32(&mut self, value: i32): Result<(), DeError>
+    fn serialize_i64(&mut self, value: i64): Result<(), DeError>
+    fn serialize_isize(&mut self, value: isize): Result<(), DeError>
 
-    fn serialize_u8(mut self, value: u8): Result<(), DeError>
-    fn serialize_u16(mut self, value: u16): Result<(), DeError>
-    fn serialize_u32(mut self, value: u32): Result<(), DeError>
-    fn serialize_u64(mut self, value: u64): Result<(), DeError>
-    fn serialize_usize(mut self, value: usize): Result<(), DeError>
+    fn serialize_u8(&mut self, value: u8): Result<(), DeError>
+    fn serialize_u16(&mut self, value: u16): Result<(), DeError>
+    fn serialize_u32(&mut self, value: u32): Result<(), DeError>
+    fn serialize_u64(&mut self, value: u64): Result<(), DeError>
+    fn serialize_usize(&mut self, value: usize): Result<(), DeError>
 
-    fn serialize_f32(mut self, value: f32): Result<(), DeError>
-    fn serialize_f64(mut self, value: f64): Result<(), DeError>
+    fn serialize_f32(&mut self, value: f32): Result<(), DeError>
+    fn serialize_f64(&mut self, value: f64): Result<(), DeError>
 
-    fn serialize_char(mut self, value: char): Result<(), DeError>
-    fn serialize_str(mut self, value: str): Result<(), DeError>
-    fn serialize_bytes(mut self, value: [u8]): Result<(), DeError>
+    fn serialize_char(&mut self, value: char): Result<(), DeError>
+    fn serialize_str(&mut self, value: str): Result<(), DeError>
+    fn serialize_bytes(&mut self, value: [u8]): Result<(), DeError>
 
-    fn begin_seq(mut self, len: usize): Result<(), DeError>
-    fn end_seq(mut self): Result<(), DeError>
+    fn begin_seq(&mut self, len: usize): Result<(), DeError>
+    fn end_seq(&mut self): Result<(), DeError>
 
-    fn begin_map(mut self, len: usize): Result<(), DeError>
-    fn map_key(mut self, key: str): Result<(), DeError>
-    fn end_map(mut self): Result<(), DeError>
+    fn begin_map(&mut self, len: usize): Result<(), DeError>
+    fn map_key(&mut self, key: str): Result<(), DeError>
+    fn end_map(&mut self): Result<(), DeError>
 
-    fn begin_struct(mut self, name: str, len: usize): Result<(), DeError>
-    fn struct_field(mut self, name: str): Result<(), DeError>
-    fn end_struct(mut self): Result<(), DeError>
+    fn begin_struct(&mut self, name: str, len: usize): Result<(), DeError>
+    fn struct_field(&mut self, name: str): Result<(), DeError>
+    fn end_struct(&mut self): Result<(), DeError>
 
     fn begin_variant(
-        mut self,
+        &mut self,
         type_name: str,
         variant: str,
         index: usize,
-        arity: usize,
-    ): Result<(), DeError>
-    fn end_variant(mut self, arity: usize): Result<(), DeError>
+        arity: usize): Result<(), DeError>
+    fn end_variant(&mut self, arity: usize): Result<(), DeError>
 }
 ```
 
@@ -175,51 +174,51 @@ interface Serializer {
 ## SER5. `Deserializer`: how a format reads
 
 A format implements `Deserializer`. The data type drives the parse: it asks the deserializer for the next token and
-builds itself. Every method takes `mut self` and returns a `Result`.
+builds itself. Every method takes `&mut self` and returns a `Result`.
 
 ```
 interface Deserializer {
-    fn deserialize_unit(mut self): Result<(), DeError>
-    fn deserialize_bool(mut self): Result<bool, DeError>
+    fn deserialize_unit(&mut self): Result<(), DeError>
+    fn deserialize_bool(&mut self): Result<bool, DeError>
 
-    fn deserialize_i8(mut self): Result<i8, DeError>
-    fn deserialize_i16(mut self): Result<i16, DeError>
-    fn deserialize_i32(mut self): Result<i32, DeError>
-    fn deserialize_i64(mut self): Result<i64, DeError>
-    fn deserialize_isize(mut self): Result<isize, DeError>
+    fn deserialize_i8(&mut self): Result<i8, DeError>
+    fn deserialize_i16(&mut self): Result<i16, DeError>
+    fn deserialize_i32(&mut self): Result<i32, DeError>
+    fn deserialize_i64(&mut self): Result<i64, DeError>
+    fn deserialize_isize(&mut self): Result<isize, DeError>
 
-    fn deserialize_u8(mut self): Result<u8, DeError>
-    fn deserialize_u16(mut self): Result<u16, DeError>
-    fn deserialize_u32(mut self): Result<u32, DeError>
-    fn deserialize_u64(mut self): Result<u64, DeError>
-    fn deserialize_usize(mut self): Result<usize, DeError>
+    fn deserialize_u8(&mut self): Result<u8, DeError>
+    fn deserialize_u16(&mut self): Result<u16, DeError>
+    fn deserialize_u32(&mut self): Result<u32, DeError>
+    fn deserialize_u64(&mut self): Result<u64, DeError>
+    fn deserialize_usize(&mut self): Result<usize, DeError>
 
-    fn deserialize_f32(mut self): Result<f32, DeError>
-    fn deserialize_f64(mut self): Result<f64, DeError>
+    fn deserialize_f32(&mut self): Result<f32, DeError>
+    fn deserialize_f64(&mut self): Result<f64, DeError>
 
-    fn deserialize_char(mut self): Result<char, DeError>
-    fn deserialize_str(mut self): Result<String, DeError>
-    fn deserialize_bytes(mut self): Result<List<u8>, DeError>
+    fn deserialize_char(&mut self): Result<char, DeError>
+    fn deserialize_str(&mut self): Result<String, DeError>
+    fn deserialize_bytes(&mut self): Result<List<u8>, DeError>
 
-    fn begin_seq(mut self): Result<(), DeError>
-    fn has_next_seq_element(mut self): Result<bool, DeError>
-    fn end_seq(mut self): Result<(), DeError>
+    fn begin_seq(&mut self): Result<(), DeError>
+    fn has_next_seq_element(&mut self): Result<bool, DeError>
+    fn end_seq(&mut self): Result<(), DeError>
 
-    fn begin_map(mut self): Result<(), DeError>
-    fn has_next_map_entry(mut self): Result<bool, DeError>
-    fn map_key(mut self): Result<String, DeError>
-    fn end_map(mut self): Result<(), DeError>
+    fn begin_map(&mut self): Result<(), DeError>
+    fn has_next_map_entry(&mut self): Result<bool, DeError>
+    fn map_key(&mut self): Result<String, DeError>
+    fn end_map(&mut self): Result<(), DeError>
 
-    fn begin_struct(mut self, name: str): Result<(), DeError>
-    fn has_next_field(mut self): Result<bool, DeError>
-    fn field_name(mut self): Result<String, DeError>
-    fn end_struct(mut self): Result<(), DeError>
+    fn begin_struct(&mut self, name: str): Result<(), DeError>
+    fn has_next_field(&mut self): Result<bool, DeError>
+    fn field_name(&mut self): Result<String, DeError>
+    fn end_struct(&mut self): Result<(), DeError>
 
-    fn begin_enum(mut self, name: str): Result<(), DeError>
-    fn variant_name(mut self): Result<String, DeError>
-    fn begin_variant_payload(mut self, arity: usize): Result<(), DeError>
-    fn variant_payload_field(mut self, index: usize): Result<(), DeError>
-    fn end_variant_payload(mut self, arity: usize): Result<(), DeError>
+    fn begin_enum(&mut self, name: str): Result<(), DeError>
+    fn variant_name(&mut self): Result<String, DeError>
+    fn begin_variant_payload(&mut self, arity: usize): Result<(), DeError>
+    fn variant_payload_field(&mut self, index: usize): Result<(), DeError>
+    fn end_variant_payload(&mut self, arity: usize): Result<(), DeError>
 }
 ```
 
@@ -241,18 +240,18 @@ The framework provides free functions that wrap each scalar and the built-in con
 generated derives call the same code (SER14):
 
 ```
-fn serialize_bool<S: Serializer>(mut s: S, value: bool): Result<(), DeError>          // and one per scalar
-fn deserialize_bool<D: Deserializer>(mut d: D): Result<bool, DeError>                 // and one per scalar
-fn serialize_list<T: Serialize, S: Serializer>(value: List<T>, mut s: S): Result<(), DeError>
-fn deserialize_list<T: Deserialize, D: Deserializer>(mut d: D): Result<List<T>, DeError>
-fn serialize_map<V: Serialize, A: Allocator, S: Serializer>(value: Map<String, V, A>, mut s: S): Result<(), DeError>
-fn deserialize_map<V: Deserialize, D: Deserializer>(mut d: D): Result<Map<String, V>, DeError>
-fn serialize_option<T: Serialize, S: Serializer>(value: Option<T>, mut s: S): Result<(), DeError>
-fn deserialize_option<T: Deserialize, D: Deserializer>(mut d: D): Result<Option<T>, DeError>
-fn serialize_result<T: Serialize, E: Serialize, S: Serializer>(value: Result<T, E>, mut s: S): Result<(), DeError>
-fn deserialize_result<T: Deserialize, E: Deserialize, D: Deserializer>(mut d: D): Result<Result<T, E>, DeError>
-fn serialize_tuple2<A: Serialize, B: Serialize, S: Serializer>(value: (A, B), mut s: S): Result<(), DeError>
-fn deserialize_tuple2<A: Deserialize, B: Deserialize, D: Deserializer>(mut d: D): Result<(A, B), DeError>
+fn serialize_bool<S: Serializer>(s: &mut S, value: bool): Result<(), DeError>          // and one per scalar
+fn deserialize_bool<D: Deserializer>(d: &mut D): Result<bool, DeError>                 // and one per scalar
+fn serialize_list<T: Serialize, S: Serializer>(value: &List<T>, s: &mut S): Result<(), DeError>
+fn deserialize_list<T: Deserialize, D: Deserializer>(d: &mut D): Result<List<T>, DeError>
+fn serialize_map<V: Serialize, A: Allocator, S: Serializer>(value: &Map<String, V, A>, s: &mut S): Result<(), DeError>
+fn deserialize_map<V: Deserialize, D: Deserializer>(d: &mut D): Result<Map<String, V>, DeError>
+fn serialize_option<T: Serialize, S: Serializer>(value: &Option<T>, s: &mut S): Result<(), DeError>
+fn deserialize_option<T: Deserialize, D: Deserializer>(d: &mut D): Result<Option<T>, DeError>
+fn serialize_result<T: Serialize, E: Serialize, S: Serializer>(value: &Result<T, E>, s: &mut S): Result<(), DeError>
+fn deserialize_result<T: Deserialize, E: Deserialize, D: Deserializer>(d: &mut D): Result<Result<T, E>, DeError>
+fn serialize_tuple2<A: Serialize, B: Serialize, S: Serializer>(value: &(A, B), s: &mut S): Result<(), DeError>
+fn deserialize_tuple2<A: Deserialize, B: Deserialize, D: Deserializer>(d: &mut D): Result<(A, B), DeError>
 // tuple3 and tuple4 likewise; serialize_bytes and deserialize_bytes exist for the bytes shape
 ```
 
@@ -389,7 +388,7 @@ The places where a borrowed view helps are kept:
 - `TextDeserializer.new(text)` copies the input once into the `String` it owns, because the reader is a value that
   outlives the call. `from_text` therefore makes one copy of the input text; the values it builds own their own
   storage.
-- `TextDeserializer.remaining(self): str` exposes the unread part of the input as a `str` view, so a caller that wants
+- `TextDeserializer.remaining(&self): str` exposes the unread part of the input as a `str` view, so a caller that wants
   to inspect or hand off the rest of a document does not copy it.
 - A format may expose a `str` accessor on a value it has already read (for example a map value that is known to be a
   string) as an ordinary method on its own type; the framework's interfaces do not carry it.
@@ -430,8 +429,8 @@ The generated impls are:
 
 - `Name<A, B>: Serialize where A: Serialize, B: Serialize`, and the same with `Deserialize`; each type parameter gets
   one bound, and a const parameter gets none.
-- `fn serialize<__S: Serializer>(self, mut s: __S): Result<(), DeError>` and
-  `fn deserialize<__D: Deserializer>(mut d: __D): Result<Self, DeError>`. The method's format parameter is always
+- `fn serialize<__S: Serializer>(&self, s: &mut __S): Result<(), DeError>` and
+  `fn deserialize<__D: Deserializer>(d: &mut __D): Result<Self, DeError>`. The method's format parameter is always
   `__S`/`__D`, never `S`/`D`: the checker currently lets a method's generic parameter shadow an impl parameter of the
   same name, so a field of the type's own `D` parameter would bind the wrong one. Fixing the scoping is a compiler
   change, not a serialization one.
@@ -451,8 +450,8 @@ The generated impls are:
   `unknown_variant(type_name, name)`.
 - A field's type decides the reader and writer. `bool`, every integer and float width, `char`, `String`, unit, and
   `List<u8>` call their helper (`serialize_i32`, `serialize_str`, `serialize_bytes`, `deserialize_i32`, ...); a type
-  path (a user type, a type alias, or a type parameter) calls `value.serialize(mut s)` or
-  `Type.deserialize(mut d)`. The built-in containers (`List`, `Map<String, V>`, `Option`, `Result`, and tuples of
+  path (a user type, a type alias, or a type parameter) calls `value.serialize(&mut s)` or
+  `Type.deserialize(&mut d)`. The built-in containers (`List`, `Map<String, V>`, `Option`, `Result`, and tuples of
   2-4) are written out recursively by the generator instead of through the SER14 helpers, because those helpers
   require their element or part type to implement the interface and the compiler does not provide the primitive
   impls yet. The generator issues the same serializer calls and reads the same shapes, so the representation is
@@ -525,16 +524,16 @@ The public surface is:
 ```
 struct TextSerializer {
     fn new(): TextSerializer
-    fn finish(own self): String
+    fn finish(self): String
 }
 
 struct TextDeserializer {
     fn new(text: str): TextDeserializer
-    fn remaining(self): str
-    fn end(mut self): Result<(), DeError>       // no non-whitespace text left
+    fn remaining(&self): str
+    fn end(&mut self): Result<(), DeError>       // no non-whitespace text left
 }
 
-fn to_text<T: Serialize>(value: T): Result<String, DeError>
+fn to_text<T: Serialize>(value: &T): Result<String, DeError>
 fn from_text<T: Deserialize>(text: str): Result<T, DeError>
 ```
 
@@ -549,43 +548,43 @@ primitive, and what the compiler's generated impls call; having them in `std` me
 the same code is exercised by the tests.
 
 ```
-fn serialize_unit<S: Serializer>(mut s: S): Result<(), DeError>
-fn serialize_bool<S: Serializer>(mut s: S, value: bool): Result<(), DeError>
-fn serialize_i8/i16/i32/i64/isize<S: Serializer>(mut s: S, value: T): Result<(), DeError>
-fn serialize_u8/u16/u32/u64/usize<S: Serializer>(mut s: S, value: T): Result<(), DeError>
-fn serialize_f32/f64<S: Serializer>(mut s: S, value: T): Result<(), DeError>
-fn serialize_char<S: Serializer>(mut s: S, value: char): Result<(), DeError>
-fn serialize_str<S: Serializer>(mut s: S, value: str): Result<(), DeError>
-fn serialize_bytes<S: Serializer>(mut s: S, value: [u8]): Result<(), DeError>
-fn serialize_list<T: Serialize, S: Serializer>(mut s: S, value: List<T>): Result<(), DeError>
-fn serialize_map<V: Serialize, A: Allocator, S: Serializer>(mut s: S, value: Map<String, V, A>): Result<(), DeError>
-fn serialize_option<T: Serialize, S: Serializer>(mut s: S, value: Option<T>): Result<(), DeError>
-fn serialize_result<T: Serialize, E: Serialize, S: Serializer>(mut s: S, value: Result<T, E>): Result<(), DeError>
+fn serialize_unit<S: Serializer>(s: &mut S): Result<(), DeError>
+fn serialize_bool<S: Serializer>(s: &mut S, value: bool): Result<(), DeError>
+fn serialize_i8/i16/i32/i64/isize<S: Serializer>(s: &mut S, value: T): Result<(), DeError>
+fn serialize_u8/u16/u32/u64/usize<S: Serializer>(s: &mut S, value: T): Result<(), DeError>
+fn serialize_f32/f64<S: Serializer>(s: &mut S, value: T): Result<(), DeError>
+fn serialize_char<S: Serializer>(s: &mut S, value: char): Result<(), DeError>
+fn serialize_str<S: Serializer>(s: &mut S, value: str): Result<(), DeError>
+fn serialize_bytes<S: Serializer>(s: &mut S, value: [u8]): Result<(), DeError>
+fn serialize_list<T: Serialize, S: Serializer>(s: &mut S, value: &List<T>): Result<(), DeError>
+fn serialize_map<V: Serialize, A: Allocator, S: Serializer>(s: &mut S, value: &Map<String, V, A>): Result<(), DeError>
+fn serialize_option<T: Serialize, S: Serializer>(s: &mut S, value: &Option<T>): Result<(), DeError>
+fn serialize_result<T: Serialize, E: Serialize, S: Serializer>(s: &mut S, value: &Result<T, E>): Result<(), DeError>
 fn serialize_tuple2/3/4<...>(mut s: S, value: (..)): Result<(), DeError>
 
-fn deserialize_unit<D: Deserializer>(mut d: D): Result<(), DeError>
-fn deserialize_bool<D: Deserializer>(mut d: D): Result<bool, DeError>
-fn deserialize_i8/i16/i32/i64/isize<D: Deserializer>(mut d: D): Result<T, DeError>
-fn deserialize_u8/u16/u32/u64/usize<D: Deserializer>(mut d: D): Result<T, DeError>
-fn deserialize_f32/f64<D: Deserializer>(mut d: D): Result<T, DeError>
-fn deserialize_char<D: Deserializer>(mut d: D): Result<char, DeError>
-fn deserialize_str<D: Deserializer>(mut d: D): Result<String, DeError>
-fn deserialize_bytes<D: Deserializer>(mut d: D): Result<List<u8>, DeError>
-fn deserialize_list<T: Deserialize, D: Deserializer>(mut d: D): Result<List<T>, DeError>
-fn deserialize_map<V: Deserialize, D: Deserializer>(mut d: D): Result<Map<String, V>, DeError>
-fn deserialize_option<T: Deserialize, D: Deserializer>(mut d: D): Result<Option<T>, DeError>
-fn deserialize_result<T: Deserialize, E: Deserialize, D: Deserializer>(mut d: D): Result<Result<T, E>, DeError>
+fn deserialize_unit<D: Deserializer>(d: &mut D): Result<(), DeError>
+fn deserialize_bool<D: Deserializer>(d: &mut D): Result<bool, DeError>
+fn deserialize_i8/i16/i32/i64/isize<D: Deserializer>(d: &mut D): Result<T, DeError>
+fn deserialize_u8/u16/u32/u64/usize<D: Deserializer>(d: &mut D): Result<T, DeError>
+fn deserialize_f32/f64<D: Deserializer>(d: &mut D): Result<T, DeError>
+fn deserialize_char<D: Deserializer>(d: &mut D): Result<char, DeError>
+fn deserialize_str<D: Deserializer>(d: &mut D): Result<String, DeError>
+fn deserialize_bytes<D: Deserializer>(d: &mut D): Result<List<u8>, DeError>
+fn deserialize_list<T: Deserialize, D: Deserializer>(d: &mut D): Result<List<T>, DeError>
+fn deserialize_map<V: Deserialize, D: Deserializer>(d: &mut D): Result<Map<String, V>, DeError>
+fn deserialize_option<T: Deserialize, D: Deserializer>(d: &mut D): Result<Option<T>, DeError>
+fn deserialize_result<T: Deserialize, E: Deserialize, D: Deserializer>(d: &mut D): Result<Result<T, E>, DeError>
 fn deserialize_tuple2/3/4<...>(mut d: D): Result<(..), DeError>
 ```
 
-Every writer takes the serializer first and the value second, the order `serialize_i32(mut s, self.port)` and
-`serialize_list(mut s, self.items)` share. Every reader takes only the deserializer: a reader's element type comes
+Every writer takes the serializer first and the value second, the order `serialize_i32(&mut s, self.port)` and
+`serialize_list(&mut s, self.items)` share. Every reader takes only the deserializer: a reader's element type comes
 from the expected type of the call or from a value the caller names. The checker infers a function's type arguments
 from an expected type only when the two spellings match exactly, so a reader whose result is used with `?` needs the
 annotation on the call rather than on the `?` result:
 
 ```
-let read: Result<List<Leaf>, DeError> = deserialize_list(mut d)
+let read: Result<List<Leaf>, DeError> = deserialize_list(&mut d)
 let items = match read { Result.Ok(value) => value, Result.Err(e) => return Result.Err(e.field("items")) }
 ```
 
@@ -603,25 +602,25 @@ implements an interface when each of its parts does, so `List<Leaf>` implements 
 
 Two forms are written by a program:
 
-- `value.serialize(mut s)` writes a value of a built-in type. The checker lowers it to the standard library's helper
-  for the type's shape, `__serialize_<shape>` (a receiver-first form of the helper of SER14, as `value.debug(mut f)`
+- `value.serialize(&mut s)` writes a value of a built-in type. The checker lowers it to the standard library's helper
+  for the type's shape, `__serialize_<shape>` (a receiver-first form of the helper of SER14, as `value.debug(&mut f)`
   reaches `__debug_*`), so the representation is the one that helper writes.
-- `T.deserialize(mut d)` reads a value of a built-in type. The checker lowers it to the `deserialize_<shape>` helper
-  with the expected type `Result<T, DeError>`, so the helper's type arguments come from `T`, and `List<Leaf>.deserialize(mut d)?`
+- `T.deserialize(&mut d)` reads a value of a built-in type. The checker lowers it to the `deserialize_<shape>` helper
+  with the expected type `Result<T, DeError>`, so the helper's type arguments come from `T`, and `List<Leaf>.deserialize(&mut d)?`
   needs no annotation on the call. A string is read by `deserialize_str`.
 
 A generic function whose bounds are `Serialize` or `Deserialize` accepts a built-in type, and inside it the call
-`value.serialize(mut s)` or `T.deserialize(mut d)` reaches the same helpers once the type is known. A built-in type
+`value.serialize(&mut s)` or `T.deserialize(&mut d)` reaches the same helpers once the type is known. A built-in type
 that does not meet the rule is refused like any other type that does not implement an interface (E0141 at a generic
-call, E0114 for a `mut` parameter left unmarked). The rule in a `Map` is the one of SER7: a key that is not `String` is
+call, E0003 for an argument written without its `&mut`). The rule in a `Map` is the one of SER7: a key that is not `String` is
 not serialized.
 
 ```
 struct Color { red: u8, green: u8, blue: u8 }
 
 Color: Deserialize {
-    fn deserialize<D: Deserializer>(mut d: D): Result<Self, DeError> {
-        let s = String.deserialize(mut d)?
+    fn deserialize<D: Deserializer>(d: &mut D): Result<Self, DeError> {
+        let s = String.deserialize(&mut d)?
         match Color.from_hex(s.as_str()) {
             Option.Some(color) => Result.Ok(color),
             Option.None => Result.Err(DeError.new(format("Invalid hex color: {s}"))),
@@ -630,8 +629,8 @@ Color: Deserialize {
 }
 
 Color: Serialize {
-    fn serialize<S: Serializer>(self, mut s: S): Result<(), DeError> {
-        self.to_hex().serialize(mut s)
+    fn serialize<S: Serializer>(&self, s: &mut S): Result<(), DeError> {
+        self.to_hex().serialize(&mut s)
     }
 }
 ```
@@ -678,7 +677,7 @@ These are deferred and are not to be implemented early:
 - `#[remote]` (deriving for a type defined in another module or package).
 - A reflection-based structural fallback serializer (`Type.fields` at run time), a binary encoding, and a schema.
 - Inferring a generic function's type arguments through `?` and through a nested expected type: today
-  `deserialize_list(mut d)?` cannot infer its element type, which is why SER14's reader pattern annotates the call's
+  `deserialize_list(&mut d)?` cannot infer its element type, which is why SER14's reader pattern annotates the call's
   own `Result`. When the checker infers it, the pattern shrinks to one line.
 - Correct generic-parameter scoping in the checker: a method's generic parameter currently shadows an impl parameter
   of the same name (SER12). Until that is fixed, a hand-written generic impl should not name the receiver parameter
@@ -722,10 +721,10 @@ structs, enums, fields, and variants.
 | `#[skip_deserializing]` | Written on serialize; not read on deserialize (initialized from `#[default]` or `Default.default()`). |
 | `#[skip_serializing_if("fn")]` | Calls `fn(self.field): bool`; if `true`, omits the field on serialize. |
 | `#[flatten]` | Serializes/deserializes a struct or `Map<String, V>` field's entries inline into the parent struct. |
-| `#[serialize_with("fn")]` | Calls `fn(self.field, mut s): Result<(), DeError>` to serialize the field. |
-| `#[deserialize_with("fn")]` | Calls `fn(mut d): Result<T, DeError>` to deserialize the field. |
+| `#[serialize_with("fn")]` | Calls `fn(self.field, &mut s): Result<(), DeError>` to serialize the field. |
+| `#[deserialize_with("fn")]` | Calls `fn(&mut d): Result<T, DeError>` to deserialize the field. |
 | `#[with("mod")]` | Shorthand for `#[serialize_with("mod.serialize")]` and `#[deserialize_with("mod.deserialize")]`. |
-| `#[getter("fn")]` | Calls `fn(self)` to obtain the value to serialize. |
+| `#[getter("fn")]` | Calls `fn(&self)` to obtain the value to serialize. |
 
 ### Variant annotations (`variant`)
 
@@ -742,7 +741,7 @@ structs, enums, fields, and variants.
 ### Settled decisions
 
 1. **Function and type references** are passed as string literals in annotations (matching RFL16's compile-time const
-   types). The generated impl emits direct calls (`fn(self.field)`, `fn(self.field, mut s)`, `fn(mut d)`), so the
+   types). The generated impl emits direct calls (`fn(self.field)`, `fn(self.field, &mut s)`, `fn(&mut d)`), so the
    type checker verifies signatures and generic arguments with ordinary type errors (`E0003`, `E0004`).
 2. **Conversions (`#[from]`, `#[try_from]`, `#[into]`)** use associated methods `Self.from(v)`, `Self.try_from(v)`,
    and `Target.from(self)`, matching Carrot's standard `Type.from(...)` convention.
@@ -873,10 +872,10 @@ the byte/depth/node limits, and parser line/column errors. The doc examples in t
 | `derive_generic` | SER12, SER14: a generic derived type, nested derived user types, and every container shape |
 | `derive_errors` | SER6, SER8, SER12: the derived unknown/missing/duplicate field messages and an unknown variant |
 | `derive_option_missing` | SER6: an absent `Option<T>` field is `None`, a `#[default]` wins, and a field with its own reader is still required |
-| `builtin_impls` | SER3, SER7, SER14: a manual impl delegates to `String` (the newtype of issue #853), the built-in types satisfy the bounds of `to_text`/`from_text`, and `List<i32>.deserialize(mut d)` reads a list |
-| `builtin_methods` | SER2, SER14: `value.serialize(mut s)` and `T.deserialize(mut d)` on the scalars, `Map<String, V>`, a tuple, and `List<u8>` |
+| `builtin_impls` | SER3, SER7, SER14: a manual impl delegates to `String` (the newtype of issue #853), the built-in types satisfy the bounds of `to_text`/`from_text`, and `List<i32>.deserialize(&mut d)` reads a list |
+| `builtin_methods` | SER2, SER14: `value.serialize(&mut s)` and `T.deserialize(&mut d)` on the scalars, `Map<String, V>`, a tuple, and `List<u8>` |
 | `builtin_map_key` | SER7, SER14 (compile-fail, E0141): a `Map` with non-`String` keys does not implement `Serialize` |
-| `builtin_serialize_mut` | SER3, SER14 (compile-fail, E0114): `value.serialize(s)` without `mut` |
+| `builtin_serialize_mut` | SER3, SER14 (compile-fail, E0003): `value.serialize(s)` without `&mut` |
 | `tuple_hand` | SER7, SER14: `serialize_tuple2`/`deserialize_tuple2` in a hand-written impl, and the short-sequence error |
 | `json/` | SER1-SER10 in JSON (`packages/json`): a round trip, the pretty form, and the error message of malformed input |
 | `toml/` | SER1-SER10 in TOML (`packages/toml`, spec/toml.md): the canonical form, a datetime, and the reader's errors |

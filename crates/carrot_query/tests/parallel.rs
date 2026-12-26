@@ -9,8 +9,7 @@ use common::render;
 /// A program whose return origins need several passes: `view_n` calls the function after it, so each pass carries the
 /// origin of the last one a step back. Some bodies move twice, and some return a view of a local.
 fn program(functions: usize) -> String {
-    let mut text =
-        String::from("struct Item {\n    name: String,\n}\n\nfn take(own item: Item) {\n}\n\nfn main() {\n}\n");
+    let mut text = String::from("struct Item {\n    name: String,\n}\n\nfn take(item: Item) {\n}\n\nfn main() {\n}\n");
     for n in 0..functions {
         let next = if n % 10 == 9 { "&item.name".to_string() } else { format!("view_{}(item)", n + 1) };
         text += &format!("\nfn view_{n}(item: &Item): &String {{\n    {next}\n}}\n");

@@ -1233,7 +1233,7 @@ fn fuzz_signature_problem(func: &ast::FnDecl) -> Option<(String, Option<carrot_d
     if !is_bytes {
         return Some((format!("{SHAPE}; this parameter is not a `[u8]`"), Some(ty.span)));
     }
-    if param.convention != ast::Convention::Read || param.default.is_some() {
+    if param.convention != ast::Convention::Value || param.default.is_some() {
         return Some((format!("{SHAPE}, read-only and without a default"), Some(param.span)));
     }
     if let Some(ret) = &func.ret {

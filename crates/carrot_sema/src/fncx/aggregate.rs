@@ -696,7 +696,7 @@ impl FnCx<'_> {
     }
 
     pub(super) fn index(&mut self, base: &ast::Expr, index: &ast::Expr, span: Span) -> tir::Expr {
-        // The surrounding place may be written (`x[i] = v`, `&mut x[i]`, `mut x[i]`); saving the mode here lets
+        // The surrounding place may be written (`x[i] = v`, `&mut x[i]`); saving the mode here lets
         // the base of a nested index keep it while the index operand is an ordinary value expression.
         let mutable = self.write_place;
         let base = self.expr(base, None);
@@ -830,7 +830,7 @@ impl FnCx<'_> {
         error_expr(span)
     }
 
-    /// A `mut self` receiver of `index_mut` must be a mutable place (MU3); a temporary or a place behind a
+    /// A `&mut self` receiver of `index_mut` must be a mutable place (MU3); a temporary or a place behind a
     /// mutable reference is already writable.
     fn check_index_receiver(&mut self, recv: &tir::Expr, receiver: &tir::ParamSig, method: &str) {
         if receiver.by_ref && receiver.exclusive && is_place_expr(recv) && !self.place_mutable(recv) {

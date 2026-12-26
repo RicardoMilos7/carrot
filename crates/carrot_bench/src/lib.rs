@@ -257,7 +257,6 @@ pub fn check(generated: &Generated) -> (Program, Diagnostics) {
     let packages = [carrot_sema::Package {
         name: "bench".to_string(),
         is_root: true,
-        edition: Default::default(),
         deps: Vec::new(),
         root_module: Some(0),
         official: Vec::new(),

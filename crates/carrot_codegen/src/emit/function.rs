@@ -275,7 +275,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         self.temps = vec![Vec::new()];
         self.slots.clear();
         self.scopes = Vec::new();
-        // The function scope holds the `own` parameters; the body block's locals drop before them (DR3).
+        // The function scope holds the by-value parameters; the body block's locals drop before them (DR3).
         self.scopes.push(f.params.iter().copied().filter(|p| f.locals[p.0].kind == LocalKind::OwnParam).collect());
         self.flags.clear();
         self.dead_locals.clear();

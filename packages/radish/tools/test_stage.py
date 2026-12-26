@@ -1044,7 +1044,6 @@ class ProjectStaging(unittest.TestCase):
         self.text = f'''[package]
 name = "field_notes"
 version = "1.2.3"
-edition = "2027"
 
 [tool.radish]
 identifier = "org.example.field-notes"

@@ -1,0 +1,12 @@
+//@ compile-fail
+
+// A closure that must outlive the call captures by move, but a `&T` parameter is only borrowed (CL4): the
+// closure does not own `s` (E0171), and its value cannot be moved out of the borrow (E0101).
+fn make(s: &String): Fn(): String {
+    || *s //~ E0101 //~ E0171
+}
+
+fn main() {
+    let g = make(&String.from("x"))
+    println(g())
+}

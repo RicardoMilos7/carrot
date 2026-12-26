@@ -1,4 +1,0 @@
-[package]
-name = "receiver_before_2027"
-version = "0.1.0"
-edition = "2026"

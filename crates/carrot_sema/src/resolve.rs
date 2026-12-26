@@ -425,14 +425,6 @@ impl Sema<'_> {
             // An instance's signature may name a field through a `str` const argument (`T.field<F>`, RFL15).
             if let Some(&call) = self.globals.instance_origins.get(&self.fn_items[i].name) {
                 crate::types::move_to_calls(diags, diags_before, call);
-                // The template reported what is deprecated in this signature; its instances would say it again,
-                // naming their own types.
-                let kept: Vec<carrot_diag::Diagnostic> =
-                    diags.iter().skip(diags_before).filter(|d| d.code != Code::DEPRECATED).cloned().collect();
-                diags.truncate(diags_before);
-                for d in kept {
-                    diags.push(d);
-                }
             }
             if self.globals.from_methods.contains(&tir::FuncId(i))
                 && let Some(p) = sig.params.first_mut()
@@ -441,28 +433,6 @@ impl Sema<'_> {
                 p.own = true;
                 p.exclusive = true;
                 p.call_form = tir::ArgForm::Value;
-                // The parameter takes its value at every edition, so it is already written as edition 2027 writes
-                // it: the deprecation that would make it a reference does not apply (BP13).
-                if let Some(param) =
-                    self.fn_items[i].decl.params.iter().find(|p| !matches!(p.kind, ast::ParamKind::SelfParam))
-                {
-                    let at = param.span;
-                    let kept: Vec<carrot_diag::Diagnostic> = diags
-                        .iter()
-                        .skip(diags_before)
-                        .filter(|d| {
-                            !(d.code == Code::DEPRECATED
-                                && d.span.file == at.file
-                                && d.span.lo >= at.lo
-                                && d.span.hi <= at.hi)
-                        })
-                        .cloned()
-                        .collect();
-                    diags.truncate(diags_before);
-                    for d in kept {
-                        diags.push(d);
-                    }
-                }
             }
             let clean = opaque.is_none()
                 && diags.len() == diags_before
@@ -791,11 +761,6 @@ pub(crate) fn fn_signature(
     }
     let mut params = Vec::new();
     let mut has_self = false;
-    // A generated function is written in the pre-2027 forms whatever the package's edition (BP12), and what is wrong
-    // with it is not the program's to fix, so it is read as edition 2026 and never deprecated.
-    let generated = f.is_generated();
-    let edition = globals.edition_of(module);
-    let rep = Reporting { edition: if generated { edition.min(crate::Edition::E2026) } else { edition }, generated };
     for (i, p) in f.params.iter().enumerate() {
         match &p.kind {
             ast::ParamKind::SelfParam => {
@@ -808,22 +773,10 @@ pub(crate) fn fn_signature(
                 let impl_generic = subst.iter().any(|(name, _)| !f.generics.iter().any(|g| g.name.name == *name));
                 let by_value_copy =
                     is_view(st) || (!impl_generic && globals.is_copy(st) && !matches!(st, Ty::Param(_)));
-                params.push(receiver_sig(p, st, by_value_copy, rep, diags));
+                params.push(receiver_sig(p, st, by_value_copy, diags));
             }
             ast::ParamKind::Named { name, ty } => {
-                params.push(named_param_sig(
-                    p,
-                    name,
-                    ty,
-                    self_ty,
-                    subst,
-                    bounds,
-                    module,
-                    rep,
-                    is_exported,
-                    globals,
-                    diags,
-                ));
+                params.push(named_param_sig(p, name, ty, self_ty, subst, bounds, module, is_exported, globals, diags));
             }
         }
     }
@@ -843,105 +796,21 @@ pub(crate) fn fn_signature(
     sig
 }
 
-/// What a call of the signature of one function reports about its parameters: whether the function is one the
-/// compiler wrote (its deprecations are not the program's to fix), and the edition's name for the report.
-#[derive(Clone, Copy)]
-struct Reporting {
-    edition: crate::Edition,
-    /// A function generated from a declaration (`derives (Debug)` gives every token one span): what is wrong with it is
-    /// reported where it is declared, and a fix could not name its text.
-    generated: bool,
-}
-
-impl Reporting {
-    /// Whether the edition deprecates the pre-2027 parameter forms with a fix (`spec/reference-parameters.md`, BP12).
-    fn deprecates(self) -> bool {
-        self.edition == crate::Edition::E2026 && !self.generated
-    }
-}
-
-/// The note every deprecation of the parameter conventions carries.
-const MIGRATE_NOTE: &str = "`carrot fix --migrate` applies the fix and moves the package to the next edition";
-
-/// The internal signature of a receiver (`spec/reference-parameters.md`, BP14). Before edition 2027 `self` is
-/// read-only, `mut self` exclusive, and `own self` owned (CV4); from edition 2027 on `self` owns the receiver unless
-/// the type is `Copy`, `&self` borrows it, and `&mut self` borrows it exclusively (BP4). A form the edition does not
-/// have is reported and still gets the meaning it names, so the rest of the function is checked. Edition 2026
-/// deprecates the forms 2027 changes, with the fix that writes the 2027 spelling (BP12, BP13).
-fn receiver_sig(p: &ast::Param, st: &Ty, by_value_copy: bool, rep: Reporting, diags: &mut Diagnostics) -> ParamSig {
+/// The internal signature of a receiver (`spec/reference-parameters.md`, BP4 and BP14): `self` owns the receiver unless
+/// the type is `Copy`, `&self` borrows it, and `&mut self` borrows it exclusively. `mut self` is reported and read as
+/// `&mut self`, so the rest of the function is checked.
+fn receiver_sig(p: &ast::Param, st: &Ty, by_value_copy: bool, diags: &mut Diagnostics) -> ParamSig {
     use ast::Convention as C;
     use tir::ParamSurface as S;
-    let modern = rep.edition >= crate::Edition::E2027;
-    let self_lo = p.span.hi - 4;
-    let file = p.span.file;
-    match p.convention {
-        C::Ref | C::RefMut if !modern => {
-            let text = if p.convention == C::Ref { "&self" } else { "&mut self" };
-            diags
-                .error(
-                    Code::SYNTAX,
-                    p.span,
-                    format!("`{text}` needs edition 2027 (`spec/reference-parameters.md`, BP4)"),
-                )
-                .label(p.span, "this receiver is spelled with the edition 2027 syntax")
-                .help(
-                    "before edition 2027 a receiver is `self` (read-only), `mut self` (exclusive), or `own self` (moved)",
-                );
-        }
-        C::Mut if modern => {
-            diags
-                .error(
-                    Code::SYNTAX,
-                    p.span,
-                    "edition 2027 removed the `mut self` receiver: write `&mut self` (`spec/reference-parameters.md`, BP4)",
-                )
-                .label(p.span, "a `mut` receiver is not accepted here")
-                .suggest_safe(p.convention_span, "borrow the receiver exclusively with `&mut self`", "&mut");
-        }
-        C::Own if modern => {
-            diags
-                .error(
-                    Code::UNKNOWN_NAME,
-                    p.span,
-                    "edition 2027 removed `own`: a `self` receiver owns its argument (`spec/reference-parameters.md`, BP1)",
-                )
-                .label(p.span, "`own` is not accepted here")
-                .suggest_safe(Span::new(file, p.convention_span.lo, self_lo), "delete `own`", "");
-        }
-        C::Read if rep.deprecates() && !by_value_copy => {
-            diags
-                .warning(
-                    Code::DEPRECATED,
-                    p.span,
-                    "a bare `self` borrows its receiver, but edition 2027 makes it move the receiver: write `&self`",
-                )
-                .label(p.span, "borrows the receiver here")
-                .suggest_safe(Span::new(file, p.span.lo, p.span.lo), "borrow the receiver with `&self`", "&")
-                .note_without_span(MIGRATE_NOTE);
-        }
-        C::Mut if rep.deprecates() => {
-            diags
-                .warning(
-                    Code::DEPRECATED,
-                    p.span,
-                    "`mut self` is deprecated and edition 2027 removes it: write `&mut self`",
-                )
-                .label(p.span, "a `mut` receiver")
-                .suggest_safe(p.convention_span, "borrow the receiver exclusively with `&mut self`", "&mut")
-                .note_without_span(MIGRATE_NOTE);
-        }
-        C::Own if rep.deprecates() => {
-            diags
-                .warning(
-                    Code::DEPRECATED,
-                    p.span,
-                    "`own` is deprecated and edition 2027 removes it: a bare `self` moves its receiver",
-                )
-                .label(p.span, "an `own` receiver")
-                .suggest_safe(Span::new(file, p.convention_span.lo, self_lo), "delete `own`", "")
-                .note_without_span(MIGRATE_NOTE);
-        }
-        _ => {}
+    if p.convention == C::Mut {
+        diags
+            .error(
+                Code::SYNTAX,
+                p.span,
+                "`mut self` is not a receiver: write `&mut self` (`spec/reference-parameters.md`, BP4)",
+            )
+            .label(p.span, "a `mut` receiver is not accepted here")
+            .suggest_safe(p.convention_span, "borrow the receiver exclusively with `&mut self`", "&mut");
     }
     let mut sig = ParamSig {
         ty: st.clone(),
@@ -951,41 +820,24 @@ fn receiver_sig(p: &ast::Param, st: &Ty, by_value_copy: bool, rep: Reporting, di
         exclusive: false,
         name: None,
         default: None,
-        written: S::Legacy,
-        call_form: tir::ArgForm::Ref,
+        written: S::Value,
+        call_form: tir::ArgForm::Value,
     };
-    // A receiver of a `Copy` type or a view is read in either edition, so a bare `self` is no borrow at a call.
-    if by_value_copy {
-        sig.call_form = tir::ArgForm::Value;
-    }
     match p.convention {
-        C::Read if modern => {
-            sig.written = S::Value;
+        C::Value => {
             if !by_value_copy {
                 sig.by_ref = false;
                 sig.own = true;
                 sig.exclusive = true;
-                sig.call_form = tir::ArgForm::Value;
             }
         }
-        C::Read => {}
-        C::Mut => {
-            sig.exclusive = true;
-            sig.call_form = tir::ArgForm::RefMut;
-        }
-        C::Own => {
-            sig.by_ref = false;
-            sig.own = true;
-            sig.exclusive = true;
-            sig.call_form = tir::ArgForm::Value;
-        }
         C::Ref => {
-            sig.written = if modern { S::Ref } else { S::Legacy };
+            sig.written = S::Ref;
             sig.call_form = tir::ArgForm::Ref;
         }
-        C::RefMut => {
+        C::Mut | C::RefMut => {
             sig.exclusive = true;
-            sig.written = if modern { S::RefMut } else { S::Legacy };
+            sig.written = S::RefMut;
             sig.call_form = tir::ArgForm::RefMut;
         }
     }
@@ -1012,14 +864,14 @@ fn mentions_type_param(ty: &ast::Type, subst: &[(String, Ty)]) -> bool {
     }
 }
 
-/// Whether a type is a view: `str`, a slice, or a reference. A view is read where it is written (BP6, BP13), whatever
-/// edition writes it. An aggregate that holds a view is not one: it may own a closure or a list, so it is owned or
+/// Whether a type is a view: `str`, a slice, or a reference. A view is read where it is written (BP6,
+/// BP13). An aggregate that holds a view is not one: it may own a closure or a list, so it is owned or
 /// borrowed like any other value.
 fn is_view(ty: &Ty) -> bool {
     matches!(ty, Ty::Str | Ty::Slice(_) | Ty::Ref { .. })
 }
 
-/// Whether a parameter written `x: T` (edition 2027) is read-only internally: `T` is `Copy` and neither a type
+/// Whether a parameter written `x: T` is read-only internally: `T` is `Copy` and neither a type
 /// parameter nor a projection (BP14).
 pub(crate) fn copies_by_value(globals: &Globals, resolved: &Ty, written: &ast::Type, subst: &[(String, Ty)]) -> bool {
     !matches!(resolved, Ty::Param(_) | Ty::Projection { .. } | Ty::Error)
@@ -1028,19 +880,16 @@ pub(crate) fn copies_by_value(globals: &Globals, resolved: &Ty, written: &ast::T
 }
 
 /// Whether the written type is a raw pointer spelled out (`CPtr<Option<T>>`, not a `T` that stands for one): a pointer
-/// is `Copy` whatever it points to, so a parameter of that type is read-only in every instance and edition 2026's
-/// `p: CPtr<T>` stays `p: CPtr<T>` (BP13), not `&CPtr<T>`, which would be the address of the pointer.
+/// is `Copy` whatever it points to, so a parameter of that type is read-only in every instance.
 fn is_pointer_written_out(resolved: &Ty, written: &ast::Type, subst: &[(String, Ty)]) -> bool {
     matches!(resolved, Ty::CPtr(_))
         && matches!(&written.kind, ast::TypeKind::Path(segments)
             if segments.first().is_some_and(|seg| !subst.iter().any(|(name, _)| *name == seg.name.name)))
 }
 
-/// The internal signature of a named parameter (`spec/reference-parameters.md`, BP14). Before edition 2027 the
-/// convention decides (CV1-CV3); from edition 2027 on the written type does: `x: &T` and `x: &mut T` borrow, and
-/// `x: T` owns the argument, or reads a copy of it when `T` is `Copy`. Edition 2027 has no `mut` or `own`
-/// parameter: each is reported with the rewrite, and still gets the meaning it names. Edition 2026 deprecates the
-/// forms 2027 changes, with the fix that writes the 2027 spelling (BP12, BP13).
+/// The internal signature of a named parameter (`spec/reference-parameters.md`, BP1, BP2, and BP14): `x: &T` and
+/// `x: &mut T` borrow, and `x: T` owns the argument, or reads a copy of it when `T` is `Copy`. `mut x: T` is reported
+/// with the rewrite and read as `x: &mut T`, so the rest of the function is checked.
 #[allow(clippy::too_many_arguments)]
 fn named_param_sig(
     p: &ast::Param,
@@ -1050,181 +899,75 @@ fn named_param_sig(
     subst: &[(String, Ty)],
     bounds: &[(String, Vec<Bound>)],
     module: usize,
-    rep: Reporting,
     is_exported: bool,
     globals: &Globals,
     diags: &mut Diagnostics,
 ) -> ParamSig {
-    use ast::Convention as C;
     use tir::ParamSurface as S;
-    let modern = rep.edition >= crate::Edition::E2027;
-    let name_lo = name.span.lo;
-    let name = Some(name.name.clone());
-    let file = p.span.file;
-    // `mut x: T` is `x: &mut T` in edition 2027: the `mut` goes and the type gains `&mut`.
-    let mut_fix = || {
-        vec![
-            carrot_diag::Edit { span: Span::new(file, p.convention_span.lo, name_lo), replacement: String::new() },
-            carrot_diag::Edit {
-                span: Span::new(file, written.span.lo, written.span.lo),
-                replacement: "&mut ".to_string(),
-            },
-        ]
+    let marked = p.convention == ast::Convention::Mut;
+    let reference = match &written.kind {
+        ast::TypeKind::Ref { mutable, ty } if !marked => Some((*mutable, &**ty)),
+        _ => None,
     };
-    let delete_convention = Span::new(file, p.convention_span.lo, name_lo);
-    if modern {
-        let reference = match (&p.convention, &written.kind) {
-            (C::Read, ast::TypeKind::Ref { mutable, ty }) => Some((*mutable, &**ty)),
-            _ => None,
-        };
-        let value_ty = reference.map_or(written, |(_, inner)| inner);
-        let ty = globals.resolve_type_bounded(value_ty, self_ty, subst, bounds, module, diags);
-        let mut sig = ParamSig {
-            ty,
-            by_ref: true,
-            mut_param: false,
-            own: false,
-            exclusive: false,
-            name,
-            default: None,
-            written: S::Value,
-            call_form: tir::ArgForm::Value,
-        };
-        match p.convention {
-            C::Mut => {
-                diags
-                    .error(
-                        Code::SYNTAX,
-                        p.span,
-                        "edition 2027 removed the `mut` parameter: write the borrow in the type, `&mut T` (`spec/reference-parameters.md`, BP1)",
-                    )
-                    .label(p.span, "a `mut` parameter is not accepted here")
-                    .suggest_edits(
-                        "borrow the argument exclusively with `&mut`",
-                        mut_fix(),
-                        carrot_diag::Applicability::MachineApplicable,
-                    );
-                sig.mut_param = true;
-                sig.exclusive = true;
-                sig.written = S::RefMut;
-                sig.call_form = tir::ArgForm::RefMut;
-            }
-            C::Own => {
-                diags
-                    .error(
-                        Code::UNKNOWN_NAME,
-                        p.span,
-                        "edition 2027 removed `own`: a parameter owns its argument (`spec/reference-parameters.md`, BP1)",
-                    )
-                    .label(p.span, "`own` is not accepted here")
-                    .suggest_safe(delete_convention, "delete `own`", "");
-                sig.by_ref = false;
-                sig.own = true;
-                sig.exclusive = true;
-            }
-            C::Ref | C::RefMut => {}
-            C::Read => match reference {
-                Some((true, _)) => {
-                    sig.mut_param = true;
-                    sig.exclusive = true;
-                    sig.written = S::RefMut;
-                    sig.call_form = tir::ArgForm::RefMut;
-                }
-                Some((false, _)) => {
-                    sig.written = S::Ref;
-                    sig.call_form = tir::ArgForm::Ref;
-                }
-                None => {
-                    // An exported function takes its arguments by value, as C does, so its parameters own them.
-                    if is_exported || !copies_by_value(globals, &sig.ty, written, subst) {
-                        sig.by_ref = false;
-                        sig.own = true;
-                        sig.exclusive = true;
-                    }
-                }
-            },
-        }
-        return sig;
-    }
-    let ty = globals.resolve_type_bounded(written, self_ty, subst, bounds, module, diags);
-    // A read-only parameter of a type that is `Copy` or a view reads the same in edition 2027; any other borrows,
-    // which edition 2027 writes `&T` (BP13).
-    let plain = ty == Ty::Error || is_view(&ty) || copies_by_value(globals, &ty, written, subst);
+    let value_ty = reference.map_or(written, |(_, inner)| inner);
     let mut sig = ParamSig {
-        ty,
+        ty: globals.resolve_type_bounded(value_ty, self_ty, subst, bounds, module, diags),
         by_ref: true,
         mut_param: false,
         own: false,
         exclusive: false,
-        name,
+        name: Some(name.name.clone()),
         default: None,
-        written: S::Legacy,
-        call_form: if plain { tir::ArgForm::Value } else { tir::ArgForm::Ref },
+        written: S::Value,
+        call_form: tir::ArgForm::Value,
     };
-    match p.convention {
-        // A read-only parameter borrows the caller's place, so a view derived from it can be returned (RT1).
-        C::Read | C::Ref | C::RefMut => {
-            if p.convention == C::Read && !plain && rep.deprecates() {
-                diags
-                    .warning(
-                        Code::DEPRECATED,
-                        p.span,
-                        format!(
-                            "a bare `{}: {}` borrows its argument, but edition 2027 makes it own it: write `&{}`",
-                            sig.name.as_deref().unwrap_or("x"),
-                            sig.ty,
-                            sig.ty
-                        ),
-                    )
-                    .label(written.span, "borrows the argument here")
-                    .suggest_safe(
-                        Span::new(file, written.span.lo, written.span.lo),
-                        "borrow the argument with `&`",
-                        "&",
-                    )
-                    .note_without_span(MIGRATE_NOTE);
-            }
+    if marked {
+        // `mut x: T` is `x: &mut T`: the `mut` goes and the type gains `&mut`.
+        let file = p.span.file;
+        let edits = vec![
+            carrot_diag::Edit { span: Span::new(file, p.convention_span.lo, name.span.lo), replacement: String::new() },
+            carrot_diag::Edit {
+                span: Span::new(file, written.span.lo, written.span.lo),
+                replacement: "&mut ".to_string(),
+            },
+        ];
+        diags
+            .error(
+                Code::SYNTAX,
+                p.span,
+                "a parameter is not marked `mut`: write the borrow in the type, `&mut T` (`spec/reference-parameters.md`, BP1)",
+            )
+            .label(p.span, "a `mut` parameter is not accepted here")
+            .suggest_edits(
+                "borrow the argument exclusively with `&mut`",
+                edits,
+                carrot_diag::Applicability::MachineApplicable,
+            );
+    }
+    match reference {
+        Some((false, _)) => {
+            sig.written = S::Ref;
+            sig.call_form = tir::ArgForm::Ref;
         }
-        // The callee sees the caller's place, so it is passed by address and the call site marks it `mut` (CV2).
-        C::Mut => {
-            if rep.deprecates() {
-                diags
-                    .warning(
-                        Code::DEPRECATED,
-                        p.span,
-                        "a `mut` parameter is deprecated and edition 2027 removes it: write the borrow in the type, `&mut T`",
-                    )
-                    .label(p.span, "a `mut` parameter")
-                    .suggest_edits(
-                        "borrow the argument exclusively with `&mut`",
-                        mut_fix(),
-                        carrot_diag::Applicability::MachineApplicable,
-                    )
-                    .note_without_span(MIGRATE_NOTE);
-            }
-            sig.mut_param = true;
-            sig.exclusive = true;
-            sig.call_form = tir::ArgForm::RefMut;
-        }
-        C::Own => {
-            if rep.deprecates() {
-                diags
-                    .warning(
-                        Code::DEPRECATED,
-                        p.span,
-                        "`own` is deprecated and edition 2027 removes it: a bare parameter owns its argument",
-                    )
-                    .label(p.span, "an `own` parameter")
-                    .suggest_safe(delete_convention, "delete `own`", "")
-                    .note_without_span(MIGRATE_NOTE);
-            }
+        Some((true, _)) => set_exclusive_borrow(&mut sig),
+        None if marked => set_exclusive_borrow(&mut sig),
+        // An exported function takes its arguments by value, as C does, so its parameters own them.
+        None if is_exported || !copies_by_value(globals, &sig.ty, written, subst) => {
             sig.by_ref = false;
             sig.own = true;
             sig.exclusive = true;
-            sig.call_form = tir::ArgForm::Value;
         }
+        None => {}
     }
     sig
+}
+
+/// Makes `sig` the signature of a parameter written `x: &mut T`.
+fn set_exclusive_borrow(sig: &mut ParamSig) {
+    sig.mut_param = true;
+    sig.exclusive = true;
+    sig.written = tir::ParamSurface::RefMut;
+    sig.call_form = tir::ArgForm::RefMut;
 }
 
 /// The signature of a `c` function: every parameter is passed by value, and only C-compatible types may
@@ -1243,11 +986,11 @@ fn extern_signature(f: &ast::FnDecl, module: usize, globals: &Globals, diags: &m
             diags.error(Code::C_ABI, p.span, "a `c` function cannot take `self`");
             continue;
         }
-        if p.convention != ast::Convention::Read {
+        if p.convention != ast::Convention::Value {
             diags.error(
                 Code::C_ABI,
                 p.span,
-                "a `c` function parameter is always passed by value; `mut` and `own` do not apply",
+                "a `c` function parameter is always passed by value; `mut` does not apply",
             );
         }
         let ast::ParamKind::Named { ty, .. } = &p.kind else { continue };
@@ -1274,7 +1017,7 @@ fn extern_signature(f: &ast::FnDecl, module: usize, globals: &Globals, diags: &m
             exclusive: false,
             name: None,
             default: None,
-            written: tir::ParamSurface::Legacy,
+            written: tir::ParamSurface::Builtin,
             call_form: tir::ArgForm::Value,
         });
     }

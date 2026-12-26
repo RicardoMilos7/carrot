@@ -90,7 +90,7 @@ looped over at run time too.
 
 `name`, `size`, `align`, `fields`, `variants`, `kind`, `path`, `params`, and `len` are reserved on every type. An
 associated function without `self` named one of them, or an enum variant named one of them, would be ambiguous with the
-member and is E0231. A method with `self` (`fn name(self): String`) is called on a value and does not conflict.
+member and is E0231. A method with `self` (`fn name(&self): String`) is called on a value and does not conflict.
 `Element` and `Type` are not reserved: they are capitalized like types, and they only mean the reflection member on an
 array or slice type and on a loop variable.
 
@@ -140,7 +140,7 @@ instance (RFL15).
 
 ```
 interface Describe {
-    fn describe(self): String { ... }
+    fn describe(&self): String { ... }
 }
 ```
 
@@ -304,7 +304,7 @@ struct Builder<T: Default> {
 }
 
 Builder<T> {
-    fn set<const F: str>(own self, own v: T.field<F>): Builder<T> {
+    fn set<const F: str>(self, v: T.field<F>): Builder<T> {
         let mut b = self
         b.value.{F} = v
         b.set |= 1 << T.field_index<F>

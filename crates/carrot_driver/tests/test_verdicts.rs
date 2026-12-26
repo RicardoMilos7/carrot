@@ -61,7 +61,7 @@ fn actual_pass_replay_changed_selection_failure_revocation_and_corruption() {
     let project = Project(std::env::temp_dir().join(format!("carrot-vd-{}-{unique}", std::process::id())));
     let pkg = &project.0;
     fs::create_dir_all(pkg.join("src")).unwrap();
-    fs::write(pkg.join("carrot.toml"), "[package]\nname = \"verdicts\"\nedition = \"2027\"\n").unwrap();
+    fs::write(pkg.join("carrot.toml"), "[package]\nname = \"verdicts\"\n").unwrap();
     let src = pkg.join("src/main.ct");
     fs::write(&src, SOURCE).unwrap();
     counts(&run(pkg, &[], &[], true), 3, 0);
@@ -109,7 +109,7 @@ test "format" { assert_eq(format("{:?}", shift(&Point { x: 1, y: 2 }, 0)).len(),
     let project = Project(std::env::temp_dir().join(format!("carrot-vv-{}-{unique}", std::process::id())));
     let pkg = &project.0;
     fs::create_dir_all(pkg.join("src")).unwrap();
-    fs::write(pkg.join("carrot.toml"), "[package]\nname = \"values\"\nedition = \"2027\"\n").unwrap();
+    fs::write(pkg.join("carrot.toml"), "[package]\nname = \"values\"\n").unwrap();
     let src = pkg.join("src/main.ct");
     fs::write(&src, VALUES).unwrap();
     counts(&run(pkg, &[], &[], true), 3, 0);
@@ -129,7 +129,7 @@ fn real_daemon_uses_the_same_receipts_across_restart_standalone_and_revocation()
     let project = Project(tmp.join(format!("cv-{}-{unique}", std::process::id())));
     let pkg = &project.0;
     fs::create_dir_all(pkg.join("src")).unwrap();
-    fs::write(pkg.join("carrot.toml"), "[package]\nname = \"ledger_client\"\nedition = \"2027\"\n").unwrap();
+    fs::write(pkg.join("carrot.toml"), "[package]\nname = \"ledger_client\"\n").unwrap();
     let src = pkg.join("src/main.ct");
     fs::write(&src, SOURCE).unwrap();
     let command = |root: &Path| {
@@ -206,7 +206,7 @@ fn stdio_daemon_replays_and_revokes_passes_written_by_real_runner_processes() {
     let target = pkg.join("custom-out");
     let env = [("CARROT_TARGET_DIR", target.to_str().unwrap()), ("CARROT_DAEMON", "0")];
     fs::create_dir_all(pkg.join("src")).unwrap();
-    fs::write(pkg.join("carrot.toml"), "[package]\nname = \"proofs\"\nedition = \"2027\"\n").unwrap();
+    fs::write(pkg.join("carrot.toml"), "[package]\nname = \"proofs\"\n").unwrap();
     let src = pkg.join("src/main.ct");
     let good = "fn value(): i32 { 4 }\ntest \"value\" { assert(value() == 4)? }\n";
     fs::write(&src, good).unwrap();
@@ -274,7 +274,7 @@ fn embedded_bytes_materialized_constants_and_isolation_environment_invalidate_on
     let project = Project(std::env::temp_dir().join(format!("carrot-verdict-input-{}-{t}", std::process::id())));
     let pkg = &project.0;
     fs::create_dir_all(pkg.join("src")).unwrap();
-    fs::write(pkg.join("carrot.toml"), "[package]\nname=\"proof_inputs\"\nedition=\"2027\"\n").unwrap();
+    fs::write(pkg.join("carrot.toml"), "[package]\nname=\"proof_inputs\"\n").unwrap();
     let src = pkg.join("src/main.ct");
     let fixture = pkg.join("src/weight.bin");
     let text = concat!(

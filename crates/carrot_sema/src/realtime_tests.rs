@@ -16,7 +16,6 @@ fn analyze(source: &str) -> (Program, Vec<String>) {
         Package {
             name: "std".into(),
             is_root: false,
-            edition: Default::default(),
             deps: vec![],
             root_module: None,
             official: vec![],
@@ -28,7 +27,6 @@ fn analyze(source: &str) -> (Program, Vec<String>) {
         Package {
             name: "pcm_realtime".into(),
             is_root: true,
-            edition: Default::default(),
             deps: vec![("std".into(), 0)],
             root_module: None,
             official: vec![],

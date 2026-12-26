@@ -444,7 +444,7 @@ Mutex<T> {
         }
     }
 
-    /// An exclusive view of the value. No lock is taken: `mut self` already says that nobody else can reach the mutex.
+    /// An exclusive view of the value. No lock is taken: `&mut self` already says that nobody else can reach the mutex.
     ///
     /// ```
     /// let mut m = Mutex.new(3)
@@ -789,7 +789,7 @@ RwLock<T> {
         }
     }
 
-    /// An exclusive view of the value. No lock is taken: `mut self` says nobody else can reach the lock.
+    /// An exclusive view of the value. No lock is taken: `&mut self` says nobody else can reach the lock.
     ///
     /// ```
     /// let mut lock = RwLock.new(1)
@@ -1425,7 +1425,7 @@ test "shared get view" {
 // Tests moved from tests/s2_shared (issue #1145).
 
 // The operations of `Mutex<T>` on one task (spec/shared.md, SH8): `lock` runs the closure with the value and returns its
-// result, `try_lock` never waits, `get_mut` needs no lock because `mut self` says nobody else can reach the mutex, and
+// result, `try_lock` never waits, `get_mut` needs no lock because `&mut self` says nobody else can reach the mutex, and
 // `into_inner` takes the value out. A lock closure is `FnOnce`, so what it captures moves into it: a second handle of a
 // `Shared` is how the nested call reaches the mutex that is already held.
 

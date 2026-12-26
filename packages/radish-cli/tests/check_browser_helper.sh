@@ -13,7 +13,6 @@ cat >"$work/carrot.toml" <<'MANIFEST'
 [package]
 name = "browser_helper_smoke"
 version = "0.1.0"
-edition = "2027"
 MANIFEST
 cat >"$work/src/main.ct" <<'CARROT'
 use helper_process.{HelperError, run_bundle_helper}

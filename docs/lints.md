@@ -269,7 +269,7 @@ fn main() {
 ## L0009: unreachable_code
 
 A statement follows one that never completes: a `return`, `break`, or `continue`, a call to `panic`, `unreachable`, `todo`,
-`unimplemented`, `process.exit` or to a function declared `: !`, a `loop` without a `break`, or an `if` or `match` whose
+`process.exit` or to a function declared `: !`, a `loop` without a `break`, or an `if` or `match` whose
 every branch does one of those. The statement can never run.
 
 **How to fix:** delete the unreachable statement, or the statement before it if that one was the mistake.
@@ -328,7 +328,7 @@ fn main() {
 
 A `Copy` value of 64 bytes or more is passed by value to a function inside a loop, so every iteration copies it.
 
-**How to fix:** change the parameter to a borrow (`x: &T` at edition 2027; drop `own` before it), or call the function
+**How to fix:** change the parameter to a borrow (`x: &T`), or call the function
 once outside the loop.
 
 <!-- lint-example: L0012 -->
@@ -361,7 +361,7 @@ fn main() {
 
 ## L0013: unused_mut
 
-A variable is declared `mut` but is never assigned, borrowed mutably, or passed where a `mut` argument is expected.
+A variable is declared `mut` but is never assigned, borrowed mutably, or passed where a `&mut` argument is expected.
 
 **How to fix:** remove `mut`. `--fix` does this. A variable that a closure writes, or that a mutable slice is taken from,
 counts as mutated.
@@ -378,11 +378,10 @@ fn main() {
 ## L0014: borrow_could_own
 
 A `priv` function takes a parameter by borrow and then clones it, while every caller in the package passes a temporary or a
-local it never uses again. If the parameter were `own`, the callers would hand the value over and the function would use
+local it never uses again. If the parameter were taken by value, the callers would hand the value over and the function would use
 it without the copy.
 
-**How to fix:** take the parameter by value and use it directly instead of cloning: `x: T` instead of `x: &T` at edition
-2027, `own x: T` before it. The lint only looks at `priv` functions,
+**How to fix:** take the parameter by value and use it directly instead of cloning: `x: T` instead of `x: &T`. The lint only looks at `priv` functions,
 since a public function's callers are not all known.
 
 <!-- lint-example: L0014 -->

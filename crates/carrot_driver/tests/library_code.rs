@@ -146,16 +146,16 @@ impl TempDir {
 /// `app` uses `middle`, which uses `base`.
 fn workspace(tag: &str) -> TempDir {
     let dir = TempDir::new(tag);
-    dir.write("base/carrot.toml", "[package]\nname = \"base\"\nversion = \"0.1.0\"\nedition = \"2027\"\n");
+    dir.write("base/carrot.toml", "[package]\nname = \"base\"\nversion = \"0.1.0\"\n");
     dir.write("base/src/base.ct", BASE);
     dir.write(
         "middle/carrot.toml",
-        "[package]\nname = \"middle\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[dependencies]\nbase = { path = \"../base\" }\n",
+        "[package]\nname = \"middle\"\nversion = \"0.1.0\"\n\n[dependencies]\nbase = { path = \"../base\" }\n",
     );
     dir.write("middle/src/middle.ct", MIDDLE);
     dir.write(
         "app/carrot.toml",
-        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[dependencies]\nmiddle = { path = \"../middle\" }\nbase = { path = \"../base\" }\n",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nmiddle = { path = \"../middle\" }\nbase = { path = \"../base\" }\n",
     );
     dir.write("app/src/main.ct", APP);
     dir
@@ -195,7 +195,7 @@ fn run(exe: &Path) -> String {
 #[test]
 fn exported_c_fn_in_a_library_dependency_is_defined_once() {
     let dir = TempDir::new("exported-library");
-    dir.write("base/carrot.toml", "[package]\nname = \"base\"\nversion = \"0.1.0\"\nedition = \"2027\"\n");
+    dir.write("base/carrot.toml", "[package]\nname = \"base\"\nversion = \"0.1.0\"\n");
     // Two archive providers and an export in the final executable must compare equal for the
     // same private function. A different target remains distinct. The record also exercises
     // an indirect/sret C ABI rather than just the scalar calling convention.
@@ -236,7 +236,7 @@ fn exported_c_fn_in_a_library_dependency_is_defined_once() {
     dir.write("base/src/base.ct", &module);
     dir.write(
         "app/carrot.toml",
-        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[dependencies]\nbase = { path = \"../base\" }\n",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nbase = { path = \"../base\" }\n",
     );
     dir.write(
         "app/src/main.ct",
@@ -541,11 +541,11 @@ fn main() {
 #[test]
 fn an_archive_leaves_out_what_only_the_tests_of_its_library_use() {
     let dir = TempDir::new("hiding");
-    dir.write("kit/carrot.toml", "[package]\nname = \"kit\"\nversion = \"0.1.0\"\nedition = \"2027\"\n");
+    dir.write("kit/carrot.toml", "[package]\nname = \"kit\"\nversion = \"0.1.0\"\n");
     dir.write("kit/src/kit.ct", HIDING);
     dir.write(
         "app/carrot.toml",
-        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[dependencies]\nkit = { path = \"../kit\" }\n",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nkit = { path = \"../kit\" }\n",
     );
     dir.write("app/src/main.ct", HIDING_APP);
     for profile in ["dev", "release"] {
@@ -609,11 +609,11 @@ fn instances() -> String {
 #[test]
 fn an_optimized_archive_compiles_identical_instances_once() {
     let dir = TempDir::new("instances");
-    dir.write("kit/carrot.toml", "[package]\nname = \"kit\"\nversion = \"0.1.0\"\nedition = \"2027\"\n");
+    dir.write("kit/carrot.toml", "[package]\nname = \"kit\"\nversion = \"0.1.0\"\n");
     dir.write("kit/src/kit.ct", &instances());
     dir.write(
         "app/carrot.toml",
-        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[dependencies]\nkit = { path = \"../kit\" }\n",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nkit = { path = \"../kit\" }\n",
     );
     // A direct call of each instance, one a program makes itself, and one through a function value.
     let mut app = String::from("use kit\n\nfn main() {\n    let mut sum: i64 = 0\n");
@@ -807,11 +807,11 @@ fn a_packaged_compiler_uses_the_std_it_came_with() {
 
 /// Official packages for a bundle: `shout` uses `mark`, and `tally` has a constant read from a file and a static.
 const OFFICIAL: &[(&str, &str)] = &[
-    ("mark/carrot.toml", "[package]\nname = \"mark\"\nversion = \"0.1.0\"\nedition = \"2027\"\n"),
+    ("mark/carrot.toml", "[package]\nname = \"mark\"\nversion = \"0.1.0\"\n"),
     ("mark/src/mark.ct", "fn bang(): i32 {\n    33\n}\n"),
-    ("shout/carrot.toml", "[package]\nname = \"shout\"\nversion = \"0.1.0\"\nedition = \"2027\"\n"),
+    ("shout/carrot.toml", "[package]\nname = \"shout\"\nversion = \"0.1.0\"\n"),
     ("shout/src/shout.ct", "use mark.bang\n\nfn loud(): i32 {\n    bang() + 1\n}\n"),
-    ("tally/carrot.toml", "[package]\nname = \"tally\"\nversion = \"0.1.0\"\nedition = \"2027\"\n"),
+    ("tally/carrot.toml", "[package]\nname = \"tally\"\nversion = \"0.1.0\"\n"),
     ("tally/src/count.txt", "40"),
     (
         "tally/src/tally.ct",
@@ -911,9 +911,7 @@ fn a_packaged_compiler_uses_the_official_packages_it_came_with() {
 #[test]
 fn an_unused_official_package_adds_no_methods_to_a_librarys_types() {
     let dir = TempDir::new("dormant-impl");
-    let manifest = |name: &str, rest: &str| {
-        format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2027\"\n{rest}")
-    };
+    let manifest = |name: &str, rest: &str| format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n{rest}");
     dir.write("packages/mark/carrot.toml", &manifest("mark", ""));
     dir.write("packages/mark/src/mark.ct", "fn bang(): i32 {\n    33\n}\n");
     dir.write("packages/keeper/carrot.toml", &manifest("keeper", ""));
@@ -986,7 +984,7 @@ fn library_layers_that_extend_one_std_type_each_see_their_own_packages() {
         } else {
             format!("\n[dependencies]\n{dependency} = {{ path = \"../{dependency}\" }}\n")
         };
-        format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2027\"\n{table}")
+        format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n{table}")
     };
     let mut below = String::new();
     for (value, name) in ["one", "two", "three"].into_iter().enumerate() {
@@ -1088,13 +1086,13 @@ fn parallel_library_and_program_builds_match_single_job() {
 #[test]
 fn official_packages_do_not_embed_c_shims() {
     let dir = TempDir::new("official-native");
-    let manifest = "[package]\nname = \"gpu\"\nversion = \"0.1.0\"\nedition = \"2027\"\n";
+    let manifest = "[package]\nname = \"gpu\"\nversion = \"0.1.0\"\n";
     for root in ["official", "other"] {
         dir.write(&format!("{root}/gpu/carrot.toml"), manifest);
         dir.write(&format!("{root}/gpu/src/gpu.ct"), "fn answer(): i32 {\n    42\n}\n");
         dir.write(&format!("{root}/gpu/native/carrot_gpu.c"), "#error not part of this compiler\n");
     }
-    let app = "[package]\nname = \"probe\"\nversion = \"0.1.0\"\nedition = \"2027\"\n[lib]\nkind = \"static\"\n";
+    let app = "[package]\nname = \"probe\"\nversion = \"0.1.0\"\n[lib]\nkind = \"static\"\n";
     dir.write("probe/src/lib.ct", "use gpu\n\nc fn probe(): i32 {\n    gpu.answer()\n}\n");
     let archive = dir.0.join(if cfg!(windows) { "probe.lib" } else { "probe.a" });
     for official in [true, false] {
@@ -1125,7 +1123,7 @@ fn official_doc_tests_keep_the_tested_entry_identity() {
     let dir = TempDir::new("official-doc-entry");
     let fixtures = ["fonts", "gpu", "radish", "plain"];
     for name in fixtures {
-        let manifest = format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2027\"\n");
+        let manifest = format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n");
         let source = format!(
             "//! ```\n//! use {name}.probe\n//! let _ = probe()\n//! ```\n\n\
              fn probe(): i32 {{\n    42\n}}\n\n\
@@ -1232,7 +1230,7 @@ fn shared_codegen_timings_reports_archive_and_program_workers() {
 #[test]
 fn direct_and_legacy_archive_policies_rebuild_parity_instead_of_reusing_the_wrong_executable() {
     let t = TempDir::new("direct-parity");
-    t.write("app/carrot.toml", "[package]\nname=\"app\"\nversion=\"0.1.0\"\nedition=\"2027\"\n");
+    t.write("app/carrot.toml", "[package]\nname=\"app\"\nversion=\"0.1.0\"\n");
     t.write("app/src/main.ct", PROGRAM);
     let exe = t.0.join(if cfg!(windows) { "result.exe" } else { "result" });
     for profile in ["dev", "release"] {
@@ -1268,11 +1266,8 @@ fn direct_and_legacy_archive_policies_rebuild_parity_instead_of_reusing_the_wron
 #[test]
 fn edited_dependency_reuses_verified_members_and_repairs_corruption() {
     let t = TempDir::new("backing-members");
-    t.write("base/carrot.toml", "[package]\nname=\"base\"\nversion=\"0.1.0\"\nedition=\"2027\"\n");
-    t.write(
-        "app/carrot.toml",
-        "[package]\nname=\"app\"\nversion=\"0.1.0\"\nedition=\"2027\"\n[dependencies]\nbase={path=\"../base\"}\n",
-    );
+    t.write("base/carrot.toml", "[package]\nname=\"base\"\nversion=\"0.1.0\"\n");
+    t.write("app/carrot.toml", "[package]\nname=\"app\"\nversion=\"0.1.0\"\n[dependencies]\nbase={path=\"../base\"}\n");
     t.write("app/src/main.ct", "use base.k0\nfn main() { println(k0(17).to_string()) }\n");
     let binary = t.0.join(if cfg!(windows) { "out.exe" } else { "out" });
     let build = |delta: i32, home: &str| {
@@ -1345,7 +1340,7 @@ fn packaging_an_automatic_eligible_program_still_compiles_its_native_archives() 
     let dir = TempDir::new("bundle-backend");
     dir.write("packages/mark/carrot.toml", OFFICIAL[0].1);
     dir.write("packages/mark/src/mark.ct", OFFICIAL[1].1);
-    dir.write("app/carrot.toml", "[package]\nname=\"app\"\nversion=\"0.1.0\"\nedition=\"2027\"\n");
+    dir.write("app/carrot.toml", "[package]\nname=\"app\"\nversion=\"0.1.0\"\n");
     dir.write("app/src/main.ct", "use mark\n\nfn main() {\n    println(\"ready\")\n}\n");
     let build = |bundle| {
         let out = Command::new(env!("CARGO_BIN_EXE_carrot"))

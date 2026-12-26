@@ -24,7 +24,7 @@ def write_fixture(root):
     for name in ("app", "kernels"):
         pkg = root / name
         (pkg / "src").mkdir(parents=True)
-        manifest = f'[package]\nname="{name}"\nversion="0.1.0"\nedition="2027"\n'
+        manifest = f'[package]\nname="{name}"\nversion="0.1.0"\n'
         if name == "app":
             manifest += '[dependencies]\nkernels={path="../kernels"}\n'
         (pkg / "carrot.toml").write_text(manifest, encoding="utf-8")

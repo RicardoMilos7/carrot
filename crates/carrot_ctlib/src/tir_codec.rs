@@ -488,7 +488,7 @@ crate::codec_enum!(ArgForm {
     2 => RefMut,
 });
 crate::codec_enum!(ParamSurface {
-    0 => Legacy,
+    0 => Builtin,
     1 => Ref,
     2 => RefMut,
     3 => Value,

@@ -3,20 +3,20 @@
 version = 1
 
 [[package]]
+name = "beet"
+version = "0.1.0"
+dependencies = ["markdown"]
+
+[[package]]
 name = "html"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:226823169aa29f97372ea190267dc6d40222c0b3989030b46c84e55a952f7ccb"
+checksum = "sha256:b2855c8e19a469bf1812a11b63134c3cf046e29f912031f7989a9faf20ea2dca"
 dependencies = []
 
 [[package]]
 name = "markdown"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:3b0c83b848d58057440f50ba38298055f82b34796a0ff44fdbb9b816dbe6e6ab"
+checksum = "sha256:f8a3a9759d60709b6268a15c38766aa0195165076492eeefbb5a7ff23b094ac8"
 dependencies = ["html"]
-
-[[package]]
-name = "beet"
-version = "0.1.0"
-dependencies = ["markdown"]

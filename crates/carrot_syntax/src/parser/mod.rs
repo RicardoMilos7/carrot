@@ -475,7 +475,7 @@ mod tests {
             "fn String.shout(self): String { self }\n\
              fn List<T>.largest(self): T where T: Copy + Ord { self[0] }\n\
              fn sh.Square.area(self): i32 { 1 }\n\
-             fn Holder.pair<U>(self, own other: U): (i32, U) { (0, other) }\n\
+             fn Holder.pair<U>(&self, other: U): (i32, U) { (0, other) }\n\
              fn plain() {}\n",
         );
         assert_eq!(out, "");
@@ -516,31 +516,53 @@ mod tests {
             ["U"],
             "`<U>` after the method name is the method's generic list"
         );
-        assert!(matches!(pair.func.params[1].convention, Convention::Own));
+        assert!(matches!(pair.func.params[1].convention, Convention::Value));
     }
 
     #[test]
     fn receivers_are_self_ref_self_and_mut_ref_self() {
-        // Edition 2027's receivers (`spec/reference-parameters.md`, BP4) parse in every edition; sema reports the ones
-        // an edition does not have. The convention's span covers what is written before `self`.
+        // `spec/reference-parameters.md`, BP4. The convention's span covers what is written before `self`. `mut self`
+        // parses, and the checker reports it with the fix.
         let src = "Counter {
     fn a(self) {}
     fn b(&self) {}
     fn c(&mut self, by: i32) {}
-    fn d(own self) {}
+    fn d(mut self) {}
 }
 ";
         let (file, out) = render(src);
         assert_eq!(out, "");
         let Item::Impl(block) = &file.items[0] else { panic!("an impl block") };
         let conventions: Vec<Convention> = block.methods.iter().map(|f| f.params[0].convention).collect();
-        assert_eq!(conventions, [Convention::Read, Convention::Ref, Convention::RefMut, Convention::Own]);
+        assert_eq!(conventions, [Convention::Value, Convention::Ref, Convention::RefMut, Convention::Mut]);
         let written = |i: usize| {
             let span = block.methods[i].params[0].convention_span;
             &src[span.lo as usize..span.hi as usize]
         };
-        assert_eq!((written(0), written(1), written(2), written(3)), ("", "&", "&mut", "own"));
+        assert_eq!((written(0), written(1), written(2), written(3)), ("", "&", "&mut", "mut"));
         assert_eq!(block.methods[2].params.len(), 2);
+    }
+
+    #[test]
+    fn own_is_an_ordinary_name() {
+        let (_, out) = render(
+            "use own\nstruct S {\n    own: i32,\n}\nfn own(own: i32, x: own.own): i32 {\n    let own = own\n    own\n}\n",
+        );
+        assert_eq!(out, "");
+    }
+
+    #[test]
+    fn an_old_own_marker_is_reported_and_the_parameter_is_kept() {
+        let (file, out) = render("fn f(own x: String) {}\nS {\n    fn g(own self) {}\n}\n");
+        assert_eq!(
+            out,
+            "t.ct:1:10: error[E0001]: expected `:`, found a name: `own` is not a parameter marker\n\
+             t.ct:3:14: error[E0001]: expected `:`, found `self`: `own` is not a parameter marker\n"
+        );
+        let Item::Fn(f) = &file.items[0] else { panic!("a function") };
+        assert!(matches!(&f.params[0].kind, ParamKind::Named { name, .. } if name.name == "x"));
+        let Item::Impl(block) = &file.items[1] else { panic!("an impl block") };
+        assert!(matches!(block.methods[0].params[0].kind, ParamKind::SelfParam));
     }
 
     #[test]

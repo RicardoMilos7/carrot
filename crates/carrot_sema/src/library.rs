@@ -34,7 +34,6 @@ pub struct Described<'a> {
     pub library: Library,
     /// The hash of its content when it is already known ([`crate::Package::content`]).
     pub content: Option<&'a str>,
-    pub edition: crate::Edition,
     pub deps: &'a [(String, usize)],
     pub root_module: Option<usize>,
     /// Per module: its path, the path of its file, and its text.
@@ -48,7 +47,7 @@ pub struct Chain {
     pub order: Vec<usize>,
     /// The key of each one, in the same order: its own content and the key before it.
     pub keys: Vec<String>,
-    /// The hash of each one's own content: its name, edition, dependencies, and modules.
+    /// The hash of each one's own content: its name, dependencies, and modules.
     pub contents: Vec<String>,
 }
 
@@ -89,9 +88,9 @@ pub fn chain(packages: &[Described<'_>]) -> Chain {
 }
 
 /// The format of the checked state in a library, part of every key.
-const MAGIC: &[u8] = b"carrot-library-4\0";
+const MAGIC: &[u8] = b"carrot-library-5\0";
 
-/// The hash of what a package is: its name, edition, dependencies, and modules.
+/// The hash of what a package is: its name, dependencies, and modules.
 fn content(package: &Described<'_>, packages: &[Described<'_>]) -> String {
     let mut hasher = Sha256::new();
     let mut text = |part: &str| {
@@ -99,7 +98,6 @@ fn content(package: &Described<'_>, packages: &[Described<'_>]) -> String {
         hasher.update(part.as_bytes());
     };
     text(package.name);
-    text(package.edition.as_str());
     text(&format!("{:?}", package.root_module));
     for (name, dep) in package.deps {
         text(name);
@@ -433,7 +431,6 @@ fn library_data(
     };
     let data = LibraryData {
         name: package.name.clone(),
-        edition: package.edition.as_str().to_string(),
         root_module: package.root_module,
         key: key.to_string(),
         interface_hash,
@@ -492,7 +489,6 @@ pub struct BundleLayer {
     pub key: String,
     /// The hash of its content ([`Chain::contents`]).
     pub content: String,
-    pub edition: String,
     pub root_module: Option<usize>,
     /// Its dependencies: the name its `use` items write, and the package's name.
     pub deps: Vec<(String, String)>,
@@ -500,7 +496,7 @@ pub struct BundleLayer {
 }
 
 carrot_ctlib::codec_struct!(Bundle { layers });
-carrot_ctlib::codec_struct!(BundleLayer { name, key, content, edition, root_module, deps, link_libs });
+carrot_ctlib::codec_struct!(BundleLayer { name, key, content, root_module, deps, link_libs });
 
 /// Whether this run makes the bundle of the official packages (`CARROT_MAKE_BUNDLE=1`): a release does, by building a
 /// program that uses every official package (`docs/releasing.md`).
@@ -561,7 +557,6 @@ pub(crate) fn write_bundle(packages: &[crate::Package<'_>], chain: &Chain, count
                 name: package.name.clone(),
                 key: key.clone(),
                 content: content.clone(),
-                edition: package.edition.as_str().to_string(),
                 root_module: package.root_module,
                 deps: (package.deps.iter()).map(|(name, dep)| (name.clone(), packages[*dep].name.clone())).collect(),
                 link_libs: package.link_libs.clone(),

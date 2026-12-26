@@ -208,7 +208,6 @@ const SNIPPETS: &[&str] = &[
     "continue",
     "let",
     "mut",
-    "own",
     "self",
     "Self",
     "as",

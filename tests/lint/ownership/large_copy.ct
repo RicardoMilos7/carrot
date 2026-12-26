@@ -1,0 +1,48 @@
+// A large `Copy` value passed by value inside a loop (spec/lint.md LN22): 64 bytes or more.
+// A type parameter's value is copied for the callee; a by-value parameter of a concrete `Copy` type is passed by address.
+
+struct Big: Copy, Clone {
+    a: i64
+    b: i64
+    c: i64
+    d: i64
+    e: i64
+    f: i64
+    g: i64
+    h: i64
+}
+
+struct Small: Copy, Clone {
+    a: i64
+    b: i64
+}
+
+fn keep<T>(value: T): T {
+    value
+}
+
+fn read_big(b: Big): i64 {
+    b.a
+}
+
+fn borrow_big(b: &Big): i64 {
+    b.h
+}
+
+fn main() {
+    let big = Big { a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, h: 8 }
+    let small = Small { a: 1, b: 2 }
+    let mut total: i64 = keep(big).a // outside a loop: copied once
+    for _k in 0..3 {
+        total = total + keep(big).a //~ L0012
+        total = total + borrow_big(&big)
+        total = total + read_big(big)
+        total = total + keep(small).a
+    }
+    let mut n = 0
+    while n < 2 {
+        total = total + keep(big).a //~ L0012
+        n = n + 1
+    }
+    println("{}", total)
+}

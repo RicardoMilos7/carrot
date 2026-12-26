@@ -13,7 +13,7 @@ use crate::{Ctx, Finding, Lint};
 use carrot_syntax::ast::*;
 use std::collections::HashSet;
 
-const NEVER_RETURNS: [&str; 5] = ["panic", "unreachable", "todo", "unimplemented", "exit"];
+const NEVER_RETURNS: [&str; 4] = ["panic", "unreachable", "todo", "exit"];
 
 pub fn check(cx: &Ctx, out: &mut Vec<Finding>) {
     for source in &cx.input.files {

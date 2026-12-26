@@ -24,7 +24,7 @@ repl`, and `carrot test --interpret`. The reasons, recorded so the decision can 
   already correct over the tree. Issue #159 (introduce `carrot_mir`) is closed as not chosen; a MIR stays on the
   "when wanted" list.
 - The interpreter shares the memory rules instead of re-deriving them: it only runs programs the memory checks
-  accepted, it reads the tree's own ownership facts (parameter conventions, `own` parameters, owned and view
+  accepted, it reads the tree's own ownership facts (parameter conventions, owned and view
   pattern bindings, `Drop` implementations), and it moves values out of their places exactly where the tree moves
   them.
 - Evaluation behaves like compiled code of the same profile: integer overflow panics in a debug build and wraps in a
@@ -202,7 +202,7 @@ The default is 10,000,000 steps per `const` and per compile-time condition; `car
 ## CE9. Drops at compile time
 
 The interpreter drops values where compiled code does (`spec/memory-rules.md` DR1-DR10): owned locals at the end of
-their scope in reverse declaration order, the old value of an assigned place, `own` parameters at the end of the
+their scope in reverse declaration order, the old value of an assigned place, by-value parameters at the end of the
 callee, the temporaries of a statement at its end, and the elements removed by `clear`. A user `Drop`
 implementation runs at those points. A moved value is not dropped. Compile-time evaluation has no external output:
 the ordinary rules for calls, mutations and panics during evaluation also apply to a destructor body.

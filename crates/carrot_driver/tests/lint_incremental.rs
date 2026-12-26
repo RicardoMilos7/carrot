@@ -373,7 +373,7 @@ fn a_changed_path_dependency_matches_a_full_run() {
 #[test]
 fn a_changed_caller_clears_borrow_could_own() {
     let dir = TempDir::new("borrow");
-    write(&dir.path().join("carrot.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2027\"\n");
+    write(&dir.path().join("carrot.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\n");
     write(
         &dir.path().join("src/widget.ct"),
         "priv fn total(items: &List<i32>): usize {\n    let copy = (*items).clone()\n    copy.len()\n}\n",

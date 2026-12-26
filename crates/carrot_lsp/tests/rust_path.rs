@@ -60,7 +60,7 @@ fn path_bindings_follow_workspace_profile_config_and_target_without_crossing_mem
         let dir = root.join(member);
         fs::create_dir_all(dir.join("src")).unwrap();
         fs::create_dir(dir.join("facade")).unwrap();
-        fs::write(dir.join("carrot.toml"), format!("[package]\nname = \"{member}\"\nversion = \"0.1.0\"\nedition = \"2027\"\n[rust]\ntoolchain = \"1.100.0\"\n[rust.crates]\nfacade = {{ path = \"facade\" }}\n")).unwrap();
+        fs::write(dir.join("carrot.toml"), format!("[package]\nname = \"{member}\"\nversion = \"0.1.0\"\n[rust]\ntoolchain = \"1.100.0\"\n[rust.crates]\nfacade = {{ path = \"facade\" }}\n")).unwrap();
         fs::write(dir.join("src/main.ct"), SOURCE).unwrap();
         publish(root, "generated", member, member);
         publish(root, "other", member, &format!("updated {member}"));

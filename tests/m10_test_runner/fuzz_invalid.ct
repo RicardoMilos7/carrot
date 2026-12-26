@@ -11,9 +11,6 @@ fuzz no_params() { //~ E0173
 fuzz wrong_type(text: String) { //~ E0173
 }
 
-fuzz takes_owned(own data: [u8]) { //~ E0173
-}
-
 fuzz returns(data: [u8]): i32 { //~ E0173
     0
 }

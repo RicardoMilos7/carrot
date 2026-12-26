@@ -1112,7 +1112,6 @@ fn fix() -> Command {
             .args([
                 flag("dry-run", "Print the changes as a unified diff and write nothing"),
                 flag("allow-dirty", "Write even when the version-control working tree has uncommitted changes"),
-                flag("migrate", "Also move the package to the next edition, after checking it compiles there"),
                 jobs("Parse and check on at most n threads (default: CARROT_JOBS, then the number of CPUs)"),
                 const_steps(),
             ])

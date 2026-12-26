@@ -812,7 +812,7 @@ pub(crate) fn declaration_fingerprint(
     let mut h = Fingerprinter::new();
     (keys, lazy, entry, mode, traces).hash(&mut h);
     for package in packages {
-        (&package.name, package.is_root, package.edition, &package.deps, package.root_module).hash(&mut h);
+        (&package.name, package.is_root, &package.deps, package.root_module).hash(&mut h);
         for module in &package.modules {
             let file = sources.get(module.file);
             (&module.path, &file.path).hash(&mut h);

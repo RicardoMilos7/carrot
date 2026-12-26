@@ -157,11 +157,29 @@
       }
     },
     "severity": 1,
-    "code": "E0114",
+    "code": "E0003",
     "source": "carrot",
-    "message": "this parameter of `bump` is `mut`; pass the argument as `mut ...`",
+    "message": "this parameter of `bump` borrows its argument exclusively: expected `&mut i32`, found `i32`",
     "codeDescription": {
-      "href": "https://ricardomilos7.github.io/carrot/errors/E0114"
-    }
+      "href": "https://ricardomilos7.github.io/carrot/errors/E0003"
+    },
+    "relatedInformation": [
+      {
+        "location": {
+          "uri": "ROOT/src/main.ct",
+          "range": {
+            "start": {
+              "line": 25,
+              "character": 9
+            },
+            "end": {
+              "line": 25,
+              "character": 10
+            }
+          }
+        },
+        "message": "write `&mut` to borrow it"
+      }
+    ]
   }
 ]

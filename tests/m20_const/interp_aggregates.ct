@@ -4,7 +4,7 @@
 //> circle circle
 //> 6 6
 
-// Structs, enums with payloads, tuples, nested matches with guards, `mut` parameters, and `Heap` values, at
+// Structs, enums with payloads, tuples, nested matches with guards, `&mut` parameters, and `Heap` values, at
 // compile time and at run time (spec/const-eval.md, CE1).
 
 struct Point: Copy, Clone, Eq {

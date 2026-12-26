@@ -81,7 +81,7 @@ The package lives at `packages/mime/` and is loaded implicitly by `use mime` (pi
   - `file_bytes(&mut self, name: str, filename: str, content_type: str, data: [u8])` adds a binary file part.
   - `file_from_path(&mut self, name: str, path: str)` reads a file from disk, guesses its `Content-Type` via
     `from_path` / `sniff`, and adds it as a file part.
-  - `finish(self): List<u8>` appends the closing `--<boundary>--\r\n` and returns the wire bytes, ready to pass to
+  - `finish(&self): List<u8>` appends the closing `--<boundary>--\r\n` and returns the wire bytes, ready to pass to
     `http.Request.post(url)?.header("Content-Type", ct).body_bytes(bytes.as_slice())`.
 
 ## Verification

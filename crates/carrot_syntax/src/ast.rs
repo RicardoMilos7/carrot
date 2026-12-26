@@ -59,7 +59,7 @@ pub struct TestDecl {
     pub attrs: Vec<TestAttr>,
     /// Span of the legacy `[...]` attribute list (including brackets), for deprecation warning & `carrot fix`.
     pub legacy_attrs_span: Option<Span>,
-    /// Optional parameters on `test "name" (a: i32, mut t: TestContext) { ... }` (#1219, #1220, #1223, #1229, #1234).
+    /// Optional parameters on `test "name" (a: i32, t: &mut TestContext) { ... }` (#1219, #1220, #1223, #1229, #1234).
     pub params: Vec<Param>,
     /// The function the test is compiled as.
     pub func: FnDecl,
@@ -389,15 +389,16 @@ pub enum ConstKind {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Convention {
-    /// No marker: a read-only borrow before edition 2027, and an owned (or `Copy`) value from edition 2027 on
-    /// (`spec/reference-parameters.md`, BP1).
-    Read,
+    /// Nothing written: the parameter owns its argument, or holds a copy of a `Copy` value, unless its type is a
+    /// reference (`spec/reference-parameters.md`, BP1).
+    Value,
+    /// `mut x: T` or `mut self`: not a parameter form. It is parsed so that the checker can report it with the fix
+    /// (`x: &mut T`, `&mut self`).
     Mut,
-    Own,
-    /// `&self`: the shared-borrow receiver of edition 2027 (BP4). Only a `self` parameter carries it; a named
-    /// parameter spells a borrow in its type (`x: &T`).
+    /// `&self`: the shared-borrow receiver (BP4). Only a `self` parameter carries it; a named parameter spells a
+    /// borrow in its type (`x: &T`).
     Ref,
-    /// `&mut self`: the exclusive-borrow receiver of edition 2027 (BP4).
+    /// `&mut self`: the exclusive-borrow receiver (BP4).
     RefMut,
 }
 
@@ -418,7 +419,7 @@ pub struct FnDecl {
     /// The body, read through [`LazyBlock`]: a tree loaded from a library decodes it the first time it is used.
     pub body: LazyBlock,
     /// `false` for a declaration without a body: a `c` function, an interface method that is only declared,
-    /// or a free function or extension method written for the tools, such as `fn List<T>.push(mut self, own x: T)`
+    /// or a free function or extension method written for the tools, such as `fn List<T>.push(&mut self, x: T)`
     /// in `std/src/builtins.ct`, the signature of a compiler-provided method (`spec/stdlib.md`). In a program, the
     /// last two are an error.
     pub has_body: bool,
@@ -436,9 +437,9 @@ pub struct FnDecl {
 
 impl FnDecl {
     /// Whether the compiler wrote this function from a declaration (`derives (Debug)`, an `error` declaration): every
-    /// token of generated text carries one span. Generated text is written in the pre-2027 parameter forms whatever
-    /// the edition of the package, so edition rules about those forms do not apply to it
-    /// (`spec/reference-parameters.md`, BP12).
+    /// token of generated text carries one span. An argument in generated text names a place and is passed as its
+    /// parameter takes it (`&`, `&mut`, or by value), because the text can call a function of the program, such as a
+    /// `serialize_with` one, whose signature the parser does not know.
     pub fn is_generated(&self) -> bool {
         self.name.span == self.body.span() || self.params.iter().any(|p| p.span == self.name.span)
     }
@@ -476,8 +477,8 @@ pub struct Param {
     /// The `#[...]` annotations written before a parameter (e.g. `#[values(1, 2)]`, `#[use_fixture("db")]`, `#[gen(...)]`).
     pub annotations: Vec<Annotation>,
     pub convention: Convention,
-    /// The words that spell the convention (`mut`, `own`, `&`, or `&mut` through its `self`): empty where `convention`
-    /// is [`Convention::Read`] and nothing is written. A suggestion deletes or rewrites it.
+    /// The words that spell the convention (`mut`, `&`, or `&mut` through its `self`): empty where `convention` is
+    /// [`Convention::Value`] and nothing is written. A suggestion deletes or rewrites it.
     pub convention_span: Span,
     pub kind: ParamKind,
     /// `= expr` after the type: the value a call may omit (`spec/arguments.md`, AG1). The checker validates it;
@@ -902,12 +903,12 @@ pub struct Arg {
     /// The parameter name of a named argument (`f(name: value)`), or `None` for a positional one
     /// (`spec/arguments.md`, AG4).
     pub name: Option<Ident>,
-    /// The call-site `mut` marker.
+    /// Whether `mut` is written before the argument: not a call-site form, so the checker reports it with the fix.
     pub mut_marker: bool,
     /// An argument the compiler wrote into a lowered call (a desugaring, an operator, a derive), not one the program
-    /// wrote: the edition 2027 call-site forms of `spec/reference-parameters.md` (BP3) apply only to written ones.
+    /// wrote: the call-site forms of `spec/reference-parameters.md` (BP3) apply only to written ones.
     pub synthetic: bool,
-    /// The `mut` token, when the marker is written; diagnostics suggest removing it (E0115).
+    /// The `mut` token, when the marker is written; the fix replaces it.
     pub mut_span: Option<Span>,
     pub expr: Expr,
 }

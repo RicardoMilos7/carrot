@@ -10,7 +10,7 @@ method's own type parameters (issue #391) are GM1-GM6.
 
 **AG1. Declaration.** A named parameter is written `name: Type = expr`. Only a function or method with one
 implementation can declare one: not `self`, not an interface method signature, not a `c` declaration,
-and not a `mut` parameter. A parameter with a default may not precede a parameter without one, so a positional
+and not a `&mut` parameter. A parameter with a default may not precede a parameter without one, so a positional
 call can always fill the leading parameters. A default in any other position is E0213; the parameters with
 defaults are the trailing ones.
 
@@ -37,10 +37,10 @@ concrete call, and inference does not use defaults. When a default declaration i
 still treated as having a default so calls that omit it do not report a misleading E0004.
 
 **AG3. Conventions.** The call-site conventions of a parameter do not change because it has a default.
-`own` parameters may have one: the value is a constant expression, and moving it into the callee is the ordinary
-move of a temporary. A `mut` parameter cannot, because the callee writes to the caller's place and a default has
-no place (AG1). A `mut` argument keeps its marker whether it is positional or named: `set(mut value: 3)`; a
-read-only or `own` named argument takes no marker, and a stray marker is E0115 as usual (CV2-CV4).
+A by-value parameter may have one: the value is a constant expression, and moving it into the callee is the ordinary
+move of a temporary. A `&mut` parameter cannot, because the callee writes to the caller's place and a default has
+no place (AG1). An argument is written as its parameter takes it whether it is positional or named:
+`set(value: &mut n)`, `show(text: &s)`, `take(value: v)` (`reference-parameters.md`, BP3).
 
 **AG4. Named arguments.** An argument may be written `name: value`, where `name` is one of the callee's
 parameter names. The receiver of a method is not a parameter name. Positional arguments fill the parameters in
@@ -161,7 +161,7 @@ function's are: the receiver binds an impl parameter, each argument binds what i
 that appears only in another parameter's `Fn` bound is inferred by matching that bound against the closure's
 signature, and the expected type binds what remains. A parameter that nothing determines is E0003
 ("cannot tell what `U` stands for"). A closure parameter written as a function type with an open return
-(`fn apply<U>(self, f: Fn(i32): U)`) still supplies the closure's parameter types; the return is the body's type, and
+(`fn apply<U>(&self, f: Fn(i32): U)`) still supplies the closure's parameter types; the return is the body's type, and
 `|n| n + 1` is accepted without annotating `n`. When the result of a contextual closure is still open, the first
 non-diverging explicit `return` supplies its type (a bare `return` supplies `()`). Later exits and the reachable
 tail must agree. A closure with no returning path supplies no result type; a later argument or the expected call

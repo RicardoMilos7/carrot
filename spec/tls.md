@@ -85,20 +85,20 @@ The surface (the full list is `packages/tls/README.md`):
 ```
 struct ClientConfig {
     fn new(): Result<ClientConfig, TlsError>                          // verification on, system roots, TLS 1.2 minimum
-    fn with_trust(trust: TrustStore): Result<ClientConfig, TlsError>  // exactly these roots
-    fn min_version(mut self, v: TlsVersion): Result<(), TlsError>
-    fn max_version(mut self, v: TlsVersion): Result<(), TlsError>
-    fn alpn(mut self, protocols: List<String>): Result<(), TlsError>
-    fn client_certificate(mut self, chain: List<Certificate>, key: PrivateKey): Result<(), TlsError>   // mutual TLS
-    fn insecure_skip_verify(mut self)                                 // see below
+    fn with_trust(trust: &TrustStore): Result<ClientConfig, TlsError>  // exactly these roots
+    fn min_version(&mut self, v: TlsVersion): Result<(), TlsError>
+    fn max_version(&mut self, v: TlsVersion): Result<(), TlsError>
+    fn alpn(&mut self, protocols: &List<String>): Result<(), TlsError>
+    fn client_certificate(&mut self, chain: &List<Certificate>, key: &PrivateKey): Result<(), TlsError>   // mutual TLS
+    fn insecure_skip_verify(&mut self)                                 // see below
 }
 struct ServerConfig {
-    fn new(chain: List<Certificate>, key: PrivateKey): Result<ServerConfig, TlsError>
+    fn new(chain: &List<Certificate>, key: &PrivateKey): Result<ServerConfig, TlsError>
     fn from_pem(chain_pem: str, key_pem: str): Result<ServerConfig, TlsError>
-    fn min_version(mut self, v: TlsVersion): Result<(), TlsError>
-    fn max_version(mut self, v: TlsVersion): Result<(), TlsError>
-    fn require_client_certificate(mut self, roots: TrustStore): Result<(), TlsError>
-    fn alpn(mut self, protocols: &List<String>): Result<(), TlsError>
+    fn min_version(&mut self, v: TlsVersion): Result<(), TlsError>
+    fn max_version(&mut self, v: TlsVersion): Result<(), TlsError>
+    fn require_client_certificate(&mut self, roots: &TrustStore): Result<(), TlsError>
+    fn alpn(&mut self, protocols: &List<String>): Result<(), TlsError>
 }
 enum TlsVersion { Tls12, Tls13 }
 ```
@@ -180,20 +180,20 @@ cases). `carrot_test_driver check_tls` checks the committed fixtures with the `o
 
 ```
 struct TlsStream {
-    fn connect(own tcp: TcpStream, server_name: str, config: ClientConfig): Result<TlsStream, TlsError>
-    fn accept(own tcp: TcpStream, config: ServerConfig): Result<TlsStream, TlsError>
-    fn recv(mut self, mut buf: List<u8>, max: usize): Result<usize, TlsError>
-    fn send(mut self, data: [u8]): Result<usize, TlsError>
-    fn send_all(mut self, data: [u8]): Result<(), TlsError>
-    fn close(mut self): Result<(), TlsError>
-    fn abort(mut self)
-    fn alpn_protocol(self): Option<String>
-    fn tls_version(self): String                  // "TLSv1.3"
-    fn cipher(self): String
-    fn peer_certificate(self): Option<Certificate>
-    fn server_name(self): Option<String>          // on a server: the SNI the client sent
-    fn set_read_timeout(mut self, Option<Duration>)
-    fn set_write_timeout(mut self, Option<Duration>)
+    fn connect(tcp: TcpStream, server_name: str, config: &ClientConfig): Result<TlsStream, TlsError>
+    fn accept(tcp: TcpStream, config: &ServerConfig): Result<TlsStream, TlsError>
+    fn recv(&mut self, buf: &mut List<u8>, max: usize): Result<usize, TlsError>
+    fn send(&mut self, data: [u8]): Result<usize, TlsError>
+    fn send_all(&mut self, data: [u8]): Result<(), TlsError>
+    fn close(&mut self): Result<(), TlsError>
+    fn abort(&mut self)
+    fn alpn_protocol(&self): Option<String>
+    fn tls_version(&self): String                  // "TLSv1.3"
+    fn cipher(&self): String
+    fn peer_certificate(&self): Option<Certificate>
+    fn server_name(&self): Option<String>          // on a server: the SNI the client sent
+    fn set_read_timeout(&mut self, Option<Duration>)
+    fn set_write_timeout(&mut self, Option<Duration>)
 }
 TlsStream: Read
 TlsStream: Write

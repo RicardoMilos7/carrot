@@ -79,7 +79,7 @@ impl FnCx<'_> {
         // Direct chaining on any `Iterable` (`spec/iterators.md`, IT10): every lazy adapter and consumer of
         // `Iterator<T>` is available directly on an `Iterable` by calling `iter()` first. An immutable slice `[T]`
         // (which is both `Iterable` and `Iterator`) also takes a fresh view through `iter()`, so consumers taking
-        // `mut self` (`fold`, `find`, `count`, ...) work on an immutable slice as on a `List` or array.
+        // `&mut self` (`fold`, `find`, `count`, ...) work on an immutable slice as on a `List` or array.
         let immutable_slice = matches!(recv_ty, Ty::Slice(_)) && is_place_expr(&recv) && !self.place_mutable(&recv);
         if (self.globals.iterator_item(&recv_ty, &self.bounds).is_none() || immutable_slice)
             && self.globals.iterable_item(&recv_ty, &self.bounds).is_some()

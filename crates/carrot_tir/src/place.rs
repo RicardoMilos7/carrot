@@ -56,7 +56,7 @@ pub fn tir_place(e: &Expr) -> Option<(LocalId, Vec<usize>, bool)> {
         }
         // A reference is the only way to the value it points to while it is live, so the fields below `*r` are disjoint
         // places like the fields of any value: `self.alloc` and `self.ptr` of a `&mut self` method do not overlap
-        // (edition 2027 passes `self` and the other borrowing parameters as references, BP14).
+        // (a call passes `self` and the other borrowing parameters as references, BP14).
         ExprKind::DerefRef(base) => tir_place(base),
         ExprKind::Index(base, _) | ExprKind::Deref(base) | ExprKind::PtrDeref(base) => {
             let (root, _, _) = tir_place(base)?;
@@ -211,7 +211,7 @@ pub fn place_mentions(e: &Expr, out: &mut Vec<Place>) {
     }
 }
 
-/// The places a `mut` argument borrows for the call (EX1): its place, and every place mentioned while computing it
+/// The places a `&mut` argument borrows for the call (EX1): its place, and every place mentioned while computing it
 /// except the reads inside an integer index. The index is evaluated before the call and only its value is kept, so
 /// `lists[i].push(i)` borrows `lists`, not `i`. A key of any other type may be borrowed itself and stays in.
 pub fn borrowed_mentions(e: &Expr, out: &mut Vec<Place>) {

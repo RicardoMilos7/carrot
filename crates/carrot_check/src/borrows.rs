@@ -403,7 +403,7 @@ impl<'a> Checker<'a> {
         self.loans.push(Loan::new(root, path, mutable, self.stmt, span));
     }
 
-    /// Records an exclusive borrow that a call takes without a `&mut` expression in the source (`mut` arguments,
+    /// Records an exclusive borrow that a call takes without a `&mut` expression in the source (`&mut` arguments,
     /// mutating methods, and the cases a method's `self` convention makes exclusive).
     fn add_exclusive_access(&mut self, e: &tir::Expr) {
         if let Some((root, path, _)) = carrot_tir::place::tir_place(e)
@@ -429,7 +429,7 @@ impl<'a> Checker<'a> {
             K::Call(f, args, _) => {
                 let Some(sig) = self.env.sigs.get(f.0) else { return Vec::new() };
                 // A chainable view (`xs.iter()`, `xs.as_slice()`) takes its loan where its receiver is a place, and
-                // `mut self` on it must not borrow the view's source exclusively.
+                // `&mut self` on it must not borrow the view's source exclusively.
                 if !sig.ret.is_second_class() || matches!(sig.ret, Ty::Slice(_) | Ty::Str) {
                     return Vec::new();
                 }
@@ -1079,7 +1079,7 @@ impl<'a> Checker<'a> {
             K::AnyUpcast { value, .. } => self.expr(value, Mode::Move),
             K::AnyIs { value, .. } => self.expr(value, Mode::Use),
             K::AnyDowncast { value, .. } => self.expr(value, Mode::Move),
-            // A dynamic call borrows the box: shared for `self`, exclusive for `mut self`. Its result is always
+            // A dynamic call borrows the box: shared for `self`, exclusive for `&mut self`. Its result is always
             // an owned type (object safety), so it holds no loan after the call.
             K::AnyCall { recv, iface, slot, params, args, eval_order } => {
                 let exclusive = self
@@ -1568,7 +1568,7 @@ impl<'a> Checker<'a> {
             if param.own {
                 self.expr(arg, Mode::Move);
             } else if param.exclusive {
-                // An exclusive borrow for the call (`mut` parameter or `mut self`). The exclusion between
+                // An exclusive borrow for the call (`&mut` parameter or `&mut self`). The exclusion between
                 // arguments of the same call is checked in sema (EX1).
                 self.add_exclusive_access(arg);
                 self.access_argument(arg, i, sig.borrow_accesses.as_ref());
@@ -1605,7 +1605,7 @@ impl<'a> Checker<'a> {
         if !self.skip_result_loan && sig.ret.is_second_class() && !through {
             for &index in &sig.ret_origins {
                 let Some(param) = sig.params.get(index) else { continue };
-                // A result that derives from an `own` parameter borrows from a value the callee drops, which the
+                // A result that derives from an owned parameter borrows from a value the callee drops, which the
                 // origin check already rejects (RT2).
                 if param.own {
                     continue;

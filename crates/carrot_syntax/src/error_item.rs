@@ -314,7 +314,7 @@ fn display_impl(e: &ErrorEnumDecl, messages: &[String]) -> String {
         arms.push_str("        else => {}\n");
     }
     format!(
-        "{} {{\n    fn fmt(self, mut f: Formatter) {{\n        match self {{\n{arms}        }}\n    }}\n}}\n",
+        "{} {{\n    fn fmt(&self, f: &mut Formatter) {{\n        match *self {{\n{arms}        }}\n    }}\n}}\n",
         head(e, "Display")
     )
 }
@@ -659,8 +659,8 @@ mod tests {
         assert!(!diags.has_errors());
         let want = concat!(
             "ConfigError: Display {\n",
-            "    fn fmt(self, mut f: Formatter) {\n",
-            "        match self {\n",
+            "    fn fmt(&self, f: &mut Formatter) {\n",
+            "        match *self {\n",
             "        ConfigError.Io(__e0) => {\n",
             "            f.write_str(\"cannot read config: { __e0}\")\n",
             "        }\n",
@@ -714,7 +714,7 @@ mod tests {
         assert_eq!(interfaces, ["Display", "Error", "Debug"]);
     }
 
-    /// The Display method's block holds `match self { ... }` with one arm per variant.
+    /// The Display method's block holds `match *self { ... }` with one arm per variant.
     fn display_arms(block: &ImplBlock) -> usize {
         let method = &block.methods[0];
         let Stmt::Expr(Expr { kind: ExprKind::Match(_, arms), .. }) = &method.body.stmts[0] else {

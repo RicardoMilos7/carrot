@@ -219,7 +219,7 @@ fn bench_accepts_test_only_helper_with_assert_eq_try() {
     // Issue #2094: a test-only helper using `assert_eq(...)?` must compile under `carrot bench` too.
     let tmp = TempDir::new("bench-test-helper");
     let pkg = &tmp.path;
-    write(&pkg.join("carrot.toml"), "[package]\nname = \"helperpkg\"\nversion = \"0.1.0\"\nedition = \"2027\"\n");
+    write(&pkg.join("carrot.toml"), "[package]\nname = \"helperpkg\"\nversion = \"0.1.0\"\n");
     write(
         &pkg.join("src/lib.ct"),
         "fn double(x: i32): i32 {\n    x * 2\n}\n\npriv fn check_double(x: i32, want: i32): Result<()> {\n    assert_eq(double(x), want)?\n    Result.Ok(())\n}\n\ntest \"double\" {\n    check_double(2, 4)?\n}\n\nbench \"double\" {\n    let _ = double(3)\n}\n",
@@ -241,15 +241,15 @@ fn auxiliary_targets_see_package_dependencies_and_dev_dependencies() {
     let devdep = tmp.path.join("devdep");
     let pkg = tmp.path.join("br");
 
-    write(&dep.join("carrot.toml"), "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2027\"\n");
+    write(&dep.join("carrot.toml"), "[package]\nname = \"dep\"\nversion = \"0.1.0\"\n");
     write(&dep.join("src/lib.ct"), "fn one(): i32 {\n    1\n}\n");
 
-    write(&devdep.join("carrot.toml"), "[package]\nname = \"devdep\"\nversion = \"0.1.0\"\nedition = \"2027\"\n");
+    write(&devdep.join("carrot.toml"), "[package]\nname = \"devdep\"\nversion = \"0.1.0\"\n");
     write(&devdep.join("src/lib.ct"), "fn ten(): i32 {\n    10\n}\n");
 
     write(
         &pkg.join("carrot.toml"),
-        "[package]\nname = \"br\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[dependencies]\ndep = { path = \"../dep\" }\n\n[dev-dependencies]\ndevdep = { path = \"../devdep\" }\n",
+        "[package]\nname = \"br\"\nversion = \"0.1.0\"\n\n[dependencies]\ndep = { path = \"../dep\" }\n\n[dev-dependencies]\ndevdep = { path = \"../devdep\" }\n",
     );
     write(&pkg.join("src/lib.ct"), "fn two(): i32 {\n    2\n}\n");
     write(
@@ -291,7 +291,7 @@ fn workspace_member_run_example_and_bench_and_test_targets() {
     let a = ws.join("a");
 
     write(&ws.join("carrot.toml"), "[workspace]\nmembers = [\"a\"]\n");
-    write(&a.join("carrot.toml"), "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2027\"\n");
+    write(&a.join("carrot.toml"), "[package]\nname = \"a\"\nversion = \"0.1.0\"\n");
     write(&a.join("src/lib.ct"), "fn one(): i32 {\n    1\n}\n");
     write(&a.join("examples/e.ct"), "use a\n\nfn main() {\n    println(\"{a.one()}\")\n}\n");
     write(&a.join("benches/b.ct"), "use a\n\nbench \"b1\" {\n    let _ = a.one()\n}\n");

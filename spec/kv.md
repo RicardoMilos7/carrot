@@ -72,7 +72,7 @@ struct WriteTransaction {
     fn entries_table<T: Deserialize>(&self, table: &Table<T>): Result<List<(String, T)>, KvError>
     fn range_table<T: Deserialize>(&self, table: &Table<T>, low: str, high: str): Result<List<(String, T)>, KvError>
     fn prefix_table<T: Deserialize>(&self, table: &Table<T>, prefix: str): Result<List<(String, T)>, KvError>
-    fn commit(self): Result<(), KvError>
+    fn commit(&self): Result<(), KvError>
     fn rollback(self)
     fn staged_entries(&self): List<(String, List<u8>)>
 }

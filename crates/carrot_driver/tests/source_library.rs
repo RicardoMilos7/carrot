@@ -95,9 +95,9 @@ fn an_error_nothing_uses_stops_the_build() {
 #[test]
 fn every_kind_of_error_stops_the_build_whoever_checked_the_library_first() {
     let cases = [
-        ("generic", "priv fn oops<T>(own x: T): i64 {\n    \"x\"\n}\n", "E0003"),
+        ("generic", "priv fn oops<T>(x: T): i64 {\n    \"x\"\n}\n", "E0003"),
         ("typed", "priv fn oops(): i64 {\n    \"x\"\n}\n\nfn calls(): i64 {\n    oops()\n}\n", "E0003"),
-        ("moved", "priv fn eat(own s: String) {\n}\n\nfn oops(own s: String) {\n    eat(s)\n    eat(s)\n}\n", "E0100"),
+        ("moved", "priv fn eat(s: String) {\n}\n\nfn oops(s: String) {\n    eat(s)\n    eat(s)\n}\n", "E0100"),
         ("const", "priv const N: i32 = 1 / 0\n", "E0222"),
         ("default", "fn oops<T>(x: T, n: i64 = \"x\") {\n}\n", "E0003"),
     ];

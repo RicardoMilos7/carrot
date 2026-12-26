@@ -166,7 +166,7 @@ fn cli_errors(output: &str) -> BTreeSet<DiagnosticKey> {
 /// The error diagnostics the library reports, optionally mapping an in-memory `"main.ct"` path back to `real_path`.
 fn library_errors(db: &Db, analysis: &carrot_query::Analysis, real_path: Option<&str>) -> BTreeSet<DiagnosticKey> {
     let mut errors = BTreeSet::new();
-    // Warnings (the E0301 deprecations of a package pinned to an earlier edition) are not errors on either side.
+    // Warnings are not errors on either side.
     let reported_errors =
         analysis.diagnostics.iter().filter(|d| d.severity == carrot_diag::Severity::Error && d.code.0.starts_with('E'));
     for diagnostic in reported_errors {

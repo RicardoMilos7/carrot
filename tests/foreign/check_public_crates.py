@@ -114,7 +114,7 @@ def verify(carrot, project, alias, cache, fresh):
     (project / "src").mkdir()
     shutil.copyfile(FIXTURES / f"{alias}.ct", project / "src/main.ct")
     lock_path = project / "carrot.foreign.lock"
-    manifest = f'[package]\nname="probe_{alias}"\nversion="0.1.0"\nedition="2027"\n[rust]\ntoolchain="1.100.0"\n'
+    manifest = f'[package]\nname="probe_{alias}"\nversion="0.1.0"\n[rust]\ntoolchain="1.100.0"\n'
     if not fresh:
         extra = "".join(f", {option}" for option in case.options)
         manifest += f'\n[foreign.crates]\n{alias} = {{ package = "{case.package}", version = "={case.version}"{extra} }}\n'

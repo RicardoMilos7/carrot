@@ -192,7 +192,7 @@ fn check_refactor(_args: &List<String>): i32 {
         &mut checker,
         carrot.as_str(),
         refactor_root.as_str(),
-        "extract_function_2027",
+        "extract_function_references",
         &List<String>.from(
             [
                 "refactor".to_string(),

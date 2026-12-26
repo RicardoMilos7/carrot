@@ -26,7 +26,7 @@ from it. A named field's value is therefore evaluated before anything the base e
 `struct_update/unit/src/update_order.ct` (test, the order recorded by the operands).
 
 **SU4 Moves from a place base.** When the base is a place (an owned local, a field of one, or a field of an owned
-`self` or `own` parameter), each field taken from it is moved out if it is not `Copy` (a partial move, MV5, and a later
+`self` or by-value parameter), each field taken from it is moved out if it is not `Copy` (a partial move, MV5, and a later
 use of that field or of the whole base is E0100), and copied if it is `Copy`. A field the literal names is not read
 from the base, so it is not moved and stays usable there. Tests: `struct_update/unit/src/update_partial_move.ct` (test),
 `struct_update/update_moved_field.ct` (E0100).

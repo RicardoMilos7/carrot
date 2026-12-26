@@ -1,0 +1,23 @@
+//@ compile-fail
+//@ suggest: E0001 machine-applicable: borrow the receiver exclusively with `&mut self`
+//@ suggest: E0001 machine-applicable: borrow the argument exclusively with `&mut`
+
+// BP1, BP4, BP12: a parameter or a receiver has no `mut` before it: the fix writes `&mut`.
+
+struct Counter {
+    n: i32
+}
+
+Counter {
+    fn bump(mut self) { //~ E0001
+        self.n = self.n + 1
+    }
+}
+
+fn add_to(mut c: Counter, k: i32) { //~ E0001
+    c.n = c.n + k
+}
+
+fn main() {
+    println("unused")
+}

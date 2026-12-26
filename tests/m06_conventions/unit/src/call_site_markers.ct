@@ -1,4 +1,4 @@
-// `mut` parameters take a marker, `own` parameters and receivers do not.
+// A `&mut` parameter's argument is written `&mut x`; a by-value parameter's argument and a receiver are written plainly.
 
 struct Counter {
     n: i32

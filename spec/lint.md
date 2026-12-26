@@ -104,8 +104,7 @@ Tests: `generated/no_findings.ct`.
 
 **LN12. Machine-applicable fixes.** A fix is a suggestion of the diagnostic with `machine_applicable` set; in `json`
 output it carries `"applicability":"machine"`. A suggestion without it is advice that needs a human (a rename, a rewrite
-that changes meaning). Only a machine-applicable suggestion is ever applied (LN28-LN32). The compiler's own E0114 and
-E0115 suggestions are machine-applicable too.
+that changes meaning). Only a machine-applicable suggestion is ever applied (LN28-LN32).
 Tests: `check_lint.py` (json output), every `fix/` fixture.
 
 ## The lints
@@ -150,7 +149,7 @@ that declares every inferred variant; with no such enum the match is not reporte
 Tests: `else_enum/hides_variants.ct`, `else_enum/inferred_variants.ct`, `else_enum/negatives.ct`.
 
 **LN18. `unreachable_code` (L0009).** The statement after one that never completes. A statement never completes when it
-is `return`, `break`, or `continue`; a call to `panic`, `unreachable`, `todo`, `unimplemented`, `process.exit`, or a
+is `return`, `break`, or `continue`; a call to `panic`, `unreachable`, `todo`, `process.exit`, or a
 function declared `: !`; a `loop` without a `break`; or a block, `if`/`else`, or `match` whose every path does so. Only the
 first unreachable statement of a block is reported.
 Tests: `unused/unreachable.ct`.
@@ -171,14 +170,13 @@ be observable). A borrowed parameter is never reported (it cannot be moved out).
 Tests: `ownership/redundant_clone.ct`, `fix/redundant_clone.ct`.
 
 **LN22. `large_copy_in_loop` (L0012).** Inside a loop, an argument of a `Copy` type that is 64 bytes or larger passed to a
-parameter that owns a copy of it: an `own` parameter before edition 2027, and from 2027 a by-value parameter whose type
-is a type parameter (`x: T`). A by-value parameter of a concrete `Copy` type (`b: Big`) is passed by address
+parameter that owns a copy of it: a by-value parameter whose type is a type parameter (`x: T`). A by-value parameter of a concrete `Copy` type (`b: Big`) is passed by address
 (`spec/reference-parameters.md`, BP14), so it copies nothing and is not reported. No fix: the choices (a borrow,
 hoisting) change the signature or the structure.
-Tests: `ownership/large_copy` (a package at edition 2024).
+Tests: `ownership/large_copy.ct`.
 
-**LN23. `unused_mut` (L0013).** A `mut` local that is never assigned, never borrowed mutably, never passed to a `mut`
-parameter or called with a `mut self` method, and not written by a closure or through a slice. Where the analysis cannot
+**LN23. `unused_mut` (L0013).** A `mut` local that is never assigned, never borrowed mutably, never passed to a `&mut`
+parameter or called with a `&mut self` method, and not written by a closure or through a slice. Where the analysis cannot
 see what a construct does (a slice, a closure that owns its capture), the binding counts as mutated, so the lint prefers
 silence. A binding named inside a `for` over `.fields`, `.variants`, `.methods`, or `.params` is left alone: what the
 loop does with it is known only for a concrete type. Fix: remove `mut` and the space after it.
@@ -186,9 +184,9 @@ Tests: `ownership/unused_mut.ct`, `fix/unused_mut.ct`.
 
 **LN24. `borrow_could_own` (L0014).** A `priv` function or method whose borrowed parameter is cloned inside the body while
 every call in the package passes a temporary or the last use of a local. Reported at the parameter. No fix: it changes a
-signature and its callers. At edition 2027 the borrowed parameter is a `&T` cloned as `(*x).clone()`, and the note
-says to take it by value, `x: T` (`reference-parameters.md`, BP1-BP2); before 2027 it says `own x`.
-Tests: `ownership/borrow_could_own` (a package at edition 2024), `ownership_2027` (a package at edition 2027).
+signature and its callers. The borrowed parameter is a `&T` cloned as `(*x).clone()`, and the note says to
+take it by value, `x: T` (`reference-parameters.md`, BP1-BP2).
+Tests: `ownership/borrow_could_own.ct`, `reference_parameters`.
 
 **LN25. `loop_invariant_alloc` (L0015).** An immutable local initialized inside a loop with an allocation (`String.from`,
 `Heap.new`, `to_string`, ...) built only from literals and constants, so every iteration makes the same value. No fix.
@@ -261,9 +259,9 @@ Tests: `correctness/unused_must_use.ct`, the `L0025` example in `docs/lints.md`.
 condition is made only of literals, names, fields, indexing, tuples, casts, and operators (a call may read anything, and a
 dereference may read memory another thread writes); a name that starts with a capital letter may be a `static mut`, so it
 ends the check. Every name in the condition must be left alone by the body: not the target of an assignment or compound
-assignment, not borrowed with `&mut`, not marked `mut` at a call, not the receiver of a method call, not mentioned in a
+assignment, not borrowed with `&mut`, not borrowed at a call, not the receiver of a method call, not mentioned in a
 closure, not bound again by a pattern. A body with a `break`, `return`, `?`, or a call to `panic`, `unreachable`, `todo`,
-`unimplemented`, or `exit` can leave the loop, so the loop is not reported. `while let` and `for` are not checked. No fix.
+or `exit` can leave the loop, so the loop is not reported. `while let` and `for` are not checked. No fix.
 Tests: `correctness/constant_loop.ct`, the `L0026` example in `docs/lints.md`.
 
 **LN44. `unreachable_pattern` (L0027).** A `match` arm that matches no value the arms before it leave out. The check is
@@ -444,7 +442,7 @@ that changed and the modules whose findings can depend on them: modules whose de
 (`dead_code` and `borrow_could_own`), and modules whose generic functions they call. The dirty set is the transitive
 closure over the union of the old and the new dependency graphs, so an added, removed, or renamed module, item, or
 variant cannot leave a stale finding behind, and cached spans are re-keyed to the current file ids so adding or removing
-a module does not move a diagnostic to another file. A changed header (compiler identity, lint levels, package edition,
+a module does not move a diagnostic to another file. A changed header (compiler identity, lint levels,
 or any dependency's source text), a missing or damaged cache file, or `CARROT_INCREMENTAL=0` means no cache is used and
 the lints run in full; `CARROT_INCREMENTAL=0` also writes no cache. The cache stores built-in lint findings only;
 user-defined lints (`spec/lint.md`, LN45-LN53) are run separately and are never read from or written to it. A run that

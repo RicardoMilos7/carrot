@@ -2,7 +2,7 @@
 //! Only the fixed sources built into the compiler are checked or interpreted.
 
 use carrot_query::package::{ModuleFile, PackageFiles, in_memory};
-use carrot_query::{Db, Edition, Options};
+use carrot_query::{Db, Options};
 use carrot_tir::{FuncId, Program};
 use std::borrow::Cow;
 use std::path::PathBuf;
@@ -52,7 +52,6 @@ impl PackageRenderer {
             lint: Vec::new(),
             lib: Vec::new(),
             rust: Default::default(),
-            edition: Edition::E2027,
         });
         // Do not load any on-disk bundle or let build scripts participate.
         let mut db = Db::from_workspace(

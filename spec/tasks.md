@@ -25,7 +25,7 @@ let t = thread.spawn(|| blocking_call())    // an operating-system thread
 
 ## TK1. What a task is (decision, issue #199)
 
-A task is a closure that runs on its own stack, a *stackful coroutine*. `spawn<T, F: FnOnce(): T>(own f: F):
+A task is a closure that runs on its own stack, a *stackful coroutine*. `spawn<T, F: FnOnce(): T>(f: F):
 JoinHandle<T>` takes the closure by value. Because the bound is `FnOnce`, the closure captures its variables by move
 (CL2-CL4), so a task never borrows from the code that started it, and it can run after that code has returned.
 
@@ -83,7 +83,7 @@ reservation.
 ## TK4. Values and ownership
 
 * Captured variables move into the task (TK1). What the closure returns is stored in the task's result slot, in the
-  same allocation as the task record, and `join(own self): T` takes it out and frees the record.
+  same allocation as the task record, and `join(self): T` takes it out and frees the record.
 * A value that is moved into a task is dropped once, where the task drops it: the closure's captures are dropped when
   the body is done, exactly as for any `FnOnce`.
 * `JoinHandle<T>` is a type with a destructor. Dropping a handle that was not joined *detaches* the task: it keeps
@@ -211,8 +211,8 @@ bug". A single rule (a panic aborts the process) is the rule everywhere else in 
 
 ## TK9. Threads (issues #405, #1424, #1428)
 
-`thread.spawn<T: Send, F: FnOnce(): T + Send>(own f: F): Thread<T>` runs the closure on a new operating-system thread
-with the system's default stack. `Thread<T>` has `join(own self): T` (blocks the calling thread),
+`thread.spawn<T: Send, F: FnOnce(): T + Send>(f: F): Thread<T>` runs the closure on a new operating-system thread
+with the system's default stack. `Thread<T>` has `join(self): T` (blocks the calling thread),
 `try_join(&mut self): Option<T>`, `join_timeout(&mut self, timeout: Duration): Option<T>` (measured on the monotonic
 clock; leaves the handle usable on `Option.None`; panics with `thread: already joined` if already joined),
 `is_finished(&self): bool`, and drops like `JoinHandle`: dropping an unjoined handle detaches the thread.
@@ -265,8 +265,8 @@ The decision order was deliberate: `Send` is derived from field types, and the t
 ## TK13. Scoped OS threads (decision & implementation, issue #1426)
 
 ```
-fn thread.scope<R, F: FnMut(Scope): R>(own f: F): R
-thread.Scope { fn spawn<F: FnMut(): () + Send>(&self, own f: F) }
+fn thread.scope<R, F: FnMut(Scope): R>(f: F): R
+thread.Scope { fn spawn<F: FnMut(): () + Send>(&self, f: F) }
 ```
 
 `thread.scope` is the OS-thread counterpart to `task.scope` (TK7). It creates a scope state with a pending-thread
@@ -289,13 +289,13 @@ fn thread.pool(workers: usize): ThreadPool
 ThreadPool {
     fn new(workers: usize): ThreadPool
     fn workers(&self): usize
-    fn submit<T: Send, F: FnOnce(): T + Send>(&self, own f: F): Thread<T>
-    fn scope<R, F: FnMut(PoolScope): R>(&self, own f: F): R
+    fn submit<T: Send, F: FnOnce(): T + Send>(&self, f: F): Thread<T>
+    fn scope<R, F: FnMut(PoolScope): R>(&self, f: F): R
     fn map<T: Sync, U: Send, F: Fn(&T): U + Send + Sync>(&self, items: &List<T>, f: F): List<U>
     fn for_each<T: Sync, F: Fn(&T) + Send + Sync>(&self, items: &List<T>, f: F)
-    fn shutdown(own self)
+    fn shutdown(self)
 }
-PoolScope { fn spawn<F: FnMut(): () + Send>(&self, own f: F) }
+PoolScope { fn spawn<F: FnMut(): () + Send>(&self, f: F) }
 ```
 
 `ThreadPool` spawns `workers` persistent OS threads once (panicking with `ThreadPool: at least one worker is needed`

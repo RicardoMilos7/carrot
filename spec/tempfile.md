@@ -29,8 +29,8 @@ struct TempFile : Read, Write, Seek, Drop {
     fn persist(&mut self, to: str): Result<(), IoError>
     fn persist_closed(self, to: str): Result<(), IoError>
     fn persist_noclobber(&mut self, to: str): Result<(), IoError>
-    fn keep(self): String
-    fn close(self): Result<(), IoError>
+    fn keep(&self): String
+    fn close(&self): Result<(), IoError>
 }
 
 struct TempDir : Drop {
@@ -38,8 +38,8 @@ struct TempDir : Drop {
     fn new_in(dir: str): Result<TempDir, IoError>
     fn path(&self): str
     fn join(&self, name: str): String
-    fn keep(self): String
-    fn close(self): Result<(), IoError>
+    fn keep(&self): String
+    fn close(&self): Result<(), IoError>
 }
 ```
 

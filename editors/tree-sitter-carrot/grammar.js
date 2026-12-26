@@ -15,7 +15,7 @@
 // The keywords of crates/carrot_syntax/src/token.rs.
 const KEYWORDS = [
   'any', 'as', 'break', 'const', 'continue', 'else', 'enum', 'error', 'extern', 'false', 'fn',
-  'for', 'if', 'impl', 'in', 'interface', 'let', 'loop', 'match', 'mut', 'orelse', 'own', 'priv', 'return', 'self',
+  'for', 'if', 'impl', 'in', 'interface', 'let', 'loop', 'match', 'mut', 'orelse', 'priv', 'return', 'self',
   'Self', 'struct', 'true', 'type', 'unsafe', 'use', 'where', 'while',
 ];
 

@@ -32,7 +32,7 @@ rows={}; wall={}; outputs={}; hits={}
 for count in [16,128]:
  for mode in ['main','off','on']:
   d=root/f'ir-perf-{count}-{mode}'; d.mkdir(exist_ok=True); (d/'src').mkdir(exist_ok=True)
-  (d/'carrot.toml').write_text('[package]\nname="probe"\nversion="0.1.0"\nedition="2027"\n[profile.dev]\ndebug-assertions=false\n')
+  (d/'carrot.toml').write_text('[package]\nname="probe"\nversion="0.1.0"\n[profile.dev]\ndebug-assertions=false\n')
   rows[count,mode]=[];wall[count,mode]=[]; outputs[count,mode]=[]; hits[count,mode]=[]
  for step in range(args.samples+2):
   for mode in (['main','off','on'] if step%2==0 else ['on','off','main']):

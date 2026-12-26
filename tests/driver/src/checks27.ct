@@ -60,7 +60,7 @@ fn virtual_workspace(base: str, remote_url: str) {
     let cli_main: str = embed("programs/ws_cli_main.txt")
     let main_template: str = embed("programs/ws_main.txt")
     let inherit = "version.workspace = true\nedition.workspace = true\nlicense.workspace = true\nauthors.workspace = true\n"
-    let root_package = "[workspace.package]\nversion = \"0.3.0\"\nedition = \"2026\"\nlicense = \"MIT\"\nauthors = [\"ann\"]\n"
+    let root_package = "[workspace.package]\nversion = \"0.3.0\"\nedition = \"2027\"\nlicense = \"MIT\"\nauthors = [\"ann\"]\n"
     let mut dependency = String.new()
     if remote_url.len() > 0 {
         dependency = format("shout = {{ git = \"{}\", tag = \"v1\" }}\n", remote_url)
@@ -571,19 +571,6 @@ fn check_workspace(_args: &List<String>): i32 {
                 "an inherited license the root does not set: exit {}, {:?}",
                 code27(missing_license.code),
                 head_text(err27(&missing_license).as_str(), 300),
-            ).as_str(),
-        )
-        let tool_dir = format("{}/apps/tool", ws)
-        let migrate = carrot_in(
-            &tool_dir,
-            &List<String>.from(["fix".to_string(), ".".to_string(), "--migrate".to_string()]),
-        )
-        checker.check(
-            migrate.code == Option.Some(1) && err27(&migrate).contains("inherited"),
-            format(
-                "`fix --migrate` of an inherited edition: exit {}, {:?}",
-                code27(migrate.code),
-                head_text(err27(&migrate).as_str(), 300),
             ).as_str(),
         )
     }

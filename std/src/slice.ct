@@ -3,7 +3,7 @@
 // The compiler implements the methods that need element addresses or a checked view: `len`, `iter`, `get`,
 // `swap`, `fill`, `copy_from_slice`, `clone_from_slice`, `chunks`, `chunks_exact`, `windows`, and
 // `__sort_by`. Everything built from them is here as an extension on `[T]`, so a slice of any type gets the
-// same surface and arrays get it through their implicit view. A method that writes takes `mut self`, so the
+// same surface and arrays get it through their implicit view. A method that writes takes `&mut self`, so the
 // slice must be a mutable place: bind the view with `let mut` before calling it.
 
 use cmp.Ordering

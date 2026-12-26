@@ -20,7 +20,7 @@
 //! through a `Heap` gets its glue declared before a body is generated, so recursion terminates. `Heap.new` allocates,
 //! moving the value out of a `Heap` frees the allocation (MV6), and a `String` frees its buffer from its drop glue.
 //!
-//! A `mut self` receiver is passed by address: the callee's `self` local uses the caller's place as its storage.
+//! A `&mut self` receiver is passed by address: the callee's `self` local uses the caller's place as its storage.
 //! Functions are internal and named `carrot.<name>`. The module also defines the process entry point `main`, which
 //! calls the program's `main`, and the runtime (output, string allocation and conversions, heap allocation, and the
 //! panic path), generated as IR that calls libc (see `runtime.rs`).

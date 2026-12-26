@@ -35,9 +35,8 @@ not updated and may disagree with the repository.
    `static mut` (issue #485, GL1-GL8), `spec/reflection.md` is `Type.fields`/`variants`/`name`,
    `x.{name}`, and user `derive` declarations, `spec/const-generics.md` is const parameters, const arguments, and array
    lengths, `spec/type-aliases.md` is generic type aliases, `spec/impls.md` is impl blocks for specific instances,
-   `Drop` on a generic type, and the built-in interfaces on one, `spec/reference-parameters.md` is the move to
-   reference parameters and owned-by-default parameters at edition 2027 (issue #1250, BP1-BP14; edition 2027 is the
-   default, and `std`, the packages, the tests, and the website are migrated), `spec/associated-types.md` is associated types
+   `Drop` on a generic type, and the built-in interfaces on one, `spec/reference-parameters.md` is
+   reference parameters and owned-by-default parameters (issue #1250, BP1-BP14), `spec/associated-types.md` is associated types
    (`type Name`, `type Name = Ty`, projections, monomorphization, and object safety), `spec/allocators.md` is allocator parameters,
    default type parameters, `Arena`, `Shared<T>`, and the checking allocator in `carrot test`, `spec/test-runner.md`
    is the behavior of `carrot test`, `spec/bench.md` is the behavior of `carrot bench` (bench items, the harness,
@@ -51,7 +50,7 @@ not updated and may disagree with the repository.
    resolution, timers, and the public readiness wait on a raw descriptor (IO9), `spec/build-scripts.md` is `build.ct`, dependency grants, generated
    modules, caching, and the `bindgen` a script may invoke, `spec/bindgen.md` is `carrot bindgen`: libclang, the
    import rules, layout checks, wrappers, and `--export`; `spec/rust-interop.md` is Rust interop: rustdoc JSON, the C-ABI
-   shim, `[rust.crates]`, the pinned toolchain, and the layout checks; `spec/fix.md` is the suggestion model, `carrot fix`, and editions;
+   shim, `[rust.crates]`, the pinned toolchain, and the layout checks; `spec/fix.md` is the suggestion model, `carrot fix`, and why there are no editions (issue #2114);
    `spec/cross-compilation.md` is `--target <triple>`: the six targets, the target facts, the per-platform runtime
    layouts, the cross link (`CARROT_CC_<TRIPLE>`, `CARROT_SYSROOT_<TRIPLE>`), and what it does not support;
    `spec/refactor.md` is `carrot ssr` and the refactorings (`carrot refactor`, the language server's structural search
@@ -170,7 +169,7 @@ target/carrot_test_driver check_interpret         check `carrot test --interpret
                                          and std code run in the interpreter
 target/carrot_test_driver check_lint              check `carrot lint`: the documented lints, the fixtures in tests/lint, `--fix`, levels, the manifest, and
                                          that std and every official package lint clean
-target/carrot_test_driver check_fix               check `carrot fix`: suggestions, rounds, conflicts, the dirty tree, and `--migrate`
+target/carrot_test_driver check_fix               check `carrot fix`: suggestions, rounds, conflicts, and the dirty tree
 target/carrot_test_driver check_ssr               check `carrot ssr`: patterns, type constraints, resolution, search, and skipped matches
 target/carrot_test_driver check_refactor          check `carrot refactor`: every refactoring and its refusal
 target/carrot_test_driver check_doc               check `carrot doc`: the site and its golden pages, links, JSON, coverage, and the output rules

@@ -98,7 +98,7 @@ fn check_proxy(_args: &List<String>): i32 {
     let _ = fs.create_dir_all(format("{}/src", app).as_str())
     write_text(
         format("{}/carrot.toml", app).as_str(),
-        "[package]\nname = \"proxy_fixture\"\nversion = \"0.1.0\"\nedition = \"2027\"\n",
+        "[package]\nname = \"proxy_fixture\"\nversion = \"0.1.0\"\n",
     )
     let program = read_text(format("{}/tests/driver/src/programs/proxy.txt", root).as_str())
     write_text(format("{}/src/main.ct", app).as_str(), program.as_str())

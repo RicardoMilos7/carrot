@@ -120,11 +120,11 @@ impl FnCx<'_> {
             return error_expr(span);
         };
         let sig = self.globals.sigs[func.0].clone();
-        // `into` cannot write the `mut` a `mut` parameter asks for, so such a block is called as `T.from(mut v)`.
+        // `into` cannot write the `&mut` a `&mut` parameter asks for, so such a block is called as `T.from(&mut v)`.
         if sig.params.first().is_some_and(|p| p.mut_param) {
             let message =
-                format!("`into` cannot pass the `mut` parameter of `{target}.from`; call `{target}.from(mut v)`");
-            self.diags.error(Code::MISSING_MUT_MARKER, span, message);
+                format!("`into` cannot pass the `&mut` parameter of `{target}.from`; call `{target}.from(&mut v)`");
+            self.diags.error(Code::TYPE_MISMATCH, span, message);
             return error_expr(span);
         }
         let value = self.coerce_arg(recv, &source);

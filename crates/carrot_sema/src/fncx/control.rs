@@ -400,7 +400,7 @@ impl FnCx<'_> {
                     iter.span,
                     format!("cannot iterate over a value of type `{}`", iterable.ty),
                 );
-                // A reference to something iterable (a parameter edition 2027 borrows, BP13) iterates through `*`: the
+                // A reference to something iterable (a `&T` parameter) iterates through `*`: the
                 // loop borrows the referent as it would the place.
                 if let Ty::Ref { inner, .. } = &iterable.ty
                     && (self.globals.iterable_item(inner, &self.bounds).is_some()

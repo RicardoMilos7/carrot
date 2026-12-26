@@ -1,7 +1,7 @@
 // The methods of `Option<T>` and `Result<T, E>` (spec/stdlib.md), all written in Carrot.
 //
 // They are extension methods (spec/extensions.md): the prelude makes them visible in every module. A method that
-// takes `own self` consumes the value; `take` and `replace` take `mut self` and leave the place usable. The
+// takes `self` consumes the value; `take` and `replace` take `&mut self` and leave the place usable. The
 // panics of `unwrap` and `expect` report the location of the call to `panic` in this file.
 
 use anyerror.AnyError

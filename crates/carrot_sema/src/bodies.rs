@@ -1169,7 +1169,7 @@ pub(crate) fn closure_ids(b: &tir::Block) -> Vec<usize> {
 
 #[cfg(test)]
 mod tests {
-    use crate::{Edition, EntryMode, Module, Package, check};
+    use crate::{EntryMode, Module, Package, check};
     use carrot_diag::{Diagnostics, SourceMap};
 
     #[test]
@@ -1215,7 +1215,6 @@ mod tests {
             vec![Package {
                 name: "dep".to_string(),
                 is_root: true,
-                edition: Edition::E2024,
                 deps: Vec::new(),
                 root_module: Some(0),
                 official: Vec::new(),
@@ -1229,7 +1228,6 @@ mod tests {
                 Package {
                     name: "dep".to_string(),
                     is_root: false,
-                    edition: Edition::E2024,
                     deps: Vec::new(),
                     root_module: Some(0),
                     official: Vec::new(),
@@ -1241,7 +1239,6 @@ mod tests {
                 Package {
                     name: "app".to_string(),
                     is_root: true,
-                    edition: Edition::E2024,
                     deps: vec![("dep".to_string(), 0)],
                     root_module: Some(0),
                     official: Vec::new(),

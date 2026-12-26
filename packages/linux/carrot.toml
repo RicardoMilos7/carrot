@@ -1,7 +1,6 @@
 [package]
 name = "linux"
 version = "0.1.0"
-edition = "2027"
 
 [lint]
 non_pascal_case = "allow"
