@@ -386,16 +386,19 @@ fn each_job<T: Send, F: Fn(usize): T + Send + Sync>(count: usize, workers: usize
 /// keeps them, as in `carrot test`. A limit of 0 still sends a dump to a handler such as systemd-coredump; 1 does not
 /// (`core(5)`).
 fn core_dumps_off() {
-    let keep = env.get("CARROT_CORE_DUMPS").unwrap_or(String.new())
-    if os == Os.Windows || !keep.is_empty() && keep.as_str() != "0" {
-        return
-    }
-    let mut limit = CoreLimit { soft: 0, hard: 0 }
-    unsafe {
-        if getrlimit(RLIMIT_CORE, (&mut limit) as CPtr<CoreLimit>) == 0 {
-            let least: u64 = if os == Os.Linux { 1 } else { 0 }
-            limit.soft = if limit.hard < least { limit.hard } else { least }
-            let _ = setrlimit(RLIMIT_CORE, (&mut limit) as CPtr<CoreLimit>)
+    // A condition of its own, so that it is decided at compile time: Windows has no `getrlimit` to link.
+    if os != Os.Windows {
+        let keep = env.get("CARROT_CORE_DUMPS").unwrap_or(String.new())
+        if !keep.is_empty() && keep.as_str() != "0" {
+            return
+        }
+        let mut limit = CoreLimit { soft: 0, hard: 0 }
+        unsafe {
+            if getrlimit(RLIMIT_CORE, (&mut limit) as CPtr<CoreLimit>) == 0 {
+                let least: u64 = if os == Os.Linux { 1 } else { 0 }
+                limit.soft = if limit.hard < least { limit.hard } else { least }
+                let _ = setrlimit(RLIMIT_CORE, (&mut limit) as CPtr<CoreLimit>)
+            }
         }
     }
 }
