@@ -441,6 +441,16 @@ pub fn resolve_jobs(jobs: usize) -> usize {
     if jobs > 0 { jobs } else { std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1) }
 }
 
+/// The memory one code generation thread may need at its peak: an LLVM context with a unit in it. Building the largest
+/// package tests took about 100 MiB for each thread.
+const UNIT_MEMORY: u64 = 128 << 20;
+
+/// How many threads compile `units` units: at most `jobs`, and no more than the free memory has room for, but at least
+/// one (`spec/build-tool.md`, BT16).
+pub(crate) fn unit_workers(jobs: usize, units: usize) -> usize {
+    carrot_jobs::memory::workers_now(resolve_jobs(jobs).clamp(1, units.max(1)), UNIT_MEMORY)
+}
+
 /// What [`emit_object_timed`] produced: the object files in link order, and how long each codegen unit took, in unit
 /// order. An unsplit program has one unit, which is the whole module (`carrot build -v` prints these).
 #[derive(Default)]
@@ -505,43 +515,47 @@ pub fn emit_object_timed(
             let results: std::sync::Mutex<Vec<Option<split::UnitResult>>> =
                 std::sync::Mutex::new(vec![None; plan.units]);
             let next = std::sync::atomic::AtomicUsize::new(0);
-            let workers = resolve_jobs(opts.jobs).clamp(1, plan.units);
-            std::thread::scope(|scope| -> Result<(), String> {
-                let mut handles = Vec::new();
-                for worker in 0..workers {
-                    let handle = std::thread::Builder::new()
-                        .name(format!("carrot-cgu-{worker}"))
-                        .stack_size(split::UNIT_STACK)
-                        .spawn_scoped(scope, || {
-                            loop {
-                                let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                if index >= plan.units {
-                                    break;
+            let workers = unit_workers(opts.jobs, plan.units);
+            let compile = || {
+                std::thread::scope(|scope| -> Result<(), String> {
+                    let mut handles = Vec::new();
+                    for worker in 0..workers {
+                        let handle = std::thread::Builder::new()
+                            .name(format!("carrot-cgu-{worker}"))
+                            .stack_size(split::UNIT_STACK)
+                            .spawn_scoped(scope, || {
+                                loop {
+                                    let _slot = carrot_jobs::heavy_worker();
+                                    let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    if index >= plan.units {
+                                        break;
+                                    }
+                                    let started = std::time::Instant::now();
+                                    let result = split::emit_unit(
+                                        &bitcode,
+                                        &plan,
+                                        index,
+                                        level,
+                                        &paths[index],
+                                        opts.object_cache.as_ref(),
+                                        library_code,
+                                    );
+                                    let took = started.elapsed();
+                                    results.lock().expect("a unit thread panicked")[index] = Some((result, took));
                                 }
-                                let started = std::time::Instant::now();
-                                let result = split::emit_unit(
-                                    &bitcode,
-                                    &plan,
-                                    index,
-                                    level,
-                                    &paths[index],
-                                    opts.object_cache.as_ref(),
-                                    library_code,
-                                );
-                                let took = started.elapsed();
-                                results.lock().expect("a unit thread panicked")[index] = Some((result, took));
-                            }
-                        })
-                        .map_err(|e| format!("cannot start a code generation thread: {e}"))?;
-                    handles.push(handle);
-                }
-                for handle in handles {
-                    if handle.join().is_err() {
-                        return Err("a code generation thread panicked".to_string());
+                            })
+                            .map_err(|e| format!("cannot start a code generation thread: {e}"))?;
+                        handles.push(handle);
                     }
-                }
-                Ok(())
-            })?;
+                    for handle in handles {
+                        if handle.join().is_err() {
+                            return Err("a code generation thread panicked".to_string());
+                        }
+                    }
+                    Ok(())
+                })
+            };
+            carrot_jobs::waiting(compile)?;
             let mut times = Vec::with_capacity(plan.units);
             let mut keys = std::collections::HashSet::new();
             for entry in results.into_inner().expect("a unit thread panicked") {

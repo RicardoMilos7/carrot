@@ -158,6 +158,7 @@ fn tool(name: &str, toolchain: Option<&str>) -> Command {
         command.env("RUSTUP_TOOLCHAIN", version);
     }
     command.env("CARGO_TERM_COLOR", "never");
+    carrot_jobs::pass_to(&mut command);
     command
 }
 

@@ -795,19 +795,23 @@ impl Db {
                 texts.iter().map(|_| std::sync::Mutex::new(None)).collect();
             let derives = &self.derives;
             let limit = if self.options.no_cache { 0 } else { self.budget.bodies };
-            std::thread::scope(|scope| {
-                for _ in 0..jobs {
-                    scope.spawn(|| {
-                        loop {
-                            let index = next.fetch_add(1, Ordering::Relaxed);
-                            let Some(&(id, text)) = texts.get(index) else { break };
-                            let mut diags = Diagnostics::default();
-                            let ast = derives.parse(id, text, &mut diags, limit);
-                            *slots[index].lock().expect("a parser thread panicked") = Some((ast, diags));
-                        }
-                    });
-                }
-            });
+            let parse = || {
+                std::thread::scope(|scope| {
+                    for _ in 0..jobs {
+                        scope.spawn(|| {
+                            let _slot = carrot_jobs::worker();
+                            loop {
+                                let index = next.fetch_add(1, Ordering::Relaxed);
+                                let Some(&(id, text)) = texts.get(index) else { break };
+                                let mut diags = Diagnostics::default();
+                                let ast = derives.parse(id, text, &mut diags, limit);
+                                *slots[index].lock().expect("a parser thread panicked") = Some((ast, diags));
+                            }
+                        });
+                    }
+                })
+            };
+            carrot_jobs::waiting(parse);
             let results = slots
                 .into_iter()
                 .map(|slot| slot.into_inner().expect("a parser thread panicked").expect("every file is parsed"));

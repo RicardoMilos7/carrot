@@ -383,6 +383,7 @@ fn run_program(exe: &Path, dir: &Path, out: &Path, profile: &str) -> std::io::Re
     command.env("CARROT_OUT_DIR", &script_out);
     command.env("CARROT_PROFILE", profile);
     command.env("CARROT_BUILD_TARGET", carrot_tir::target::current().triple());
+    carrot_jobs::pass_to(&mut command);
     if let Ok(current) = std::env::current_exe() {
         command.env("CARROT", &current);
         if let Some(parent) = current.parent() {

@@ -443,41 +443,45 @@ pub(crate) fn emit(
     let paths: Vec<PathBuf> = (0..plan.units).map(|index| unit_path(object, index)).collect();
     let results: Mutex<Vec<Option<(UnitResult, UnitInfo)>>> = Mutex::new((0..plan.units).map(|_| None).collect());
     let next = AtomicUsize::new(0);
-    let workers = crate::resolve_jobs(opts.jobs).clamp(1, plan.units);
+    let workers = crate::unit_workers(opts.jobs, plan.units);
     let shared = Shared((program, sources));
     // The units' threads may make lazy entries of the program; meanwhile that happens under the loading lock.
     let readers = tir::lazy::shared_readers();
-    std::thread::scope(|scope| -> Result<(), String> {
-        let mut handles = Vec::new();
-        for worker in 0..workers {
-            let handle = std::thread::Builder::new()
-                .name(format!("carrot-cgu-{worker}"))
-                .stack_size(UNIT_STACK)
-                .spawn_scoped(scope, || {
-                    loop {
-                        let index = next.fetch_add(1, Ordering::Relaxed);
-                        if index >= plan.units {
-                            break;
+    let compile = || {
+        std::thread::scope(|scope| -> Result<(), String> {
+            let mut handles = Vec::new();
+            for worker in 0..workers {
+                let handle = std::thread::Builder::new()
+                    .name(format!("carrot-cgu-{worker}"))
+                    .stack_size(UNIT_STACK)
+                    .spawn_scoped(scope, || {
+                        loop {
+                            let _slot = carrot_jobs::heavy_worker();
+                            let index = next.fetch_add(1, Ordering::Relaxed);
+                            if index >= plan.units {
+                                break;
+                            }
+                            let started = Instant::now();
+                            let mut info = UnitInfo::default();
+                            let (program, sources) = shared.get();
+                            let result =
+                                emit_unit(program, sources, module_name, opts, plan, index, &paths[index], &mut info);
+                            let entry = ((result, started.elapsed()), info);
+                            results.lock().expect("a unit thread panicked")[index] = Some(entry);
                         }
-                        let started = Instant::now();
-                        let mut info = UnitInfo::default();
-                        let (program, sources) = shared.get();
-                        let result =
-                            emit_unit(program, sources, module_name, opts, plan, index, &paths[index], &mut info);
-                        let entry = ((result, started.elapsed()), info);
-                        results.lock().expect("a unit thread panicked")[index] = Some(entry);
-                    }
-                })
-                .map_err(|e| format!("cannot start a code generation thread: {e}"))?;
-            handles.push(handle);
-        }
-        for handle in handles {
-            if handle.join().is_err() {
-                return Err("a code generation thread panicked".to_string());
+                    })
+                    .map_err(|e| format!("cannot start a code generation thread: {e}"))?;
+                handles.push(handle);
             }
-        }
-        Ok(())
-    })?;
+            for handle in handles {
+                if handle.join().is_err() {
+                    return Err("a code generation thread panicked".to_string());
+                }
+            }
+            Ok(())
+        })
+    };
+    carrot_jobs::waiting(compile)?;
     drop(readers);
     finalize(program, opts, paths, results.into_inner().expect("a unit thread panicked"), None)
 }

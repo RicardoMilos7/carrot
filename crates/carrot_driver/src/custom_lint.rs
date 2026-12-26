@@ -186,6 +186,7 @@ pub(crate) fn run_script(
     command.env("CARROT_MANIFEST_DIR", plain_path(&package_dir));
     command.env("CARROT_LINT_REPORT", plain_path(&report_path));
     command.env("CARROT_PROFILE", &options.profile.dir);
+    carrot_jobs::pass_to(&mut command);
     if let Ok(current) = std::env::current_exe() {
         command.env("CARROT", &current);
     }

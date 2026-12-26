@@ -5,7 +5,8 @@
 //! Markdown (`carrot_doc::markdown`), and keeps every Carrot block: untagged, or tagged `carrot` or `ct`, with the
 //! words after the language as attributes. The lines a hidden `# ` marker starts are compiled and never shown.
 //!
-//! Building one doc test writes a one-file package: a `carrot.toml` that depends on the documented package (its
+//! Compatible examples are merged: each is a module of one generated program, which runs the one it is asked for
+//! ([`build_merged`]). Building a doc test alone writes a one-file package: a `carrot.toml` that depends on the documented package (its
 //! public API only, because a dependency sees no more) and a `src/main.ct` that holds the example, wrapped in
 //! `fn main() { ... }` when it declares no `main`, with its declarations hoisted above the wrapper and its lines
 //! padded so the example lands on the line of its doc comment. A failure is reported there: the compile's
@@ -32,6 +33,8 @@ pub(super) struct DocAttrs {
     pub(super) should_panic: bool,
     pub(super) compile_fail: bool,
     pub(super) compile_fail_code: Option<String>,
+    /// The example is built as a program of its own, never merged with others.
+    pub(super) standalone: bool,
     /// Expected stdout from a trailing `// Output:` or `// Unordered output:` comment (#1235).
     pub(super) expected_output: Option<(String, bool)>,
 }
@@ -84,8 +87,8 @@ pub(super) struct DocLine {
 
 /// What building one doc test produced.
 pub(super) enum Built {
-    /// A compiled example waiting for its process.
-    Exe(PathBuf),
+    /// A compiled example waiting for its process, with its number when the program holds several.
+    Exe(PathBuf, Option<usize>),
     /// The test is decided without a process: `no_run`, `compile_fail`, or a compile failure.
     Done(Outcome),
 }
@@ -388,6 +391,7 @@ fn parse_attrs(info: &str) -> (DocAttrs, Vec<String>) {
             "ignore" => attrs.ignore = true,
             "no_run" => attrs.no_run = true,
             "should_panic" => attrs.should_panic = true,
+            "standalone" => attrs.standalone = true,
             "compile_fail" => {
                 attrs.compile_fail = true;
                 if let Some(code) = words.peek().copied().filter(|code| code.starts_with('E')) {
@@ -524,9 +528,33 @@ fn parses_clean(text: &str) -> bool {
 
 // --- building ---------------------------------------------------------------------------------------------------
 
-/// Builds the doc tests the plan selected and did not ignore, in parallel (at most `jobs` at once), each into its
-/// own package under `root`. `doc` holds the plan positions of those doc tests and `tests` the plan itself; every
-/// build comes back as its plan position with what it produced.
+/// The most examples one program holds. A program of a few dozen examples costs little more than one example alone,
+/// and a much larger one would need the memory that merging saves (`spec/test-runner.md`, "Merged doc tests").
+const MAX_MERGED: usize = 48;
+
+/// The variable a merged program's `main` reads the number of the example to run from. It is not an argument, so an
+/// example sees the arguments it would see alone.
+pub(super) const DOC_TEST_INDEX: &str = "CARROT_DOC_TEST";
+
+/// An example to build, with its position in the plan.
+type Selected<'a> = (usize, &'a DocExample);
+
+/// Built examples, by their positions in the plan.
+type Results = Vec<(usize, Built)>;
+
+/// What a build needs besides its examples.
+#[derive(Clone, Copy)]
+struct Setup<'a> {
+    root: &'a Path,
+    options: &'a CompileOptions<'a>,
+    backend: (Option<crate::dev_backend::Backend>, bool),
+    /// Whether several programs are built at once.
+    parallel: bool,
+}
+
+/// Builds the doc tests the plan selected and did not ignore: compatible examples merged into one program, the others
+/// each into a program of its own, on at most `jobs` threads. `doc` holds the plan positions of those doc tests
+/// and `tests` the plan itself; every build comes back as its plan position with what it produced.
 pub(super) fn build(
     root: &Path,
     doc: &[usize],
@@ -535,59 +563,61 @@ pub(super) fn build(
     backend: (Option<crate::dev_backend::Backend>, bool),
     jobs: Option<usize>,
     stream: Option<&super::report::Stream>,
-) -> Result<Vec<(usize, Built)>, ExitCode> {
-    let configured = crate::jobs_or_default(jobs);
-    let jobs = if configured == 0 { default_jobs() } else { configured }.min(doc.len()).max(1);
-    // With more than one example building at once, a compile's own threads would multiply the workers; one build
-    // alone still uses every thread the machine has.
-    let per_compile = if doc.len() > 1 { 1 } else { options.jobs };
-    let build_and_emit = |plan_index: usize| -> Result<Built, ExitCode> {
-        let super::Run::Doc(example) = &tests[plan_index].case.run else {
-            unreachable!("a doc index points at a doc test")
-        };
-        let built = build_one(root, plan_index, example, options, per_compile, backend)?;
-        // A decided test never starts a process, so its two events are emitted here; one that will run reports its
-        // start when the runner starts the process.
-        if let (Some(stream), Built::Done(outcome)) = (stream, &built) {
-            stream.test_started(&tests[plan_index]);
-            stream.test_finished(&tests[plan_index], outcome);
-        }
-        Ok(built)
-    };
+) -> Result<Results, ExitCode> {
+    let selected: Vec<Selected> = doc
+        .iter()
+        .map(|&index| {
+            let super::Run::Doc(example) = &tests[index].case.run else {
+                unreachable!("a doc index points at a doc test")
+            };
+            (index, example)
+        })
+        .collect();
+    // A browser's module has no environment to select an example with, and an explicit backend judges each example.
+    let merging = !crate::platform::browser() && backend.0 != Some(crate::dev_backend::Backend::Cranelift);
+    let programs = group(&selected, merging);
+    // A program uses several threads itself, for its checks and its code generation units, and each program holds the
+    // whole package it is checked with. Half as many programs as threads keep the CPUs busy with half that memory.
+    let jobs = carrot_codegen::resolve_jobs(crate::jobs_or_default(jobs)).div_ceil(2).min(programs.len()).max(1);
+    let setup = Setup { root, options, backend, parallel: jobs > 1 };
+    let mut results = Vec::with_capacity(doc.len());
     // Warm each package's checked-library (`.ctlib`) and compiled-archive caches sequentially before fanning out
     // to parallel workers, so a cold cache does not trigger `jobs` redundant full checks and LLVM archive builds at
     // once (issue #2009).
-    let mut warmed_results = Vec::new();
-    let parallel_doc: Vec<usize>;
-    let queue: &[usize] = if jobs > 1 {
-        let (warmup, rest) = partition_warmup(doc, tests);
-        warmed_results.reserve(warmup.len());
-        for plan_index in warmup {
-            warmed_results.push((plan_index, build_and_emit(plan_index)?));
+    let queue: Vec<&Vec<Selected>> = if jobs > 1 {
+        // A program stands in the warmup choice as its first example that runs.
+        let stands_in = |program: &Vec<Selected>| {
+            program
+                .iter()
+                .find(|(_, example)| !example.attrs.no_run && !example.attrs.compile_fail)
+                .unwrap_or(&program[0])
+                .0
+        };
+        let candidates: Vec<usize> = programs.iter().map(stands_in).collect();
+        let (warmup, _) = partition_warmup(&candidates, tests);
+        let (first, rest): (Vec<_>, Vec<_>) = programs.iter().partition(|program| warmup.contains(&stands_in(program)));
+        for program in first {
+            results.extend(build_program(program, setup)?);
         }
-        parallel_doc = rest;
-        &parallel_doc
+        rest
     } else {
-        doc
+        programs.iter().collect()
     };
-    if queue.is_empty() {
-        return Ok(warmed_results);
-    }
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let results = std::sync::Mutex::new(warmed_results);
+    let results = std::sync::Mutex::new(results);
     let failure = std::sync::Mutex::new(None::<ExitCode>);
-    let workers = jobs.min(queue.len());
     std::thread::scope(|scope| {
-        for _ in 0..workers {
+        for _ in 0..jobs.min(queue.len()) {
             scope.spawn(|| {
                 loop {
+                    let _slot = carrot_jobs::heavy_worker();
                     let slot = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Some(&plan_index) = queue.get(slot) else { break };
+                    let Some(program) = queue.get(slot) else { break };
                     if failure.lock().unwrap().is_some() {
                         break;
                     }
-                    match build_and_emit(plan_index) {
-                        Ok(built) => results.lock().unwrap().push((plan_index, built)),
+                    match build_program(program, setup) {
+                        Ok(built) => results.lock().unwrap().extend(built),
                         Err(code) => {
                             *failure.lock().unwrap() = Some(code);
                             break;
@@ -597,10 +627,169 @@ pub(super) fn build(
             });
         }
     });
-    match failure.into_inner().unwrap() {
-        Some(code) => Err(code),
-        None => Ok(results.into_inner().unwrap()),
+    if let Some(code) = failure.into_inner().unwrap() {
+        return Err(code);
     }
+    let mut results = results.into_inner().unwrap();
+    results.sort_by_key(|(index, _)| *index);
+    // A decided test never starts a process, so its two events are emitted here, in the order of the plan whatever
+    // was built with what; one that will run reports its start when the runner starts the process.
+    if let Some(stream) = stream {
+        for (index, built) in &results {
+            if let Built::Done(outcome) = built {
+                stream.test_started(&tests[*index]);
+                stream.test_finished(&tests[*index], outcome);
+            }
+        }
+    }
+    Ok(results)
+}
+
+/// Sorts the examples into programs: compatible ones of one package share a program of up to [`MAX_MERGED`], and
+/// every other example has its own. The programs are in the order of their first examples.
+fn group<'a>(selected: &[Selected<'a>], merging: bool) -> Vec<Vec<Selected<'a>>> {
+    let mut programs: Vec<Vec<Selected<'a>>> = Vec::new();
+    // The program of a package that still has room.
+    let mut open: std::collections::HashMap<(&str, Option<&str>), usize> = std::collections::HashMap::new();
+    for &(index, example) in selected {
+        if !merging || !can_merge(example) {
+            programs.push(vec![(index, example)]);
+            continue;
+        }
+        // A single file is a package of its own, whatever its name.
+        let file = matches!(example.dep, Dep::File).then_some(example.file.as_str());
+        let slot = *open.entry((&example.package, file)).or_insert_with(|| {
+            programs.push(Vec::new());
+            programs.len() - 1
+        });
+        programs[slot].push((index, example));
+        if programs[slot].len() == MAX_MERGED {
+            open.remove(&(example.package.as_str(), file));
+        }
+    }
+    programs
+}
+
+/// Whether an example means the same as a module of a program with other examples. What a module declares is its own,
+/// so equal names do not matter; what reaches beyond the module does: an implementation for a type of someone else, an
+/// extension method, a C symbol, a `test` block. An example that does not parse is built alone too, for its errors.
+fn can_merge(example: &DocExample) -> bool {
+    if example.attrs.standalone || example.attrs.compile_fail {
+        return false;
+    }
+    let mut diags = Diagnostics::default();
+    let file = parse_ast(FileId(0), &generate(example).text, &mut diags);
+    let harness =
+        !file.tests.is_empty() || !file.groups.is_empty() || !file.benches.is_empty() || !file.fuzzes.is_empty();
+    if diags.has_errors() || harness {
+        return false;
+    }
+    let declared: Vec<&str> = file
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            ast::Item::Struct(s) => Some(s.name.name.as_str()),
+            ast::Item::Enum(e) => Some(e.name.name.as_str()),
+            ast::Item::ErrorEnum(e) => Some(e.name.name.as_str()),
+            _ => None,
+        })
+        .collect();
+    file.items.iter().all(|item| match item {
+        // A `main` that returns a value ends the process with it, which only a program's own `main` does. The parser
+        // has already split one that returns a `Result` in two (`error_item.rs`).
+        ast::Item::Fn(f) => match f.name.name.as_str() {
+            "main" => f.ret.is_none() && f.params.is_empty(),
+            name => name != "__carrot_main_result",
+        },
+        ast::Item::Impl(block) => docs::type_name(&block.ty).is_some_and(|name| declared.contains(&name)),
+        ast::Item::Struct(_)
+        | ast::Item::Enum(_)
+        | ast::Item::ErrorEnum(_)
+        | ast::Item::Interface(_)
+        | ast::Item::TypeAlias(_)
+        | ast::Item::Const(_)
+        | ast::Item::ConstAssert(_) => true,
+        ast::Item::Extension(_) | ast::Item::Annotation(_) | ast::Item::Extern(_) | ast::Item::ExternFn(_) => false,
+    })
+}
+
+/// Builds the examples of one program. When they do not compile together, the ones with errors are built alone, so
+/// each error is reported against its own example, and the others once more together; if that fails too, all alone.
+fn build_program(program: &[Selected], setup: Setup) -> Result<Results, ExitCode> {
+    let mut built = Vec::with_capacity(program.len());
+    let mut alone = program.to_vec();
+    if program.len() > 1 {
+        let broken = match build_merged(program, setup)? {
+            Ok(merged) => return Ok(merged),
+            Err(broken) => broken,
+        };
+        let (bad, good): (Vec<Selected>, Vec<Selected>) = program.iter().partition(|(index, _)| broken.contains(index));
+        if !bad.is_empty()
+            && good.len() > 1
+            && let Ok(merged) = build_merged(&good, setup)?
+        {
+            built.extend(merged);
+            alone = bad;
+        }
+    }
+    for (index, example) in alone {
+        built.push((index, build_one(index, example, setup)?));
+    }
+    Ok(built)
+}
+
+/// Builds several examples as the modules of one program, whose `main` runs the one [`DOC_TEST_INDEX`] names. The
+/// inner error holds the plan positions of the examples that have compile errors; it is empty when the program fails
+/// for a reason that belongs to none of them.
+fn build_merged(program: &[Selected], setup: Setup) -> Result<Result<Results, Vec<usize>>, ExitCode> {
+    let started = Instant::now();
+    let (first, documented) = program[0];
+    let dir = setup.root.join("doc").join(format!("doctests-{first}-{}", program.len()));
+    let module = |slot: usize| format!("doctest_{slot}");
+    let mut files: Vec<(String, String)> =
+        program.iter().enumerate().map(|(slot, (_, example))| (module(slot), generate(example).text)).collect();
+    let runs = |example: &DocExample| !example.attrs.no_run;
+    let mut main = String::from("use std.env\n");
+    let mut arms = String::new();
+    for (slot, _) in program.iter().enumerate().filter(|(_, (_, example))| runs(example)) {
+        main.push_str(&format!("use {}\n", module(slot)));
+        arms.push_str(&format!("        \"{slot}\" => {}.main(),\n", module(slot)));
+    }
+    main.push_str(&format!(
+        "fn main() {{\n    match env.get(\"{DOC_TEST_INDEX}\").unwrap_or(\"\".to_string()).as_str() {{\n{arms}        _ => panic(\"no such doc test\"),\n    }}\n}}\n"
+    ));
+    files.push(("main".to_string(), main));
+    let name = entry_name(&documented.package);
+    write_package(&dir, name, documented, &files)?;
+    // The pool of job slots bounds the threads of all programs together, so a merged one may use several.
+    let options = doc_options(setup, setup.options.jobs);
+    let front = check_package(&dir, documented, &options)?;
+    let positions: Vec<Option<FileId>> =
+        (0..program.len()).map(|slot| generated_file(&dir, &module(slot), &front.files)).collect();
+    if front.diags.has_errors() {
+        let errors: Vec<FileId> =
+            front.diags.iter().filter(|d| d.severity == Severity::Error).map(|d| d.span.file).collect();
+        let broken = program.iter().zip(&positions).filter(|(_, file)| file.is_some_and(|file| errors.contains(&file)));
+        return Ok(Err(broken.map(|((index, _), _)| *index).collect()));
+    }
+    let mut exe = None;
+    if program.iter().any(|(_, example)| runs(example)) {
+        let shown = positions.iter().zip(program).filter_map(|(file, (_, example))| Some(((*file)?, *example)));
+        // A failure to link has been printed. It may come from one example, which its own build then shows.
+        match link_package(&dir, name, front, shown.collect(), setup, &options) {
+            Ok(path) => exe = Some(path),
+            Err(_) => return Ok(Err(Vec::new())),
+        }
+    }
+    let duration = started.elapsed() / program.len() as u32;
+    let built = program.iter().enumerate().map(|(slot, (index, example))| {
+        let built = match &exe {
+            Some(exe) if runs(example) => Built::Exe(exe.clone(), Some(slot)),
+            _ => Built::Done(Outcome { passed: true, duration, ..Outcome::default() }),
+        };
+        (*index, built)
+    });
+    Ok(Ok(built.collect()))
 }
 
 /// Splits `doc` into one warmup example per distinct package and the remaining examples. Prefers the first runnable
@@ -633,109 +822,73 @@ fn partition_warmup(doc: &[usize], tests: &[super::Planned]) -> (Vec<usize>, Vec
     (warmup, rest)
 }
 
-fn default_jobs() -> usize {
-    std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)
-}
-
-/// Writes one doc test's package and compiles it.
-fn build_one(
-    root: &Path,
-    slot: usize,
-    example: &DocExample,
-    options: &CompileOptions,
-    per_compile: usize,
-    backend: (Option<crate::dev_backend::Backend>, bool),
-) -> Result<Built, ExitCode> {
-    let started = Instant::now();
-    let dir = root.join("doc").join(format!("doctest-{slot}"));
-    let program = generate(example);
-    let name = entry_name(&example.package);
-    write_package(&dir, name, example, &program.text)?;
-    let doc_options = CompileOptions {
-        profile: options.profile.clone(),
-        debug: options.debug,
+/// The options a doc test's program is compiled with.
+fn doc_options<'a>(setup: Setup<'a>, jobs: usize) -> CompileOptions<'a> {
+    CompileOptions {
         profile_alloc: false,
         profile_cpu: false,
-        strip: options.strip,
-        lto: options.lto,
-        pgo_generate: options.pgo_generate,
-        pgo_use: options.pgo_use,
         emit_ir: None,
         emit: None,
         check_only: false,
         incremental: false,
-        link_libs: options.link_libs,
         mode: EntryMode::Build,
-        diagnostics: options.diagnostics,
-        const_steps: options.const_steps,
         emit_deps: None,
         report_clean: false,
         run_build_scripts: true,
-        locked: options.locked,
-        features: options.features.clone(),
-        offline: options.offline,
-        jobs: per_compile,
-        sanitize: options.sanitize,
+        jobs,
         fuzz_target: None,
-        verbose: backend.1,
-    };
-    let FrontEnd {
-        loaded,
-        files,
-        parsed,
-        libraries,
-        sources,
-        program: checked,
-        diags,
-        rust_libs,
-        link_workspaces: _link_workspaces,
-        ..
-    } = match &example.dep {
-        Dep::Package(project_dir) => front_end_seeded(&dir, &doc_options, &SourceOverrides::new(), project_dir)?,
-        Dep::File | Dep::None => front_end(&dir, &doc_options, &SourceOverrides::new())?,
-    };
+        verbose: setup.backend.1,
+        ..setup.options.clone()
+    }
+}
+
+/// Runs the front end over a generated package.
+fn check_package(dir: &Path, example: &DocExample, options: &CompileOptions) -> Result<FrontEnd, ExitCode> {
+    match &example.dep {
+        Dep::Package(project_dir) => front_end_seeded(dir, options, &SourceOverrides::new(), project_dir),
+        Dep::File | Dep::None => front_end(dir, options, &SourceOverrides::new()),
+    }
+}
+
+/// The compiled file of module `name` of the generated package in `dir`.
+fn generated_file(dir: &Path, name: &str, files: &[(PathBuf, bool)]) -> Option<FileId> {
     // The compiler lists canonical paths (`\\?\` on Windows, `/private/var` on macOS), so compare canonical forms.
-    let entry_file = dir.join("src").join("main.ct");
-    let entry_file = entry_file.canonicalize().unwrap_or(entry_file);
-    let generated = files
+    let wanted = dir.join("src").join(format!("{name}.ct"));
+    let wanted = wanted.canonicalize().unwrap_or(wanted);
+    files
         .iter()
-        .position(|(path, _)| path == &entry_file || path.canonicalize().is_ok_and(|canonical| canonical == entry_file))
+        .position(|(path, _)| {
+            path.file_name() == wanted.file_name()
+                && (path == &wanted || path.canonicalize().is_ok_and(|canonical| canonical == wanted))
+        })
         .map(|index| FileId(index as u32))
-        .expect("the generated package's entry file is among the compiled files");
-    if diags.has_errors() {
-        return Ok(failed_build(example, &program, diags, &sources, generated, &doc_options, started.elapsed()));
+}
+
+/// Generates the code of a checked package and links it. `shown` holds its files that are examples: a panic names
+/// the documented file instead of the generated one, whose padding makes the line the same.
+fn link_package(
+    dir: &Path,
+    name: &str,
+    front: FrontEnd,
+    shown: Vec<(FileId, &DocExample)>,
+    setup: Setup,
+    options: &CompileOptions,
+) -> Result<PathBuf, ExitCode> {
+    let FrontEnd { loaded, parsed, libraries, sources, program, rust_libs, link_workspaces: _link_workspaces, .. } =
+        front;
+    let mut named = SourceMap::default();
+    for (id, file) in sources.iter() {
+        let path = shown.iter().find(|(generated, _)| *generated == id).map(|(_, example)| example.file.clone());
+        named.add_shared(path.unwrap_or_else(|| file.path.clone()), file.text.clone());
     }
-    if example.attrs.compile_fail {
-        let note = match &example.attrs.compile_fail_code {
-            Some(expected) => format!("expected the example to fail with {expected}, but it compiled"),
-            None => "expected the example not to compile, but it did".to_string(),
-        };
-        return Ok(Built::Done(Outcome {
-            passed: false,
-            stdout: Vec::new(),
-            stderr: Vec::new(),
-            note: Some(note),
-            duration: started.elapsed(),
-            ..Outcome::default()
-        }));
-    }
-    if example.attrs.no_run {
-        return Ok(Built::Done(Outcome {
-            passed: true,
-            stdout: Vec::new(),
-            stderr: Vec::new(),
-            note: None,
-            duration: started.elapsed(),
-            ..Outcome::default()
-        }));
-    }
-    let checked = checked.expect("no errors means checking produced a program");
+    let sources = named;
+    let checked = program.expect("no errors means checking produced a program");
     let exe = dir.join("program").with_extension(crate::platform::exe_extension());
-    if rust_libs.is_empty() && crate::dev_backend::try_doc(backend.0, &checked, &sources, &loaded, &exe, &doc_options)?
-    {
-        return Ok(Built::Exe(exe));
+    let backend = setup.backend.0;
+    if rust_libs.is_empty() && crate::dev_backend::try_doc(backend, &checked, &sources, &loaded, &exe, options)? {
+        return Ok(exe);
     }
-    if backend.0 == Some(crate::dev_backend::Backend::Cranelift) {
+    if backend == Some(crate::dev_backend::Backend::Cranelift) {
         return Err(crate::cli::usage_error("test", "explicit Cranelift doc tests cannot link Rust imports"));
     }
     let libs = crate::library_code::Libraries { checked: &libraries, parsed: &parsed };
@@ -744,7 +897,7 @@ fn build_one(
         &sources,
         name,
         &exe,
-        &doc_options,
+        options,
         &rust_libs,
         &loaded,
         None,
@@ -752,7 +905,36 @@ fn build_one(
         Some(&libs),
         None,
     )?;
-    Ok(Built::Exe(exe))
+    Ok(exe)
+}
+
+/// Writes one doc test's package and compiles it.
+fn build_one(slot: usize, example: &DocExample, setup: Setup) -> Result<Built, ExitCode> {
+    let started = Instant::now();
+    let dir = setup.root.join("doc").join(format!("doctest-{slot}"));
+    let program = generate(example);
+    let name = entry_name(&example.package);
+    write_package(&dir, name, example, &[("main".to_string(), program.text.clone())])?;
+    // One example has little to compile in parallel, so when several are built at once each uses one thread.
+    let options = doc_options(setup, if setup.parallel { 1 } else { setup.options.jobs });
+    let front = check_package(&dir, example, &options)?;
+    let generated = generated_file(&dir, "main", &front.files)
+        .expect("the generated package's entry file is among the compiled files");
+    if front.diags.has_errors() {
+        let elapsed = started.elapsed();
+        return Ok(failed_build(example, &program, front.diags, &front.sources, generated, &options, elapsed));
+    }
+    if example.attrs.compile_fail {
+        let note = match &example.attrs.compile_fail_code {
+            Some(expected) => format!("expected the example to fail with {expected}, but it compiled"),
+            None => "expected the example not to compile, but it did".to_string(),
+        };
+        return Ok(Built::Done(Outcome { note: Some(note), duration: started.elapsed(), ..Outcome::default() }));
+    }
+    if example.attrs.no_run {
+        return Ok(Built::Done(Outcome { passed: true, duration: started.elapsed(), ..Outcome::default() }));
+    }
+    link_package(&dir, name, front, vec![(generated, example)], setup, &options).map(|exe| Built::Exe(exe, None))
 }
 
 /// The compile of a doc test failed: turn the diagnostics into its outcome. A `compile_fail` example passes when
@@ -796,9 +978,9 @@ fn failed_build(
     })
 }
 
-/// Writes the package of one doc test: `carrot.toml` with the documented package as its dependency, and the example
-/// as `src/main.ct`. A single-file target is copied into a package of the build directory first.
-fn write_package(dir: &Path, name: &str, example: &DocExample, program: &str) -> Result<(), ExitCode> {
+/// Writes a generated package: `carrot.toml` with the documented package as its dependency, and `modules`, each a
+/// name and its text, under `src`. A single-file target is copied into a package of the build directory first.
+fn write_package(dir: &Path, name: &str, example: &DocExample, modules: &[(String, String)]) -> Result<(), ExitCode> {
     let src = dir.join("src");
     let write = |path: &Path, text: &str| -> Result<(), ExitCode> {
         if let Err(e) = std::fs::write(path, text) {
@@ -828,10 +1010,9 @@ fn write_package(dir: &Path, name: &str, example: &DocExample, program: &str) ->
         Dep::Package(dep) => {
             create(&src)?;
             write(&dir.join("carrot.toml"), &manifest(Some((&example.package, dep))))?;
-            write(&src.join("main.ct"), program)?;
         }
         Dep::File => {
-            // Every doc test copies the file into a package of its own: the builds run in parallel, so two of them
+            // Every program copies the file into a package of its own: the builds run in parallel, so two of them
             // must never write or read the same copy.
             let dep_dir = dir.with_file_name(format!("{}-dep", dir.file_name().unwrap_or_default().to_string_lossy()));
             create(&dep_dir.join("src"))?;
@@ -839,13 +1020,14 @@ fn write_package(dir: &Path, name: &str, example: &DocExample, program: &str) ->
             write(&dep_dir.join("src").join(format!("{}.ct", example.package)), example.text.as_str())?;
             create(&src)?;
             write(&dir.join("carrot.toml"), &manifest(Some((&example.package, &dep_dir))))?;
-            write(&src.join("main.ct"), program)?;
         }
         Dep::None => {
             create(&src)?;
             write(&dir.join("carrot.toml"), &manifest(None))?;
-            write(&src.join("main.ct"), program)?;
         }
+    }
+    for (name, text) in modules {
+        write(&src.join(format!("{name}.ct")), text)?;
     }
     Ok(())
 }
@@ -992,6 +1174,51 @@ mod tests {
         assert!(attrs.compile_fail && attrs.compile_fail_code.is_none());
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains("E12"));
+    }
+
+    fn merged(blocks: &[(&str, &str)]) -> Vec<Vec<usize>> {
+        let examples: Vec<DocExample> = blocks
+            .iter()
+            .map(|(info, text)| {
+                let lines = text.lines().map(|text| line(text, 0, 0)).collect();
+                DocExample { attrs: parse_attrs(info).0, ..example(lines, (0, 0), 1) }
+            })
+            .collect();
+        let selected: Vec<Selected> = examples.iter().enumerate().collect();
+        let programs = group(&selected, true);
+        programs.iter().map(|program| program.iter().map(|(index, _)| *index).collect()).collect()
+    }
+
+    #[test]
+    fn compatible_examples_share_a_program() {
+        // Equal names, a whole program, `no_run`, and `should_panic` can be modules of one program.
+        let own = "struct P { x: i32 }\nP { fn new(): P { P { x: 1 } } }\nlet p = P.new()";
+        let blocks = [
+            ("", own),
+            ("", own),
+            ("", "fn main() {\n}"),
+            ("carrot,no_run", "let x = 1"),
+            (",should_panic", "panic(\"\")"),
+        ];
+        assert_eq!(merged(&blocks), [[0, 1, 2, 3, 4]]);
+        let many = vec![("", "let x = 1"); MAX_MERGED + 2];
+        assert_eq!(merged(&many).iter().map(Vec::len).collect::<Vec<_>>(), [MAX_MERGED, 2]);
+    }
+
+    #[test]
+    fn an_example_that_reaches_beyond_its_module_is_alone() {
+        for alone in [
+            ("carrot,standalone", "let x = 1"),
+            (",compile_fail", "let x: str = 1"),
+            ("", "let x = "),
+            ("", "fn main(): Result<()> { Result.Ok(()) }"),
+            ("", "interface Hi { fn hi(&self): i32 }\ni32: Hi { fn hi(&self): i32 { 1 } }"),
+            ("", "fn str.shout(&self): String { self.to_string() }"),
+            ("", "c {\n    fn abs(x: i32): i32\n}"),
+        ] {
+            let blocks = [("", "let a = 1"), alone, ("", "let b = 1")];
+            assert_eq!(merged(&blocks), [vec![0, 2], vec![1]], "{alone:?}");
+        }
     }
 
     #[test]

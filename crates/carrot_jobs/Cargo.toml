@@ -1,0 +1,10 @@
+[package]
+name = "carrot_jobs"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+# How many threads work at once: the pool of job slots every `carrot` process below one command shares, the rule that
+# starts less work while memory is low, and the priority of a build (spec/build-tool.md, BT15-BT17).
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true

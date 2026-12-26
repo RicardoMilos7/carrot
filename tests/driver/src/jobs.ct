@@ -1,0 +1,436 @@
+use std.cstring.CString
+use std.env
+use std.sync.Mutex
+use std.target.{Os, os}
+use std.thread
+use std.time.{Duration, sleep}
+
+use tempfile.TempDir
+
+// How much this program runs at once. It makes the pool of job slots every `carrot` it starts shares
+// (`spec/build-tool.md`, BT15), or joins the one it was started under, and its own workers take their slots from the
+// same pool: a check with eight workers and eight compilers at eight threads each uses as many CPUs as there are.
+//
+// The first worker of a program owns the program's implicit slot, as in make's protocol, so a worker always runs and a
+// program under an exhausted pool still finishes.
+
+use harness.{base_name, parse_i64, read_text, split_words, temp_dir}
+
+c {
+    // Unix. The `open` of a FIFO for reading and writing never waits for another process.
+    fn mkfifo(path: CPtr<CChar>, mode: u32): i32
+    fn open(path: CPtr<CChar>, flags: i32, ...): i32
+    fn read(fd: i32, buffer: CPtr<u8>, count: usize): isize
+    fn write(fd: i32, buffer: CPtr<u8>, count: usize): isize
+    fn close(fd: i32): i32
+    fn getrlimit(resource: i32, limit: CPtr<CoreLimit>): i32
+    fn setrlimit(resource: i32, limit: CPtr<CoreLimit>): i32
+    // Windows.
+    fn CreateSemaphoreA(security: CPtr<u8>, initial: i32, maximum: i32, name: CPtr<CChar>): usize
+    fn OpenSemaphoreA(access: u32, inherit: i32, name: CPtr<CChar>): usize
+    fn WaitForSingleObject(handle: usize, milliseconds: u32): u32
+    fn ReleaseSemaphore(handle: usize, count: i32, previous: CPtr<i32>): i32
+    fn CloseHandle(handle: usize): i32
+}
+
+struct CoreLimit : C {
+    soft: u64,
+    hard: u64,
+}
+
+const RLIMIT_CORE: i32 = 4
+/// `O_RDWR | O_CLOEXEC`.
+const LINUX_OPEN: i32 = 2 | 524288
+const MACOS_OPEN: i32 = 2 | 16777216
+/// `SYNCHRONIZE | SEMAPHORE_MODIFY_STATE`.
+const SEMAPHORE_ACCESS: u32 = 1048576 | 2
+
+/// The most workers a check starts unless `-j` asks for another number.
+const MOST_WORKERS: usize = 8
+/// The memory one `carrot test` of an official package may need: the largest ones from source use 3 to 5 GiB, the rest
+/// well under one.
+const PACKAGE_MEMORY: u64 = 3 * GIB
+const GIB: u64 = 1073741824
+
+// ---- policy -----------------------------------------------------------------------------------
+
+/// How many slots the pool has: the caller's `CARROT_JOBS`, or one for each CPU.
+fn pool_size(cpus: usize, caller: str): usize {
+    if let Option.Some(jobs) = parse_i64(caller.trim()) {
+        if jobs > 0 {
+            return jobs as usize
+        }
+    }
+    if cpus < 1 {
+        1
+    } else {
+        cpus
+    }
+}
+
+/// How many workers a check starts: what `-j` says, or as many as the pool has slots up to [`MOST_WORKERS`].
+fn worker_count(asked: Option<usize>, slots: usize): usize {
+    match asked {
+        Option.Some(jobs) => jobs,
+        Option.None => if slots < MOST_WORKERS { slots } else { MOST_WORKERS }
+    }
+}
+
+/// The memory that stays free for everything else: an eighth of it, at most 4 GiB, as in the compiler (BT16).
+fn reserve(total: u64): u64 {
+    min(total / 8, 4 * GIB)
+}
+
+/// How many of `workers` fit in the memory that is free when each may need `each` bytes; at least one.
+fn fitting_workers(workers: usize, each: u64, memory: Option<(u64, u64)>): usize {
+    let (total, available) = match memory {
+        Option.Some(state) => state,
+        Option.None => return workers,
+    }
+    let fit = (available.saturating_sub(reserve(total)) / each) as usize
+    if fit < 1 {
+        1
+    } else if fit < workers {
+        fit
+    } else {
+        workers
+    }
+}
+
+/// The `-j N` (`--jobs N`, `-jN`) of a check, taken out of its arguments.
+fn jobs_option(args: &List<String>): Result<(Option<usize>, List<String>), String> {
+    let mut jobs: Option<usize> = Option.None
+    let mut rest = List<String>.new()
+    let mut i: usize = 0
+    while i < args.len() {
+        let arg = args[i].as_str()
+        i += 1
+        let value = if arg == "-j" || arg == "--jobs" {
+            if i == args.len() {
+                return Result.Err(format("{} needs a number", arg))
+            }
+            i += 1
+            args[i - 1].as_str()
+        } else if arg.starts_with("--jobs=") {
+            arg[7..arg.len()]
+        } else if arg.starts_with("-j") {
+            arg[2..arg.len()]
+        } else {
+            rest.push(arg.to_string())
+            continue
+        }
+        jobs = match parse_i64(value) {
+            Option.Some(count) if count > 0 => Option.Some(count as usize),
+            _ => return Result.Err(format("invalid job count: {}", value)),
+        }
+    }
+    Result.Ok((jobs, rest))
+}
+
+// ---- memory -----------------------------------------------------------------------------------
+
+/// The machine's memory and what is free of it, or `None` where `/proc/meminfo` does not say.
+fn memory_state(): Option<(u64, u64)> {
+    if os != Os.Linux {
+        return Option.None
+    }
+    meminfo(read_text("/proc/meminfo").as_str())
+}
+
+fn meminfo(text: str): Option<(u64, u64)> {
+    let field = |name: str|: Option<u64> {
+        for line in text.lines() {
+            if line.starts_with(name) {
+                let words = split_words(line)
+                return Option.Some(parse_i64(words.get(1)?.as_str())? as u64 * 1024)
+            }
+        }
+        Option.None
+    }
+    Option.Some((field("MemTotal:")?, field("MemAvailable:")?))
+}
+
+// ---- the pool ---------------------------------------------------------------------------------
+
+/// The pool a `MAKEFLAGS` value names; the last one counts.
+fn pool_named(flags: str): Option<String> {
+    let mut found: Option<String> = Option.None
+    for word in flags.split(" ") {
+        if word.starts_with("--jobserver-auth=") {
+            found = Option.Some(word[17..word.len()].to_string())
+        }
+    }
+    found
+}
+
+fn pool_in_environment(): Option<String> {
+    pool_named(env.get("CARGO_MAKEFLAGS")?.as_str())
+}
+
+/// The tokens of a pool: one for each slot but the implicit ones.
+struct Tokens {
+    /// A file descriptor of the FIFO, or a handle of the semaphore.
+    handle: usize,
+}
+
+Tokens {
+    fn open(name: str): Option<Tokens> {
+        if os == Os.Windows {
+            let name = CString.from(name)
+            let handle = unsafe { OpenSemaphoreA(SEMAPHORE_ACCESS, 0, name.as_ptr()) }
+            return if handle == 0 { Option.None } else { Option.Some(Tokens { handle: handle }) }
+        }
+        let path = CString.from(name.strip_prefix("fifo:")?)
+        let fd = unsafe { open(path.as_ptr(), if os == Os.MacOs { MACOS_OPEN } else { LINUX_OPEN }) }
+        if fd < 0 {
+            return Option.None
+        }
+        Option.Some(Tokens { handle: fd as usize })
+    }
+
+    /// Waits for a token. `false` when the pool cannot be read: the worker runs all the same.
+    fn acquire(&self): bool {
+        if os == Os.Windows {
+            return unsafe { WaitForSingleObject(self.handle, 4294967295) } == 0
+        }
+        // A signal ends a read early, so one more is tried; a pool that keeps failing is not waited for.
+        for _ in 0..100 {
+            let mut byte: u8 = 0
+            if unsafe { read(self.handle as i32, (&mut byte) as CPtr<u8>, 1) } == 1 {
+                return true
+            }
+        }
+        false
+    }
+
+    fn give_back(&self) {
+        if os == Os.Windows {
+            let _ = unsafe { ReleaseSemaphore(self.handle, 1, CPtr.null()) }
+        } else {
+            let mut byte: u8 = 43
+            let _ = unsafe { write(self.handle as i32, (&mut byte) as CPtr<u8>, 1) }
+        }
+    }
+}
+
+Tokens : Drop {
+    fn drop(&mut self) {
+        let _ = if os == Os.Windows {
+            unsafe { CloseHandle(self.handle) }
+        } else {
+            unsafe { close(self.handle as i32) }
+        }
+    }
+}
+
+/// The pool this program made. It is gone when this is dropped.
+struct JobPool {
+    /// Keeps the pool: the semaphore lives as long as a handle of it.
+    tokens: Option<Tokens>,
+    dir: TempDir,
+}
+
+/// Makes the pool and names it in the environment, for the compilers this program starts and for [`each_job`]. Under a
+/// pool of an outer program nothing is made. Without a pool (the system refused one) everything runs as if it were
+/// alone.
+fn share_jobs(): Option<JobPool> {
+    if let Option.Some(name) = pool_in_environment() {
+        if Tokens.open(name.as_str()).is_some() {
+            return Option.None
+        }
+    }
+    let size = pool_size(thread.available_parallelism(), env.get("CARROT_JOBS").unwrap_or(String.new()).as_str())
+    let pool = make_pool(size)?
+    let _ = env.set("CARGO_MAKEFLAGS", format("-j{} --jobserver-auth={}", size, pool.1).as_str())
+    Option.Some(pool.0)
+}
+
+/// A pool of `size` slots and its name.
+fn make_pool(size: usize): Option<(JobPool, String)> {
+    let dir = temp_dir()
+    let mut name = format("fifo:{}/jobs", dir.path())
+    let tokens = if os == Os.Windows {
+        name = format("carrot-test-driver-{}", base_name(dir.path()))
+        let handle = unsafe { CreateSemaphoreA(CPtr.null(), 0, 4096, CString.from(name.as_str()).as_ptr()) }
+        if handle == 0 {
+            return Option.None
+        }
+        Tokens { handle: handle }
+    } else {
+        // The flags are split at spaces, so such a path cannot be named in them.
+        if name.contains(" ") || unsafe { mkfifo(CString.from(name[5..name.len()]).as_ptr(), 384) } != 0 {
+            return Option.None
+        }
+        Tokens.open(name.as_str())?
+    }
+    for _ in 1..size {
+        tokens.give_back()
+    }
+    Option.Some((JobPool { tokens: Option.Some(tokens), dir: dir }, name))
+}
+
+/// The workers of a check with these arguments (`-j N`), or an error for the user.
+fn check_workers(args: &List<String>): Result<usize, String> {
+    let asked = jobs_option(args)?.0
+    let caller = env.get("CARROT_JOBS").unwrap_or(String.new())
+    Result.Ok(worker_count(asked, pool_size(thread.available_parallelism(), caller.as_str())))
+}
+
+// ---- running jobs ------------------------------------------------------------------------------
+
+/// What the workers of one [`each_job`] share.
+struct Claims {
+    /// How many workers have started; the first one owns the implicit slot.
+    started: usize,
+    /// The next job.
+    next: usize,
+    /// The jobs that run now.
+    running: usize,
+}
+
+/// Runs `job` for each number below `count` on `workers` threads and returns the results in order. Every worker but
+/// the first holds a token of the pool while it runs a job. While memory is low a worker starts nothing beside a job
+/// that runs.
+fn each_job<T: Send, F: Fn(usize): T + Send + Sync>(count: usize, workers: usize, job: F): List<T> {
+    let pool = pool_in_environment().and_then(|name| Tokens.open(name.as_str()))
+    let mut empty = List<Option<T>>.new()
+    for _ in 0..count {
+        empty.push(Option.None)
+    }
+    let results = Mutex.new(empty)
+    let claims = Mutex.new(Claims { started: 0, next: 0, running: 0 })
+    thread.scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| {
+                let first = claims.lock(|claims| {
+                    claims.started += 1
+                    claims.started == 1
+                })
+                loop {
+                    let token =
+                        !first
+                        && match pool {
+                            Option.Some(tokens) => tokens.acquire(),
+                            Option.None => false,
+                        }
+                    let low = fitting_workers(2, GIB, memory_state()) < 2
+                    // `None` when the job has to wait for memory.
+                    let at = claims.lock(|claims|: Option<usize> {
+                        if low && claims.running > 0 && claims.next < count {
+                            return Option.None
+                        }
+                        claims.next += 1
+                        claims.running += 1
+                        Option.Some(claims.next - 1)
+                    })
+                    if let Option.Some(at) = at {
+                        if at < count {
+                            let result = job(at)
+                            results.lock(|results| { results[at] = Option.Some(result) })
+                        }
+                        claims.lock(|claims| { claims.running -= 1 })
+                    }
+                    if token {
+                        match pool {
+                            Option.Some(tokens) => tokens.give_back(),
+                            Option.None => {}
+                        }
+                    }
+                    match at {
+                        Option.Some(at) => if at >= count { break }
+                        Option.None => sleep(Duration.from_millis(200)),
+                    }
+                }
+            })
+        }
+    })
+    results.into_inner().into_iter().map(|result| result.unwrap()).collect()
+}
+
+// ---- core dumps -------------------------------------------------------------------------------
+
+/// Turns core dumps off for everything this program starts: hundreds of tests abort on purpose. `CARROT_CORE_DUMPS=1`
+/// keeps them, as in `carrot test`. A limit of 0 still sends a dump to a handler such as systemd-coredump; 1 does not
+/// (`core(5)`).
+fn core_dumps_off() {
+    let keep = env.get("CARROT_CORE_DUMPS").unwrap_or(String.new())
+    if os == Os.Windows || !keep.is_empty() && keep.as_str() != "0" {
+        return
+    }
+    let mut limit = CoreLimit { soft: 0, hard: 0 }
+    unsafe {
+        if getrlimit(RLIMIT_CORE, (&mut limit) as CPtr<CoreLimit>) == 0 {
+            let least: u64 = if os == Os.Linux { 1 } else { 0 }
+            limit.soft = if limit.hard < least { limit.hard } else { least }
+            let _ = setrlimit(RLIMIT_CORE, (&mut limit) as CPtr<CoreLimit>)
+        }
+    }
+}
+
+// ---- tests ------------------------------------------------------------------------------------
+
+test "the pool has a slot for each CPU unless the caller sets CARROT_JOBS" {
+    assert_eq(pool_size(16, ""), 16)?
+    assert_eq(pool_size(16, "3"), 3)?
+    assert_eq(pool_size(16, " "), 16)?
+    assert_eq(pool_size(16, "0"), 16)?
+    assert_eq(pool_size(0, ""), 1)?
+}
+
+test "a check never starts more workers than the pool has slots, unless it is told to" {
+    for slots in [1 as usize, 2, 4, 8, 16, 64] {
+        assert(worker_count(Option.None, slots) <= slots)?
+        assert(worker_count(Option.None, slots) <= MOST_WORKERS)?
+    }
+    assert_eq(worker_count(Option.Some(2), 16), 2)?
+}
+
+test "low memory starts fewer workers and always one" {
+    assert_eq(fitting_workers(8, 3 * GIB, Option.Some((32 * GIB, 30 * GIB))), 8)?
+    assert_eq(fitting_workers(8, 3 * GIB, Option.Some((32 * GIB, 14 * GIB))), 3)?
+    assert_eq(fitting_workers(8, 3 * GIB, Option.Some((16 * GIB, 1 * GIB))), 1)?
+    assert_eq(fitting_workers(8, 3 * GIB, Option.None), 8)?
+}
+
+test "the memory that is available is read from meminfo" {
+    let text = "MemTotal:       32000 kB\nMemFree:          10 kB\nMemAvailable:    8000 kB\n"
+    assert_eq(meminfo(text), Option.Some((32768000, 8192000)))?
+    assert_eq(meminfo("MemTotal: 5 kB\n"), Option.None)?
+}
+
+test "-j is taken out of a check's arguments" {
+    let args = |words: str|: List<String> { words.split(" ").map(|word| word.to_string()).collect() }
+    let (jobs, rest) = jobs_option(&args("a -j 2 b")).unwrap()
+    assert_eq(jobs, Option.Some(2))?
+    assert_eq(rest.join(" ").as_str(), "a b")?
+    assert_eq(jobs_option(&args("-j3")).unwrap().0, Option.Some(3))?
+    assert_eq(jobs_option(&args("--jobs=4")).unwrap().0, Option.Some(4))?
+    assert_eq(jobs_option(&args("a")).unwrap().0, Option.None)?
+    assert(jobs_option(&args("-j 0")).is_err())?
+    assert(jobs_option(&args("-j")).is_err())?
+}
+
+test "the last pool named in the flags counts" {
+    assert_eq(pool_named("-j8 --jobserver-auth=fifo:/a --jobserver-auth=fifo:/b"), Option.Some("fifo:/b".to_string()))?
+    assert_eq(pool_named("-j8"), Option.None)?
+}
+
+test "workers share the pool, give their tokens back, and keep the order" {
+    let (_pool, name) = make_pool(3).unwrap()
+    env.set("CARGO_MAKEFLAGS", format("-j3 --jobserver-auth={}", name).as_str()).unwrap()
+    let counts = Mutex.new((0, 0))
+    for _ in 0..2 {
+        let results = each_job(20, 8, |at| {
+            counts.lock(|counts| {
+                counts.0 += 1
+                counts.1 = max(counts.0, counts.1)
+            })
+            sleep(Duration.from_millis(2))
+            counts.lock(|counts| { counts.0 -= 1 })
+            at * 2
+        })
+        assert_eq(results.len(), 20)?
+        assert_eq(results[19], 38)?
+    }
+    assert_eq(counts.lock(|counts| counts.1), 3)?
+}

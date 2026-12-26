@@ -1,9 +1,5 @@
 use std.fs
 use std.process
-use std.thread
-use std.thread.Thread
-
-// Driver checks, batch (issue #1446): inspect.
 
 use harness.{
     Checker,
@@ -21,6 +17,9 @@ use harness.{
     text_lines,
     write_text,
 }
+// Driver checks, batch (issue #1446): inspect.
+
+use jobs.each_job
 use jsonvalue.{Json, JsonMember, parse_json}
 
 fn carrot_inspect(root: str): String {
@@ -384,45 +383,8 @@ fn check_inspect(args: &List<String>): i32 {
         format("expand: expected at least 50 programs to re-check, found {}", cases.len()).as_str(),
     )
     {
-        let workers: usize = 8
-        let mut groups = List<List<ExpandCase>>.new()
-        let mut gi: usize = 0
-        while gi < workers {
-            groups.push(List<ExpandCase>.new())
-            gi = gi + 1
-        }
-        let mut ci: usize = 0
-        for case in cases.iter() {
-            groups[ci % workers].push(
-                ExpandCase {
-                    folder: case.folder.clone(),
-                    stem: case.stem.clone(),
-                    path: case.path.clone(),
-                    compare: case.compare,
-                },
-            )
-            ci = ci + 1
-        }
-        let mut handles = List<Thread<List<String>>>.new()
-        for group in groups.iter() {
-            if group.is_empty() {
-                continue
-            }
-            let task_group = group.clone()
-            let task_carrot = carrot.clone()
-            handles.push(thread.spawn(|| {
-                    let mut found_all = List<String>.new()
-                    for one_case in task_group.iter() {
-                        for message in expand_one42(task_carrot.clone(), &one_case).iter() {
-                            found_all.push(message.clone())
-                        }
-                    }
-                    found_all
-                }))
-        }
-        while !handles.is_empty() {
-            let handle = handles.pop().unwrap()
-            for message in handle.join().iter() {
+        for messages in each_job(cases.len(), 8, |at| expand_one42(carrot.clone(), &cases[at])).iter() {
+            for message in messages.iter() {
                 checker.problems.push(message.clone())
             }
         }

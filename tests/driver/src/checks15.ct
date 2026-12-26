@@ -1,10 +1,6 @@
-use std.atomic.AtomicUsize
-use std.channel.Channel
 use std.env
 use std.fs
 use std.process
-use std.thread
-use std.thread.Thread
 
 // Driver-level checks, batch (issue #1446): interpret, skill, images.
 
@@ -24,6 +20,7 @@ use harness.{
     text_lines,
     write_text,
 }
+use jobs.{check_workers, each_job}
 
 fn carrot_or_exit15(root: str): String {
     let carrot = find_carrot(root)
@@ -338,7 +335,6 @@ struct SkillWork {
     carrot: String,
     envs: List<String>,
     work: String,
-    counter: AtomicUsize,
 }
 
 struct SkillResult : Clone {
@@ -547,6 +543,13 @@ fn check_one_block(work: &SkillWork, index: usize, block: &SkillBlock): SkillRes
 
 /// `check_skill` (issue #1288).
 fn check_skill(args: &List<String>): i32 {
+    let workers = match check_workers(args) {
+        Result.Ok(workers) => workers,
+        Result.Err(problem) => {
+            eprintln("error: {}", problem)
+            return 2
+        }
+    }
     let root = repo_root()
     let carrot = find_carrot(root.as_str())
     if carrot.len() == 0 {
@@ -575,63 +578,13 @@ fn check_skill(args: &List<String>): i32 {
     }
     let work = temp_dir()
     let work_path = work.path().to_string()
-    let state = Shared.new(SkillWork {
+    let state = SkillWork {
         blocks: all_blocks.clone(),
         carrot: carrot,
         envs: envs,
         work: work_path,
-        counter: AtomicUsize.new(0),
-    })
-    let results_ch: Channel<(usize, SkillResult)> = Channel.unbounded()
-    let workers = {
-        let cpus = thread.available_parallelism()
-        let want = if all_blocks.len() < 4 { all_blocks.len() } else { 4 }
-        if cpus < want {
-            cpus
-        } else {
-            want
-        }
     }
-    let mut handles = List<Thread<()>>.new()
-    let mut w: usize = 0
-    while w < workers && w < all_blocks.len() {
-        let st = state.clone()
-        let ch = results_ch.clone()
-        handles.push(thread.spawn(|| {
-                loop {
-                    let shared = st.get()
-                    let pos = shared.counter.fetch_add(1)
-                    if pos >= shared.blocks.len() {
-                        break
-                    }
-                    let block = shared.blocks[pos].clone()
-                    let result = check_one_block(shared, pos, &block)
-                    let _ = ch.send((pos, result))
-                }
-            }))
-        w = w + 1
-    }
-    let mut results = List<SkillResult>.new()
-    let mut ri: usize = 0
-    while ri < all_blocks.len() {
-        results.push(
-            SkillResult { counted: false, problems: List<String>.new(), command: String.new(), where_: String.new() },
-        )
-        ri = ri + 1
-    }
-    let mut received: usize = 0
-    while received < all_blocks.len() {
-        match results_ch.recv() {
-            Option.Some((pos, result)) => {
-                results[pos] = result
-                received = received + 1
-            }
-            Option.None => break,
-        }
-    }
-    for handle in handles.into_iter() {
-        let _ = handle.join()
-    }
+    let results = each_job(all_blocks.len(), workers, |at| check_one_block(&state, at, &state.blocks[at]))
     let mut problems = List<String>.new()
     let mut checked: i64 = 0
     for result in results.iter() {

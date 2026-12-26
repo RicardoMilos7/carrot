@@ -630,6 +630,7 @@ pub(crate) fn run(args: &Args) -> ExitCode {
         n => n,
     }
     .min(built_mutants.len().max(1));
+    let _no_core_dumps = crate::core_dumps::off();
     let next_idx = std::sync::atomic::AtomicUsize::new(0);
     let slots: Vec<std::sync::Mutex<Option<MutantResult>>> =
         (0..built_mutants.len()).map(|_| std::sync::Mutex::new(None)).collect();
@@ -641,6 +642,7 @@ pub(crate) fn run(args: &Args) -> ExitCode {
                     if pos >= built_mutants.len() {
                         break;
                     }
+                    let _slot = carrot_jobs::worker();
                     let (mi, ref exe) = built_mutants[pos];
                     let m = &mutants[mi];
                     let (all_passed, timed_out) = run_test_binary(exe, test_count, mutant_timeout);

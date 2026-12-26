@@ -274,6 +274,8 @@ Environment:
                         Linux, lld-link if installed on Windows; sanitizer builds keep the compiler's linker)
   CARROT_INCREMENTAL    0 does not keep what a build checked under target/ for the next build
   CARROT_JOBS           The default of -j (default: the machine's parallelism; 1 is sequential)
+  CARROT_NICE           The priority to run at, from 0 (ordinary) to 19 (lowest); run, bench, and watch ignore it
+  CARROT_CORE_DUMPS     1 keeps the core dumps of test programs, which carrot test turns off
   CARROT_HOME           Where tools keep state, including config.toml, credentials.toml, and git/
   CARROT_CONFIG         Path to a config.toml file (overrides .carrot/config.toml and $CARROT_HOME/config.toml)
   CARROT_TARGET_DIR     Override the build output directory (default: target/)

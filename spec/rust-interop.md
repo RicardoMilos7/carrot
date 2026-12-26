@@ -222,7 +222,8 @@ For each crate, in the manifest's order, into `<package>/target/carrot/<profile>
    are printed as warnings only when this step runs. The key is written after the shim built, so a crate that
    failed to build is generated again next time.
 2. **Build** the shim: `cargo rustc --lib [--release] -- --print native-static-libs` under the pinned toolchain,
-   always, because cargo decides when the archive is fresh. A failure is E0264 with cargo's output.
+   always, because cargo decides when the archive is fresh. Cargo takes its slots from the build's pool
+   (`spec/build-tool.md`, BT15). A failure is E0264 with cargo's output.
 3. **Register** the module: it is copied to `<out>/rust-src/<name>.ct` and merged as a generated module (BS4), so
    a name that repeats a source module is E0262.
 

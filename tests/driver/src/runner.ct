@@ -1,9 +1,5 @@
-use std.atomic.AtomicUsize
-use std.channel.Channel
 use std.env
 use std.fs
-use std.thread
-use std.thread.Thread
 use std.time.Instant
 
 // The conformance test runner (issue #1446): the Carrot successor of `tests/run_tests.py`.
@@ -23,7 +19,9 @@ use std.time.Instant
 // Environment:
 //   CARROT             path to the compiler driver (default: target/{ci,debug,release}/carrot[.exe], then PATH)
 //   CARROT_TESTS_DIR   the tests directory (default: found from the working directory or the program path)
-//   CARROT_JOBS        threads each compile may use (default: the CPU count divided among the -j workers)
+//   CARROT_JOBS        threads the tests and their compiles use together (default: the CPU count); they share one pool
+//                      of job slots (`spec/build-tool.md`, BT15)
+//   CARROT_CORE_DUMPS  1 keeps the core dumps of tests that abort
 
 use harness.{
     ProcOut,
@@ -49,6 +47,7 @@ use harness.{
     text_lines,
     write_bytes,
 }
+use jobs.{check_workers, each_job}
 use jsonmini.{array_objects, field_int, field_offset, field_string}
 
 fn usage_text(): String {
@@ -101,25 +100,8 @@ struct Opts {
     /// The cache of the checked and compiled `std` (`spec/ctlib.md`), shared by the run's tests: each one has a
     /// `CARROT_HOME` of its own, which starts empty.
     std_cache: String,
-    /// The `CARROT_JOBS` each compile runs with (see [`compile_jobs`]); empty keeps the inherited one.
-    compile_jobs: String,
     /// `-v`: each test's start and end go to standard error as they happen.
     verbose: bool,
-}
-
-/// The threads each compile may use while `workers` tests run at once on `cpus` CPUs: the CPUs divided among the
-/// workers, at least one. Every `carrot build` otherwise uses every CPU for its own threads, so `workers` builds at once
-/// ran `workers` times as many code generation threads as there are CPUs, and each one holds an LLVM context. On a
-/// 4-CPU, 16 GB CI runner, four release builds of the large `s3_ui` and `s3_radish` programs at four threads each ran
-/// it out of memory, and the runner was shut down mid-step. Dividing the CPUs keeps the total at the CPU count, which
-/// is as fast and bounds the memory.
-fn compile_jobs(cpus: i64, workers: i64): i64 {
-    let share = if workers < 1 { cpus } else { cpus / workers }
-    if share < 1 {
-        1
-    } else {
-        share
-    }
 }
 
 fn pass(): Verdict {
@@ -524,22 +506,14 @@ fn first_lines_of(text: str, limit: usize): String {
 
 // ---- running one case -------------------------------------------------------------------------
 
-/// Adds the run's `CARROT_JOBS` to a compile's environment, unless the caller set one.
-fn push_compile_jobs(envs: &mut List<String>, opts: &Opts) {
-    if opts.compile_jobs.len() > 0 {
-        envs.push(format("CARROT_JOBS={}", opts.compile_jobs))
-    }
-}
-
 fn run_carrot(opts: &Opts, args: &List<String>, stdin: str): ProcOut {
     let work = temp_dir()
     let work_path = work.path().to_string()
-    let mut envs = List<String>.from([
+    let envs = List<String>.from([
         format("CARROT_HOME={}/.carrot-home", work_path),
         format("CARROT_STD_CACHE_DIR={}", opts.std_cache),
         format("CARROT_TESTS_DIR={}", opts.tests_dir),
     ])
-    push_compile_jobs(&mut envs, opts)
     let mut full = List<String>.new()
     full.push(opts.carrot.clone())
     for a in args.iter() {
@@ -1123,11 +1097,10 @@ fn test_suggestions(case: &Case, opts: &Opts): Verdict {
     let work_path = work.path().to_string()
     let mut first_args = check_command_args(case)
     first_args.push("--diagnostic-format=json".to_string())
-    let mut envs = List<String>.from([
+    let envs = List<String>.from([
         format("CARROT_HOME={}/.carrot-home", work_path),
         format("CARROT_STD_CACHE_DIR={}", opts.std_cache),
     ])
-    push_compile_jobs(&mut envs, opts)
     let out = run_command(opts.carrot.as_str(), &first_args, work_path.as_str(), &envs, "", opts.timeout)
     match timeout_verdict(opts, &out) {
         Option.Some(v) => return v,
@@ -1455,10 +1428,9 @@ fn conformance_main(argv: &List<String>): i32 {
         i = i + 1
     }
     if jobs == 0 {
-        let cpus = thread.available_parallelism() as i64
-        jobs = if cpus < 8 { cpus } else { 8 }
-        if jobs < 1 {
-            jobs = 1
+        jobs = match check_workers(&List<String>.new()) {
+            Result.Ok(workers) => workers as i64,
+            Result.Err(_) => 1,
         }
     }
     let tests_dir = find_tests_dir()
@@ -1537,23 +1509,13 @@ fn conformance_main(argv: &List<String>): i32 {
         ci = ci + 1
     }
     let std_cache = temp_dir()
-    // A CARROT_JOBS the caller set is inherited unchanged; otherwise the CPUs are divided among the workers.
-    let mut compile_jobs_text = String.new()
-    let inherited = match env.get("CARROT_JOBS") {
-        Option.Some(v) => v.trim().len() > 0,
-        Option.None => false,
-    }
-    if !inherited {
-        compile_jobs_text = format("{}", compile_jobs(thread.available_parallelism() as i64, jobs))
-    }
     let opts = Opts {
-        tests_dir: tests_dir.clone(),
+        tests_dir: tests_dir,
         carrot: carrot,
         release: release,
         timeout: timeout,
         sanitize: sanitize,
         std_cache: std_cache.path().to_string(),
-        compile_jobs: compile_jobs_text,
         verbose: verbose,
     }
     let mut runnable = List<usize>.new()
@@ -1564,14 +1526,12 @@ fn conformance_main(argv: &List<String>): i32 {
         }
         ri = ri + 1
     }
-    let mut verdicts = List<Verdict>.new()
-    if jobs == 1 || runnable.len() <= 1 {
-        for index in runnable.iter() {
-            verdicts.push(run_case_repeated(&cases[index], &opts, repeat))
-        }
-    } else {
-        verdicts = run_parallel(&cases, &runnable, &opts, jobs, repeat)
-    }
+    // Results come back in the discovery order, whichever test ends first.
+    let verdicts = each_job(
+        runnable.len(),
+        jobs as usize,
+        |at| run_case_repeated(&cases[runnable[at]], &opts, repeat),
+    )
     let mut passed: i64 = 0
     let mut failed: i64 = 0
     let mut skipped: i64 = 0
@@ -1621,80 +1581,4 @@ fn conformance_main(argv: &List<String>): i32 {
         return 1
     }
     0
-}
-
-/// The state the parallel workers share: the cases, the options, and the claim counter.
-struct WorkState {
-    cases: List<Case>,
-    runnable: List<usize>,
-    opts: Opts,
-    repeat: i64,
-    counter: AtomicUsize,
-}
-
-/// Runs the runnable cases on `jobs` worker threads with dynamic scheduling: a worker claims the next
-/// case from an atomic counter, so a slow case cannot strand a static chunk while the others idle (the
-/// Python runner's ThreadPoolExecutor schedules the same way). Results come back over a channel and are
-/// placed by position, so the report order is the discovery order either way.
-fn run_parallel(cases: &List<Case>, runnable: &List<usize>, opts: &Opts, jobs: i64, repeat: i64): List<Verdict> {
-    let mut verdicts = List<Verdict>.new()
-    let mut i: usize = 0
-    while i < runnable.len() {
-        verdicts.push(fail("no run", ""))
-        i = i + 1
-    }
-    let counter = AtomicUsize.new(0)
-    let state = Shared.new(WorkState {
-        cases: (*cases).clone(),
-        runnable: (*runnable).clone(),
-        opts: Opts {
-            tests_dir: opts.tests_dir.clone(),
-            carrot: opts.carrot.clone(),
-            release: opts.release,
-            timeout: opts.timeout,
-            sanitize: opts.sanitize.clone(),
-            std_cache: opts.std_cache.clone(),
-            compile_jobs: opts.compile_jobs.clone(),
-            verbose: opts.verbose,
-        },
-        repeat: repeat,
-        counter: counter,
-    })
-    let results: Channel<(usize, Verdict)> = Channel.unbounded()
-    let mut handles = List<Thread<()>>.new()
-    let mut w: i64 = 0
-    while w < jobs {
-        let st = state.clone()
-        let ch = results.clone()
-        handles.push(thread.spawn(|| {
-                loop {
-                    let shared = st.get()
-                    let pos = shared.counter.fetch_add(1)
-                    if pos >= shared.runnable.len() {
-                        break
-                    }
-                    let verdict = run_case_repeated(&shared.cases[shared.runnable[pos]], &shared.opts, shared.repeat)
-                    let _ = ch.send((pos, verdict))
-                }
-            }))
-        w = w + 1
-    }
-    let mut received: usize = 0
-    while received < runnable.len() {
-        match results.recv() {
-            Option.Some((pos, verdict)) => {
-                verdicts[pos] = verdict
-                received = received + 1
-            }
-            Option.None => break,
-        }
-    }
-    for handle in handles.into_iter() {
-        let _ = handle.join()
-    }
-    verdicts
-}
-
-fn run_case_repeated_index(cases: &List<Case>, opts: &Opts, index: usize, repeat: i64): Verdict {
-    run_case_repeated(&cases[index], opts, repeat)
 }

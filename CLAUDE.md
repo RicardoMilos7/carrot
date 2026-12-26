@@ -218,7 +218,7 @@ target/carrot_test_driver check_scripts           check single-file scripts: the
 target/carrot_test_driver check_watch             check `carrot watch`: reruns on edits, ignored files, `run` restarts, changed-modules-first `test`
 target/carrot_test_driver check_cli               check the command surface: every command's help, the golden command list, unknown commands
 target/carrot_test_driver check_verbosity          check `-q`/`--quiet` and `-v`/`--verbose` on build, run, and check: the golden quiet errors, the phases and codegen units
-target/carrot_test_driver check_ctlib             check that builds with the checked and compiled libraries say and do what builds from source do (spec/ctlib.md, CL18)
+target/carrot_test_driver check_ctlib             check that builds with the checked and compiled libraries say and do what builds from source do (spec/ctlib.md, CL18); `-j N` sets its workers
 target/carrot_test_driver check_profiles          check named build profiles: inheritance, settings, overflow, debug info, per-package overrides
 target/carrot_test_driver check_target            check the target directory's artifact cache: the layout, fingerprints, invalidation, the failure paths (spec/target.md)
 target/carrot_test_driver check_cross             check `--target`: the six targets' objects, the target facts, the per-platform runtime layouts, and the cross link (spec/cross-compilation.md)
@@ -289,6 +289,9 @@ crates/
                             `carrot-toolchain.toml` (`select.rs`), the proxy (`proxy.rs`), the commands (`cli.rs`,
                             `selfcmd.rs`); it links no compiler crate and no LLVM, only carrot_json and carrot_sha256
   carrot_sha256/            SHA-256, shared by the package resolver and the toolchain manager
+  carrot_jobs/              how much runs at once (spec/build-tool.md, BT15-BT17): the pool of job slots shared with other
+                            processes over make's jobserver protocol (`pool.rs`), the free memory and what it allows
+                            (`memory.rs`), and the process's priority (`priority.rs`); it depends only on libc
   carrot_ctlib/             the `.ctlib` compiled-library format (spec/ctlib.md): the zero-copy container with its
                             string table and sorted symbol index (`format.rs`), the module index and the interface
                             and implementation hashes (`index.rs`), and the codec of syntax trees and typed trees
