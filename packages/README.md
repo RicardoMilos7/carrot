@@ -239,6 +239,19 @@ Stage 3 packages and extensions:
   use separately supplied native libraries. Check each README for supported versions, requirements, and examples.
 - [`iouring`](iouring/README.md) covers supported Linux ring operations; [`usb`](usb/README.md) uses libusb.
   Both distinguish unsupported hosts or sandbox policies from successful device access.
+- [`bounded`](bounded/README.md) provides const-generic range-refined integer wrappers with compile-time and runtime
+  checks (issue #1917); [`plugin`](plugin/README.md) defines a sized, versioned, append-only C plugin ABI with
+  lifetime-guarded handles (issue #1845); [`ndarray`](ndarray/README.md) provides borrowing N-dimensional strided
+  views, checked reshapes/transposes, and mutable aliasing rejection (issue #1920).
+- [`dicom`](dicom/README.md) reads bounded uncompressed single-frame DICOM Part 10 datasets (issue #1914);
+  [`vector-pdf`](vector-pdf/README.md) writes deterministic vector and selectable UTF-8 text PDF 1.4 documents
+  (issue #1838); [`xlsx`](xlsx/README.md) reads bounded OOXML workbooks with shared strings, dates, and preserved
+  formula text (issue #1837); [`fts`](fts/README.md) provides an embedded full-text index with Unicode tokenization,
+  phrase queries, deterministic BM25 ranking, and atomic persistence (issue #1836).
+- [`openapi`](openapi/README.md) parses local OpenAPI 3.1/3.0 specifications and generates deterministic typed Carrot
+  HTTP clients (issue #1833); [`k8s`](k8s/README.md) provides typed local Kubernetes manifest builders and pinned
+  v1.31 schema validation (issue #1835); [`oci`](oci/README.md) writes and verifies deterministic local OCI Image
+  Layout v1.0 directories and multi-platform indexes (issue #1834).
 
 Later libraries are added here, one folder each, as they are written.
 

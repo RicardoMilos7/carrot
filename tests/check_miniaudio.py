@@ -2,6 +2,7 @@
 """Check miniaudio layouts and Null playback against the digest-locked upstream header."""
 import argparse
 import hashlib
+import http.client
 import os
 from pathlib import Path
 import platform
@@ -9,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -17,6 +19,19 @@ HEADER = ("https://raw.githubusercontent.com/mackron/miniaudio/"
 SHA256 = "7e4f3f13c8fe66df2080ac3dd12a89193e3c2463cb7f067c798abd7331cd8ee6"
 LIMIT = 8 * 1024 * 1024
 PACKAGE = Path("packages/miniaudio")
+
+
+def download_header(attempts=4):
+    """A slow or dropped connection is retried; the digest is checked by the caller."""
+    for attempt in range(1, attempts + 1):
+        try:
+            with urllib.request.urlopen(HEADER, timeout=30) as source:
+                return source.read(LIMIT + 1)
+        except (OSError, http.client.HTTPException) as error:
+            if attempt == attempts:
+                raise
+            print(f"miniaudio header download failed ({error}); retrying", file=sys.stderr)
+            time.sleep(2 ** attempt)
 
 
 def verify_windows(carrot, scratch, env):
@@ -102,8 +117,7 @@ def main():
             with args.header.open("rb") as source:
                 data = source.read(LIMIT + 1)
         else:
-            with urllib.request.urlopen(HEADER, timeout=30) as source:
-                data = source.read(LIMIT + 1)
+            data = download_header()
         if len(data) > LIMIT or hashlib.sha256(data).hexdigest() != SHA256:
             raise SystemExit("miniaudio upstream header digest mismatch")
         header = scratch / "miniaudio.h"

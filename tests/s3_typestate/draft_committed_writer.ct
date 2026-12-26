@@ -1,0 +1,153 @@
+//@ run
+
+use std.mem
+use std.sync.Mutex
+
+struct Draft {}
+struct Committed {}
+struct Cancelled {}
+
+error enum CommitError : Eq, Debug {
+    Empty "cannot commit an empty draft",
+}
+
+struct Writer<S> {
+    name: String,
+    buffer: String,
+    events: Shared<Mutex<List<String>>>,
+    armed: bool,
+    state: S,
+}
+
+Writer<S> : Drop {
+    fn drop(&mut self) {
+        if self.armed {
+            let msg = format("drop-cancel:{} ({} bytes)", self.name, self.buffer.len())
+            self.events.get().lock(|log| { log.push(msg) })
+        }
+    }
+}
+
+Writer<Draft> {
+    fn open(name: str, events: Shared<Mutex<List<String>>>): Writer<Draft> {
+        let msg = format("open:{}", name)
+        events.get().lock(|log| { log.push(msg) })
+        Writer<Draft> {
+            name: name.to_string(),
+            buffer: String.new(),
+            events: events,
+            armed: true,
+            state: Draft {},
+        }
+    }
+
+    fn write(&mut self, chunk: str) {
+        self.buffer.push_str(chunk)
+    }
+
+    fn commit(self): Result<Writer<Committed>, CommitError> {
+        let mut w = self
+        if w.buffer.is_empty() {
+            w.armed = false
+            let msg = format("reject-empty:{}", w.name)
+            w.events.get().lock(|log| { log.push(msg) })
+            return Result.Err(CommitError.Empty)
+        }
+        w.armed = false
+        let name = mem.take(&mut w.name)
+        let buffer = mem.take(&mut w.buffer)
+        let events = w.events.clone()
+        let msg = format("commit:{} ({} bytes)", name, buffer.len())
+        events.get().lock(|log| { log.push(msg) })
+        Result.Ok(
+            Writer<Committed> {
+                name: name,
+                buffer: buffer,
+                events: events,
+                armed: false,
+                state: Committed {},
+            },
+        )
+    }
+
+    fn cancel(self): Writer<Cancelled> {
+        let mut w = self
+        w.armed = false
+        let name = mem.take(&mut w.name)
+        let buffer = mem.take(&mut w.buffer)
+        let events = w.events.clone()
+        let msg = format("cancel:{} ({} bytes)", name, buffer.len())
+        events.get().lock(|log| { log.push(msg) })
+        Writer<Cancelled> {
+            name: name,
+            buffer: buffer,
+            events: events,
+            armed: false,
+            state: Cancelled {},
+        }
+    }
+}
+
+Writer<Committed> {
+    fn contents(&self): str {
+        self.buffer.as_str()
+    }
+
+    fn committed_bytes(&self): usize {
+        self.buffer.len()
+    }
+}
+
+Writer<Cancelled> {
+    fn discarded_bytes(&self): usize {
+        self.buffer.len()
+    }
+}
+
+fn main() {
+    let events = Shared.new(Mutex.new(List<String>.new()))
+
+    // 1. Draft -> write -> commit
+    let mut doc = Writer<Draft>.open("report", events.clone())
+    doc.write("hello ")
+    doc.write("carrot")
+    let committed = doc.commit().unwrap()
+    println("committed={committed.contents()} ({committed.committed_bytes()} bytes)")
+
+    // 2. Draft -> write -> cancel
+    let mut scratch = Writer<Draft>.open("scratch", events.clone())
+    scratch.write("temporary")
+    let cancelled = scratch.cancel()
+    println("cancelled={cancelled.discarded_bytes()} bytes")
+
+    // 3. Uncommitted draft dropped at end of scope automatically cancels
+    {
+        let mut abandoned = Writer<Draft>.open("abandoned", events.clone())
+        abandoned.write("unsaved")
+    }
+
+    // 4. Empty draft rejected on commit without triggering drop-cancel
+    let empty = Writer<Draft>.open("empty", events.clone())
+    match empty.commit() {
+        Result.Ok(_) => println("unexpected"),
+        Result.Err(err) => println("empty_err={err}"),
+    }
+
+    events.get().lock(|log| {
+            for entry in log.iter() {
+                println("event:{entry}")
+            }
+        })
+}
+
+//> committed=hello carrot (12 bytes)
+//> cancelled=9 bytes
+//> empty_err=cannot commit an empty draft
+//> event:open:report
+//> event:commit:report (12 bytes)
+//> event:open:scratch
+//> event:cancel:scratch (9 bytes)
+//> event:open:abandoned
+//> event:drop-cancel:abandoned (7 bytes)
+//> event:open:empty
+//> event:reject-empty:empty

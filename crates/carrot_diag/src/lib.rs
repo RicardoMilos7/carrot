@@ -26,11 +26,15 @@ use std::sync::{Arc, OnceLock};
 
 pub mod edit;
 mod json;
+pub mod origin_map;
 mod portable;
 mod sarif;
 mod shared_bytes;
 
 pub use json::{JSON_VERSION, Json};
+pub use origin_map::{
+    OriginMapError, OriginMapping, SIDECAR_SUFFIX, ValidatedOriginMap, parse_and_validate_origin_map, sidecar_path_for,
+};
 pub use portable::{PACKAGES_PREFIX, portable_path, resolve_portable, set_packages_root};
 pub use sarif::{Rule, SARIF_SCHEMA, SARIF_VERSION, Tool};
 pub use shared_bytes::SharedBytes;
@@ -152,6 +156,8 @@ pub struct Position {
 #[derive(Default)]
 pub struct SourceMap {
     files: Vec<SourceFile>,
+    /// Optional in-memory sidecar origin maps attached to files (for generated-code tests and programmatic callers).
+    origin_maps: std::collections::HashMap<FileId, Arc<str>>,
 }
 
 impl SourceMap {
@@ -163,6 +169,22 @@ impl SourceMap {
     pub fn add_shared(&mut self, path: String, text: Arc<str>) -> FileId {
         self.files.push(SourceFile::shared(path, text));
         FileId(self.files.len() as u32 - 1)
+    }
+
+    /// Attaches an in-memory `.map.json` sidecar origin map to `file` (issue #1893).
+    pub fn add_origin_map(&mut self, file: FileId, json_text: String) {
+        self.origin_maps.insert(file, json_text.into());
+    }
+
+    /// Returns an attached in-memory origin map for `file`, if any.
+    pub fn origin_map_text(&self, file: FileId) -> Option<&str> {
+        self.origin_maps.get(&file).map(Arc::as_ref)
+    }
+
+    /// Clones this map's file handles and attached origin maps (text is `Arc<str>`, so cloning is cheap).
+    fn shallow_clone(&self) -> SourceMap {
+        let files = self.files.iter().map(|f| SourceFile::shared(f.path.clone(), f.text.clone())).collect();
+        SourceMap { files, origin_maps: self.origin_maps.clone() }
     }
 
     pub fn get(&self, id: FileId) -> &SourceFile {
@@ -929,6 +951,12 @@ impl Diagnostics {
         self.list.get_mut(index)
     }
 
+    /// Applies validated `.map.json` source-origin sidecar maps for generated Carrot files (issue #1893).
+    /// Original template locations become primary spans while generated locations are preserved as spanned notes.
+    pub fn apply_origin_maps(&mut self, sources: &mut SourceMap) {
+        origin_map::apply_origin_maps_in_place(self, sources);
+    }
+
     /// All diagnostics in source order, one plain line each. This is [`DiagnosticFormat::Short`] with no limit;
     /// the benchmark harness and older callers use it, and the driver uses [`Diagnostics::render_with`].
     pub fn render(&self, sources: &SourceMap) -> String {
@@ -939,6 +967,16 @@ impl Diagnostics {
     /// Renders the diagnostics in the format and options asked for. The diagnostics are sorted first, so equal
     /// spans have a stable order, and the error limit is applied after sorting (issue #436).
     pub fn render_with(&self, sources: &SourceMap, options: &RenderOptions) -> Rendered {
+        if !self.list.is_empty() && origin_map::has_any_origin_map(sources) {
+            let mut remapped_sources = sources.shallow_clone();
+            let mut remapped_diags = Diagnostics { list: self.list.clone() };
+            remapped_diags.apply_origin_maps(&mut remapped_sources);
+            return remapped_diags.render_with_direct(&remapped_sources, options);
+        }
+        self.render_with_direct(sources, options)
+    }
+
+    fn render_with_direct(&self, sources: &SourceMap, options: &RenderOptions) -> Rendered {
         let sorted = self.sorted();
         let total = sorted.len();
         let shown = options.error_limit.unwrap_or(total).min(total);

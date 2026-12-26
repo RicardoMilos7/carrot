@@ -509,6 +509,20 @@ Software {
         }
     }
 
+    /// Discard retained display-list and pixel caches so the next paint redraws
+    /// the full framebuffer. Counterpart to `GpuPainter.invalidate`.
+    ///
+    /// ```
+    /// # use radish
+    /// let mut cpu = radish.Software.new()
+    /// cpu.paint(radish.DisplayList.new(8, 8, 0x112233ff))
+    /// cpu.invalidate()
+    /// assert_eq(cpu.bytes().len(), 0)
+    /// ```
+    fn invalidate(&mut self) {
+        *self = Software.new()
+    }
+
     /// Erase each damaged region and replay overlapping commands in order. With no damage
     /// the retained image stays untouched. An invalid target resets the buffer to empty.
     ///

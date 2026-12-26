@@ -9,6 +9,7 @@ pub mod clang;
 pub mod export;
 mod macros;
 pub mod model;
+pub mod ownership;
 mod parse;
 
 use std::path::PathBuf;
@@ -24,6 +25,9 @@ pub struct Options {
     /// Additional included headers whose declarations should also be emitted (exact path, path suffix, or directory
     /// prefix ending in `/`).
     pub include_headers: Vec<String>,
+    /// Optional explicit ownership manifest (`--ownership <manifest.toml>`, BG13). When `None`, generation stays
+    /// 100% raw C declarations.
+    pub ownership: Option<(String, ownership::Manifest)>,
 }
 
 /// The result of one run.
@@ -48,6 +52,8 @@ pub enum Error {
     Parse(Vec<String>),
     /// libclang could not start parsing at all.
     Clang(String),
+    /// An opt-in ownership annotation manifest failed validation against the header.
+    Ownership(String),
 }
 
 /// Reads `options.header` and generates its bindings.
@@ -79,7 +85,13 @@ pub fn generate(options: &Options) -> Result<Output, Error> {
         None => None,
     };
     let warnings = generated.module.notes.clone();
-    Ok(Output { module: generated.module.render(), wrappers, warnings, inputs: unit.inputs().map_err(Error::Clang)? })
+    let mut module = generated.module.render();
+    if let Some((source_label, manifest)) = &options.ownership {
+        let managed =
+            ownership::render_wrappers(&generated.module, manifest, source_label).map_err(Error::Ownership)?;
+        module.push_str(&managed);
+    }
+    Ok(Output { module, wrappers, warnings, inputs: unit.inputs().map_err(Error::Clang)? })
 }
 
 /// The command line the C front end is given: `-x c`, the caller's options, and on macOS the SDK's sysroot when the
@@ -136,6 +148,7 @@ mod tests {
             clang_args: args.iter().map(|arg| arg.to_string()).collect(),
             wrappers: None,
             include_headers: Vec::new(),
+            ownership: None,
         }
     }
 

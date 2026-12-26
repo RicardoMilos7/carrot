@@ -245,6 +245,10 @@ pub(crate) struct Sema<'t> {
     pub(crate) traces: bool,
     /// Whether the generic-instance limit was already reported, so the passes after it do not repeat the error.
     pub(crate) instance_limit_reported: bool,
+    /// Per-template instantiation statistics used to distinguish expanding generic recursion from wide finite
+    /// specialization sets (issue #1916).
+    pub(crate) template_budgets:
+        tir::FxHashMap<(crate::instances::TemplateKind, usize), crate::instances::TemplateBudget>,
     /// Whether the inherent methods of a concrete `std` or official-package instance are created only when a lookup
     /// names them (`spec/query.md`, QL12).
     pub(crate) lazy_methods: bool,
@@ -596,6 +600,7 @@ impl<'t> Sema<'t> {
             fuzzes: Vec::new(),
             traces,
             instance_limit_reported: false,
+            template_budgets: Default::default(),
             lazy_methods: false,
             deferred_srcs: Default::default(),
             eager_method_names: Default::default(),

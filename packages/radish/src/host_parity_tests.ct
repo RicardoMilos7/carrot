@@ -1,0 +1,280 @@
+//! Windowless host GPU/CPU parity tests (#1933).
+//! Verifies pull-driven scheduling, identical input/semantics/focus/timer transitions,
+//! zero idle work, and resize/scale pixel parity across CPU and GPU host paths.
+
+priv use std.env
+
+priv use gpu.{Backend, Device}
+priv use graphics.{ColorType, Image, compare_images}
+
+priv use app.{App, Effect}
+priv use driver.{Driver, HostPaint}
+priv use events.{Key, Modifiers}
+priv use render.CaptureError
+priv use tree.{Element, button, column, text}
+
+priv enum HostMessage : Copy, Clone, Eq, Debug {
+    Increment,
+    SchedulePulse,
+    PulseFired,
+}
+
+priv struct ParityApp {
+    count: i32,
+    pulses: i32,
+    pending: bool,
+}
+
+ParityApp {
+    priv fn new(): ParityApp {
+        ParityApp { count: 0, pulses: 0, pending: false }
+    }
+}
+
+ParityApp : App<HostMessage> {
+    fn view(&self): Element<HostMessage> {
+        let status = if self.pending { "Pending" } else { "Idle" }
+        column([
+            text<HostMessage>("{status} C:{self.count} P:{self.pulses}").key("status"),
+            button("Increment").on_press(HostMessage.Increment).key("increment"),
+            button("Schedule").on_press(HostMessage.SchedulePulse).key("schedule"),
+        ]).padding(8.0).spacing(6.0)
+    }
+
+    fn update_effect(&mut self, message: HostMessage): Effect<HostMessage> {
+        match message {
+            HostMessage.Increment => {
+                self.count += 1
+                Effect<HostMessage>.none()
+            }
+            HostMessage.SchedulePulse => {
+                self.pending = true
+                Effect<HostMessage>.after(100, HostMessage.PulseFired)
+            }
+            HostMessage.PulseFired => {
+                self.pending = false
+                self.pulses += 1
+                Effect<HostMessage>.none()
+            }
+        }
+    }
+}
+
+priv fn open_parity_device(): Option<Device> {
+    let backend = match env.get("CARROT_UI_TEST_BACKEND") {
+        Option.Some(name) => match name.to_ascii_lowercase().as_str() {
+            "gl" => Backend.GL,
+            "vulkan" => Backend.Vulkan,
+            _ => panic("CARROT_UI_TEST_BACKEND must be gl or vulkan"),
+        }
+        Option.None => Backend.Auto,
+    }
+    match Device.open(backend) {
+        Result.Ok(device) => Option.Some(device),
+        Result.Err(err) => {
+            if backend != Backend.Auto || env.get("CARROT_UI_REQUIRE_GPU").is_some() {
+                panic(format("Windowless host GPU parity requires a graphics adapter: {}", err).as_str())
+            }
+            Option.None
+        }
+    }
+}
+
+test "windowless CPU host is pull-driven, stops repainting when idle, and handles resize, scale, focus, and timers" {
+    let mut driver = Driver<ParityApp, HostMessage>.new(ParityApp.new(), 220.0, 120.0)
+    assert(driver.host_wake_delay().is_none())?
+    assert(driver.host_focused())?
+    assert_eq(driver.host_scale(), 1.0)?
+    assert(driver.host_cpu_image().is_none())?
+
+    // First paint composites the full surface; subsequent idle paints do no work.
+    let first: HostPaint = driver.paint_host_cpu()?
+    assert(first.repainted)?
+    assert_eq(first.stats.submissions, 1)?
+    assert_eq((first.width, first.height), (220, 120))?
+    assert_eq(driver.host_cpu_bytes().len(), 220 * 120 * 4)?
+
+    let idle = driver.paint_host_cpu()?
+    assert(!idle.repainted)?
+    assert_eq(idle.stats.submissions, 0)?
+    assert_eq(idle.stats.drawn, 0)?
+    assert_eq(idle.stats.repainted_pixels, 0)?
+
+    // Input updates model, semantics, and triggers exactly one repaint.
+    assert(driver.click("increment"))?
+    assert_eq(driver.program.model.count, 1)?
+    let clicked = driver.paint_host_cpu()?
+    assert(clicked.repainted)?
+    assert_eq(clicked.stats.submissions, 1)?
+    assert(!driver.paint_host_cpu()?.repainted)?
+
+    // Explicit focus transitions blur and restore the focused control cleanly.
+    assert(driver.focus("schedule"))?
+    assert_eq(driver.focused_key(), Option.Some("schedule"))?
+    assert(driver.paint_host_cpu()?.repainted)?
+    assert(!driver.paint_host_cpu()?.repainted)?
+
+    assert(driver.set_window_focused(false))?
+    assert(!driver.host_focused())?
+    assert(driver.focused_key().is_none())?
+    assert(!driver.set_window_focused(false))?
+    assert(driver.paint_host_cpu()?.repainted)?
+    assert(!driver.paint_host_cpu()?.repainted)?
+
+    assert(driver.set_window_focused(true))?
+    assert(driver.host_focused())?
+    assert_eq(driver.focused_key(), Option.Some("schedule"))?
+    assert(!driver.set_window_focused(true))?
+    assert(driver.paint_host_cpu()?.repainted)?
+    assert(!driver.paint_host_cpu()?.repainted)?
+
+    // Explicit scale and resize preserve model state and trigger a fresh paint.
+    driver.set_scale(1.5)
+    assert_eq(driver.host_scale(), 1.5)?
+    assert_eq(driver.program.model.count, 1)?
+    let scaled = driver.paint_host_cpu()?
+    assert(scaled.repainted)?
+    assert_eq((scaled.width, scaled.height), (330, 180))?
+    assert(!driver.paint_host_cpu()?.repainted)?
+
+    driver.resize(180.0, 110.0, 2.0)
+    assert_eq(driver.host_scale(), 2.0)?
+    assert_eq(driver.program.model.count, 1)?
+    let resized = driver.paint_host_cpu()?
+    assert(resized.repainted)?
+    assert_eq((resized.width, resized.height), (360, 220))?
+    assert(!driver.paint_host_cpu()?.repainted)?
+
+    // Scheduled work exposes a deterministic wake delay and fires only on host ticks.
+    assert(driver.click("schedule"))?
+    assert(driver.program.model.pending)?
+    assert_eq(driver.host_wake_delay(), Option.Some(100 as u64))?
+    assert(driver.paint_host_cpu()?.repainted)?
+    assert(!driver.paint_host_cpu()?.repainted)?
+
+    assert(!driver.advance_time(40))?
+    assert_eq(driver.host_wake_delay(), Option.Some(60 as u64))?
+    assert_eq(driver.program.model.pulses, 0)?
+    assert(!driver.paint_host_cpu()?.repainted)?
+
+    assert(driver.host_tick(60))?
+    assert_eq(driver.program.model.pulses, 1)?
+    assert(!driver.program.model.pending)?
+    assert(driver.host_wake_delay().is_none())?
+    assert(driver.paint_host_cpu()?.repainted)?
+    assert(!driver.paint_host_cpu()?.repainted)?
+
+    // Releasing the software cache preserves model/focus and forces a full repaint.
+    driver.release_host_cpu()
+    assert(driver.host_cpu_image().is_none())?
+    assert_eq(driver.program.model.count, 1)?
+    assert_eq(driver.program.model.pulses, 1)?
+    assert(driver.paint_host_cpu()?.repainted)?
+
+    // An empty viewport reports CaptureError.Empty without panicking.
+    driver.resize(0.0, 0.0, 1.0)
+    assert_eq(driver.paint_host_cpu().unwrap_err(), CaptureError.Empty)?
+}
+
+#[
+    pass_env("CARROT_UI_REQUIRE_GPU"),
+    pass_env("CARROT_UI_TEST_BACKEND"),
+    pass_env("CARROT_WGPU_LIBRARY"),
+    pass_env("VK_DRIVER_FILES"),
+    pass_env("XDG_RUNTIME_DIR"),
+    pass_env("EGL_PLATFORM"),
+    pass_env("LIBGL_ALWAYS_SOFTWARE"),
+    pass_env("LP_NUM_THREADS"),
+    pass_env("LD_LIBRARY_PATH"),
+]
+test "windowless CPU and GPU hosts maintain input, scheduling, focus, resize, and pixel parity" {
+    let mut device = match open_parity_device() {
+        Option.Some(value) => value,
+        Option.None => {
+            skip("GPU adapter unavailable")
+            return Result.Ok(())
+        }
+    }
+    let mut cpu = Driver<ParityApp, HostMessage>.new(ParityApp.new(), 220.0, 120.0)
+    let mut gpu = Driver<ParityApp, HostMessage>.new(ParityApp.new(), 220.0, 120.0)
+    let mut target = device.render_target(220, 120)?
+
+    // 1. Initial frame parity and idle stopping on both CPU and GPU.
+    let cpu_first = cpu.paint_host_cpu()?
+    let gpu_first = gpu.paint_host_gpu_frame(&mut device, &target)?
+    assert(cpu_first.repainted && gpu_first.repainted)?
+    assert_eq((cpu_first.width, cpu_first.height), (gpu_first.width, gpu_first.height))?
+    assert_eq(cpu.host_wake_delay(), gpu.host_wake_delay())?
+    assert(cpu.host_wake_delay().is_none())?
+
+    let cpu_idle = cpu.paint_host_cpu()?
+    let gpu_idle = gpu.paint_host_gpu_frame(&mut device, &target)?
+    assert(!cpu_idle.repainted && !gpu_idle.repainted)?
+    assert_eq(cpu_idle.stats.submissions, 0)?
+    assert_eq(gpu_idle.stats.submissions, 0)?
+
+    let gpu_pixels = Image.from_raw(220, 120, ColorType.Rgba8, device.read_rgba(&target)?)?
+    assert(compare_images(&gpu_pixels, &cpu.host_cpu_image().unwrap(), 2).matches())?
+
+    // 2. Command/input delivery produces identical model state, semantics, and pixels.
+    assert(cpu.click("increment"))?
+    assert(gpu.click("increment"))?
+    assert(cpu.press(Key.Enter, Modifiers.none()))?
+    assert(gpu.press(Key.Enter, Modifiers.none()))?
+    assert_eq(cpu.program.model.count, gpu.program.model.count)?
+    assert_eq(cpu.semantics_snapshot(), gpu.semantics_snapshot())?
+
+    assert(cpu.paint_host_cpu()?.repainted)?
+    assert(gpu.paint_host_gpu_frame(&mut device, &target)?.repainted)?
+    assert(!cpu.paint_host_cpu()?.repainted)?
+    assert(!gpu.paint_host_gpu_frame(&mut device, &target)?.repainted)?
+
+    // 3. Window focus transitions behave identically on both hosts.
+    assert_eq(cpu.set_window_focused(false), gpu.set_window_focused(false))?
+    assert_eq(cpu.semantics_snapshot(), gpu.semantics_snapshot())?
+    assert(cpu.paint_host_cpu()?.repainted)?
+    assert(gpu.paint_host_gpu_frame(&mut device, &target)?.repainted)?
+    assert_eq(cpu.set_window_focused(true), gpu.set_window_focused(true))?
+    assert_eq(cpu.semantics_snapshot(), gpu.semantics_snapshot())?
+    assert(cpu.paint_host_cpu()?.repainted)?
+    assert(gpu.paint_host_gpu_frame(&mut device, &target)?.repainted)?
+
+    // 4. Resize and scale change preserve model state and match pixel output.
+    cpu.resize(180.0, 110.0, 1.5)
+    gpu.resize(180.0, 110.0, 1.5)
+    assert_eq(cpu.host_extent(), gpu.host_extent())?
+    let (w, h) = cpu.host_extent().unwrap()
+    target = device.render_target(w as u32, h as u32)?
+    let cpu_resized = cpu.paint_host_cpu()?
+    let gpu_resized = gpu.paint_host_gpu_frame(&mut device, &target)?
+    assert(cpu_resized.repainted && gpu_resized.repainted)?
+    assert_eq((cpu_resized.width, cpu_resized.height), (gpu_resized.width, gpu_resized.height))?
+    assert_eq(cpu.program.model.count, gpu.program.model.count)?
+    let resized_gpu_pixels = Image.from_raw(w as u32, h as u32, ColorType.Rgba8, device.read_rgba(&target)?)?
+    assert(compare_images(&resized_gpu_pixels, &cpu.host_cpu_image().unwrap(), 2).matches())?
+
+    // 5. Scheduled deadline wakeups match across CPU and GPU hosts.
+    assert(cpu.click("schedule"))?
+    assert(gpu.click("schedule"))?
+    assert_eq(cpu.host_wake_delay(), Option.Some(100 as u64))?
+    assert_eq(gpu.host_wake_delay(), Option.Some(100 as u64))?
+    assert(cpu.paint_host_cpu()?.repainted)?
+    assert(gpu.paint_host_gpu_frame(&mut device, &target)?.repainted)?
+
+    assert(!cpu.advance_time(50))?
+    assert(!gpu.advance_time(50))?
+    assert_eq(cpu.host_wake_delay(), Option.Some(50 as u64))?
+    assert_eq(gpu.host_wake_delay(), Option.Some(50 as u64))?
+    assert(!cpu.paint_host_cpu()?.repainted)?
+    assert(!gpu.paint_host_gpu_frame(&mut device, &target)?.repainted)?
+
+    assert(cpu.advance_time(50))?
+    assert(gpu.advance_time(50))?
+    assert_eq(cpu.program.model.pulses, 1)?
+    assert_eq(gpu.program.model.pulses, 1)?
+    assert(cpu.host_wake_delay().is_none() && gpu.host_wake_delay().is_none())?
+    assert(cpu.paint_host_cpu()?.repainted)?
+    assert(gpu.paint_host_gpu_frame(&mut device, &target)?.repainted)?
+    let final_gpu_pixels = Image.from_raw(w as u32, h as u32, ColorType.Rgba8, device.read_rgba(&target)?)?
+    assert(compare_images(&final_gpu_pixels, &cpu.host_cpu_image().unwrap(), 2).matches())?
+}

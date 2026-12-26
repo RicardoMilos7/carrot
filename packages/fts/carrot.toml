@@ -1,0 +1,5 @@
+[package]
+name = "fts"
+version = "0.1.0"
+edition = "2027"
+description = "Portable embedded full-text search index with Unicode tokenization, phrase queries, BM25 ranking, and atomic persistence"

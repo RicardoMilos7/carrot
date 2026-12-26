@@ -1,0 +1,879 @@
+//! Range-checked integer newtypes parameterized by const-generic bounds.
+//!
+//! Each bounded type has the same size and alignment as its underlying integer
+//! and validates its invariant at construction time rather than tracking
+//! arithmetic refinements across functions (see `spec/bounded-ints.md`).
+
+priv use std.anyerror.Error
+priv use std.fmt.{Display, Formatter}
+
+/// Error returned when a runtime integer falls outside a bounded type's valid range.
+///
+/// ```
+/// use bounded.{Percentage, RangeError}
+/// let err = Percentage.try_new(105).unwrap_err()
+/// assert_eq(err, RangeError { value: 105, min: 0, max: 100 })
+/// ```
+struct RangeError : Copy, Clone, Eq, Debug {
+    value: i128,
+    min: i128,
+    max: i128,
+}
+
+RangeError : Display {
+    /// Formats a human-readable description of the rejected value and expected inclusive range.
+    ///
+    /// ```
+    /// use bounded.Percentage
+    /// let msg = format("{}", Percentage.try_new(-1).unwrap_err())
+    /// assert_eq(msg.as_str(), "value -1 is outside [0, 100]")
+    /// ```
+    fn fmt(&self, f: &mut Formatter) {
+        if self.min > self.max {
+            f.write_str(format("invalid empty range [{}, {}] for value {}", self.min, self.max, self.value).as_str())
+        } else {
+            f.write_str(format("value {} is outside [{}, {}]", self.value, self.min, self.max).as_str())
+        }
+    }
+}
+
+RangeError : Error {}
+
+/// A signed 32-bit integer guaranteed to lie within the inclusive range `[MIN, MAX]`.
+///
+/// ```
+/// use bounded.BoundedI32
+/// let temp = BoundedI32<-40, 85>.try_new(22).unwrap()
+/// assert_eq(temp.get(), 22)
+/// ```
+struct BoundedI32<const MIN: i32, const MAX: i32> : Copy, Clone, Eq, Ord, Hash, Debug {
+    priv value: i32,
+}
+
+BoundedI32<MIN, MAX> {
+    /// Attempts to construct a bounded `i32`, returning `RangeError` if `value < MIN`, `value > MAX`, or `MIN > MAX`.
+    ///
+    /// ```
+    /// use bounded.BoundedI32
+    /// assert_eq(BoundedI32<0, 10>.try_new(5).unwrap().get(), 5)
+    /// assert(BoundedI32<0, 10>.try_new(11).is_err())
+    /// ```
+    fn try_new(value: i32): Result<BoundedI32<MIN, MAX>, RangeError> {
+        if MIN > MAX || value < MIN || value > MAX {
+            return Result.Err(RangeError { value: value as i128, min: MIN as i128, max: MAX as i128 })
+        }
+        Result.Ok(BoundedI32 { value })
+    }
+
+    /// Constructs a bounded `i32` or panics if out of range.
+    ///
+    /// When evaluated inside a `const` item, an out-of-range value fails at compile time with `E0222`.
+    ///
+    /// ```
+    /// use bounded.BoundedI32
+    /// const MID: BoundedI32<0, 100> = BoundedI32<0, 100>.checked_const(50)
+    /// assert_eq(MID.get(), 50)
+    /// ```
+    fn checked_const(value: i32): BoundedI32<MIN, MAX> {
+        if MIN > MAX {
+            panic("bounded i32 range is inverted (min > max)")
+        }
+        if value < MIN || value > MAX {
+            panic("bounded i32 value is out of range")
+        }
+        BoundedI32 { value }
+    }
+
+    /// Constructs a bounded `i32` from a compile-time constant `V`, failing compilation (`E0226`) if `V` is out of range.
+    ///
+    /// ```
+    /// use bounded.BoundedI32
+    /// let ok = BoundedI32<0, 100>.exact<42>()
+    /// assert_eq(ok.get(), 42)
+    /// ```
+    fn exact<const V: i32>(): BoundedI32<MIN, MAX> {
+        const assert(MIN <= MAX, "bounded i32 range is inverted (min > max)")
+        const assert(V >= MIN && V <= MAX, "bounded i32 compile-time value is out of range")
+        BoundedI32 { value: V }
+    }
+
+    /// Clamps `value` into the inclusive range `[MIN, MAX]`.
+    ///
+    /// Panics if the type's bounds are inverted (`MIN > MAX`).
+    ///
+    /// ```
+    /// use bounded.BoundedI32
+    /// assert_eq(BoundedI32<0, 100>.clamp(-5).get(), 0)
+    /// assert_eq(BoundedI32<0, 100>.clamp(150).get(), 100)
+    /// ```
+    fn clamp(value: i32): BoundedI32<MIN, MAX> {
+        if MIN > MAX {
+            panic("bounded i32 range is inverted (min > max)")
+        }
+        if value < MIN {
+            BoundedI32 { value: MIN }
+        } else if value > MAX {
+            BoundedI32 { value: MAX }
+        } else {
+            BoundedI32 { value }
+        }
+    }
+
+    /// Returns the underlying `i32` value.
+    ///
+    /// ```
+    /// use bounded.Percentage
+    /// assert_eq(Percentage.exact<25>().get(), 25)
+    /// ```
+    fn get(&self): i32 {
+        self.value
+    }
+
+    /// Returns the inclusive lower bound `MIN`.
+    ///
+    /// ```
+    /// use bounded.BoundedI32
+    /// assert_eq(BoundedI32<-10, 10>.min(), -10)
+    /// ```
+    fn min(): i32 {
+        MIN
+    }
+
+    /// Returns the inclusive upper bound `MAX`.
+    ///
+    /// ```
+    /// use bounded.BoundedI32
+    /// assert_eq(BoundedI32<-10, 10>.max(), 10)
+    /// ```
+    fn max(): i32 {
+        MAX
+    }
+}
+
+BoundedI32<MIN, MAX> : Display {
+    /// Formats the underlying integer value.
+    ///
+    /// ```
+    /// use bounded.Percentage
+    /// assert_eq(format("{}", Percentage.exact<75>()).as_str(), "75")
+    /// ```
+    fn fmt(&self, f: &mut Formatter) {
+        f.write_str(format("{}", self.value).as_str())
+    }
+}
+
+/// An unsigned 32-bit integer guaranteed to lie within the inclusive range `[MIN, MAX]`.
+///
+/// ```
+/// use bounded.BoundedU32
+/// let port = BoundedU32<1, 65535>.try_new(8080).unwrap()
+/// assert_eq(port.get(), 8080)
+/// ```
+struct BoundedU32<const MIN: u32, const MAX: u32> : Copy, Clone, Eq, Ord, Hash, Debug {
+    priv value: u32,
+}
+
+BoundedU32<MIN, MAX> {
+    /// Attempts to construct a bounded `u32`, returning `RangeError` if `value < MIN`, `value > MAX`, or `MIN > MAX`.
+    ///
+    /// ```
+    /// use bounded.BoundedU32
+    /// assert_eq(BoundedU32<1, 65535>.try_new(443).unwrap().get(), 443)
+    /// assert(BoundedU32<1, 65535>.try_new(0).is_err())
+    /// ```
+    fn try_new(value: u32): Result<BoundedU32<MIN, MAX>, RangeError> {
+        if MIN > MAX || value < MIN || value > MAX {
+            return Result.Err(RangeError { value: value as i128, min: MIN as i128, max: MAX as i128 })
+        }
+        Result.Ok(BoundedU32 { value })
+    }
+
+    /// Constructs a bounded `u32` or panics if out of range.
+    ///
+    /// When evaluated inside a `const` item, an out-of-range value fails at compile time with `E0222`.
+    ///
+    /// ```
+    /// use bounded.BoundedU32
+    /// const HTTP: BoundedU32<1, 65535> = BoundedU32<1, 65535>.checked_const(80)
+    /// assert_eq(HTTP.get(), 80)
+    /// ```
+    fn checked_const(value: u32): BoundedU32<MIN, MAX> {
+        if MIN > MAX {
+            panic("bounded u32 range is inverted (min > max)")
+        }
+        if value < MIN || value > MAX {
+            panic("bounded u32 value is out of range")
+        }
+        BoundedU32 { value }
+    }
+
+    /// Constructs a bounded `u32` from a compile-time constant `V`, failing compilation (`E0226`) if `V` is out of range.
+    ///
+    /// ```
+    /// use bounded.BoundedU32
+    /// let ok = BoundedU32<1, 65535>.exact<443>()
+    /// assert_eq(ok.get(), 443)
+    /// ```
+    fn exact<const V: u32>(): BoundedU32<MIN, MAX> {
+        const assert(MIN <= MAX, "bounded u32 range is inverted (min > max)")
+        const assert(V >= MIN && V <= MAX, "bounded u32 compile-time value is out of range")
+        BoundedU32 { value: V }
+    }
+
+    /// Clamps `value` into the inclusive range `[MIN, MAX]`.
+    ///
+    /// Panics if the type's bounds are inverted (`MIN > MAX`).
+    ///
+    /// ```
+    /// use bounded.BoundedU32
+    /// assert_eq(BoundedU32<10, 20>.clamp(3).get(), 10)
+    /// assert_eq(BoundedU32<10, 20>.clamp(99).get(), 20)
+    /// ```
+    fn clamp(value: u32): BoundedU32<MIN, MAX> {
+        if MIN > MAX {
+            panic("bounded u32 range is inverted (min > max)")
+        }
+        if value < MIN {
+            BoundedU32 { value: MIN }
+        } else if value > MAX {
+            BoundedU32 { value: MAX }
+        } else {
+            BoundedU32 { value }
+        }
+    }
+
+    /// Returns the underlying `u32` value.
+    ///
+    /// ```
+    /// use bounded.BoundedU32
+    /// assert_eq(BoundedU32<1, 10>.exact<7>().get(), 7)
+    /// ```
+    fn get(&self): u32 {
+        self.value
+    }
+
+    /// Returns the inclusive lower bound `MIN`.
+    ///
+    /// ```
+    /// use bounded.BoundedU32
+    /// assert_eq(BoundedU32<1, 65535>.min(), 1)
+    /// ```
+    fn min(): u32 {
+        MIN
+    }
+
+    /// Returns the inclusive upper bound `MAX`.
+    ///
+    /// ```
+    /// use bounded.BoundedU32
+    /// assert_eq(BoundedU32<1, 65535>.max(), 65535)
+    /// ```
+    fn max(): u32 {
+        MAX
+    }
+}
+
+BoundedU32<MIN, MAX> : Display {
+    /// Formats the underlying `u32` value.
+    ///
+    /// ```
+    /// use bounded.BoundedU32
+    /// assert_eq(format("{}", BoundedU32<1, 65535>.exact<80>()).as_str(), "80")
+    /// ```
+    fn fmt(&self, f: &mut Formatter) {
+        f.write_str(format("{}", self.value).as_str())
+    }
+}
+
+/// A signed 64-bit integer guaranteed to lie within the inclusive range `[MIN, MAX]`.
+///
+/// ```
+/// use bounded.BoundedI64
+/// let offset = BoundedI64<-1000, 1000>.try_new(-250).unwrap()
+/// assert_eq(offset.get(), -250)
+/// ```
+struct BoundedI64<const MIN: i64, const MAX: i64> : Copy, Clone, Eq, Ord, Hash, Debug {
+    priv value: i64,
+}
+
+BoundedI64<MIN, MAX> {
+    /// Attempts to construct a bounded `i64`, returning `RangeError` if `value < MIN`, `value > MAX`, or `MIN > MAX`.
+    ///
+    /// ```
+    /// use bounded.BoundedI64
+    /// assert_eq(BoundedI64<-5, 5>.try_new(0).unwrap().get(), 0)
+    /// assert(BoundedI64<-5, 5>.try_new(6).is_err())
+    /// ```
+    fn try_new(value: i64): Result<BoundedI64<MIN, MAX>, RangeError> {
+        if MIN > MAX || value < MIN || value > MAX {
+            return Result.Err(RangeError { value: value as i128, min: MIN as i128, max: MAX as i128 })
+        }
+        Result.Ok(BoundedI64 { value })
+    }
+
+    /// Constructs a bounded `i64` or panics if out of range.
+    ///
+    /// When evaluated inside a `const` item, an out-of-range value fails at compile time with `E0222`.
+    ///
+    /// ```
+    /// use bounded.BoundedI64
+    /// const ZERO: BoundedI64<-10, 10> = BoundedI64<-10, 10>.checked_const(0)
+    /// assert_eq(ZERO.get(), 0)
+    /// ```
+    fn checked_const(value: i64): BoundedI64<MIN, MAX> {
+        if MIN > MAX {
+            panic("bounded i64 range is inverted (min > max)")
+        }
+        if value < MIN || value > MAX {
+            panic("bounded i64 value is out of range")
+        }
+        BoundedI64 { value }
+    }
+
+    /// Constructs a bounded `i64` from a compile-time constant `V`, failing compilation (`E0226`) if `V` is out of range.
+    ///
+    /// ```
+    /// use bounded.BoundedI64
+    /// let ok = BoundedI64<-10, 10>.exact<-3>()
+    /// assert_eq(ok.get(), -3)
+    /// ```
+    fn exact<const V: i64>(): BoundedI64<MIN, MAX> {
+        const assert(MIN <= MAX, "bounded i64 range is inverted (min > max)")
+        const assert(V >= MIN && V <= MAX, "bounded i64 compile-time value is out of range")
+        BoundedI64 { value: V }
+    }
+
+    /// Clamps `value` into the inclusive range `[MIN, MAX]`.
+    ///
+    /// Panics if the type's bounds are inverted (`MIN > MAX`).
+    ///
+    /// ```
+    /// use bounded.BoundedI64
+    /// assert_eq(BoundedI64<-10, 10>.clamp(-99).get(), -10)
+    /// assert_eq(BoundedI64<-10, 10>.clamp(99).get(), 10)
+    /// ```
+    fn clamp(value: i64): BoundedI64<MIN, MAX> {
+        if MIN > MAX {
+            panic("bounded i64 range is inverted (min > max)")
+        }
+        if value < MIN {
+            BoundedI64 { value: MIN }
+        } else if value > MAX {
+            BoundedI64 { value: MAX }
+        } else {
+            BoundedI64 { value }
+        }
+    }
+
+    /// Returns the underlying `i64` value.
+    ///
+    /// ```
+    /// use bounded.BoundedI64
+    /// assert_eq(BoundedI64<0, 1000>.exact<500>().get(), 500)
+    /// ```
+    fn get(&self): i64 {
+        self.value
+    }
+
+    /// Returns the inclusive lower bound `MIN`.
+    ///
+    /// ```
+    /// use bounded.BoundedI64
+    /// assert_eq(BoundedI64<-50, 50>.min(), -50)
+    /// ```
+    fn min(): i64 {
+        MIN
+    }
+
+    /// Returns the inclusive upper bound `MAX`.
+    ///
+    /// ```
+    /// use bounded.BoundedI64
+    /// assert_eq(BoundedI64<-50, 50>.max(), 50)
+    /// ```
+    fn max(): i64 {
+        MAX
+    }
+}
+
+BoundedI64<MIN, MAX> : Display {
+    /// Formats the underlying `i64` value.
+    ///
+    /// ```
+    /// use bounded.BoundedI64
+    /// assert_eq(format("{}", BoundedI64<-5, 5>.exact<-2>()).as_str(), "-2")
+    /// ```
+    fn fmt(&self, f: &mut Formatter) {
+        f.write_str(format("{}", self.value).as_str())
+    }
+}
+
+/// A pointer-sized unsigned integer guaranteed to lie within the inclusive range `[MIN, MAX]`.
+///
+/// ```
+/// use bounded.BoundedUsize
+/// let slot = BoundedUsize<0, 7>.try_new(3).unwrap()
+/// assert_eq(slot.get(), 3)
+/// ```
+struct BoundedUsize<const MIN: usize, const MAX: usize> : Copy, Clone, Eq, Ord, Hash, Debug {
+    priv value: usize,
+}
+
+BoundedUsize<MIN, MAX> {
+    /// Attempts to construct a bounded `usize`, returning `RangeError` if `value < MIN`, `value > MAX`, or `MIN > MAX`.
+    ///
+    /// ```
+    /// use bounded.BoundedUsize
+    /// assert_eq(BoundedUsize<0, 3>.try_new(2).unwrap().get(), 2)
+    /// assert(BoundedUsize<0, 3>.try_new(4).is_err())
+    /// ```
+    fn try_new(value: usize): Result<BoundedUsize<MIN, MAX>, RangeError> {
+        if MIN > MAX || value < MIN || value > MAX {
+            return Result.Err(RangeError { value: value as i128, min: MIN as i128, max: MAX as i128 })
+        }
+        Result.Ok(BoundedUsize { value })
+    }
+
+    /// Constructs a bounded `usize` or panics if out of range.
+    ///
+    /// When evaluated inside a `const` item, an out-of-range value fails at compile time with `E0222`.
+    ///
+    /// ```
+    /// use bounded.BoundedUsize
+    /// const FIRST: BoundedUsize<0, 7> = BoundedUsize<0, 7>.checked_const(0)
+    /// assert_eq(FIRST.get(), 0)
+    /// ```
+    fn checked_const(value: usize): BoundedUsize<MIN, MAX> {
+        if MIN > MAX {
+            panic("bounded usize range is inverted (min > max)")
+        }
+        if value < MIN || value > MAX {
+            panic("bounded usize value is out of range")
+        }
+        BoundedUsize { value }
+    }
+
+    /// Constructs a bounded `usize` from a compile-time constant `V`, failing compilation (`E0226`) if `V` is out of range.
+    ///
+    /// ```
+    /// use bounded.BoundedUsize
+    /// let ok = BoundedUsize<0, 7>.exact<5>()
+    /// assert_eq(ok.get(), 5)
+    /// ```
+    fn exact<const V: usize>(): BoundedUsize<MIN, MAX> {
+        const assert(MIN <= MAX, "bounded usize range is inverted (min > max)")
+        const assert(V >= MIN && V <= MAX, "bounded usize compile-time value is out of range")
+        BoundedUsize { value: V }
+    }
+
+    /// Clamps `value` into the inclusive range `[MIN, MAX]`.
+    ///
+    /// Panics if the type's bounds are inverted (`MIN > MAX`).
+    ///
+    /// ```
+    /// use bounded.BoundedUsize
+    /// assert_eq(BoundedUsize<2, 8>.clamp(0).get(), 2)
+    /// assert_eq(BoundedUsize<2, 8>.clamp(12).get(), 8)
+    /// ```
+    fn clamp(value: usize): BoundedUsize<MIN, MAX> {
+        if MIN > MAX {
+            panic("bounded usize range is inverted (min > max)")
+        }
+        if value < MIN {
+            BoundedUsize { value: MIN }
+        } else if value > MAX {
+            BoundedUsize { value: MAX }
+        } else {
+            BoundedUsize { value }
+        }
+    }
+
+    /// Returns the underlying `usize` value.
+    ///
+    /// ```
+    /// use bounded.BoundedUsize
+    /// assert_eq(BoundedUsize<0, 15>.exact<9>().get(), 9)
+    /// ```
+    fn get(&self): usize {
+        self.value
+    }
+
+    /// Returns the inclusive lower bound `MIN`.
+    ///
+    /// ```
+    /// use bounded.BoundedUsize
+    /// assert_eq(BoundedUsize<1, 16>.min(), 1)
+    /// ```
+    fn min(): usize {
+        MIN
+    }
+
+    /// Returns the inclusive upper bound `MAX`.
+    ///
+    /// ```
+    /// use bounded.BoundedUsize
+    /// assert_eq(BoundedUsize<1, 16>.max(), 16)
+    /// ```
+    fn max(): usize {
+        MAX
+    }
+}
+
+BoundedUsize<MIN, MAX> : Display {
+    /// Formats the underlying `usize` value.
+    ///
+    /// ```
+    /// use bounded.BoundedUsize
+    /// assert_eq(format("{}", BoundedUsize<0, 7>.exact<3>()).as_str(), "3")
+    /// ```
+    fn fmt(&self, f: &mut Formatter) {
+        f.write_str(format("{}", self.value).as_str())
+    }
+}
+
+/// An integer percentage in the inclusive range `[0, 100]`.
+///
+/// ```
+/// use bounded.Percentage
+/// let p = Percentage.try_new(85).unwrap()
+/// assert_eq(p.get(), 85)
+/// ```
+type Percentage = BoundedI32<0, 100>
+
+/// A valid TCP/UDP port number in `[1, 65535]`.
+///
+/// ```
+/// use bounded.Port
+/// let port = Port.exact<443>()
+/// assert_eq(port.get(), 443)
+/// ```
+type Port = BoundedU32<1, 65535>
+
+/// A zero-based index into a fixed `N`-channel layout (`0 <= index < N`).
+///
+/// Unlike `BoundedUsize<MIN, MAX>`, `ChannelIndex<N>` uses a half-open upper bound
+/// `N`, so `ChannelIndex<0>` is representable as an empty index space without
+/// subtracting from zero.
+///
+/// ```
+/// use bounded.ChannelIndex
+/// let right = ChannelIndex<2>.try_new(1).unwrap()
+/// assert_eq(right.get(), 1)
+/// assert(ChannelIndex<2>.try_new(2).is_err())
+/// ```
+struct ChannelIndex<const N: usize> : Copy, Clone, Eq, Ord, Hash, Debug {
+    priv value: usize,
+}
+
+ChannelIndex<N> {
+    /// Attempts to construct a channel index in `0..N`, returning `RangeError` if `N == 0` or `value >= N`.
+    ///
+    /// ```
+    /// use bounded.ChannelIndex
+    /// assert_eq(ChannelIndex<4>.try_new(3).unwrap().get(), 3)
+    /// assert(ChannelIndex<4>.try_new(4).is_err())
+    /// ```
+    fn try_new(value: usize): Result<ChannelIndex<N>, RangeError> {
+        if N == 0 {
+            return Result.Err(RangeError { value: value as i128, min: 0, max: -1 })
+        }
+        if value >= N {
+            return Result.Err(RangeError { value: value as i128, min: 0, max: (N - 1) as i128 })
+        }
+        Result.Ok(ChannelIndex { value })
+    }
+
+    /// Constructs a channel index in `0..N` or panics if out of range.
+    ///
+    /// When evaluated inside a `const` item, an out-of-range index fails at compile time with `E0222`.
+    ///
+    /// ```
+    /// use bounded.ChannelIndex
+    /// const LEFT: ChannelIndex<2> = ChannelIndex<2>.checked_const(0)
+    /// assert_eq(LEFT.get(), 0)
+    /// ```
+    fn checked_const(value: usize): ChannelIndex<N> {
+        if N == 0 || value >= N {
+            panic("channel index is out of range")
+        }
+        ChannelIndex { value }
+    }
+
+    /// Constructs a channel index from a compile-time constant `V`, failing compilation (`E0226`) if `V >= N`.
+    ///
+    /// ```
+    /// use bounded.ChannelIndex
+    /// let ch = ChannelIndex<8>.exact<7>()
+    /// assert_eq(ch.get(), 7)
+    /// ```
+    fn exact<const V: usize>(): ChannelIndex<N> {
+        const assert(N > 0, "channel count must be greater than zero")
+        const assert(V < N, "channel index compile-time value is out of range")
+        ChannelIndex { value: V }
+    }
+
+    /// Clamps `value` to `0..(N - 1)`. Panics if `N == 0`.
+    ///
+    /// ```
+    /// use bounded.ChannelIndex
+    /// assert_eq(ChannelIndex<4>.clamp(10).get(), 3)
+    /// ```
+    fn clamp(value: usize): ChannelIndex<N> {
+        if N == 0 {
+            panic("channel count must be greater than zero")
+        }
+        if value >= N {
+            ChannelIndex { value: N - 1 }
+        } else {
+            ChannelIndex { value }
+        }
+    }
+
+    /// Returns the underlying `usize` channel index.
+    ///
+    /// ```
+    /// use bounded.ChannelIndex
+    /// assert_eq(ChannelIndex<4>.exact<2>().get(), 2)
+    /// ```
+    fn get(&self): usize {
+        self.value
+    }
+
+    /// Returns the channel count `N`.
+    ///
+    /// ```
+    /// use bounded.ChannelIndex
+    /// assert_eq(ChannelIndex<6>.count(), 6)
+    /// ```
+    fn count(): usize {
+        N
+    }
+
+    /// Returns the inclusive minimum channel index (`0`).
+    ///
+    /// ```
+    /// use bounded.ChannelIndex
+    /// assert_eq(ChannelIndex<6>.min(), 0)
+    /// ```
+    fn min(): usize {
+        0
+    }
+
+    /// Returns the inclusive maximum channel index (`N - 1`). Panics if `N == 0`.
+    ///
+    /// ```
+    /// use bounded.ChannelIndex
+    /// assert_eq(ChannelIndex<6>.max(), 5)
+    /// ```
+    fn max(): usize {
+        if N == 0 {
+            panic("channel count must be greater than zero")
+        }
+        N - 1
+    }
+}
+
+ChannelIndex<N> : Display {
+    /// Formats the underlying channel index.
+    ///
+    /// ```
+    /// use bounded.ChannelIndex
+    /// assert_eq(format("{}", ChannelIndex<4>.exact<2>()).as_str(), "2")
+    /// ```
+    fn fmt(&self, f: &mut Formatter) {
+        f.write_str(format("{}", self.value).as_str())
+    }
+}
+
+/// Compile-time validated `BoundedI32<MIN, MAX>` constructor; fails at the call site (`E0253`) if out of range.
+///
+/// ```
+/// use bounded.bounded_i32
+/// let x = bounded_i32<-10, 10, 5>()
+/// assert_eq(x.get(), 5)
+/// ```
+fn bounded_i32<const MIN: i32, const MAX: i32, const V: i32>(): BoundedI32<MIN, MAX>
+where
+    { MIN <= MAX && V >= MIN && V <= MAX },
+{
+    BoundedI32 { value: V }
+}
+
+/// Compile-time validated `BoundedU32<MIN, MAX>` constructor; fails at the call site (`E0253`) if out of range.
+///
+/// ```
+/// use bounded.bounded_u32
+/// let x = bounded_u32<1, 65535, 8080>()
+/// assert_eq(x.get(), 8080)
+/// ```
+fn bounded_u32<const MIN: u32, const MAX: u32, const V: u32>(): BoundedU32<MIN, MAX>
+where
+    { MIN <= MAX && V >= MIN && V <= MAX },
+{
+    BoundedU32 { value: V }
+}
+
+/// Compile-time validated `BoundedI64<MIN, MAX>` constructor; fails at the call site (`E0253`) if out of range.
+///
+/// ```
+/// use bounded.bounded_i64
+/// let x = bounded_i64<-100, 100, -42>()
+/// assert_eq(x.get(), -42)
+/// ```
+fn bounded_i64<const MIN: i64, const MAX: i64, const V: i64>(): BoundedI64<MIN, MAX>
+where
+    { MIN <= MAX && V >= MIN && V <= MAX },
+{
+    BoundedI64 { value: V }
+}
+
+/// Compile-time validated `BoundedUsize<MIN, MAX>` constructor; fails at the call site (`E0253`) if out of range.
+///
+/// ```
+/// use bounded.bounded_usize
+/// let x = bounded_usize<0, 16, 8>()
+/// assert_eq(x.get(), 8)
+/// ```
+fn bounded_usize<const MIN: usize, const MAX: usize, const V: usize>(): BoundedUsize<MIN, MAX>
+where
+    { MIN <= MAX && V >= MIN && V <= MAX },
+{
+    BoundedUsize { value: V }
+}
+
+/// Compile-time validated `Percentage` constructor; fails at the call site (`E0253`) if `V` is outside `[0, 100]`.
+///
+/// ```
+/// use bounded.percentage
+/// let half = percentage<50>()
+/// assert_eq(half.get(), 50)
+/// ```
+fn percentage<const V: i32>(): Percentage where { V >= 0 && V <= 100 } {
+    BoundedI32 { value: V }
+}
+
+/// Compile-time validated `ChannelIndex<N>` constructor; fails at the call site (`E0253`) if `V >= N`.
+///
+/// ```
+/// use bounded.channel_index
+/// let right = channel_index<2, 1>()
+/// assert_eq(right.get(), 1)
+/// ```
+fn channel_index<const N: usize, const V: usize>(): ChannelIndex<N> where { V < N } {
+    ChannelIndex { value: V }
+}
+
+const FULL_PERCENT: Percentage = Percentage.checked_const(100)
+const ZERO_PERCENT: Percentage = Percentage.checked_const(0)
+const HTTPS_PORT: Port = Port.checked_const(443)
+const STEREO_RIGHT: ChannelIndex<2> = ChannelIndex<2>.checked_const(1)
+
+priv fn scale_budget(total: i32, share: Percentage): i32 {
+    (total * share.get()) / 100
+}
+
+test "zero ABI overhead layout matches underlying integers" {
+    const assert(BoundedI32<0, 100>.size == i32.size)
+    const assert(BoundedI32<0, 100>.align == i32.align)
+    const assert(BoundedU32<1, 65535>.size == u32.size)
+    const assert(BoundedU32<1, 65535>.align == u32.align)
+    const assert(BoundedI64<-10, 10>.size == i64.size)
+    const assert(BoundedI64<-10, 10>.align == i64.align)
+    const assert(BoundedUsize<0, 8>.size == usize.size)
+    const assert(BoundedUsize<0, 8>.align == usize.align)
+    const assert(ChannelIndex<8>.size == usize.size)
+    const assert(ChannelIndex<8>.align == usize.align)
+}
+
+test "Percentage crosses function interface and validates runtime inputs" {
+    assert_eq(scale_budget(200, FULL_PERCENT), 200)?
+    assert_eq(scale_budget(200, ZERO_PERCENT), 0)?
+    let quarter = Percentage.try_new(25)?
+    assert_eq(scale_budget(200, quarter), 50)?
+    assert_eq(Percentage.min(), 0)?
+    assert_eq(Percentage.max(), 100)?
+    assert_eq(format("{}", quarter).as_str(), "25")?
+
+    match Percentage.try_new(-1) {
+        Result.Ok(_) => assert(false)?,
+        Result.Err(err) => {
+            assert_eq(err, RangeError { value: -1, min: 0, max: 100 })?
+            assert_eq(format("{}", err).as_str(), "value -1 is outside [0, 100]")?
+        }
+    }
+    match Percentage.try_new(101) {
+        Result.Ok(_) => assert(false)?,
+        Result.Err(err) => {
+            assert_eq(err, RangeError { value: 101, min: 0, max: 100 })?
+            assert_eq(format("{}", err).as_str(), "value 101 is outside [0, 100]")?
+        }
+    }
+}
+
+test "clamping, ordering, equality, and exact compile-time values" {
+    let low = Percentage.clamp(-50)
+    let mid = Percentage.exact<50>()
+    let high = Percentage.clamp(999)
+    assert_eq(low.get(), 0)?
+    assert_eq(mid.get(), 50)?
+    assert_eq(high.get(), 100)?
+    assert(low < mid)?
+    assert(mid < high)?
+    assert(low <= low)?
+    assert(high >= mid)?
+    assert_eq(low, ZERO_PERCENT)?
+    assert_eq(high, FULL_PERCENT)?
+
+    let copied = mid
+    assert_eq(copied, mid)?
+}
+
+test "boundary edge cases including i32.MIN, i32.MAX, i64, u32, and usize" {
+    let full_i32_min = BoundedI32<-2147483648, 2147483647>.try_new(i32.MIN)?
+    let full_i32_max = BoundedI32<-2147483648, 2147483647>.try_new(i32.MAX)?
+    assert_eq(full_i32_min.get(), i32.MIN)?
+    assert_eq(full_i32_max.get(), i32.MAX)?
+    assert(full_i32_min < full_i32_max)?
+
+    let single = BoundedI32<42, 42>.try_new(42)?
+    assert_eq(single.get(), 42)?
+    assert(BoundedI32<42, 42>.try_new(41).is_err())?
+    assert(BoundedI32<42, 42>.try_new(43).is_err())?
+
+    // Inverted runtime range rejects every value.
+    let inverted = BoundedI32<10, 5>.try_new(7)
+    assert(inverted.is_err())?
+    assert_eq(
+        format("{}", inverted.unwrap_err()).as_str(),
+        "invalid empty range [10, 5] for value 7",
+    )?
+
+    assert_eq(HTTPS_PORT.get(), 443)?
+    assert_eq(Port.clamp(0).get(), 1)?
+    assert_eq(Port.clamp(70000).get(), 65535)?
+    assert(Port.try_new(0).is_err())?
+
+    let neg = BoundedI64<-1000000000000, 1000000000000>.try_new(-999999999999)?
+    assert_eq(neg.get(), -999999999999)?
+    assert(BoundedI64<-10, 10>.try_new(11).is_err())?
+    assert_eq(BoundedI64<-10, 10>.clamp(-999).get(), -10)?
+
+    let idx = BoundedUsize<0, 15>.try_new(15)?
+    assert_eq(idx.get(), 15)?
+    assert(BoundedUsize<0, 15>.try_new(16).is_err())?
+    assert_eq(BoundedUsize<2, 10>.clamp(0).get(), 2)?
+}
+
+test "ChannelIndex bounds and empty zero-channel space" {
+    assert_eq(STEREO_RIGHT.get(), 1)?
+    assert_eq(ChannelIndex<2>.count(), 2)?
+    assert_eq(ChannelIndex<2>.min(), 0)?
+    assert_eq(ChannelIndex<2>.max(), 1)?
+    assert_eq(ChannelIndex<4>.clamp(99).get(), 3)?
+    assert(ChannelIndex<4>.try_new(4).is_err())?
+    assert(ChannelIndex<0>.try_new(0).is_err())?
+    let ch0 = ChannelIndex<4>.exact<0>()
+    let ch3 = ChannelIndex<4>.exact<3>()
+    assert(ch0 < ch3)?
+    assert_eq(format("{}", ch3).as_str(), "3")?
+}

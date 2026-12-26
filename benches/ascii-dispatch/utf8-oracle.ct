@@ -12,7 +12,9 @@ fn main() {
         at += 2
         let offset: i64 = match str.from_utf8(bytes[at..at + len]) {
             Result.Ok(_) => -1 as i64,
-            Result.Err(e) => match e { Utf8Error.Invalid { index: bad } => bad as i64 },
+            Result.Err(e) => match e {
+                Utf8Error.Invalid { index: bad } => bad as i64,
+            }
         }
         println("{offset}")
         at += len

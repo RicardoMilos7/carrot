@@ -1836,8 +1836,11 @@ fn bindgen() -> Command {
         Command::new("bindgen")
             .about("Generate bindings: a module from a C header or Rust crate, or a C header for a package")
             .override_usage(
-                "carrot bindgen <header> --out <file> [OPTIONS]\n       \
+                "carrot bindgen <header> --out <file> [--ownership <manifest.toml>] [OPTIONS]\n       \
                  carrot bindgen --export <target> --out <header.h> [--guard <NAME>]\n       \
+                 carrot bindgen --abi-report <target> --out <report.json> [--target <triple>]\n       \
+                 carrot bindgen --abi-diff <old.json> <new.json> [--out <file>] [--format human|json]\n       \
+                 carrot bindgen --wit <target> --out <world.wit> [--wit-adapter <file.ct>] [OPTIONS]\n       \
                  carrot bindgen --rust <crate> --out <file> --shim <dir> [OPTIONS]",
             )
             .arg(Arg::new("header").value_name("header").help("The C header to bind"))
@@ -1864,6 +1867,11 @@ fn bindgen() -> Command {
                     option("inputs", "file", "Append actual header dependencies to a build-script input list"),
                     option("wrappers", "file.c", "Write C wrappers for the functions that need them to this file"),
                     option("wrapper-include", "text", "The #include line the wrapper file starts with"),
+                    option(
+                        "ownership",
+                        "manifest.toml",
+                        "Opt-in ownership annotation manifest for generating managed handle and bounded view wrappers",
+                    ),
                 ]
                 .map(|arg| arg.help_heading("C Header Options")),
             )
@@ -1873,6 +1881,28 @@ fn bindgen() -> Command {
                     option("guard", "NAME", "With --export: the include guard of the header"),
                 ]
                 .map(|arg| arg.help_heading("Export Options")),
+            )
+            .args(
+                [
+                    option("abi-report", "target", "Write a target-specific ABI JSON inventory for exported C symbols and `: C` records"),
+                    option("target", "triple", "With --abi-report: target triple to record ABI layout for (default: host)"),
+                    Arg::new("abi-diff")
+                        .long("abi-diff")
+                        .value_names(["old.json", "new.json"])
+                        .num_args(2)
+                        .help("Compare two ABI reports for the same target and classify additions vs breaking changes"),
+                    option("format", "human|json", "With --abi-diff: output format (default: human)"),
+                ]
+                .map(|arg| arg.help_heading("ABI Report Options")),
+            )
+            .args(
+                [
+                    option("wit", "target", "Generate a constrained WebAssembly Component Model WIT world from a Carrot target"),
+                    option("wit-adapter", "file.ct", "With --wit: write a Carrot Canonical ABI adapter module"),
+                    option("wit-package", "ns:name@ver", "With --wit: WIT package identifier (default: carrot:<stem>@0.1.0)"),
+                    option("wit-module", "path", "With --wit-adapter: Carrot import path for the source module"),
+                ]
+                .map(|arg| arg.help_heading("WIT Options")),
             )
             .args(
                 [

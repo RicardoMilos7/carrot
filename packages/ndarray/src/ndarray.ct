@@ -1,0 +1,2054 @@
+//! Dense N-dimensional shapes, signed strides, borrowed views, and owned backing for Carrot numerics.
+
+priv use std.alloc.Allocator
+priv use std.time.Instant
+
+priv const MAX_ISIZE_AS_USIZE: usize = 9223372036854775807
+priv const MAX_ISIZE: isize = 9223372036854775807
+
+/// Errors returned when validating shapes, strides, backing buffers, or view transforms.
+///
+/// ```carrot
+/// use ndarray.{Layout, NdError, Shape, Strides}
+/// let dims: [usize; 2] = [2, 3]
+/// let st: [isize; 1] = [1]
+/// let err = Layout.from_shape_strides(
+///     Shape.new(dims[0..2]).unwrap(),
+///     Strides.new(st[0..1]),
+/// ).unwrap_err()
+/// assert(match err { NdError.InvalidShape(_) => true, _ => false })
+/// ```
+error enum NdError : Clone, Eq, Debug {
+    /// Dimensions or strides are inconsistent, invalid, or overflow addressable indexing.
+    InvalidShape(String) "invalid ndarray shape or strides: {0}",
+    /// The target shape does not match the element count or rank of the source layout.
+    ShapeMismatch(String) "ndarray shape mismatch: {0}",
+    /// The backing slice is too small or an index or axis is out of bounds.
+    OutOfBounds(String) "ndarray index or buffer out of bounds: {0}",
+    /// The layout cannot be reshaped without copying elements.
+    NonContiguous(String) "ndarray layout is not reshape-compatible without copying: {0}",
+    /// A mutable view would allow two distinct multi-indices to alias the same backing element.
+    AliasingStrides(String) "mutable ndarray view has aliasing strides: {0}",
+}
+
+priv fn checked_mul_usize(a: usize, b: usize): Option<usize> {
+    if a == 0 || b == 0 {
+        return Option.Some(0)
+    }
+    if a > MAX_ISIZE_AS_USIZE / b {
+        return Option.None
+    }
+    Option.Some(a * b)
+}
+
+priv fn checked_add_isize(a: isize, b: isize): Option<isize> {
+    if b > 0 && a > MAX_ISIZE - b {
+        return Option.None
+    }
+    if b < 0 && a < (-MAX_ISIZE - 1) - b {
+        return Option.None
+    }
+    Option.Some(a + b)
+}
+
+priv fn checked_mul_isize(a: isize, b: isize): Option<isize> {
+    if a == 0 || b == 0 {
+        return Option.Some(0)
+    }
+    if a == -1 && b == (-MAX_ISIZE - 1) {
+        return Option.None
+    }
+    if b == -1 && a == (-MAX_ISIZE - 1) {
+        return Option.None
+    }
+    let abs_a: usize = if a < 0 {
+        if a == (-MAX_ISIZE - 1) {
+            MAX_ISIZE_AS_USIZE + 1
+        } else {
+            (-a) as usize
+        }
+    } else {
+        a as usize
+    }
+    let abs_b: usize = if b < 0 {
+        if b == (-MAX_ISIZE - 1) {
+            MAX_ISIZE_AS_USIZE + 1
+        } else {
+            (-b) as usize
+        }
+    } else {
+        b as usize
+    }
+    let negative = (a < 0) != (b < 0)
+    let limit = if negative { MAX_ISIZE_AS_USIZE + 1 } else { MAX_ISIZE_AS_USIZE }
+    if abs_a > limit / abs_b {
+        return Option.None
+    }
+    let mag = abs_a * abs_b
+    if negative {
+        if mag == MAX_ISIZE_AS_USIZE + 1 {
+            Option.Some(-MAX_ISIZE - 1)
+        } else {
+            Option.Some(-(mag as isize))
+        }
+    } else {
+        Option.Some(mag as isize)
+    }
+}
+
+priv fn abs_isize_to_usize(v: isize): Option<usize> {
+    if v >= 0 {
+        Option.Some(v as usize)
+    } else if v == (-MAX_ISIZE - 1) {
+        Option.None
+    } else {
+        Option.Some((-v) as usize)
+    }
+}
+
+/// Validated N-dimensional axis extents whose element count fits within addressable memory.
+///
+/// ```carrot
+/// use ndarray.Shape
+/// let dims: [usize; 3] = [2, 3, 4]
+/// let s = Shape.new(dims[0..3]).unwrap()
+/// assert_eq(s.ndim(), 3)
+/// assert_eq(s.len(), 24)
+/// ```
+struct Shape : Clone, Eq, Debug {
+    priv dims: List<usize>,
+    priv total: usize,
+}
+
+Shape {
+    /// Creates a validated shape from axis extents, rejecting element-count overflow.
+    ///
+    /// ```carrot
+    /// use ndarray.Shape
+    /// let dims: [usize; 2] = [3, 4]
+    /// let s = Shape.new(dims[0..2]).unwrap()
+    /// assert_eq(s.dims().len(), 2)
+    /// assert_eq(s.len(), 12)
+    /// ```
+    fn new(dims: [usize]): Result<Shape, NdError> {
+        let mut total: usize = 1
+        let mut has_zero = false
+        for d in dims {
+            if d > MAX_ISIZE_AS_USIZE {
+                return Result.Err(NdError.InvalidShape(format("extent {} exceeds addressable limit", d)))
+            }
+            if d == 0 {
+                has_zero = true
+            }
+        }
+        if has_zero {
+            total = 0
+        } else {
+            for d in dims {
+                match checked_mul_usize(total, d) {
+                    Option.Some(next) => total = next,
+                    Option.None => return Result.Err(
+                        NdError.InvalidShape("product of shape extents overflows addressable memory".to_string()),
+                    ),
+                }
+            }
+        }
+        Result.Ok(Shape { dims: dims.to_list(), total })
+    }
+
+    /// Creates a validated 2D shape with `rows` rows and `cols` columns.
+    ///
+    /// ```carrot
+    /// use ndarray.Shape
+    /// let s = Shape.from_2d(2, 5).unwrap()
+    /// assert_eq(s.len(), 10)
+    /// ```
+    fn from_2d(rows: usize, cols: usize): Result<Shape, NdError> {
+        let dims: [usize; 2] = [rows, cols]
+        Shape.new(dims[0..2])
+    }
+
+    /// Number of axes (rank).
+    ///
+    /// ```carrot
+    /// use ndarray.Shape
+    /// let dims: [usize; 2] = [2, 3]
+    /// assert_eq(Shape.new(dims[0..2]).unwrap().ndim(), 2)
+    /// ```
+    fn ndim(&self): usize {
+        self.dims.len()
+    }
+
+    /// Axis extents as a slice.
+    ///
+    /// ```carrot
+    /// use ndarray.Shape
+    /// let dims: [usize; 2] = [4, 5]
+    /// let s = Shape.new(dims[0..2]).unwrap()
+    /// assert_eq(s.dims()[0], 4)
+    /// ```
+    fn dims(&self): [usize] {
+        self.dims.as_slice()
+    }
+
+    /// Total number of logical elements.
+    ///
+    /// ```carrot
+    /// use ndarray.Shape
+    /// let d1: [usize; 3] = [2, 3, 4]
+    /// let d2: [usize; 3] = [2, 0, 4]
+    /// assert_eq(Shape.new(d1[0..3]).unwrap().len(), 24)
+    /// assert_eq(Shape.new(d2[0..3]).unwrap().len(), 0)
+    /// ```
+    fn len(&self): usize {
+        self.total
+    }
+
+    /// Whether the shape has zero elements.
+    ///
+    /// ```carrot
+    /// use ndarray.Shape
+    /// let d1: [usize; 2] = [0, 3]
+    /// let d2: [usize; 2] = [2, 3]
+    /// assert(Shape.new(d1[0..2]).unwrap().is_empty())
+    /// assert(!Shape.new(d2[0..2]).unwrap().is_empty())
+    /// ```
+    fn is_empty(&self): bool {
+        self.total == 0
+    }
+}
+
+/// Signed per-axis element strides in backing storage.
+///
+/// ```carrot
+/// use ndarray.Strides
+/// let st = Strides.from_2d(3, 1)
+/// assert_eq(st.steps()[0], 3)
+/// ```
+struct Strides : Clone, Eq, Debug {
+    priv steps: List<isize>,
+}
+
+Strides {
+    /// Creates signed strides from per-axis step counts.
+    ///
+    /// ```carrot
+    /// use ndarray.Strides
+    /// let steps: [isize; 3] = [6, 2, 1]
+    /// let st = Strides.new(steps[0..3])
+    /// assert_eq(st.ndim(), 3)
+    /// ```
+    fn new(steps: [isize]): Strides {
+        Strides { steps: steps.to_list() }
+    }
+
+    /// Creates 2D signed strides `(row_stride, col_stride)`.
+    ///
+    /// ```carrot
+    /// use ndarray.Strides
+    /// let st = Strides.from_2d(4, 1)
+    /// assert_eq(st.steps()[0], 4)
+    /// ```
+    fn from_2d(row_stride: isize, col_stride: isize): Strides {
+        Strides { steps: List.from([row_stride, col_stride]) }
+    }
+
+    /// Number of axes.
+    ///
+    /// ```carrot
+    /// use ndarray.Strides
+    /// let steps: [isize; 2] = [3, 1]
+    /// assert_eq(Strides.new(steps[0..2]).ndim(), 2)
+    /// ```
+    fn ndim(&self): usize {
+        self.steps.len()
+    }
+
+    /// Signed element steps per axis as a slice.
+    ///
+    /// ```carrot
+    /// use ndarray.Strides
+    /// let steps: [isize; 2] = [1, 3]
+    /// let st = Strides.new(steps[0..2])
+    /// assert_eq(st.steps()[1], 3)
+    /// ```
+    fn steps(&self): [isize] {
+        self.steps.as_slice()
+    }
+}
+
+priv fn c_contiguous_strides(dims: [usize]): Result<Strides, NdError> {
+    let n = dims.len()
+    let mut steps = List<isize>.with_capacity(n)
+    for _ in 0..n {
+        steps.push(0)
+    }
+    let mut stride: usize = 1
+    let mut i = n
+    while i > 0 {
+        i = i - 1
+        if stride > MAX_ISIZE_AS_USIZE {
+            return Result.Err(NdError.InvalidShape("contiguous stride overflows isize".to_string()))
+        }
+        steps[i] = stride as isize
+        let dim: usize = if dims[i] == 0 { 1 } else { dims[i] }
+        match checked_mul_usize(stride, dim) {
+            Option.Some(next) => stride = next,
+            Option.None => return Result.Err(NdError.InvalidShape("contiguous stride overflows isize".to_string())),
+        }
+    }
+    Result.Ok(Strides { steps })
+}
+
+/// Validated N-dimensional shape, signed strides, base offset, and minimum required backing length.
+///
+/// ```carrot
+/// use ndarray.Layout
+/// let layout = Layout.from_2d(2, 3).unwrap()
+/// assert(layout.is_contiguous())
+/// assert_eq(layout.strides().to_list(), List<isize>.from([3 as isize, 1 as isize]))
+/// ```
+struct Layout : Clone, Eq, Debug {
+    priv shape: Shape,
+    priv strides: Strides,
+    priv offset: usize,
+    priv required: usize,
+}
+
+Layout {
+    /// Builds and validates a layout from an explicit `shape`, signed `strides`, and base `offset`.
+    /// Rejects rank mismatches, arithmetic overflow, and negative addressable indices.
+    ///
+    /// ```carrot
+    /// use ndarray.{Layout, Shape, Strides}
+    /// let layout = Layout.from_shape_strides(Shape.from_2d(2, 3).unwrap(), Strides.from_2d(1, 2)).unwrap()
+    /// assert_eq(layout.required_len(), 6)
+    /// assert(!layout.is_contiguous())
+    /// ```
+    fn from_shape_strides(shape: Shape, strides: Strides, offset: usize = 0): Result<Layout, NdError> {
+        if shape.ndim() != strides.ndim() {
+            return Result.Err(
+                NdError.InvalidShape(
+                    format("shape rank {} does not match strides rank {}", shape.ndim(), strides.ndim()),
+                ),
+            )
+        }
+        if offset > MAX_ISIZE_AS_USIZE {
+            return Result.Err(NdError.OutOfBounds("base offset exceeds addressable limit".to_string()))
+        }
+        if shape.is_empty() {
+            return Result.Ok(Layout { shape, strides, offset, required: offset })
+        }
+        let mut min_off = offset as isize
+        let mut max_off = offset as isize
+        for i in 0..shape.ndim() {
+            let dim = shape.dims[i]
+            if dim <= 1 {
+                continue
+            }
+            let span = (dim - 1) as isize
+            let delta = match checked_mul_isize(span, strides.steps[i]) {
+                Option.Some(d) => d,
+                Option.None => return Result.Err(
+                    NdError.InvalidShape(format("axis {} extent*stride overflows addressable indexing", i)),
+                ),
+            }
+            if delta >= 0 {
+                max_off = match checked_add_isize(max_off, delta) {
+                    Option.Some(v) => v,
+                    Option.None => return Result.Err(
+                        NdError.InvalidShape("maximum addressable offset overflows isize".to_string()),
+                    ),
+                }
+            } else {
+                min_off = match checked_add_isize(min_off, delta) {
+                    Option.Some(v) => v,
+                    Option.None => return Result.Err(
+                        NdError.OutOfBounds("minimum addressable offset underflows isize".to_string()),
+                    ),
+                }
+            }
+        }
+        if min_off < 0 {
+            return Result.Err(
+                NdError.OutOfBounds(format("strides reach negative backing index {}", min_off)),
+            )
+        }
+        let required = (max_off as usize) + 1
+        Result.Ok(Layout { shape, strides, offset, required })
+    }
+
+    /// Creates a row-major (C-contiguous) layout for `dims`.
+    ///
+    /// ```carrot
+    /// use ndarray.Layout
+    /// let layout = Layout.contiguous(List<usize>.from([2 as usize, 3 as usize, 4 as usize]).as_slice()).unwrap()
+    /// assert_eq(layout.strides().to_list(), List<isize>.from([12 as isize, 4 as isize, 1 as isize]))
+    /// assert(layout.is_contiguous())
+    /// ```
+    fn contiguous(dims: [usize]): Result<Layout, NdError> {
+        let shape = Shape.new(dims)?
+        let strides = c_contiguous_strides(dims)?
+        Layout.from_shape_strides(shape, strides, 0)
+    }
+
+    /// Creates a row-major contiguous 2D layout with `rows` rows and `cols` columns.
+    ///
+    /// ```carrot
+    /// use ndarray.Layout
+    /// let layout = Layout.from_2d(3, 4).unwrap()
+    /// assert_eq(layout.shape().to_list(), List<usize>.from([3 as usize, 4 as usize]))
+    /// assert_eq(layout.strides().to_list(), List<isize>.from([4 as isize, 1 as isize]))
+    /// ```
+    fn from_2d(rows: usize, cols: usize): Result<Layout, NdError> {
+        let dims: [usize; 2] = [rows, cols]
+        Layout.contiguous(dims[0..2])
+    }
+
+    /// Number of axes (rank).
+    ///
+    /// ```carrot
+    /// use ndarray.Layout
+    /// assert_eq(Layout.from_2d(2, 3).unwrap().ndim(), 2)
+    /// ```
+    fn ndim(&self): usize {
+        self.shape.ndim()
+    }
+
+    /// Total number of logical elements.
+    ///
+    /// ```carrot
+    /// use ndarray.Layout
+    /// assert_eq(Layout.from_2d(2, 3).unwrap().len(), 6)
+    /// ```
+    fn len(&self): usize {
+        self.shape.len()
+    }
+
+    /// Whether the layout has zero elements.
+    ///
+    /// ```carrot
+    /// use ndarray.Layout
+    /// assert(Layout.from_2d(0, 3).unwrap().is_empty())
+    /// ```
+    fn is_empty(&self): bool {
+        self.shape.is_empty()
+    }
+
+    /// Axis extents.
+    ///
+    /// ```carrot
+    /// use ndarray.Layout
+    /// let l = Layout.from_2d(2, 3).unwrap()
+    /// assert_eq(l.shape().to_list(), List<usize>.from([2 as usize, 3 as usize]))
+    /// ```
+    fn shape(&self): [usize] {
+        self.shape.dims()
+    }
+
+    /// Signed element strides per axis.
+    ///
+    /// ```carrot
+    /// use ndarray.Layout
+    /// let l = Layout.from_2d(2, 3).unwrap()
+    /// assert_eq(l.strides().to_list(), List<isize>.from([3 as isize, 1 as isize]))
+    /// ```
+    fn strides(&self): [isize] {
+        self.strides.steps()
+    }
+
+    /// Base element offset in the backing buffer.
+    ///
+    /// ```carrot
+    /// use ndarray.Layout
+    /// assert_eq(Layout.from_2d(2, 3).unwrap().offset(), 0)
+    /// ```
+    fn offset(&self): usize {
+        self.offset
+    }
+
+    /// Minimum backing buffer length (in elements) required to address every element safely.
+    ///
+    /// ```carrot
+    /// use ndarray.Layout
+    /// assert_eq(Layout.from_2d(2, 3).unwrap().required_len(), 6)
+    /// ```
+    fn required_len(&self): usize {
+        self.required
+    }
+
+    /// Whether elements are laid out in standard C (row-major) contiguous order with no gaps.
+    ///
+    /// ```carrot
+    /// use ndarray.Layout
+    /// let l = Layout.from_2d(2, 3).unwrap()
+    /// assert(l.is_contiguous())
+    /// assert(!l.transpose().is_contiguous())
+    /// ```
+    fn is_contiguous(&self): bool {
+        if self.is_empty() {
+            return true
+        }
+        let mut expected: isize = 1
+        let mut i = self.ndim()
+        while i > 0 {
+            i = i - 1
+            let dim = self.shape.dims[i]
+            if dim > 1 {
+                if self.strides.steps[i] != expected {
+                    return false
+                }
+                expected = expected * (dim as isize)
+            }
+        }
+        true
+    }
+
+    /// Validates that no two distinct multi-indices map to the same backing element.
+    /// Rejects zero strides on axes with extent > 1 and overlapping stride intervals.
+    ///
+    /// ```carrot
+    /// use ndarray.{Layout, Shape, Strides}
+    /// let alias = Layout.from_shape_strides(Shape.from_2d(2, 2).unwrap(), Strides.from_2d(0, 1)).unwrap()
+    /// assert(alias.check_no_aliasing().is_err())
+    /// assert(Layout.from_2d(2, 2).unwrap().transpose().check_no_aliasing().is_ok())
+    /// ```
+    fn check_no_aliasing(&self): Result<(), NdError> {
+        if self.is_empty() {
+            return Result.Ok(())
+        }
+        // Collect active axes (extent > 1) as (abs_stride, dim).
+        let mut active = List<(usize, usize)>.new()
+        for i in 0..self.ndim() {
+            let dim = self.shape.dims[i]
+            if dim <= 1 {
+                continue
+            }
+            let abs_s = match abs_isize_to_usize(self.strides.steps[i]) {
+                Option.Some(s) => s,
+                Option.None => return Result.Err(
+                    NdError.AliasingStrides(format("axis {} stride overflows magnitude check", i)),
+                ),
+            }
+            if abs_s == 0 {
+                return Result.Err(
+                    NdError.AliasingStrides(
+                        format("axis {} has extent {} with zero stride (broadcast aliasing)", i, dim),
+                    ),
+                )
+            }
+            active.push((abs_s, dim))
+        }
+        // Sort active axes by abs_stride ascending (insertion sort; ndim is small).
+        let mut i: usize = 1
+        while i < active.len() {
+            let mut j = i
+            while j > 0 && active[j].0 < active[j - 1].0 {
+                active.swap(j, j - 1)
+                j = j - 1
+            }
+            i = i + 1
+        }
+        // Every axis's stride magnitude must exceed the maximum span reachable by all smaller-stride axes.
+        let mut max_span: usize = 0
+        for (abs_s, dim) in active.iter() {
+            if abs_s <= max_span {
+                return Result.Err(
+                    NdError.AliasingStrides(
+                        format("stride {} overlaps lower-axis span {} (mutable aliasing)", abs_s, max_span),
+                    ),
+                )
+            }
+            let axis_span = match checked_mul_usize(dim - 1, abs_s) {
+                Option.Some(v) => v,
+                Option.None => return Result.Err(
+                    NdError.AliasingStrides("stride span overflows during aliasing check".to_string()),
+                ),
+            }
+            if max_span > MAX_ISIZE_AS_USIZE - axis_span {
+                return Result.Err(
+                    NdError.AliasingStrides("cumulative stride span overflows during aliasing check".to_string()),
+                )
+            }
+            max_span = max_span + axis_span
+        }
+        Result.Ok(())
+    }
+
+    /// Computes the flat backing offset for `indices`, checking rank and bounds.
+    ///
+    /// ```carrot
+    /// use ndarray.Layout
+    /// let l = Layout.from_2d(2, 3).unwrap()
+    /// assert_eq(l.offset_of(List<usize>.from([1 as usize, 2 as usize]).as_slice()).unwrap(), 5)
+    /// ```
+    fn offset_of(&self, indices: [usize]): Result<usize, NdError> {
+        if indices.len() != self.ndim() {
+            return Result.Err(
+                NdError.ShapeMismatch(format("expected {} indices, got {}", self.ndim(), indices.len())),
+            )
+        }
+        let mut acc = self.offset as isize
+        for i in 0..self.ndim() {
+            let idx = indices[i]
+            if idx >= self.shape.dims[i] {
+                return Result.Err(
+                    NdError.OutOfBounds(
+                        format("index {} out of bounds for axis {} with extent {}", idx, i, self.shape.dims[i]),
+                    ),
+                )
+            }
+            acc = acc + (idx as isize) * self.strides.steps[i]
+        }
+        Result.Ok(acc as usize)
+    }
+
+    /// Fast-path backing offset for 2D layouts.
+    ///
+    /// ```carrot
+    /// use ndarray.Layout
+    /// let l = Layout.from_2d(2, 3).unwrap().transpose()
+    /// assert_eq(l.offset_2d(2, 1).unwrap(), 5)
+    /// ```
+    fn offset_2d(&self, row: usize, col: usize): Result<usize, NdError> {
+        if self.ndim() != 2 {
+            return Result.Err(NdError.ShapeMismatch(format("expected 2D layout, got {}D", self.ndim())))
+        }
+        if row >= self.shape.dims[0] || col >= self.shape.dims[1] {
+            return Result.Err(
+                NdError.OutOfBounds(
+                    format("index ({}, {}) out of bounds for {}x{}", row, col, self.shape.dims[0], self.shape.dims[1]),
+                ),
+            )
+        }
+        let acc =
+            (self.offset as isize) + (row as isize) * self.strides.steps[0] + (col as isize) * self.strides.steps[1]
+        Result.Ok(acc as usize)
+    }
+
+    /// Reverses axis order without copying (matrix transpose for 2D layouts).
+    ///
+    /// ```carrot
+    /// use ndarray.Layout
+    /// let l = Layout.from_2d(2, 3).unwrap().transpose()
+    /// assert_eq(l.shape().to_list(), List<usize>.from([3 as usize, 2 as usize]))
+    /// assert_eq(l.strides().to_list(), List<isize>.from([1 as isize, 3 as isize]))
+    /// ```
+    fn transpose(&self): Layout {
+        let n = self.ndim()
+        let mut dims = List<usize>.with_capacity(n)
+        let mut steps = List<isize>.with_capacity(n)
+        let mut i = n
+        while i > 0 {
+            i = i - 1
+            dims.push(self.shape.dims[i])
+            steps.push(self.strides.steps[i])
+        }
+        Layout {
+            shape: Shape { dims, total: self.shape.total },
+            strides: Strides { steps },
+            offset: self.offset,
+            required: self.required,
+        }
+    }
+
+    /// Permutes axes according to `axes`, validating that `axes` is a permutation of `0..ndim`.
+    ///
+    /// ```carrot
+    /// use ndarray.Layout
+    /// let l = Layout.contiguous(List<usize>.from([2 as usize, 3 as usize, 4 as usize]).as_slice()).unwrap().transpose_axes(List<usize>.from([2 as usize, 0 as usize, 1 as usize]).as_slice()).unwrap()
+    /// assert_eq(l.shape().to_list(), List<usize>.from([4 as usize, 2 as usize, 3 as usize]))
+    /// assert_eq(l.strides().to_list(), List<isize>.from([1 as isize, 12 as isize, 4 as isize]))
+    /// ```
+    fn transpose_axes(&self, axes: [usize]): Result<Layout, NdError> {
+        let n = self.ndim()
+        if axes.len() != n {
+            return Result.Err(NdError.ShapeMismatch(format("expected {} axes, got {}", n, axes.len())))
+        }
+        let mut seen = List<bool>.with_capacity(n)
+        for _ in 0..n {
+            seen.push(false)
+        }
+        let mut dims = List<usize>.with_capacity(n)
+        let mut steps = List<isize>.with_capacity(n)
+        for ax in axes {
+            if ax >= n {
+                return Result.Err(NdError.OutOfBounds(format("axis {} out of range for {}D layout", ax, n)))
+            }
+            if seen[ax] {
+                return Result.Err(NdError.InvalidShape(format("duplicate axis {} in transpose_axes", ax)))
+            }
+            seen[ax] = true
+            dims.push(self.shape.dims[ax])
+            steps.push(self.strides.steps[ax])
+        }
+        Result.Ok(
+            Layout {
+                shape: Shape { dims, total: self.shape.total },
+                strides: Strides { steps },
+                offset: self.offset,
+                required: self.required,
+            },
+        )
+    }
+
+    /// Slices along `axis` over half-open range `[start, end)` with non-zero `step`.
+    /// Supports negative steps to reverse traversal along an axis.
+    ///
+    /// ```carrot
+    /// use ndarray.Layout
+    /// let l = Layout.from_2d(4, 3).unwrap().slice_axis(0, 1, 4, 2).unwrap()
+    /// assert_eq(l.shape().to_list(), List<usize>.from([2 as usize, 3 as usize]))
+    /// assert_eq(l.strides().to_list(), List<isize>.from([6 as isize, 1 as isize]))
+    /// ```
+    fn slice_axis(&self, axis: usize, start: usize, end: usize, step: isize = 1): Result<Layout, NdError> {
+        if axis >= self.ndim() {
+            return Result.Err(NdError.OutOfBounds(format("axis {} out of range for {}D layout", axis, self.ndim())))
+        }
+        if step == 0 {
+            return Result.Err(NdError.InvalidShape("slice step cannot be zero".to_string()))
+        }
+        let dim = self.shape.dims[axis]
+        if start > end || end > dim {
+            return Result.Err(
+                NdError.OutOfBounds(format("slice {}..{} out of bounds for axis {} extent {}", start, end, axis, dim)),
+            )
+        }
+        let abs_step = match abs_isize_to_usize(step) {
+            Option.Some(s) => s,
+            Option.None => return Result.Err(NdError.InvalidShape("slice step magnitude overflows".to_string())),
+        }
+        let range_len = end - start
+        let new_len: usize = if range_len == 0 { 0 } else { (range_len - 1) / abs_step + 1 }
+        let mut new_dims = self.shape.dims.clone()
+        new_dims[axis] = new_len
+        let mut new_steps = self.strides.steps.clone()
+        let new_stride = match checked_mul_isize(self.strides.steps[axis], step) {
+            Option.Some(s) => s,
+            Option.None => return Result.Err(NdError.InvalidShape("sliced stride overflows isize".to_string())),
+        }
+        new_steps[axis] = new_stride
+        let mut new_offset = self.offset
+        if new_len > 0 {
+            let anchor_idx: isize = if step > 0 { start as isize } else { (end - 1) as isize }
+            let delta = match checked_mul_isize(anchor_idx, self.strides.steps[axis]) {
+                Option.Some(d) => d,
+                Option.None => return Result.Err(NdError.InvalidShape("slice offset overflows isize".to_string())),
+            }
+            let shifted = match checked_add_isize(self.offset as isize, delta) {
+                Option.Some(v) => v,
+                Option.None => return Result.Err(NdError.OutOfBounds("slice offset overflows isize".to_string())),
+            }
+            if shifted < 0 {
+                return Result.Err(NdError.OutOfBounds("slice produced a negative base offset".to_string()))
+            }
+            new_offset = shifted as usize
+        }
+        let next_shape = Shape.new(new_dims.as_slice())?
+        Layout.from_shape_strides(next_shape, Strides { steps: new_steps }, new_offset)
+    }
+
+    /// Checked zero-copy reshape to `new_dims`. Succeeds on contiguous or stride-compatible layouts;
+    /// returns `NdError.ShapeMismatch` when element counts differ or `NdError.NonContiguous` when copying would be needed.
+    ///
+    /// ```carrot
+    /// use ndarray.Layout
+    /// let l = Layout.from_2d(2, 3).unwrap()
+    /// assert_eq(l.reshape(List<usize>.from([3 as usize, 2 as usize]).as_slice()).unwrap().strides().to_list(), List<isize>.from([2 as isize, 1 as isize]))
+    /// assert(l.transpose().reshape(List<usize>.from([6 as usize]).as_slice()).is_err())
+    /// ```
+    fn reshape(&self, new_dims: [usize]): Result<Layout, NdError> {
+        let new_shape = Shape.new(new_dims)?
+        if new_shape.len() != self.len() {
+            return Result.Err(
+                NdError.ShapeMismatch(
+                    format("cannot reshape {} elements into shape of {} elements", self.len(), new_shape.len()),
+                ),
+            )
+        }
+        if self.is_empty() {
+            let strides = c_contiguous_strides(new_dims)?
+            return Layout.from_shape_strides(new_shape, strides, self.offset)
+        }
+        if self.is_contiguous() {
+            let strides = c_contiguous_strides(new_dims)?
+            return Layout.from_shape_strides(new_shape, strides, self.offset)
+        }
+
+        // Collapse non-singleton source axes into maximal locally contiguous chunks: (chunk_len, inner_stride).
+        let mut chunks = List<(usize, isize)>.new()
+        for i in 0..self.ndim() {
+            let d = self.shape.dims[i]
+            let s = self.strides.steps[i]
+            if d == 1 {
+                continue
+            }
+            if chunks.is_empty() {
+                chunks.push((d, s))
+            } else {
+                let last = chunks.len() - 1
+                let (prev_len, prev_stride) = chunks[last]
+                match checked_mul_isize(d as isize, s) {
+                    Option.Some(expected_prev) => if prev_stride == expected_prev {
+                        chunks[last] = (prev_len * d, s)
+                    } else {
+                        chunks.push((d, s))
+                    }
+                    Option.None => chunks.push((d, s)),
+                }
+            }
+        }
+
+        // Match new dimensions sequentially against those chunks.
+        let mut new_steps = List<isize>.with_capacity(new_dims.len())
+        for _ in 0..new_dims.len() {
+            new_steps.push(0)
+        }
+        let mut chunk_idx: usize = 0
+        let mut rem_in_chunk: usize = if chunks.is_empty() { 1 } else { chunks[0].0 }
+        let mut cur_inner_stride: isize = if chunks.is_empty() { 1 } else { chunks[0].1 }
+        for i in 0..new_dims.len() {
+            let d = new_dims[i]
+            if d == 1 {
+                new_steps[i] = (rem_in_chunk as isize) * cur_inner_stride
+                continue
+            }
+            if chunk_idx >= chunks.len() || rem_in_chunk % d != 0 {
+                return Result.Err(
+                    NdError.NonContiguous("reshape crosses a non-contiguous stride boundary".to_string()),
+                )
+            }
+            rem_in_chunk = rem_in_chunk / d
+            let next_stride = match checked_mul_isize(rem_in_chunk as isize, cur_inner_stride) {
+                Option.Some(v) => v,
+                Option.None => return Result.Err(NdError.InvalidShape("reshaped stride overflows isize".to_string())),
+            }
+            new_steps[i] = next_stride
+            if rem_in_chunk == 1 {
+                chunk_idx = chunk_idx + 1
+                if chunk_idx < chunks.len() {
+                    rem_in_chunk = chunks[chunk_idx].0
+                    cur_inner_stride = chunks[chunk_idx].1
+                }
+            }
+        }
+        Layout.from_shape_strides(new_shape, Strides { steps: new_steps }, self.offset)
+    }
+}
+
+/// A checked, read-only N-dimensional strided view over caller-owned slice storage.
+///
+/// ```carrot
+/// use ndarray.ArrayView
+/// let backing = [10, 20, 30, 40, 50, 60]
+/// let view = ArrayView<i32>.view_2d(backing[0..6], 2, 3).unwrap()
+/// assert_eq(view.get2(1, 2), Option.Some(60))
+/// assert_eq(view.transpose().get2(2, 1), Option.Some(60))
+/// ```
+type ArrayView<T> = ReadArrayView<[T]>
+
+/// Storage-generic backing of `ArrayView<T>`; specializing on `[T]` ties the view's borrow to the slice.
+///
+/// ```carrot
+/// use ndarray.ArrayView
+/// let cells = [1, 2, 3, 4]
+/// let view = ArrayView<i32>.view_2d(cells[0..4], 2, 2).unwrap()
+/// assert_eq(view.len(), 4)
+/// ```
+struct ReadArrayView<S> {
+    priv layout: Layout,
+    priv storage: S,
+}
+
+ReadArrayView<[T]> {
+    /// Borrows a read-only view over `storage` with validated `layout`.
+    ///
+    /// ```carrot
+    /// use ndarray.{ArrayView, Layout}
+    /// let cells = [1, 2, 3, 4]
+    /// let view = ArrayView<i32>.from_slice(Layout.from_2d(2, 2).unwrap(), cells[0..4]).unwrap()
+    /// assert_eq(view.get(List<usize>.from([1 as usize, 0 as usize]).as_slice()), Option.Some(3))
+    /// ```
+    fn from_slice(layout: Layout, storage: [T]): Result<ArrayView<T>, NdError> {
+        if layout.required_len() > storage.len() {
+            return Result.Err(
+                NdError.OutOfBounds(
+                    format(
+                        "layout requires {} elements, but backing slice has {}",
+                        layout.required_len(),
+                        storage.len(),
+                    ),
+                ),
+            )
+        }
+        Result.Ok(ReadArrayView { layout, storage })
+    }
+
+    /// Borrows a contiguous 2D view of `rows` by `cols` over `storage`.
+    ///
+    /// ```carrot
+    /// use ndarray.ArrayView
+    /// let cells = [1, 2, 3, 4, 5, 6]
+    /// let view = ArrayView<i32>.view_2d(cells[0..6], 2, 3).unwrap()
+    /// assert_eq(view.get2(0, 2), Option.Some(3))
+    /// ```
+    fn view_2d(storage: [T], rows: usize, cols: usize): Result<ArrayView<T>, NdError> {
+        let layout = Layout.from_2d(rows, cols)?
+        ArrayView<T>.from_slice(layout, storage)
+    }
+
+    /// Returns the view's validated `Layout`.
+    ///
+    /// ```carrot
+    /// use ndarray.ArrayView
+    /// let cells = [1, 2, 3, 4]
+    /// let view = ArrayView<i32>.view_2d(cells[0..4], 2, 2).unwrap()
+    /// assert_eq(view.layout().len(), 4)
+    /// ```
+    fn layout(&self): &Layout {
+        &self.layout
+    }
+
+    /// Number of axes (rank).
+    ///
+    /// ```carrot
+    /// use ndarray.ArrayView
+    /// let cells = [1, 2, 3, 4]
+    /// let view = ArrayView<i32>.view_2d(cells[0..4], 2, 2).unwrap()
+    /// assert_eq(view.ndim(), 2)
+    /// ```
+    fn ndim(&self): usize {
+        self.layout.ndim()
+    }
+
+    /// Total number of logical elements.
+    ///
+    /// ```carrot
+    /// use ndarray.ArrayView
+    /// let cells = [1, 2, 3, 4]
+    /// let view = ArrayView<i32>.view_2d(cells[0..4], 2, 2).unwrap()
+    /// assert_eq(view.len(), 4)
+    /// ```
+    fn len(&self): usize {
+        self.layout.len()
+    }
+
+    /// Whether the view has zero elements.
+    ///
+    /// ```carrot
+    /// use ndarray.ArrayView
+    /// let cells: [i32; 0] = []
+    /// let view = ArrayView<i32>.view_2d(cells[0..0], 0, 2).unwrap()
+    /// assert(view.is_empty())
+    /// ```
+    fn is_empty(&self): bool {
+        self.layout.is_empty()
+    }
+
+    /// Axis extents.
+    ///
+    /// ```carrot
+    /// use ndarray.ArrayView
+    /// let cells = [1, 2, 3, 4, 5, 6]
+    /// let view = ArrayView<i32>.view_2d(cells[0..6], 2, 3).unwrap()
+    /// assert_eq(view.shape().to_list(), List<usize>.from([2 as usize, 3 as usize]))
+    /// ```
+    fn shape(&self): [usize] {
+        self.layout.shape()
+    }
+
+    /// Signed element strides per axis.
+    ///
+    /// ```carrot
+    /// use ndarray.ArrayView
+    /// let cells = [1, 2, 3, 4, 5, 6]
+    /// let view = ArrayView<i32>.view_2d(cells[0..6], 2, 3).unwrap()
+    /// assert_eq(view.strides().to_list(), List<isize>.from([3 as isize, 1 as isize]))
+    /// ```
+    fn strides(&self): [isize] {
+        self.layout.strides()
+    }
+
+    /// Whether the view is C-contiguous.
+    ///
+    /// ```carrot
+    /// use ndarray.ArrayView
+    /// let cells = [1, 2, 3, 4, 5, 6]
+    /// let view = ArrayView<i32>.view_2d(cells[0..6], 2, 3).unwrap()
+    /// assert(view.is_contiguous())
+    /// assert(!view.transpose().is_contiguous())
+    /// ```
+    fn is_contiguous(&self): bool {
+        self.layout.is_contiguous()
+    }
+
+    /// Returns a zero-copy transposed view with reversed axes.
+    ///
+    /// ```carrot
+    /// use ndarray.ArrayView
+    /// let cells = [1, 2, 3, 4, 5, 6]
+    /// let view = ArrayView<i32>.view_2d(cells[0..6], 2, 3).unwrap()
+    /// let t = view.transpose()
+    /// assert_eq(t.get2(1, 0), Option.Some(2))
+    /// assert_eq(t.get2(1, 1), Option.Some(5))
+    /// ```
+    fn transpose(&self): ArrayView<T> {
+        ReadArrayView { layout: self.layout.transpose(), storage: self.storage }
+    }
+
+    /// Returns a zero-copy view with axes permuted by `axes`.
+    ///
+    /// ```carrot
+    /// use ndarray.{ArrayView, Layout}
+    /// let cells = [0, 1, 2, 3, 4, 5, 6, 7]
+    /// let view = ArrayView<i32>.from_slice(Layout.contiguous(List<usize>.from([2 as usize, 2 as usize, 2 as usize]).as_slice()).unwrap(), cells[0..8]).unwrap()
+    /// let p = view.transpose_axes(List<usize>.from([2 as usize, 0 as usize, 1 as usize]).as_slice()).unwrap()
+    /// assert_eq(p.get(List<usize>.from([1 as usize, 0 as usize, 1 as usize]).as_slice()), Option.Some(3))
+    /// ```
+    fn transpose_axes(&self, axes: [usize]): Result<ArrayView<T>, NdError> {
+        let next = self.layout.transpose_axes(axes)?
+        Result.Ok(ReadArrayView { layout: next, storage: self.storage })
+    }
+
+    /// Returns a zero-copy subview sliced along `axis` over `[start, end)` with `step`.
+    ///
+    /// ```carrot
+    /// use ndarray.ArrayView
+    /// let cells = [1, 2, 3, 4, 5, 6]
+    /// let view = ArrayView<i32>.view_2d(cells[0..6], 2, 3).unwrap()
+    /// let sub = view.slice_axis(1, 1, 3).unwrap()
+    /// assert_eq(sub.shape().to_list(), List<usize>.from([2 as usize, 2 as usize]))
+    /// assert_eq(sub.get2(1, 0), Option.Some(5))
+    /// ```
+    fn slice_axis(&self, axis: usize, start: usize, end: usize, step: isize = 1): Result<ArrayView<T>, NdError> {
+        let next = self.layout.slice_axis(axis, start, end, step)?
+        Result.Ok(ReadArrayView { layout: next, storage: self.storage })
+    }
+
+    /// Checked zero-copy reshape. Returns `NdError.NonContiguous` when copying would be required.
+    ///
+    /// ```carrot
+    /// use ndarray.ArrayView
+    /// let cells = [1, 2, 3, 4, 5, 6]
+    /// let view = ArrayView<i32>.view_2d(cells[0..6], 2, 3).unwrap()
+    /// let reshaped = view.reshape(List<usize>.from([3 as usize, 2 as usize]).as_slice()).unwrap()
+    /// assert_eq(reshaped.get2(1, 0), Option.Some(3))
+    /// assert(view.transpose().reshape(List<usize>.from([6 as usize]).as_slice()).is_err())
+    /// ```
+    fn reshape(&self, dims: [usize]): Result<ArrayView<T>, NdError> {
+        let next = self.layout.reshape(dims)?
+        Result.Ok(ReadArrayView { layout: next, storage: self.storage })
+    }
+}
+
+ReadArrayView<[T]> where T: Copy {
+    /// Reads the element at multi-index `indices`, returning `Option.None` if rank or bounds fail.
+    ///
+    /// ```carrot
+    /// use ndarray.ArrayView
+    /// let cells = [10, 20, 30, 40]
+    /// let view = ArrayView<i32>.view_2d(cells[0..4], 2, 2).unwrap()
+    /// assert_eq(view.get(List<usize>.from([1 as usize, 0 as usize]).as_slice()), Option.Some(30))
+    /// assert_eq(view.get(List<usize>.from([2 as usize, 0 as usize]).as_slice()), Option.None)
+    /// ```
+    fn get(&self, indices: [usize]): Option<T> {
+        match self.layout.offset_of(indices) {
+            Result.Ok(at) => Option.Some(self.storage[at]),
+            Result.Err(_) => Option.None,
+        }
+    }
+
+    /// Fast-path 2D element read, returning `Option.None` if not 2D or out of bounds.
+    ///
+    /// ```carrot
+    /// use ndarray.ArrayView
+    /// let cells = [10, 20, 30, 40]
+    /// let view = ArrayView<i32>.view_2d(cells[0..4], 2, 2).unwrap()
+    /// assert_eq(view.get2(0, 1), Option.Some(20))
+    /// assert_eq(view.get2(0, 2), Option.None)
+    /// ```
+    fn get2(&self, row: usize, col: usize): Option<T> {
+        match self.layout.offset_2d(row, col) {
+            Result.Ok(at) => Option.Some(self.storage[at]),
+            Result.Err(_) => Option.None,
+        }
+    }
+
+    /// Copies the logical elements in row-major order into an owned contiguous `Array<T>`.
+    ///
+    /// ```carrot
+    /// use ndarray.ArrayView
+    /// let cells = [1, 2, 3, 4, 5, 6]
+    /// let view = ArrayView<i32>.view_2d(cells[0..6], 2, 3).unwrap().transpose()
+    /// let owned = view.to_owned()
+    /// assert(owned.is_contiguous())
+    /// assert_eq(owned.as_slice().to_list(), List.from([1, 4, 2, 5, 3, 6]))
+    /// ```
+    fn to_owned(&self): Array<T> {
+        let mut out = List<T>.with_capacity(self.len())
+        if !self.is_empty() {
+            let n = self.ndim()
+            let mut idx = List<usize>.with_capacity(n)
+            for _ in 0..n {
+                idx.push(0)
+            }
+            let total = self.len()
+            let mut count: usize = 0
+            while count < total {
+                let at = self.layout.offset_of(idx.as_slice()).unwrap()
+                out.push(self.storage[at])
+                count = count + 1
+                if count < total {
+                    let mut axis = n
+                    while axis > 0 {
+                        axis = axis - 1
+                        idx[axis] = idx[axis] + 1
+                        if idx[axis] < self.layout.shape.dims[axis] {
+                            break
+                        }
+                        idx[axis] = 0
+                    }
+                }
+            }
+        }
+        Array<T>.from_list(self.shape(), out).unwrap()
+    }
+}
+
+/// A checked, exclusively borrowed mutable N-dimensional strided view over caller-owned storage.
+/// Rejects aliasing or zero strides so distinct multi-indices never alias the same backing element.
+///
+/// ```carrot
+/// use ndarray.ArrayViewMut
+/// let mut cells = List.from([1, 2, 3, 4, 5, 6])
+/// let mut view = ArrayViewMut<i32>.view_2d_mut(&mut cells, 2, 3).unwrap()
+/// assert(view.set2(1, 2, 99))
+/// assert_eq(cells[5], 99)
+/// ```
+type ArrayViewMut<T> = WriteArrayView<T, Option<&mut T>>
+
+/// Storage-generic backing of `ArrayViewMut<T>`; the exclusive anchor keeps the owner borrowed while in use.
+///
+/// ```carrot
+/// use ndarray.ArrayViewMut
+/// let mut cells = List.from([1, 2, 3, 4])
+/// let mut view = ArrayViewMut<i32>.view_2d_mut(&mut cells, 2, 2).unwrap()
+/// assert(view.set(List<usize>.from([0 as usize, 1 as usize]).as_slice(), 7))
+/// assert_eq(cells[1], 7)
+/// ```
+struct WriteArrayView<T, S> {
+    priv layout: Layout,
+    priv pointer: CPtr<T>,
+    priv storage_len: usize,
+    priv anchor: S,
+}
+
+ArrayViewMut<T> {
+    /// Exclusively borrows `storage` with validated non-aliasing `layout`.
+    /// Rejects out-of-bounds layouts and aliasing/zero strides.
+    ///
+    /// ```carrot
+    /// use ndarray.{ArrayViewMut, Layout}
+    /// let mut cells = List.from([1, 2, 3, 4])
+    /// let mut view = ArrayViewMut<i32>.from_list(Layout.from_2d(2, 2).unwrap(), &mut cells).unwrap()
+    /// assert(view.set2(1, 0, 8))
+    /// assert_eq(cells[2], 8)
+    /// ```
+    fn from_list<A: Allocator>(layout: Layout, storage: &mut List<T, A>): Result<ArrayViewMut<T>, NdError> {
+        layout.check_no_aliasing()?
+        let storage_len = storage.len()
+        if layout.required_len() > storage_len {
+            return Result.Err(
+                NdError.OutOfBounds(
+                    format("layout requires {} elements, but backing list has {}", layout.required_len(), storage_len),
+                ),
+            )
+        }
+        let pointer = unsafe {
+            if storage_len == 0 {
+                CPtr<T>.null()
+            } else {
+                (&mut storage[0]) as CPtr<T>
+            }
+        }
+        let anchor: Option<&mut T> = if storage_len == 0 { Option.None } else { storage.get_mut(0) }
+        Result.Ok(unsafe { WriteArrayView { layout, pointer, storage_len, anchor } })
+    }
+
+    /// Exclusively borrows a fixed-size array with validated non-aliasing `layout`.
+    ///
+    /// ```carrot
+    /// use ndarray.{ArrayViewMut, Layout}
+    /// let mut cells = [1, 2, 3, 4]
+    /// let mut view = ArrayViewMut<i32>.from_array(Layout.from_2d(2, 2).unwrap(), &mut cells).unwrap()
+    /// assert(view.set2(0, 1, 9))
+    /// assert_eq(cells[1], 9)
+    /// ```
+    fn from_array<const N: usize>(layout: Layout, storage: &mut [T; N]): Result<ArrayViewMut<T>, NdError> {
+        layout.check_no_aliasing()?
+        if layout.required_len() > N {
+            return Result.Err(
+                NdError.OutOfBounds(
+                    format("layout requires {} elements, but backing array has {}", layout.required_len(), N),
+                ),
+            )
+        }
+        let pointer = unsafe {
+            if N == 0 {
+                CPtr<T>.null()
+            } else {
+                (&mut storage[0]) as CPtr<T>
+            }
+        }
+        let anchor: Option<&mut T> = if N == 0 { Option.None } else { Option.Some(&mut storage[0]) }
+        Result.Ok(unsafe { WriteArrayView { layout, pointer, storage_len: N, anchor } })
+    }
+
+    /// Exclusively borrows a contiguous 2D mutable view over `storage`.
+    ///
+    /// ```carrot
+    /// use ndarray.ArrayViewMut
+    /// let mut cells = List.from([1, 2, 3, 4, 5, 6])
+    /// let mut view = ArrayViewMut<i32>.view_2d_mut(&mut cells, 2, 3).unwrap()
+    /// assert(view.set2(1, 1, 50))
+    /// assert_eq(cells[4], 50)
+    /// ```
+    fn view_2d_mut<A: Allocator>(storage: &mut List<T, A>, rows: usize, cols: usize): Result<ArrayViewMut<T>, NdError> {
+        let layout = Layout.from_2d(rows, cols)?
+        ArrayViewMut<T>.from_list(layout, storage)
+    }
+
+    /// Returns the view's validated `Layout`.
+    ///
+    /// ```carrot
+    /// use ndarray.ArrayViewMut
+    /// let mut cells = List.from([1, 2, 3, 4])
+    /// let view = ArrayViewMut<i32>.view_2d_mut(&mut cells, 2, 2).unwrap()
+    /// assert_eq(view.layout().shape().to_list(), List<usize>.from([2 as usize, 2 as usize]))
+    /// ```
+    fn layout(&self): &Layout {
+        &self.layout
+    }
+
+    /// Number of axes (rank).
+    ///
+    /// ```carrot
+    /// use ndarray.ArrayViewMut
+    /// let mut cells = List.from([1, 2, 3, 4])
+    /// let view = ArrayViewMut<i32>.view_2d_mut(&mut cells, 2, 2).unwrap()
+    /// assert_eq(view.ndim(), 2)
+    /// ```
+    fn ndim(&self): usize {
+        self.layout.ndim()
+    }
+
+    /// Total number of logical elements.
+    ///
+    /// ```carrot
+    /// use ndarray.ArrayViewMut
+    /// let mut cells = List.from([1, 2, 3, 4])
+    /// let view = ArrayViewMut<i32>.view_2d_mut(&mut cells, 2, 2).unwrap()
+    /// assert_eq(view.len(), 4)
+    /// ```
+    fn len(&self): usize {
+        self.layout.len()
+    }
+
+    /// Whether the view has zero elements.
+    ///
+    /// ```carrot
+    /// use ndarray.ArrayViewMut
+    /// let mut cells = List<i32>.new()
+    /// let view = ArrayViewMut<i32>.view_2d_mut(&mut cells, 0, 2).unwrap()
+    /// assert(view.is_empty())
+    /// ```
+    fn is_empty(&self): bool {
+        self.layout.is_empty()
+    }
+
+    /// Axis extents.
+    ///
+    /// ```carrot
+    /// use ndarray.ArrayViewMut
+    /// let mut cells = List.from([1, 2, 3, 4, 5, 6])
+    /// let view = ArrayViewMut<i32>.view_2d_mut(&mut cells, 2, 3).unwrap()
+    /// assert_eq(view.shape().to_list(), List<usize>.from([2 as usize, 3 as usize]))
+    /// ```
+    fn shape(&self): [usize] {
+        self.layout.shape()
+    }
+
+    /// Signed element strides per axis.
+    ///
+    /// ```carrot
+    /// use ndarray.ArrayViewMut
+    /// let mut cells = List.from([1, 2, 3, 4, 5, 6])
+    /// let view = ArrayViewMut<i32>.view_2d_mut(&mut cells, 2, 3).unwrap()
+    /// assert_eq(view.strides().to_list(), List<isize>.from([3 as isize, 1 as isize]))
+    /// ```
+    fn strides(&self): [isize] {
+        self.layout.strides()
+    }
+
+    /// Whether the view is C-contiguous.
+    ///
+    /// ```carrot
+    /// use ndarray.ArrayViewMut
+    /// let mut cells = List.from([1, 2, 3, 4, 5, 6])
+    /// let mut view = ArrayViewMut<i32>.view_2d_mut(&mut cells, 2, 3).unwrap()
+    /// assert(view.is_contiguous())
+    /// assert(!view.transpose().is_contiguous())
+    /// ```
+    fn is_contiguous(&self): bool {
+        self.layout.is_contiguous()
+    }
+
+    /// Reborrows this mutable view as an immutable `ArrayView<T>`.
+    ///
+    /// ```carrot
+    /// use ndarray.ArrayViewMut
+    /// let mut cells = List.from([1, 2, 3, 4])
+    /// let view = ArrayViewMut<i32>.view_2d_mut(&mut cells, 2, 2).unwrap()
+    /// assert_eq(view.as_view().get2(1, 1), Option.Some(4))
+    /// ```
+    fn as_view(&self): ArrayView<T> {
+        ReadArrayView { layout: self.layout.clone(), storage: unsafe { __slice_raw(self.pointer, self.storage_len) } }
+    }
+
+    /// Exclusively reborrows a zero-copy transposed mutable view.
+    ///
+    /// ```carrot
+    /// use ndarray.ArrayViewMut
+    /// let mut cells = List.from([1, 2, 3, 4, 5, 6])
+    /// let mut view = ArrayViewMut<i32>.view_2d_mut(&mut cells, 2, 3).unwrap()
+    /// let mut t = view.transpose()
+    /// assert(t.set2(2, 0, 77))
+    /// assert_eq(cells[2], 77)
+    /// ```
+    fn transpose(&mut self): ArrayViewMut<T> {
+        let next = self.layout.transpose()
+        let pointer = unsafe { self.pointer }
+        let storage_len = self.storage_len
+        let anchor: Option<&mut T> = if storage_len == 0 {
+            Option.None
+        } else {
+            Option.Some(unsafe { &mut *self.pointer })
+        }
+        unsafe { WriteArrayView { layout: next, pointer, storage_len, anchor } }
+    }
+
+    /// Exclusively reborrows a zero-copy axis-permuted mutable view.
+    ///
+    /// ```carrot
+    /// use ndarray.{ArrayViewMut, Layout}
+    /// let mut cells = List.from([0, 1, 2, 3, 4, 5, 6, 7])
+    /// let mut view = ArrayViewMut<i32>.from_list(Layout.contiguous(List<usize>.from([2 as usize, 2 as usize, 2 as usize]).as_slice()).unwrap(), &mut cells).unwrap()
+    /// let mut p = view.transpose_axes(List<usize>.from([2 as usize, 0 as usize, 1 as usize]).as_slice()).unwrap()
+    /// assert(p.set(List<usize>.from([1 as usize, 0 as usize, 1 as usize]).as_slice(), 42))
+    /// assert_eq(cells[3], 42)
+    /// ```
+    fn transpose_axes(&mut self, axes: [usize]): Result<ArrayViewMut<T>, NdError> {
+        let next = self.layout.transpose_axes(axes)?
+        let pointer = unsafe { self.pointer }
+        let storage_len = self.storage_len
+        let anchor: Option<&mut T> = if storage_len == 0 {
+            Option.None
+        } else {
+            Option.Some(unsafe { &mut *self.pointer })
+        }
+        Result.Ok(unsafe { WriteArrayView { layout: next, pointer, storage_len, anchor } })
+    }
+
+    /// Exclusively reborrows a zero-copy subview sliced along `axis`.
+    ///
+    /// ```carrot
+    /// use ndarray.ArrayViewMut
+    /// let mut cells = List.from([1, 2, 3, 4, 5, 6])
+    /// let mut view = ArrayViewMut<i32>.view_2d_mut(&mut cells, 2, 3).unwrap()
+    /// let mut sub = view.slice_axis(1, 1, 3).unwrap()
+    /// assert(sub.set2(0, 1, 88))
+    /// assert_eq(cells[2], 88)
+    /// ```
+    fn slice_axis(&mut self, axis: usize, start: usize, end: usize, step: isize = 1): Result<ArrayViewMut<T>, NdError> {
+        let next = self.layout.slice_axis(axis, start, end, step)?
+        next.check_no_aliasing()?
+        let pointer = unsafe { self.pointer }
+        let storage_len = self.storage_len
+        let anchor: Option<&mut T> = if storage_len == 0 {
+            Option.None
+        } else {
+            Option.Some(unsafe { &mut *self.pointer })
+        }
+        Result.Ok(unsafe { WriteArrayView { layout: next, pointer, storage_len, anchor } })
+    }
+
+    /// Exclusively reborrows a checked zero-copy reshaped mutable view.
+    ///
+    /// ```carrot
+    /// use ndarray.ArrayViewMut
+    /// let mut cells = List.from([1, 2, 3, 4, 5, 6])
+    /// let mut view = ArrayViewMut<i32>.view_2d_mut(&mut cells, 2, 3).unwrap()
+    /// let mut r = view.reshape(List<usize>.from([3 as usize, 2 as usize]).as_slice()).unwrap()
+    /// assert(r.set2(2, 1, 99))
+    /// assert_eq(cells[5], 99)
+    /// ```
+    fn reshape(&mut self, dims: [usize]): Result<ArrayViewMut<T>, NdError> {
+        let next = self.layout.reshape(dims)?
+        next.check_no_aliasing()?
+        let pointer = unsafe { self.pointer }
+        let storage_len = self.storage_len
+        let anchor: Option<&mut T> = if storage_len == 0 {
+            Option.None
+        } else {
+            Option.Some(unsafe { &mut *self.pointer })
+        }
+        Result.Ok(unsafe { WriteArrayView { layout: next, pointer, storage_len, anchor } })
+    }
+}
+
+ArrayViewMut<T> where T: Copy {
+    /// Reads the element at `indices`, returning `Option.None` if out of bounds.
+    ///
+    /// ```carrot
+    /// use ndarray.ArrayViewMut
+    /// let mut cells = List.from([10, 20, 30, 40])
+    /// let view = ArrayViewMut<i32>.view_2d_mut(&mut cells, 2, 2).unwrap()
+    /// assert_eq(view.get(List<usize>.from([1 as usize, 1 as usize]).as_slice()), Option.Some(40))
+    /// ```
+    fn get(&self, indices: [usize]): Option<T> {
+        match self.layout.offset_of(indices) {
+            Result.Ok(at) => Option.Some(unsafe { *(self.pointer + at) }),
+            Result.Err(_) => Option.None,
+        }
+    }
+
+    /// Reads the element at `(row, col)`, returning `Option.None` if not 2D or out of bounds.
+    ///
+    /// ```carrot
+    /// use ndarray.ArrayViewMut
+    /// let mut cells = List.from([10, 20, 30, 40])
+    /// let view = ArrayViewMut<i32>.view_2d_mut(&mut cells, 2, 2).unwrap()
+    /// assert_eq(view.get2(1, 0), Option.Some(30))
+    /// ```
+    fn get2(&self, row: usize, col: usize): Option<T> {
+        match self.layout.offset_2d(row, col) {
+            Result.Ok(at) => Option.Some(unsafe { *(self.pointer + at) }),
+            Result.Err(_) => Option.None,
+        }
+    }
+
+    /// Writes `value` at `indices`. Returns `false` without mutating when rank or bounds fail.
+    ///
+    /// ```carrot
+    /// use ndarray.ArrayViewMut
+    /// let mut cells = List.from([1, 2, 3, 4])
+    /// let mut view = ArrayViewMut<i32>.view_2d_mut(&mut cells, 2, 2).unwrap()
+    /// assert(view.set(List<usize>.from([1 as usize, 1 as usize]).as_slice(), 40))
+    /// assert(!view.set(List<usize>.from([2 as usize, 0 as usize]).as_slice(), 99))
+    /// assert_eq(cells[3], 40)
+    /// ```
+    fn set(&mut self, indices: [usize], value: T): bool {
+        match self.layout.offset_of(indices) {
+            Result.Ok(at) => {
+                unsafe { *(self.pointer + at) = value }
+                true
+            }
+            Result.Err(_) => false,
+        }
+    }
+
+    /// Fast-path 2D write at `(row, col)`. Returns `false` if not 2D or out of bounds.
+    ///
+    /// ```carrot
+    /// use ndarray.ArrayViewMut
+    /// let mut cells = List.from([1, 2, 3, 4])
+    /// let mut view = ArrayViewMut<i32>.view_2d_mut(&mut cells, 2, 2).unwrap()
+    /// assert(view.set2(0, 1, 25))
+    /// assert_eq(cells[1], 25)
+    /// ```
+    fn set2(&mut self, row: usize, col: usize, value: T): bool {
+        match self.layout.offset_2d(row, col) {
+            Result.Ok(at) => {
+                unsafe { *(self.pointer + at) = value }
+                true
+            }
+            Result.Err(_) => false,
+        }
+    }
+}
+
+/// Owned dense N-dimensional array backed by a contiguous `List<T>`.
+///
+/// ```carrot
+/// use ndarray.Array
+/// let arr = Array<f64>.from_2d(2, 2, List.from([1.0, 2.0, 3.0, 4.0])).unwrap()
+/// assert_eq(arr.get2(1, 0), Option.Some(3.0))
+/// assert_eq(arr.view().transpose().get2(0, 1), Option.Some(3.0))
+/// ```
+struct Array<T> : Clone {
+    priv layout: Layout,
+    priv data: List<T>,
+}
+
+Array<T> {
+    /// Creates an owned array from `dims` and row-major `data`, verifying that `data.len()` matches.
+    ///
+    /// ```carrot
+    /// use ndarray.Array
+    /// let arr = Array<i32>.from_list(List<usize>.from([2 as usize, 3 as usize]).as_slice(), List.from([1, 2, 3, 4, 5, 6])).unwrap()
+    /// assert_eq(arr.shape().to_list(), List<usize>.from([2 as usize, 3 as usize]))
+    /// ```
+    fn from_list(dims: [usize], data: List<T>): Result<Array<T>, NdError> {
+        let layout = Layout.contiguous(dims)?
+        if data.len() != layout.len() {
+            return Result.Err(
+                NdError.ShapeMismatch(
+                    format("backing list length {} does not match shape element count {}", data.len(), layout.len()),
+                ),
+            )
+        }
+        Result.Ok(Array { layout, data })
+    }
+
+    /// Creates an owned 2D array from `rows`, `cols`, and row-major `data`.
+    ///
+    /// ```carrot
+    /// use ndarray.Array
+    /// let arr = Array<i32>.from_2d(2, 2, List.from([1, 2, 3, 4])).unwrap()
+    /// assert_eq(arr.get2(1, 1), Option.Some(4))
+    /// ```
+    fn from_2d(rows: usize, cols: usize, data: List<T>): Result<Array<T>, NdError> {
+        let dims: [usize; 2] = [rows, cols]
+        Array<T>.from_list(dims[0..2], data)
+    }
+
+    /// Borrows this array as a read-only `ArrayView<T>`.
+    ///
+    /// ```carrot
+    /// use ndarray.Array
+    /// let arr = Array<i32>.from_2d(2, 2, List.from([1, 2, 3, 4])).unwrap()
+    /// assert_eq(arr.view().get2(0, 1), Option.Some(2))
+    /// ```
+    fn view(&self): ArrayView<T> {
+        ArrayView<T>.from_slice(self.layout.clone(), self.data.as_slice()).unwrap()
+    }
+
+    /// Exclusively borrows this array as a mutable `ArrayViewMut<T>`.
+    ///
+    /// ```carrot
+    /// use ndarray.Array
+    /// let mut arr = Array<i32>.from_2d(2, 2, List.from([1, 2, 3, 4])).unwrap()
+    /// let mut v = arr.view_mut()
+    /// assert(v.set2(0, 1, 9))
+    /// assert_eq(arr.get2(0, 1), Option.Some(9))
+    /// ```
+    fn view_mut(&mut self): ArrayViewMut<T> {
+        ArrayViewMut<T>.from_list(self.layout.clone(), &mut self.data).unwrap()
+    }
+
+    /// Returns the underlying contiguous slice.
+    ///
+    /// ```carrot
+    /// use ndarray.Array
+    /// let arr = Array<i32>.from_2d(1, 3, List.from([7, 8, 9])).unwrap()
+    /// assert_eq(arr.as_slice().to_list(), List.from([7, 8, 9]))
+    /// ```
+    fn as_slice(&self): [T] {
+        self.data.as_slice()
+    }
+
+    /// Returns the array's `Layout`.
+    ///
+    /// ```carrot
+    /// use ndarray.Array
+    /// let arr = Array<i32>.from_2d(2, 3, List.from([1, 2, 3, 4, 5, 6])).unwrap()
+    /// assert_eq(arr.layout().strides().to_list(), List<isize>.from([3 as isize, 1 as isize]))
+    /// ```
+    fn layout(&self): &Layout {
+        &self.layout
+    }
+
+    /// Number of axes (rank).
+    ///
+    /// ```carrot
+    /// use ndarray.Array
+    /// let arr = Array<i32>.from_2d(2, 3, List.from([1, 2, 3, 4, 5, 6])).unwrap()
+    /// assert_eq(arr.ndim(), 2)
+    /// ```
+    fn ndim(&self): usize {
+        self.layout.ndim()
+    }
+
+    /// Total number of elements.
+    ///
+    /// ```carrot
+    /// use ndarray.Array
+    /// let arr = Array<i32>.from_2d(2, 3, List.from([1, 2, 3, 4, 5, 6])).unwrap()
+    /// assert_eq(arr.len(), 6)
+    /// ```
+    fn len(&self): usize {
+        self.layout.len()
+    }
+
+    /// Whether the array has zero elements.
+    ///
+    /// ```carrot
+    /// use ndarray.Array
+    /// let arr = Array<i32>.from_2d(0, 3, List<i32>.new()).unwrap()
+    /// assert(arr.is_empty())
+    /// ```
+    fn is_empty(&self): bool {
+        self.layout.is_empty()
+    }
+
+    /// Axis extents.
+    ///
+    /// ```carrot
+    /// use ndarray.Array
+    /// let arr = Array<i32>.from_2d(2, 3, List.from([1, 2, 3, 4, 5, 6])).unwrap()
+    /// assert_eq(arr.shape().to_list(), List<usize>.from([2 as usize, 3 as usize]))
+    /// ```
+    fn shape(&self): [usize] {
+        self.layout.shape()
+    }
+
+    /// Signed element strides.
+    ///
+    /// ```carrot
+    /// use ndarray.Array
+    /// let arr = Array<i32>.from_2d(2, 3, List.from([1, 2, 3, 4, 5, 6])).unwrap()
+    /// assert_eq(arr.strides().to_list(), List<isize>.from([3 as isize, 1 as isize]))
+    /// ```
+    fn strides(&self): [isize] {
+        self.layout.strides()
+    }
+
+    /// Whether the array is C-contiguous.
+    ///
+    /// ```carrot
+    /// use ndarray.Array
+    /// let arr = Array<i32>.from_2d(2, 3, List.from([1, 2, 3, 4, 5, 6])).unwrap()
+    /// assert(arr.is_contiguous())
+    /// ```
+    fn is_contiguous(&self): bool {
+        self.layout.is_contiguous()
+    }
+}
+
+Array<T> where T: Clone {
+    /// Allocates an owned contiguous array filled with clones of `value`.
+    ///
+    /// ```carrot
+    /// use ndarray.Array
+    /// let arr = Array<f64>.filled(List<usize>.from([2 as usize, 3 as usize]).as_slice(), 1.5).unwrap()
+    /// assert_eq(arr.get2(1, 2), Option.Some(1.5))
+    /// ```
+    fn filled(dims: [usize], value: T): Result<Array<T>, NdError> {
+        let layout = Layout.contiguous(dims)?
+        let mut data = List<T>.with_capacity(layout.len())
+        for _ in 0..layout.len() {
+            data.push(value.clone())
+        }
+        Result.Ok(Array { layout, data })
+    }
+}
+
+Array<T> where T: Copy {
+    /// Reads the element at `indices`.
+    ///
+    /// ```carrot
+    /// use ndarray.Array
+    /// let arr = Array<i32>.from_list(List<usize>.from([2 as usize, 2 as usize]).as_slice(), List.from([1, 2, 3, 4])).unwrap()
+    /// assert_eq(arr.get(List<usize>.from([1 as usize, 0 as usize]).as_slice()), Option.Some(3))
+    /// ```
+    fn get(&self, indices: [usize]): Option<T> {
+        match self.layout.offset_of(indices) {
+            Result.Ok(at) => Option.Some(self.data[at]),
+            Result.Err(_) => Option.None,
+        }
+    }
+
+    /// Fast-path 2D element read.
+    ///
+    /// ```carrot
+    /// use ndarray.Array
+    /// let arr = Array<i32>.from_2d(2, 2, List.from([1, 2, 3, 4])).unwrap()
+    /// assert_eq(arr.get2(0, 1), Option.Some(2))
+    /// ```
+    fn get2(&self, row: usize, col: usize): Option<T> {
+        match self.layout.offset_2d(row, col) {
+            Result.Ok(at) => Option.Some(self.data[at]),
+            Result.Err(_) => Option.None,
+        }
+    }
+
+    /// Writes `value` at `indices`.
+    ///
+    /// ```carrot
+    /// use ndarray.Array
+    /// let mut arr = Array<i32>.from_list(List<usize>.from([2 as usize, 2 as usize]).as_slice(), List.from([1, 2, 3, 4])).unwrap()
+    /// assert(arr.set(List<usize>.from([0 as usize, 1 as usize]).as_slice(), 99))
+    /// assert_eq(arr.get(List<usize>.from([0 as usize, 1 as usize]).as_slice()), Option.Some(99))
+    /// ```
+    fn set(&mut self, indices: [usize], value: T): bool {
+        match self.layout.offset_of(indices) {
+            Result.Ok(at) => {
+                self.data[at] = value
+                true
+            }
+            Result.Err(_) => false,
+        }
+    }
+
+    /// Fast-path 2D write.
+    ///
+    /// ```carrot
+    /// use ndarray.Array
+    /// let mut arr = Array<i32>.from_2d(2, 2, List.from([1, 2, 3, 4])).unwrap()
+    /// assert(arr.set2(1, 0, 42))
+    /// assert_eq(arr.get2(1, 0), Option.Some(42))
+    /// ```
+    fn set2(&mut self, row: usize, col: usize, value: T): bool {
+        match self.layout.offset_2d(row, col) {
+            Result.Ok(at) => {
+                self.data[at] = value
+                true
+            }
+            Result.Err(_) => false,
+        }
+    }
+}
+
+/// Convenience constructor for a contiguous read-only 2D view over `storage`.
+///
+/// ```carrot
+/// use ndarray.view_2d
+/// let data = [1, 2, 3, 4]
+/// let v = view_2d(data[0..4], 2, 2).unwrap()
+/// assert_eq(v.get2(1, 0), Option.Some(3))
+/// ```
+fn view_2d<T>(storage: [T], rows: usize, cols: usize): Result<ArrayView<T>, NdError> {
+    ArrayView<T>.view_2d(storage, rows, cols)
+}
+
+/// Convenience constructor for a contiguous mutable 2D view over `storage`.
+///
+/// ```carrot
+/// use ndarray.view_2d_mut
+/// let mut data = List.from([1, 2, 3, 4])
+/// let mut v = view_2d_mut(&mut data, 2, 2).unwrap()
+/// assert(v.set2(1, 1, 9))
+/// assert_eq(data[3], 9)
+/// ```
+fn view_2d_mut<T, A: Allocator>(storage: &mut List<T, A>, rows: usize, cols: usize): Result<ArrayViewMut<T>, NdError> {
+    ArrayViewMut<T>.view_2d_mut(storage, rows, cols)
+}
+
+/// Sums all elements of a 2D `f64` view using a fast contiguous scan when possible and a strided loop otherwise.
+///
+/// ```carrot
+/// use ndarray.{sum_2d_f64, view_2d}
+/// let data = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+/// let v = view_2d(data[0..6], 2, 3).unwrap()
+/// assert_eq(sum_2d_f64(&v).unwrap(), 21.0)
+/// assert_eq(sum_2d_f64(&v.transpose()).unwrap(), 21.0)
+/// ```
+fn sum_2d_f64(view: &ArrayView<f64>): Result<f64, NdError> {
+    if view.ndim() != 2 {
+        return Result.Err(NdError.ShapeMismatch(format("sum_2d_f64 expects a 2D view, got {}D", view.ndim())))
+    }
+    let rows = view.layout.shape.dims[0]
+    let cols = view.layout.shape.dims[1]
+    if rows == 0 || cols == 0 {
+        return Result.Ok(0.0)
+    }
+    let mut total = 0.0
+    if view.is_contiguous() {
+        let start = view.layout.offset
+        let end = start + rows * cols
+        let mut i = start
+        while i < end {
+            total = total + view.storage[i]
+            i = i + 1
+        }
+        return Result.Ok(total)
+    }
+    let rs = view.layout.strides.steps[0]
+    let cs = view.layout.strides.steps[1]
+    let base = view.layout.offset as isize
+    let mut r: usize = 0
+    while r < rows {
+        let row_off = base + (r as isize) * rs
+        let mut c: usize = 0
+        while c < cols {
+            total = total + view.storage[(row_off + (c as isize) * cs) as usize]
+            c = c + 1
+        }
+        r = r + 1
+    }
+    Result.Ok(total)
+}
+
+/// Computes the elementwise dot product of two same-shaped 2D `f64` views.
+///
+/// ```carrot
+/// use ndarray.{dot_2d_f64, view_2d}
+/// let a_buf = [1.0, 2.0, 3.0, 4.0]
+/// let b_buf = [5.0, 6.0, 7.0, 8.0]
+/// let a = view_2d(a_buf[0..4], 2, 2).unwrap()
+/// let b = view_2d(b_buf[0..4], 2, 2).unwrap()
+/// assert_eq(dot_2d_f64(&a, &b).unwrap(), 70.0)
+/// ```
+fn dot_2d_f64(a: &ArrayView<f64>, b: &ArrayView<f64>): Result<f64, NdError> {
+    if a.ndim() != 2 || b.ndim() != 2 {
+        return Result.Err(NdError.ShapeMismatch("dot_2d_f64 requires 2D views".to_string()))
+    }
+    let rows = a.layout.shape.dims[0]
+    let cols = a.layout.shape.dims[1]
+    if rows != b.layout.shape.dims[0] || cols != b.layout.shape.dims[1] {
+        return Result.Err(
+            NdError.ShapeMismatch(
+                format(
+                    "shape mismatch: {}x{} vs {}x{}",
+                    rows,
+                    cols,
+                    b.layout.shape.dims[0],
+                    b.layout.shape.dims[1],
+                ),
+            ),
+        )
+    }
+    let mut total = 0.0
+    if a.is_contiguous() && b.is_contiguous() {
+        let count = rows * cols
+        let a_off = a.layout.offset
+        let b_off = b.layout.offset
+        let mut i: usize = 0
+        while i < count {
+            total = total + a.storage[a_off + i] * b.storage[b_off + i]
+            i = i + 1
+        }
+        return Result.Ok(total)
+    }
+    let a_rs = a.layout.strides.steps[0]
+    let a_cs = a.layout.strides.steps[1]
+    let a_base = a.layout.offset as isize
+    let b_rs = b.layout.strides.steps[0]
+    let b_cs = b.layout.strides.steps[1]
+    let b_base = b.layout.offset as isize
+    let mut r: usize = 0
+    while r < rows {
+        let ar = a_base + (r as isize) * a_rs
+        let br = b_base + (r as isize) * b_rs
+        let mut c: usize = 0
+        while c < cols {
+            let av = a.storage[(ar + (c as isize) * a_cs) as usize]
+            let bv = b.storage[(br + (c as isize) * b_cs) as usize]
+            total = total + av * bv
+            c = c + 1
+        }
+        r = r + 1
+    }
+    Result.Ok(total)
+}
+
+test "contiguous and transposed 2D views share storage and preserve values" {
+    let data = List.from([1, 2, 3, 4, 5, 6])
+    let v = view_2d(data.as_slice(), 2, 3)?
+    assert(v.is_contiguous())?
+    assert_eq(v.ndim(), 2)?
+    assert_eq(v.len(), 6)?
+    assert_eq(v.shape().to_list(), List<usize>.from([2, 3]))?
+    assert_eq(v.strides().to_list(), List<isize>.from([3, 1]))?
+    assert_eq(v.get2(0, 0), Option.Some(1))?
+    assert_eq(v.get2(1, 2), Option.Some(6))?
+    assert_eq(v.get2(2, 0), Option.None)?
+
+    let t = v.transpose()
+    assert(!t.is_contiguous())?
+    assert_eq(t.shape().to_list(), List<usize>.from([3, 2]))?
+    assert_eq(t.strides().to_list(), List<isize>.from([1, 3]))?
+    assert_eq(t.get2(0, 0), Option.Some(1))?
+    assert_eq(t.get2(0, 1), Option.Some(4))?
+    assert_eq(t.get2(2, 0), Option.Some(3))?
+    assert_eq(t.get2(2, 1), Option.Some(6))?
+
+    let owned_t = t.to_owned()
+    assert(owned_t.is_contiguous())?
+    assert_eq(owned_t.as_slice().to_list(), List.from([1, 4, 2, 5, 3, 6]))?
+}
+
+test "3D views support transpose_axes, slicing with negative steps, and checked reshape" {
+    let mut buf = List<i32>.with_capacity(24)
+    for i in 0..24 {
+        buf.push(i as i32)
+    }
+    let dims3: [usize; 3] = [2, 3, 4]
+    let v = ArrayView<i32>.from_slice(Layout.contiguous(dims3[0..3])?, buf.as_slice())?
+    let idx_123: [usize; 3] = [1, 2, 3]
+    assert_eq(v.get(idx_123[0..3]), Option.Some(23))?
+
+    let axes: [usize; 3] = [2, 0, 1]
+    let p = v.transpose_axes(axes[0..3])?
+    assert_eq(p.shape().to_list(), List<usize>.from([4, 2, 3]))?
+    assert_eq(p.strides().to_list(), List<isize>.from([1, 12, 4]))?
+    let idx_312: [usize; 3] = [3, 1, 2]
+    assert_eq(p.get(idx_312[0..3]), Option.Some(23))?
+
+    // Negative step slices reverse an axis cleanly without copying.
+    let rev = v.slice_axis(1, 0, 3, -1)?
+    assert_eq(rev.shape().to_list(), List<usize>.from([2, 3, 4]))?
+    let idx_000: [usize; 3] = [0, 0, 0]
+    let idx_020: [usize; 3] = [0, 2, 0]
+    assert_eq(rev.get(idx_000[0..3]), Option.Some(8))?
+    assert_eq(rev.get(idx_020[0..3]), Option.Some(0))?
+
+    // Contiguous reshape succeeds.
+    let dims_64: [usize; 2] = [6, 4]
+    let flat = v.reshape(dims_64[0..2])?
+    assert_eq(flat.shape().to_list(), List<usize>.from([6, 4]))?
+    assert_eq(flat.get2(5, 3), Option.Some(23))?
+
+    // Compatible strided reshape: slice step 2 along axis 2 leaves outer [2, 3] mergeable into [6, 2].
+    let strided = v.slice_axis(2, 0, 4, 2)?
+    assert_eq(strided.shape().to_list(), List<usize>.from([2, 3, 2]))?
+    assert(!strided.is_contiguous())?
+    let dims_62: [usize; 2] = [6, 2]
+    let merged = strided.reshape(dims_62[0..2])?
+    assert_eq(merged.shape().to_list(), List<usize>.from([6, 2]))?
+    assert_eq(merged.strides().to_list(), List<isize>.from([4, 2]))?
+    assert_eq(merged.get2(0, 1), Option.Some(2))?
+    assert_eq(merged.get2(5, 1), Option.Some(22))?
+
+    // Incompatible strided reshape returns NonContiguous; wrong element count returns ShapeMismatch.
+    let dims_24: [usize; 1] = [24]
+    let non_contig = v.transpose().reshape(dims_24[0..1])
+    assert(
+        match non_contig {
+            Result.Err(NdError.NonContiguous(_)) => true,
+            _ => false,
+        },
+    )?
+    let dims_55: [usize; 2] = [5, 5]
+    let bad_count = v.reshape(dims_55[0..2])
+    assert(
+        match bad_count {
+            Result.Err(NdError.ShapeMismatch(_)) => true,
+            _ => false,
+        },
+    )?
+}
+
+test "layout validation rejects overflow extents, rank mismatch, negative reach, and short buffers" {
+    let huge_side: usize = (4000000 as usize) * 1000
+    let huge_dims: [usize; 2] = [huge_side, huge_side]
+    let huge = Shape.new(huge_dims[0..2])
+    assert(
+        match huge {
+            Result.Err(NdError.InvalidShape(_)) => true,
+            _ => false,
+        },
+    )?
+
+    let one_stride: [isize; 1] = [1]
+    let rank_bad = Layout.from_shape_strides(Shape.from_2d(2, 2)?, Strides.new(one_stride[0..1]))
+    assert(
+        match rank_bad {
+            Result.Err(NdError.InvalidShape(_)) => true,
+            _ => false,
+        },
+    )?
+
+    let neg_reach = Layout.from_shape_strides(Shape.from_2d(2, 2)?, Strides.from_2d(-2, 1), 0)
+    assert(
+        match neg_reach {
+            Result.Err(NdError.OutOfBounds(_)) => true,
+            _ => false,
+        },
+    )?
+
+    let short = [1, 2, 3]
+    let oob = view_2d(short[0..3], 2, 2)
+    assert(
+        match oob {
+            Result.Err(NdError.OutOfBounds(_)) => true,
+            _ => false,
+        },
+    )?
+}
+
+test "ArrayViewMut detects and rejects zero-stride and overlapping-stride aliasing" {
+    let mut buf = List.from([1, 2, 3, 4, 5, 6, 7, 8])
+
+    // Broadcast zero stride on axis with dim > 1: read view is allowed, mutable view is rejected!
+    let zero_stride = Layout.from_shape_strides(Shape.from_2d(2, 3)?, Strides.from_2d(0, 1))?
+    let read_ok = ArrayView<i32>.from_slice(zero_stride.clone(), buf.as_slice())?
+    assert_eq(read_ok.get2(0, 2), Option.Some(3))?
+    assert_eq(read_ok.get2(1, 2), Option.Some(3))?
+    let mut_zero = ArrayViewMut<i32>.from_list(zero_stride, &mut buf)
+    assert(
+        match mut_zero {
+            Result.Err(NdError.AliasingStrides(_)) => true,
+            _ => false,
+        },
+    )?
+
+    // Colliding equal strides (1, 1) on 2x2: (1, 0) and (0, 1) both map to offset 1.
+    let equal_strides = Layout.from_shape_strides(Shape.from_2d(2, 2)?, Strides.from_2d(1, 1))?
+    let mut_equal = ArrayViewMut<i32>.from_list(equal_strides, &mut buf)
+    assert(
+        match mut_equal {
+            Result.Err(NdError.AliasingStrides(_)) => true,
+            _ => false,
+        },
+    )?
+
+    // Colliding multiple strides (2, 4) on 3x2: (2, 0) -> 4 and (0, 1) -> 4.
+    let overlap_strides = Layout.from_shape_strides(Shape.from_2d(3, 2)?, Strides.from_2d(2, 4))?
+    let mut_overlap = ArrayViewMut<i32>.from_list(overlap_strides, &mut buf)
+    assert(
+        match mut_overlap {
+            Result.Err(NdError.AliasingStrides(_)) => true,
+            _ => false,
+        },
+    )?
+
+    // Valid non-aliasing strided & transposed mutable views succeed and update backing in place.
+    let valid_t = Layout.from_2d(2, 3)?.transpose()
+    let mut mv = ArrayViewMut<i32>.from_list(valid_t, &mut buf)?
+    assert(mv.set2(2, 1, 99))?
+    assert_eq(buf[5], 99)?
+}
+
+test "contiguous vs transposed strided loops produce identical numerical results and measure timing" {
+    let n: usize = 128
+    let mut a_data = List<f64>.with_capacity(n * n)
+    let mut b_data = List<f64>.with_capacity(n * n)
+    let mut i: usize = 0
+    while i < n * n {
+        let v = ((i % 97) as f64) * 0.25 + 1.0
+        a_data.push(v)
+        b_data.push(v * 0.5)
+        i = i + 1
+    }
+    let a = Array<f64>.from_2d(n, n, a_data)?
+    let b = Array<f64>.from_2d(n, n, b_data)?
+    let a_view = a.view()
+    let b_view = b.view()
+    let a_t = a_view.transpose()
+    let b_t = b_view.transpose()
+
+    let t0 = Instant.now()
+    let sum_contig = sum_2d_f64(&a_view)?
+    let dot_contig = dot_2d_f64(&a_view, &b_view)?
+    let contig_ns = t0.elapsed().as_nanos()
+
+    let t1 = Instant.now()
+    let sum_strided = sum_2d_f64(&a_t)?
+    let dot_strided = dot_2d_f64(&a_t, &b_t)?
+    let strided_ns = t1.elapsed().as_nanos()
+
+    assert((sum_contig - sum_strided).abs() < 0.000001)?
+    assert((dot_contig - dot_strided).abs() < 0.000001)?
+    assert(contig_ns >= 0 && strided_ns >= 0)?
+}

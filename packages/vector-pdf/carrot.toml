@@ -2,3 +2,4 @@
 name = "vector_pdf"
 version = "0.1.0"
 edition = "2027"
+description = "Standalone deterministic PDF 1.4 vector and selectable UTF-8 text writer"

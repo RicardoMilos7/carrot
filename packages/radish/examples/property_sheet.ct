@@ -1,19 +1,33 @@
-//! An app-owned property sheet. Controls emit typed actions; the app commits selected objects together.
+//! An app-owned typed property sheet. Controls emit typed actions; the app
+//! aggregates selection state and commits multi-object edits atomically.
 use std.env
 
 use images
 
-use radish.{App, Driver, Element, Input, Key, Style, button, column, row, run, text}
+use radish.{
+    App,
+    ButtonSize,
+    ButtonVariant,
+    Driver,
+    Element,
+    Input,
+    Key,
+    Modifiers,
+    PropertyDescriptor,
+    PropertyHistory,
+    PropertyState,
+    Style,
+    button,
+    column,
+    property_sheet,
+    row,
+    run,
+    text,
+}
 
 struct Shape : Copy, Clone, Eq, Debug {
     width: i32,
     color: u32,
-}
-
-enum Value<T> : Copy, Clone, Eq, Debug {
-    Unavailable,
-    Mixed,
-    Uniform(T),
 }
 
 enum Edit : Copy, Clone {
@@ -25,82 +39,132 @@ enum Action : Copy, Clone {
     Set(Edit),
     Select(usize),
     Undo,
+    Redo,
 }
 
 struct Document {
-    shapes: [Shape; 2],
+    history: PropertyHistory<[Shape; 2]>,
     selected: [bool; 2],
-    undo: List<[Shape; 2]>,
 }
 
 fn document(): Document {
     Document {
-        shapes: [Shape { width: 40, color: 0xb32653ff }, Shape { width: 75, color: 0x225d99ff }],
+        history: PropertyHistory<[Shape; 2]>.new([
+            Shape { width: 40, color: 0xb32653ff },
+            Shape { width: 75, color: 0x225d99ff },
+        ]),
         selected: [true, true],
-        undo: List<[Shape; 2]>.new(),
     }
 }
 
-fn joined<T: Copy + Eq>(left: T, right: T, selected: [bool; 2]): Value<T> {
-    match (selected[0], selected[1]) {
-        (false, false) => Value.Unavailable,
-        (true, false) => Value.Uniform(left),
-        (false, true) => Value.Uniform(right),
-        (true, true) if left == right => Value.Uniform(left),
-        _ => Value.Mixed,
+fn color_label(rgba: u32): String {
+    if rgba == 0xb32653ff {
+        "Berry".to_string()
+    } else {
+        "Navy".to_string()
     }
 }
 
 Document {
-    fn widths(&self): Value<i32> {
-        joined(self.shapes[0].width, self.shapes[1].width, self.selected)
+    fn widths(&self): PropertyState<i32> {
+        let mut values = List<i32>.new()
+        let shapes = self.history.current()
+        for i in 0..self.selected.len() {
+            if self.selected[i] {
+                values.push(shapes[i].width)
+            }
+        }
+        PropertyState<i32>.aggregate(values.as_slice())
     }
 
-    fn colors(&self): Value<u32> {
-        joined(self.shapes[0].color, self.shapes[1].color, self.selected)
+    fn colors(&self): PropertyState<u32> {
+        let mut values = List<u32>.new()
+        let shapes = self.history.current()
+        for i in 0..self.selected.len() {
+            if self.selected[i] {
+                values.push(shapes[i].color)
+            }
+        }
+        PropertyState<u32>.aggregate(values.as_slice())
     }
 }
 
 Document : App<Action> {
     fn view(&self): Element<Action> {
-        let width = match self.widths() {
-            Value.Unavailable => "Width unavailable".to_string(),
-            Value.Mixed => "Width: mixed".to_string(),
-            Value.Uniform(width) => "Width: {width}",
-        }
-        let color = match self.colors() {
-            Value.Unavailable => "Color unavailable".to_string(),
-            Value.Mixed => "Color: mixed".to_string(),
-            Value.Uniform(c) => if c == 0xb32653ff { "Color: berry".to_string() } else { "Color: navy".to_string() }
-        }
+        let shapes = *self.history.current()
+        let width_desc = PropertyDescriptor<i32>.new("width", "Width", self.widths(), |w| "{w}px")
+        let color_desc = PropertyDescriptor<u32>.new("color", "Color", self.colors(), color_label)
+        let sheet = property_sheet(
+            List.from([
+                width_desc.row(
+                    List.from([
+                        button("Set width 40")
+                            .on_press(Action.Set(Edit.Width(40)))
+                            .key("set-width-40")
+                            .button_size(ButtonSize.Small),
+                        button("Set width 75")
+                            .on_press(Action.Set(Edit.Width(75)))
+                            .key("set-width-75")
+                            .button_size(ButtonSize.Small),
+                    ]),
+                ),
+                color_desc.row(
+                    List.from([
+                        button("Set berry")
+                            .on_press(Action.Set(Edit.Color(0xb32653ff)))
+                            .key("set-berry")
+                            .button_size(ButtonSize.Small),
+                        button("Set navy")
+                            .on_press(Action.Set(Edit.Color(0x225d99ff)))
+                            .key("set-navy")
+                            .button_size(ButtonSize.Small),
+                    ]),
+                ),
+            ]),
+        )
         column([
             row([
-                button(if self.selected[0] { "A selected" } else { "Select A" }).on_press(Action.Select(0)),
-                button(if self.selected[1] { "B selected" } else { "Select B" }).on_press(Action.Select(1)),
+                button(if self.selected[0] { "A selected" } else { "Select A" })
+                    .on_press(Action.Select(0))
+                    .key("select-a")
+                    .button_size(ButtonSize.Small)
+                    .variant(if self.selected[0] { ButtonVariant.Primary } else { ButtonVariant.Outline }),
+                button(if self.selected[1] { "B selected" } else { "Select B" })
+                    .on_press(Action.Select(1))
+                    .key("select-b")
+                    .button_size(ButtonSize.Small)
+                    .variant(if self.selected[1] { ButtonVariant.Primary } else { ButtonVariant.Outline }),
             ]).spacing(8.0),
             row([
                 text<Action>("A")
-                    .styled(Style.new().background(self.shapes[0].color).foreground(0xffffffff))
-                    .width(self.shapes[0].width as f64)
+                    .styled(Style.new().background(shapes[0].color).foreground(0xffffffff))
+                    .width(shapes[0].width as f64)
                     .padding(5.0),
                 text<Action>("B")
-                    .styled(Style.new().background(self.shapes[1].color).foreground(0xffffffff))
-                    .width(self.shapes[1].width as f64)
+                    .styled(Style.new().background(shapes[1].color).foreground(0xffffffff))
+                    .width(shapes[1].width as f64)
                     .padding(5.0),
             ]).spacing(8.0),
-            text<Action>(width.as_str()),
+            sheet,
             row([
-                button("Set width 40").on_press(Action.Set(Edit.Width(40))),
-                button("Set width 75").on_press(Action.Set(Edit.Width(75))),
-            ]).spacing(8.0),
-            text<Action>(color.as_str()),
-            row([
-                button("Set berry").on_press(Action.Set(Edit.Color(0xb32653ff))),
-                button("Set navy").on_press(Action.Set(Edit.Color(0x225d99ff))),
-                button("Undo (F9)").on_press(Action.Undo),
+                button("Undo (F9 / Ctrl+Z)")
+                    .on_press(Action.Undo)
+                    .key("undo")
+                    .button_size(ButtonSize.Small)
+                    .variant(ButtonVariant.Secondary)
+                    .disabled(!self.history.can_undo()),
+                button("Redo (Ctrl+Y)")
+                    .on_press(Action.Redo)
+                    .key("redo")
+                    .button_size(ButtonSize.Small)
+                    .variant(ButtonVariant.Secondary)
+                    .disabled(!self.history.can_redo()),
             ]).spacing(8.0),
         ]).padding(12.0).spacing(10.0).on_event(|event| match event {
                 Input.KeyDown(Key.F9, _) => Option.Some(Action.Undo),
+                Input.KeyDown(Key.Letter('z'), mods) if (mods.ctrl || mods.meta) && mods.shift => { Option.Some(Action.Redo) }
+                Input.KeyDown(Key.Letter('z'), mods) if mods.ctrl || mods.meta => Option.Some(Action.Undo),
+                Input.KeyDown(Key.Letter('y'), mods) if mods.ctrl || mods.meta => Option.Some(Action.Redo),
                 _ => Option.None,
             })
     }
@@ -109,56 +173,68 @@ Document : App<Action> {
         match message {
             Action.Select(i) if i < self.selected.len() => self.selected[i] = !self.selected[i],
             Action.Undo => {
-                if let Option.Some(prior) = self.undo.pop() {
-                    self.shapes = prior
-                }
+                let _ = self.history.undo()
+            }
+            Action.Redo => {
+                let _ = self.history.redo()
             }
             Action.Set(edit) => {
-                let mut next = self.shapes
-                for i in 0..next.len() {
-                    if self.selected[i] {
-                        match edit {
-                            Edit.Width(width) => next[i].width = width,
-                            Edit.Color(color) => next[i].color = color,
+                let selected = self.selected
+                let _ = self.history.commit_edit(|current| {
+                    let mut next = *current
+                    for i in 0..next.len() {
+                        if selected[i] {
+                            match edit {
+                                Edit.Width(width) => next[i].width = width,
+                                Edit.Color(color) => next[i].color = color,
+                            }
                         }
                     }
-                }
-                if next != self.shapes {
-                    self.undo.push(self.shapes)
-                    self.shapes = next
-                }
+                    next
+                })
             }
             _ => {}
         }
     }
 }
 
-test "property actions commit and undo selected objects together" {
-    let mut model = document()
-    assert_eq(model.widths(), Value.Mixed)?
-    assert_eq(model.colors(), Value.Mixed)?
-    let before = model.shapes
-    model.update(Action.Set(Edit.Width(40)))
-    assert_eq(model.widths(), Value.Uniform(40))?
-    assert_eq(model.undo.len(), 1)?
-    model.update(Action.Set(Edit.Color(0x225d99ff)))
-    assert_eq(model.colors(), Value<u32>.Uniform(0x225d99ff))?
-    model.update(Action.Undo)
-    assert_eq(model.colors(), Value.Mixed)?
-    model.update(Action.Undo)
-    assert(model.shapes == before)?
-    model.update(Action.Select(0))
-    model.update(Action.Select(1))
-    assert_eq(model.widths(), Value.Unavailable)?
-    model.update(Action.Set(Edit.Width(3)))
-    assert(model.shapes == before)?
-    assert_eq(model.undo.len(), 0)?
+test "property actions commit and undo selected objects together via keyboard and model" {
+    let mut driver = Driver<Document, Action>.new(document(), 440.0, 340.0)
+    assert_eq(driver.program.model.widths(), PropertyState.Mixed)?
+    assert_eq(driver.program.model.colors(), PropertyState.Mixed)?
+    let before = *driver.program.model.history.current()
+
+    // Tab to Set width 40 and activate with Enter.
+    let _ = driver.press(Key.Tab, Modifiers.none())
+    let _ = driver.press(Key.Tab, Modifiers.none())
+    let _ = driver.press(Key.Tab, Modifiers.none())
+    assert_eq(driver.focused_key(), Option.Some("set-width-40"))?
+    let _ = driver.press(Key.Enter, Modifiers.none())
+    assert_eq(driver.program.model.widths(), PropertyState.Uniform(40))?
+    assert_eq(driver.program.model.history.undo_depth(), 1)?
+
+    assert(driver.click("set-navy"))?
+    assert_eq(driver.program.model.colors(), PropertyState<u32>.Uniform(0x225d99ff))?
+
+    let _ = driver.press(Key.F9, Modifiers.none())
+    assert_eq(driver.program.model.colors(), PropertyState.Mixed)?
+    let mut ctrl = Modifiers.none()
+    ctrl.ctrl = true
+    let _ = driver.press(Key.Letter('z'), ctrl)
+    assert(*driver.program.model.history.current() == before)?
+
+    assert(driver.click("select-a"))?
+    assert(driver.click("select-b"))?
+    assert_eq(driver.program.model.widths(), PropertyState.Unavailable)?
+    assert(!driver.click("set-width-40"))?
+    assert(*driver.program.model.history.current() == before)?
+    assert_eq(driver.program.model.history.undo_depth(), 0)?
 }
 
 fn main(): Result<()> {
     let args = env.args()
     if args.len() == 3 && args[1].as_str() == "--capture" {
-        let mut driver = Driver<Document, Action>.new(document(), 440.0, 315.0)
+        let mut driver = Driver<Document, Action>.new(document(), 440.0, 340.0)
         images.save(&driver.screenshot().unwrap(), args[2].as_str())?
         return Result.Ok(())
     }

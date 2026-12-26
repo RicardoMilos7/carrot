@@ -520,6 +520,7 @@ fn library_rounds<'a>(
                 }
                 sema.library_keys = keys[..count].to_vec();
                 sema.library_consts = sema.const_decls.len();
+                sema.template_budgets.clear();
                 done = Some((sema, state));
             }
             None if cache.cancelled() => return None,
@@ -551,6 +552,7 @@ fn check_library<'a>(
     sema.library = true;
     sema.start = sema.round_start();
     sema.reset_table_flags();
+    sema.template_budgets.clear();
     sema.add_packages(packages, index..index + 1);
     let mut library_diags = Diagnostics::default();
     sema.declare_all(&mut library_diags);
@@ -584,6 +586,7 @@ fn program_round<'a>(
     sema.mode = mode;
     sema.start = sema.round_start();
     sema.reset_table_flags();
+    sema.template_budgets.clear();
     let libraries = sema.globals.packages.len();
     sema.add_packages(packages, libraries..packages.len());
     sema.entry = sema.first_module_of(entry_package) + entry_module;
@@ -674,6 +677,7 @@ fn library_only(mut sema: Sema, layer: usize, diags: &mut Diagnostics, cache: &m
     sema.library_program = Some(layer);
     sema.start = sema.round_start();
     sema.reset_table_flags();
+    sema.template_budgets.clear();
     sema.declare_all(diags);
     let (functions, consts, closures) = sema.settle(diags, cache)?;
     Some(sema.finish(functions, consts, closures, diags))

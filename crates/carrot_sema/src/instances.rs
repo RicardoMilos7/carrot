@@ -14,10 +14,44 @@ use carrot_tir::{self as tir, AdtRef, Ty};
 /// the item-count backstop.
 pub(crate) const MAX_TYPE_DEPTH: usize = 128;
 
+/// Minimum observed type-argument nesting depth before a template's instance count is treated as expanding
+/// recursion rather than a wide finite specialization set (issue #1916).
+pub(crate) const EXPANDING_DEPTH_THRESHOLD: usize = 12;
+
+/// Minimum number of distinct type-argument nesting depths observed for a single generic template before the
+/// per-item expanding budget trips (issue #1916). Wide flat specialization sets stay at a few shallow depths.
+pub(crate) const EXPANDING_DEPTH_LEVELS: u32 = 12;
+
+/// Maximum instantiations allowed for a single generic template once it exhibits sustained type-depth growth
+/// (issue #1916).
+pub(crate) const MAX_EXPANDING_INSTANCES_PER_ITEM: usize = 64;
+
 /// Backstop on total functions and types (instances included) to stop exponential branching at shallow depth
 /// (such as `tests/check/err_instance_limit.ct`). Kept well above what a large real program needs (the precompiled
 /// bundle of `std` and official packages plus `tests/driver` exceeds 50,000).
 const MAX_ITEMS: usize = 200_000;
+
+/// Kind of generic template tracked by the per-item monomorphization budget (issue #1916).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum TemplateKind {
+    Adt,
+    Func,
+    Method,
+}
+
+/// Per-template monomorphization statistics used to distinguish expanding recursion from wide finite
+/// specialization sets (issue #1916).
+#[derive(Default)]
+pub(crate) struct TemplateBudget {
+    pub(crate) name: String,
+    pub(crate) count: usize,
+    pub(crate) max_depth: usize,
+    /// Bitmask of observed type-argument nesting depths (`0..=127`).
+    pub(crate) distinct_depths: u128,
+    pub(crate) first_call: Option<Span>,
+    pub(crate) last_call: Option<Span>,
+    pub(crate) last_root_call: Option<Span>,
+}
 
 impl<'t> Sema<'t> {
     /// Makes the struct or enum for a generic type and these arguments, and registers the methods of its impl blocks.
@@ -393,6 +427,151 @@ impl<'t> Sema<'t> {
         );
     }
 
+    fn is_checked_package(&self, package: usize) -> bool {
+        if self.library {
+            package == self.globals.packages.len() - 1
+        } else if let Some(built) = self.built_library {
+            package == built
+        } else {
+            self.globals.packages[package].is_root
+        }
+    }
+
+    fn is_checked_span(&self, span: Span) -> bool {
+        self.globals.modules.iter().find(|m| m.file == span.file).is_some_and(|m| self.is_checked_package(m.package))
+    }
+
+    fn ty_mentions_checked_package(&self, ty: &Ty) -> bool {
+        let mut seen = std::collections::HashSet::new();
+        self.ty_mentions_checked_package_with(ty, &mut seen)
+    }
+
+    fn ty_mentions_checked_package_with(&self, ty: &Ty, seen: &mut std::collections::HashSet<(bool, usize)>) -> bool {
+        match ty {
+            Ty::Struct(r) => {
+                if self.is_checked_package(self.globals.struct_pkg[r.id]) {
+                    return true;
+                }
+                if !seen.insert((false, r.id)) {
+                    return false;
+                }
+                self.globals
+                    .adt_origin
+                    .get(&(false, r.id))
+                    .is_some_and(|(_, args)| args.iter().any(|a| self.ty_mentions_checked_package_with(a, seen)))
+            }
+            Ty::Enum(r) => {
+                if self.is_checked_package(self.globals.enum_pkg[r.id]) {
+                    return true;
+                }
+                if !seen.insert((true, r.id)) {
+                    return false;
+                }
+                self.globals
+                    .adt_origin
+                    .get(&(true, r.id))
+                    .is_some_and(|(_, args)| args.iter().any(|a| self.ty_mentions_checked_package_with(a, seen)))
+            }
+            Ty::Ref { inner, .. } | Ty::Slice(inner) | Ty::Array(inner, _) | Ty::CPtr(inner) | Ty::Heap(inner, _) => {
+                self.ty_mentions_checked_package_with(inner, seen)
+            }
+            Ty::Tuple(ts) => ts.iter().any(|t| self.ty_mentions_checked_package_with(t, seen)),
+            Ty::Fn { sig, .. } => {
+                sig.params.iter().any(|t| self.ty_mentions_checked_package_with(t, seen))
+                    || self.ty_mentions_checked_package_with(&sig.ret, seen)
+            }
+            Ty::Any(a) => a.args.iter().any(|t| self.ty_mentions_checked_package_with(t, seen)),
+            Ty::Projection { self_ty, args, .. } => {
+                self.ty_mentions_checked_package_with(self_ty, seen)
+                    || args.iter().any(|t| self.ty_mentions_checked_package_with(t, seen))
+            }
+            Ty::TryFromError { self_ty: a, source: b } | Ty::FieldOf { base: a, name: b } => {
+                self.ty_mentions_checked_package_with(a, seen) || self.ty_mentions_checked_package_with(b, seen)
+            }
+            _ => false,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_monomorph_budget(
+        &mut self,
+        kind: TemplateKind,
+        template: usize,
+        args: &[Ty],
+        extra: Option<&Ty>,
+        what: &str,
+        name: &str,
+        decl_span: Span,
+        call_span: Option<Span>,
+        diags: &mut Diagnostics,
+    ) -> bool {
+        let mut depth = self.globals.max_type_depth(args);
+        if let Some(ty) = extra {
+            depth = depth.max(self.globals.ty_depth(ty));
+        }
+        if depth > MAX_TYPE_DEPTH {
+            if !std::mem::replace(&mut self.instance_limit_reported, true) {
+                let mut all = args.to_vec();
+                all.extend(extra.cloned());
+                self.globals.report_depth_limit(diags, call_span, what, name, decl_span, &all, depth);
+            }
+            return false;
+        }
+        // Only charge instantiations driven by the checked package(s) to the per-item expanding budget so
+        // precompiled library builds and from-source builds account identically (check_ctlib).
+        let in_checked = self.is_checked_span(decl_span)
+            || call_span.is_some_and(|s| self.is_checked_span(s))
+            || args.iter().chain(extra).any(|t| self.ty_mentions_checked_package(t));
+        if !in_checked {
+            return true;
+        }
+        let is_root = call_span.is_some_and(|s| self.globals.is_root_span(s));
+        let budget = self
+            .template_budgets
+            .entry((kind, template))
+            .or_insert_with(|| TemplateBudget { name: name.to_string(), ..TemplateBudget::default() });
+        budget.count += 1;
+        budget.max_depth = budget.max_depth.max(depth);
+        budget.distinct_depths |= 1u128 << depth.min(127);
+        if budget.first_call.is_none() {
+            budget.first_call = call_span;
+        }
+        if call_span.is_some() {
+            budget.last_call = call_span;
+        }
+        if is_root {
+            budget.last_root_call = call_span;
+        }
+        let distinct_levels = budget.distinct_depths.count_ones();
+        let count = budget.count;
+        let max_depth = budget.max_depth;
+        let first_call = budget.first_call;
+        let last_call = budget.last_root_call.or(budget.last_call);
+        if count >= MAX_EXPANDING_INSTANCES_PER_ITEM
+            && max_depth >= EXPANDING_DEPTH_THRESHOLD
+            && distinct_levels >= EXPANDING_DEPTH_LEVELS
+        {
+            if !std::mem::replace(&mut self.instance_limit_reported, true) {
+                let mut all = args.to_vec();
+                all.extend(extra.cloned());
+                self.globals.report_expanding_budget(
+                    diags,
+                    last_call.or(call_span),
+                    first_call,
+                    what,
+                    name,
+                    decl_span,
+                    &all,
+                    count,
+                    max_depth,
+                    distinct_levels,
+                );
+            }
+            return false;
+        }
+        true
+    }
+
     fn check_drain_depth(
         &mut self,
         args: &[Ty],
@@ -434,22 +613,46 @@ impl<'t> Sema<'t> {
         for r in requests {
             if self.fn_items.len() + self.globals.structs.len() + self.globals.enums.len() > MAX_ITEMS {
                 if !std::mem::replace(&mut self.instance_limit_reported, true) {
-                    diags.error(
+                    let mut top: Vec<(&str, usize, usize)> =
+                        self.template_budgets.values().map(|b| (b.name.as_str(), b.count, b.max_depth)).collect();
+                    top.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+                    let d = diags.error(
                         Code::INSTANTIATION_LIMIT,
                         nowhere(file),
                         "too many generic instantiations; a generic type or function may instantiate itself without end",
                     );
+                    if !top.is_empty() {
+                        let summary: Vec<String> = top
+                            .iter()
+                            .take(4)
+                            .map(|(n, c, depth)| format!("`{n}` ({c} instances, max depth {depth})"))
+                            .collect();
+                        d.note_without_span(format!(
+                            "largest generic instantiation contributors: {}",
+                            summary.join(", ")
+                        ));
+                    }
                 }
                 return any;
             }
             match r {
-                Request::Adt(template, args) => {
+                Request::Adt(template, args, call_span) => {
                     if !self.globals.adt_instances.contains_key(&(template, args.clone())) {
                         let (name, decl_span) = {
                             let g = &self.globals.generic_adts[template];
                             (g.name.clone(), g.decl_span)
                         };
-                        if !self.check_drain_depth(&args, None, "type", &name, decl_span, diags) {
+                        if !self.check_monomorph_budget(
+                            TemplateKind::Adt,
+                            template,
+                            &args,
+                            None,
+                            "type",
+                            &name,
+                            decl_span,
+                            call_span,
+                            diags,
+                        ) {
                             return any;
                         }
                         self.allocate_adt(template, args, diags);
@@ -465,7 +668,19 @@ impl<'t> Sema<'t> {
                             let g = &self.globals.generic_fns[template];
                             (g.name.clone(), self.globals.fn_spans[g.identity.0])
                         };
-                        if !self.check_drain_depth(&args, None, "function", &name, decl_span, diags) {
+                        let call_span =
+                            self.globals.call_origins.borrow().get(&(false, template, args.clone())).copied();
+                        if !self.check_monomorph_budget(
+                            TemplateKind::Func,
+                            template,
+                            &args,
+                            None,
+                            "function",
+                            &name,
+                            decl_span,
+                            call_span,
+                            diags,
+                        ) {
                             return any;
                         }
                         self.allocate_fn(template, args);
@@ -478,7 +693,19 @@ impl<'t> Sema<'t> {
                             let t = &self.tpl.methods[template];
                             (t.name.clone(), t.decl.name.span, t.self_ty.clone())
                         };
-                        if !self.check_drain_depth(&args, self_ty.as_ref(), "method", &name, decl_span, diags) {
+                        let call_span =
+                            self.globals.call_origins.borrow().get(&(true, template, args.clone())).copied();
+                        if !self.check_monomorph_budget(
+                            TemplateKind::Method,
+                            template,
+                            &args,
+                            self_ty.as_ref(),
+                            "method",
+                            &name,
+                            decl_span,
+                            call_span,
+                            diags,
+                        ) {
                             return any;
                         }
                         self.allocate_method(template, args);
