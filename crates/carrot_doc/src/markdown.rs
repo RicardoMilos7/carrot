@@ -1148,4 +1148,36 @@ mod tests {
     fn raw_html_is_text() {
         assert_eq!(html("<script>x</script>"), "<p>&lt;script&gt;x&lt;/script&gt;</p>\n");
     }
+
+    #[test]
+    fn split_doc_output_handles_inline_multiline_unordered_and_trailing_blank_lines() {
+        assert_eq!(
+            split_doc_output("let xs = [3, 1, 2].sorted()\nprint(xs)\n// Output: [1, 2, 3]\n"),
+            ("let xs = [3, 1, 2].sorted()\nprint(xs)\n", Some(("[1, 2, 3]".to_string(), false)))
+        );
+        assert_eq!(
+            split_doc_output("println(\"a\")\nprintln(\"b\")\n// Output:\n// a   \n// b\n//\n\n"),
+            ("println(\"a\")\nprintln(\"b\")\n", Some(("a\nb".to_string(), false)))
+        );
+        assert_eq!(
+            split_doc_output("println(\"b\")\nprintln(\"a\")\n// Unordered output:\n// a\n// b\n"),
+            ("println(\"b\")\nprintln(\"a\")\n", Some(("a\nb".to_string(), true)))
+        );
+        assert_eq!(split_doc_output("println(\"a\")\n// Output:\n// a\nlet x = 1\n").1, None);
+        assert_eq!(split_doc_output("println(\"a\")\n// just a comment\n").1, None);
+    }
+
+    #[test]
+    fn rendered_carrot_blocks_split_output_into_panel() {
+        assert_eq!(
+            html("```\nprintln(1)\n// Output: 1\n```\n"),
+            "<pre><code class=\"language-carrot\">println(1)\n</code></pre>\n\
+             <div class=\"doc-output\"><div class=\"doc-output-label\">Output</div><pre><code>1</code></pre></div>\n"
+        );
+        assert_eq!(
+            html("```carrot\nprintln(2)\nprintln(1)\n// Unordered output:\n// 1\n// 2\n```\n"),
+            "<pre><code class=\"language-carrot\">println(2)\nprintln(1)\n</code></pre>\n\
+             <div class=\"doc-output\"><div class=\"doc-output-label\">Unordered output</div><pre><code>1\n2</code></pre></div>\n"
+        );
+    }
 }

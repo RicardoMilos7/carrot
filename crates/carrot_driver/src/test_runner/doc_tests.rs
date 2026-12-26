@@ -328,9 +328,12 @@ impl FileContext<'_> {
                 eprintln!("warning: {}:{}: {warning}", self.file, fence_line);
             }
             let (_, expected_output) = markdown::split_doc_output(block_text);
-            if expected_output.is_some() && (attrs.no_run || attrs.compile_fail || attrs.should_panic) {
+            if let Some((_, unordered)) = &expected_output
+                && (attrs.no_run || attrs.compile_fail || attrs.should_panic)
+            {
+                let label = if *unordered { "// Unordered output:" } else { "// Output:" };
                 eprintln!(
-                    "warning: {}:{}: `// Output:` comment is ignored on a block with `no_run`, `compile_fail`, or `should_panic`",
+                    "warning: {}:{}: `{label}` comment is ignored on a block with `no_run`, `compile_fail`, or `should_panic`",
                     self.file, fence_line
                 );
             } else {
