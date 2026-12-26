@@ -178,6 +178,10 @@ form,
 	font-size: 0.94rem;
 	font-weight: 500;
 }
+body > header:not(.radish-top) > .bar {
+	width: auto;
+	padding-inline: clamp(1rem, 2vw, 2rem);
+}
 .brand {
 	font-size: 1.6rem;
 	font-weight: 700;
@@ -867,6 +871,12 @@ blockquote,
 		gap: 1rem;
 	}
 	kbd {
+		display: none;
+	}
+}
+/* Too narrow for the search label beside every section, too wide to wrap the sections yet. */
+@media (min-width: 58rem) and (max-width: 66rem) {
+	#search span {
 		display: none;
 	}
 }
