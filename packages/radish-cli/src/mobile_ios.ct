@@ -8,6 +8,7 @@ priv use subprocess.Command
 priv use tempfile.TempDir
 
 priv use mobile_config.{MobileTarget, fill_template, variable, xml_text}
+priv use mobile_gpu.wgpu_provider
 priv use mobile_tools.{copy_file, make_dir, require_file, run_tool, tool_output, wait_tool, write_text}
 priv use project_assets.{PROJECT_FILE_LIMIT, asset_paths, owned_path}
 priv use project_config.ProjectConfig
@@ -230,6 +231,13 @@ fn assemble_ios(
         "CoreFoundation",
     ] {
         command.arg(arg)
+    }
+    if let Option.Some(provider) = wgpu_provider(config, platform)? {
+        // `gpu` finds the provider by name at run time, so nothing refers to
+        // it here: load every member and keep its names in the executable.
+        command.arg("-force_load")
+        command.arg(provider.as_str())
+        command.arg("-Wl,-export_dynamic")
     }
     wait_tool(command, "iOS native app link", 300)?
     copy_mobile_assets(config, path.join("assets").as_str())?

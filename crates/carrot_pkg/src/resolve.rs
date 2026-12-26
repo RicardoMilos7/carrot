@@ -92,6 +92,23 @@ pub fn plan_sync(dir: &Path, root_manifest: Option<&str>, mode: Mode) -> Result<
     Ok(SyncPlan { dir: lock_dir, existing, wanted: resolution.lock, status })
 }
 
+/// Gives the generated package in `dir`, which stands for a part of the package in `project` (a doc test, or an
+/// example, an integration test, or a bench target), a lockfile of its own, resolved from the project's. The project's
+/// lockfile pins the git dependencies and is not written; with `locked`, it must be current (PKG8).
+pub fn seed(dir: &Path, project: &Path, mode: Mode) -> Result<(), String> {
+    if mode.locked {
+        plan_sync(project, None, mode)?;
+    }
+    let pins = lockfile::read(&workspace::lock_dir(project)?)?;
+    let resolution = resolve_with(dir, None, pins.as_ref(), mode)?;
+    if !mode.quiet {
+        for warning in &resolution.warnings {
+            eprintln!("warning: {warning}");
+        }
+    }
+    write(&workspace::lock_dir(dir)?, &resolution.lock)
+}
+
 pub struct SyncPlan {
     dir: PathBuf,
     existing: Option<Lockfile>,

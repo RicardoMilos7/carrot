@@ -2434,6 +2434,10 @@ fn main() {
 A native C ABI declaration or call, or a request to link a native library, cannot be used with the WASI target.
 The compiler's own WASI runtime uses its WASI libc, not native libraries from the host (WA6).
 
+A browser module can link C code that was compiled for it: freestanding wasm32 objects and archives named by path with
+`--link-lib` or `[target.browser.link]` (WB8). There, this error means that none of the linked files defines the function,
+or that a file is not a wasm32 object.
+
 <!-- error-example: E0314 mode=wasm-wasi -->
 ```carrot
 c { fn example_native(): i32 } //~ E0314
@@ -2442,7 +2446,8 @@ fn main() {}
 ```
 <!-- /error-example -->
 
-**How to fix:** replace the native binding with Carrot code or use a package selected only for a native target.
+**How to fix:** replace the native binding with Carrot code or use a package selected only for a native target. For
+`wasm32-browser`, compile the C source with `clang --target=wasm32-unknown-unknown -ffreestanding -c` and link the object.
 
 ## E0315: synchronous OS services on browser WebAssembly
 

@@ -1,0 +1,51 @@
+//@ compile-fail
+
+interface Column {
+    fn len(&self): usize
+}
+
+struct Rows {
+    items: List<i32>,
+}
+
+Rows : Column {
+    fn len(&self): usize {
+        self.items.len()
+    }
+}
+
+struct Unrelated {}
+
+fn escapes(): Option<&Rows> {
+    let column: any Column = Rows { items: List<i32>.new() }
+    column.downcast_ref<Rows>() //~ E0122
+}
+
+fn through_shared(column: &any Column) {
+    let _ = column.downcast_mut<Rows>() //~ E0113
+}
+
+fn main() {
+    let fixed: any Column = Rows { items: List<i32>.new() }
+    let _ = fixed.downcast_mut<Rows>() //~ E0113
+    let _ = fixed.downcast_ref<Unrelated>() //~ E0141
+    let _ = fixed.downcast_ref<str>() //~ E0120
+    let _ = fixed.downcast_ref() //~ E0003
+
+    let mut column: any Column = Rows { items: List<i32>.new() }
+    let seen = column.downcast_ref<Rows>()
+    let changed = column.downcast_mut<Rows>() //~ E0111
+    println("{seen.is_some()} {changed.is_some()}")
+
+    let first = column.downcast_mut<Rows>()
+    let second = column.downcast_mut<Rows>() //~ E0111
+    println("{first.is_some()} {second.is_some()}")
+
+    let kept = column.downcast_ref<Rows>().unwrap()
+    column = Rows { items: List<i32>.new() } //~ E0111
+    println("{kept.items.len()}")
+
+    let held = column.downcast_ref<Rows>()
+    let owned = column.downcast<Rows>() //~ E0111
+    println("{held.is_some()} {owned.is_some()}")
+}

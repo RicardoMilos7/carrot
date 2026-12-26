@@ -674,11 +674,30 @@ the error is at the call that passes the closure, with the use in the generic bo
 keeps its place and names the call beside it)
 (`m12_closures/closure_escapes_at_call`).
 
+**CL12 Lent closures (issue #2125).** Where a parameter's type is a bare type parameter whose bound is a closure interface
+(`fn lock<R, F: FnOnce(&mut T): R>(&self, f: F)`), `&f` or `&mut f` of a closure `f` passes a **view** of it: a closure of the
+same code and captures that owns neither. The callee uses it like any closure, and `f` keeps its captures and can be lent
+again, so one closure serves many calls without an allocation. It needs no change to the callee.
+
+- `&f` gives an `Fn` or `FnOnce` closure and needs `f` to be `Fn`; `&mut f` also gives `FnMut`, and needs `f` to be `Fn` or
+  `FnMut` and a mutable place. Any other kind, and an `f` that is `FnOnce`, is E0141: a call would consume captures that
+  `f` still owns. A callee that takes `FnOnce` consumes the view, not `f`.
+- The view borrows `f` for as long as the callee's result may hold it (CL7, RT4), and is second-class (CL3): it cannot be
+  stored or returned as an owned closure (E0120, E0171).
+- The view is `Send` and `Sync` only when `f` is `Fn` and `Sync`: the callee may call it on another thread while the caller
+  still has `f`.
+- `Scope.spawn(&f)` follows TK7: `f` must be a capture of the scope body.
+
+A closure that captures nothing has no record at all, so passing one never allocates. A closure *literal* that captures and
+is passed by value makes one record for each time it is evaluated. Tests: `m12_closures/unit/src/closure_views.ct`,
+`s2_shared/unit/src/closure_views_shared.ct`, `m12_closures/closure_view_misuse.ct`, and `crates/carrot_driver/tests/build_tool_issues.rs`
+(`borrowed_downcasts_and_lock_callbacks_do_not_allocate`).
+
 **CL10 Not derived.** A closure value is never `Copy`, `Clone`, `Eq`, `Ord`, `Hash`, or `Default`; calling `clone` is
 E0002 and putting one in a derived comparison is E0130. A closure may be stored in a `List`, `Map`, `Heap`,
 `Option`, or `Result` only when it owns its captures (CL3).
 
-**The record's place.** A closure's captures are a heap record that its value owns. A closure that a `let` binds and the
+**The record's place.** A closure's captures are a heap record that its value owns; a closure without captures has none. A closure that a `let` binds and the
 function then only calls, itself or from another closure that borrows it, keeps the record in the function's frame, unless it owns a value with a
 destructor or is `FnOnce` (issue #2078). No rule of this section depends on it; the optimizer can then inline the body like a
 function's. Tests: `carrot_test_driver check_codegen_opt`.
@@ -688,7 +707,7 @@ helpers), or a tuple variant constructor may be used where a closure type is exp
 becomes a captureless closure of kind `Fn` whose body forwards its arguments to the function, so CL6's rule applies:
 every closure parameter is owned and each argument is moved into the call. Forwarding uses the function's own
 conventions (a `&T` or `&mut T` parameter is passed by address, a by-value parameter by value). The value is
-first-class and owns only its empty capture record. A function whose return type is a view (`str`, `&T`, `[T]`)
+first-class and owns nothing. A function whose return type is a view (`str`, `&T`, `[T]`)
 cannot be used this way: the returned view would point into the closure's own argument, which is dropped when the call
 returns (E0171). An `unsafe fn` cannot be used as a value either, because a closure call has no `unsafe` boundary
 (E0161); write a closure that calls it in an `unsafe` block. A generic function or an `extern` function as a value is

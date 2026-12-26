@@ -32,6 +32,8 @@ struct ProjectConfig {
     depends: List<String>,
     assets: List<String>,
     mobile_build_number: u32,
+    /// Holds `<triple>/libwgpu_native.so` or `.a` for apps that use `gpu` themselves.
+    mobile_wgpu: Option<String>,
 }
 
 fn app_name(value: str): bool {
@@ -232,6 +234,7 @@ priv fn set_field(config: &mut ProjectConfig, section: str, entry: &toml.Entry):
             config.renderer = value
         }
         ("mobile", "build-number") => config.mobile_build_number = bounded_int(entry, 1, 9999)? as u32,
+        ("mobile", "wgpu") => config.mobile_wgpu = Option.Some(path_value(entry, false)?),
         ("assets", "paths") => config.assets = text_list(entry, true)?,
         ("dev", "watch") => config.watch = text_list(entry, true)?,
         ("dev", "debounce-ms") => config.debounce_ms = bounded_int(entry, 25, 10000)? as u64,
@@ -282,6 +285,7 @@ priv fn parse_config(source: str, root: str, manifest: str): Result<ProjectConfi
         maintainer: Option.None,
         depends: List<String>.new(),
         mobile_build_number: 1,
+        mobile_wgpu: Option.None,
     }
     for section in sections.iter() {
         let name = section.key.as_str()
@@ -351,7 +355,7 @@ fn load_config(project: str): Result<ProjectConfig, String> {
 
 test "project configuration validates defaults and target aliases" {
     let cfg = parse_config(
-        "[app]\nname = \"Counter\"\n[build]\ntarget = \"windows-aarch64\"\n",
+        "[app]\nname = \"Counter\"\n[build]\ntarget = \"windows-aarch64\"\n[mobile]\nwgpu = \"vendor/wgpu\"\n",
         ".",
         "radish.toml",
     ).unwrap()
@@ -360,6 +364,7 @@ test "project configuration validates defaults and target aliases" {
     assert_eq(cfg.target, "aarch64-pc-windows-msvc".to_string())?
     assert_eq(cfg.width, 800)?
     assert_eq(cfg.port, 4173)?
+    assert_eq(cfg.mobile_wgpu, Option.Some("vendor/wgpu".to_string()))?
 }
 
 test "project configuration rejects unknown and non-portable fields" {
@@ -372,6 +377,8 @@ test "project configuration rejects unknown and non-portable fields" {
         "[assets]\npaths = [\"art/COM1.png\"]",
         "[assets]\npaths = [\"art/logo.png\", \"art/logo.png\"]",
         "[dev]\nport = false",
+        "[mobile]\nwgpu = \"/usr/lib\"",
+        "[mobile]\nwgpu = \"../wgpu\"",
         "[pretend]\nhello = 1",
     ] {
         let source = format("{root}{extra}\n")

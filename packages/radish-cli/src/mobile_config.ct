@@ -30,6 +30,15 @@ MobileTarget {
         self == MobileTarget.IosSimulator
     }
 
+    fn triple(self): str {
+        match self {
+            MobileTarget.AndroidArm => "aarch64-linux-android",
+            MobileTarget.AndroidX64 => "x86_64-linux-android",
+            MobileTarget.IosDevice => "aarch64-apple-ios",
+            MobileTarget.IosSimulator => "aarch64-apple-ios-sim",
+        }
+    }
+
     fn extension(self): str {
         if self.is_android() {
             ".apk"
@@ -140,6 +149,9 @@ test "mobile targets distinguish device, simulator and desktop ABI" {
     assert(mobile_target("aarch64-apple-ios-sim").unwrap().is_simulator())?
     assert(!mobile_target("aarch64-apple-ios").unwrap().is_simulator())?
     assert(mobile_target("x86_64-linux-android").unwrap().is_android())?
+    for triple in ["aarch64-linux-android", "x86_64-linux-android", "aarch64-apple-ios", "aarch64-apple-ios-sim"] {
+        assert_eq(mobile_target(triple).unwrap().triple(), triple)?
+    }
     assert(mobile_target("aarch64-apple-darwin").is_none())?
     assert(mobile_target("wasm32-browser").is_none())?
 }

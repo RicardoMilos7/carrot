@@ -89,6 +89,7 @@ use pulse_proto.{
 }
 use recording.{AudioRecorder, RecordedBlock, drain_recording}
 use resample.{ResampleQuality, Resampler, resample}
+use session.{audio_interrupted, interrupt_audio, resume_audio}
 use types.{AudioBuffer, AudioFormat, AudioMetadata, AudioSpec, ChannelLayout, SampleFormat}
 use vorbis.{decode_ogg_vorbis, vorbis_imdct}
 use wav.{decode_wav, encode_wav, encode_wav_with}

@@ -315,6 +315,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                 self.conform_opt(v, &e.ty)?
             }
             K::Closure { closure, captures } => self.closure_value(*closure, captures, false)?,
+            K::ClosureView(value) => self.closure_view(value)?,
             K::ClosureCall { callee, args, kind } => self.closure_call(callee, args, *kind)?,
             K::BoxAny { value, vtable } => self.box_any(value, *vtable)?,
             K::AnyView { place, vtable, .. } => Some(self.any_view(place, *vtable)?.into()),
@@ -323,6 +324,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             }
             K::AnyUpcast { value, from, slot } => self.any_upcast(value, *from, *slot)?,
             K::AnyIs { value, type_id, .. } => self.any_is(value, *type_id)?,
+            K::AnyDowncastRef { value, target, type_id } => self.any_downcast_ref(value, target, *type_id, &e.ty)?,
             K::AnyDowncast { value, target, type_id } => self.any_downcast(value, target, *type_id, &e.ty)?,
             K::StringAsStr(inner) => {
                 let (ptr, len) = self.view_parts(inner)?;

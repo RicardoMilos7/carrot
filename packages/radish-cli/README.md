@@ -52,7 +52,9 @@ application project. The installed CLI has its native host templates built in.
 Set `[app].identifier` to a reverse-DNS name such as `org.example.counter`
 when distributing an app. Set `[mobile].build-number` to a positive integer
 from 1 through 9999 when you need a monotonically increasing package version.
-The default is 1. `[window].renderer` selects `auto`, `gpu`, or `software`;
+The default is 1. An app that uses the `gpu` package itself sets `[mobile].wgpu`
+to a project directory holding `<compiler target>/libwgpu_native.so` or `.a`,
+as `packages/gpu/tools/provider.py --target` installs them. `[window].renderer` selects `auto`, `gpu`, or `software`;
 window width and height are desktop settings, not mobile window dimensions.
 
 ### Android

@@ -4635,6 +4635,14 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         let fix_next = self.block(f, "fix_next");
         let mark = self.block(f, "mark");
         let done = self.block(f, "done");
+        // A closure that captures nothing has no record.
+        let tracked = self.block(f, "tracked");
+        let nothing = self.block(f, "nothing");
+        let is_null = self.b.build_is_null(ptr, "").map_err(llvm_err)?;
+        self.b.build_conditional_branch(is_null, nothing, tracked).map_err(llvm_err)?;
+        self.b.position_at_end(nothing);
+        self.b.build_return(None).map_err(llvm_err)?;
+        self.b.position_at_end(tracked);
         let negative =
             self.b.build_int_sub(usize_ty.const_zero(), usize_ty.const_int(HEADER, false), "").map_err(llvm_err)?;
         let header = self.offset(ptr, negative)?;

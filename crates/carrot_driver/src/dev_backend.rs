@@ -371,7 +371,9 @@ fn selected_targets(args: &Args, options: &CompileOptions) -> Result<Vec<Args>, 
             };
             for example in &examples {
                 let mut ex = single.clone();
-                ex.target = targets::stage_wrapper(dir, example, &target_root.join("targets")).map_err(error)?;
+                ex.target =
+                    targets::stage_wrapper(dir, example, &target_root.join("targets"), crate::lock_mode(options, dir))
+                        .map_err(error)?;
                 ex.example = None;
                 ex.examples = false;
                 push(ex, "examples", &example.name)?;

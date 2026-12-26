@@ -221,6 +221,32 @@ to repeat the original selection and feature requests. If it succeeds,
 rebuild the surface, targets, pipelines and bindings. Their old device
 identity no longer matches the replacement.
 
+## Run on Android and iOS
+
+Install the pinned provider for each target you ship:
+
+```sh
+python3 packages/gpu/tools/provider.py --target aarch64-linux-android vendor/wgpu/aarch64-linux-android
+python3 packages/gpu/tools/provider.py --target aarch64-apple-ios vendor/wgpu/aarch64-apple-ios
+```
+
+A Radish project then sets `wgpu = "vendor/wgpu"` under `[mobile]` in
+`radish.toml`. In your own project, put the Android library under `lib/<abi>/`
+in the APK, and link the iOS archive with `-force_load` and
+`-Wl,-export_dynamic`.
+
+| | Android | iOS |
+| --- | --- | --- |
+| Surface | `device.android_surface(window, w, h)` | `device.metal_surface(layer, w, h)` |
+| Object to pass | `ANativeWindow` | `CAMetalLayer` |
+| Backends | Vulkan, then OpenGL ES | Metal |
+| Going to the background | Drop the surface before the window-destroyed callback returns | Resize to zero |
+| Coming back | Create a surface for the new window | Resize to the drawable size |
+
+Both calls are `unsafe`: you promise that the handle is real and that you are
+on the thread the platform asks for. The surface keeps its own reference to the
+object while it is alive.
+
 ## Run in a browser
 
 Build your app with `carrot build --target wasm32-browser`. Serve its

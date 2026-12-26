@@ -14,6 +14,8 @@ error enum AudioError : Clone, Eq, Debug {
     ChecksumMismatch(String) "audio checksum mismatch: {0}",
     /// Audio device could not be found, opened, or configured.
     DeviceError(String) "audio device error: {0}",
+    /// The app may not record: the user refused, or was not asked yet.
+    PermissionDenied(String) "microphone permission missing: {0}",
     /// File or socket I/O error.
     Io(String) "audio I/O error: {0}",
     /// Operation attempted in an invalid stream state.

@@ -66,6 +66,7 @@ mod test_runner;
 mod timings;
 mod vendor;
 mod wasm;
+mod wasm_libs;
 mod watch;
 mod windows_exe;
 mod wit;
@@ -667,7 +668,8 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
             let prohibited = [
                 (args.jit, "--jit"),
                 (args.backend == Some(dev_backend::Backend::Cranelift), "--backend cranelift"),
-                (!args.link_libs.is_empty(), "--link-lib"),
+                // A browser module links WebAssembly objects by their path (`spec/wasm-browser.md`, WB8).
+                (args.link_libs.iter().any(|lib| !target.is_browser() || !is_library_path(lib)), "--link-lib"),
                 (args.profile_alloc, "--profile-alloc"),
                 (args.interpret, "--interpret"),
                 (args.mutate, "--mutate"),
@@ -1626,7 +1628,7 @@ fn build_all_targets_in(options: &CompileOptions, pkg_dir: &Path, bins_out: &Pat
     for example in targets::discover(pkg_dir, targets::TargetKind::Example) {
         total += 1;
         let label = format!("example {}", example.name);
-        let staged = match targets::stage_wrapper(pkg_dir, &example, &stage_root) {
+        let staged = match targets::stage_wrapper(pkg_dir, &example, &stage_root, lock_mode(options, pkg_dir)) {
             Ok(dir) => dir,
             Err(message) => {
                 eprintln!("error: {message}");
@@ -1775,7 +1777,7 @@ fn build_examples(args: &Args, options: &CompileOptions) -> ExitCode {
     }
     set_one_shot(selected.len() == 1);
     for ex in &selected {
-        let staged = match targets::stage_wrapper(pkg_dir, ex, &stage_root) {
+        let staged = match targets::stage_wrapper(pkg_dir, ex, &stage_root, lock_mode(options, pkg_dir)) {
             Ok(dir) => dir,
             Err(msg) => {
                 eprintln!("error: {msg}");
@@ -1811,7 +1813,7 @@ fn run_example(args: &Args, options: &CompileOptions, name: &str) -> ExitCode {
     };
     let stage_root =
         carrot_query::workspace::target_dir(pkg_dir).join("carrot").join(&options.profile.dir).join("targets");
-    let staged = match targets::stage_wrapper(pkg_dir, &ex, &stage_root) {
+    let staged = match targets::stage_wrapper(pkg_dir, &ex, &stage_root, lock_mode(options, pkg_dir)) {
         Ok(dir) => dir,
         Err(msg) => {
             eprintln!("error: {msg}");
@@ -2084,22 +2086,24 @@ pub(crate) fn sync_dependencies(target: &Path, locked: bool, offline: bool, quie
     }
 }
 
-/// Seeds a doc test's generated package `dir` from the documented package's pinned resolution and writes its own
-/// `carrot.lock`, without touching the project's lockfile (#1783). Resolution uses the project lockfile as its
-/// pins, so git dependencies stay on the documented package's commits and `--locked`/`--offline` still apply.
-fn seed_doc_lock(dir: &Path, project_dir: &Path, options: &CompileOptions) -> Result<(), ExitCode> {
-    let project_lock_dir = report_error(carrot_query::workspace::lock_dir(project_dir))?;
-    let seed = report_error(carrot_query::lockfile::read(&project_lock_dir))?;
-    let offline = effective_offline(options.offline, project_dir);
-    let mode = carrot_pkg::resolve::Mode { locked: options.locked, offline, quiet: options.diagnostics.quiet };
-    let resolution = report_error(carrot_pkg::resolve::resolve_with(dir, None, seed.as_ref(), mode))?;
-    if !mode.quiet {
-        for warning in &resolution.warnings {
-            eprintln!("warning: {warning}");
+impl Args {
+    /// [`lock_mode`] for a command that has not made its [`CompileOptions`] yet.
+    pub(crate) fn lock_mode(&self, dir: &Path) -> carrot_pkg::resolve::Mode {
+        carrot_pkg::resolve::Mode {
+            locked: self.locked,
+            offline: effective_offline(self.offline, dir),
+            quiet: self.diagnostics.quiet,
         }
     }
-    let lock_dir = report_error(carrot_query::workspace::lock_dir(dir))?;
-    report_error(carrot_pkg::resolve::write(&lock_dir, &resolution.lock))
+}
+
+/// How a command resolves the dependencies of `dir`: its `--locked`, `--offline`, and `--quiet`.
+pub(crate) fn lock_mode(options: &CompileOptions, dir: &Path) -> carrot_pkg::resolve::Mode {
+    carrot_pkg::resolve::Mode {
+        locked: options.locked,
+        offline: effective_offline(options.offline, dir),
+        quiet: options.diagnostics.quiet,
+    }
 }
 
 /// Prints a dependency-resolution error and turns it into the command's exit status.
@@ -2134,7 +2138,7 @@ pub(crate) fn front_end_seeded(
     overrides: &SourceOverrides,
     project_dir: &Path,
 ) -> Result<FrontEnd, ExitCode> {
-    seed_doc_lock(target, project_dir, options)?;
+    report_error(carrot_pkg::resolve::seed(target, project_dir, lock_mode(options, project_dir)))?;
     open_front_end_impl(target, options, overrides, None, true)?.check(options)
 }
 
@@ -2281,8 +2285,9 @@ fn open_front_end_impl(
     phases.mark("load");
     if platform::webassembly() {
         for package in &loaded.packages {
-            if !package.link_libs.is_empty() || rust_build::has_crates(package) {
-                let (feature, sections): (_, &[_]) = if !package.link_libs.is_empty() {
+            let native = package.link_libs.iter().any(|lib| !platform::browser() || !is_library_path(lib));
+            if native || rust_build::has_crates(package) {
+                let (feature, sections): (_, &[_]) = if native {
                     ("native libraries", &["[link]", ".link]"])
                 } else {
                     ("Rust shims", &["[rust.crates]"])
@@ -2340,6 +2345,24 @@ fn open_front_end_impl(
             }
         }
     }
+    // A browser module links C objects by path: they decide which C functions the program may declare, and a change to
+    // one is a change to the program (`spec/wasm-browser.md`, WB8).
+    let mut linked = Default::default();
+    if platform::browser() {
+        let libs: Vec<String> = options.link_libs.iter().chain(&rust_libs).cloned().collect();
+        linked = match wasm_libs::symbols(&libs) {
+            Ok(linked) => linked,
+            Err(message) => {
+                report_build_failure(&loaded, build::Failure::new(Code::WASM_NATIVE_FFI, message), options);
+                return Err(ExitCode::from(1));
+            }
+        };
+        for lib in libs {
+            if !script_inputs.contains(&lib) {
+                script_inputs.push(lib);
+            }
+        }
+    }
     phases.mark("build scripts");
 
     if source_library {
@@ -2366,6 +2389,7 @@ fn open_front_end_impl(
         lazy_methods: options.emit.is_none(),
         every_const: !options.check_only,
         keep_in: None,
+        linked,
     };
     if options.incremental && overrides.is_empty() && options.emit.is_none() {
         query_options.keep_in = incremental_file(target, &loaded, &query_options, options, bin);
@@ -3690,11 +3714,11 @@ fn write_version_script(
 /// Links the object files (which define `main` and the runtime) with libc into the executable `output`.
 fn link(objects: &[PathBuf], output: &Path, libs: &[String], opts: &LinkOptions) -> Result<(), String> {
     if platform::webassembly() {
-        if !libs.is_empty() || opts.shared {
+        if opts.shared || (!libs.is_empty() && !platform::browser()) {
             return Err("WebAssembly cannot link native libraries or produce a shared library".to_string());
         }
         return if platform::browser() {
-            browser_wasm::link(objects, output, opts)
+            browser_wasm::link(objects, output, libs, opts)
         } else {
             wasm::link(objects, output, opts)
         };

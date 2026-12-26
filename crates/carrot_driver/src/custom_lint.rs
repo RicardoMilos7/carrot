@@ -173,7 +173,12 @@ pub(crate) fn run_script(
         fuzz_target: None,
         verbose: false,
     };
-    if crate::compile(work_root, &out_dir, Some(&exe), &nested).is_err() {
+    // The script runs on this machine, whatever platform `--target` lints the package for (`spec/lint.md`, LN55).
+    let linting_for = carrot_tir::target::explicit();
+    carrot_tir::target::set(None);
+    let compiled = crate::compile(work_root, &out_dir, Some(&exe), &nested);
+    carrot_tir::target::set(linting_for);
+    if compiled.is_err() {
         return Err(format!("custom lint `{}` did not compile", script.name));
     }
 

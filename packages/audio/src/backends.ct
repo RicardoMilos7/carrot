@@ -170,8 +170,10 @@ use windows.winmm.{
     waveOutWrite,
 }
 
+use aaudio.{open_aaudio_input, open_aaudio_output}
 use errors.AudioError
 use pulse_proto.{PulseClient, UnixPulseTransport, default_pulse_socket_path, read_pulse_cookie}
+use session.{audio_interrupted, prepare_session, reset_count, restart_count, session_sample_rate}
 use types.{ChannelLayout, SampleFormat}
 
 /// Metadata describing an audio playback or capture endpoint.
@@ -187,7 +189,8 @@ struct DeviceInfo : Clone, Eq, Debug {
     supported_formats: List<SampleFormat>,
 }
 
-/// Detects the default live backend for the current host OS.
+/// Detects the default live backend for the current host OS. `Null` means there is none; opening a
+/// stream then needs `BackendKind.Null` asked for by name.
 ///
 /// ```carrot
 /// use audio.backends.detect_backend
@@ -198,8 +201,11 @@ fn detect_backend(): BackendKind {
     if os == Os.Windows {
         return BackendKind.Wasapi
     }
-    if os == Os.MacOs {
+    if os == Os.MacOs || os == Os.Ios {
         return BackendKind.CoreAudio
+    }
+    if os == Os.Android {
+        return BackendKind.AAudio
     }
     if os == Os.Linux {
         if default_pulse_socket_path().is_some() {
@@ -208,6 +214,32 @@ fn detect_backend(): BackendKind {
         return BackendKind.Alsa
     }
     BackendKind.Null
+}
+
+/// The backend to open: the one asked for, or the system's. A silent stream is never a default.
+priv fn chosen_backend(config: &StreamConfig): Result<BackendKind, AudioError> {
+    let chosen = config.backend orelse detect_backend()
+    if chosen == BackendKind.Null && config.backend.is_none() {
+        return Result.Err(
+            AudioError.Unsupported("no live audio backend here; ask for BackendKind.Null to run silently".to_string()),
+        )
+    }
+    Result.Ok(chosen)
+}
+
+/// The one route a mobile system offers without Java or Swift: its own current choice.
+priv fn system_device(id: str, name: str, backend: BackendKind, direction: StreamDirection, rate: u32): DeviceInfo {
+    DeviceInfo {
+        id: id.to_string(),
+        name: name.to_string(),
+        backend: backend,
+        direction: direction,
+        is_default: true,
+        min_channels: 1,
+        max_channels: if direction == StreamDirection.Output { 8 } else { 2 },
+        default_sample_rate: rate,
+        supported_formats: List.from([SampleFormat.I16, SampleFormat.F32]),
+    }
 }
 
 priv fn decode_utf16_fixed(units: &[u16; 32]): String {
@@ -316,6 +348,15 @@ fn list_devices(): List<DeviceInfo> {
         for d in list_coreaudio_devices().iter() {
             out.push(d.clone())
         }
+    } else if os == Os.Ios {
+        let rate = session_sample_rate() orelse 48000
+        out.push(
+            system_device("coreaudio:out", "System output", BackendKind.CoreAudio, StreamDirection.Output, rate),
+        )
+        out.push(system_device("coreaudio:in", "System input", BackendKind.CoreAudio, StreamDirection.Input, rate))
+    } else if os == Os.Android {
+        out.push(system_device("aaudio:out", "System output", BackendKind.AAudio, StreamDirection.Output, 48000))
+        out.push(system_device("aaudio:in", "System input", BackendKind.AAudio, StreamDirection.Input, 48000))
     } else if os == Os.Linux {
         // Attempt PulseAudio / PipeWire socket enumeration first.
         match default_pulse_socket_path() {
@@ -719,6 +760,11 @@ fn negotiate_coreaudio_params(
     )
 }
 
+/// Only systems that interrupt apps have backends that wait, and `Null` so that it can be tested.
+priv fn follows_interruptions(backend: BackendKind): bool {
+    backend == BackendKind.AAudio || backend == BackendKind.CoreAudio || backend == BackendKind.Null
+}
+
 priv fn validate_null_device(config: &StreamConfig, output: bool): Result<(), AudioError> {
     let device = &config.device_id
     match *device {
@@ -736,8 +782,8 @@ priv fn validate_null_device(config: &StreamConfig, output: bool): Result<(), Au
     Result.Ok(())
 }
 
-/// Live audio output stream handle backed by WASAPI/WinMM (Windows), Core Audio (macOS),
-/// PulseAudio/PipeWire or ALSA (Linux), or Null.
+/// Live audio output stream handle backed by WASAPI/WinMM (Windows), Core Audio (macOS, iOS),
+/// AAudio (Android), PulseAudio/PipeWire or ALSA (Linux), or Null.
 ///
 /// All audio callback invocations happen on a dedicated OS thread (or synchronously via
 /// `OfflineRenderer.render`) with zero heap allocation on the callback path.
@@ -772,7 +818,7 @@ OutputStream {
         callback: F,
     ): Result<OutputStream, AudioError> {
         config.validate()?
-        let chosen = config.backend orelse detect_backend()
+        let chosen = chosen_backend(&config)?
         if chosen == BackendKind.Null {
             validate_null_device(&config, true)?
         }
@@ -787,10 +833,17 @@ OutputStream {
             }
         }
         if chosen == BackendKind.CoreAudio {
-            if os == Os.MacOs {
+            if os == Os.MacOs || os == Os.Ios {
                 return open_coreaudio_output_with(config, counters, state, callback)
             } else {
-                return Result.Err(AudioError.Unsupported("Core Audio backend requires macOS".to_string()))
+                return Result.Err(AudioError.Unsupported("Core Audio backend requires macOS or iOS".to_string()))
+            }
+        }
+        if chosen == BackendKind.AAudio {
+            if os == Os.Android {
+                return open_aaudio_output(config, counters, state, callback)
+            } else {
+                return Result.Err(AudioError.Unsupported("AAudio backend requires Android".to_string()))
             }
         }
         if chosen == BackendKind.Alsa {
@@ -829,7 +882,7 @@ OutputStream {
             let mut rt = RtBuffer.new(sr, ch, buf_frames)
             let mut frame_pos: u64 = 0
             while !c_thread.get().stop_flag.load() {
-                if c_thread.get().paused.load() {
+                if c_thread.get().paused.load() || audio_interrupted() {
                     sleep(Duration.from_millis(5))
                     continue
                 }
@@ -873,7 +926,7 @@ OutputStream {
         callback: F,
     ): Result<OutputStream, AudioError> {
         config.validate()?
-        let chosen = config.backend orelse detect_backend()
+        let chosen = chosen_backend(&config)?
         if chosen == BackendKind.Null {
             validate_null_device(&config, true)?
         }
@@ -893,7 +946,7 @@ OutputStream {
             }
         }
         if chosen == BackendKind.CoreAudio {
-            if os == Os.MacOs {
+            if os == Os.MacOs || os == Os.Ios {
                 return open_coreaudio_output_with(
                     config,
                     counters,
@@ -901,7 +954,19 @@ OutputStream {
                     |cb: &mut F, out: &mut RtBuffer, ctx: CallbackContext| { cb(out, ctx) },
                 )
             } else {
-                return Result.Err(AudioError.Unsupported("Core Audio backend requires macOS".to_string()))
+                return Result.Err(AudioError.Unsupported("Core Audio backend requires macOS or iOS".to_string()))
+            }
+        }
+        if chosen == BackendKind.AAudio {
+            if os == Os.Android {
+                return open_aaudio_output(
+                    config,
+                    counters,
+                    callback,
+                    |cb: &mut F, out: &mut RtBuffer, ctx: CallbackContext| { cb(out, ctx) },
+                )
+            } else {
+                return Result.Err(AudioError.Unsupported("AAudio backend requires Android".to_string()))
             }
         }
         if chosen == BackendKind.Alsa {
@@ -946,7 +1011,7 @@ OutputStream {
             let mut rt = RtBuffer.new(sr, ch, buf_frames)
             let mut frame_pos: u64 = 0
             while !c_thread.get().stop_flag.load() {
-                if c_thread.get().paused.load() {
+                if c_thread.get().paused.load() || audio_interrupted() {
                     sleep(Duration.from_millis(5))
                     continue
                 }
@@ -1028,7 +1093,7 @@ OutputStream {
         if self.closed {
             return StreamState.Closed
         }
-        if self.counters.get().paused.load() {
+        if self.counters.get().paused.load() || self.interrupted() {
             return StreamState.Paused
         }
         if self.counters.get().running.load() {
@@ -1060,6 +1125,11 @@ OutputStream {
     /// Returns the stream configuration.
     fn config(&self): &StreamConfig {
         &self.config_val
+    }
+
+    /// Whether a mobile system or `interrupt_audio` holds this stream back. It starts again by itself.
+    fn interrupted(&self): bool {
+        !self.closed && follows_interruptions(self.backend_val) && audio_interrupted()
     }
 
     /// Whether the underlying device was invalidated or disconnected.
@@ -1600,7 +1670,7 @@ InputStream {
         callback: F,
     ): Result<InputStream, AudioError> {
         config.validate()?
-        let chosen = config.backend orelse detect_backend()
+        let chosen = chosen_backend(&config)?
         if chosen == BackendKind.Null {
             validate_null_device(&config, false)?
         }
@@ -1614,10 +1684,17 @@ InputStream {
             }
         }
         if chosen == BackendKind.CoreAudio {
-            if os == Os.MacOs {
+            if os == Os.MacOs || os == Os.Ios {
                 return open_coreaudio_input_with(config, counters, state, callback)
             } else {
-                return Result.Err(AudioError.Unsupported("Core Audio capture requires macOS".to_string()))
+                return Result.Err(AudioError.Unsupported("Core Audio capture requires macOS or iOS".to_string()))
+            }
+        }
+        if chosen == BackendKind.AAudio {
+            if os == Os.Android {
+                return open_aaudio_input(config, counters, state, callback)
+            } else {
+                return Result.Err(AudioError.Unsupported("AAudio capture requires Android".to_string()))
             }
         }
         if chosen == BackendKind.Alsa {
@@ -1656,7 +1733,7 @@ InputStream {
             rt.clear()
             let mut frame_pos: u64 = 0
             while !c_thread.get().stop_flag.load() {
-                if c_thread.get().paused.load() {
+                if c_thread.get().paused.load() || audio_interrupted() {
                     sleep(Duration.from_millis(5))
                     continue
                 }
@@ -1693,7 +1770,7 @@ InputStream {
         callback: F,
     ): Result<InputStream, AudioError> {
         config.validate()?
-        let chosen = config.backend orelse detect_backend()
+        let chosen = chosen_backend(&config)?
         if chosen == BackendKind.Null {
             validate_null_device(&config, false)?
         }
@@ -1712,7 +1789,7 @@ InputStream {
             }
         }
         if chosen == BackendKind.CoreAudio {
-            if os == Os.MacOs {
+            if os == Os.MacOs || os == Os.Ios {
                 return open_coreaudio_input_with(
                     config,
                     counters,
@@ -1720,7 +1797,19 @@ InputStream {
                     |cb: &mut F, input: &RtBuffer, ctx: CallbackContext| { cb(input, ctx) },
                 )
             } else {
-                return Result.Err(AudioError.Unsupported("Core Audio capture requires macOS".to_string()))
+                return Result.Err(AudioError.Unsupported("Core Audio capture requires macOS or iOS".to_string()))
+            }
+        }
+        if chosen == BackendKind.AAudio {
+            if os == Os.Android {
+                return open_aaudio_input(
+                    config,
+                    counters,
+                    callback,
+                    |cb: &mut F, input: &RtBuffer, ctx: CallbackContext| { cb(input, ctx) },
+                )
+            } else {
+                return Result.Err(AudioError.Unsupported("AAudio capture requires Android".to_string()))
             }
         }
         if chosen == BackendKind.Alsa {
@@ -1769,7 +1858,7 @@ InputStream {
                 rt.clear()
                 let mut frame_pos: u64 = 0
                 while !c_thread.get().stop_flag.load() {
-                    if c_thread.get().paused.load() {
+                    if c_thread.get().paused.load() || audio_interrupted() {
                         sleep(Duration.from_millis(5))
                         continue
                     }
@@ -1832,6 +1921,11 @@ InputStream {
 }
 
 InputStream {
+    /// Whether a mobile system or `interrupt_audio` holds this stream back. It starts again by itself.
+    fn interrupted(&self): bool {
+        !self.closed && follows_interruptions(self.backend_val) && audio_interrupted()
+    }
+
     /// Whether the capture device was invalidated or disconnected.
     fn device_lost(&self): bool {
         self.counters.get().device_lost.load()
@@ -4075,16 +4169,35 @@ priv fn list_coreaudio_devices(): List<DeviceInfo> {
     out
 }
 
+/// iOS chooses the route itself, so only its own default can be named.
+priv fn check_ios_device(config: &StreamConfig, only: str): Result<(), AudioError> {
+    match config.device_id {
+        Option.Some(id) if !id.is_empty() && id.as_str() != only => Result.Err(
+            AudioError.DeviceError(format("unknown audio device: {id}; iOS chooses the route, expected {only}")),
+        ),
+        _ => Result.Ok(()),
+    }
+}
+
+/// Start a paused or interrupted queue. On iOS the session must be active again first.
+priv unsafe fn restart_queue(syms: &AudioToolboxSyms, aq: CPtr<CVoid>, direction: StreamDirection): bool {
+    prepare_session(direction).is_ok() && (syms.start)(aq, CPtr.null()) == noErr
+}
+
 priv fn open_coreaudio_output_with<S: Send, F: FnMut(&mut S, &mut RtBuffer, CallbackContext) + Send>(
     config: StreamConfig,
     counters: Shared<StreamCounters>,
     state: S,
     callback: F,
 ): Result<OutputStream, AudioError> {
-    if os != Os.MacOs {
-        return Result.Err(AudioError.Unsupported("Core Audio backend requires macOS".to_string()))
+    if os != Os.MacOs && os != Os.Ios {
+        return Result.Err(AudioError.Unsupported("Core Audio backend requires macOS or iOS".to_string()))
     }
     let _ = negotiate_coreaudio_params(&config, StreamDirection.Output)?
+    if os == Os.Ios {
+        check_ios_device(&config, "coreaudio:out")?
+    }
+    prepare_session(StreamDirection.Output)?
     let ready: Channel<Result<(), AudioError>> = Channel.bounded(1)
     let ready_tx = ready.clone()
     let c_thread = counters.clone()
@@ -4203,18 +4316,28 @@ priv fn open_coreaudio_output_with<S: Send, F: FnMut(&mut S, &mut RtBuffer, Call
 
         let _ = ready_tx.send(Result.Ok(()))
         let mut was_paused = false
+        let mut restarts = restart_count()
+        let resets = reset_count()
         while !c_thread.get().stop_flag.load() {
-            let is_paused = c_thread.get().paused.load()
+            if resets != reset_count() {
+                // The iOS media server restarted: this queue is dead.
+                c_thread.get().mark_device_lost()
+                break
+            }
+            let is_paused = c_thread.get().paused.load() || audio_interrupted()
             if is_paused && !was_paused {
                 unsafe {
                     let _ = (syms.pause)(aq)
                 }
                 was_paused = true
-            } else if !is_paused && was_paused {
-                unsafe {
-                    let _ = (syms.start)(aq, CPtr.null())
+            } else if !is_paused && (was_paused || restarts != restart_count()) {
+                restarts = restart_count()
+                // The system may still hold the device, so keep asking.
+                was_paused = unsafe { !restart_queue(&syms, aq, StreamDirection.Output) }
+                if was_paused {
+                    sleep(Duration.from_millis(100))
+                    continue
                 }
-                was_paused = false
             }
             if is_paused {
                 sleep(Duration.from_millis(5))
@@ -4277,10 +4400,14 @@ priv fn open_coreaudio_input_with<S: Send, F: FnMut(&mut S, &RtBuffer, CallbackC
     state: S,
     callback: F,
 ): Result<InputStream, AudioError> {
-    if os != Os.MacOs {
-        return Result.Err(AudioError.Unsupported("Core Audio capture requires macOS".to_string()))
+    if os != Os.MacOs && os != Os.Ios {
+        return Result.Err(AudioError.Unsupported("Core Audio capture requires macOS or iOS".to_string()))
     }
     let _ = negotiate_coreaudio_params(&config, StreamDirection.Input)?
+    if os == Os.Ios {
+        check_ios_device(&config, "coreaudio:in")?
+    }
+    prepare_session(StreamDirection.Input)?
     let ready: Channel<Result<(), AudioError>> = Channel.bounded(1)
     let ready_tx = ready.clone()
     let c_thread = counters.clone()
@@ -4382,18 +4509,28 @@ priv fn open_coreaudio_input_with<S: Send, F: FnMut(&mut S, &RtBuffer, CallbackC
         let mut rt = RtBuffer.new(sr, ch, buf_frames)
         let mut frame_pos: u64 = 0
         let mut was_paused = false
+        let mut restarts = restart_count()
+        let resets = reset_count()
         while !c_thread.get().stop_flag.load() {
-            let is_paused = c_thread.get().paused.load()
+            if resets != reset_count() {
+                // The iOS media server restarted: this queue is dead.
+                c_thread.get().mark_device_lost()
+                break
+            }
+            let is_paused = c_thread.get().paused.load() || audio_interrupted()
             if is_paused && !was_paused {
                 unsafe {
                     let _ = (syms.pause)(aq)
                 }
                 was_paused = true
-            } else if !is_paused && was_paused {
-                unsafe {
-                    let _ = (syms.start)(aq, CPtr.null())
+            } else if !is_paused && (was_paused || restarts != restart_count()) {
+                restarts = restart_count()
+                // The system may still hold the device, so keep asking.
+                was_paused = unsafe { !restart_queue(&syms, aq, StreamDirection.Input) }
+                if was_paused {
+                    sleep(Duration.from_millis(100))
+                    continue
                 }
-                was_paused = false
             }
             if is_paused {
                 sleep(Duration.from_millis(5))

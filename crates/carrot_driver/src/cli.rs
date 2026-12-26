@@ -1091,6 +1091,15 @@ fn lint() -> Command {
                 flag("dry-run", "With --fix: print the diff and write nothing"),
                 flag("list", "Print every lint with its code and default level"),
                 option("explain", "lint", "Print the reference entry for a lint (a name or a code)"),
+                option(
+                    "target",
+                    "triple",
+                    "Lint the program as it is for that platform (default: the host; the triples are those of `carrot build`)",
+                )
+                .id("triple"),
+                features_option(),
+                no_default_features(),
+                all_features(),
                 jobs("Parse and check on at most n threads (default: CARROT_JOBS, then the number of CPUs)"),
                 const_steps(),
             ])

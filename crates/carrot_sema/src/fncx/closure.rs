@@ -197,6 +197,74 @@ impl FnCx<'_> {
         }
     }
 
+    /// The argument `e` of a parameter whose type is the bare type parameter `param`, with `&f` of a closure `f` turned
+    /// into a view of `f` when a closure interface bounds `param` (CL12). The callee then has a closure to call, and `f`
+    /// stays borrowed for as long as the callee may keep the view. Any other argument is unchanged.
+    pub(super) fn closure_view_arg(
+        &mut self,
+        e: tir::Expr,
+        param: &Ty,
+        names: &[String],
+        bounds: &[Vec<crate::generics::Bound>],
+    ) -> tir::Expr {
+        let Ty::Param(name) = param else { return e };
+        let bounded = names
+            .iter()
+            .position(|n| n.as_str() == &**name)
+            .and_then(|k| bounds.get(k))
+            .is_some_and(|bs| bs.iter().any(|b| matches!(b, crate::generics::Bound::Fn(..))));
+        let Ty::Ref { mutable, inner } = &e.ty else { return e };
+        if !bounded {
+            return e;
+        }
+        let Some((sig, kind)) = self.globals.fn_call_sig(inner, &self.bounds) else { return e };
+        let span = e.span;
+        let (needs, fix) = match kind {
+            FnKind::Fn => (None, ""),
+            FnKind::FnMut if *mutable => (None, ""),
+            FnKind::FnMut => (Some("changes what it captures, so it is borrowed with `&mut`"), "&mut "),
+            FnKind::FnOnce => (Some("is consumed by its call, so it is passed by value"), ""),
+        };
+        if let Some(needs) = needs {
+            let written = match &e.kind {
+                tir::ExprKind::Ref { place, .. } => Some(Span::new(span.file, span.lo, place.span.lo)),
+                _ => None,
+            };
+            let d = self.diags.error(
+                Code::BOUND_NOT_SATISFIED,
+                span,
+                format!("this closure is `{}`: it {needs}", kind.name()),
+            );
+            if let Some(op) = written {
+                d.suggest_safe(
+                    op,
+                    if fix.is_empty() { "pass the closure itself" } else { "borrow it exclusively" },
+                    fix,
+                );
+            }
+            return error_expr(span);
+        }
+        // A copy of a shared borrow may go wherever the closure may be shared; an exclusive one goes nowhere else.
+        let shared = kind == FnKind::Fn && self.globals.marker_violation(inner, true, &self.bounds).is_none();
+        let why: Option<std::sync::Arc<str>> = (!shared).then(|| "it borrows a closure that is not `Sync`".into());
+        let held = match &e.kind {
+            tir::ExprKind::Ref { place, .. } => carrot_tir::place::place_root(place)
+                .map(|root| format!("borrows `{}`", self.locals[root.0].name).into()),
+            _ => None,
+        };
+        let send = tir::FnSend {
+            retains_views: inner.closure_retains_views(),
+            observes_drop: false,
+            ok: shared,
+            why: why.clone(),
+            sync_ok: shared,
+            sync_why: why,
+            held: held.or_else(|| Some("borrows another closure".into())),
+        };
+        let ty = Ty::Fn { sig: std::sync::Arc::new(sig), kind, borrowed: true, send };
+        mk(tir::ExprKind::ClosureView(Box::new(e)), ty, span)
+    }
+
     /// The locals visible where the closure is written, innermost first, for capture-on-use.
     fn visible_locals(&self) -> Vec<OuterLocal> {
         let mut out: Vec<OuterLocal> = Vec::new();
@@ -912,6 +980,7 @@ fn walk(e: &tir::Expr, captures: &[tir::Capture], globals: &Globals, usage: &mut
         // Boxing moves (or copies) the value into the box; `downcast` consumes the box; `is` only reads it.
         K::BoxAny { value, .. } => walk(value, captures, globals, usage, Mode::Move),
         K::AnyIs { value, .. } => walk(value, captures, globals, usage, Mode::Use),
+        K::AnyDowncastRef { value, .. } | K::ClosureView(value) => walk(value, captures, globals, usage, Mode::Use),
         K::AnyDowncast { value, .. } => walk(value, captures, globals, usage, Mode::Move),
         K::AnyUpcast { value, .. } => walk(value, captures, globals, usage, Mode::Move),
         K::AnyCall { recv, params, args, .. } => {

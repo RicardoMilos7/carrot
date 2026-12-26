@@ -1,0 +1,81 @@
+//@ compile-fail
+// What a lent closure may not do (CL12, issue #2125).
+
+fn once<R, F: FnOnce(i32): R>(f: F): R {
+    f(1)
+}
+
+fn keep<F: Fn(i32): i32>(f: F): F {
+    f
+}
+
+fn same<F: Fn()>(f: F): F {
+    f
+}
+
+fn own(f: Fn(i32): i32): i32 {
+    f(1)
+}
+
+fn escapes(): Fn(i32): i32 {
+    let base = 1
+    let add = |x: i32| x + base
+    keep(&add) //~ E0171
+}
+
+fn main() {
+    let mut sum = 0
+    let mut add = |x: i32| { sum = sum + x }
+    once(&add) //~ E0141
+    once(&mut add)
+
+    let text = String.from("a")
+    let take: FnOnce(i32): String = |x| text
+    let _ = once(&take) //~ E0141
+
+    let base = 5
+    let plus = |x: i32| x + base
+    let _ = own(&plus) //~ E0003
+
+    let mut call: Fn(i32): i32 = |x| x + 1
+    let view = keep(&call)
+    call = |x| x + 2 //~ E0111
+    println("{view(1)}")
+
+    let greet = || println("hi")
+    let handle = thread.spawn(&greet) //~ E0171
+    handle.join()
+
+    let mut kept = keep(&plus)
+    {
+        let inner = |x: i32| x + base
+        kept = keep(&inner) //~ E0123
+    }
+    println("{kept(1)}")
+
+    let mut count = 0
+    let mut bump = || { count = count + 1 }
+    task.scope(|s| {
+        s.spawn(&mut bump) //~ E0280
+    })
+    let shout = || println("{base}")
+    task.scope(|s| {
+        s.spawn(&shout)
+        s.spawn(&shout)
+        let inner = || println("{base}")
+        s.spawn(&inner) //~ E0171
+    })
+    task.scope(|s| {
+        s.spawn(same(|| println("{base}"))) //~ E0171
+        let alias = &shout
+        s.spawn(alias) //~ E0171
+    })
+    thread.scope(|s| {
+        let inner = || println("{base}")
+        let _ = s.spawn(&inner) //~ E0171
+    })
+    let other = |x: i32| x + base
+    let held = keep(&other)
+    drop(other) //~ E0111
+    println("{held(1)}")
+}

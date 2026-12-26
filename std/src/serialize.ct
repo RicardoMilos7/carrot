@@ -1607,6 +1607,69 @@ fn deserialize_list<T: Deserialize, D: Deserializer>(d: &mut D): Result<List<T>,
     Result.Ok(out)
 }
 
+/// Writes an array as a sequence of its elements, also for `[u8; N]`.
+///
+/// ```
+/// let mut s = TextSerializer.new()
+/// serialize_array(&mut s, &[5, 6]).unwrap()
+/// assert_eq(s.finish(), String.from("[5, 6]"))
+/// ```
+fn serialize_array<T: Serialize, const N: usize, S: Serializer>(s: &mut S, value: &[T; N]): Result<(), DeError> {
+    s.begin_seq(N)?
+    for item in value.iter() {
+        item.serialize(s)?
+    }
+    s.end_seq()
+}
+
+/// Reads a sequence of exactly `N` elements into an array. A shorter or a longer sequence is an error; the reader
+/// stops at the first element too many, so a longer input costs nothing more. The elements read before an error are
+/// dropped.
+///
+/// ```
+/// let mut d = TextDeserializer.new("[5, 6]")
+/// let xs: Result<[i32; 2], DeError> = deserialize_array(&mut d)
+/// assert_eq(xs.unwrap(), [5, 6])
+/// ```
+fn deserialize_array<T: Deserialize, const N: usize, D: Deserializer>(d: &mut D): Result<[T; N], DeError> {
+    d.begin_seq()?
+    let mut items = List<T>.with_capacity(N)
+    loop {
+        let more = d.has_next_seq_element()?
+        if !more {
+            break
+        }
+        let at = items.len()
+        if at == N {
+            return Result.Err(DeError.new(format("expected {N} elements in an array, found more")))
+        }
+        match T.deserialize(d) {
+            Result.Ok(item) => items.push(item),
+            Result.Err(e) => return Result.Err(e.index(at)),
+        }
+    }
+    if items.len() != N {
+        return Result.Err(DeError.new(format("expected {N} elements in an array, found {items.len()}")))
+    }
+    d.end_seq()?
+    Result.Ok(list_to_array(items))
+}
+
+/// The elements of `items` as an array of the same length. The caller has checked that there are `N` of them.
+priv fn list_to_array<T, const N: usize>(items: List<T>): [T; N] {
+    let mut items = items
+    assert(items.len == N)
+    if mem.size_of<[T; N]>() == 0 {
+        // Nothing is stored and the list has no allocation to read from; any address holds such an array.
+        items.len = 0
+        return unsafe { __read(&items as CPtr<List<T>> as CPtr<[T; N]>) }
+    }
+    // The array takes the elements over, so the list is left with none to drop and frees only its storage.
+    let out = unsafe { __read(items.ptr as CPtr<[T; N]>) }
+    items.len = 0
+    out
+}
+
 /// Writes a map with `String` keys. A key's and a value's error are not extended here; the impl that writes a
 /// struct field or sequence element wraps them.
 ///
@@ -2019,6 +2082,13 @@ priv fn serialize_value_bytes<S: Serializer>(value: &List<u8>, s: &mut S): Resul
 
 priv fn serialize_value_list<T: Serialize, S: Serializer>(value: &List<T>, s: &mut S): Result<(), DeError> {
     serialize_list(s, value)
+}
+
+priv fn serialize_value_array<T: Serialize, const N: usize, S: Serializer>(
+    value: &[T; N],
+    s: &mut S,
+): Result<(), DeError> {
+    serialize_array(s, value)
 }
 
 priv fn serialize_value_map<V: Serialize, S: Serializer>(value: &Map<String, V>, s: &mut S): Result<(), DeError> {

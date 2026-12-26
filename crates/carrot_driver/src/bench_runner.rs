@@ -205,7 +205,7 @@ pub(crate) fn run(args: &Args) -> ExitCode {
         };
         let stage_root =
             carrot_query::workspace::target_dir(pkg_dir).join("carrot").join(&args.profile.dir).join("targets");
-        let staged = match crate::targets::stage_wrapper(pkg_dir, &target, &stage_root) {
+        let staged = match crate::targets::stage_wrapper(pkg_dir, &target, &stage_root, args.lock_mode(pkg_dir)) {
             Ok(dir) => dir,
             Err(msg) => {
                 eprintln!("error: {msg}");
@@ -340,13 +340,14 @@ fn run_packages(args: &Args, owned: Option<&OwnedTarget>) -> ExitCode {
         if let Some(ref pkg_dir) = package.dir {
             let stage_root = binaries.path.join("targets");
             for bench_t in crate::targets::discover(pkg_dir, crate::targets::TargetKind::Bench) {
-                let staged = match crate::targets::stage_wrapper(pkg_dir, &bench_t, &stage_root) {
-                    Ok(dir) => dir,
-                    Err(msg) => {
-                        eprintln!("error: {msg}");
-                        return ExitCode::from(1);
-                    }
-                };
+                let staged =
+                    match crate::targets::stage_wrapper(pkg_dir, &bench_t, &stage_root, args.lock_mode(pkg_dir)) {
+                        Ok(dir) => dir,
+                        Err(msg) => {
+                            eprintln!("error: {msg}");
+                            return ExitCode::from(1);
+                        }
+                    };
                 let bench_exe = binaries
                     .path
                     .join(format!("{}_bench_{}", package.name, bench_t.name))

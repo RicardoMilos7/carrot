@@ -607,6 +607,8 @@ crate::codec_enum!(ExprKind {
     18 => AnyCall { recv, iface, slot, params, args, eval_order },
     19 => AnyIs { value, target, type_id },
     20 => AnyDowncast { value, target, type_id },
+    201 => AnyDowncastRef { value, target, type_id },
+    202 => ClosureView(f0),
     21 => AnyUpcast { value, from, slot },
     22 => StringAsStr(f0),
     23 => Block(f0),

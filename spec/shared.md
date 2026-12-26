@@ -218,6 +218,15 @@ m.into_inner(): T               // takes the value out
   an outer holder or return a view into the protected value (E0171). It can return an owned result.
 * The closure's bound is `FnOnce`, so the captures of the closure move into it (`spec/memory-rules.md`, CL2). To use a
   non-`Copy` local both inside and outside a lock closure, keep a second `Shared` handle for the inside.
+* **No allocation for each call.** Taking and releasing a lock allocates nothing, also when the task has to wait. The
+  closure costs nothing when it captures nothing. One that captures is made once and lent (`spec/memory-rules.md`, CL12):
+
+  ```
+  let add = |n: &mut i32| { *n += step }
+  for _ in 0..100 { m.lock(&add) }        // one record in total
+  ```
+
+  The same holds for `RwLock<T>` and for the closures of `Condvar`. A new `Mutex`, `RwLock`, or `Condvar` allocates its state.
 * `Mutex<T>` is `Send` when `T` is `Send`, and `Sync` when `T` is `Send` (the mutex lets only one task at a time touch
   the value, so `T` need not be `Sync`).
 * **No poisoning.** A panic aborts the process (`spec/tasks.md`, TK8), so no task can see a lock that a panicking task

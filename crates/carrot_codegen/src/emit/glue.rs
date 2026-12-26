@@ -397,7 +397,15 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                 let env = self.builder.build_extract_value(v, 1, "").map_err(llvm_err)?.into_pointer_value();
                 let drop = self.builder.build_extract_value(v, 2, "").map_err(llvm_err)?.into_pointer_value();
                 let drop_ty = self.cx.void_type().fn_type(&[ptr_ty.into()], false);
+                // A value without a destructor owns no record.
+                let owned = self.builder.build_is_not_null(drop, "closure.owned").map_err(llvm_err)?;
+                let destroy = self.new_block("closure.destroy");
+                let after = self.new_block("closure.destroyed");
+                self.builder.build_conditional_branch(owned, destroy, after).map_err(llvm_err)?;
+                self.builder.position_at_end(destroy);
                 self.builder.build_indirect_call(drop_ty, drop, &[env.into()], "").map_err(llvm_err)?;
+                self.builder.build_unconditional_branch(after).map_err(llvm_err)?;
+                self.builder.position_at_end(after);
                 Ok(())
             }
             // A box owns its heap allocation: run the concrete type's drop through the vtable, then free it.

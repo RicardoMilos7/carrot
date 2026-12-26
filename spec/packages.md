@@ -156,6 +156,12 @@ lockfile does not record fails before anything is fetched. Without a lockfile, `
 graph (there is nothing to pin) and fails for one with a git or an official package. Tests: `carrot_test_driver check_packages`, `resolve.rs`
 (`an_existing_lockfile_is_kept_current_and_locked_reports_why`, `differences_name_each_change`).
 
+An example, an integration test, or a bench is a package of its own that depends on the package it belongs to (BT10). It
+uses that package's lockfile: `--locked` compares the target's graph with `carrot.lock` beside the package's manifest (the
+workspace root's in a workspace), so a current lockfile passes for every target and a stale one is refused by the commands
+that build them (issue #2123). Tests: `crates/carrot_driver/tests/build_tool_issues.rs`
+(`locked_targets_use_the_lockfile_of_their_package`).
+
 **PKG9. The loader reads the lockfile.** The package loader finds a git dependency in the checkout of the commit the
 entry package's lockfile records for its repository and reference, everywhere in the graph. A git dependency the
 lockfile does not record, or whose checkout is missing, is a load error that says to run `carrot build`; the loader
@@ -503,6 +509,10 @@ platform names of PKG27 (a bad platform is an error with its line) and applies o
 The tables are **additive**: a package's libraries on a platform are `[link]`'s followed by the matching target tables',
 in file order, without duplicates; a target table does not replace `[link]`. There is no `search` key: a library in an
 unusual place is found through the linker's variables (`LIBRARY_PATH`, `LIB`) or `CARROT_CC` flags.
+
+For `wasm32-browser`, a value names a WebAssembly object or archive by its path, and `[target.browser.link]` is its table;
+any other value is refused (`spec/wasm-browser.md`, WB8). Those files decide which C functions the program may declare, so
+`carrot check` reads them too.
 
 A build links the libraries of **every package in its graph** (the entry package, dependencies, and what they reach, as
 loaded by PKG25-PKG27 and PKG30, so an inactive optional or target dependency contributes nothing). They are merged,

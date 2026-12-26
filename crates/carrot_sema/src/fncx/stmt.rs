@@ -263,6 +263,8 @@ impl FnCx<'_> {
             K::BoxAny { value, .. }
             | K::AnyIs { value, .. }
             | K::AnyDowncast { value, .. }
+            | K::AnyDowncastRef { value, .. }
+            | K::ClosureView(value)
             | K::AnyUpcast { value, .. }
             | K::StringAsStr(value)
             | K::Unary(_, value)

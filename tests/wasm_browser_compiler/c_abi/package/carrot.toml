@@ -1,0 +1,6 @@
+[package]
+name = "falling"
+version = "0.1.0"
+
+[target.browser.link]
+libs = ["./libbodies.a"]

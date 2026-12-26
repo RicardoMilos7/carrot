@@ -26,6 +26,10 @@ struct LintArgs {
     const_steps: Option<u64>,
     /// `-j`: the most parser threads.
     jobs: Option<usize>,
+    /// `--target <triple>`: lint the program as it is for that platform (`spec/lint.md`, LN55).
+    cross: Option<carrot_tir::target::Target>,
+    /// `--features`, `--no-default-features`, and `--all-features` (`spec/packages.md`, PKG31).
+    features: carrot_query::package::FeatureRequest,
 }
 
 fn parse(argv: &[String]) -> Result<LintArgs, String> {
@@ -39,6 +43,8 @@ fn parse(argv: &[String]) -> Result<LintArgs, String> {
         diagnostics: DiagnosticOptions::default(),
         const_steps: None,
         jobs: None,
+        cross: None,
+        features: Default::default(),
     };
     let mut target = None;
     let mut it = argv.iter();
@@ -58,6 +64,16 @@ fn parse(argv: &[String]) -> Result<LintArgs, String> {
                 args.levels.push(("warnings".to_string(), Level::Deny));
             }
             "-j" | "--jobs" => args.jobs = Some(parse_jobs(&mut it, inline, a)?),
+            "--target" => {
+                let triple = option_value(&mut it, inline, a, "a target triple")?;
+                args.cross = Some(carrot_tir::target::Target::parse(&triple)?);
+            }
+            "--features" => {
+                let list = option_value(&mut it, inline, a, "a list of features")?;
+                args.features.items.extend(carrot_query::features::split_request(&list));
+            }
+            "--no-default-features" => args.features.no_default_features = flag_without_value(a, inline)?,
+            "--all-features" => args.features.all_features = flag_without_value(a, inline)?,
             "--fix" => args.fix = flag_without_value(a, inline)?,
             "--dry-run" => args.dry_run = flag_without_value(a, inline)?,
             "--list" => args.list = flag_without_value(a, inline)?,
@@ -115,6 +131,7 @@ pub(crate) fn run(argv: &[String]) -> ExitCode {
     if let Some(name) = &args.explain {
         return explain(name);
     }
+    carrot_tir::target::set(args.cross);
     let options = CompileOptions {
         profile: crate::profile::Profile::dev(),
         debug: false,
@@ -138,7 +155,7 @@ pub(crate) fn run(argv: &[String]) -> ExitCode {
         report_clean: false,
         run_build_scripts: true,
         locked: false,
-        features: Default::default(),
+        features: args.features.clone(),
         offline: false,
         jobs: jobs_or_default(args.jobs),
         sanitize: Default::default(),

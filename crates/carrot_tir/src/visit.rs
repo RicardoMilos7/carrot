@@ -72,6 +72,8 @@ pub fn walk_expr<V: Visit + ?Sized>(v: &mut V, e: &Expr) {
         | K::AnyView { place: inner, .. }
         | K::AnyIs { value: inner, .. }
         | K::AnyDowncast { value: inner, .. }
+        | K::AnyDowncastRef { value: inner, .. }
+        | K::ClosureView(inner)
         | K::AnyUpcast { value: inner, .. }
         | K::StringAsStr(inner)
         | K::Unary(_, inner)
@@ -215,6 +217,8 @@ pub fn walk_expr_mut<V: VisitMut + ?Sized>(v: &mut V, e: &mut Expr) {
         | K::AnyView { place: inner, .. }
         | K::AnyIs { value: inner, .. }
         | K::AnyDowncast { value: inner, .. }
+        | K::AnyDowncastRef { value: inner, .. }
+        | K::ClosureView(inner)
         | K::AnyUpcast { value: inner, .. }
         | K::StringAsStr(inner)
         | K::Unary(_, inner)

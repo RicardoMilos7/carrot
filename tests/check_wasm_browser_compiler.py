@@ -26,6 +26,7 @@ from check_wasm import (
 
 FIXTURES = ROOT / "tests" / "wasm_browser_compiler"
 TARGET = ("--target", "wasm32-browser")
+EXE = ".exe" if os.name == "nt" else ""
 LEGACY_TARGET = ("--target", "wasm32-unknown-unknown")
 # There is no browser line-oriented stdin. The rest of the portable roster
 # includes argv (supplied explicitly, not the ambient environment), stdout,
@@ -34,6 +35,7 @@ PROGRAMS = tuple(item for item in WASI_PROGRAMS if item != "m24_stdlib/io_stdin_
 UNIT_TESTS = tuple(item for item in WASI_UNIT_TESTS if not item[0].startswith("wasm/")) + (
     ("m24_stdlib/float_math_exact.ct", "", 4),
     ("m24_stdlib/float_parse_binary64.ct", "", 4),
+    ("m24_stdlib/float_parse_binary32.ct", "", 6),
 )
 
 
@@ -164,7 +166,7 @@ def program_matrix(carrot, node, profile, cwd, env):
     modules = []
     for i, relative in enumerate(PROGRAMS):
         case = parity_case(relative)
-        native = cwd / f"native-{i}"
+        native = cwd / f"native-{i}{EXE}"
         artifact = cwd / f"browser-{i}.wasm"
         build(carrot, case, profile, native, (), cwd, env)
         compare(f"native {relative}", run([native, *case.args], cwd=cwd, env=env), case.expected)
@@ -186,7 +188,7 @@ def program_matrix(carrot, node, profile, cwd, env):
     modules.append(caller_slot_contracts(carrot, node, profile, cwd, env))
     source = FIXTURES / "numeric.ct"
     numeric = Case(source, source)
-    native = cwd / "numeric-native"
+    native = cwd / f"numeric-native{EXE}"
     artifact = cwd / "numeric.wasm"
     expected = (0, b"numeric 1.25 -0.5\n", b"")
     build(carrot, numeric, profile, native, (), cwd, env)
@@ -251,6 +253,122 @@ def typed_interop(carrot, node, engine, browser, profile, cwd, env):
     in_browser(engine, browser, folder, script.name, expected, cwd, env)
 
 
+C_ABI = FIXTURES / "c_abi"
+# The output of the same C and Carrot sources built natively (x86-64, no floating-point contraction).
+C_ABI_OUTPUT = b"""3 4.5 7
+1.5 2.25 3.125
+0 4999999999
+-744934467 -56 18446744073709551010
+2 4 6
+42
+3 2 1
+42
+3 6 9
+320
+41 42 2 0
+102 67 0
+"""
+BODIES_OUTPUT = b"0.49629623 1.4962962 568\n"
+
+
+def c_object(clang, source, output, cwd, env, *flags):
+    success(run([clang, "--target=wasm32-unknown-unknown", "-ffreestanding", "-O2", *flags, "-c", source, "-o", output],
+                cwd=cwd, env=env))
+
+
+def c_libraries(carrot, node, clang, ar, engine, browser, profile, cwd, env):
+    """Links freestanding C objects and an archive, and runs them under Node and in the browser (issue #2117)."""
+    for name in ("twice", "abi", "bodies", "solver", "unused"):
+        c_object(clang, C_ABI / f"{name}.c", cwd / f"{name}.o", cwd, env)
+    success(run([ar, "rc", "libbodies.a", "bodies.o", "solver.o", "unused.o"], cwd=cwd, env=env))
+    page = cwd / "c-page"
+    page.mkdir()
+    bodies = page / "bodies.wasm"
+    modules = []
+    for source, artifact, link, expected in (
+        (C_ABI / "scalar.ct", cwd / "scalar.wasm", ("--link-lib", "./twice.o"), b"42\n"),
+        (C_ABI / "abi.ct", cwd / "abi.wasm", ("--link-lib", "./abi.o"), C_ABI_OUTPUT),
+        # The manifest names the archive, and no member that this program does not reach is linked.
+        (C_ABI / "package", bodies, (), BODIES_OUTPUT),
+    ):
+        success(run([carrot, "build", "--offline", *profile, *TARGET, source, "-o", artifact, *link], cwd=cwd, env=env))
+        if node is not None:
+            result = run([node, "--", artifact.with_suffix(".mjs"), artifact], cwd=cwd, env=env)
+            compare(f"C library {source.name}", result, (0, expected, b""))
+        modules.append(artifact)
+    if node is not None:
+        success(run([node, FIXTURES / "verify_modules.mjs", *modules], cwd=cwd, env=env))
+        result = run([carrot, "test", "--offline", *profile, *TARGET, C_ABI / "package"], cwd=cwd, env=env)
+        require(result.returncode == 0 and b"1 passed, 0 failed" in result.stdout, describe(result))
+        success(run([carrot, "check", "--offline", *TARGET, C_ABI / "package"], cwd=cwd, env=env))
+        # The object is an input of the build: a changed one is linked again.
+        (cwd / "thrice.c").write_text("int twice(int x) { return x * 3; }\n", encoding="utf-8")
+        c_object(clang, cwd / "thrice.c", cwd / "twice.o", cwd, env)
+        result = run([carrot, "run", "--offline", *profile, *TARGET, C_ABI / "scalar.ct", "--link-lib", "./twice.o"],
+                     cwd=cwd, env=env)
+        compare("a changed C object", result, (0, b"63\n", b""))
+    script = "c_abi_browser.mjs"
+    shutil.copyfile(FIXTURES / script, page / script)
+    in_browser(engine, browser, page, script, BODIES_OUTPUT.decode(), cwd, env)
+
+
+def c_library_refusals(carrot, clang, ar, cwd, env):
+    """Every C object the browser module cannot run is refused, and the message says what to change."""
+    scalar = C_ABI / "scalar.ct"
+    twice = "int twice(int x) { return x * 2; }\n"
+    for name, language, flags, code, diagnostics in (
+        ("unresolved", "c", (), "float sinf(float); int twice(int x) { return (int)sinf(x); }",
+         ("needs `sinf`", "no linked file defines it")),
+        ("wasi", "c", (), '__attribute__((import_module("wasi_snapshot_preview1"), import_name("random_get")))\n'
+                          "int host(int); int twice(int x) { return host(x); }",
+         ("imports `wasi_snapshot_preview1.random_get`", "browser module imports only")),
+        ("wide", "c", (), "long long twice(long long x) { return x * 2; }",
+         ("`twice` has the WebAssembly type (i64) -> (i64)", "uses it as (i32) -> (i32)")),
+        ("threads", "c", ("-pthread", "-matomics", "-mbulk-memory"),
+         "_Thread_local int last; int twice(int x) { last += x; return last; }", ("needs threads or shared memory",)),
+        ("exceptions", "c++", ("-fwasm-exceptions",),
+         'extern "C" int twice(int x) { if (x < 0) throw x; return x * 2; }', ("exceptions", "-fno-exceptions")),
+        ("constructors", "c", (), "volatile int start; __attribute__((constructor)) void set(void) { start = start + 1; }\n" + twice,
+         ("has static constructors",)),
+        ("allocator", "c", (), "void *malloc(unsigned long n) { return 0; }\n" + twice,
+         ("`malloc` is defined by", "the Carrot program", "keep one")),
+        ("bitcode", "c", ("-flto",), twice, ("LLVM bitcode", "-flto")),
+        ("other", "c", (), "int thrice(int x) { return x * 3; }",
+         ("E0314", "no linked WebAssembly object or archive defines the C function `twice`", "scalar.ct:2:6")),
+    ):
+        source = cwd / f"refused_{name}.{'c' if language == 'c' else 'cc'}"
+        source.write_text(code + "\n", encoding="utf-8")
+        c_object(clang, source, cwd / f"refused_{name}.o", cwd, env, *flags)
+        output = cwd / f"refused_{name}.wasm"
+        result = run([carrot, "build", "--offline", *TARGET, scalar, "--link-lib", f"./refused_{name}.o", "-o", output],
+                     cwd=cwd, env=env)
+        text = b" ".join(result.stderr.split()).decode()
+        # An error of the program or of a file itself is status 1; a failed link is 2, as for a native program.
+        status = 1 if name in ("bitcode", "other") else 2
+        require(result.returncode == status and all(part in text for part in diagnostics) and not output.exists(),
+                f"{name}: {describe(result)}")
+    (cwd / "native.o").write_bytes(b"\x7fELF\x02\x01\x01" + bytes(57))
+    linked = cwd / "linked.wasm"
+    build(carrot, parity_case("m01_hello/hello.ct"), (), linked, TARGET, cwd, env)
+    success(run([ar, "rc", "native.a", "native.o"], cwd=cwd, env=env))
+    for path, diagnostics in (("./native.o", ("E0314", "a native ELF object", "--target=wasm32-unknown-unknown")),
+                              ("./native.a", ("member `native.o`", "a native ELF object")),
+                              ("./linked.wasm", ("a linked WebAssembly module",)),
+                              ("./absent.o", ("cannot link `./absent.o`",))):
+        result = run([carrot, "build", "--offline", *TARGET, scalar, "--link-lib", path, "-o", cwd / "refused.wasm"],
+                     cwd=cwd, env=env)
+        text = b" ".join(result.stderr.split()).decode()
+        require(result.returncode == 1 and all(part in text for part in diagnostics), f"{path}: {describe(result)}")
+    # A native library named in the manifest is still refused where it is declared.
+    package = cwd / "named-library"
+    shutil.copytree(C_ABI / "package", package)
+    manifest = package / "carrot.toml"
+    manifest.write_text(manifest.read_text(encoding="utf-8").replace("./libbodies.a", "z"), encoding="utf-8")
+    result = run([carrot, "check", "--offline", *TARGET, package], cwd=cwd, env=env)
+    require(result.returncode == 1 and b"E0314" in result.stderr and b"cannot link native libraries" in result.stderr,
+            describe(result))
+
+
 def cli_refusals(carrot, cwd, env):
     source = ROOT / "tests" / "m01_hello" / "hello.ct"
     for extra, diagnostic in (
@@ -311,6 +429,10 @@ def main():
     browsers.add_argument("--manual-browser", action="store_true", help="Print loopback URLs for a real installed browser")
     parser.add_argument("--browser-only", action="store_true", help="Skip the native and Node suites; run browser pages only")
     parser.add_argument("--profile", choices=("debug", "release"), action="append", help="default: both")
+    parser.add_argument("--clang", default=os.environ.get("CARROT_CC_WASM32_WASI", "clang"),
+                        help="A clang with the wasm32 target, for the C library fixtures")
+    parser.add_argument("--ar", default=os.environ.get("CARROT_AR", "llvm-ar"))
+    parser.add_argument("--c-only", action="store_true", help="Run only the C library fixtures")
     args = parser.parse_args()
     carrot = executable(args.carrot)
     node = None if args.browser_only else executable(args.node)
@@ -332,18 +454,27 @@ def main():
             work = cwd / label
             work.mkdir()
             profile = ("--release",) if label == "release" else ()
+            if args.c_only:
+                c_libraries(carrot, node, executable(args.clang), executable(args.ar), engine, browser, profile, work, env)
+                print(f"{label}: C objects and an archive passed in Node and {engine}", flush=True)
+                continue
             if node is not None:
                 program_matrix(carrot, node, profile, work, env)
                 direct_cli_runs(carrot, profile, work, env)
                 failure_paths(carrot, node, profile, work, env)
             browser_hello(carrot, engine, browser, profile, work, env)
             typed_interop(carrot, node, engine, browser, profile, work, env)
+            c_libraries(carrot, node, executable(args.clang), executable(args.ar), engine, browser, profile, work, env)
             if args.browser_only:
                 print(f"{label}: {engine} hello and typed Promise/DOM interop passed", flush=True)
                 continue
             print(f"{label}: {len(PROGRAMS)} native/Node pairs, numeric/clock/entropy, target facts, module validation and failure reporting, "
                   f"{len(UNIT_TESTS)} unit selections and allocator leak, CLI run, {engine}, typed Promise/DOM interop")
         if args.browser_only:
+            return 0
+        c_library_refusals(carrot, executable(args.clang), executable(args.ar), cwd, env)
+        if args.c_only:
+            print("C library refusals checked")
             return 0
         toolchain_boundaries(carrot, node, cwd, env)
         cli_refusals(carrot, cwd, env)

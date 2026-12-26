@@ -118,9 +118,50 @@ recording blocks/levels. `AudioConfig.headless()` selects the Null backend for t
 | `BackendKind.PulseAudio` | Linux | Live (default when PulseAudio/PipeWire socket is present) playback and capture over the native `AF_UNIX` socket protocol. |
 | `BackendKind.Alsa` | Linux | Live playback and capture loading `libasound.so.2` dynamically via `std.dylib.Library` (zero build-time link dependency) plus `/proc/asound/pcm` discovery. |
 | `BackendKind.CoreAudio` | macOS | Live (default on macOS) `AudioQueue` playback, capture, and HAL discovery loading `AudioToolbox`/`CoreAudio` dynamically via `std.dylib.Library`. |
+| `BackendKind.CoreAudio` | iOS | Live (default on iOS) `AudioQueue` playback and capture under the app's `AVAudioSession`. |
+| `BackendKind.AAudio` | Android | Live (default on Android) playback and capture loading `libaaudio.so` dynamically. |
 | `BackendKind.Null` | All | Paced OS-thread virtual backend for headless apps and CI. |
 
 For low-level platform constants, structs, and declarations, see [platform bindings](/packages/platform-bindings/).
+
+## Android and iOS
+
+Playback and capture use the same types as on a desktop. The app must handle
+three things that the system leaves to it.
+
+**Ask for the microphone.** Without the permission, opening capture gives
+`AudioError.PermissionDenied` (on Android 10 and 11, a
+`DeviceError` that names the permission). The package never asks by itself. On Android,
+declare `android.permission.RECORD_AUDIO` in the manifest and call
+`requestPermissions`. On iOS, set `NSMicrophoneUsageDescription` in `Info.plist`
+and call `requestRecordPermission`.
+
+**Hold the audio during interruptions.** `interrupt_audio()` holds every stream
+in the process, and `resume_audio()` lets them continue where they were. On iOS
+the package calls both when a phone call or another app takes the audio. On
+Android, forward the focus changes yourself, through a native function of your
+app that calls them:
+
+```java
+AudioManager.OnAudioFocusChangeListener listener = change -> {
+    if (change == AudioManager.AUDIOFOCUS_GAIN) nativeResumeAudio();
+    else nativeInterruptAudio();
+};
+```
+
+**Pick a route only if you need to.** iOS chooses the route. On Android you can
+name one as `aaudio:<id>`, with an id from `AudioDeviceInfo.getId()`.
+
+Both systems accept `I16` and `F32` samples. AAudio takes 8000–192000 Hz and up
+to 8 channels, and converts to the device's rate. If a headset is unplugged on
+Android, the stream moves to the new route; if none appears within 2 seconds,
+`device_lost()` becomes true.
+
+No backend is ever replaced by silence. If a system has no live backend, opening
+a stream fails unless you ask for `BackendKind.Null` by name.
+
+An emulator shows that audio is delivered, not that it can be heard. Check the
+speaker, headset, and microphone on a physical phone before you ship.
 
 ## Bounded PCM16 helpers
 

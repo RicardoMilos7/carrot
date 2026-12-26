@@ -8,6 +8,11 @@ use carrot_syntax::ast;
 use carrot_tir::place::is_place_expr;
 use carrot_tir::{self as tir, AnyRef, LocalKind, Pat, Ty};
 
+/// Whether `name` is one of the methods that ask an `any` value for its concrete type (AN6).
+pub(super) fn is_downcast_method(name: &str) -> bool {
+    matches!(name, "is" | "downcast" | "downcast_ref" | "downcast_mut")
+}
+
 impl FnCx<'_> {
     /// `recv.name(args)` where `recv` has type `any I`: the method's slot in the vtable, with the arguments
     /// checked against the interface's conventions (AN5).
@@ -20,11 +25,11 @@ impl FnCx<'_> {
         span: Span,
     ) -> tir::Expr {
         let methods = self.globals.any_methods(any.id);
-        if (name.name == "is" || name.name == "downcast") && !methods.iter().any(|m| m.name == name.name) {
+        if is_downcast_method(&name.name) && !methods.iter().any(|m| m.name == name.name) {
             self.diags.error(
                 Code::TYPE_MISMATCH,
                 name.span,
-                format!("`{}` needs a type argument: `x.{}(T)`", name.name, name.name),
+                format!("`{0}` needs a type argument: `x.{0}<T>()`", name.name),
             );
             return self.args_then_error(args, span);
         }
@@ -232,7 +237,8 @@ impl FnCx<'_> {
         self.expr(&chain, expect)
     }
 
-    /// `recv.name<T>(args)`: the compiler-known `is` and `downcast` methods of an `any` value (AN6). Any other
+    /// `recv.name<T>(args)`: the compiler-known `is`, `downcast`, `downcast_ref`, and
+    /// `downcast_mut` methods of an `any` value (AN6). Any other
     /// member type arguments are E0002.
     pub(super) fn member_type_args_call(
         &mut self,
@@ -244,10 +250,10 @@ impl FnCx<'_> {
     ) -> tir::Expr {
         self.reject_named_args(&name.name, args);
         let recv = self.auto_deref(recv);
-        // The dynamic `AnyError` is a struct wrapping `any Error`: `is` and `downcast` inspect the box
+        // The dynamic `AnyError` is a struct wrapping `any Error`: these methods inspect the box
         // (spec/errors.md, ERR4), so they delegate to the field.
         if self.globals.is_error_ty(&recv.ty)
-            && (name.name == "is" || name.name == "downcast")
+            && is_downcast_method(&name.name)
             && let Ty::Struct(a) = &recv.ty
             && let Some((index, field)) =
                 self.globals.structs[a.id].fields.iter().enumerate().find(|(_, f)| f.name == "value")
@@ -264,7 +270,7 @@ impl FnCx<'_> {
             );
             return self.args_then_error(args, span);
         };
-        if name.name != "is" && name.name != "downcast" {
+        if !is_downcast_method(&name.name) {
             self.diags.error(
                 Code::UNKNOWN_NAME,
                 name.span,
@@ -295,6 +301,24 @@ impl FnCx<'_> {
         };
         if name.name == "is" {
             return mk(tir::ExprKind::AnyIs { value: Box::new(recv), target, type_id }, Ty::Bool, span);
+        }
+        if name.name != "downcast" {
+            let mutable = name.name == "downcast_mut";
+            if mutable && is_place_expr(&recv) && !self.place_mutable(&recv) {
+                let fix = self.mut_binding_fix(&recv);
+                let d = self.diags.error(
+                    Code::MUT_OF_IMMUTABLE,
+                    recv.span,
+                    "`downcast_mut` borrows the box exclusively, but it is not mutable",
+                );
+                Self::attach_mut_fix(fix, d);
+                return error_expr(span);
+            }
+            let borrow = Ty::Ref { mutable, inner: Box::new(recv.ty.clone()) };
+            let at = recv.span;
+            let value = mk(tir::ExprKind::Ref { place: Box::new(recv), mutable }, borrow, at);
+            let ty = self.globals.option_ty(Ty::Ref { mutable, inner: Box::new(target.clone()) });
+            return mk(tir::ExprKind::AnyDowncastRef { value: Box::new(value), target, type_id }, ty, span);
         }
         let ty = self.globals.option_ty(target.clone());
         mk(tir::ExprKind::AnyDowncast { value: Box::new(recv), target, type_id }, ty, span)

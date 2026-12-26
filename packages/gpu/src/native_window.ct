@@ -1,0 +1,168 @@
+//! Checks and keeps alive the operating-system object behind a surface.
+//!
+//! Android and Apple count references to a window or a layer, so a surface can
+//! own one: a late frame then sees an abandoned window, not freed memory. Every
+//! function is looked up at run time, so a program needs no extra link flags.
+
+priv use std.cstring.CString
+priv use std.target.{Os, os}
+
+/// The `CAMetalLayer` platform number of the private bridge.
+priv const METAL_LAYER: i32 = 2
+/// The `ANativeWindow` platform number of the private bridge.
+priv const ANDROID_WINDOW: i32 = 6
+
+c {
+    priv fn dlopen(name: CPtr<CChar>, flags: i32): CPtr<CVoid>
+    priv fn dlsym(handle: CPtr<CVoid>, name: CPtr<CChar>): CPtr<CVoid>
+}
+
+priv type ReferenceCall = c fn(CPtr<CVoid>): ()
+priv type RetainCall = c fn(CPtr<CVoid>): CPtr<CVoid>
+priv type SizeCall = c fn(CPtr<CVoid>): i32
+priv type NamedCall = c fn(CPtr<CChar>): CPtr<CVoid>
+priv type KindCall = c fn(CPtr<CVoid>, CPtr<CVoid>, CPtr<CVoid>): u8
+
+/// Whether the operating system is one of Apple's.
+priv const APPLE: bool = os == Os.MacOs || os == Os.Ios
+
+/// The handle that searches everything already loaded in an Apple process.
+priv fn process_images(): CPtr<CVoid> {
+    unsafe { (usize.MAX - 1) as CPtr<CVoid> }
+}
+
+/// A loaded function by name, or null. Windows has no such lookup.
+priv unsafe fn symbol(library: CPtr<CVoid>, name: str): CPtr<CVoid> {
+    if os == Os.Windows {
+        CPtr.null()
+    } else {
+        let name = CString.from(name)
+        dlsym(library, name.as_ptr())
+    }
+}
+
+priv unsafe fn android_symbol(name: str): CPtr<CVoid> {
+    if os == Os.Android {
+        // The process already holds libandroid whenever a window exists.
+        let library = CString.from("libandroid.so")
+        let handle = dlopen(library.as_ptr(), 2)
+        if !handle.is_null() {
+            return symbol(handle, name)
+        }
+    }
+    CPtr.null()
+}
+
+priv unsafe fn retain_android(window: CPtr<CVoid>): Option<str> {
+    let acquire = android_symbol("ANativeWindow_acquire")
+    let release = android_symbol("ANativeWindow_release")
+    let width = android_symbol("ANativeWindow_getWidth")
+    if acquire.is_null() || release.is_null() || width.is_null() {
+        return Option.Some("this process has no ANativeWindow functions")
+    }
+    let acquire = acquire as ReferenceCall
+    acquire(window)
+    let width = width as SizeCall
+    if width(window) <= 0 {
+        let release = release as ReferenceCall
+        release(window)
+        return Option.Some("the ANativeWindow is abandoned; wait for the next surface")
+    }
+    Option.None
+}
+
+priv unsafe fn retain_layer(layer: CPtr<CVoid>): Option<str> {
+    let images = process_images()
+    let find_class = symbol(images, "objc_getClass")
+    let selector = symbol(images, "sel_registerName")
+    let send = symbol(images, "objc_msgSend")
+    let keep = symbol(images, "objc_retain")
+    if find_class.is_null() || selector.is_null() || send.is_null() || keep.is_null() {
+        return Option.Some("this process has no Objective-C runtime")
+    }
+    let class_name = CString.from("CAMetalLayer")
+    let find_class = find_class as NamedCall
+    let class = find_class(class_name.as_ptr())
+    if class.is_null() {
+        return Option.Some("this process has not loaded QuartzCore")
+    }
+    let question = CString.from("isKindOfClass:")
+    let selector = selector as NamedCall
+    let send = send as KindCall
+    if send(layer, selector(question.as_ptr()), class) == 0 {
+        return Option.Some("expected a CAMetalLayer, not a view or another layer")
+    }
+    let keep = keep as RetainCall
+    let _ = keep(layer)
+    Option.None
+}
+
+/// Check the object and take a reference, or say why it cannot present. A
+/// window system without shared ownership needs nothing here.
+priv unsafe fn retain_window(platform: i32, window: u64): Option<str> {
+    if window == 0 {
+        return Option.Some("missing native window")
+    }
+    if os == Os.Android && platform == ANDROID_WINDOW {
+        if window % 8 != 0 {
+            return Option.Some("expected an ANativeWindow pointer")
+        }
+        return retain_android(window as CPtr<CVoid>)
+    }
+    if APPLE && platform == METAL_LAYER {
+        if window % 8 != 0 {
+            return Option.Some("expected a CAMetalLayer pointer")
+        }
+        return retain_layer(window as CPtr<CVoid>)
+    }
+    Option.None
+}
+
+/// Give back the reference of a successful `retain_window`.
+priv unsafe fn release_window(platform: i32, window: u64) {
+    if os == Os.Android && platform == ANDROID_WINDOW {
+        let release = android_symbol("ANativeWindow_release")
+        if !release.is_null() {
+            let release = release as ReferenceCall
+            release(window as CPtr<CVoid>)
+        }
+    }
+    if APPLE && platform == METAL_LAYER {
+        let release = symbol(process_images(), "objc_release")
+        if !release.is_null() {
+            let release = release as ReferenceCall
+            release(window as CPtr<CVoid>)
+        }
+    }
+}
+
+test "a missing window is refused before any system call" {
+    unsafe {
+        assert_eq(retain_window(METAL_LAYER, 0), Option.Some("missing native window"))?
+        assert_eq(retain_window(ANDROID_WINDOW, 0), Option.Some("missing native window"))?
+    }
+}
+
+test "windows without shared ownership pass through" {
+    if os == Os.Windows || os == Os.Linux {
+        unsafe {
+            assert_eq(retain_window(1, 64), Option.None)?
+            release_window(1, 64)
+        }
+    }
+}
+
+test "an Apple object that is not a Metal layer is refused" {
+    if APPLE {
+        unsafe {
+            let find_class = symbol(process_images(), "objc_getClass")
+            if !find_class.is_null() {
+                let name = CString.from("NSObject")
+                let find_class = find_class as NamedCall
+                // A class is an object too, and never a layer.
+                let class = find_class(name.as_ptr()) as u64
+                assert(retain_window(METAL_LAYER, class).is_some())?
+            }
+        }
+    }
+}

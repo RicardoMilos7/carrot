@@ -102,6 +102,7 @@ renderer = "auto"
 
 [mobile]
 build-number = 1
+# wgpu = "vendor/wgpu"  # only for apps that use the gpu package themselves
 
 [assets]
 paths = []

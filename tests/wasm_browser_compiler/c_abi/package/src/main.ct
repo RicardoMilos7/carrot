@@ -1,0 +1,29 @@
+use bodies.{Body, Vec3, World}
+
+fn ball(x: f32, y: f32): Body {
+    let rest = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    Body { position: Vec3 { x, y, z: 0.0 }, velocity: rest, radius: 0.5, inverse_mass: 1.0 }
+}
+
+fn simulate(): (f32, f32, usize) {
+    let mut world = World.new(Vec3 { x: 0.0, y: -10.0, z: 0.0 }, 2).unwrap()
+    let low = world.add(ball(0.0, 0.5)).unwrap()
+    let high = world.add(ball(0.0, 3.0)).unwrap()
+    assert(world.add(ball(9.0, 9.0)).is_none())
+    for _ in 0..600 {
+        world.step(1.0 / 60.0)
+    }
+    (world.body(low).unwrap().position.y, world.body(high).unwrap().position.y, world.contacts)
+}
+
+fn main() {
+    let (low, high, contacts) = simulate()
+    println("{low} {high} {contacts}")
+}
+
+test "a world is deterministic and freed" {
+    let first = simulate()
+    for _ in 0..50 {
+        assert_eq(simulate(), first)?
+    }
+}

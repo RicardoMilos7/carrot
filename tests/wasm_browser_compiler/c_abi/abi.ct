@@ -1,0 +1,83 @@
+// Linked with abi.c.
+struct One: C, Copy {
+    x: f32,
+}
+
+struct Nested: C, Copy {
+    v: [f64; 1],
+}
+
+struct Whole: C, Copy {
+    a: i32,
+}
+
+struct Vec3: C, Copy {
+    x: f32,
+    y: f32,
+    z: f32,
+}
+
+struct Mixed: C, Copy {
+    tag: u8,
+    n: i64,
+}
+
+c {
+    fn one_twice(v: One): One
+    fn nested_half(v: Nested): Nested
+    fn whole_next(v: Whole): Whole
+    fn vec_add(a: Vec3, b: Vec3): Vec3
+    fn mixed_step(v: Mixed, by: i64): Mixed
+    fn widen(a: i8, b: u8, c: i16, d: u16): i64
+    fn negative(v: i32): i8
+    fn big(a: u64, b: f64, c: f32): u64
+    fn vec_scale(v: CPtr<Vec3>, by: f32)
+    fn sum(values: CPtr<i32>, len: usize): i32
+    fn reverse(bytes: CPtr<u8>, len: usize)
+    fn add_all(count: i32, ...): i32
+    fn map_vec(v: Vec3, f: c fn(f32, CPtr<CVoid>): f32, context: CPtr<CVoid>): Vec3
+    fn call_back(small: i8): i32
+    fn next(): i32
+    fn dispatch(which: i32, v: i32): i32
+    fn greeting(): CPtr<u8>
+}
+
+c fn scaled(v: f32, context: CPtr<CVoid>): f32 {
+    unsafe { v * *(context as CPtr<f32>) }
+}
+
+c fn carrot_side(v: Vec3, small: i8): i32 {
+    (v.x + v.y * 10.0 + v.z * 100.0) as i32 + small as i32
+}
+
+fn show(v: Vec3) {
+    println("{v.x} {v.y} {v.z}")
+}
+
+fn main() {
+    unsafe {
+        println("{one_twice(One { x: 1.5 }).x} {nested_half(Nested { v: [9.0] }).v[0]} {whole_next(Whole { a: 6 }).a}")
+        show(vec_add(Vec3 { x: 1.0, y: 2.0, z: 3.0 }, Vec3 { x: 0.5, y: 0.25, z: 0.125 }))
+        let mixed = mixed_step(Mixed { tag: 255, n: 5000000000 }, -1)
+        println("{mixed.tag} {mixed.n}")
+        println("{widen(-1, 255, -2, 65535)} {negative(200)} {big(18446744073709551000, 2.5, 4.0)}")
+
+        // The program owns both buffers; C writes into them during the call only.
+        let mut v = Vec3 { x: 1.0, y: 2.0, z: 3.0 }
+        vec_scale((&mut v) as CPtr<Vec3>, 2.0)
+        show(v)
+        let values: [i32; 4] = [1, 2, 3, 36]
+        println("{sum((&values) as CPtr<i32>, 4)}")
+        let mut bytes: [u8; 3] = [1, 2, 3]
+        reverse((&mut bytes) as CPtr<u8>, 3)
+        println("{bytes[0]} {bytes[1]} {bytes[2]}")
+
+        println("{add_all(3, 10, 20, 12)}")
+        let mut factor: f32 = 3.0
+        show(map_vec(Vec3 { x: 1.0, y: 2.0, z: 3.0 }, scaled, (&mut factor) as CPtr<CVoid>))
+        println("{call_back(-1)}")
+        println("{next()} {next()} {dispatch(0, 1)} {dispatch(1, 1)}")
+        let text = greeting()
+        println("{*text} {*(text + 5)} {*(text + 6)}")
+    }
+}

@@ -1080,6 +1080,9 @@ impl<'a> Analyzer<'a> {
                 self.expr(inner);
                 Origin::default()
             }
+            // A borrowing downcast is a part of the box its operand borrows, and a view of a closure is the closure
+            // its operand borrows.
+            K::AnyDowncastRef { value, .. } | K::ClosureView(value) => self.expr(value),
             // A box, a type test, and a downcast are owned values; they carry no view out of the value.
             K::BoxAny { value, .. }
             | K::AnyIs { value, .. }

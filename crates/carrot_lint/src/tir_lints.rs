@@ -573,6 +573,8 @@ impl An<'_> {
             K::BoxAny { value: inner, .. }
             | K::AnyIs { value: inner, .. }
             | K::AnyDowncast { value: inner, .. }
+            | K::AnyDowncastRef { value: inner, .. }
+            | K::ClosureView(inner)
             | K::AnyUpcast { value: inner, .. }
             | K::StringAsStr(inner)
             | K::Unary(_, inner)

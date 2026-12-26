@@ -1,0 +1,314 @@
+//! The device half of the mobile GPU and audio check (issues #2116 and #2118).
+//!
+//! A native host calls these exports from its UI thread and prints every line
+//! they report. `smoke.py` reads the lines, so each one states a fact that
+//! only a working device makes true.
+
+use audio.{
+    AudioBuffer,
+    AudioError,
+    CallbackContext,
+    InputStream,
+    Player,
+    RtBuffer,
+    StreamConfig,
+    detect_backend,
+    interrupt_audio,
+    resume_audio,
+}
+use gpu.{Device, FrameStatus, GpuError, RenderConfig, RenderPipeline, Surface, Texture}
+use window_handles.RawWindowHandle
+
+const BACKGROUND: u32 = 0x103060ff
+/// Enough audio to measure progress, short enough to finish during the check.
+const TONE_SECONDS: f64 = 1.5
+
+const SHADER: str = "
+@vertex fn vs(@builtin(vertex_index) n: u32) -> @builtin(position) vec4f {{
+    let corners = array(vec2f(0.0, 0.7), vec2f(-0.8, -0.6), vec2f(0.8, -0.6));
+    return vec4f(corners[n], 0.0, 1.0);
+}}
+@fragment fn fs() -> @location(0) vec4f {{
+    return vec4f(0.94, 0.63, 0.13, 1.0);
+}}
+"
+
+type Report = c fn(CPtr<CChar>): ()
+
+struct Scene {
+    device: Device,
+    pipeline: RenderPipeline,
+    target: Option<Texture>,
+    surface: Option<Surface>,
+    width: u32,
+    height: u32,
+    /// Counts surfaces, so a report says which window it belongs to.
+    generation: u32,
+    presented: u32,
+}
+
+struct Smoke {
+    report: Report,
+    scene: Option<Scene>,
+    player: Option<Player>,
+    ticks: u32,
+}
+
+static mut SMOKE: usize = 0
+
+fn pipeline(device: &Device): Result<RenderPipeline, GpuError> {
+    let shader = device.shader(SHADER)?
+    device.render_pipeline(&shader, &RenderConfig.new())
+}
+
+Scene {
+    fn open(): Result<Scene, GpuError> {
+        let device = Device.open()?
+        let pipeline = pipeline(&device)?
+        Result.Ok(Scene {
+            device,
+            pipeline,
+            target: Option.None,
+            surface: Option.None,
+            width: 0,
+            height: 0,
+            generation: 0,
+            presented: 0,
+        })
+    }
+
+    /// Present to the platform's own kind of window.
+    unsafe fn attach(&mut self, window: u64, extra: u64, width: u32, height: u32): Result<(), GpuError> {
+        self.surface = Option.None
+        let surface = if target.os == target.Os.Android {
+            self.device.android_surface(window, width, height)?
+        } else if target.os == target.Os.Ios || target.os == target.Os.MacOs {
+            self.device.metal_surface(window, width, height)?
+        } else {
+            let raw = RawWindowHandle.Win32 { hwnd: window, hinstance: extra }
+            self.device.surface(&raw, width, height)?
+        }
+        self.surface = Option.Some(surface)
+        self.target = Option.Some(self.device.render_target(width, height)?)
+        self.width = width
+        self.height = height
+        self.generation += 1
+        self.presented = 0
+        Result.Ok(())
+    }
+
+    fn resize(&mut self, width: u32, height: u32): Result<(), GpuError> {
+        if let Option.Some(mut surface) = self.surface.take() {
+            let changed = surface.resize(&mut self.device, width, height)
+            self.surface = Option.Some(surface)
+            changed?
+            if width != 0 && height != 0 {
+                self.target = Option.Some(self.device.render_target(width, height)?)
+            }
+            self.width = width
+            self.height = height
+            self.presented = 0
+        }
+        Result.Ok(())
+    }
+
+    /// Rebuild everything after a loss, as an app must. The next window follows.
+    fn rebuild(&mut self): Result<(), GpuError> {
+        self.surface = Option.None
+        self.target = Option.None
+        self.device.recreate()?
+        self.pipeline = pipeline(&self.device)?
+        Result.Ok(())
+    }
+
+    fn frame(&mut self): Result<Option<FrameStatus>, GpuError> {
+        let mut surface = match self.surface.take() {
+            Option.Some(surface) => surface,
+            Option.None => return Result.Ok(Option.None),
+        }
+        let status = self.draw(&mut surface)
+        self.surface = Option.Some(surface)
+        let status = status?
+        if status == FrameStatus.Presented {
+            self.presented += 1
+        }
+        Result.Ok(Option.Some(status))
+    }
+
+    fn draw(&mut self, surface: &mut Surface): Result<FrameStatus, GpuError> {
+        let target = match self.target {
+            Option.Some(target) => &target,
+            Option.None => return Result.Ok(FrameStatus.Suspended),
+        }
+        if self.width == 0 || self.height == 0 {
+            return surface.try_present(&mut self.device, target)
+        }
+        let mut pass = self.device.command_encoder()?.begin_render(target, BACKGROUND)?
+        pass.set_pipeline(&self.pipeline)?
+        pass.draw(3)?
+        self.device.queue()?.submit(pass.end()?.finish()?)?
+        surface.try_present(&mut self.device, target)
+    }
+}
+
+Smoke {
+    fn say(&self, line: str) {
+        let line = std.cstring.CString.from(line)
+        unsafe { (self.report)(line.as_ptr()) }
+    }
+
+    fn open_audio(&mut self) {
+        if !detect_backend().is_live() {
+            self.say("FAIL audio: no live backend is the default")
+            return
+        }
+        let tone = AudioBuffer.sine(440.0, TONE_SECONDS, 48000, 2, 0.2)
+        match Player.open(tone) {
+            Result.Ok(player) => {
+                if let Result.Err(why) = player.play() {
+                    self.say(format("FAIL audio play: {why}").as_str())
+                }
+                self.say(format("audio open backend={player.backend():?}").as_str())
+                self.player = Option.Some(player)
+            }
+            Result.Err(why) => self.say(format("FAIL audio open: {why}").as_str()),
+        }
+        self.check_capture()
+    }
+
+    /// The app has no microphone permission, so capture must say so. It must
+    /// never deliver silence as if it were recording.
+    fn check_capture(&self) {
+        let opened = InputStream.open(
+            StreamConfig.new(48000, 1, 480),
+            |_block: &RtBuffer, _ctx: CallbackContext| {},
+        )
+        match opened {
+            Result.Err(AudioError.PermissionDenied(why)) => self.say(format("capture refused: {why}").as_str()),
+            Result.Err(why) => self.say(format("capture failed: {why}").as_str()),
+            Result.Ok(stream) => self.say(format("capture open backend={stream.backend():?}").as_str()),
+        }
+    }
+
+    fn follow_audio(&mut self) {
+        let done = match self.player {
+            Option.Some(player) => player.finished_count() > 0,
+            Option.None => false,
+        }
+        if done {
+            if let Option.Some(player) = self.player.take() {
+                let frames = player.frame_count()
+                let lost = player.device_lost()
+                self.say(
+                    format("audio played frames={frames} lost={lost}").as_str(),
+                )
+            }
+        }
+    }
+
+    fn frame(&mut self) {
+        self.ticks += 1
+        self.follow_audio()
+        let mut line = Option<String>.None
+        let mut failed = false
+        if let Option.Some(mut scene) = self.scene.take() {
+            match scene.frame() {
+                Result.Ok(Option.Some(FrameStatus.Presented)) if scene.presented == 20 => {
+                    line = Option.Some(
+                        format("presented surface={scene.generation} size={scene.width}x{scene.height}"),
+                    )
+                }
+                Result.Ok(_) => {}
+                Result.Err(why) => {
+                    line = Option.Some(format("FAIL frame: {why}"))
+                    failed = true
+                }
+            }
+            if !failed {
+                self.scene = Option.Some(scene)
+            }
+        }
+        if let Option.Some(line) = line {
+            self.say(line.as_str())
+        }
+    }
+
+    /// Run `change` on the scene and report `what`, or why it failed.
+    fn change<F: FnOnce(&mut Scene): Result<(), GpuError>>(&mut self, what: str, change: F) {
+        if let Option.Some(mut scene) = self.scene.take() {
+            let result = change(&mut scene)
+            let generation = scene.generation
+            let size = format("{scene.width}x{scene.height}")
+            self.scene = Option.Some(scene)
+            match result {
+                Result.Ok(()) => self.say(format("{what} surface={generation} size={size}").as_str()),
+                Result.Err(why) => self.say(format("FAIL {what}: {why}").as_str()),
+            }
+        }
+    }
+}
+
+/// Open the GPU and the speaker. Call once, before any other export.
+c unsafe fn smoke_open(report: Report) {
+    let place = __alloc(Smoke.size(), Smoke.align()) as CPtr<Smoke>
+    let mut app = Smoke { report, scene: Option.None, player: Option.None, ticks: 0 }
+    match Scene.open() {
+        Result.Ok(scene) => {
+            let info = scene.device.info()
+            app.say(format("gpu open backend={info.backend:?} software={info.software} adapter={info.name}").as_str())
+            app.scene = Option.Some(scene)
+        }
+        Result.Err(why) => app.say(format("FAIL gpu open: {why}").as_str()),
+    }
+    app.open_audio()
+    __write(place, app)
+    SMOKE = place as usize
+}
+
+/// A window appeared. `extra` is the HINSTANCE on Windows and unused elsewhere.
+c unsafe fn smoke_attach(window: u64, extra: u64, width: u32, height: u32) {
+    (*(SMOKE as CPtr<Smoke>)).change("attached", |scene| unsafe { scene.attach(window, extra, width, height) })
+}
+
+/// The window is going away. The surface must be gone when this returns.
+c unsafe fn smoke_detach() {
+    (*(SMOKE as CPtr<Smoke>)).change("detached", |scene| {
+        scene.surface = Option.None
+        Result.Ok(())
+    })
+}
+
+/// The drawable has a new size. A zero size suspends presentation.
+c unsafe fn smoke_resize(width: u32, height: u32) {
+    (*(SMOKE as CPtr<Smoke>)).change("resized", |scene| scene.resize(width, height))
+}
+
+/// Replace the device and everything made from it. The host attaches again.
+c unsafe fn smoke_rebuild() {
+    (*(SMOKE as CPtr<Smoke>)).change("rebuilt", |scene| scene.rebuild())
+}
+
+/// Draw one frame and look after the audio.
+c unsafe fn smoke_frame() {
+    (*(SMOKE as CPtr<Smoke>)).frame()
+}
+
+/// The host was hidden (1) or shown again (0).
+c unsafe fn smoke_hold(held: i32) {
+    if held != 0 {
+        interrupt_audio()
+        (*(SMOKE as CPtr<Smoke>)).say("audio held")
+    } else {
+        resume_audio()
+        (*(SMOKE as CPtr<Smoke>)).say("audio released")
+    }
+}
+
+/// Whether playback is held now, whoever asked for it.
+c unsafe fn smoke_audio_held(): i32 {
+    if audio.audio_interrupted() {
+        1
+    } else {
+        0
+    }
+}

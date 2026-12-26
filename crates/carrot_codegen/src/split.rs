@@ -40,6 +40,7 @@ use inkwell::passes::PassBuilderOptions;
 use inkwell::targets::FileType;
 use inkwell::values::AsValueRef;
 use inkwell::values::FunctionValue;
+use inkwell::values::GlobalValue;
 
 use crate::{LibraryCode, ObjectCache, OptLevel};
 
@@ -126,6 +127,13 @@ pub(crate) fn measure(module: &Module<'_>) -> (usize, usize) {
     (instructions, functions)
 }
 
+/// Takes `global` out of its COMDAT. A COFF group is found through the symbol it is named after, so a local symbol that
+/// is about to get another name cannot stay in the group of its old one.
+fn leave_group(global: GlobalValue<'_>) {
+    // SAFETY: the global is a live value of its module, and a null group is how LLVM removes it from one.
+    unsafe { inkwell::llvm_sys::comdat::LLVMSetComdat(global.as_value_ref(), std::ptr::null_mut()) };
+}
+
 /// Prepares `module` for splitting into `units` units (steps 1-3 above) and returns the plan.
 pub(crate) fn prepare(module: &Module<'_>, units: usize, prefix: &str, cpu: crate::CpuBaseline) -> Plan {
     let mut anonymous = 0usize;
@@ -145,6 +153,7 @@ pub(crate) fn prepare(module: &Module<'_>, units: usize, prefix: &str, cpu: crat
         }
         let global = function.as_global_value();
         if matches!(global.get_linkage(), Linkage::Internal | Linkage::Private) {
+            leave_group(global);
             global.set_name(&rename(global.get_name().to_bytes()));
             global.set_linkage(Linkage::External);
             global.set_visibility(GlobalVisibility::Hidden);
@@ -158,6 +167,7 @@ pub(crate) fn prepare(module: &Module<'_>, units: usize, prefix: &str, cpu: crat
         let local = matches!(global.get_linkage(), Linkage::Internal | Linkage::Private);
         let copyable = local && global.is_constant() && global.has_unnamed_addr();
         if local && !copyable {
+            leave_group(global);
             global.set_name(&rename(global.get_name().to_bytes()));
             global.set_linkage(Linkage::External);
             global.set_visibility(GlobalVisibility::Hidden);
@@ -482,6 +492,23 @@ mod tests {
                 assert!(module.get_function("answer").is_some());
             }
         }
+    }
+
+    /// A C callback that the clean-up passes made local kept its COFF group, which is found by the function's old name:
+    /// LLVM ended the build of a Windows archive with "Associative COMDAT symbol ... does not exist".
+    #[test]
+    fn a_renamed_local_function_leaves_its_comdat() {
+        let ir = b"source_filename = \"callback\"\n\
+            $carrot.c.callback.lost = comdat any\n\
+            define internal void @carrot.c.callback.lost() comdat { ret void }\n\
+            define ptr @hook() { ret ptr @carrot.c.callback.lost }\n";
+        let context = Context::create();
+        let module =
+            context.create_module_from_ir(MemoryBuffer::create_from_memory_range_copy(ir, "callback")).unwrap();
+        prepare(&module, 1, "carrot.cgu", crate::CpuBaseline::Generic);
+        let callback = module.get_function("carrot.cgu.carrot.c.callback.lost").unwrap();
+        assert!(callback.as_global_value().get_comdat().is_none());
+        module.verify().unwrap();
     }
 
     #[test]

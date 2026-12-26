@@ -1,0 +1,7 @@
+// Linked with twice.c.
+c fn twice(x: i32): i32
+
+fn main() {
+    let answer = unsafe { twice(21) }
+    println("{answer}")
+}

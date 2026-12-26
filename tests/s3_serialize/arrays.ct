@@ -1,0 +1,133 @@
+use bincode
+use cbor
+//@ carrot-test passed=11 failed=0
+// `[T; N]` is a sequence of exactly `N` elements (spec/serialization.md, SER2 and SER14; issue #2122).
+use json
+use msgpack
+
+const SIDE: usize = 2
+
+struct Example : Clone, Eq, Serialize, Deserialize {
+    xyz: [u8; 3],
+}
+
+struct Transform : Clone, Eq, Serialize, Deserialize {
+    rows: [[f32; SIDE + 1]; SIDE],
+    names: [String; 2],
+    none: [i32; 0],
+    maybe: Option<[bool; 2]>,
+    list: List<[i32; 2]>,
+    pairs: [(i32, String); 1],
+}
+
+struct Grid<T, const W: usize, const H: usize> : Clone, Eq, Serialize, Deserialize {
+    cells: [[T; W]; H],
+}
+
+enum Shape : Clone, Eq, Serialize, Deserialize {
+    Points([[i32; 2]; 3]),
+    Empty,
+}
+
+fn transform(): Transform {
+    Transform {
+        rows: [[1.0, 0.5, -2.25], [0.0, 1.0, 3.0]],
+        names: [String.from("a"), String.from("b")],
+        none: [],
+        maybe: Option.Some([true, false]),
+        list: List.from([[1, 2], [3, 4]]),
+        pairs: [(7, String.from("seven"))],
+    }
+}
+
+/// The value read back from each codec, text and binary, equals the one written.
+fn round_trips<T: Serialize + Deserialize + Eq>(value: &T): bool {
+    let text = to_text(value).unwrap()
+    let plain = from_text<T>(text.as_str()).unwrap()
+    let from_json = json.from_str<T>(json.to_string(value).unwrap()).unwrap()
+    let from_bincode = bincode.from_bytes<T>(bincode.to_bytes(value).unwrap().as_slice()).unwrap()
+    let from_cbor = cbor.from_bytes<T>(cbor.to_bytes(value).unwrap().as_slice()).unwrap()
+    let from_msgpack = msgpack.from_bytes<T>(msgpack.to_bytes(value).unwrap().as_slice()).unwrap()
+    plain == *value && from_json == *value && from_bincode == *value && from_cbor == *value && from_msgpack == *value
+}
+
+fn error_of<T: Deserialize>(text: str): String {
+    match json.from_str<T>(text) {
+        Result.Ok(_) => String.from("read"),
+        Result.Err(e) => "{e}",
+    }
+}
+
+test "a derived array field is a sequence" {
+    let e = Example { xyz: [1, 2, 3] }
+    assert(json.to_string(&e).unwrap() == r#"{"xyz":[1,2,3]}"#)?
+    assert(round_trips(&e))?
+}
+
+test "nested, named, empty, and contained arrays round-trip" {
+    let t = transform()
+    assert(round_trips(&t))?
+    assert(json.to_string(&t).unwrap().contains(r#""none":[],"maybe":[true,false]"#))?
+}
+
+test "generic arrays round-trip" {
+    assert(round_trips(&Grid<i32, 3, 2> { cells: [[1, 2, 3], [4, 5, 6]] }))?
+    assert(round_trips(&Grid<String, 1, 2> { cells: [[String.from("x")], [String.from("y")]] }))?
+    assert(round_trips(&Grid<i64, 0, 2> { cells: [[], []] }))?
+}
+
+test "an enum payload holds an array" {
+    assert(round_trips(&Shape.Points([[0, 1], [2, 3], [4, 5]])))?
+    assert(round_trips(&Shape.Empty))?
+}
+
+test "an array implements the interfaces by itself" {
+    assert(round_trips(&[1, 2, 3, 4]))?
+    assert(round_trips(&[String.from("only")]))?
+    let units: [(); 3] = [(), (), ()]
+    assert(round_trips(&units))?
+}
+
+test "a hand-written impl uses the helpers" {
+    let mut s = TextSerializer.new()
+    [String.from("a"), String.from("b")].serialize(&mut s).unwrap()
+    serialize_array(&mut s, &[1, 2]).unwrap()
+    let mut d = TextDeserializer.new("[5, 6, 7]")
+    let xs: Result<[u16; 3], DeError> = deserialize_array(&mut d)
+    let want: [u16; 3] = [5, 6, 7]
+    assert(xs.unwrap() == want)?
+}
+
+test "too few elements are an error at the field" {
+    assert(error_of<Example>(r#"{"xyz":[1,2]}"#) == "expected 3 elements in an array, found 2 at xyz")?
+    assert(error_of<Example>(r#"{"xyz":[]}"#) == "expected 3 elements in an array, found 0 at xyz")?
+    assert(error_of<[[i32; 2]; 2]>("[[1,2],[3]]") == "expected 2 elements in an array, found 1 at [1]")?
+}
+
+test "too many elements are an error at the field" {
+    assert(error_of<Example>(r#"{"xyz":[1,2,3,4]}"#) == "expected 3 elements in an array, found more at xyz")?
+    assert(error_of<[i32; 0]>("[1]") == "expected 0 elements in an array, found more")?
+}
+
+test "a bad element is an error at its index, and the elements read before it are dropped" {
+    // The leak check of `carrot test` covers the dropped strings.
+    assert(error_of<[String; 3]>(r#"["one","two",3]"#).ends_with("at [2]"))?
+    assert(error_of<[String; 2]>(r#"["one","two","three"]"#).contains("found more"))?
+    assert(error_of<[List<String>; 2]>(r#"[["one"]]"#).contains("found 1"))?
+}
+
+test "a truncated or oversized binary payload is an error" {
+    let bytes = bincode.to_bytes(&[String.from("one"), String.from("two")]).unwrap()
+    for n in 0..bytes.len() {
+        assert(bincode.from_bytes<[String; 2]>(bytes[0..n]).is_err())?
+    }
+    assert(bincode.from_bytes<[String; 1]>(bytes.as_slice()).is_err())?
+    assert(bincode.from_bytes<[String; 3]>(bytes.as_slice()).is_err())?
+    assert(cbor.from_bytes<[i32; 2]>(cbor.to_bytes(&[1, 2, 3]).unwrap().as_slice()).is_err())?
+    assert(msgpack.from_bytes<[i32; 4]>(msgpack.to_bytes(&[1, 2, 3]).unwrap().as_slice()).is_err())?
+}
+
+test "a list and an array have the same form" {
+    let list = List.from([1, 2, 3])
+    assert_eq(json.to_string(&list).unwrap(), json.to_string(&[1, 2, 3]).unwrap())?
+}

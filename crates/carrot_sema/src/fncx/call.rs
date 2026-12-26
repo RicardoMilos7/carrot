@@ -1754,7 +1754,7 @@ impl FnCx<'_> {
         }
         let recv = self.handled_operand(recv);
         // `x.is<T>()` and `x.downcast<T>()` on an `any` value (AN6) are compiler-known methods, not templates.
-        if !explicit.is_empty() && matches!(name.name.as_str(), "is" | "downcast") && self.is_any_like(&recv.ty) {
+        if !explicit.is_empty() && super::any::is_downcast_method(&name.name) && self.is_any_like(&recv.ty) {
             return self.member_type_args_call(recv, name, explicit, args, span);
         }
         self.method_call_on_with(recv, name, explicit, args, span, expect)

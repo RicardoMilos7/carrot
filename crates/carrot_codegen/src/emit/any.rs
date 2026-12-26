@@ -219,6 +219,36 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         Ok(Some(eq.into()))
     }
 
+    /// `x.downcast_ref<T>()` and `x.downcast_mut<T>()` (AN6): `Some` of a pointer to the boxed value when it is exactly
+    /// `T`, `None` otherwise. `value` is a reference to the box, which stays as it is.
+    pub(super) fn any_downcast_ref(
+        &mut self,
+        value: &'a tir::Expr,
+        target: &Ty,
+        type_id: usize,
+        ty: &Ty,
+    ) -> GenResult<Option<BasicValueEnum<'ctx>>> {
+        let Ty::Ref { mutable, inner } = &value.ty else { return Err("a borrowing downcast reads a reference".into()) };
+        let iface = any_iface(inner);
+        let v = self.expr_mode(value, Mode::Use)?;
+        let place = self.need(v, &value.ty).into_pointer_value();
+        let boxed = self.builder.build_load(self.any_ty, place, "any").map_err(llvm_err)?.into_struct_value();
+        let data = self.builder.build_extract_value(boxed, 0, "any.data").map_err(llvm_err)?;
+        let vtable = self.builder.build_extract_value(boxed, 1, "any.vtable").map_err(llvm_err)?.into_pointer_value();
+        let vtable_ty = self.vtable_struct_ty(iface);
+        let id_ptr = self.builder.build_struct_gep(vtable_ty, vtable, 0, "any.type_id").map_err(llvm_err)?;
+        let id = self.builder.build_load(self.cx.i64_type(), id_ptr, "any.type_id").map_err(llvm_err)?.into_int_value();
+        let want = self.type_identity(type_id);
+        let matches = self.builder.build_int_compare(IntPredicate::EQ, id, want, "any.matches").map_err(llvm_err)?;
+        // The scratch `Option` holds the pointer either way; only its flag says whether it is one.
+        let opt_ty = self.option_ty(&Ty::Ref { mutable: *mutable, inner: Box::new(target.clone()) });
+        let out = self.alloca(opt_ty.into(), "downcast.ref")?;
+        let some = self.builder.build_insert_value(opt_ty.const_zero(), matches, 0, "").map_err(llvm_err)?;
+        let some = self.builder.build_insert_value(some, data, 1, "").map_err(llvm_err)?.into_struct_value();
+        self.builder.build_store(out, some).map_err(llvm_err)?;
+        self.finish_option(opt_ty, out, ty)
+    }
+
     /// `x.downcast<T>()` (AN6): `Some` of the boxed value when it is exactly `T`, `None` otherwise. The receiver
     /// is consumed; a mismatch drops the boxed value through the vtable before freeing the allocation.
     pub(super) fn any_downcast(

@@ -968,7 +968,9 @@ impl<'a> Checker<'a> {
             }
             // Boxing moves (or copies) the value into the heap allocation; `downcast` consumes the box.
             K::BoxAny { value, .. } => self.with_dest(None, Mode::Move, value),
-            K::AnyIs { value, .. } => self.expr(value, Mode::Use),
+            K::AnyIs { value, .. } | K::AnyDowncastRef { value, .. } | K::ClosureView(value) => {
+                self.expr(value, Mode::Use);
+            }
             K::AnyDowncast { value, .. } => self.expr(value, Mode::Move),
             K::AnyUpcast { value, .. } => self.expr(value, Mode::Move),
             // A dynamic call borrows the box (it can never take `self`); its arguments follow the interface

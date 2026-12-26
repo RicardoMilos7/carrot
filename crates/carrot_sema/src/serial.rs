@@ -2,7 +2,7 @@
 //!
 //! A built-in type has no impl block (an impl block names a struct or enum of its package), so the checker answers
 //! for it: a scalar, a string, bytes, a `List`, a `Map<String, V>`, an `Option`, a `Result`, and a tuple of 2 to 4
-//! parts implement both interfaces when their parts do. A call writes or reads the value through the standard
+//! parts, and a `[T; N]` implement both interfaces when their parts do. A call writes or reads the value through the standard
 //! library's helper for its shape, the same way `builtin_format_method` formats one (`fncx/format.rs`).
 
 use crate::generics::{Bound, Env};
@@ -33,6 +33,7 @@ impl Globals {
             // `str` is written but never read: a reader returns an owned `String` (SER11).
             Ty::Str => !deserialize,
             Ty::Tuple(ts) => (2..=4).contains(&ts.len()) && ts.iter().all(part),
+            Ty::Array(t, _) => part(t),
             Ty::Struct(_) | Ty::Enum(_) => return None,
             _ => false,
         })
@@ -62,6 +63,7 @@ impl Globals {
             Ty::Float(FloatTy::F64) => "f64".to_string(),
             Ty::String => "string".to_string(),
             Ty::Str => "str".to_string(),
+            Ty::Array(..) => "array".to_string(),
             Ty::Tuple(ts) if (2..=4).contains(&ts.len()) => format!("tuple{}", ts.len()),
             _ => return None,
         })

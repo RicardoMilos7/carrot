@@ -59,6 +59,8 @@ pub struct Options {
     /// The file that keeps the memo between processes (`spec/query.md`, QL13). The database then serves one analysis:
     /// it starts from what the file has and leaves there what the next process needs. Ignored with `no_cache`.
     pub keep_in: Option<PathBuf>,
+    /// The C symbols of the WebAssembly objects a browser program links (`spec/wasm-browser.md`, WB8).
+    pub linked: std::collections::BTreeSet<String>,
 }
 
 impl Default for Options {
@@ -75,6 +77,7 @@ impl Default for Options {
             lazy_methods: false,
             every_const: false,
             keep_in: None,
+            linked: Default::default(),
         }
     }
 }
@@ -991,10 +994,26 @@ impl Db {
             for (id, package) in self.layout.packages.iter().enumerate() {
                 for module in &package.modules {
                     modules[module.file.0 as usize] = if id == self.layout.entry_package {
+                        let linked = &self.options.linked;
                         for item in &parsed[module.file.0 as usize].ast.items {
                             let span = match item {
+                                ast::Item::Extern(block) if !linked.is_empty() => {
+                                    for decl in block.decls.iter().filter(|d| !linked.contains(&d.name.name)) {
+                                        diags.error(
+                                            carrot_diag::Code::WASM_NATIVE_FFI,
+                                            decl.name.span,
+                                            format!(
+                                                "no linked WebAssembly object or archive defines the C function `{}`",
+                                                decl.name.name
+                                            ),
+                                        );
+                                    }
+                                    continue;
+                                }
                                 ast::Item::Extern(block) => block.abi_span,
                                 ast::Item::ExternFn(func) if func.abi == "js" && target.is_browser() => continue,
+                                // A definition is for the linked C code to call.
+                                ast::Item::ExternFn(_) if !linked.is_empty() => continue,
                                 ast::Item::ExternFn(func) => func.abi_span,
                                 _ => continue,
                             };
@@ -1020,7 +1039,14 @@ impl Db {
                     };
                 }
             }
-            carrot_check::wasm::check(&program, &modules, &self.sources, target.triple(), &mut diags);
+            carrot_check::wasm::check(
+                &program,
+                &modules,
+                &self.sources,
+                target.triple(),
+                &self.options.linked,
+                &mut diags,
+            );
         }
         drop(packages);
         self.check_cache.evict(self.budget.bodies);
