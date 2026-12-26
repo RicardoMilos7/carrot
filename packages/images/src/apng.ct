@@ -2,7 +2,7 @@ use color.Rgba
 use errors.ImageError
 use image.{Image, Limits}
 use png.decode_png
-use zlib.crc32
+use zlib.{crc32, zlib_compress}
 
 // APNG (Animated PNG) decoding (issue #1788). The decoder is an explicitly named one, `decode_apng`, beside the GIF
 // facade rather than behind it: an APNG has two things a GIF does not (a default image that may sit outside the
@@ -152,6 +152,11 @@ priv fn read_u32_be(data: [u8], pos: usize): u32 {
 
 priv fn read_u16_be(data: [u8], pos: usize): u16 {
     ((data[pos] as u16) << 8) | (data[pos + 1] as u16)
+}
+
+priv fn push_u16_be(out: &mut List<u8>, v: u16) {
+    out.push(((v >> 8) & 0xFF) as u8)
+    out.push((v & 0xFF) as u8)
 }
 
 priv fn push_u32_be(out: &mut List<u8>, v: u32) {
@@ -553,4 +558,316 @@ fn decode_apng(data: [u8], limits: Limits, max_frames: usize): Result<ApngAnimat
             frames: frames,
         },
     )
+}
+
+priv fn encode_rgba_scanlines(img: &Image): List<u8> {
+    let rgba = img.to_rgba8()
+    let row_bytes = (rgba.width as usize) * 4
+    let h = rgba.height as usize
+    let mut raw = List<u8>.with_capacity(h * (row_bytes + 1))
+    let mut y: usize = 0
+    while y < h {
+        raw.push(0) // Filter type 0 (None)
+        let base = y * row_bytes
+        let mut x: usize = 0
+        while x < row_bytes {
+            raw.push(rgba.data[base + x])
+            x = x + 1
+        }
+        y = y + 1
+    }
+    zlib_compress(raw.as_slice())
+}
+
+priv fn dispose_byte(d: ApngDispose): u8 {
+    match d {
+        ApngDispose.None => 0,
+        ApngDispose.Background => 1,
+        ApngDispose.Previous => 2,
+    }
+}
+
+priv fn blend_byte(b: ApngBlend): u8 {
+    match b {
+        ApngBlend.Source => 0,
+        ApngBlend.Over => 1,
+    }
+}
+
+priv fn push_fctl(out: &mut List<u8>, seq: u32, frame: &ApngFrame) {
+    let mut payload = List<u8>.with_capacity(26)
+    push_u32_be(&mut payload, seq)
+    push_u32_be(&mut payload, frame.image.width)
+    push_u32_be(&mut payload, frame.image.height)
+    push_u32_be(&mut payload, frame.x_offset)
+    push_u32_be(&mut payload, frame.y_offset)
+    push_u16_be(&mut payload, frame.delay_num)
+    push_u16_be(&mut payload, frame.delay_den)
+    payload.push(dispose_byte(frame.dispose))
+    payload.push(blend_byte(frame.blend))
+    push_chunk(out, [102, 99, 84, 76], payload.as_slice())
+}
+
+priv fn push_fdat(out: &mut List<u8>, seq: u32, compressed: [u8]) {
+    let mut payload = List<u8>.with_capacity(compressed.len() + 4)
+    push_u32_be(&mut payload, seq)
+    let mut i: usize = 0
+    while i < compressed.len() {
+        payload.push(compressed[i])
+        i = i + 1
+    }
+    push_chunk(out, [102, 100, 65, 84], payload.as_slice())
+}
+
+/// Encode an `ApngAnimation` as a valid APNG byte stream.
+///
+/// Writes standard PNG `IHDR`, `acTL`, `fcTL`, `IDAT`, `fdAT`, and `IEND` chunks in RGBA8 format with consecutive
+/// sequence numbers. When `default_is_frame` is `true`, `frames[0]` must cover the whole canvas and is written as the
+/// `IDAT` default image; when `false`, `default_image` is written as `IDAT` before the first `fcTL` and every frame is
+/// written as `fcTL` + `fdAT`.
+///
+/// Returns `ImageError.InvalidParameter` if the canvas has zero size, there are no frames, `default_image` does not
+/// match the canvas size, any frame has zero size or lies outside the canvas, or `default_is_frame` is `true` while
+/// frame 0 does not cover the full canvas.
+///
+/// ```carrot
+/// use images.{ApngAnimation, ApngBlend, ApngDispose, ApngFrame, Image, Limits, Rgba, decode_apng, encode_apng}
+///
+/// fn main() {
+///     let f0 = Image.filled(4, 4, Rgba.rgb(255, 0, 0)).unwrap()
+///     let f1 = Image.filled(2, 2, Rgba.rgb(0, 255, 0)).unwrap()
+///     let mut frames = List<ApngFrame>.new()
+///     frames.push(
+///         ApngFrame {
+///             image: f0.clone(),
+///             x_offset: 0,
+///             y_offset: 0,
+///             delay_num: 1,
+///             delay_den: 10,
+///             dispose: ApngDispose.None,
+///             blend: ApngBlend.Source,
+///         },
+///     )
+///     frames.push(
+///         ApngFrame {
+///             image: f1,
+///             x_offset: 1,
+///             y_offset: 1,
+///             delay_num: 2,
+///             delay_den: 10,
+///             dispose: ApngDispose.Background,
+///             blend: ApngBlend.Over,
+///         },
+///     )
+///     let anim = ApngAnimation {
+///         width: 4,
+///         height: 4,
+///         loop_count: 0,
+///         default_image: f0,
+///         default_is_frame: true,
+///         frames: frames,
+///     }
+///     let bytes = encode_apng(&anim).unwrap()
+///     let decoded = decode_apng(bytes.as_slice(), Limits.default(), 16).unwrap()
+///     assert_eq(decoded.frames.len(), 2)
+/// }
+/// ```
+fn encode_apng(anim: &ApngAnimation): Result<List<u8>, ImageError> {
+    if anim.width == 0 || anim.height == 0 {
+        return Result.Err(ImageError.InvalidParameter(String.from("APNG canvas has zero width or height")))
+    }
+    if anim.frames.len() == 0 {
+        return Result.Err(ImageError.InvalidParameter(String.from("APNG animation must have at least one frame")))
+    }
+    if anim.default_image.width != anim.width || anim.default_image.height != anim.height {
+        return Result.Err(
+            ImageError.InvalidParameter(
+                format(
+                    "APNG default image {}x{} does not match canvas {}x{}",
+                    anim.default_image.width,
+                    anim.default_image.height,
+                    anim.width,
+                    anim.height,
+                ),
+            ),
+        )
+    }
+
+    let mut i: usize = 0
+    while i < anim.frames.len() {
+        let f = &anim.frames[i]
+        if f.image.width == 0 || f.image.height == 0 {
+            return Result.Err(
+                ImageError.InvalidParameter(format("APNG frame {} has zero width or height", i)),
+            )
+        }
+        if (f.x_offset as u64) + (f.image.width as u64) > (anim.width as u64)
+            || (f.y_offset as u64) + (f.image.height as u64) > (anim.height as u64) {
+            return Result.Err(
+                ImageError.InvalidParameter(
+                    format(
+                        "APNG frame {} ({}x{} at {}, {}) lies outside the {}x{} canvas",
+                        i,
+                        f.image.width,
+                        f.image.height,
+                        f.x_offset,
+                        f.y_offset,
+                        anim.width,
+                        anim.height,
+                    ),
+                ),
+            )
+        }
+        i = i + 1
+    }
+
+    if anim.default_is_frame {
+        let f0 = &anim.frames[0]
+        if f0.x_offset != 0 || f0.y_offset != 0 || f0.image.width != anim.width || f0.image.height != anim.height {
+            return Result.Err(
+                ImageError.InvalidParameter(
+                    String.from("the first APNG frame uses the default image and must cover the whole canvas"),
+                ),
+            )
+        }
+    }
+
+    let mut out = List<u8>.with_capacity(256)
+    let signature: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10]
+    let mut s: usize = 0
+    while s < 8 {
+        out.push(signature[s])
+        s = s + 1
+    }
+
+    // IHDR: 8-bit RGBA (color type 6), no interlacing.
+    let mut ihdr = List<u8>.with_capacity(13)
+    push_u32_be(&mut ihdr, anim.width)
+    push_u32_be(&mut ihdr, anim.height)
+    ihdr.push(8)
+    ihdr.push(6)
+    ihdr.push(0)
+    ihdr.push(0)
+    ihdr.push(0)
+    push_chunk(&mut out, [73, 72, 68, 82], ihdr.as_slice())
+
+    // acTL
+    let mut actl = List<u8>.with_capacity(8)
+    push_u32_be(&mut actl, anim.frames.len() as u32)
+    push_u32_be(&mut actl, anim.loop_count)
+    push_chunk(&mut out, [97, 99, 84, 76], actl.as_slice())
+
+    let mut seq: u32 = 0
+    if anim.default_is_frame {
+        push_fctl(&mut out, seq, &anim.frames[0])
+        seq = seq + 1
+        let idat = encode_rgba_scanlines(&anim.frames[0].image)
+        push_chunk(&mut out, [73, 68, 65, 84], idat.as_slice())
+        let mut fi: usize = 1
+        while fi < anim.frames.len() {
+            push_fctl(&mut out, seq, &anim.frames[fi])
+            seq = seq + 1
+            let fdat = encode_rgba_scanlines(&anim.frames[fi].image)
+            push_fdat(&mut out, seq, fdat.as_slice())
+            seq = seq + 1
+            fi = fi + 1
+        }
+    } else {
+        let idat = encode_rgba_scanlines(&anim.default_image)
+        push_chunk(&mut out, [73, 68, 65, 84], idat.as_slice())
+        let mut fi: usize = 0
+        while fi < anim.frames.len() {
+            push_fctl(&mut out, seq, &anim.frames[fi])
+            seq = seq + 1
+            let fdat = encode_rgba_scanlines(&anim.frames[fi].image)
+            push_fdat(&mut out, seq, fdat.as_slice())
+            seq = seq + 1
+            fi = fi + 1
+        }
+    }
+
+    let empty: [u8; 0] = []
+    push_chunk(&mut out, [73, 69, 78, 68], empty[0..0])
+    Result.Ok(out)
+}
+
+/// Encode a sequence of full-canvas images with per-frame delays in milliseconds as an APNG.
+///
+/// Every image must have the same non-zero dimensions, `delays_ms` must have the same length as `frames`, and
+/// `loop_count` defaults to `0` (loop forever). The first image is also stored as the default image
+/// (`default_is_frame == true`), and each frame replaces the canvas (`ApngBlend.Source`, `ApngDispose.None`).
+///
+/// ```carrot
+/// use images.{Image, Limits, Rgba, decode_apng, encode_apng_frames}
+///
+/// fn main() {
+///     let mut imgs = List<Image>.new()
+///     imgs.push(Image.filled(4, 4, Rgba.rgb(255, 0, 0)).unwrap())
+///     imgs.push(Image.filled(4, 4, Rgba.rgb(0, 0, 255)).unwrap())
+///     let delays: [u16; 2] = [100, 200]
+///     let bytes = encode_apng_frames(imgs.as_slice(), delays[0..2]).unwrap()
+///     let anim = decode_apng(bytes.as_slice(), Limits.default(), 16).unwrap()
+///     assert_eq(anim.frames.len(), 2)
+///     assert_eq(anim.frames[1].delay_ms(), 200)
+/// }
+/// ```
+fn encode_apng_frames(frames: [Image], delays_ms: [u16], loop_count: u32 = 0): Result<List<u8>, ImageError> {
+    if frames.len() == 0 {
+        return Result.Err(ImageError.InvalidParameter(String.from("APNG animation must have at least one frame")))
+    }
+    if delays_ms.len() != frames.len() {
+        return Result.Err(
+            ImageError.InvalidParameter(
+                format(
+                    "APNG frame count ({}) does not match delay count ({})",
+                    frames.len(),
+                    delays_ms.len(),
+                ),
+            ),
+        )
+    }
+    let width = frames[0].width
+    let height = frames[0].height
+    if width == 0 || height == 0 {
+        return Result.Err(ImageError.InvalidParameter(String.from("APNG frame 0 has zero width or height")))
+    }
+    let mut apng_frames = List<ApngFrame>.with_capacity(frames.len())
+    let mut i: usize = 0
+    while i < frames.len() {
+        if frames[i].width != width || frames[i].height != height {
+            return Result.Err(
+                ImageError.InvalidParameter(
+                    format(
+                        "APNG frame {} is {}x{}, expected {}x{}",
+                        i,
+                        frames[i].width,
+                        frames[i].height,
+                        width,
+                        height,
+                    ),
+                ),
+            )
+        }
+        apng_frames.push(
+            ApngFrame {
+                image: frames[i].to_rgba8(),
+                x_offset: 0,
+                y_offset: 0,
+                delay_num: delays_ms[i],
+                delay_den: 1000,
+                dispose: ApngDispose.None,
+                blend: ApngBlend.Source,
+            },
+        )
+        i = i + 1
+    }
+    let anim = ApngAnimation {
+        width: width,
+        height: height,
+        loop_count: loop_count,
+        default_image: frames[0].to_rgba8(),
+        default_is_frame: true,
+        frames: apng_frames,
+    }
+    encode_apng(&anim)
 }

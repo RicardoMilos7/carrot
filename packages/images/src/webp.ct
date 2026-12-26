@@ -1,6 +1,7 @@
 use color.ColorType
 use errors.ImageError
 use image.{Image, Limits}
+use vp8.{decode_vp8, encode_vp8_keyframe}
 
 priv fn read_u32_le(data: [u8], pos: usize): u32 {
     (data[pos] as u32) | ((data[pos + 1] as u32) << 8) | ((data[pos + 2] as u32) << 16) | ((data[pos + 3] as u32) << 24)
@@ -906,20 +907,11 @@ priv fn apply_inverse_transforms(
     }
 }
 
-priv fn decode_vp8l(payload: [u8], limits: Limits): Result<Image, ImageError> {
-    if payload.len() < 5 || payload[0] != 0x2F {
-        return Result.Err(ImageError.InvalidData(String.from("invalid VP8L signature")))
-    }
-    let mut br = WebpBitReader.from_slice(payload[1..payload.len()])
-    let width = br.read_bits(14)? + 1
-    let height = br.read_bits(14)? + 1
-    let _alpha_used = br.read_bits(1)?
-    let version = br.read_bits(3)?
-    if version != 0 {
-        return Result.Err(ImageError.Unsupported(format("unsupported VP8L version {}", version)))
-    }
-    limits.check(width, height, 4)?
-
+priv fn decode_vp8l_stream(
+    br: &mut WebpBitReader,
+    width: u32,
+    height: u32,
+): Result<List<u32>, ImageError> {
     let mut cur_w = width as usize
     let h = height as usize
     let mut transforms = List<Vp8lTransform>.new()
@@ -934,13 +926,13 @@ priv fn decode_vp8l(payload: [u8], limits: Limits): Result<Image, ImageError> {
             let sb = br.read_bits(3)? + 2
             let tw = div_ceil(cur_w, (1 as usize) << (sb as usize))
             let th = div_ceil(h, (1 as usize) << (sb as usize))
-            let tdata = decode_vp8l_image_data(&mut br, tw, th, false)?
+            let tdata = decode_vp8l_image_data(br, tw, th, false)?
             transforms.push(Vp8lTransform { kind: ttype, size_bits: sb, width: tw, data: tdata })
         } else if ttype == 2 {
             transforms.push(Vp8lTransform { kind: 2, size_bits: 0, width: 0, data: List<u32>.new() })
         } else if ttype == 3 {
             let pal_size = (br.read_bits(8)? as usize) + 1
-            let mut pal = decode_vp8l_image_data(&mut br, pal_size, 1, false)?
+            let mut pal = decode_vp8l_image_data(br, pal_size, 1, false)?
             let mut pi: usize = 1
             while pi < pal.len() {
                 pal[pi] = add_pixels(pal[pi], pal[pi - 1])
@@ -960,10 +952,27 @@ priv fn decode_vp8l(payload: [u8], limits: Limits): Result<Image, ImageError> {
         }
     }
 
-    let mut pixels = decode_vp8l_image_data(&mut br, cur_w, h, true)?
+    let mut pixels = decode_vp8l_image_data(br, cur_w, h, true)?
     apply_inverse_transforms(&mut pixels, width as usize, h, &transforms)
+    Result.Ok(pixels)
+}
 
-    let total = (width as usize) * h
+priv fn decode_vp8l(payload: [u8], limits: Limits): Result<Image, ImageError> {
+    if payload.len() < 5 || payload[0] != 0x2F {
+        return Result.Err(ImageError.InvalidData(String.from("invalid VP8L signature")))
+    }
+    let mut br = WebpBitReader.from_slice(payload[1..payload.len()])
+    let width = br.read_bits(14)? + 1
+    let height = br.read_bits(14)? + 1
+    let _alpha_used = br.read_bits(1)?
+    let version = br.read_bits(3)?
+    if version != 0 {
+        return Result.Err(ImageError.Unsupported(format("unsupported VP8L version {}", version)))
+    }
+    limits.check(width, height, 4)?
+
+    let pixels = decode_vp8l_stream(&mut br, width, height)?
+    let total = (width as usize) * (height as usize)
     let mut out = List<u8>.with_capacity(total * 4)
     let mut i: usize = 0
     while i < total {
@@ -978,7 +987,99 @@ priv fn decode_vp8l(payload: [u8], limits: Limits): Result<Image, ImageError> {
     Result.Ok(Image { width: width, height: height, color_type: ColorType.Rgba8, data: out })
 }
 
-/// Decode a WebP image (RIFF/WEBP container, VP8L lossless with all 4 transforms, color cache, and meta-Huffman) with `limits`.
+priv fn decode_alph_chunk(payload: [u8], width: u32, height: u32): Result<List<u8>, ImageError> {
+    if payload.len() < 1 {
+        return Result.Err(ImageError.UnexpectedEof(String.from("empty WebP ALPH chunk")))
+    }
+    let flags = payload[0]
+    let compression = flags & 3
+    let filter = (flags >> 2) & 3
+    let w = width as usize
+    let h = height as usize
+    let total = w * h
+
+    let mut alpha = List<u8>.with_capacity(total)
+    if compression == 0 {
+        if payload.len() < 1 + total {
+            return Result.Err(ImageError.UnexpectedEof(String.from("truncated raw WebP ALPH chunk")))
+        }
+        let mut i: usize = 0
+        while i < total {
+            alpha.push(payload[1 + i])
+            i = i + 1
+        }
+    } else if compression == 1 {
+        let mut br = WebpBitReader.from_slice(payload[1..payload.len()])
+        let pixels = decode_vp8l_stream(&mut br, width, height)?
+        if pixels.len() < total {
+            return Result.Err(ImageError.UnexpectedEof(String.from("truncated lossless WebP ALPH chunk")))
+        }
+        let mut i: usize = 0
+        while i < total {
+            alpha.push(argb_g(pixels[i]))
+            i = i + 1
+        }
+    } else {
+        return Result.Err(ImageError.InvalidData(format("invalid WebP ALPH compression method {}", compression)))
+    }
+
+    // Apply inverse alpha filter (WebP Extended File Format specification).
+    if filter == 1 {
+        // Horizontal filter
+        let mut y: usize = 0
+        while y < h {
+            let mut x: usize = 0
+            while x < w {
+                let idx = y * w + x
+                let pred: u32 = if x > 0 { alpha[idx - 1] as u32 } else if y > 0 { alpha[idx - w] as u32 } else { 0 }
+                alpha[idx] = (((alpha[idx] as u32) + pred) & 0xFF) as u8
+                x = x + 1
+            }
+            y = y + 1
+        }
+    } else if filter == 2 {
+        // Vertical filter
+        let mut y: usize = 0
+        while y < h {
+            let mut x: usize = 0
+            while x < w {
+                let idx = y * w + x
+                let pred: u32 = if y > 0 { alpha[idx - w] as u32 } else if x > 0 { alpha[idx - 1] as u32 } else { 0 }
+                alpha[idx] = (((alpha[idx] as u32) + pred) & 0xFF) as u8
+                x = x + 1
+            }
+            y = y + 1
+        }
+    } else if filter == 3 {
+        // Gradient filter
+        let mut y: usize = 0
+        while y < h {
+            let mut x: usize = 0
+            while x < w {
+                let idx = y * w + x
+                let pred: u32 = if x == 0 && y == 0 {
+                    0
+                } else if y == 0 {
+                    alpha[idx - 1] as u32
+                } else if x == 0 {
+                    alpha[idx - w] as u32
+                } else {
+                    let l = alpha[idx - 1] as i32
+                    let t = alpha[idx - w] as i32
+                    let tl = alpha[idx - w - 1] as i32
+                    clamp_i32_u8(l + t - tl)
+                }
+                alpha[idx] = (((alpha[idx] as u32) + pred) & 0xFF) as u8
+                x = x + 1
+            }
+            y = y + 1
+        }
+    }
+
+    Result.Ok(alpha)
+}
+
+/// Decode a WebP image (RIFF/WEBP container, lossless VP8L, lossy VP8, and VP8X with ALPH) with `limits`.
 fn decode_webp(data: [u8], limits: Limits): Result<Image, ImageError> {
     if data.len() < 12 {
         return Result.Err(ImageError.UnexpectedEof(String.from("WebP too short")))
@@ -994,7 +1095,11 @@ fn decode_webp(data: [u8], limits: Limits): Result<Image, ImageError> {
         return Result.Err(ImageError.InvalidData(String.from("invalid WebP RIFF/WEBP signature")))
     }
 
+    let mut has_alph = false
+    let mut alph_start: usize = 0
+    let mut alph_end: usize = 0
     let mut pos: usize = 12
+
     while pos + 8 <= data.len() {
         let c0 = data[pos]
         let c1 = data[pos + 1]
@@ -1006,10 +1111,42 @@ fn decode_webp(data: [u8], limits: Limits): Result<Image, ImageError> {
         if end > data.len() {
             return Result.Err(ImageError.UnexpectedEof(String.from("truncated WebP chunk")))
         }
-        if c0 == 86 && c1 == 80 && c2 == 56 && c3 == 76 {
+        if c0 == 86 && c1 == 80 && c2 == 56 && c3 == 88 {
+            // VP8X extended header
+            if chunk_size < 10 {
+                return Result.Err(ImageError.InvalidData(String.from("truncated WebP VP8X chunk")))
+            }
+            let flags = data[start]
+            if (flags & 2) != 0 {
+                return Result.Err(ImageError.Unsupported(String.from("animated WebP is not supported")))
+            }
+            let cw = 1 + ((data[start + 4] as u32) | ((data[start + 5] as u32) << 8) | ((data[start + 6] as u32) << 16))
+            let ch = 1 + ((data[start + 7] as u32) | ((data[start + 8] as u32) << 8) | ((data[start + 9] as u32) << 16))
+            limits.check(cw, ch, 4)?
+        } else if c0 == 65 && c1 == 76 && c2 == 80 && c3 == 72 {
+            // ALPH chunk
+            has_alph = true
+            alph_start = start
+            alph_end = end
+        } else if c0 == 86 && c1 == 80 && c2 == 56 && c3 == 76 {
             return decode_vp8l(data[start..end], limits)
         } else if c0 == 86 && c1 == 80 && c2 == 56 && c3 == 32 {
-            return Result.Err(ImageError.Unsupported(String.from("lossy VP8 WebP decoding is not yet supported")))
+            let rgb = decode_vp8(data[start..end], limits)?
+            if !has_alph {
+                return Result.Ok(rgb)
+            }
+            let alpha = decode_alph_chunk(data[alph_start..alph_end], rgb.width, rgb.height)?
+            let pixels = (rgb.width as usize) * (rgb.height as usize)
+            let mut rgba = List<u8>.with_capacity(pixels * 4)
+            let mut i: usize = 0
+            while i < pixels {
+                rgba.push(rgb.data[i * 3])
+                rgba.push(rgb.data[i * 3 + 1])
+                rgba.push(rgb.data[i * 3 + 2])
+                rgba.push(alpha[i])
+                i = i + 1
+            }
+            return Result.Ok(Image { width: rgb.width, height: rgb.height, color_type: ColorType.Rgba8, data: rgba })
         }
         pos = end + (chunk_size & 1)
     }
@@ -1107,6 +1244,138 @@ fn encode_webp(img: &Image): Result<List<u8>, ImageError> {
         k = k + 1
     }
     if (vp8l_len & 1) != 0 {
+        out.push(0)
+    }
+
+    Result.Ok(out)
+}
+
+/// Encode `img` as a lossy WebP (RIFF/WEBP + VP8, with VP8X + ALPH when transparent) at `quality` (`0..=100`).
+///
+/// `encode_webp` remains lossless; use `encode_webp_lossy` when smaller lossy VP8 output is desired.
+///
+/// ```carrot
+/// use images.{Image, Limits, Rgba, decode_webp, encode_webp_lossy}
+///
+/// fn main() {
+///     let img = Image.filled(16, 16, Rgba.rgb(40, 120, 200)).unwrap()
+///     let bytes = encode_webp_lossy(&img, 85).unwrap()
+///     let decoded = decode_webp(bytes.as_slice(), Limits.default()).unwrap()
+///     assert_eq((decoded.width(), decoded.height()), (16, 16))
+/// }
+/// ```
+fn encode_webp_lossy(img: &Image, quality: u8): Result<List<u8>, ImageError> {
+    let vp8 = encode_vp8_keyframe(img, quality)?
+    let vp8_len = vp8.len()
+    let vp8_padded = vp8_len + (vp8_len & 1)
+
+    let mut need_alpha = false
+    let rgba = img.to_rgba8()
+    if img.color_type.has_alpha() {
+        let pixels = (rgba.width as usize) * (rgba.height as usize)
+        let mut i: usize = 0
+        while i < pixels {
+            if rgba.data[i * 4 + 3] < 255 {
+                need_alpha = true
+                break
+            }
+            i = i + 1
+        }
+    }
+
+    if !need_alpha {
+        let riff_size = 4 + 8 + vp8_padded
+        let mut out = List<u8>.with_capacity(8 + riff_size)
+        out.push(82)
+        out.push(73)
+        out.push(70)
+        out.push(70)
+        push_u32_le(&mut out, riff_size as u32)
+        out.push(87)
+        out.push(69)
+        out.push(66)
+        out.push(80)
+        // "VP8 "
+        out.push(86)
+        out.push(80)
+        out.push(56)
+        out.push(32)
+        push_u32_le(&mut out, vp8_len as u32)
+        let mut k: usize = 0
+        while k < vp8_len {
+            out.push(vp8[k])
+            k = k + 1
+        }
+        if (vp8_len & 1) != 0 {
+            out.push(0)
+        }
+        return Result.Ok(out)
+    }
+
+    // VP8X + ALPH (raw, filter=none) + VP8
+    let pixels = (rgba.width as usize) * (rgba.height as usize)
+    let alph_len = 1 + pixels
+    let alph_padded = alph_len + (alph_len & 1)
+    let riff_size = 4 + (8 + 10) + (8 + alph_padded) + (8 + vp8_padded)
+
+    let mut out = List<u8>.with_capacity(8 + riff_size)
+    out.push(82)
+    out.push(73)
+    out.push(70)
+    out.push(70)
+    push_u32_le(&mut out, riff_size as u32)
+    out.push(87)
+    out.push(69)
+    out.push(66)
+    out.push(80)
+
+    // VP8X chunk (10 bytes): alpha flag = 0x10, 3 reserved zero bytes, 24-bit (w-1), 24-bit (h-1).
+    out.push(86)
+    out.push(80)
+    out.push(56)
+    out.push(88)
+    push_u32_le(&mut out, 10)
+    out.push(0x10)
+    out.push(0)
+    out.push(0)
+    out.push(0)
+    let wm1 = rgba.width - 1
+    let hm1 = rgba.height - 1
+    out.push((wm1 & 0xFF) as u8)
+    out.push(((wm1 >> 8) & 0xFF) as u8)
+    out.push(((wm1 >> 16) & 0xFF) as u8)
+    out.push((hm1 & 0xFF) as u8)
+    out.push(((hm1 >> 8) & 0xFF) as u8)
+    out.push(((hm1 >> 16) & 0xFF) as u8)
+
+    // ALPH chunk: flags=0 (uncompressed, no filter, no preprocessing) + alpha bytes.
+    out.push(65)
+    out.push(76)
+    out.push(80)
+    out.push(72)
+    push_u32_le(&mut out, alph_len as u32)
+    out.push(0)
+    let mut ai: usize = 0
+    while ai < pixels {
+        out.push(rgba.data[ai * 4 + 3])
+        ai = ai + 1
+    }
+    if (alph_len & 1) != 0 {
+        out.push(0)
+    }
+
+    // VP8 chunk
+    out.push(86)
+    out.push(80)
+    out.push(56)
+    out.push(32)
+    push_u32_le(&mut out, vp8_len as u32)
+    let mut k: usize = 0
+    while k < vp8_len {
+        out.push(vp8[k])
+        k = k + 1
+    }
+    if (vp8_len & 1) != 0 {
         out.push(0)
     }
 

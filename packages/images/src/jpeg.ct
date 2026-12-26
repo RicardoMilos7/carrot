@@ -274,7 +274,568 @@ priv struct CompInfo : Copy, Clone {
     ac_id: u8,
 }
 
-/// Decode a baseline JPEG (SOF0) image with the given `limits`.
+priv const MAX_JPEG_SCANS: usize = 64
+
+priv struct ProgBitReader {
+    data: List<u8>,
+    pos: usize,
+    bit_buf: u32,
+    bit_count: u32,
+    hit_marker: bool,
+}
+
+ProgBitReader {
+    fn new(src: [u8], start: usize): ProgBitReader {
+        let mut copy = List<u8>.with_capacity(src.len() - start)
+        let mut i = start
+        while i < src.len() {
+            copy.push(src[i])
+            i = i + 1
+        }
+        ProgBitReader { data: copy, pos: 0, bit_buf: 0, bit_count: 0, hit_marker: false }
+    }
+
+    fn next_byte(&mut self): Result<u8, ImageError> {
+        if self.hit_marker {
+            return Result.Err(ImageError.UnexpectedEof(String.from("truncated JPEG scan before marker")))
+        }
+        if self.pos >= self.data.len() {
+            return Result.Err(ImageError.UnexpectedEof(String.from("unexpected end of JPEG scan data")))
+        }
+        let b = self.data[self.pos]
+        self.pos = self.pos + 1
+        if b == 0xFF {
+            if self.pos >= self.data.len() {
+                return Result.Err(ImageError.UnexpectedEof(String.from("truncated JPEG marker in scan")))
+            }
+            let next = self.data[self.pos]
+            if next == 0x00 {
+                self.pos = self.pos + 1
+                return Result.Ok(0xFF)
+            }
+            // Step back onto 0xFF so the outer parser or restart handler sees the marker.
+            self.pos = self.pos - 1
+            self.hit_marker = true
+            return Result.Err(ImageError.UnexpectedEof(String.from("unexpected marker inside JPEG scan")))
+        }
+        Result.Ok(b)
+    }
+
+    fn read_bit(&mut self): Result<u32, ImageError> {
+        if self.bit_count == 0 {
+            let b = self.next_byte()?
+            self.bit_buf = b as u32
+            self.bit_count = 8
+        }
+        self.bit_count = self.bit_count - 1
+        Result.Ok((self.bit_buf >> self.bit_count) & 1)
+    }
+
+    fn read_bits(&mut self, n: u32): Result<u32, ImageError> {
+        let mut val: u32 = 0
+        let mut i: u32 = 0
+        while i < n {
+            val = (val << 1) | self.read_bit()?
+            i = i + 1
+        }
+        Result.Ok(val)
+    }
+
+    fn align_byte(&mut self) {
+        self.bit_count = 0
+        self.bit_buf = 0
+    }
+
+    fn consume_restart(&mut self): Result<(), ImageError> {
+        self.align_byte()
+        self.hit_marker = false
+        while self.pos < self.data.len() && self.data[self.pos] != 0xFF {
+            self.pos = self.pos + 1
+        }
+        while self.pos < self.data.len() && self.data[self.pos] == 0xFF {
+            self.pos = self.pos + 1
+        }
+        if self.pos >= self.data.len() {
+            return Result.Err(ImageError.UnexpectedEof(String.from("missing JPEG restart marker")))
+        }
+        let m = self.data[self.pos]
+        if m >= 0xD0 && m <= 0xD7 {
+            self.pos = self.pos + 1
+            Result.Ok(())
+        } else {
+            Result.Err(ImageError.InvalidData(format("expected JPEG restart marker, found 0xFF{:02X}", m)))
+        }
+    }
+
+    fn skip_to_marker(&mut self) {
+        self.align_byte()
+        self.hit_marker = false
+        while self.pos < self.data.len() {
+            if self.data[self.pos] == 0xFF {
+                if self.pos + 1 < self.data.len() && self.data[self.pos + 1] == 0x00 {
+                    self.pos = self.pos + 2
+                    continue
+                }
+                break
+            }
+            self.pos = self.pos + 1
+        }
+    }
+
+    fn decode_huff(&mut self, table: &JpegHuffTable): Result<u8, ImageError> {
+        if !table.valid {
+            return Result.Err(ImageError.InvalidData(String.from("missing JPEG Huffman table")))
+        }
+        let mut code: i32 = 0
+        let mut first: i32 = 0
+        let mut index: i32 = 0
+        let mut len: usize = 1
+        while len <= 16 {
+            let bit = self.read_bit()? as i32
+            code = (code << 1) | bit
+            let count = table.counts[len] as i32
+            if code - count < first {
+                let sym_idx = (index + (code - first)) as usize
+                if sym_idx >= table.symbols.len() {
+                    return Result.Err(ImageError.InvalidData(String.from("corrupt JPEG Huffman table")))
+                }
+                return Result.Ok(table.symbols[sym_idx])
+            }
+            index = index + count
+            first = (first + count) << 1
+            len = len + 1
+        }
+        Result.Err(ImageError.InvalidData(String.from("invalid JPEG Huffman code")))
+    }
+}
+
+priv fn refine_ac_coeff(buf: &mut List<i16>, idx: usize, br: &mut ProgBitReader, p1: i32, m1: i32): Result<
+    (),
+    ImageError,
+> {
+    let cur = buf[idx] as i32
+    if cur != 0 {
+        let bit = br.read_bit()?
+        if bit != 0 {
+            if cur > 0 {
+                buf[idx] = (cur + p1) as i16
+            } else {
+                buf[idx] = (cur + m1) as i16
+            }
+        }
+    }
+    Result.Ok(())
+}
+
+priv fn decode_jpeg_scan_into_coeffs(
+    data: [u8],
+    scan_start: usize,
+    comps: &List<CompInfo>,
+    scan_comps: &List<usize>,
+    dc_tables: &List<JpegHuffTable>,
+    ac_tables: &List<JpegHuffTable>,
+    coeff_bufs: &mut List<List<i16>>,
+    blocks_x: &List<u32>,
+    actual_bx: &List<u32>,
+    actual_by: &List<u32>,
+    mcus_x: u32,
+    mcus_y: u32,
+    is_progressive: bool,
+    ss: usize,
+    se: usize,
+    ah: u32,
+    al: u32,
+    restart_interval: u16,
+): Result<usize, ImageError> {
+    let mut br = ProgBitReader.new(data, scan_start)
+    let mut dc_pred = List<i32>.new()
+    let mut i: usize = 0
+    while i < comps.len() {
+        dc_pred.push(0)
+        i = i + 1
+    }
+    let mut eobrun: u32 = 0
+    let p1: i32 = (1 as i32) << (al as i32)
+    let m1: i32 = -p1
+
+    if scan_comps.len() > 1 {
+        // Interleaved scan: sequential or progressive DC.
+        let mut mcu_count: u32 = 0
+        let mut my: u32 = 0
+        while my < mcus_y {
+            let mut mx: u32 = 0
+            while mx < mcus_x {
+                if restart_interval > 0 && mcu_count > 0 && (mcu_count % (restart_interval as u32)) == 0 {
+                    br.consume_restart()?
+                    let mut rci: usize = 0
+                    while rci < comps.len() {
+                        dc_pred[rci] = 0
+                        rci = rci + 1
+                    }
+                    eobrun = 0
+                }
+                let mut sci: usize = 0
+                while sci < scan_comps.len() {
+                    let ci = scan_comps[sci]
+                    let comp = comps[ci]
+                    let bx_stride = blocks_x[ci]
+                    let mut bv: u32 = 0
+                    while bv < (comp.v_samp as u32) {
+                        let mut bh: u32 = 0
+                        while bh < (comp.h_samp as u32) {
+                            let by = my * (comp.v_samp as u32) + bv
+                            let bx = mx * (comp.h_samp as u32) + bh
+                            let base = ((by * bx_stride + bx) as usize) * 64
+                            if !is_progressive {
+                                let dc_sym = br.decode_huff(&dc_tables[comp.dc_id as usize])? as u32
+                                if dc_sym > 11 {
+                                    return Result.Err(ImageError.InvalidData(String.from("invalid JPEG DC symbol")))
+                                }
+                                let dc_diff = if dc_sym > 0 { extend_sign(br.read_bits(dc_sym)?, dc_sym) } else { 0 }
+                                dc_pred[ci] = dc_pred[ci] + dc_diff
+                                coeff_bufs[ci][base] = dc_pred[ci] as i16
+                                let mut k_ac: usize = 1
+                                while k_ac < 64 {
+                                    let ac_sym = br.decode_huff(&ac_tables[comp.ac_id as usize])?
+                                    if ac_sym == 0 {
+                                        break
+                                    }
+                                    let run = ((ac_sym >> 4) & 0x0F) as usize
+                                    let size = (ac_sym & 0x0F) as u32
+                                    if size > 10 {
+                                        return Result.Err(ImageError.InvalidData(String.from("invalid JPEG AC symbol")))
+                                    }
+                                    k_ac = k_ac + run
+                                    if k_ac >= 64 {
+                                        return Result.Err(
+                                            ImageError.InvalidData(String.from("JPEG AC run exceeds block")),
+                                        )
+                                    }
+                                    if size > 0 {
+                                        let val = extend_sign(br.read_bits(size)?, size)
+                                        coeff_bufs[ci][base + k_ac] = val as i16
+                                    }
+                                    k_ac = k_ac + 1
+                                }
+                            } else if ah == 0 {
+                                let dc_sym = br.decode_huff(&dc_tables[comp.dc_id as usize])? as u32
+                                if dc_sym > 11 {
+                                    return Result.Err(ImageError.InvalidData(String.from("invalid JPEG DC symbol")))
+                                }
+                                let dc_diff = if dc_sym > 0 { extend_sign(br.read_bits(dc_sym)?, dc_sym) } else { 0 }
+                                dc_pred[ci] = dc_pred[ci] + dc_diff
+                                coeff_bufs[ci][base] = (dc_pred[ci] * p1) as i16
+                            } else {
+                                let bit = br.read_bit()?
+                                if bit != 0 {
+                                    coeff_bufs[ci][base] = ((coeff_bufs[ci][base] as i32) | p1) as i16
+                                }
+                            }
+                            bh = bh + 1
+                        }
+                        bv = bv + 1
+                    }
+                    sci = sci + 1
+                }
+                mcu_count = mcu_count + 1
+                mx = mx + 1
+            }
+            my = my + 1
+        }
+    } else {
+        // Non-interleaved scan (1 component): iterates over actual_by x actual_bx blocks.
+        let ci = scan_comps[0]
+        let comp = comps[ci]
+        let bx_stride = blocks_x[ci]
+        let nb_x = actual_bx[ci]
+        let nb_y = actual_by[ci]
+        let mut block_count: u32 = 0
+        let mut by: u32 = 0
+        while by < nb_y {
+            let mut bx: u32 = 0
+            while bx < nb_x {
+                if restart_interval > 0 && block_count > 0 && (block_count % (restart_interval as u32)) == 0 {
+                    br.consume_restart()?
+                    dc_pred[ci] = 0
+                    eobrun = 0
+                }
+                let base = ((by * bx_stride + bx) as usize) * 64
+                if !is_progressive {
+                    let dc_sym = br.decode_huff(&dc_tables[comp.dc_id as usize])? as u32
+                    if dc_sym > 11 {
+                        return Result.Err(ImageError.InvalidData(String.from("invalid JPEG DC symbol")))
+                    }
+                    let dc_diff = if dc_sym > 0 { extend_sign(br.read_bits(dc_sym)?, dc_sym) } else { 0 }
+                    dc_pred[ci] = dc_pred[ci] + dc_diff
+                    coeff_bufs[ci][base] = dc_pred[ci] as i16
+                    let mut k_ac: usize = 1
+                    while k_ac < 64 {
+                        let ac_sym = br.decode_huff(&ac_tables[comp.ac_id as usize])?
+                        if ac_sym == 0 {
+                            break
+                        }
+                        let run = ((ac_sym >> 4) & 0x0F) as usize
+                        let size = (ac_sym & 0x0F) as u32
+                        if size > 10 {
+                            return Result.Err(ImageError.InvalidData(String.from("invalid JPEG AC symbol")))
+                        }
+                        k_ac = k_ac + run
+                        if k_ac >= 64 {
+                            return Result.Err(ImageError.InvalidData(String.from("JPEG AC run exceeds block")))
+                        }
+                        if size > 0 {
+                            let val = extend_sign(br.read_bits(size)?, size)
+                            coeff_bufs[ci][base + k_ac] = val as i16
+                        }
+                        k_ac = k_ac + 1
+                    }
+                } else if ss == 0 {
+                    if ah == 0 {
+                        let dc_sym = br.decode_huff(&dc_tables[comp.dc_id as usize])? as u32
+                        if dc_sym > 11 {
+                            return Result.Err(ImageError.InvalidData(String.from("invalid JPEG DC symbol")))
+                        }
+                        let dc_diff = if dc_sym > 0 { extend_sign(br.read_bits(dc_sym)?, dc_sym) } else { 0 }
+                        dc_pred[ci] = dc_pred[ci] + dc_diff
+                        coeff_bufs[ci][base] = (dc_pred[ci] * p1) as i16
+                    } else {
+                        let bit = br.read_bit()?
+                        if bit != 0 {
+                            coeff_bufs[ci][base] = ((coeff_bufs[ci][base] as i32) | p1) as i16
+                        }
+                    }
+                } else if ah == 0 {
+                    // Progressive AC first scan.
+                    if eobrun > 0 {
+                        eobrun = eobrun - 1
+                    } else {
+                        let mut k = ss
+                        while k <= se {
+                            let rs = br.decode_huff(&ac_tables[comp.ac_id as usize])?
+                            let r = ((rs >> 4) & 0x0F) as usize
+                            let s = (rs & 0x0F) as u32
+                            if s == 0 {
+                                if r == 15 {
+                                    k = k + 16
+                                } else {
+                                    let extra = if r > 0 { br.read_bits(r as u32)? } else { 0 }
+                                    eobrun = ((1 as u32) << (r as u32)) + extra - 1
+                                    break
+                                }
+                            } else {
+                                if s > 10 {
+                                    return Result.Err(ImageError.InvalidData(String.from("invalid JPEG AC symbol")))
+                                }
+                                k = k + r
+                                if k > se {
+                                    return Result.Err(
+                                        ImageError.InvalidData(
+                                            String.from("JPEG AC coefficient outside spectral band"),
+                                        ),
+                                    )
+                                }
+                                let v = extend_sign(br.read_bits(s)?, s)
+                                coeff_bufs[ci][base + k] = (v * p1) as i16
+                                k = k + 1
+                            }
+                        }
+                    }
+                } else {
+                    // Progressive AC refinement scan.
+                    let mut k = ss
+                    if eobrun == 0 {
+                        while k <= se {
+                            let rs = br.decode_huff(&ac_tables[comp.ac_id as usize])?
+                            let mut r = ((rs >> 4) & 0x0F) as usize
+                            let s = (rs & 0x0F) as u32
+                            let mut val: i32 = 0
+                            if s != 0 {
+                                if s != 1 {
+                                    return Result.Err(
+                                        ImageError.InvalidData(String.from("invalid JPEG AC refinement symbol size")),
+                                    )
+                                }
+                                let sign_bit = br.read_bit()?
+                                val = if sign_bit != 0 { p1 } else { m1 }
+                            } else if r != 15 {
+                                let extra = if r > 0 { br.read_bits(r as u32)? } else { 0 }
+                                eobrun = ((1 as u32) << (r as u32)) + extra
+                                break
+                            }
+                            while k <= se {
+                                if coeff_bufs[ci][base + k] != 0 {
+                                    refine_ac_coeff(&mut coeff_bufs[ci], base + k, &mut br, p1, m1)?
+                                } else {
+                                    if r == 0 {
+                                        break
+                                    }
+                                    r = r - 1
+                                }
+                                k = k + 1
+                            }
+                            if s != 0 {
+                                if k > se {
+                                    return Result.Err(
+                                        ImageError.InvalidData(
+                                            String.from("JPEG AC refinement coefficient outside spectral band"),
+                                        ),
+                                    )
+                                }
+                                coeff_bufs[ci][base + k] = val as i16
+                                k = k + 1
+                            } else if k <= se {
+                                // ZRL (r=15, s=0): consume the 16th zero.
+                                k = k + 1
+                            }
+                        }
+                    }
+                    if eobrun > 0 {
+                        while k <= se {
+                            if coeff_bufs[ci][base + k] != 0 {
+                                refine_ac_coeff(&mut coeff_bufs[ci], base + k, &mut br, p1, m1)?
+                            }
+                            k = k + 1
+                        }
+                        eobrun = eobrun - 1
+                    }
+                }
+                block_count = block_count + 1
+                bx = bx + 1
+            }
+            by = by + 1
+        }
+    }
+
+    br.skip_to_marker()
+    Result.Ok(scan_start + br.pos)
+}
+
+priv fn reconstruct_jpeg_from_coeffs(
+    width: u32,
+    height: u32,
+    comps: &List<CompInfo>,
+    qtables: &List<List<u16>>,
+    coeff_bufs: &List<List<i16>>,
+    blocks_x: &List<u32>,
+    max_h: u32,
+    max_v: u32,
+    mcus_x: u32,
+    mcus_y: u32,
+): Image {
+    let mcu_w = max_h * 8
+    let mcu_h = max_v * 8
+    let out_ct = if comps.len() == 1 { ColorType.Gray8 } else { ColorType.Rgb8 }
+    let bpp = out_ct.bytes_per_pixel()
+    let mut pixels = List<u8>.with_capacity((width as usize) * (height as usize) * bpp)
+    let mut pi: usize = 0
+    while pi < (width as usize) * (height as usize) * bpp {
+        pixels.push(0)
+        pi = pi + 1
+    }
+
+    let mut my: u32 = 0
+    while my < mcus_y {
+        let mut mx: u32 = 0
+        while mx < mcus_x {
+            let mut comp_blocks = List<List<i32>>.new()
+            let mut ci: usize = 0
+            while ci < comps.len() {
+                let comp = comps[ci]
+                let nblocks = (comp.h_samp as usize) * (comp.v_samp as usize)
+                let mut plane = List<i32>.with_capacity(nblocks * 64)
+                let bx_stride = blocks_x[ci]
+                let mut bv: u32 = 0
+                while bv < (comp.v_samp as u32) {
+                    let mut bh: u32 = 0
+                    while bh < (comp.h_samp as u32) {
+                        let by = my * (comp.v_samp as u32) + bv
+                        let bx = mx * (comp.h_samp as u32) + bh
+                        let base = ((by * bx_stride + bx) as usize) * 64
+                        let mut nat_coeffs = List<i32>.with_capacity(64)
+                        let mut zi: usize = 0
+                        while zi < 64 {
+                            nat_coeffs.push(0)
+                            zi = zi + 1
+                        }
+                        let mut k: usize = 0
+                        while k < 64 {
+                            let c = coeff_bufs[ci][base + k] as i32
+                            if c != 0 {
+                                let nat = zigzag_to_natural(k)
+                                nat_coeffs[nat] = c * (qtables[comp.qt_id as usize][nat] as i32)
+                            }
+                            k = k + 1
+                        }
+                        let spatial = idct_8x8(nat_coeffs.as_slice())
+                        let mut si: usize = 0
+                        while si < 64 {
+                            plane.push(spatial[si])
+                            si = si + 1
+                        }
+                        bh = bh + 1
+                    }
+                    bv = bv + 1
+                }
+                comp_blocks.push(plane)
+                ci = ci + 1
+            }
+
+            let mut py: u32 = 0
+            while py < mcu_h {
+                let iy = my * mcu_h + py
+                if iy >= height {
+                    break
+                }
+                let mut px: u32 = 0
+                while px < mcu_w {
+                    let ix = mx * mcu_w + px
+                    if ix >= width {
+                        break
+                    }
+                    if comps.len() == 1 {
+                        let sx = (px * (comps[0].h_samp as u32)) / max_h
+                        let sy = (py * (comps[0].v_samp as u32)) / max_v
+                        let bx = sx / 8
+                        let by = sy / 8
+                        let bidx = (by * (comps[0].h_samp as u32) + bx) as usize
+                        let yv = comp_blocks[0][bidx * 64 + ((sy % 8) * 8 + (sx % 8)) as usize]
+                        pixels[(iy as usize) * (width as usize) + (ix as usize)] = yv as u8
+                    } else {
+                        let mut ycbcr: [f64; 3] = [0.0, 128.0, 128.0]
+                        let mut c3: usize = 0
+                        while c3 < 3 {
+                            let sx = (px * (comps[c3].h_samp as u32)) / max_h
+                            let sy = (py * (comps[c3].v_samp as u32)) / max_v
+                            let bx = sx / 8
+                            let by = sy / 8
+                            let bidx = (by * (comps[c3].h_samp as u32) + bx) as usize
+                            ycbcr[c3] = comp_blocks[c3][bidx * 64 + ((sy % 8) * 8 + (sx % 8)) as usize] as f64
+                            c3 = c3 + 1
+                        }
+                        let yv = ycbcr[0]
+                        let cb = ycbcr[1] - 128.0
+                        let cr = ycbcr[2] - 128.0
+                        let r = clamp_u8(yv + 1.402 * cr)
+                        let g = clamp_u8(yv - 0.344136 * cb - 0.714136 * cr)
+                        let b = clamp_u8(yv + 1.772 * cb)
+                        let dst = ((iy as usize) * (width as usize) + (ix as usize)) * 3
+                        pixels[dst] = r
+                        pixels[dst + 1] = g
+                        pixels[dst + 2] = b
+                    }
+                    px = px + 1
+                }
+                py = py + 1
+            }
+            mx = mx + 1
+        }
+        my = my + 1
+    }
+
+    Image { width: width, height: height, color_type: out_ct, data: pixels }
+}
+
+/// Decode a baseline (SOF0, single- or multi-scan) or progressive (SOF2) JPEG image with the given `limits`.
 fn decode_jpeg(data: [u8], limits: Limits): Result<Image, ImageError> {
     if data.len() < 4 || data[0] != 0xFF || data[1] != 0xD8 {
         return Result.Err(ImageError.InvalidData(String.from("invalid JPEG SOI signature")))
@@ -306,7 +867,17 @@ fn decode_jpeg(data: [u8], limits: Limits): Result<Image, ImageError> {
     let mut height: u32 = 0
     let mut comps = List<CompInfo>.new()
     let mut seen_sof = false
+    let mut is_progressive = false
     let mut restart_interval: u16 = 0
+    let mut scan_count: usize = 0
+    let mut coeff_bufs = List<List<i16>>.new()
+    let mut blocks_x = List<u32>.new()
+    let mut actual_bx = List<u32>.new()
+    let mut actual_by = List<u32>.new()
+    let mut max_h: u32 = 1
+    let mut max_v: u32 = 1
+    let mut mcus_x: u32 = 0
+    let mut mcus_y: u32 = 0
     let mut pos: usize = 2
 
     while pos + 1 < data.len() {
@@ -414,11 +985,12 @@ fn decode_jpeg(data: [u8], limits: Limits): Result<Image, ImageError> {
             if seg_len >= 4 {
                 restart_interval = read_u16_be(data, seg_start)
             }
-        } else if marker == 0xC0 {
-            // SOF0: Baseline DCT
+        } else if marker == 0xC0 || marker == 0xC2 {
+            // SOF0: Baseline DCT, SOF2: Progressive DCT
             if seg_len < 8 {
-                return Result.Err(ImageError.InvalidData(String.from("truncated SOF0")))
+                return Result.Err(ImageError.InvalidData(String.from("truncated JPEG SOF segment")))
             }
+            is_progressive = marker == 0xC2
             let precision = data[seg_start]
             if precision != 8 {
                 return Result.Err(ImageError.Unsupported(format("JPEG precision {} not supported", precision)))
@@ -433,20 +1005,33 @@ fn decode_jpeg(data: [u8], limits: Limits): Result<Image, ImageError> {
             limits.check(width, height, ct.bytes_per_pixel())?
 
             comps = List<CompInfo>.new()
+            max_h = 1
+            max_v = 1
             let mut ci: usize = 0
             while ci < num_comps {
                 let base = seg_start + 6 + ci * 3
                 if base + 3 > seg_end {
-                    return Result.Err(ImageError.UnexpectedEof(String.from("truncated SOF0 component")))
+                    return Result.Err(ImageError.UnexpectedEof(String.from("truncated JPEG SOF component")))
                 }
                 let id = data[base]
                 let samp = data[base + 1]
+                let h_samp = (samp >> 4) & 0x0F
+                let v_samp = samp & 0x0F
                 let qt_id = data[base + 2]
+                if h_samp == 0 || h_samp > 4 || v_samp == 0 || v_samp > 4 || qt_id >= 4 {
+                    return Result.Err(ImageError.InvalidData(String.from("invalid JPEG component sampling or table")))
+                }
+                if (h_samp as u32) > max_h {
+                    max_h = h_samp as u32
+                }
+                if (v_samp as u32) > max_v {
+                    max_v = v_samp as u32
+                }
                 comps.push(
                     CompInfo {
                         id: id,
-                        h_samp: (samp >> 4) & 0x0F,
-                        v_samp: samp & 0x0F,
+                        h_samp: h_samp,
+                        v_samp: v_samp,
                         qt_id: qt_id,
                         dc_id: 0,
                         ac_id: 0,
@@ -454,201 +1039,335 @@ fn decode_jpeg(data: [u8], limits: Limits): Result<Image, ImageError> {
                 )
                 ci = ci + 1
             }
+            let mcu_w = max_h * 8
+            let mcu_h = max_v * 8
+            mcus_x = (width + mcu_w - 1) / mcu_w
+            mcus_y = (height + mcu_h - 1) / mcu_h
             seen_sof = true
-        } else if marker == 0xC2 {
-            return Result.Err(ImageError.Unsupported(String.from("progressive JPEG (SOF2) is not supported")))
         } else if marker == 0xC3 || (marker >= 0xC9 && marker <= 0xCB) || marker == 0xC1 {
             return Result.Err(ImageError.Unsupported(format("unsupported JPEG SOF marker 0xFF{:02X}", marker)))
         } else if marker == 0xDA {
             // SOS: Start of Scan
             if !seen_sof {
-                return Result.Err(ImageError.InvalidData(String.from("SOS before SOF0")))
+                return Result.Err(ImageError.InvalidData(String.from("SOS before SOF")))
+            }
+            if seg_start >= seg_end {
+                return Result.Err(ImageError.InvalidData(String.from("truncated JPEG SOS segment")))
             }
             let ns = data[seg_start] as usize
-            if ns != comps.len() {
-                return Result.Err(ImageError.Unsupported(String.from("multi-scan JPEG is not supported")))
+            if ns == 0 || ns > comps.len() || seg_start + 1 + ns * 2 + 3 > seg_end {
+                return Result.Err(ImageError.InvalidData(String.from("invalid JPEG SOS component count")))
             }
+            let mut scan_comps = List<usize>.with_capacity(ns)
             let mut ci: usize = 0
             while ci < ns {
                 let base = seg_start + 1 + ci * 2
                 let cid = data[base]
                 let tdta = data[base + 1]
+                let dc_id = (tdta >> 4) & 0x0F
+                let ac_id = tdta & 0x0F
+                if dc_id >= 4 || ac_id >= 4 {
+                    return Result.Err(ImageError.InvalidData(String.from("invalid JPEG SOS Huffman table selector")))
+                }
+                let mut found = false
                 let mut k: usize = 0
                 while k < comps.len() {
                     if comps[k].id == cid {
-                        comps[k].dc_id = (tdta >> 4) & 0x0F
-                        comps[k].ac_id = tdta & 0x0F
+                        comps[k].dc_id = dc_id
+                        comps[k].ac_id = ac_id
+                        scan_comps.push(k)
+                        found = true
+                        break
                     }
                     k = k + 1
+                }
+                if !found {
+                    return Result.Err(ImageError.InvalidData(String.from("unknown component id in JPEG SOS")))
                 }
                 ci = ci + 1
             }
 
-            let mut max_h: u32 = 1
-            let mut max_v: u32 = 1
-            let mut k: usize = 0
-            while k < comps.len() {
-                if (comps[k].h_samp as u32) > max_h {
-                    max_h = comps[k].h_samp as u32
+            let ss = data[seg_start + 1 + ns * 2] as usize
+            let se = data[seg_start + 1 + ns * 2 + 1] as usize
+            let ahal = data[seg_start + 1 + ns * 2 + 2]
+            let ah = ((ahal >> 4) & 0x0F) as u32
+            let al = (ahal & 0x0F) as u32
+
+            if is_progressive {
+                if ss > se || se > 63 || ah > 13 || al > 13 {
+                    return Result.Err(
+                        ImageError.InvalidData(String.from("invalid JPEG progressive spectral or approximation range")),
+                    )
                 }
-                if (comps[k].v_samp as u32) > max_v {
-                    max_v = comps[k].v_samp as u32
+                if ah != 0 && ah != al + 1 {
+                    return Result.Err(
+                        ImageError.InvalidData(String.from("invalid JPEG successive approximation bit shift")),
+                    )
                 }
-                k = k + 1
+                if ss == 0 && se != 0 {
+                    return Result.Err(
+                        ImageError.InvalidData(String.from("progressive JPEG scan cannot mix DC and AC")),
+                    )
+                }
+                if ss > 0 && ns != 1 {
+                    return Result.Err(
+                        ImageError.InvalidData(String.from("progressive JPEG AC scan must have one component")),
+                    )
+                }
+            } else if ss != 0 || se != 63 || ah != 0 || al != 0 {
+                return Result.Err(
+                    ImageError.InvalidData(
+                        String.from("invalid spectral or approximation parameters in baseline JPEG"),
+                    ),
+                )
             }
 
-            let mcu_w = max_h * 8
-            let mcu_h = max_v * 8
-            let mcus_x = (width + mcu_w - 1) / mcu_w
-            let mcus_y = (height + mcu_h - 1) / mcu_h
+            // Fast path: single-scan baseline JPEG (unchanged behavior and speed).
+            if !is_progressive && ns == comps.len() && scan_count == 0 {
+                let mcu_w = max_h * 8
+                let mcu_h = max_v * 8
 
-            let out_ct = if comps.len() == 1 { ColorType.Gray8 } else { ColorType.Rgb8 }
-            let bpp = out_ct.bytes_per_pixel()
-            let mut pixels = List<u8>.with_capacity((width as usize) * (height as usize) * bpp)
-            let mut pi: usize = 0
-            while pi < (width as usize) * (height as usize) * bpp {
-                pixels.push(0)
-                pi = pi + 1
-            }
+                let out_ct = if comps.len() == 1 { ColorType.Gray8 } else { ColorType.Rgb8 }
+                let bpp = out_ct.bytes_per_pixel()
+                let mut pixels = List<u8>.with_capacity((width as usize) * (height as usize) * bpp)
+                let mut pi: usize = 0
+                while pi < (width as usize) * (height as usize) * bpp {
+                    pixels.push(0)
+                    pi = pi + 1
+                }
 
-            let mut br = JpegBitReader.new(data, seg_end)
-            let mut dc_pred = List<i32>.new()
-            let mut dci: usize = 0
-            while dci < comps.len() {
-                dc_pred.push(0)
-                dci = dci + 1
-            }
+                let mut br = JpegBitReader.new(data, seg_end)
+                let mut dc_pred = List<i32>.new()
+                let mut dci: usize = 0
+                while dci < comps.len() {
+                    dc_pred.push(0)
+                    dci = dci + 1
+                }
 
-            let mut mcu_count: u32 = 0
-            let mut my: u32 = 0
-            while my < mcus_y {
-                let mut mx: u32 = 0
-                while mx < mcus_x {
-                    if restart_interval > 0 && mcu_count > 0 && (mcu_count % (restart_interval as u32)) == 0 {
-                        br.align_byte()
-                        // Skip RSTm marker if present
-                        if br.pos + 1 < br.data.len() && br.data[br.pos] == 0xFF {
-                            br.pos = br.pos + 2
-                        }
-                        let mut rci: usize = 0
-                        while rci < comps.len() {
-                            dc_pred[rci] = 0
-                            rci = rci + 1
-                        }
-                    }
-
-                    // Decode all blocks in this MCU per component
-                    let mut comp_blocks = List<List<i32>>.new()
-                    let mut ci2: usize = 0
-                    while ci2 < comps.len() {
-                        let comp = comps[ci2]
-                        let nblocks = (comp.h_samp as usize) * (comp.v_samp as usize)
-                        let mut plane = List<i32>.with_capacity(nblocks * 64)
-                        let mut bi: usize = 0
-                        while bi < nblocks {
-                            let mut coeffs = List<i32>.with_capacity(64)
-                            let mut zi: usize = 0
-                            while zi < 64 {
-                                coeffs.push(0)
-                                zi = zi + 1
+                let mut mcu_count: u32 = 0
+                let mut my: u32 = 0
+                while my < mcus_y {
+                    let mut mx: u32 = 0
+                    while mx < mcus_x {
+                        if restart_interval > 0 && mcu_count > 0 && (mcu_count % (restart_interval as u32)) == 0 {
+                            br.align_byte()
+                            // Skip RSTm marker if present
+                            if br.pos + 1 < br.data.len() && br.data[br.pos] == 0xFF {
+                                br.pos = br.pos + 2
                             }
-
-                            let dc_sym = br.decode_huff(&dc_tables[comp.dc_id as usize])? as u32
-                            let dc_diff = if dc_sym > 0 { extend_sign(br.read_bits(dc_sym)?, dc_sym) } else { 0 }
-                            dc_pred[ci2] = dc_pred[ci2] + dc_diff
-                            coeffs[0] = dc_pred[ci2] * (qtables[comp.qt_id as usize][0] as i32)
-
-                            let mut k_ac: usize = 1
-                            while k_ac < 64 {
-                                let ac_sym = br.decode_huff(&ac_tables[comp.ac_id as usize])?
-                                if ac_sym == 0 {
-                                    break
-                                }
-                                let run = ((ac_sym >> 4) & 0x0F) as usize
-                                let size = (ac_sym & 0x0F) as u32
-                                k_ac = k_ac + run
-                                if k_ac >= 64 {
-                                    break
-                                }
-                                if size > 0 {
-                                    let val = extend_sign(br.read_bits(size)?, size)
-                                    let nat = zigzag_to_natural(k_ac)
-                                    coeffs[nat] = val * (qtables[comp.qt_id as usize][nat] as i32)
-                                }
-                                k_ac = k_ac + 1
+                            let mut rci: usize = 0
+                            while rci < comps.len() {
+                                dc_pred[rci] = 0
+                                rci = rci + 1
                             }
+                        }
 
-                            let spatial = idct_8x8(coeffs.as_slice())
-                            let mut si2: usize = 0
-                            while si2 < 64 {
-                                plane.push(spatial[si2])
-                                si2 = si2 + 1
+                        // Decode all blocks in this MCU per component
+                        let mut comp_blocks = List<List<i32>>.new()
+                        let mut ci2: usize = 0
+                        while ci2 < comps.len() {
+                            let comp = comps[ci2]
+                            let nblocks = (comp.h_samp as usize) * (comp.v_samp as usize)
+                            let mut plane = List<i32>.with_capacity(nblocks * 64)
+                            let mut bi: usize = 0
+                            while bi < nblocks {
+                                let mut coeffs = List<i32>.with_capacity(64)
+                                let mut zi: usize = 0
+                                while zi < 64 {
+                                    coeffs.push(0)
+                                    zi = zi + 1
+                                }
+
+                                let dc_sym = br.decode_huff(&dc_tables[comp.dc_id as usize])? as u32
+                                let dc_diff = if dc_sym > 0 { extend_sign(br.read_bits(dc_sym)?, dc_sym) } else { 0 }
+                                dc_pred[ci2] = dc_pred[ci2] + dc_diff
+                                coeffs[0] = dc_pred[ci2] * (qtables[comp.qt_id as usize][0] as i32)
+
+                                let mut k_ac: usize = 1
+                                while k_ac < 64 {
+                                    let ac_sym = br.decode_huff(&ac_tables[comp.ac_id as usize])?
+                                    if ac_sym == 0 {
+                                        break
+                                    }
+                                    let run = ((ac_sym >> 4) & 0x0F) as usize
+                                    let size = (ac_sym & 0x0F) as u32
+                                    k_ac = k_ac + run
+                                    if k_ac >= 64 {
+                                        break
+                                    }
+                                    if size > 0 {
+                                        let val = extend_sign(br.read_bits(size)?, size)
+                                        let nat = zigzag_to_natural(k_ac)
+                                        coeffs[nat] = val * (qtables[comp.qt_id as usize][nat] as i32)
+                                    }
+                                    k_ac = k_ac + 1
+                                }
+
+                                let spatial = idct_8x8(coeffs.as_slice())
+                                let mut si2: usize = 0
+                                while si2 < 64 {
+                                    plane.push(spatial[si2])
+                                    si2 = si2 + 1
+                                }
+                                bi = bi + 1
                             }
-                            bi = bi + 1
+                            comp_blocks.push(plane)
+                            ci2 = ci2 + 1
                         }
-                        comp_blocks.push(plane)
-                        ci2 = ci2 + 1
-                    }
 
-                    // Write MCU pixels into output image
-                    let mut py: u32 = 0
-                    while py < mcu_h {
-                        let iy = my * mcu_h + py
-                        if iy >= height {
-                            break
-                        }
-                        let mut px: u32 = 0
-                        while px < mcu_w {
-                            let ix = mx * mcu_w + px
-                            if ix >= width {
+                        // Write MCU pixels into output image
+                        let mut py: u32 = 0
+                        while py < mcu_h {
+                            let iy = my * mcu_h + py
+                            if iy >= height {
                                 break
                             }
-                            if comps.len() == 1 {
-                                let sx = (px * (comps[0].h_samp as u32)) / max_h
-                                let sy = (py * (comps[0].v_samp as u32)) / max_v
-                                let bx = sx / 8
-                                let by = sy / 8
-                                let bidx = (by * (comps[0].h_samp as u32) + bx) as usize
-                                let yv = comp_blocks[0][bidx * 64 + ((sy % 8) * 8 + (sx % 8)) as usize]
-                                pixels[((iy as usize) * (width as usize) + (ix as usize))] = yv as u8
-                            } else {
-                                let mut ycbcr: [f64; 3] = [0.0, 128.0, 128.0]
-                                let mut c3: usize = 0
-                                while c3 < 3 {
-                                    let sx = (px * (comps[c3].h_samp as u32)) / max_h
-                                    let sy = (py * (comps[c3].v_samp as u32)) / max_v
+                            let mut px: u32 = 0
+                            while px < mcu_w {
+                                let ix = mx * mcu_w + px
+                                if ix >= width {
+                                    break
+                                }
+                                if comps.len() == 1 {
+                                    let sx = (px * (comps[0].h_samp as u32)) / max_h
+                                    let sy = (py * (comps[0].v_samp as u32)) / max_v
                                     let bx = sx / 8
                                     let by = sy / 8
-                                    let bidx = (by * (comps[c3].h_samp as u32) + bx) as usize
-                                    ycbcr[c3] = comp_blocks[c3][bidx * 64 + ((sy % 8) * 8 + (sx % 8)) as usize] as f64
-                                    c3 = c3 + 1
+                                    let bidx = (by * (comps[0].h_samp as u32) + bx) as usize
+                                    let yv = comp_blocks[0][bidx * 64 + ((sy % 8) * 8 + (sx % 8)) as usize]
+                                    pixels[((iy as usize) * (width as usize) + (ix as usize))] = yv as u8
+                                } else {
+                                    let mut ycbcr: [f64; 3] = [0.0, 128.0, 128.0]
+                                    let mut c3: usize = 0
+                                    while c3 < 3 {
+                                        let sx = (px * (comps[c3].h_samp as u32)) / max_h
+                                        let sy = (py * (comps[c3].v_samp as u32)) / max_v
+                                        let bx = sx / 8
+                                        let by = sy / 8
+                                        let bidx = (by * (comps[c3].h_samp as u32) + bx) as usize
+                                        ycbcr[c3] = comp_blocks[c3][
+                                            bidx * 64 + ((sy % 8) * 8 + (sx % 8)) as usize
+                                        ] as f64
+                                        c3 = c3 + 1
+                                    }
+                                    let yv = ycbcr[0]
+                                    let cb = ycbcr[1] - 128.0
+                                    let cr = ycbcr[2] - 128.0
+                                    let r = clamp_u8(yv + 1.402 * cr)
+                                    let g = clamp_u8(yv - 0.344136 * cb - 0.714136 * cr)
+                                    let b = clamp_u8(yv + 1.772 * cb)
+                                    let dst = ((iy as usize) * (width as usize) + (ix as usize)) * 3
+                                    pixels[dst] = r
+                                    pixels[dst + 1] = g
+                                    pixels[dst + 2] = b
                                 }
-                                let yv = ycbcr[0]
-                                let cb = ycbcr[1] - 128.0
-                                let cr = ycbcr[2] - 128.0
-                                let r = clamp_u8(yv + 1.402 * cr)
-                                let g = clamp_u8(yv - 0.344136 * cb - 0.714136 * cr)
-                                let b = clamp_u8(yv + 1.772 * cb)
-                                let dst = ((iy as usize) * (width as usize) + (ix as usize)) * 3
-                                pixels[dst] = r
-                                pixels[dst + 1] = g
-                                pixels[dst + 2] = b
+                                px = px + 1
                             }
-                            px = px + 1
+                            py = py + 1
                         }
-                        py = py + 1
-                    }
 
-                    mcu_count = mcu_count + 1
-                    mx = mx + 1
+                        mcu_count = mcu_count + 1
+                        mx = mx + 1
+                    }
+                    my = my + 1
                 }
-                my = my + 1
+
+                return Result.Ok(Image { width: width, height: height, color_type: out_ct, data: pixels })
             }
 
-            return Result.Ok(Image { width: width, height: height, color_type: out_ct, data: pixels })
+            // Progressive or multi-scan sequential path: bound scan count and coefficient buffer against Limits.
+            scan_count = scan_count + 1
+            if scan_count > MAX_JPEG_SCANS {
+                return Result.Err(
+                    ImageError.LimitExceeded(format("JPEG scan count exceeds limit of {}", MAX_JPEG_SCANS)),
+                )
+            }
+            if coeff_bufs.len() == 0 {
+                let bpp: u64 = if comps.len() == 1 { 1 } else { 3 }
+                let mut total_bytes: u64 = (width as u64) * (height as u64) * bpp
+                let mut ci2: usize = 0
+                while ci2 < comps.len() {
+                    let bx = mcus_x * (comps[ci2].h_samp as u32)
+                    let by = mcus_y * (comps[ci2].v_samp as u32)
+                    let comp_w = (width * (comps[ci2].h_samp as u32) + max_h - 1) / max_h
+                    let comp_h = (height * (comps[ci2].v_samp as u32) + max_v - 1) / max_v
+                    let abx = (comp_w + 7) / 8
+                    let aby = (comp_h + 7) / 8
+                    let ncoeffs = (bx as u64) * (by as u64) * 64
+                    total_bytes = total_bytes + ncoeffs * 2
+                    if total_bytes > (limits.max_decoded_bytes as u64) {
+                        return Result.Err(
+                            ImageError.LimitExceeded(
+                                format(
+                                    "JPEG coefficient buffer ({} bytes) exceeds limit {} bytes",
+                                    total_bytes,
+                                    limits.max_decoded_bytes,
+                                ),
+                            ),
+                        )
+                    }
+                    blocks_x.push(bx)
+                    actual_bx.push(abx)
+                    actual_by.push(aby)
+                    ci2 = ci2 + 1
+                }
+                ci2 = 0
+                while ci2 < comps.len() {
+                    let bx = blocks_x[ci2]
+                    let by = mcus_y * (comps[ci2].v_samp as u32)
+                    let ncoeffs = (bx as usize) * (by as usize) * 64
+                    let mut buf = List<i16>.with_capacity(ncoeffs)
+                    let mut z: usize = 0
+                    while z < ncoeffs {
+                        buf.push(0)
+                        z = z + 1
+                    }
+                    coeff_bufs.push(buf)
+                    ci2 = ci2 + 1
+                }
+            }
+
+            pos = decode_jpeg_scan_into_coeffs(
+                data,
+                seg_end,
+                &comps,
+                &scan_comps,
+                &dc_tables,
+                &ac_tables,
+                &mut coeff_bufs,
+                &blocks_x,
+                &actual_bx,
+                &actual_by,
+                mcus_x,
+                mcus_y,
+                is_progressive,
+                ss,
+                se,
+                ah,
+                al,
+                restart_interval,
+            )?
+            continue
         }
 
         pos = seg_end
+    }
+
+    if scan_count > 0 && coeff_bufs.len() > 0 {
+        return Result.Ok(
+            reconstruct_jpeg_from_coeffs(
+                width,
+                height,
+                &comps,
+                &qtables,
+                &coeff_bufs,
+                &blocks_x,
+                max_h,
+                max_v,
+                mcus_x,
+                mcus_y,
+            ),
+        )
     }
 
     Result.Err(ImageError.InvalidData(String.from("JPEG stream missing scan data")))

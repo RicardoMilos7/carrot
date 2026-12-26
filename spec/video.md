@@ -13,8 +13,11 @@ compile, and every use fails there.
 
 **VI2. Two releases, one layout.** `video.raw` has the layouts of FFmpeg 9. The safe API reads only fields that both
 releases have at the same place, which `packages/video/tools/bindgen.py` checks against the headers of both, and fails
-if a function differs. Functions are found by name when they are first called; calling one that the loaded release does
-not have panics. `AVIOContext` ends before the field whose size depends on the system.
+if a function differs or an unreviewed variadic or inline function is left out. Functions are found by name when they
+are first called; calling one that the loaded release does not have panics. The six formatting variadic functions take
+already-formatted text and pass it through `"%s"`, and useful C `static inline` helpers (`av_make_q`, `av_cmp_q`,
+`av_q2d`, `av_inv_q`, `avio_tell`, `av_make_error_string`, `av_bprint_is_complete`, clip, saturate, float-bit, and
+bit-count helpers) are rewritten in Carrot. `AVIOContext` ends before the field whose size depends on the system.
 
 **VI3. Errors.** Every failure is a `VideoError`: `FFmpeg` has the code, what was tried, and FFmpeg's message;
 `Invalid` is a wrong argument, found before FFmpeg is asked; `Unsupported` is something that this build or this
