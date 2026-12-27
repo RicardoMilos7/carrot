@@ -22,24 +22,27 @@ fn main() {
 | Format | Decode | Encode | Notes |
 | --- | --- | --- | --- |
 | PNG | Yes | Yes | Gray8, GrayAlpha8, Rgb8, Rgba8, indexed palette + tRNS, 8/16-bit, all 5 filters, Adam7 interlacing |
-| APNG | Yes (`decode_apng`) | No | Frame rectangles, blend/dispose ops, delays, loop count, bounded frame count and bytes; see below |
-| JPEG | Yes | Yes | Baseline DCT (SOF0), 4:4:4/4:2:2/4:2:0 decode, grayscale, quality 1–100; clear `Unsupported` error on progressive/arithmetic |
+| APNG | Yes (`decode_apng`) | Yes (`encode_apng`, `encode_apng_frames`) | Frame rectangles, blend/dispose ops, delays, loop count, separate default image, bounded frame count and bytes; see below |
+| JPEG | Yes | Yes | Baseline (SOF0, single- and multi-scan) and progressive (SOF2) decode, 4:4:4/4:2:2/4:2:0, grayscale, restart intervals; baseline encode quality 1–100; clear `Unsupported` error on arithmetic/12-bit |
 | GIF | Yes | Yes | GIF87a/GIF89a, global/local palettes, transparency, interlacing, multi-frame `GifAnimation` |
-| WebP | Yes (VP8L) | Yes (VP8L) | RIFF/WEBP container, lossless VP8L decode & encode; clear `Unsupported` error on lossy VP8 |
+| WebP | Yes (VP8L, VP8) | Yes (`encode_webp` lossless, `encode_webp_lossy` lossy) | RIFF/WEBP container, lossless VP8L and lossy VP8 key-frame decode & encode, `VP8X` + `ALPH` transparency; animated WebP is `Unsupported` |
 | BMP | Yes | Yes | 24-bit BGR, 32-bit BGRA, 8-bit paletted, top-down and bottom-up |
 | ICO / CUR | Yes | Yes | Multi-entry directory (`decode_ico_entries`), PNG & 32-bit DIB payloads, CUR hotspots |
 | QOI | Yes | Yes | Full QOI specification (RGB & RGBA) |
 | PNM | Yes | Yes | P1–P6 (PBM, PGM, PPM) and P7 PAM |
 | TIFF | Yes | Yes | Baseline TIFF (`II` and `MM`), uncompressed, PackBits, and Deflate; Gray, RGB, RGBA, Palette |
 
-## Decode APNG frames
+## Decode and encode APNG frames
 
-APNG goes through an explicitly named decoder, not the GIF facade: an APNG has a default image that may sit
+APNG goes through explicitly named functions, not the GIF facade: an APNG has a default image that may sit
 outside the animation, and frames are sub-rectangles with their own blend and disposal. `decode`, `decode_png`,
 and `open` are unchanged and return the default image of any PNG, animated or not.
 
 - `images.decode_apng(bytes, Limits.default(), max_frames)` returns an `ApngAnimation` with the canvas size,
   `loop_count` (`0` is forever), `default_image`, `default_is_frame`, and `frames`.
+- `images.encode_apng(&anim)` encodes an `ApngAnimation` (including sub-rectangles, blend/dispose ops, loop count,
+  and `default_is_frame == false` for a separate default image). `images.encode_apng_frames(frames, delays_ms, loop_count: 0)`
+  is a shorthand for full-canvas frames with per-frame millisecond delays.
 - Each `ApngFrame` has an RGBA8 `image` of its rectangle, `x_offset`/`y_offset`, `delay_num`/`delay_den`
   (`delay_ms()` reads a zero denominator as 100), `dispose` (`None`, `Background`, `Previous`), and `blend`
   (`Source`, `Over`).
@@ -50,7 +53,22 @@ and `open` are unchanged and return the default image of any PNG, animated or no
 - `max_frames` is checked against `acTL` before decoding, and the canvas, each frame, and the sum of the default
   image and frames as RGBA8 are checked against `Limits`: `ImageError.LimitExceeded`. A broken sequence (wrong
   `fcTL`/`fdAT` numbers, a frame outside the canvas, a count that disagrees with `acTL`, a PNG with no `acTL`) is
-  `ImageError.InvalidData`. There is no APNG encoder.
+  `ImageError.InvalidData`. Invalid animations passed to `encode_apng` (no frames, zero-size canvas or frame,
+  frame outside the canvas) return `ImageError.InvalidParameter`.
+
+```carrot
+use images.{Image, Limits, Rgba, decode_apng, encode_apng_frames}
+
+fn main() {
+    let mut frames = List<Image>.new()
+    frames.push(Image.filled(4, 4, Rgba.rgb(255, 0, 0)).unwrap())
+    frames.push(Image.filled(4, 4, Rgba.rgb(0, 0, 255)).unwrap())
+    let delays: [u16; 2] = [100, 200]
+    let bytes = encode_apng_frames(frames.as_slice(), delays[0..2], loop_count: 0).unwrap()
+    let anim = decode_apng(bytes.as_slice(), Limits.default(), 16).unwrap()
+    println("{} frames, {} ms", anim.frames.len(), anim.frames[1].delay_ms())
+}
+```
 
 ## Inspect and import a DDS DXT1 texture
 

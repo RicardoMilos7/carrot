@@ -1,5 +1,5 @@
 //! APNG decoder fixtures (issue #1788): built in memory from `encode_png` pixel data, so every byte is deterministic.
-priv use apng.{ApngBlend, ApngDispose, decode_apng}
+priv use apng.{ApngAnimation, ApngBlend, ApngDispose, ApngFrame, decode_apng, encode_apng, encode_apng_frames}
 priv use color.Rgba
 priv use errors.ImageError
 priv use image.{Image, Limits}
@@ -354,4 +354,225 @@ test "apng enforces frame count and decoded byte budgets" {
     assert(is_limit(decode_apng(bytes.as_slice(), tight, 2)))?
     let narrow = Limits { max_width: 3, max_height: 16, max_decoded_bytes: 1024 }
     assert(is_limit(decode_apng(bytes.as_slice(), narrow, 2)))?
+}
+
+priv fn is_invalid_param(r: Result<List<u8>, ImageError>): bool {
+    match r {
+        Result.Err(ImageError.InvalidParameter(_)) => true,
+        _ => false,
+    }
+}
+
+test "apng encode round-trips with default image as first frame" {
+    let f0 = solid(4, 4, red())
+    let f1 = solid(2, 2, Rgba.new(0, 255, 0, 128))
+    let f2 = solid(1, 3, blue())
+    let mut frames = List<ApngFrame>.new()
+    frames.push(
+        ApngFrame {
+            image: f0.clone(),
+            x_offset: 0,
+            y_offset: 0,
+            delay_num: 1,
+            delay_den: 10,
+            dispose: ApngDispose.None,
+            blend: ApngBlend.Source,
+        },
+    )
+    frames.push(
+        ApngFrame {
+            image: f1,
+            x_offset: 1,
+            y_offset: 2,
+            delay_num: 5,
+            delay_den: 0,
+            dispose: ApngDispose.Background,
+            blend: ApngBlend.Over,
+        },
+    )
+    frames.push(
+        ApngFrame {
+            image: f2,
+            x_offset: 3,
+            y_offset: 1,
+            delay_num: 250,
+            delay_den: 1000,
+            dispose: ApngDispose.Previous,
+            blend: ApngBlend.Source,
+        },
+    )
+    let anim = ApngAnimation {
+        width: 4,
+        height: 4,
+        loop_count: 7,
+        default_image: f0.clone(),
+        default_is_frame: true,
+        frames: frames,
+    }
+    let encoded = encode_apng(&anim).unwrap()
+    let decoded = decode_apng(encoded.as_slice(), Limits.default(), 16).unwrap()
+    assert_eq(decoded, anim)?
+    assert_eq(decode_png(encoded.as_slice(), Limits.default()).unwrap(), f0)?
+}
+
+test "apng encode round-trips with separate default image" {
+    let cover = solid(4, 4, blue())
+    let f0 = solid(2, 2, green())
+    let f1 = solid(4, 4, red())
+    let mut frames = List<ApngFrame>.new()
+    frames.push(
+        ApngFrame {
+            image: f0,
+            x_offset: 2,
+            y_offset: 1,
+            delay_num: 1,
+            delay_den: 20,
+            dispose: ApngDispose.Background,
+            blend: ApngBlend.Source,
+        },
+    )
+    frames.push(
+        ApngFrame {
+            image: f1,
+            x_offset: 0,
+            y_offset: 0,
+            delay_num: 3,
+            delay_den: 10,
+            dispose: ApngDispose.Previous,
+            blend: ApngBlend.Over,
+        },
+    )
+    let anim = ApngAnimation {
+        width: 4,
+        height: 4,
+        loop_count: 0,
+        default_image: cover.clone(),
+        default_is_frame: false,
+        frames: frames,
+    }
+    let encoded = encode_apng(&anim).unwrap()
+    let decoded = decode_apng(encoded.as_slice(), Limits.default(), 16).unwrap()
+    assert_eq(decoded, anim)?
+    assert(!decoded.default_is_frame)?
+    // A static PNG decoder receives the separate default image.
+    assert_eq(decode_png(encoded.as_slice(), Limits.default()).unwrap(), cover)?
+}
+
+test "apng encode_apng_frames convenience helper" {
+    let mut imgs = List<Image>.new()
+    imgs.push(solid(3, 2, red()))
+    imgs.push(solid(3, 2, green()))
+    imgs.push(solid(3, 2, Rgba.new(0, 0, 255, 180)))
+    let delays: [u16; 3] = [100, 250, 50]
+    let encoded = encode_apng_frames(imgs.as_slice(), delays[0..3], loop_count: 2).unwrap()
+    let decoded = decode_apng(encoded.as_slice(), Limits.default(), 8).unwrap()
+    assert_eq(decoded.width, 3)?
+    assert_eq(decoded.height, 2)?
+    assert_eq(decoded.loop_count, 2)?
+    assert(decoded.default_is_frame)?
+    assert_eq(decoded.frames.len(), 3)?
+    assert_eq(decoded.frames[0].delay_ms(), 100)?
+    assert_eq(decoded.frames[1].delay_ms(), 250)?
+    assert_eq(decoded.frames[2].delay_ms(), 50)?
+    assert_eq(decoded.frames[2].image, imgs[2])?
+    assert_eq(decode_png(encoded.as_slice(), Limits.default()).unwrap(), imgs[0])?
+}
+
+test "apng encode rejects invalid animations with typed errors" {
+    let f0 = solid(4, 4, red())
+    // No frames.
+    let empty_anim = ApngAnimation {
+        width: 4,
+        height: 4,
+        loop_count: 0,
+        default_image: f0.clone(),
+        default_is_frame: true,
+        frames: List<ApngFrame>.new(),
+    }
+    assert(is_invalid_param(encode_apng(&empty_anim)))?
+
+    // Frame of zero size.
+    let mut zero_frames = List<ApngFrame>.new()
+    let zero_img = Image { width: 0, height: 2, color_type: f0.color_type, data: List<u8>.new() }
+    zero_frames.push(
+        ApngFrame {
+            image: zero_img,
+            x_offset: 0,
+            y_offset: 0,
+            delay_num: 1,
+            delay_den: 10,
+            dispose: ApngDispose.None,
+            blend: ApngBlend.Source,
+        },
+    )
+    let zero_anim = ApngAnimation {
+        width: 4,
+        height: 4,
+        loop_count: 0,
+        default_image: f0.clone(),
+        default_is_frame: false,
+        frames: zero_frames,
+    }
+    assert(is_invalid_param(encode_apng(&zero_anim)))?
+
+    // Frame outside canvas.
+    let mut oob_frames = List<ApngFrame>.new()
+    oob_frames.push(
+        ApngFrame {
+            image: solid(2, 2, green()),
+            x_offset: 3,
+            y_offset: 0,
+            delay_num: 1,
+            delay_den: 10,
+            dispose: ApngDispose.None,
+            blend: ApngBlend.Source,
+        },
+    )
+    let oob_anim = ApngAnimation {
+        width: 4,
+        height: 4,
+        loop_count: 0,
+        default_image: f0.clone(),
+        default_is_frame: false,
+        frames: oob_frames,
+    }
+    assert(is_invalid_param(encode_apng(&oob_anim)))?
+
+    // default_is_frame == true but frame 0 does not cover canvas.
+    let mut small_first = List<ApngFrame>.new()
+    small_first.push(
+        ApngFrame {
+            image: solid(2, 2, green()),
+            x_offset: 0,
+            y_offset: 0,
+            delay_num: 1,
+            delay_den: 10,
+            dispose: ApngDispose.None,
+            blend: ApngBlend.Source,
+        },
+    )
+    let small_first_anim = ApngAnimation {
+        width: 4,
+        height: 4,
+        loop_count: 0,
+        default_image: f0,
+        default_is_frame: true,
+        frames: small_first,
+    }
+    assert(is_invalid_param(encode_apng(&small_first_anim)))?
+
+    // encode_apng_frames errors: empty, mismatched delays, mismatched sizes.
+    let no_imgs = List<Image>.new()
+    let empty_delays: [u16; 0] = []
+    assert(is_invalid_param(encode_apng_frames(no_imgs.as_slice(), empty_delays[0..0])))?
+    let mut two_imgs = List<Image>.new()
+    two_imgs.push(solid(4, 4, red()))
+    two_imgs.push(solid(4, 4, green()))
+    let one_delay: [u16; 1] = [100]
+    assert(is_invalid_param(encode_apng_frames(two_imgs.as_slice(), one_delay[0..1])))?
+    let mut diff_imgs = List<Image>.new()
+    diff_imgs.push(solid(4, 4, red()))
+    diff_imgs.push(solid(2, 2, green()))
+    let two_delays: [u16; 2] = [100, 100]
+    assert(is_invalid_param(encode_apng_frames(diff_imgs.as_slice(), two_delays[0..2])))?
 }

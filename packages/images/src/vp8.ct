@@ -1,0 +1,2415 @@
+//! RFC 6386 VP8 key-frame decoder and encoder for lossy WebP (issue #2104).
+use color.ColorType
+use errors.ImageError
+use image.{Image, Limits}
+use vp8_tables.{VP8_AC_QLOOKUP, VP8_COEFF_UPDATE_PROBS, VP8_DC_QLOOKUP, VP8_DEFAULT_COEFF_PROBS, VP8_KF_BMODE_PROBS}
+
+// Intra prediction mode constants (RFC 6386 Section 11).
+priv const DC_PRED: u8 = 0
+priv const V_PRED: u8 = 1
+priv const H_PRED: u8 = 2
+priv const B_PRED: u8 = 4
+
+// 4x4 B-mode constants.
+priv const B_DC_PRED: u8 = 0
+priv const B_TM_PRED: u8 = 1
+priv const B_VE_PRED: u8 = 2
+priv const B_HE_PRED: u8 = 3
+priv const B_LD_PRED: u8 = 4
+priv const B_RD_PRED: u8 = 5
+priv const B_VR_PRED: u8 = 6
+priv const B_VL_PRED: u8 = 7
+priv const B_HD_PRED: u8 = 8
+
+priv const VP8_ZIGZAG: [usize; 16] = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15]
+priv const VP8_COEFF_BANDS: [usize; 16] = [0, 1, 2, 3, 6, 4, 5, 6, 6, 6, 6, 6, 6, 6, 6, 7]
+
+priv const KF_YMODE_TREE: [i8; 8] = [-4, 2, 4, 6, 0, -1, -2, -3]
+priv const KF_YMODE_PROBS: [u8; 4] = [145, 156, 163, 128]
+priv const UV_MODE_TREE: [i8; 6] = [0, 2, -1, 4, -2, -3]
+priv const KF_UV_MODE_PROBS: [u8; 3] = [142, 114, 183]
+priv const B_MODE_TREE: [i8; 18] = [0, 2, -1, 4, -2, 6, 8, 12, -3, 10, -5, -6, -4, 14, -7, 16, -8, -9]
+priv const MB_SEGMENT_TREE: [i8; 6] = [2, 4, 0, -1, -2, -3]
+
+// Extra-bit probability tables for DCT_CAT1..DCT_CAT6 (RFC 6386 Section 13.2).
+priv const P_CAT1: [u8; 1] = [159]
+priv const P_CAT2: [u8; 2] = [165, 145]
+priv const P_CAT3: [u8; 3] = [173, 148, 140]
+priv const P_CAT4: [u8; 4] = [176, 155, 140, 135]
+priv const P_CAT5: [u8; 5] = [180, 157, 141, 134, 130]
+priv const P_CAT6: [u8; 11] = [254, 254, 243, 230, 196, 177, 153, 140, 133, 130, 129]
+
+priv fn clamp_u8_i32(v: i32): u8 {
+    if v < 0 {
+        0
+    } else if v > 255 {
+        255
+    } else {
+        v as u8
+    }
+}
+
+priv fn clamp_i32(v: i32, lo: i32, hi: i32): i32 {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+priv fn clamp_i8(v: i32): i32 {
+    clamp_i32(v, -128, 127)
+}
+
+priv fn abs_i32(v: i32): i32 {
+    if v < 0 {
+        -v
+    } else {
+        v
+    }
+}
+
+// --- RFC 6386 Section 7.3: Boolean Entropy Decoder ---
+
+priv struct Vp8BoolDecoder {
+    data: List<u8>,
+    pos: usize,
+    range: u32,
+    value: u32,
+    bit_count: u32,
+    eof_hit: bool,
+}
+
+Vp8BoolDecoder {
+    fn new(src: [u8]): Result<Vp8BoolDecoder, ImageError> {
+        if src.len() < 2 {
+            return Result.Err(ImageError.UnexpectedEof(String.from("VP8 boolean partition too short")))
+        }
+        let mut copy = List<u8>.with_capacity(src.len())
+        let mut i: usize = 0
+        while i < src.len() {
+            copy.push(src[i])
+            i = i + 1
+        }
+        let val = ((copy[0] as u32) << 8) | (copy[1] as u32)
+        Result.Ok(Vp8BoolDecoder { data: copy, pos: 2, range: 255, value: val, bit_count: 0, eof_hit: false })
+    }
+
+    fn read_bool(&mut self, prob: u8): u32 {
+        let split: u32 = 1 + (((self.range - 1) * (prob as u32)) >> 8)
+        let bigsplit: u32 = split << 8
+        let bit: u32 = if self.value >= bigsplit {
+            self.range = self.range - split
+            self.value = self.value - bigsplit
+            1
+        } else {
+            self.range = split
+            0
+        }
+        while self.range < 128 {
+            self.range = self.range << 1
+            self.value = self.value << 1
+            self.bit_count = self.bit_count + 1
+            if self.bit_count == 8 {
+                self.bit_count = 0
+                if self.pos < self.data.len() {
+                    self.value = self.value | (self.data[self.pos] as u32)
+                    self.pos = self.pos + 1
+                } else {
+                    self.eof_hit = true
+                }
+            }
+        }
+        bit
+    }
+
+    fn read_flag(&mut self): bool {
+        self.read_bool(128) != 0
+    }
+
+    fn read_uint(&mut self, bits: u32): u32 {
+        let mut v: u32 = 0
+        let mut i: u32 = 0
+        while i < bits {
+            v = (v << 1) | self.read_bool(128)
+            i = i + 1
+        }
+        v
+    }
+
+    fn read_sint(&mut self, bits: u32): i32 {
+        let v = self.read_uint(bits) as i32
+        if self.read_flag() {
+            -v
+        } else {
+            v
+        }
+    }
+
+    fn read_tree(&mut self, tree: [i8], probs: [u8]): i32 {
+        let mut i: i32 = 0
+        loop {
+            let b = self.read_bool(probs[(i >> 1) as usize])
+            i = tree[(i as usize) + (b as usize)] as i32
+            if i <= 0 {
+                break
+            }
+        }
+        -i
+    }
+}
+
+// --- RFC 6386 Section 14.3: Exact Inverse 4x4 WHT & DCT ---
+
+priv fn vp8_iwht_4x4(input: &[i32; 16]): [i32; 16] {
+    let mut tmp: [i32; 16] = [0; 16]
+    let mut i: usize = 0
+    while i < 4 {
+        let a1 = input[i] + input[12 + i]
+        let b1 = input[4 + i] + input[8 + i]
+        let c1 = input[4 + i] - input[8 + i]
+        let d1 = input[i] - input[12 + i]
+        tmp[i] = a1 + b1
+        tmp[4 + i] = c1 + d1
+        tmp[8 + i] = a1 - b1
+        tmp[12 + i] = d1 - c1
+        i = i + 1
+    }
+    let mut out: [i32; 16] = [0; 16]
+    let mut r: usize = 0
+    while r < 4 {
+        let base = r * 4
+        let a1 = tmp[base] + tmp[base + 3]
+        let b1 = tmp[base + 1] + tmp[base + 2]
+        let c1 = tmp[base + 1] - tmp[base + 2]
+        let d1 = tmp[base] - tmp[base + 3]
+        out[base] = (a1 + b1 + 3) >> 3
+        out[base + 1] = (c1 + d1 + 3) >> 3
+        out[base + 2] = (a1 - b1 + 3) >> 3
+        out[base + 3] = (d1 - c1 + 3) >> 3
+        r = r + 1
+    }
+    out
+}
+
+priv fn vp8_idct_4x4(input: &[i32; 16]): [i32; 16] {
+    let c1: i32 = 20091 // cospi8sqrt2minus1
+    let c2: i32 = 35468 // sinpi8sqrt2
+    let mut tmp: [i32; 16] = [0; 16]
+    let mut i: usize = 0
+    while i < 4 {
+        let i0 = input[i]
+        let i1 = input[4 + i]
+        let i2 = input[8 + i]
+        let i3 = input[12 + i]
+        let a1 = i0 + i2
+        let b1 = i0 - i2
+        let t1 = (i1 * c2) >> 16
+        let t2 = i3 + ((i3 * c1) >> 16)
+        let c1v = t1 - t2
+        let t3 = i1 + ((i1 * c1) >> 16)
+        let t4 = (i3 * c2) >> 16
+        let d1 = t3 + t4
+        tmp[i] = a1 + d1
+        tmp[4 + i] = b1 + c1v
+        tmp[8 + i] = b1 - c1v
+        tmp[12 + i] = a1 - d1
+        i = i + 1
+    }
+    let mut out: [i32; 16] = [0; 16]
+    let mut r: usize = 0
+    while r < 4 {
+        let base = r * 4
+        let t0 = tmp[base]
+        let t1 = tmp[base + 1]
+        let t2 = tmp[base + 2]
+        let t3 = tmp[base + 3]
+        let a1 = t0 + t2
+        let b1 = t0 - t2
+        let u1 = (t1 * c2) >> 16
+        let u2 = t3 + ((t3 * c1) >> 16)
+        let c1v = u1 - u2
+        let u3 = t1 + ((t1 * c1) >> 16)
+        let u4 = (t3 * c2) >> 16
+        let d1 = u3 + u4
+        out[base] = (a1 + d1 + 4) >> 3
+        out[base + 1] = (b1 + c1v + 4) >> 3
+        out[base + 2] = (b1 - c1v + 4) >> 3
+        out[base + 3] = (a1 - d1 + 4) >> 3
+        r = r + 1
+    }
+    out
+}
+
+// --- RFC 6386 Section 12: Intra Prediction ---
+
+priv fn predict_16x16(
+    plane: &mut List<u8>,
+    stride: usize,
+    mbx: usize,
+    mby: usize,
+    mode: u8,
+) {
+    let x0 = mbx * 16
+    let y0 = mby * 16
+    if mode == DC_PRED {
+        let mut sum: i32 = 0
+        let mut shift: u32 = 0
+        if mby > 0 {
+            let mut x: usize = 0
+            while x < 16 {
+                sum = sum + (plane[(y0 - 1) * stride + x0 + x] as i32)
+                x = x + 1
+            }
+            shift = shift + 4
+        }
+        if mbx > 0 {
+            let mut y: usize = 0
+            while y < 16 {
+                sum = sum + (plane[(y0 + y) * stride + x0 - 1] as i32)
+                y = y + 1
+            }
+            shift = shift + 4
+        }
+        let dc: u8 = if shift == 8 {
+            ((sum + 16) >> 5) as u8
+        } else if shift == 4 {
+            ((sum + 8) >> 4) as u8
+        } else {
+            128
+        }
+        let mut y: usize = 0
+        while y < 16 {
+            let row = (y0 + y) * stride + x0
+            let mut x: usize = 0
+            while x < 16 {
+                plane[row + x] = dc
+                x = x + 1
+            }
+            y = y + 1
+        }
+    } else if mode == V_PRED {
+        let mut y: usize = 0
+        while y < 16 {
+            let row = (y0 + y) * stride + x0
+            let mut x: usize = 0
+            while x < 16 {
+                plane[row + x] = if mby > 0 { plane[(y0 - 1) * stride + x0 + x] } else { 127 }
+                x = x + 1
+            }
+            y = y + 1
+        }
+    } else if mode == H_PRED {
+        let mut y: usize = 0
+        while y < 16 {
+            let row = (y0 + y) * stride + x0
+            let left: u8 = if mbx > 0 { plane[row - 1] } else { 129 }
+            let mut x: usize = 0
+            while x < 16 {
+                plane[row + x] = left
+                x = x + 1
+            }
+            y = y + 1
+        }
+    } else {
+        // TM_PRED
+        let tl: i32 = if mbx > 0 && mby > 0 {
+            plane[(y0 - 1) * stride + x0 - 1] as i32
+        } else if mby > 0 {
+            129
+        } else {
+            127
+        }
+        let mut y: usize = 0
+        while y < 16 {
+            let row = (y0 + y) * stride + x0
+            let left: i32 = if mbx > 0 { plane[row - 1] as i32 } else { 129 }
+            let mut x: usize = 0
+            while x < 16 {
+                let top: i32 = if mby > 0 { plane[(y0 - 1) * stride + x0 + x] as i32 } else { 127 }
+                plane[row + x] = clamp_u8_i32(left + top - tl)
+                x = x + 1
+            }
+            y = y + 1
+        }
+    }
+}
+
+priv fn predict_8x8(
+    plane: &mut List<u8>,
+    stride: usize,
+    mbx: usize,
+    mby: usize,
+    mode: u8,
+) {
+    let x0 = mbx * 8
+    let y0 = mby * 8
+    if mode == DC_PRED {
+        let mut sum: i32 = 0
+        let mut count: u32 = 0
+        if mby > 0 {
+            let mut x: usize = 0
+            while x < 8 {
+                sum = sum + (plane[(y0 - 1) * stride + x0 + x] as i32)
+                x = x + 1
+            }
+            count = count + 1
+        }
+        if mbx > 0 {
+            let mut y: usize = 0
+            while y < 8 {
+                sum = sum + (plane[(y0 + y) * stride + x0 - 1] as i32)
+                y = y + 1
+            }
+            count = count + 1
+        }
+        let dc: u8 = if count == 2 { ((sum + 8) >> 4) as u8 } else if count == 1 { ((sum + 4) >> 3) as u8 } else { 128 }
+        let mut y: usize = 0
+        while y < 8 {
+            let row = (y0 + y) * stride + x0
+            let mut x: usize = 0
+            while x < 8 {
+                plane[row + x] = dc
+                x = x + 1
+            }
+            y = y + 1
+        }
+    } else if mode == V_PRED {
+        let mut y: usize = 0
+        while y < 8 {
+            let row = (y0 + y) * stride + x0
+            let mut x: usize = 0
+            while x < 8 {
+                plane[row + x] = if mby > 0 { plane[(y0 - 1) * stride + x0 + x] } else { 127 }
+                x = x + 1
+            }
+            y = y + 1
+        }
+    } else if mode == H_PRED {
+        let mut y: usize = 0
+        while y < 8 {
+            let row = (y0 + y) * stride + x0
+            let left: u8 = if mbx > 0 { plane[row - 1] } else { 129 }
+            let mut x: usize = 0
+            while x < 8 {
+                plane[row + x] = left
+                x = x + 1
+            }
+            y = y + 1
+        }
+    } else {
+        // TM_PRED
+        let tl: i32 = if mbx > 0 && mby > 0 {
+            plane[(y0 - 1) * stride + x0 - 1] as i32
+        } else if mby > 0 {
+            129
+        } else {
+            127
+        }
+        let mut y: usize = 0
+        while y < 8 {
+            let row = (y0 + y) * stride + x0
+            let left: i32 = if mbx > 0 { plane[row - 1] as i32 } else { 129 }
+            let mut x: usize = 0
+            while x < 8 {
+                let top: i32 = if mby > 0 { plane[(y0 - 1) * stride + x0 + x] as i32 } else { 127 }
+                plane[row + x] = clamp_u8_i32(left + top - tl)
+                x = x + 1
+            }
+            y = y + 1
+        }
+    }
+}
+
+priv fn avg2_i32(a: i32, b: i32): u8 {
+    ((a + b + 1) >> 1) as u8
+}
+
+priv fn avg3_i32(a: i32, b: i32, c: i32): u8 {
+    ((a + 2 * b + c + 2) >> 2) as u8
+}
+
+priv fn predict_4x4(
+    plane: &mut List<u8>,
+    stride: usize,
+    mbx: usize,
+    mby: usize,
+    mb_cols: usize,
+    bx: usize,
+    by: usize,
+    mode: u8,
+) {
+    let x0 = mbx * 16 + bx * 4
+    let y0 = mby * 16 + by * 4
+
+    // Build A[0..8] (top + top-right), L[0..4] (left), and P (top-left).
+    let mut a: [i32; 8] = [127; 8]
+    if y0 > 0 {
+        let mut i: usize = 0
+        while i < 4 {
+            a[i] = plane[(y0 - 1) * stride + x0 + i] as i32
+            i = i + 1
+        }
+        if bx == 3 && by > 0 {
+            // Subblocks on the right edge of a macroblock (except top row) replicate the macroblock's top-right
+            // pixel from the row above the macroblock (RFC 6386 Section 12.3).
+            let tr_x = mbx * 16 + 16
+            if mby > 0 && mbx + 1 < mb_cols {
+                let mut k: usize = 0
+                while k < 4 {
+                    a[4 + k] = plane[(mby * 16 - 1) * stride + tr_x + k] as i32
+                    k = k + 1
+                }
+            } else if mby > 0 {
+                let edge = plane[(mby * 16 - 1) * stride + mbx * 16 + 15] as i32
+                a[4] = edge
+                a[5] = edge
+                a[6] = edge
+                a[7] = edge
+            }
+        } else if x0 + 4 < mb_cols * 16 {
+            let mut k: usize = 0
+            while k < 4 {
+                a[4 + k] = plane[(y0 - 1) * stride + x0 + 4 + k] as i32
+                k = k + 1
+            }
+        } else {
+            let edge = a[3]
+            a[4] = edge
+            a[5] = edge
+            a[6] = edge
+            a[7] = edge
+        }
+    }
+
+    let mut l: [i32; 4] = [129; 4]
+    if x0 > 0 {
+        let mut i: usize = 0
+        while i < 4 {
+            l[i] = plane[(y0 + i) * stride + x0 - 1] as i32
+            i = i + 1
+        }
+    }
+
+    let p: i32 = if x0 > 0 && y0 > 0 { plane[(y0 - 1) * stride + x0 - 1] as i32 } else if y0 > 0 { 129 } else { 127 }
+
+    let mut dst: [u8; 16] = [0; 16]
+    if mode == B_DC_PRED {
+        let v = ((a[0] + a[1] + a[2] + a[3] + l[0] + l[1] + l[2] + l[3] + 4) >> 3) as u8
+        let mut i: usize = 0
+        while i < 16 {
+            dst[i] = v
+            i = i + 1
+        }
+    } else if mode == B_TM_PRED {
+        let mut r: usize = 0
+        while r < 4 {
+            let mut c: usize = 0
+            while c < 4 {
+                dst[r * 4 + c] = clamp_u8_i32(l[r] + a[c] - p)
+                c = c + 1
+            }
+            r = r + 1
+        }
+    } else if mode == B_VE_PRED {
+        let v0 = avg3_i32(p, a[0], a[1])
+        let v1 = avg3_i32(a[0], a[1], a[2])
+        let v2 = avg3_i32(a[1], a[2], a[3])
+        let v3 = avg3_i32(a[2], a[3], a[4])
+        let mut r: usize = 0
+        while r < 4 {
+            dst[r * 4] = v0
+            dst[r * 4 + 1] = v1
+            dst[r * 4 + 2] = v2
+            dst[r * 4 + 3] = v3
+            r = r + 1
+        }
+    } else if mode == B_HE_PRED {
+        let h0 = avg3_i32(p, l[0], l[1])
+        let h1 = avg3_i32(l[0], l[1], l[2])
+        let h2 = avg3_i32(l[1], l[2], l[3])
+        let h3 = avg3_i32(l[2], l[3], l[3])
+        let hs: [u8; 4] = [h0, h1, h2, h3]
+        let mut r: usize = 0
+        while r < 4 {
+            let mut c: usize = 0
+            while c < 4 {
+                dst[r * 4 + c] = hs[r]
+                c = c + 1
+            }
+            r = r + 1
+        }
+    } else if mode == B_LD_PRED {
+        dst[0] = avg3_i32(a[0], a[1], a[2])
+        let d1 = avg3_i32(a[1], a[2], a[3])
+        let d2 = avg3_i32(a[2], a[3], a[4])
+        let d3 = avg3_i32(a[3], a[4], a[5])
+        let d4 = avg3_i32(a[4], a[5], a[6])
+        let d5 = avg3_i32(a[5], a[6], a[7])
+        let d6 = avg3_i32(a[6], a[7], a[7])
+        dst[1] = d1
+        dst[4] = d1
+        dst[2] = d2
+        dst[5] = d2
+        dst[8] = d2
+        dst[3] = d3
+        dst[6] = d3
+        dst[9] = d3
+        dst[12] = d3
+        dst[7] = d4
+        dst[10] = d4
+        dst[13] = d4
+        dst[11] = d5
+        dst[14] = d5
+        dst[15] = d6
+    } else if mode == B_RD_PRED {
+        let d0 = avg3_i32(l[3], l[2], l[1])
+        let d1 = avg3_i32(l[2], l[1], l[0])
+        let d2 = avg3_i32(l[1], l[0], p)
+        let d3 = avg3_i32(l[0], p, a[0])
+        let d4 = avg3_i32(p, a[0], a[1])
+        let d5 = avg3_i32(a[0], a[1], a[2])
+        let d6 = avg3_i32(a[1], a[2], a[3])
+        dst[12] = d0
+        dst[8] = d1
+        dst[13] = d1
+        dst[4] = d2
+        dst[9] = d2
+        dst[14] = d2
+        dst[0] = d3
+        dst[5] = d3
+        dst[10] = d3
+        dst[15] = d3
+        dst[1] = d4
+        dst[6] = d4
+        dst[11] = d4
+        dst[2] = d5
+        dst[7] = d5
+        dst[3] = d6
+    } else if mode == B_VR_PRED {
+        let v0 = avg2_i32(p, a[0])
+        let v1 = avg2_i32(a[0], a[1])
+        let v2 = avg2_i32(a[1], a[2])
+        let v3 = avg2_i32(a[2], a[3])
+        let w0 = avg3_i32(l[0], p, a[0])
+        let w1 = avg3_i32(p, a[0], a[1])
+        let w2 = avg3_i32(a[0], a[1], a[2])
+        let w3 = avg3_i32(a[1], a[2], a[3])
+        dst[0] = v0
+        dst[9] = v0
+        dst[1] = v1
+        dst[10] = v1
+        dst[2] = v2
+        dst[11] = v2
+        dst[3] = v3
+        dst[4] = w0
+        dst[13] = w0
+        dst[5] = w1
+        dst[14] = w1
+        dst[6] = w2
+        dst[15] = w2
+        dst[7] = w3
+        dst[8] = avg3_i32(l[1], l[0], p)
+        dst[12] = avg3_i32(l[2], l[1], l[0])
+    } else if mode == B_VL_PRED {
+        dst[0] = avg2_i32(a[0], a[1])
+        let v1 = avg2_i32(a[1], a[2])
+        let v2 = avg2_i32(a[2], a[3])
+        let v3 = avg2_i32(a[3], a[4])
+        dst[1] = v1
+        dst[8] = v1
+        dst[2] = v2
+        dst[9] = v2
+        dst[3] = v3
+        dst[10] = v3
+        dst[11] = avg2_i32(a[4], a[5])
+        dst[4] = avg3_i32(a[0], a[1], a[2])
+        let w1 = avg3_i32(a[1], a[2], a[3])
+        let w2 = avg3_i32(a[2], a[3], a[4])
+        let w3 = avg3_i32(a[3], a[4], a[5])
+        dst[5] = w1
+        dst[12] = w1
+        dst[6] = w2
+        dst[13] = w2
+        dst[7] = w3
+        dst[14] = w3
+        dst[15] = avg3_i32(a[4], a[5], a[6])
+    } else if mode == B_HD_PRED {
+        let h0 = avg2_i32(l[0], p)
+        let h1 = avg3_i32(l[0], p, a[0])
+        let h2 = avg2_i32(l[1], l[0])
+        let h3 = avg3_i32(l[1], l[0], p)
+        let h4 = avg2_i32(l[2], l[1])
+        let h5 = avg3_i32(l[2], l[1], l[0])
+        let h6 = avg2_i32(l[3], l[2])
+        let h7 = avg3_i32(l[3], l[2], l[1])
+        dst[0] = h0
+        dst[6] = h0
+        dst[1] = h1
+        dst[7] = h1
+        dst[2] = avg3_i32(p, a[0], a[1])
+        dst[3] = avg3_i32(a[0], a[1], a[2])
+        dst[4] = h2
+        dst[10] = h2
+        dst[5] = h3
+        dst[11] = h3
+        dst[8] = h4
+        dst[14] = h4
+        dst[9] = h5
+        dst[15] = h5
+        dst[12] = h6
+        dst[13] = h7
+    } else {
+        // B_HU_PRED
+        let u0 = avg2_i32(l[0], l[1])
+        let u1 = avg3_i32(l[0], l[1], l[2])
+        let u2 = avg2_i32(l[1], l[2])
+        let u3 = avg3_i32(l[1], l[2], l[3])
+        let u4 = avg2_i32(l[2], l[3])
+        let u5 = avg3_i32(l[2], l[3], l[3])
+        let u6 = l[3] as u8
+        dst[0] = u0
+        dst[1] = u1
+        dst[2] = u2
+        dst[4] = u2
+        dst[3] = u3
+        dst[5] = u3
+        dst[6] = u4
+        dst[8] = u4
+        dst[7] = u5
+        dst[9] = u5
+        dst[10] = u6
+        dst[11] = u6
+        dst[12] = u6
+        dst[13] = u6
+        dst[14] = u6
+        dst[15] = u6
+    }
+
+    let mut r: usize = 0
+    while r < 4 {
+        let row = (y0 + r) * stride + x0
+        let mut c: usize = 0
+        while c < 4 {
+            plane[row + c] = dst[r * 4 + c]
+            c = c + 1
+        }
+        r = r + 1
+    }
+}
+
+priv fn add_residual_4x4(plane: &mut List<u8>, stride: usize, x0: usize, y0: usize, res: &[i32; 16]) {
+    let mut r: usize = 0
+    while r < 4 {
+        let row = (y0 + r) * stride + x0
+        let mut c: usize = 0
+        while c < 4 {
+            plane[row + c] = clamp_u8_i32((plane[row + c] as i32) + res[r * 4 + c])
+            c = c + 1
+        }
+        r = r + 1
+    }
+}
+
+// --- RFC 6386 Section 15: Loop Filters (Simple and Normal) ---
+
+priv fn simple_filter_edge(plane: &mut List<u8>, idx: usize, step: usize, limit: i32) {
+    let p1 = plane[idx - 2 * step] as i32
+    let p0 = plane[idx - step] as i32
+    let q0 = plane[idx] as i32
+    let q1 = plane[idx + step] as i32
+    if abs_i32(p0 - q0) * 2 + (abs_i32(p1 - q1) >> 1) <= limit {
+        let a = clamp_i8(3 * (q0 - p0) + clamp_i8(p1 - q1))
+        let a1 = clamp_i8(a + 4) >> 3
+        let a2 = clamp_i8(a + 3) >> 3
+        plane[idx - step] = clamp_u8_i32(p0 + a2)
+        plane[idx] = clamp_u8_i32(q0 - a1)
+    }
+}
+
+priv fn normal_filter_subedge(plane: &mut List<u8>, idx: usize, step: usize, blimit: i32, limit: i32, thresh: i32) {
+    let p3 = plane[idx - 4 * step] as i32
+    let p2 = plane[idx - 3 * step] as i32
+    let p1 = plane[idx - 2 * step] as i32
+    let p0 = plane[idx - step] as i32
+    let q0 = plane[idx] as i32
+    let q1 = plane[idx + step] as i32
+    let q2 = plane[idx + 2 * step] as i32
+    let q3 = plane[idx + 3 * step] as i32
+
+    let mask =
+        abs_i32(p0 - q0) * 2 + (abs_i32(p1 - q1) >> 1) <= blimit
+        && abs_i32(p3 - p2) <= limit
+        && abs_i32(p2 - p1) <= limit
+        && abs_i32(p1 - p0) <= limit
+        && abs_i32(q3 - q2) <= limit
+        && abs_i32(q2 - q1) <= limit
+        && abs_i32(q1 - q0) <= limit
+    if !mask {
+        return
+    }
+    let hev = abs_i32(p1 - p0) > thresh || abs_i32(q1 - q0) > thresh
+    let a = clamp_i8(3 * (q0 - p0) + if hev { clamp_i8(p1 - q1) } else { 0 })
+    let a1 = clamp_i8(a + 4) >> 3
+    let a2 = clamp_i8(a + 3) >> 3
+    plane[idx - step] = clamp_u8_i32(p0 + a2)
+    plane[idx] = clamp_u8_i32(q0 - a1)
+    if !hev {
+        let a3 = (a1 + 1) >> 1
+        plane[idx - 2 * step] = clamp_u8_i32(p1 + a3)
+        plane[idx + step] = clamp_u8_i32(q1 - a3)
+    }
+}
+
+priv fn normal_filter_mbedge(plane: &mut List<u8>, idx: usize, step: usize, blimit: i32, limit: i32, thresh: i32) {
+    let p3 = plane[idx - 4 * step] as i32
+    let p2 = plane[idx - 3 * step] as i32
+    let p1 = plane[idx - 2 * step] as i32
+    let p0 = plane[idx - step] as i32
+    let q0 = plane[idx] as i32
+    let q1 = plane[idx + step] as i32
+    let q2 = plane[idx + 2 * step] as i32
+    let q3 = plane[idx + 3 * step] as i32
+
+    let mask =
+        abs_i32(p0 - q0) * 2 + (abs_i32(p1 - q1) >> 1) <= blimit
+        && abs_i32(p3 - p2) <= limit
+        && abs_i32(p2 - p1) <= limit
+        && abs_i32(p1 - p0) <= limit
+        && abs_i32(q3 - q2) <= limit
+        && abs_i32(q2 - q1) <= limit
+        && abs_i32(q1 - q0) <= limit
+    if !mask {
+        return
+    }
+    let hev = abs_i32(p1 - p0) > thresh || abs_i32(q1 - q0) > thresh
+    if hev {
+        let a = clamp_i8(3 * (q0 - p0) + clamp_i8(p1 - q1))
+        let a1 = clamp_i8(a + 4) >> 3
+        let a2 = clamp_i8(a + 3) >> 3
+        plane[idx - step] = clamp_u8_i32(p0 + a2)
+        plane[idx] = clamp_u8_i32(q0 - a1)
+    } else {
+        let w = clamp_i8(3 * (q0 - p0) + clamp_i8(p1 - q1))
+        let a1 = (27 * w + 63) >> 7
+        let a2 = (18 * w + 63) >> 7
+        let a3 = (9 * w + 63) >> 7
+        plane[idx - 3 * step] = clamp_u8_i32(p2 + a3)
+        plane[idx - 2 * step] = clamp_u8_i32(p1 + a2)
+        plane[idx - step] = clamp_u8_i32(p0 + a1)
+        plane[idx] = clamp_u8_i32(q0 - a1)
+        plane[idx + step] = clamp_u8_i32(q1 - a2)
+        plane[idx + 2 * step] = clamp_u8_i32(q2 - a3)
+    }
+}
+
+priv fn filter_mb(
+    y_plane: &mut List<u8>,
+    u_plane: &mut List<u8>,
+    v_plane: &mut List<u8>,
+    y_stride: usize,
+    uv_stride: usize,
+    mbx: usize,
+    mby: usize,
+    simple: bool,
+    level: i32,
+    sharpness: i32,
+    filter_subblocks: bool,
+) {
+    if level <= 0 {
+        return
+    }
+    let mut interior = level
+    if sharpness > 0 {
+        interior = interior >> (if sharpness > 4 { 2 } else { 1 })
+        let cap = 9 - sharpness
+        if interior > cap {
+            interior = cap
+        }
+    }
+    if interior < 1 {
+        interior = 1
+    }
+    let mb_limit = 2 * (level + 2) + interior
+    let sub_limit = 2 * level + interior
+    let hev_thresh = if level >= 40 { 2 } else if level >= 15 { 1 } else { 0 }
+
+    let yx = mbx * 16
+    let yy = mby * 16
+    let uvx = mbx * 8
+    let uvy = mby * 8
+
+    if simple {
+        // Simple loop filter: Y plane only, 2-pixel filter.
+        if mbx > 0 {
+            let mut r: usize = 0
+            while r < 16 {
+                simple_filter_edge(y_plane, (yy + r) * y_stride + yx, 1, mb_limit)
+                r = r + 1
+            }
+        }
+        if filter_subblocks {
+            let mut sb: usize = 1
+            while sb < 4 {
+                let mut r: usize = 0
+                while r < 16 {
+                    simple_filter_edge(y_plane, (yy + r) * y_stride + yx + sb * 4, 1, sub_limit)
+                    r = r + 1
+                }
+                sb = sb + 1
+            }
+        }
+        if mby > 0 {
+            let mut c: usize = 0
+            while c < 16 {
+                simple_filter_edge(y_plane, yy * y_stride + yx + c, y_stride, mb_limit)
+                c = c + 1
+            }
+        }
+        if filter_subblocks {
+            let mut sb: usize = 1
+            while sb < 4 {
+                let mut c: usize = 0
+                while c < 16 {
+                    simple_filter_edge(y_plane, (yy + sb * 4) * y_stride + yx + c, y_stride, sub_limit)
+                    c = c + 1
+                }
+                sb = sb + 1
+            }
+        }
+    } else {
+        // Normal loop filter: Y, U, and V planes.
+        if mbx > 0 {
+            let mut r: usize = 0
+            while r < 16 {
+                normal_filter_mbedge(y_plane, (yy + r) * y_stride + yx, 1, mb_limit, interior, hev_thresh)
+                r = r + 1
+            }
+            r = 0
+            while r < 8 {
+                normal_filter_mbedge(u_plane, (uvy + r) * uv_stride + uvx, 1, mb_limit, interior, hev_thresh)
+                normal_filter_mbedge(v_plane, (uvy + r) * uv_stride + uvx, 1, mb_limit, interior, hev_thresh)
+                r = r + 1
+            }
+        }
+        if filter_subblocks {
+            let mut sb: usize = 1
+            while sb < 4 {
+                let mut r: usize = 0
+                while r < 16 {
+                    normal_filter_subedge(
+                        y_plane,
+                        (yy + r) * y_stride + yx + sb * 4,
+                        1,
+                        sub_limit,
+                        interior,
+                        hev_thresh,
+                    )
+                    r = r + 1
+                }
+                sb = sb + 1
+            }
+            let mut r: usize = 0
+            while r < 8 {
+                normal_filter_subedge(u_plane, (uvy + r) * uv_stride + uvx + 4, 1, sub_limit, interior, hev_thresh)
+                normal_filter_subedge(v_plane, (uvy + r) * uv_stride + uvx + 4, 1, sub_limit, interior, hev_thresh)
+                r = r + 1
+            }
+        }
+        if mby > 0 {
+            let mut c: usize = 0
+            while c < 16 {
+                normal_filter_mbedge(y_plane, yy * y_stride + yx + c, y_stride, mb_limit, interior, hev_thresh)
+                c = c + 1
+            }
+            c = 0
+            while c < 8 {
+                normal_filter_mbedge(u_plane, uvy * uv_stride + uvx + c, uv_stride, mb_limit, interior, hev_thresh)
+                normal_filter_mbedge(v_plane, uvy * uv_stride + uvx + c, uv_stride, mb_limit, interior, hev_thresh)
+                c = c + 1
+            }
+        }
+        if filter_subblocks {
+            let mut sb: usize = 1
+            while sb < 4 {
+                let mut c: usize = 0
+                while c < 16 {
+                    normal_filter_subedge(
+                        y_plane,
+                        (yy + sb * 4) * y_stride + yx + c,
+                        y_stride,
+                        sub_limit,
+                        interior,
+                        hev_thresh,
+                    )
+                    c = c + 1
+                }
+                sb = sb + 1
+            }
+            let mut c: usize = 0
+            while c < 8 {
+                normal_filter_subedge(
+                    u_plane,
+                    (uvy + 4) * uv_stride + uvx + c,
+                    uv_stride,
+                    sub_limit,
+                    interior,
+                    hev_thresh,
+                )
+                normal_filter_subedge(
+                    v_plane,
+                    (uvy + 4) * uv_stride + uvx + c,
+                    uv_stride,
+                    sub_limit,
+                    interior,
+                    hev_thresh,
+                )
+                c = c + 1
+            }
+        }
+    }
+}
+
+// --- RFC 6386 Section 13: Token Decoding ---
+
+priv fn read_cat_extra(bd: &mut Vp8BoolDecoder, probs: [u8]): i32 {
+    let mut v: i32 = 0
+    let mut i: usize = 0
+    while i < probs.len() {
+        v = (v << 1) | (bd.read_bool(probs[i]) as i32)
+        i = i + 1
+    }
+    v
+}
+
+priv fn decode_block_tokens(
+    bd: &mut Vp8BoolDecoder,
+    probs: &List<u8>,
+    block_type: usize,
+    first_coeff: usize,
+    init_ctx: usize,
+    dc_q: i32,
+    ac_q: i32,
+    out: &mut [i32; 16],
+): bool {
+    let mut i: usize = 0
+    while i < 16 {
+        out[i] = 0
+        i = i + 1
+    }
+    let mut ctx = init_ctx
+    let mut idx = first_coeff
+    let mut has_nz = false
+    let mut skip_eob = false
+
+    while idx < 16 {
+        let band = VP8_COEFF_BANDS[idx]
+        let pbase = ((block_type * 8 + band) * 3 + ctx) * 11
+
+        if !skip_eob {
+            if bd.read_bool(probs[pbase]) == 0 {
+                break
+            }
+        }
+        skip_eob = false
+
+        if bd.read_bool(probs[pbase + 1]) == 0 {
+            // DCT_0
+            ctx = 0
+            skip_eob = true
+            idx = idx + 1
+            continue
+        }
+
+        let mut mag: i32 = 0
+        if bd.read_bool(probs[pbase + 2]) == 0 {
+            mag = 1
+            ctx = 1
+        } else {
+            ctx = 2
+            if bd.read_bool(probs[pbase + 3]) == 0 {
+                if bd.read_bool(probs[pbase + 4]) == 0 {
+                    mag = 2
+                } else if bd.read_bool(probs[pbase + 5]) == 0 {
+                    mag = 3
+                } else {
+                    mag = 4
+                }
+            } else {
+                if bd.read_bool(probs[pbase + 6]) == 0 {
+                    if bd.read_bool(probs[pbase + 7]) == 0 {
+                        mag = 5 + read_cat_extra(bd, P_CAT1[0..1])
+                    } else {
+                        mag = 7 + read_cat_extra(bd, P_CAT2[0..2])
+                    }
+                } else if bd.read_bool(probs[pbase + 8]) == 0 {
+                    if bd.read_bool(probs[pbase + 9]) == 0 {
+                        mag = 11 + read_cat_extra(bd, P_CAT3[0..3])
+                    } else {
+                        mag = 19 + read_cat_extra(bd, P_CAT4[0..4])
+                    }
+                } else if bd.read_bool(probs[pbase + 10]) == 0 {
+                    mag = 35 + read_cat_extra(bd, P_CAT5[0..5])
+                } else {
+                    mag = 67 + read_cat_extra(bd, P_CAT6[0..11])
+                }
+            }
+        }
+
+        let val = if bd.read_flag() { -mag } else { mag }
+        let q = if idx == 0 { dc_q } else { ac_q }
+        out[VP8_ZIGZAG[idx]] = val * q
+        has_nz = true
+        idx = idx + 1
+    }
+    has_nz
+}
+
+priv struct MbHeader : Copy, Clone {
+    segment_id: u8,
+    skip: bool,
+    y_mode: u8,
+    uv_mode: u8,
+    b_modes: [u8; 16],
+}
+
+/// Decoded VP8 YUV 4:2:0 planes (bit-exact per RFC 6386).
+struct Vp8YuvFrame : Clone, Eq, Debug {
+    width: u32,
+    height: u32,
+    y_stride: usize,
+    uv_stride: usize,
+    y: List<u8>,
+    u: List<u8>,
+    v: List<u8>,
+}
+
+priv fn read_u16_le(data: [u8], pos: usize): u16 {
+    (data[pos] as u16) | ((data[pos + 1] as u16) << 8)
+}
+
+priv fn read_u24_le(data: [u8], pos: usize): u32 {
+    (data[pos] as u32) | ((data[pos + 1] as u32) << 8) | ((data[pos + 2] as u32) << 16)
+}
+
+fn decode_vp8_yuv(payload: [u8], limits: Limits): Result<Vp8YuvFrame, ImageError> {
+    if payload.len() < 10 {
+        return Result.Err(ImageError.UnexpectedEof(String.from("VP8 frame shorter than 10-byte header")))
+    }
+    let tag = read_u24_le(payload, 0)
+    let frame_type = tag & 1
+    if frame_type != 0 {
+        return Result.Err(ImageError.Unsupported(String.from("VP8 inter frames are not supported")))
+    }
+    let _version = (tag >> 1) & 7
+    let first_part_size = (tag >> 5) as usize
+
+    if payload[3] != 0x9D || payload[4] != 0x01 || payload[5] != 0x2A {
+        return Result.Err(ImageError.InvalidData(String.from("invalid VP8 key frame start code")))
+    }
+    let width = (read_u16_le(payload, 6) & 0x3FFF) as u32
+    let height = (read_u16_le(payload, 8) & 0x3FFF) as u32
+    if width == 0 || height == 0 {
+        return Result.Err(ImageError.InvalidData(String.from("VP8 frame has zero width or height")))
+    }
+    limits.check(width, height, 4)?
+
+    if 10 + first_part_size > payload.len() {
+        return Result.Err(ImageError.UnexpectedEof(String.from("VP8 partition 0 truncated")))
+    }
+
+    let mut bd0 = Vp8BoolDecoder.new(payload[10..(10 + first_part_size)])?
+
+    // Key frame color space and clamping type.
+    let color_space = bd0.read_uint(1)
+    let _clamping = bd0.read_uint(1)
+    if color_space != 0 {
+        return Result.Err(ImageError.Unsupported(String.from("unsupported VP8 color space")))
+    }
+
+    // Segmentation.
+    let seg_enabled = bd0.read_flag()
+    let mut seg_update_map = false
+    let mut seg_abs_mode = false
+    let mut seg_q: [i32; 4] = [0; 4]
+    let mut seg_lf: [i32; 4] = [0; 4]
+    let mut seg_probs: [u8; 3] = [255; 3]
+    if seg_enabled {
+        seg_update_map = bd0.read_flag()
+        let update_data = bd0.read_flag()
+        if update_data {
+            seg_abs_mode = bd0.read_flag()
+            let mut i: usize = 0
+            while i < 4 {
+                if bd0.read_flag() {
+                    seg_q[i] = bd0.read_sint(7)
+                }
+                i = i + 1
+            }
+            i = 0
+            while i < 4 {
+                if bd0.read_flag() {
+                    seg_lf[i] = bd0.read_sint(6)
+                }
+                i = i + 1
+            }
+        }
+        if seg_update_map {
+            let mut i: usize = 0
+            while i < 3 {
+                if bd0.read_flag() {
+                    seg_probs[i] = bd0.read_uint(8) as u8
+                }
+                i = i + 1
+            }
+        }
+    }
+
+    // Loop filter parameters.
+    let simple_filter = bd0.read_flag()
+    let lf_level = bd0.read_uint(6) as i32
+    let lf_sharpness = bd0.read_uint(3) as i32
+    let lf_delta_enabled = bd0.read_flag()
+    let mut ref_lf_deltas: [i32; 4] = [0; 4]
+    let mut mode_lf_deltas: [i32; 4] = [0; 4]
+    if lf_delta_enabled {
+        let lf_delta_update = bd0.read_flag()
+        if lf_delta_update {
+            let mut i: usize = 0
+            while i < 4 {
+                if bd0.read_flag() {
+                    ref_lf_deltas[i] = bd0.read_sint(6)
+                }
+                i = i + 1
+            }
+            i = 0
+            while i < 4 {
+                if bd0.read_flag() {
+                    mode_lf_deltas[i] = bd0.read_sint(6)
+                }
+                i = i + 1
+            }
+        }
+    }
+
+    // Token partitions.
+    let log2_parts = bd0.read_uint(2)
+    let num_parts: usize = (1 as usize) << (log2_parts as usize)
+
+    // Quantization indices.
+    let base_qi = bd0.read_uint(7) as i32
+    let y_dc_delta = if bd0.read_flag() { bd0.read_sint(4) } else { 0 }
+    let y2_dc_delta = if bd0.read_flag() { bd0.read_sint(4) } else { 0 }
+    let y2_ac_delta = if bd0.read_flag() { bd0.read_sint(4) } else { 0 }
+    let uv_dc_delta = if bd0.read_flag() { bd0.read_sint(4) } else { 0 }
+    let uv_ac_delta = if bd0.read_flag() { bd0.read_sint(4) } else { 0 }
+
+    let _refresh_probs = bd0.read_flag()
+
+    // Coefficient probabilities (start from defaults, apply updates).
+    let mut coeff_probs = List<u8>.with_capacity(1056)
+    let mut pi: usize = 0
+    while pi < 1056 {
+        let p = if bd0.read_bool(VP8_COEFF_UPDATE_PROBS[pi]) != 0 {
+            bd0.read_uint(8) as u8
+        } else {
+            VP8_DEFAULT_COEFF_PROBS[pi]
+        }
+        coeff_probs.push(p)
+        pi = pi + 1
+    }
+
+    let mb_no_skip_coeff = bd0.read_flag()
+    let prob_skip_false: u8 = if mb_no_skip_coeff { bd0.read_uint(8) as u8 } else { 0 }
+
+    if bd0.eof_hit {
+        return Result.Err(ImageError.UnexpectedEof(String.from("VP8 header truncated in partition 0")))
+    }
+
+    // Parse token partition slices.
+    let part_table_start = 10 + first_part_size
+    let part_table_bytes = (num_parts - 1) * 3
+    if part_table_start + part_table_bytes > payload.len() {
+        return Result.Err(ImageError.UnexpectedEof(String.from("VP8 token partition size table truncated")))
+    }
+    let mut part_decoders = List<Vp8BoolDecoder>.with_capacity(num_parts)
+    let mut p_off = part_table_start + part_table_bytes
+    let mut p_idx: usize = 0
+    while p_idx < num_parts {
+        let p_end = if p_idx + 1 < num_parts {
+            let sz = read_u24_le(payload, part_table_start + p_idx * 3) as usize
+            if p_off + sz > payload.len() {
+                return Result.Err(ImageError.UnexpectedEof(String.from("VP8 token partition truncated")))
+            }
+            p_off + sz
+        } else {
+            payload.len()
+        }
+        part_decoders.push(Vp8BoolDecoder.new(payload[p_off..p_end])?)
+        p_off = p_end
+        p_idx = p_idx + 1
+    }
+
+    // Decode all macroblock headers from partition 0.
+    let mb_cols = ((width as usize) + 15) / 16
+    let mb_rows = ((height as usize) + 15) / 16
+    let mut mb_headers = List<MbHeader>.with_capacity(mb_cols * mb_rows)
+    let mut above_bmodes = List<u8>.with_capacity(mb_cols * 4)
+    let mut ai: usize = 0
+    while ai < mb_cols * 4 {
+        above_bmodes.push(B_DC_PRED)
+        ai = ai + 1
+    }
+
+    let mut mby: usize = 0
+    while mby < mb_rows {
+        let mut left_bmodes: [u8; 4] = [B_DC_PRED; 4]
+        let mut mbx: usize = 0
+        while mbx < mb_cols {
+            let seg_id: u8 = if seg_enabled && seg_update_map {
+                bd0.read_tree(MB_SEGMENT_TREE[0..6], seg_probs[0..3]) as u8
+            } else {
+                0
+            }
+            let skip = if mb_no_skip_coeff { bd0.read_bool(prob_skip_false) != 0 } else { false }
+            let y_mode = bd0.read_tree(KF_YMODE_TREE[0..8], KF_YMODE_PROBS[0..4]) as u8
+            let mut b_modes: [u8; 16] = [B_DC_PRED; 16]
+            if y_mode == B_PRED {
+                let mut by: usize = 0
+                while by < 4 {
+                    let mut bx: usize = 0
+                    while bx < 4 {
+                        let a_mode = above_bmodes[mbx * 4 + bx] as usize
+                        let l_mode = left_bmodes[by] as usize
+                        let prob_off = (a_mode * 10 + l_mode) * 9
+                        let bm = bd0.read_tree(
+                            B_MODE_TREE[0..18],
+                            VP8_KF_BMODE_PROBS[prob_off..(prob_off + 9)],
+                        ) as u8
+                        b_modes[by * 4 + bx] = bm
+                        above_bmodes[mbx * 4 + bx] = bm
+                        left_bmodes[by] = bm
+                        bx = bx + 1
+                    }
+                    by = by + 1
+                }
+            } else {
+                let mapped: u8 = if y_mode == DC_PRED {
+                    B_DC_PRED
+                } else if y_mode == V_PRED {
+                    B_VE_PRED
+                } else if y_mode == H_PRED {
+                    B_HE_PRED
+                } else {
+                    B_TM_PRED
+                }
+                let mut k: usize = 0
+                while k < 16 {
+                    b_modes[k] = mapped
+                    k = k + 1
+                }
+                let mut k4: usize = 0
+                while k4 < 4 {
+                    above_bmodes[mbx * 4 + k4] = mapped
+                    left_bmodes[k4] = mapped
+                    k4 = k4 + 1
+                }
+            }
+            let uv_mode = bd0.read_tree(UV_MODE_TREE[0..6], KF_UV_MODE_PROBS[0..3]) as u8
+            mb_headers.push(
+                MbHeader { segment_id: seg_id, skip: skip, y_mode: y_mode, uv_mode: uv_mode, b_modes: b_modes },
+            )
+            mbx = mbx + 1
+        }
+        mby = mby + 1
+    }
+
+    // Allocate padded Y, U, V planes.
+    let y_stride = mb_cols * 16
+    let y_h = mb_rows * 16
+    let uv_stride = mb_cols * 8
+    let uv_h = mb_rows * 8
+    let mut y_plane = List<u8>.with_capacity(y_stride * y_h)
+    let mut u_plane = List<u8>.with_capacity(uv_stride * uv_h)
+    let mut v_plane = List<u8>.with_capacity(uv_stride * uv_h)
+    let mut zi: usize = 0
+    while zi < y_stride * y_h {
+        y_plane.push(128)
+        zi = zi + 1
+    }
+    zi = 0
+    while zi < uv_stride * uv_h {
+        u_plane.push(128)
+        v_plane.push(128)
+        zi = zi + 1
+    }
+
+    // Non-zero coefficient contexts.
+    let mut above_y2_nz = List<u8>.with_capacity(mb_cols)
+    let mut above_y_nz = List<u8>.with_capacity(mb_cols * 4)
+    let mut above_u_nz = List<u8>.with_capacity(mb_cols * 2)
+    let mut above_v_nz = List<u8>.with_capacity(mb_cols * 2)
+    let mut ci: usize = 0
+    while ci < mb_cols {
+        above_y2_nz.push(0)
+        above_y_nz.push(0)
+        above_y_nz.push(0)
+        above_y_nz.push(0)
+        above_y_nz.push(0)
+        above_u_nz.push(0)
+        above_u_nz.push(0)
+        above_v_nz.push(0)
+        above_v_nz.push(0)
+        ci = ci + 1
+    }
+
+    let mut mb_has_coeffs = List<bool>.with_capacity(mb_cols * mb_rows)
+
+    // Decode tokens and reconstruct every macroblock.
+    mby = 0
+    while mby < mb_rows {
+        let p_sel = mby % num_parts
+        let mut left_y2_nz: u8 = 0
+        let mut left_y_nz: [u8; 4] = [0; 4]
+        let mut left_u_nz: [u8; 2] = [0; 2]
+        let mut left_v_nz: [u8; 2] = [0; 2]
+
+        let mut mbx: usize = 0
+        while mbx < mb_cols {
+            let mb = mb_headers[mby * mb_cols + mbx]
+            let seg = mb.segment_id as usize
+            let qi = if seg_enabled {
+                if seg_abs_mode {
+                    seg_q[seg]
+                } else {
+                    base_qi + seg_q[seg]
+                }
+            } else {
+                base_qi
+            }
+            let y_dc_q = VP8_DC_QLOOKUP[clamp_i32(qi + y_dc_delta, 0, 127) as usize]
+            let y_ac_q = VP8_AC_QLOOKUP[clamp_i32(qi, 0, 127) as usize]
+            let y2_dc_q = VP8_DC_QLOOKUP[clamp_i32(qi + y2_dc_delta, 0, 127) as usize] * 2
+            let y2_ac_raw = (VP8_AC_QLOOKUP[clamp_i32(qi + y2_ac_delta, 0, 127) as usize] * 155) / 100
+            let y2_ac_q = if y2_ac_raw < 8 { 8 } else { y2_ac_raw }
+            let uv_dc_raw = VP8_DC_QLOOKUP[clamp_i32(qi + uv_dc_delta, 0, 127) as usize]
+            let uv_dc_q = if uv_dc_raw > 132 { 132 } else { uv_dc_raw }
+            let uv_ac_q = VP8_AC_QLOOKUP[clamp_i32(qi + uv_ac_delta, 0, 127) as usize]
+
+            let mut any_nz = false
+            if mb.skip {
+                if mb.y_mode != B_PRED {
+                    above_y2_nz[mbx] = 0
+                    left_y2_nz = 0
+                }
+                let mut k: usize = 0
+                while k < 4 {
+                    above_y_nz[mbx * 4 + k] = 0
+                    left_y_nz[k] = 0
+                    k = k + 1
+                }
+                k = 0
+                while k < 2 {
+                    above_u_nz[mbx * 2 + k] = 0
+                    left_u_nz[k] = 0
+                    above_v_nz[mbx * 2 + k] = 0
+                    left_v_nz[k] = 0
+                    k = k + 1
+                }
+                // Predict only (zero residual).
+                if mb.y_mode == B_PRED {
+                    let mut by: usize = 0
+                    while by < 4 {
+                        let mut bx: usize = 0
+                        while bx < 4 {
+                            predict_4x4(&mut y_plane, y_stride, mbx, mby, mb_cols, bx, by, mb.b_modes[by * 4 + bx])
+                            bx = bx + 1
+                        }
+                        by = by + 1
+                    }
+                } else {
+                    predict_16x16(&mut y_plane, y_stride, mbx, mby, mb.y_mode)
+                }
+                predict_8x8(&mut u_plane, uv_stride, mbx, mby, mb.uv_mode)
+                predict_8x8(&mut v_plane, uv_stride, mbx, mby, mb.uv_mode)
+            } else {
+                // Y plane
+                if mb.y_mode != B_PRED {
+                    let mut y2_coeffs: [i32; 16] = [0; 16]
+                    let y2_ctx = (above_y2_nz[mbx] as usize) + (left_y2_nz as usize)
+                    let y2_nz = decode_block_tokens(
+                        &mut part_decoders[p_sel],
+                        &coeff_probs,
+                        1,
+                        0,
+                        y2_ctx,
+                        y2_dc_q,
+                        y2_ac_q,
+                        &mut y2_coeffs,
+                    )
+                    let nz_flag: u8 = if y2_nz { 1 } else { 0 }
+                    above_y2_nz[mbx] = nz_flag
+                    left_y2_nz = nz_flag
+                    if y2_nz {
+                        any_nz = true
+                    }
+                    let y_dcs = vp8_iwht_4x4(&y2_coeffs)
+
+                    predict_16x16(&mut y_plane, y_stride, mbx, mby, mb.y_mode)
+                    let mut by: usize = 0
+                    while by < 4 {
+                        let mut bx: usize = 0
+                        while bx < 4 {
+                            let mut coeffs: [i32; 16] = [0; 16]
+                            let ctx = (above_y_nz[mbx * 4 + bx] as usize) + (left_y_nz[by] as usize)
+                            let nz = decode_block_tokens(
+                                &mut part_decoders[p_sel],
+                                &coeff_probs,
+                                0,
+                                1,
+                                ctx,
+                                y_dc_q,
+                                y_ac_q,
+                                &mut coeffs,
+                            )
+                            let f: u8 = if nz { 1 } else { 0 }
+                            above_y_nz[mbx * 4 + bx] = f
+                            left_y_nz[by] = f
+                            if nz {
+                                any_nz = true
+                            }
+                            coeffs[0] = y_dcs[by * 4 + bx]
+                            if nz || coeffs[0] != 0 {
+                                let res = vp8_idct_4x4(&coeffs)
+                                add_residual_4x4(&mut y_plane, y_stride, mbx * 16 + bx * 4, mby * 16 + by * 4, &res)
+                            }
+                            bx = bx + 1
+                        }
+                        by = by + 1
+                    }
+                } else {
+                    let mut by: usize = 0
+                    while by < 4 {
+                        let mut bx: usize = 0
+                        while bx < 4 {
+                            predict_4x4(&mut y_plane, y_stride, mbx, mby, mb_cols, bx, by, mb.b_modes[by * 4 + bx])
+                            let mut coeffs: [i32; 16] = [0; 16]
+                            let ctx = (above_y_nz[mbx * 4 + bx] as usize) + (left_y_nz[by] as usize)
+                            let nz = decode_block_tokens(
+                                &mut part_decoders[p_sel],
+                                &coeff_probs,
+                                3,
+                                0,
+                                ctx,
+                                y_dc_q,
+                                y_ac_q,
+                                &mut coeffs,
+                            )
+                            let f: u8 = if nz { 1 } else { 0 }
+                            above_y_nz[mbx * 4 + bx] = f
+                            left_y_nz[by] = f
+                            if nz {
+                                any_nz = true
+                                let res = vp8_idct_4x4(&coeffs)
+                                add_residual_4x4(&mut y_plane, y_stride, mbx * 16 + bx * 4, mby * 16 + by * 4, &res)
+                            }
+                            bx = bx + 1
+                        }
+                        by = by + 1
+                    }
+                }
+
+                // U plane (4 4x4 blocks)
+                predict_8x8(&mut u_plane, uv_stride, mbx, mby, mb.uv_mode)
+                let mut by: usize = 0
+                while by < 2 {
+                    let mut bx: usize = 0
+                    while bx < 2 {
+                        let mut coeffs: [i32; 16] = [0; 16]
+                        let ctx = (above_u_nz[mbx * 2 + bx] as usize) + (left_u_nz[by] as usize)
+                        let nz = decode_block_tokens(
+                            &mut part_decoders[p_sel],
+                            &coeff_probs,
+                            2,
+                            0,
+                            ctx,
+                            uv_dc_q,
+                            uv_ac_q,
+                            &mut coeffs,
+                        )
+                        let f: u8 = if nz { 1 } else { 0 }
+                        above_u_nz[mbx * 2 + bx] = f
+                        left_u_nz[by] = f
+                        if nz {
+                            any_nz = true
+                            let res = vp8_idct_4x4(&coeffs)
+                            add_residual_4x4(&mut u_plane, uv_stride, mbx * 8 + bx * 4, mby * 8 + by * 4, &res)
+                        }
+                        bx = bx + 1
+                    }
+                    by = by + 1
+                }
+
+                // V plane (4 4x4 blocks)
+                predict_8x8(&mut v_plane, uv_stride, mbx, mby, mb.uv_mode)
+                by = 0
+                while by < 2 {
+                    let mut bx: usize = 0
+                    while bx < 2 {
+                        let mut coeffs: [i32; 16] = [0; 16]
+                        let ctx = (above_v_nz[mbx * 2 + bx] as usize) + (left_v_nz[by] as usize)
+                        let nz = decode_block_tokens(
+                            &mut part_decoders[p_sel],
+                            &coeff_probs,
+                            2,
+                            0,
+                            ctx,
+                            uv_dc_q,
+                            uv_ac_q,
+                            &mut coeffs,
+                        )
+                        let f: u8 = if nz { 1 } else { 0 }
+                        above_v_nz[mbx * 2 + bx] = f
+                        left_v_nz[by] = f
+                        if nz {
+                            any_nz = true
+                            let res = vp8_idct_4x4(&coeffs)
+                            add_residual_4x4(&mut v_plane, uv_stride, mbx * 8 + bx * 4, mby * 8 + by * 4, &res)
+                        }
+                        bx = bx + 1
+                    }
+                    by = by + 1
+                }
+            }
+
+            mb_has_coeffs.push(any_nz)
+            mbx = mbx + 1
+        }
+        mby = mby + 1
+    }
+
+    // Apply loop filter across all macroblocks (RFC 6386 Section 15).
+    if lf_level > 0 {
+        mby = 0
+        while mby < mb_rows {
+            let mut mbx: usize = 0
+            while mbx < mb_cols {
+                let mb = mb_headers[mby * mb_cols + mbx]
+                let seg = mb.segment_id as usize
+                let mut lvl = if seg_enabled {
+                    if seg_abs_mode {
+                        seg_lf[seg]
+                    } else {
+                        lf_level + seg_lf[seg]
+                    }
+                } else {
+                    lf_level
+                }
+                lvl = clamp_i32(lvl, 0, 63)
+                if lf_delta_enabled {
+                    // Key frame: ref_frame is INTRA_FRAME (0); B_PRED adds mode_lf_deltas[0].
+                    lvl = lvl + ref_lf_deltas[0]
+                    if mb.y_mode == B_PRED {
+                        lvl = lvl + mode_lf_deltas[0]
+                    }
+                    lvl = clamp_i32(lvl, 0, 63)
+                }
+                let filter_sub = mb_has_coeffs[mby * mb_cols + mbx] || mb.y_mode == B_PRED
+                filter_mb(
+                    &mut y_plane,
+                    &mut u_plane,
+                    &mut v_plane,
+                    y_stride,
+                    uv_stride,
+                    mbx,
+                    mby,
+                    simple_filter,
+                    lvl,
+                    lf_sharpness,
+                    filter_sub,
+                )
+                mbx = mbx + 1
+            }
+            mby = mby + 1
+        }
+    }
+
+    Result.Ok(
+        Vp8YuvFrame {
+            width: width,
+            height: height,
+            y_stride: y_stride,
+            uv_stride: uv_stride,
+            y: y_plane,
+            u: u_plane,
+            v: v_plane,
+        },
+    )
+}
+
+/// Convert decoded VP8 YUV 4:2:0 planes to RGB8 using BT.601 studio-swing coefficients (matching libwebp).
+priv fn vp8_yuv_to_rgb(yuv: &Vp8YuvFrame): Image {
+    let w = yuv.width as usize
+    let h = yuv.height as usize
+    let mut rgb = List<u8>.with_capacity(w * h * 3)
+    let mut y: usize = 0
+    while y < h {
+        let y_row = y * yuv.y_stride
+        let uv_row = (y >> 1) * yuv.uv_stride
+        let mut x: usize = 0
+        while x < w {
+            let yv = yuv.y[y_row + x] as i32
+            let uv = yuv.u[uv_row + (x >> 1)] as i32
+            let vv = yuv.v[uv_row + (x >> 1)] as i32
+            // libwebp exact integer BT.601 YUV->RGB
+            let r = (19077 * yv + 26149 * vv - 14234 * 256) >> 14
+            let g = (19077 * yv - 6419 * uv - 13320 * vv + 8708 * 256) >> 14
+            let b = (19077 * yv + 33050 * uv - 17685 * 256) >> 14
+            rgb.push(clamp_u8_i32(r))
+            rgb.push(clamp_u8_i32(g))
+            rgb.push(clamp_u8_i32(b))
+            x = x + 1
+        }
+        y = y + 1
+    }
+    Image { width: yuv.width, height: yuv.height, color_type: ColorType.Rgb8, data: rgb }
+}
+
+/// Decode a VP8 key-frame bitstream into an RGB8 `Image`, checking `limits` before allocating.
+fn decode_vp8(payload: [u8], limits: Limits): Result<Image, ImageError> {
+    let yuv = decode_vp8_yuv(payload, limits)?
+    Result.Ok(vp8_yuv_to_rgb(&yuv))
+}
+
+// --- RFC 6386 Boolean Encoder & VP8 Key-Frame Encoder ---
+
+priv struct Vp8BoolEncoder {
+    out: List<u8>,
+    lowvalue: u32,
+    range: u32,
+    count: i32,
+}
+
+Vp8BoolEncoder {
+    fn new(): Vp8BoolEncoder {
+        Vp8BoolEncoder { out: List<u8>.with_capacity(256), lowvalue: 0, range: 255, count: -24 }
+    }
+
+    fn write_bool(&mut self, bit: bool, prob: u8) {
+        let split: u32 = 1 + (((self.range - 1) * (prob as u32)) >> 8)
+        if bit {
+            self.lowvalue = self.lowvalue + split
+            self.range = self.range - split
+        } else {
+            self.range = split
+        }
+        let mut shift: u32 = 0
+        while self.range < 128 {
+            self.range = self.range << 1
+            shift = shift + 1
+        }
+        if shift > 0 {
+            self.count = self.count + (shift as i32)
+            if self.count >= 0 {
+                let offset = shift - (self.count as u32)
+                if (self.lowvalue << (offset - 1)) & 0x80000000 != 0 {
+                    let mut x = self.out.len()
+                    while x > 0 {
+                        x = x - 1
+                        if self.out[x] == 255 {
+                            self.out[x] = 0
+                        } else {
+                            self.out[x] = self.out[x] + 1
+                            break
+                        }
+                    }
+                }
+                self.out.push(((self.lowvalue << offset) >> 24) as u8)
+                self.lowvalue = self.lowvalue << offset
+                let rem = self.count as u32
+                self.lowvalue = self.lowvalue & 0x00FFFFFF
+                self.lowvalue = self.lowvalue << rem
+                self.count = self.count - 8
+            } else {
+                self.lowvalue = self.lowvalue << shift
+            }
+        }
+    }
+
+    fn write_flag(&mut self, bit: bool) {
+        self.write_bool(bit, 128)
+    }
+
+    fn write_uint(&mut self, val: u32, bits: u32) {
+        let mut i = bits
+        while i > 0 {
+            i = i - 1
+            self.write_bool(((val >> i) & 1) != 0, 128)
+        }
+    }
+
+    fn finish(&mut self) {
+        let mut i: usize = 0
+        while i < 32 {
+            self.write_bool(false, 128)
+            i = i + 1
+        }
+    }
+}
+
+priv fn vp8_fwht_4x4(input: &[i32; 16]): [i32; 16] {
+    let mut tmp: [i32; 16] = [0; 16]
+    let mut r: usize = 0
+    while r < 4 {
+        let b = r * 4
+        let a1 = input[b] + input[b + 2]
+        let d1 = input[b + 1] + input[b + 3]
+        let c1 = input[b + 1] - input[b + 3]
+        let b1 = input[b] - input[b + 2]
+        tmp[b] = a1 + d1
+        tmp[b + 1] = b1 + c1
+        tmp[b + 2] = b1 - c1
+        tmp[b + 3] = a1 - d1
+        r = r + 1
+    }
+    let mut out: [i32; 16] = [0; 16]
+    let mut c: usize = 0
+    while c < 4 {
+        let a1 = tmp[c] + tmp[8 + c]
+        let d1 = tmp[4 + c] + tmp[12 + c]
+        let c1 = tmp[4 + c] - tmp[12 + c]
+        let b1 = tmp[c] - tmp[8 + c]
+        let v0 = a1 + d1
+        let v1 = b1 + c1
+        let v2 = b1 - c1
+        let v3 = a1 - d1
+        out[c] = (v0 + (if v0 < 0 { 1 } else { 0 })) / 2
+        out[4 + c] = (v1 + (if v1 < 0 { 1 } else { 0 })) / 2
+        out[8 + c] = (v2 + (if v2 < 0 { 1 } else { 0 })) / 2
+        out[12 + c] = (v3 + (if v3 < 0 { 1 } else { 0 })) / 2
+        c = c + 1
+    }
+    out
+}
+
+priv fn vp8_fdct_4x4(input: &[i32; 16]): [i32; 16] {
+    let mut tmp: [i32; 16] = [0; 16]
+    let mut r: usize = 0
+    while r < 4 {
+        let b = r * 4
+        let a1 = (input[b] + input[b + 3]) * 8
+        let b1 = (input[b + 1] + input[b + 2]) * 8
+        let c1 = (input[b + 1] - input[b + 2]) * 8
+        let d1 = (input[b] - input[b + 3]) * 8
+        tmp[b] = a1 + b1
+        tmp[b + 2] = a1 - b1
+        tmp[b + 1] = (c1 * 2217 + d1 * 5352 + 14500) >> 12
+        tmp[b + 3] = (d1 * 2217 - c1 * 5352 + 7500) >> 12
+        r = r + 1
+    }
+    let mut out: [i32; 16] = [0; 16]
+    let mut c: usize = 0
+    while c < 4 {
+        let a1 = tmp[c] + tmp[12 + c]
+        let b1 = tmp[4 + c] + tmp[8 + c]
+        let c1 = tmp[4 + c] - tmp[8 + c]
+        let d1 = tmp[c] - tmp[12 + c]
+        out[c] = (a1 + b1 + 7) >> 4
+        out[8 + c] = (a1 - b1 + 7) >> 4
+        out[4 + c] = ((c1 * 2217 + d1 * 5352 + 12000) >> 16) + (if d1 != 0 { 1 } else { 0 })
+        out[12 + c] = (d1 * 2217 - c1 * 5352 + 51000) >> 16
+        c = c + 1
+    }
+    out
+}
+
+priv fn quantize_val(v: i32, q: i32): i32 {
+    if v >= 0 {
+        (v + q / 2) / q
+    } else {
+        -(((-v) + q / 2) / q)
+    }
+}
+
+priv fn write_cat_extra(be: &mut Vp8BoolEncoder, extra: i32, probs: [u8]) {
+    let n = probs.len()
+    let mut i: usize = 0
+    while i < n {
+        let shift = (n - 1 - i) as u32
+        be.write_bool(((extra >> shift) & 1) != 0, probs[i])
+        i = i + 1
+    }
+}
+
+priv fn encode_block_tokens(
+    be: &mut Vp8BoolEncoder,
+    block_type: usize,
+    first_coeff: usize,
+    init_ctx: usize,
+    q_coeffs: &[i32; 16],
+): bool {
+    // Find last non-zero zigzag coefficient.
+    let mut last_nz: i32 = -1
+    let mut k: usize = first_coeff
+    while k < 16 {
+        if q_coeffs[VP8_ZIGZAG[k]] != 0 {
+            last_nz = k as i32
+        }
+        k = k + 1
+    }
+
+    let mut ctx = init_ctx
+    let mut idx = first_coeff
+    let mut skip_eob = false
+
+    while idx < 16 {
+        let band = VP8_COEFF_BANDS[idx]
+        let pbase = ((block_type * 8 + band) * 3 + ctx) * 11
+
+        if (idx as i32) > last_nz {
+            if !skip_eob {
+                be.write_bool(false, VP8_DEFAULT_COEFF_PROBS[pbase])
+            }
+            break
+        }
+
+        if !skip_eob {
+            be.write_bool(true, VP8_DEFAULT_COEFF_PROBS[pbase])
+        }
+        skip_eob = false
+
+        let v = q_coeffs[VP8_ZIGZAG[idx]]
+        if v == 0 {
+            be.write_bool(false, VP8_DEFAULT_COEFF_PROBS[pbase + 1])
+            ctx = 0
+            skip_eob = true
+            idx = idx + 1
+            continue
+        }
+
+        be.write_bool(true, VP8_DEFAULT_COEFF_PROBS[pbase + 1])
+        let mag = abs_i32(v)
+        if mag == 1 {
+            be.write_bool(false, VP8_DEFAULT_COEFF_PROBS[pbase + 2])
+            ctx = 1
+        } else {
+            be.write_bool(true, VP8_DEFAULT_COEFF_PROBS[pbase + 2])
+            ctx = 2
+            if mag <= 4 {
+                be.write_bool(false, VP8_DEFAULT_COEFF_PROBS[pbase + 3])
+                if mag == 2 {
+                    be.write_bool(false, VP8_DEFAULT_COEFF_PROBS[pbase + 4])
+                } else {
+                    be.write_bool(true, VP8_DEFAULT_COEFF_PROBS[pbase + 4])
+                    be.write_bool(mag == 4, VP8_DEFAULT_COEFF_PROBS[pbase + 5])
+                }
+            } else {
+                be.write_bool(true, VP8_DEFAULT_COEFF_PROBS[pbase + 3])
+                if mag <= 10 {
+                    be.write_bool(false, VP8_DEFAULT_COEFF_PROBS[pbase + 6])
+                    if mag <= 6 {
+                        be.write_bool(false, VP8_DEFAULT_COEFF_PROBS[pbase + 7])
+                        write_cat_extra(be, mag - 5, P_CAT1[0..1])
+                    } else {
+                        be.write_bool(true, VP8_DEFAULT_COEFF_PROBS[pbase + 7])
+                        write_cat_extra(be, mag - 7, P_CAT2[0..2])
+                    }
+                } else if mag <= 34 {
+                    be.write_bool(true, VP8_DEFAULT_COEFF_PROBS[pbase + 6])
+                    be.write_bool(false, VP8_DEFAULT_COEFF_PROBS[pbase + 8])
+                    if mag <= 18 {
+                        be.write_bool(false, VP8_DEFAULT_COEFF_PROBS[pbase + 9])
+                        write_cat_extra(be, mag - 11, P_CAT3[0..3])
+                    } else {
+                        be.write_bool(true, VP8_DEFAULT_COEFF_PROBS[pbase + 9])
+                        write_cat_extra(be, mag - 19, P_CAT4[0..4])
+                    }
+                } else {
+                    be.write_bool(true, VP8_DEFAULT_COEFF_PROBS[pbase + 6])
+                    be.write_bool(true, VP8_DEFAULT_COEFF_PROBS[pbase + 8])
+                    if mag <= 66 {
+                        be.write_bool(false, VP8_DEFAULT_COEFF_PROBS[pbase + 10])
+                        write_cat_extra(be, mag - 35, P_CAT5[0..5])
+                    } else {
+                        be.write_bool(true, VP8_DEFAULT_COEFF_PROBS[pbase + 10])
+                        let capped = if mag > 2048 { 2048 } else { mag }
+                        write_cat_extra(be, capped - 67, P_CAT6[0..11])
+                    }
+                }
+            }
+        }
+        be.write_flag(v < 0)
+        idx = idx + 1
+    }
+
+    last_nz >= 0
+}
+
+priv fn write_ymode_non_bpred(be: &mut Vp8BoolEncoder, mode: u8) {
+    // KF_YMODE_TREE: root prob[0]: 0 -> B_PRED, 1 -> non-B_PRED
+    be.write_bool(true, KF_YMODE_PROBS[0])
+    if mode == DC_PRED {
+        be.write_bool(false, KF_YMODE_PROBS[1])
+        be.write_bool(false, KF_YMODE_PROBS[2])
+    } else if mode == V_PRED {
+        be.write_bool(false, KF_YMODE_PROBS[1])
+        be.write_bool(true, KF_YMODE_PROBS[2])
+    } else if mode == H_PRED {
+        be.write_bool(true, KF_YMODE_PROBS[1])
+        be.write_bool(false, KF_YMODE_PROBS[3])
+    } else {
+        // TM_PRED
+        be.write_bool(true, KF_YMODE_PROBS[1])
+        be.write_bool(true, KF_YMODE_PROBS[3])
+    }
+}
+
+priv fn write_uv_mode(be: &mut Vp8BoolEncoder, mode: u8) {
+    if mode == DC_PRED {
+        be.write_bool(false, KF_UV_MODE_PROBS[0])
+    } else if mode == V_PRED {
+        be.write_bool(true, KF_UV_MODE_PROBS[0])
+        be.write_bool(false, KF_UV_MODE_PROBS[1])
+    } else if mode == H_PRED {
+        be.write_bool(true, KF_UV_MODE_PROBS[0])
+        be.write_bool(true, KF_UV_MODE_PROBS[1])
+        be.write_bool(false, KF_UV_MODE_PROBS[2])
+    } else {
+        be.write_bool(true, KF_UV_MODE_PROBS[0])
+        be.write_bool(true, KF_UV_MODE_PROBS[1])
+        be.write_bool(true, KF_UV_MODE_PROBS[2])
+    }
+}
+
+priv fn sad_block(src: &List<u8>, pred: &List<u8>, stride: usize, x0: usize, y0: usize, size: usize): i32 {
+    let mut sad: i32 = 0
+    let mut r: usize = 0
+    while r < size {
+        let row = (y0 + r) * stride + x0
+        let mut c: usize = 0
+        while c < size {
+            sad = sad + abs_i32((src[row + c] as i32) - (pred[row + c] as i32))
+            c = c + 1
+        }
+        r = r + 1
+    }
+    sad
+}
+
+priv fn rgb_to_yuv_planes(img: &Image): (List<u8>, List<u8>, List<u8>, usize, usize) {
+    let rgba = img.to_rgba8()
+    let w = rgba.width as usize
+    let h = rgba.height as usize
+    let mb_cols = (w + 15) / 16
+    let mb_rows = (h + 15) / 16
+    let y_stride = mb_cols * 16
+    let y_h = mb_rows * 16
+    let uv_stride = mb_cols * 8
+    let uv_h = mb_rows * 8
+
+    let mut y_plane = List<u8>.with_capacity(y_stride * y_h)
+    let mut y: usize = 0
+    while y < y_h {
+        let sy = if y < h { y } else { h - 1 }
+        let mut x: usize = 0
+        while x < y_stride {
+            let sx = if x < w { x } else { w - 1 }
+            let p = (sy * w + sx) * 4
+            let r = rgba.data[p] as i32
+            let g = rgba.data[p + 1] as i32
+            let b = rgba.data[p + 2] as i32
+            // BT.601 studio swing (inverse of libwebp's YUV->RGB)
+            let yv = (16839 * r + 33059 * g + 6420 * b + 16 * 65536 + 32768) >> 16
+            y_plane.push(clamp_u8_i32(yv))
+            x = x + 1
+        }
+        y = y + 1
+    }
+
+    let mut u_plane = List<u8>.with_capacity(uv_stride * uv_h)
+    let mut v_plane = List<u8>.with_capacity(uv_stride * uv_h)
+    let mut cy: usize = 0
+    while cy < uv_h {
+        let sy0 = if cy * 2 < h { cy * 2 } else { h - 1 }
+        let sy1 = if cy * 2 + 1 < h { cy * 2 + 1 } else { h - 1 }
+        let mut cx: usize = 0
+        while cx < uv_stride {
+            let sx0 = if cx * 2 < w { cx * 2 } else { w - 1 }
+            let sx1 = if cx * 2 + 1 < w { cx * 2 + 1 } else { w - 1 }
+            let p00 = (sy0 * w + sx0) * 4
+            let p01 = (sy0 * w + sx1) * 4
+            let p10 = (sy1 * w + sx0) * 4
+            let p11 = (sy1 * w + sx1) * 4
+            let r =
+                (
+                    (rgba.data[p00] as i32) +
+                        (rgba.data[p01] as i32) +
+                        (rgba.data[p10] as i32) +
+                        (rgba.data[p11] as i32) +
+                        2
+                ) >>
+                2
+            let g =
+                (
+                    (rgba.data[p00 + 1] as i32) +
+                        (rgba.data[p01 + 1] as i32) +
+                        (rgba.data[p10 + 1] as i32) +
+                        (rgba.data[p11 + 1] as i32) +
+                        2
+                ) >>
+                2
+            let b =
+                (
+                    (rgba.data[p00 + 2] as i32) +
+                        (rgba.data[p01 + 2] as i32) +
+                        (rgba.data[p10 + 2] as i32) +
+                        (rgba.data[p11 + 2] as i32) +
+                        2
+                ) >>
+                2
+            let uv = (-9719 * r - 19081 * g + 28800 * b + 128 * 65536 + 32768) >> 16
+            let vv = (28800 * r - 24116 * g - 4684 * b + 128 * 65536 + 32768) >> 16
+            u_plane.push(clamp_u8_i32(uv))
+            v_plane.push(clamp_u8_i32(vv))
+            cx = cx + 1
+        }
+        cy = cy + 1
+    }
+
+    (y_plane, u_plane, v_plane, y_stride, uv_stride)
+}
+
+/// Encode `img` as a raw RFC 6386 VP8 key-frame payload with `quality` in `0..=100`.
+fn encode_vp8_keyframe(img: &Image, quality: u8): Result<List<u8>, ImageError> {
+    if img.width == 0 || img.height == 0 || img.width > 16383 || img.height > 16383 {
+        return Result.Err(ImageError.InvalidParameter(String.from("VP8 dimensions must be 1..=16383")))
+    }
+    if quality > 100 {
+        return Result.Err(ImageError.InvalidParameter(String.from("WebP quality must be 0..=100")))
+    }
+
+    // Map quality 0..100 to VP8 base_qi 127..0.
+    let base_qi: i32 = clamp_i32(((100 - (quality as i32)) * 127) / 100, 0, 127)
+    let y_ac_q = VP8_AC_QLOOKUP[base_qi as usize]
+    let y2_dc_q = VP8_DC_QLOOKUP[base_qi as usize] * 2
+    let y2_ac_raw = (VP8_AC_QLOOKUP[base_qi as usize] * 155) / 100
+    let y2_ac_q = if y2_ac_raw < 8 { 8 } else { y2_ac_raw }
+    let uv_dc_raw = VP8_DC_QLOOKUP[base_qi as usize]
+    let uv_dc_q = if uv_dc_raw > 132 { 132 } else { uv_dc_raw }
+    let uv_ac_q = VP8_AC_QLOOKUP[base_qi as usize]
+
+    let (src_y, src_u, src_v, y_stride, uv_stride) = rgb_to_yuv_planes(img)
+    let mb_cols = y_stride / 16
+    let mb_rows = src_y.len() / y_stride / 16
+
+    // Reconstructed planes for intra prediction without drift.
+    let mut rec_y = List<u8>.with_capacity(src_y.len())
+    let mut rec_u = List<u8>.with_capacity(src_u.len())
+    let mut rec_v = List<u8>.with_capacity(src_v.len())
+    let mut zi: usize = 0
+    while zi < src_y.len() {
+        rec_y.push(128)
+        zi = zi + 1
+    }
+    zi = 0
+    while zi < src_u.len() {
+        rec_u.push(128)
+        rec_v.push(128)
+        zi = zi + 1
+    }
+
+    // Partition 0: frame header + macroblock modes.
+    let mut be0 = Vp8BoolEncoder.new()
+    be0.write_uint(0, 1) // color_space = 0
+    be0.write_uint(0, 1) // clamping = 0
+    be0.write_flag(false) // segmentation disabled
+    be0.write_flag(false) // filter_type = normal
+    be0.write_uint(0, 6) // loop_filter_level = 0 (off)
+    be0.write_uint(0, 3) // sharpness = 0
+    be0.write_flag(false) // mode_ref_lf_delta_enabled = false
+    be0.write_uint(0, 2) // log2_nbr_of_dct_partitions = 0 (1 partition)
+    be0.write_uint(base_qi as u32, 7)
+    be0.write_flag(false) // y_dc_delta
+    be0.write_flag(false) // y2_dc_delta
+    be0.write_flag(false) // y2_ac_delta
+    be0.write_flag(false) // uv_dc_delta
+    be0.write_flag(false) // uv_ac_delta
+    be0.write_flag(false) // refresh_entropy_probs
+    // Keep all default coeff probs (write 0 for each update flag).
+    let mut pi: usize = 0
+    while pi < 1056 {
+        be0.write_bool(false, VP8_COEFF_UPDATE_PROBS[pi])
+        pi = pi + 1
+    }
+    be0.write_flag(false) // mb_no_skip_coeff = false
+
+    // Partition 1: macroblock tokens.
+    let mut be1 = Vp8BoolEncoder.new()
+    let mut above_y2_nz = List<u8>.with_capacity(mb_cols)
+    let mut above_y_nz = List<u8>.with_capacity(mb_cols * 4)
+    let mut above_u_nz = List<u8>.with_capacity(mb_cols * 2)
+    let mut above_v_nz = List<u8>.with_capacity(mb_cols * 2)
+    let mut ci: usize = 0
+    while ci < mb_cols {
+        above_y2_nz.push(0)
+        above_y_nz.push(0)
+        above_y_nz.push(0)
+        above_y_nz.push(0)
+        above_y_nz.push(0)
+        above_u_nz.push(0)
+        above_u_nz.push(0)
+        above_v_nz.push(0)
+        above_v_nz.push(0)
+        ci = ci + 1
+    }
+
+    let mut mby: usize = 0
+    while mby < mb_rows {
+        let mut left_y2_nz: u8 = 0
+        let mut left_y_nz: [u8; 4] = [0; 4]
+        let mut left_u_nz: [u8; 2] = [0; 2]
+        let mut left_v_nz: [u8; 2] = [0; 2]
+
+        let mut mbx: usize = 0
+        while mbx < mb_cols {
+            // Pick best 16x16 Y mode by SAD.
+            let mut best_y_mode: u8 = DC_PRED
+            let mut best_y_sad: i32 = 0x7FFFFFFF
+            let mut m: u8 = 0
+            while m < 4 {
+                predict_16x16(&mut rec_y, y_stride, mbx, mby, m)
+                let sad = sad_block(&src_y, &rec_y, y_stride, mbx * 16, mby * 16, 16)
+                if sad < best_y_sad {
+                    best_y_sad = sad
+                    best_y_mode = m
+                }
+                m = m + 1
+            }
+            predict_16x16(&mut rec_y, y_stride, mbx, mby, best_y_mode)
+            write_ymode_non_bpred(&mut be0, best_y_mode)
+
+            // Pick best 8x8 UV mode by combined U+V SAD.
+            let mut best_uv_mode: u8 = DC_PRED
+            let mut best_uv_sad: i32 = 0x7FFFFFFF
+            m = 0
+            while m < 4 {
+                predict_8x8(&mut rec_u, uv_stride, mbx, mby, m)
+                predict_8x8(&mut rec_v, uv_stride, mbx, mby, m)
+                let sad =
+                    sad_block(&src_u, &rec_u, uv_stride, mbx * 8, mby * 8, 8) +
+                    sad_block(&src_v, &rec_v, uv_stride, mbx * 8, mby * 8, 8)
+                if sad < best_uv_sad {
+                    best_uv_sad = sad
+                    best_uv_mode = m
+                }
+                m = m + 1
+            }
+            predict_8x8(&mut rec_u, uv_stride, mbx, mby, best_uv_mode)
+            predict_8x8(&mut rec_v, uv_stride, mbx, mby, best_uv_mode)
+            write_uv_mode(&mut be0, best_uv_mode)
+
+            // Transform all 16 Y 4x4 subblocks, extract DCs for Y2 WHT.
+            let mut y_dct_flat: [i32; 256] = [0; 256]
+            let mut y2_in: [i32; 16] = [0; 16]
+            let mut by: usize = 0
+            while by < 4 {
+                let mut bx: usize = 0
+                while bx < 4 {
+                    let mut diff: [i32; 16] = [0; 16]
+                    let mut r: usize = 0
+                    while r < 4 {
+                        let row = (mby * 16 + by * 4 + r) * y_stride + mbx * 16 + bx * 4
+                        let mut c: usize = 0
+                        while c < 4 {
+                            diff[r * 4 + c] = (src_y[row + c] as i32) - (rec_y[row + c] as i32)
+                            c = c + 1
+                        }
+                        r = r + 1
+                    }
+                    let dct = vp8_fdct_4x4(&diff)
+                    let blk_idx = by * 4 + bx
+                    y2_in[blk_idx] = dct[0]
+                    let mut di: usize = 0
+                    while di < 16 {
+                        y_dct_flat[blk_idx * 16 + di] = dct[di]
+                        di = di + 1
+                    }
+                    bx = bx + 1
+                }
+                by = by + 1
+            }
+
+            // Y2 WHT -> quantize -> encode -> dequantize -> IWHT.
+            let y2_wht = vp8_fwht_4x4(&y2_in)
+            let mut y2_q: [i32; 16] = [0; 16]
+            let mut y2_dq: [i32; 16] = [0; 16]
+            let mut k: usize = 0
+            while k < 16 {
+                let q = if k == 0 { y2_dc_q } else { y2_ac_q }
+                let qv = clamp_i32(quantize_val(y2_wht[k], q), -2048, 2048)
+                y2_q[k] = qv
+                y2_dq[k] = qv * q
+                k = k + 1
+            }
+            let y2_ctx = (above_y2_nz[mbx] as usize) + (left_y2_nz as usize)
+            let y2_nz = encode_block_tokens(&mut be1, 1, 0, y2_ctx, &y2_q)
+            let y2_flag: u8 = if y2_nz { 1 } else { 0 }
+            above_y2_nz[mbx] = y2_flag
+            left_y2_nz = y2_flag
+            let y_rec_dcs = vp8_iwht_4x4(&y2_dq)
+
+            // Quantize, encode, and reconstruct 16 Y AC blocks.
+            by = 0
+            while by < 4 {
+                let mut bx: usize = 0
+                while bx < 4 {
+                    let blk_off = (by * 4 + bx) * 16
+                    let mut q_blk: [i32; 16] = [0; 16]
+                    let mut dq_blk: [i32; 16] = [0; 16]
+                    dq_blk[0] = y_rec_dcs[by * 4 + bx]
+                    let mut j: usize = 1
+                    while j < 16 {
+                        let qv = clamp_i32(quantize_val(y_dct_flat[blk_off + j], y_ac_q), -2048, 2048)
+                        q_blk[j] = qv
+                        dq_blk[j] = qv * y_ac_q
+                        j = j + 1
+                    }
+                    let ctx = (above_y_nz[mbx * 4 + bx] as usize) + (left_y_nz[by] as usize)
+                    let nz = encode_block_tokens(&mut be1, 0, 1, ctx, &q_blk)
+                    let f: u8 = if nz { 1 } else { 0 }
+                    above_y_nz[mbx * 4 + bx] = f
+                    left_y_nz[by] = f
+                    if nz || dq_blk[0] != 0 {
+                        let res = vp8_idct_4x4(&dq_blk)
+                        add_residual_4x4(&mut rec_y, y_stride, mbx * 16 + bx * 4, mby * 16 + by * 4, &res)
+                    }
+                    bx = bx + 1
+                }
+                by = by + 1
+            }
+
+            // Encode & reconstruct 4 U 4x4 blocks.
+            by = 0
+            while by < 2 {
+                let mut bx: usize = 0
+                while bx < 2 {
+                    let mut diff: [i32; 16] = [0; 16]
+                    let mut r: usize = 0
+                    while r < 4 {
+                        let row = (mby * 8 + by * 4 + r) * uv_stride + mbx * 8 + bx * 4
+                        let mut c: usize = 0
+                        while c < 4 {
+                            diff[r * 4 + c] = (src_u[row + c] as i32) - (rec_u[row + c] as i32)
+                            c = c + 1
+                        }
+                        r = r + 1
+                    }
+                    let dct = vp8_fdct_4x4(&diff)
+                    let mut q_blk: [i32; 16] = [0; 16]
+                    let mut dq_blk: [i32; 16] = [0; 16]
+                    let mut j: usize = 0
+                    while j < 16 {
+                        let q = if j == 0 { uv_dc_q } else { uv_ac_q }
+                        let qv = clamp_i32(quantize_val(dct[j], q), -2048, 2048)
+                        q_blk[j] = qv
+                        dq_blk[j] = qv * q
+                        j = j + 1
+                    }
+                    let ctx = (above_u_nz[mbx * 2 + bx] as usize) + (left_u_nz[by] as usize)
+                    let nz = encode_block_tokens(&mut be1, 2, 0, ctx, &q_blk)
+                    let f: u8 = if nz { 1 } else { 0 }
+                    above_u_nz[mbx * 2 + bx] = f
+                    left_u_nz[by] = f
+                    if nz {
+                        let res = vp8_idct_4x4(&dq_blk)
+                        add_residual_4x4(&mut rec_u, uv_stride, mbx * 8 + bx * 4, mby * 8 + by * 4, &res)
+                    }
+                    bx = bx + 1
+                }
+                by = by + 1
+            }
+
+            // Encode & reconstruct 4 V 4x4 blocks.
+            by = 0
+            while by < 2 {
+                let mut bx: usize = 0
+                while bx < 2 {
+                    let mut diff: [i32; 16] = [0; 16]
+                    let mut r: usize = 0
+                    while r < 4 {
+                        let row = (mby * 8 + by * 4 + r) * uv_stride + mbx * 8 + bx * 4
+                        let mut c: usize = 0
+                        while c < 4 {
+                            diff[r * 4 + c] = (src_v[row + c] as i32) - (rec_v[row + c] as i32)
+                            c = c + 1
+                        }
+                        r = r + 1
+                    }
+                    let dct = vp8_fdct_4x4(&diff)
+                    let mut q_blk: [i32; 16] = [0; 16]
+                    let mut dq_blk: [i32; 16] = [0; 16]
+                    let mut j: usize = 0
+                    while j < 16 {
+                        let q = if j == 0 { uv_dc_q } else { uv_ac_q }
+                        let qv = clamp_i32(quantize_val(dct[j], q), -2048, 2048)
+                        q_blk[j] = qv
+                        dq_blk[j] = qv * q
+                        j = j + 1
+                    }
+                    let ctx = (above_v_nz[mbx * 2 + bx] as usize) + (left_v_nz[by] as usize)
+                    let nz = encode_block_tokens(&mut be1, 2, 0, ctx, &q_blk)
+                    let f: u8 = if nz { 1 } else { 0 }
+                    above_v_nz[mbx * 2 + bx] = f
+                    left_v_nz[by] = f
+                    if nz {
+                        let res = vp8_idct_4x4(&dq_blk)
+                        add_residual_4x4(&mut rec_v, uv_stride, mbx * 8 + bx * 4, mby * 8 + by * 4, &res)
+                    }
+                    bx = bx + 1
+                }
+                by = by + 1
+            }
+
+            mbx = mbx + 1
+        }
+        mby = mby + 1
+    }
+
+    be0.finish()
+    be1.finish()
+
+    let p0_len = be0.out.len()
+    if p0_len >= (1 << 19) {
+        return Result.Err(ImageError.LimitExceeded(String.from("VP8 partition 0 exceeds 19-bit size limit")))
+    }
+
+    let mut out = List<u8>.with_capacity(10 + p0_len + be1.out.len())
+    // 3-byte frame tag: frame_type=0, version=0, show_frame=1, first_part_size=p0_len.
+    let frame_tag: u32 = ((p0_len as u32) << 5) | (1 << 4)
+    out.push((frame_tag & 0xFF) as u8)
+    out.push(((frame_tag >> 8) & 0xFF) as u8)
+    out.push(((frame_tag >> 16) & 0xFF) as u8)
+    // Key frame start code.
+    out.push(0x9D)
+    out.push(0x01)
+    out.push(0x2A)
+    // Width & height (14-bit LE).
+    out.push((img.width & 0xFF) as u8)
+    out.push(((img.width >> 8) & 0x3F) as u8)
+    out.push((img.height & 0xFF) as u8)
+    out.push(((img.height >> 8) & 0x3F) as u8)
+
+    let mut i: usize = 0
+    while i < be0.out.len() {
+        out.push(be0.out[i])
+        i = i + 1
+    }
+    i = 0
+    while i < be1.out.len() {
+        out.push(be1.out[i])
+        i = i + 1
+    }
+    Result.Ok(out)
+}

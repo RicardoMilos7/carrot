@@ -82,7 +82,9 @@ applies if you ship its libraries.
 
 ## Decode and draw
 
-- [`images`](/api/images/index.html) — decode, resize, and encode images. Check the package's format matrix for
+- [`images`](/api/images/index.html) — decode, resize, and encode images, including progressive and multi-scan
+  JPEG decoding, lossy WebP (VP8 + `VP8X`/`ALPH`) decoding and encoding (`encode_webp_lossy`), and APNG decoding
+  and encoding (`decode_apng`, `encode_apng`, `encode_apng_frames`). Check the package's format matrix for full
   encoder, decoder, and animation coverage.
 - [`graphics`](/api/graphics/index.html) — rasterize paths, shapes, fills, and strokes on the CPU or the GPU.
   See the [graphics guide](/packages/graphics/) for coordinate conventions and examples.
