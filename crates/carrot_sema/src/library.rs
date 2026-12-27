@@ -2,11 +2,11 @@
 //! they are checked, the key each one is stored under, and its `.ctlib` file.
 //!
 //! The libraries of a program form a chain: `std`, then each package after the ones it depends on. A package is
-//! checked on top of the state its predecessors left, and its file holds the state after it, so the keys chain too:
-//! a package's key covers its own text and the key before it.
+//! checked on top of the state its predecessors left, and its file holds what it adds to that ([`State`]), so the keys
+//! chain too: a package's key covers its own text and the key before it.
 
 use crate::std_cache;
-use carrot_ctlib::codec::{Decoder, Encoder};
+use carrot_ctlib::codec::{Decoder, Encode, Encoded, Encoder};
 use carrot_ctlib::{LibraryData, LibraryFile, format};
 use carrot_diag::{FileId, SourceMap};
 use carrot_sha256::Sha256;
@@ -88,7 +88,7 @@ pub fn chain(packages: &[Described<'_>]) -> Chain {
 }
 
 /// The format of the checked state in a library, part of every key.
-const MAGIC: &[u8] = b"carrot-library-5\0";
+const MAGIC: &[u8] = b"carrot-library-6\0";
 
 /// The hash of what a package is: its name, dependencies, and modules.
 fn content(package: &Described<'_>, packages: &[Described<'_>]) -> String {
@@ -276,37 +276,112 @@ pub fn open_package(package: &str, key: &str) -> Option<carrot_ctlib::OwnedLibra
     Some(library)
 }
 
+/// What a state says of a layer it is on top of: the library whose file holds it, and what it must be (CL12).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LayerId {
+    package: String,
+    key: String,
+    /// The length and checksum of its `ENTR` section.
+    len: u64,
+    checksum: u64,
+}
+
+carrot_ctlib::codec_struct!(LayerId { package, key, len, checksum });
+
+impl LayerId {
+    fn new(package: &str, key: &str, bytes: &[u8], checksum: u64) -> LayerId {
+        LayerId { package: package.to_string(), key: key.to_string(), len: bytes.len() as u64, checksum }
+    }
+
+    /// The file that holds this very layer, when there is one.
+    fn open(&self) -> Option<LibraryFile> {
+        let file = open(&self.package, &self.key)?;
+        let same = file.section_len(format::ENTRIES).map(|len| len as u64) == Some(self.len)
+            && file.section_checksum(format::ENTRIES) == Some(self.checksum);
+        same.then_some(file)
+    }
+}
+
+/// The checked state after a library, as it is stored (CL12). It has no layer when the package does not check as a
+/// library.
+#[derive(Clone)]
+pub(crate) struct State {
+    /// The entries of its tables: what each round added, the last one's last.
+    layers: Vec<(Arc<LayerId>, carrot_diag::SharedBytes)>,
+    /// The rest, which refers to them.
+    head: carrot_diag::SharedBytes,
+}
+
+impl Default for State {
+    fn default() -> State {
+        State { layers: Vec::new(), head: carrot_diag::SharedBytes::from_static(&[]) }
+    }
+}
+
+impl State {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.layers.is_empty()
+    }
+
+    pub(crate) fn layers(&self) -> Vec<carrot_diag::SharedBytes> {
+        self.layers.iter().map(|(_, entries)| entries.clone()).collect()
+    }
+
+    pub(crate) fn head(&self) -> &carrot_diag::SharedBytes {
+        &self.head
+    }
+
+    /// The length of what its own round left: what dropping it frees while other states use the layers before.
+    fn own_len(&self) -> usize {
+        self.head.len() + self.layers.last().map_or(0, |(_, entries)| entries.len())
+    }
+
+    /// The state on top of this one whose own layer is `id`, with its `entries`, and whose rest is `head`.
+    fn with(&self, id: LayerId, entries: carrot_diag::SharedBytes, head: carrot_diag::SharedBytes) -> State {
+        State { layers: self.layers.iter().cloned().chain([(Arc::new(id), entries)]).collect(), head }
+    }
+}
+
 /// The checked states read or written in this process.
 #[derive(Default)]
 struct Memo {
-    states: HashMap<String, (carrot_diag::SharedBytes, Inputs)>,
+    states: HashMap<String, (State, Inputs)>,
     /// The states whose file holds them too, oldest first: the ones that may be dropped and read again.
     stored: VecDeque<String>,
 }
 
-/// How many bytes of stored states a process keeps. The state after a library holds everything before it in the chain,
-/// 150 MB on top of the official packages, and each member of a workspace has a chain of its own (issue #2138).
+/// How many bytes of stored states a process keeps, each counted without the layers it shares with others (issue
+/// #2138).
 const KEPT_STATES: usize = 1 << 30;
 
 impl Memo {
-    fn get(&self, key: &str) -> Option<&(carrot_diag::SharedBytes, Inputs)> {
+    fn get(&self, key: &str) -> Option<&(State, Inputs)> {
         self.states.get(key)
     }
 
     /// Keeps `state`, which the file under `key` holds too when `stored`, and drops the oldest stored states while
     /// there are more than `limit` bytes of them. Whoever still uses a dropped one keeps it alive.
-    fn insert(&mut self, key: &str, state: carrot_diag::SharedBytes, inputs: Inputs, stored: bool, limit: usize) {
+    fn insert(&mut self, key: &str, state: State, inputs: Inputs, stored: bool, limit: usize) {
         self.states.insert(key.to_string(), (state, inputs));
         self.stored.retain(|k| k != key);
         if !stored {
             return;
         }
         self.stored.push_back(key.to_string());
-        let mut bytes: usize = self.stored.iter().map(|k| self.states[k].0.len()).sum();
+        let mut bytes: usize = self.stored.iter().map(|k| self.states[k].0.own_len()).sum();
         while bytes > limit && self.stored.len() > 1 {
             let oldest = self.stored.pop_front().expect("more than one state is stored");
-            bytes -= self.states.remove(&oldest).map_or(0, |(state, _)| state.len());
+            bytes -= self.states.remove(&oldest).map_or(0, |(state, _)| state.own_len());
         }
+    }
+
+    /// The layer `id` names, when a state kept here has it. The state it was written for is the first place to look;
+    /// another that is on top of it has it too.
+    fn layer(&self, id: &LayerId) -> Option<carrot_diag::SharedBytes> {
+        let find = |(state, _): &(State, Inputs)| {
+            state.layers.iter().rev().find(|(known, _)| **known == *id).map(|(_, bytes)| bytes.clone())
+        };
+        self.states.get(&id.key).and_then(find).or_else(|| self.states.values().find_map(find))
     }
 }
 
@@ -316,6 +391,12 @@ impl Memo {
 fn memo() -> &'static RwLock<Memo> {
     static MEMO: OnceLock<RwLock<Memo>> = OnceLock::new();
     MEMO.get_or_init(|| RwLock::new(Memo::default()))
+}
+
+/// The state the memo keeps under `key`, when it is `current`.
+fn remembered(key: &str) -> Option<Option<State>> {
+    let memo = memo().read().unwrap_or_else(|e| e.into_inner());
+    memo.get(key).map(|(state, inputs)| inputs.current().then(|| state.clone()))
 }
 
 /// Whether the library `package` stored under `key` is known not to check as a library: its file holds an empty
@@ -332,27 +413,60 @@ pub(crate) fn refused(package: &str, key: &str) -> bool {
 
 /// The checked state stored for `package` under `key`. It is empty when the package does not check as a library.
 ///
-/// Stored as [`carrot_diag::SharedBytes`] in the process-wide memo so repeated loads share one buffer without
-/// `Box::leak`.
-pub(crate) fn load_state(package: &str, key: &str) -> Option<carrot_diag::SharedBytes> {
+/// Its layers are read from the files of the libraries that wrote them. When one is gone, damaged, or not the one the
+/// state is on top of, there is no state: the caller goes back to a library before it (CL12).
+///
+/// The states of a process share their layers, each a [`carrot_diag::SharedBytes`], in the process-wide memo.
+pub(crate) fn load_state(package: &str, key: &str) -> Option<State> {
     if std_cache::is_disabled() {
         return None;
     }
-    if let Some((state, inputs)) = memo().read().unwrap_or_else(|e| e.into_inner()).get(key) {
-        return inputs.current().then(|| state.clone());
+    if let Some(known) = remembered(key) {
+        return known;
     }
     // One thread reads a state, and the others wait for that one alone.
     let reading = lock_key(&format!("state {key}"));
     let _reading = reading.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((state, inputs)) = memo().read().unwrap_or_else(|e| e.into_inner()).get(key) {
-        return inputs.current().then(|| state.clone());
+    if let Some(known) = remembered(key) {
+        return known;
     }
     let mut file = open(package, key)?;
     let inputs = Inputs::decode(&file.section(format::INPUTS)?)?;
-    let state = carrot_diag::SharedBytes::from_vec(file.section(format::CHECKED)?);
-    let current = inputs.current().then(|| state.clone());
-    memo().write().unwrap_or_else(|e| e.into_inner()).insert(key, state, inputs, true, KEPT_STATES);
-    current
+    if !inputs.current() {
+        return None;
+    }
+    let below: Vec<LayerId> = match file.section_len(format::BASE) {
+        Some(_) => Decoder::decode(&file.section(format::BASE)?, FileId(0)).ok()?,
+        None => Vec::new(),
+    };
+    // Every file is found and identified before the large sections are read.
+    let mut places = Vec::with_capacity(below.len());
+    for id in below {
+        let kept = memo().read().unwrap_or_else(|e| e.into_inner()).layer(&id);
+        let place = match kept {
+            Some(bytes) => Ok(bytes),
+            None => Err(id.open()?),
+        };
+        places.push((id, place));
+    }
+    let mut state = State::default();
+    let head = file.section(format::CHECKED)?;
+    if !head.is_empty() {
+        for (id, place) in places {
+            let entries = match place {
+                Ok(entries) => entries,
+                Err(mut file) => carrot_diag::SharedBytes::from_vec(file.section(format::ENTRIES)?),
+            };
+            state.layers.push((Arc::new(id), entries));
+        }
+        let checksum = file.section_checksum(format::ENTRIES)?;
+        let entries = file.section(format::ENTRIES)?;
+        let id = LayerId::new(package, key, &entries, checksum);
+        let [entries, head] = [entries, head].map(carrot_diag::SharedBytes::from_vec);
+        state = state.with(id, entries, head);
+    }
+    memo().write().unwrap_or_else(|e| e.into_inner()).insert(key, state.clone(), inputs, true, KEPT_STATES);
+    Some(state)
 }
 
 /// Whether this run holds the checked state stored under `key`: it checked the library, or read its state.
@@ -379,7 +493,17 @@ pub fn state_only_in_bundle(package: &str, key: &str) -> bool {
         && open(package, key).is_some_and(|file| file.section_len(format::CHECKED).is_none())
 }
 
-/// Stores the library `package` of the chain under `key`: its modules, its hashes, its inputs, and `state`, what the
+/// What a library round leaves for [`save`] to store.
+pub(crate) enum Round {
+    /// The package does not check as a library.
+    Refused,
+    /// The whole state, on its own.
+    Whole(Encoded),
+    /// What the round added to the state before it, on top of that state's layers.
+    Added(Encoded, State),
+}
+
+/// Stores the library `package` of the chain under `key`: its modules, its hashes, its inputs, and `round`, what the
 /// checker holds after it. Written to a temporary file and renamed into place, so a reader never sees half of it. A
 /// failure is ignored; the next run checks the library again. Returns the state, kept for the rest of the run.
 ///
@@ -391,19 +515,38 @@ pub(crate) fn save(
     content: &str,
     sources: &SourceMap,
     embedded: &[String],
-    state: Vec<u8>,
+    round: Round,
     keep_state: bool,
-) -> carrot_diag::SharedBytes {
-    let state = carrot_diag::SharedBytes::from_vec(state);
+) -> State {
+    let (own, below) = match round {
+        Round::Refused => (None, State::default()),
+        Round::Whole(whole) => (Some(whole), State::default()),
+        Round::Added(added, below) => (Some(added), below),
+    };
+    let base: Vec<&LayerId> = below.layers.iter().map(|(id, _)| &**id).collect();
+    let base = (!base.is_empty()).then(|| {
+        let mut e = Encoder::new(FileId(0));
+        e.uint(base.len() as u128);
+        base.iter().for_each(|id| (**id).encode(&mut e));
+        e.buf
+    });
+    let state = own.map_or_else(State::default, |Encoded { entries, head }| {
+        let id = LayerId::new(&package.name, key, &entries, format::hash64(&entries));
+        below.with(id, carrot_diag::SharedBytes::from_vec(entries), carrot_diag::SharedBytes::from_vec(head))
+    });
     let file_name = format!("{}.ctlib", file_stem(&package.name, key));
     let Some(path) = library_file(&file_name) else {
         // Cache is disabled: do not retain unreachable entries in `memo()` (issue #2010).
         return state;
     };
     let (data, inputs) = library_data(package, key, content, sources, embedded);
-    let checked = [(format::CHECKED, state.as_slice())];
-    let sections = if keep_state { checked.as_slice() } else { &[] };
-    let stored = store(&path, |staged| write_library(&data, sections, staged)).is_ok() && keep_state;
+    let mut sections: Vec<([u8; 4], &[u8])> = Vec::new();
+    if keep_state {
+        sections.extend(base.as_deref().map(|base| (format::BASE, base)));
+        sections.extend(state.layers.last().map(|(_, entries)| (format::ENTRIES, entries.as_slice())));
+        sections.push((format::CHECKED, state.head.as_slice()));
+    }
+    let stored = store(&path, |staged| write_library(&data, &sections, staged)).is_ok() && keep_state;
     memo().write().unwrap_or_else(|e| e.into_inner()).insert(key, state.clone(), inputs, stored, KEPT_STATES);
     state
 }
@@ -511,7 +654,7 @@ pub fn store_or_raced(path: &Path, write: impl FnOnce(&Path) -> Result<(), Strin
 ///
 /// Its index is the file `official-<key>.bundle` beside the libraries, under the key of `std`, which covers the
 /// compiler and the target. The libraries of the chain are ordinary `.ctlib` files, but only the last one holds a
-/// checked state: the state of them all.
+/// checked state: the state of them all, whole.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Bundle {
     pub layers: Vec<BundleLayer>,
@@ -650,7 +793,11 @@ mod tests {
     #[test]
     fn the_memo_drops_the_oldest_stored_states_and_keeps_the_ones_no_file_has() {
         let mut memo = Memo::default();
-        let state = |byte: u8| carrot_diag::SharedBytes::from_vec(vec![byte; 10]);
+        let state_of = |bytes: Vec<u8>| {
+            let id = LayerId::new("p", "k", &bytes, 0);
+            State::default().with(id, carrot_diag::SharedBytes::from_vec(bytes), State::default().head)
+        };
+        let state = |byte: u8| state_of(vec![byte; 10]);
         memo.insert("only here", state(0), Inputs::default(), false, 25);
         for (i, key) in ["a", "b", "c"].into_iter().enumerate() {
             memo.insert(key, state(i as u8), Inputs::default(), true, 25);
@@ -658,7 +805,7 @@ mod tests {
         let held = |memo: &Memo| ["only here", "a", "b", "c"].map(|key| memo.get(key).is_some());
         assert_eq!(held(&memo), [true, false, true, true]);
         // One larger than the limit is still kept until the next one comes.
-        memo.insert("a", carrot_diag::SharedBytes::from_vec(vec![1; 99]), Inputs::default(), true, 25);
+        memo.insert("a", state_of(vec![1; 99]), Inputs::default(), true, 25);
         assert_eq!(held(&memo), [true, true, false, false]);
     }
 
@@ -672,11 +819,13 @@ mod tests {
             embedded: Vec::new(),
             link_libs: Vec::new(),
         };
-        memo().write().unwrap_or_else(|e| e.into_inner()).insert(&key, bytes.clone(), inputs, false, KEPT_STATES);
+        let state = State::default().with(LayerId::new("p", &key, &bytes, 0), bytes.clone(), State::default().head);
+        memo().write().unwrap_or_else(|e| e.into_inner()).insert(&key, state, inputs, false, KEPT_STATES);
         let ptr_from_other = std::thread::spawn({
             let key = key.clone();
             move || {
-                memo().read().unwrap_or_else(|e| e.into_inner()).get(&key).map(|(b, _)| b.as_slice().as_ptr() as usize)
+                let memo = memo().read().unwrap_or_else(|e| e.into_inner());
+                memo.get(&key).map(|(state, _)| state.layers()[0].as_slice().as_ptr() as usize)
             }
         })
         .join()

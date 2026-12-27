@@ -4,7 +4,8 @@
 use crate::library::Library;
 use crate::session::Sema;
 use crate::{CheckCache, EntryMode, Module, Package, library_only, program_round, run_check, snapshot};
-use carrot_diag::{Diagnostics, FileId, SourceMap};
+use carrot_ctlib::codec::Encoded;
+use carrot_diag::{Diagnostics, FileId, SharedBytes, SourceMap};
 use carrot_syntax::ast;
 
 /// No library of these tests is one the program does not depend on (CL17).
@@ -114,9 +115,52 @@ fn packages(f: &Files) -> Vec<Package<'_>> {
     ]
 }
 
+/// [`packages`], with the library `mid` between the first one and the program.
+fn packages_with<'a>(f: &'a Files, mid_file: FileId, mid_ast: &'a ast::File) -> Vec<Package<'a>> {
+    let mut packages = packages(f);
+    packages.insert(
+        1,
+        Package {
+            name: "mid".to_string(),
+            is_root: false,
+            deps: vec![("std".to_string(), 0)],
+            root_module: Some(0),
+            official: Vec::new(),
+            library: Library::Dependency,
+            content: None,
+            link_libs: Vec::new(),
+            modules: vec![Module { file: mid_file, path: vec!["mid".to_string()], ast: mid_ast }],
+        },
+    );
+    packages[2].deps.push(("mid".to_string(), 1));
+    packages
+}
+
 /// The state after the round of the first of `packages`, which is the library.
 fn check_library<'a>(packages: &'a [Package<'a>], sources: &'a SourceMap, cache: &mut CheckCache) -> Option<Sema<'a>> {
     crate::check_library(Sema::empty(EntryMode::Build, false, sources), packages, 0, |_, _| {}, cache)
+}
+
+/// The whole state of `sema`, in one buffer.
+fn save(sema: &Sema) -> Vec<u8> {
+    snapshot::save(sema).joined()
+}
+
+/// Reads back what [`save`] gave.
+fn load<'t>(
+    bytes: &SharedBytes,
+    asts: Vec<&'t ast::File>,
+    files: Vec<FileId>,
+    mode: EntryMode,
+    traces: bool,
+    sources: &'t SourceMap,
+) -> Option<Sema<'t>> {
+    let len = u64::from_le_bytes(*bytes.as_slice().first_chunk::<8>()?) as usize;
+    if len > bytes.len() - 8 {
+        return None;
+    }
+    let (entries, head) = (bytes.slice(8..8 + len), bytes.slice(8 + len..bytes.len()));
+    snapshot::load(&[entries], &head, asts, files, mode, traces, sources)
 }
 
 /// The errors of `diags`, rendered.
@@ -204,17 +248,17 @@ fn a_snapshot_read_back_gives_the_program_the_state_that_wrote_it() {
     let files = vec![f.lib_file];
 
     let sema = check_library(&packages, &f.sources, &mut cache).expect("the library checks");
-    let bytes = carrot_diag::SharedBytes::from_vec(snapshot::save(&sema));
+    let bytes = SharedBytes::from_vec(save(&sema));
     let mut diags = Diagnostics::default();
     let direct = program_round(sema, &packages, &NONE_DORMANT, (1, 0), EntryMode::Build, &mut diags, &mut cache)
         .expect("direct")
         .0;
     assert_eq!(errors(&diags), Vec::<String>::new());
 
-    let loaded = snapshot::load(&bytes, module_asts.clone(), files.clone(), EntryMode::Build, false, &f.sources)
+    let loaded = load(&bytes, module_asts.clone(), files.clone(), EntryMode::Build, false, &f.sources)
         .expect("the snapshot reads back");
     // What was read writes as many bytes again (a hash set may list its members in another order).
-    assert_eq!(snapshot::save(&loaded).len(), bytes.len());
+    assert_eq!(save(&loaded).len(), bytes.len());
     let mut diags = Diagnostics::default();
     let read = program_round(loaded, &packages, &NONE_DORMANT, (1, 0), EntryMode::Build, &mut diags, &mut cache)
         .expect("read")
@@ -254,8 +298,8 @@ fn main() {
     let packages = packages(&f);
     let mut cache = CheckCache::disabled();
     let sema = check_library(&packages, &f.sources, &mut cache).expect("the library checks");
-    let bytes = carrot_diag::SharedBytes::from_vec(snapshot::save(&sema));
-    let loaded = snapshot::load(&bytes, vec![&f.lib_ast], vec![f.lib_file], EntryMode::Build, false, &f.sources)
+    let bytes = SharedBytes::from_vec(save(&sema));
+    let loaded = load(&bytes, vec![&f.lib_ast], vec![f.lib_file], EntryMode::Build, false, &f.sources)
         .expect("the snapshot reads back");
     let mut diags = Diagnostics::default();
     let program = program_round(loaded, &packages, &NONE_DORMANT, (1, 0), EntryMode::Build, &mut diags, &mut cache)
@@ -285,13 +329,12 @@ fn a_snapshot_reads_back_into_a_program_with_other_file_ids() {
     let written = packages(&writer);
     let sema = check_library(&written, &writer.sources, &mut cache).expect("the library checks");
     assert!(!sema.globals.distinct_item_fns.is_empty(), "the library has a distinct-item iterator");
-    let bytes = carrot_diag::SharedBytes::from_vec(snapshot::save(&sema));
+    let bytes = SharedBytes::from_vec(save(&sema));
 
     let reader = files_after(3, &lib, MAIN);
     let packages = packages(&reader);
-    let loaded =
-        snapshot::load(&bytes, vec![&reader.lib_ast], vec![reader.lib_file], EntryMode::Build, false, &reader.sources)
-            .expect("the snapshot reads back");
+    let loaded = load(&bytes, vec![&reader.lib_ast], vec![reader.lib_file], EntryMode::Build, false, &reader.sources)
+        .expect("the snapshot reads back");
     assert!(loaded.globals.distinct_item_fns.iter().all(|(file, _)| *file == reader.lib_file));
 
     // The program on top of it is the one this program's own library round gives, places included.
@@ -313,11 +356,11 @@ fn a_damaged_snapshot_is_refused() {
     let packages = packages(&f);
     let mut cache = CheckCache::disabled();
     let sema = check_library(&packages, &f.sources, &mut cache).expect("the library checks");
-    let bytes = snapshot::save(&sema);
+    let bytes = save(&sema);
     for cut in [0, 1, bytes.len() / 3, bytes.len() / 2, bytes.len() - 1] {
-        let part = carrot_diag::SharedBytes::from_vec(bytes[..cut].to_vec());
+        let part = SharedBytes::from_vec(bytes[..cut].to_vec());
         assert!(
-            snapshot::load(&part, vec![&f.lib_ast], vec![f.lib_file], EntryMode::Build, false, &f.sources).is_none(),
+            load(&part, vec![&f.lib_ast], vec![f.lib_file], EntryMode::Build, false, &f.sources).is_none(),
             "a snapshot cut at {cut} of {} was read",
             bytes.len()
         );
@@ -338,13 +381,12 @@ fn a_snapshot_with_copied_parts_reads_back_to_the_same_state() {
     let wpackages = packages(&writer);
     let mut cache = CheckCache::disabled();
     let sema = check_library(&wpackages, &writer.sources, &mut cache).expect("the library checks");
-    let full = carrot_diag::SharedBytes::from_vec(snapshot::save(&sema));
-    let loaded =
-        snapshot::load(&full, vec![&writer.lib_ast], vec![writer.lib_file], EntryMode::Build, false, &writer.sources)
-            .expect("the snapshot reads back");
+    let full = SharedBytes::from_vec(save(&sema));
+    let loaded = load(&full, vec![&writer.lib_ast], vec![writer.lib_file], EntryMode::Build, false, &writer.sources)
+        .expect("the snapshot reads back");
     // Make one entry in a table written by `Encode`, and leave the rest untouched.
     let _ = &loaded.globals.sigs[0];
-    let copied = carrot_diag::SharedBytes::from_vec(snapshot::save(&loaded));
+    let copied = SharedBytes::from_vec(save(&loaded));
     assert_eq!(loaded.globals.sigs.made().count(), 1, "saving made the other signatures");
     assert_eq!(loaded.globals.structs.made().count(), 0, "saving decoded the structs");
     assert_eq!(loaded.tpl.structs.made().count(), 0, "saving decoded the struct templates");
@@ -361,11 +403,11 @@ fn a_snapshot_with_copied_parts_reads_back_to_the_same_state() {
         format!("{program:?}")
     };
     let written = program(
-        snapshot::load(&full, vec![&writer.lib_ast], vec![writer.lib_file], EntryMode::Build, false, &writer.sources)
+        load(&full, vec![&writer.lib_ast], vec![writer.lib_file], EntryMode::Build, false, &writer.sources)
             .expect("the full state reads back"),
     );
     let read = program(
-        snapshot::load(&copied, vec![&writer.lib_ast], vec![writer.lib_file], EntryMode::Build, false, &writer.sources)
+        load(&copied, vec![&writer.lib_ast], vec![writer.lib_file], EntryMode::Build, false, &writer.sources)
             .expect("the copied state reads back"),
     );
     assert_eq!(read, written);
@@ -373,10 +415,9 @@ fn a_snapshot_with_copied_parts_reads_back_to_the_same_state() {
     // The same state under other file ids, saved again from what was read and checked against a library checked there.
     let reader = files_after(3, &lib, main);
     let rpackages = packages(&reader);
-    let loaded =
-        snapshot::load(&copied, vec![&reader.lib_ast], vec![reader.lib_file], EntryMode::Build, false, &reader.sources)
-            .expect("the copied state reads back with other file ids");
-    let copied_reader = carrot_diag::SharedBytes::from_vec(snapshot::save(&loaded));
+    let loaded = load(&copied, vec![&reader.lib_ast], vec![reader.lib_file], EntryMode::Build, false, &reader.sources)
+        .expect("the copied state reads back with other file ids");
+    let copied_reader = SharedBytes::from_vec(save(&loaded));
     assert_eq!(loaded.globals.sigs.made().count(), 0, "saving decoded the reader's signatures");
     assert_eq!(loaded.tpl.structs.made().count(), 0, "saving decoded the reader's templates");
     let mut diags = Diagnostics::default();
@@ -394,15 +435,8 @@ fn a_snapshot_with_copied_parts_reads_back_to_the_same_state() {
     assert_eq!(errors(&diags), Vec::<String>::new());
     let mut diags = Diagnostics::default();
     let read = program_round(
-        snapshot::load(
-            &copied_reader,
-            vec![&reader.lib_ast],
-            vec![reader.lib_file],
-            EntryMode::Build,
-            false,
-            &reader.sources,
-        )
-        .expect("the reader's copied state reads back"),
+        load(&copied_reader, vec![&reader.lib_ast], vec![reader.lib_file], EntryMode::Build, false, &reader.sources)
+            .expect("the reader's copied state reads back"),
         &rpackages,
         &NONE_DORMANT,
         (1, 0),
@@ -416,17 +450,10 @@ fn a_snapshot_with_copied_parts_reads_back_to_the_same_state() {
     assert_eq!(format!("{read:?}"), format!("{own:?}"));
 
     for cut in [0, 1, copied.len() / 3, copied.len() / 2, copied.len() - 1] {
-        let part = carrot_diag::SharedBytes::from_vec(copied[..cut].to_vec());
+        let part = SharedBytes::from_vec(copied[..cut].to_vec());
         assert!(
-            snapshot::load(
-                &part,
-                vec![&reader.lib_ast],
-                vec![reader.lib_file],
-                EntryMode::Build,
-                false,
-                &reader.sources
-            )
-            .is_none(),
+            load(&part, vec![&reader.lib_ast], vec![reader.lib_file], EntryMode::Build, false, &reader.sources)
+                .is_none(),
             "a copied state cut at {cut} of {} was read",
             copied.len()
         );
@@ -492,22 +519,7 @@ fn a_library_is_checked_on_top_of_the_one_before_it() {
     let mut diags = Diagnostics::default();
     let mid_ast = carrot_syntax::parse(mid_file, mid, &mut diags);
     assert!(!diags.has_errors(), "{:?}", errors(&diags));
-    let mut packages = packages(&f);
-    packages.insert(
-        1,
-        Package {
-            name: "mid".to_string(),
-            is_root: false,
-            deps: vec![("std".to_string(), 0)],
-            root_module: Some(0),
-            official: Vec::new(),
-            library: Library::Dependency,
-            content: None,
-            link_libs: Vec::new(),
-            modules: vec![Module { file: mid_file, path: vec!["mid".to_string()], ast: &mid_ast }],
-        },
-    );
-    packages[2].deps.push(("mid".to_string(), 1));
+    let packages = packages_with(&f, mid_file, &mid_ast);
 
     let mut cache = CheckCache::disabled();
     let mut one_diags = Diagnostics::default();
@@ -517,10 +529,10 @@ fn a_library_is_checked_on_top_of_the_one_before_it() {
 
     // Every state goes through its bytes, as when the library before was built by another run.
     let read_back = |sema: Sema, count: usize| {
-        let bytes = carrot_diag::SharedBytes::from_vec(snapshot::save(&sema));
+        let bytes = SharedBytes::from_vec(save(&sema));
         let modules = || packages[..count].iter().flat_map(|p| &p.modules);
         let (asts, files) = (modules().map(|m| m.ast).collect(), modules().map(|m| m.file).collect());
-        let mut sema = snapshot::load(&bytes, asts, files, EntryMode::Build, false, &f.sources).expect("reads back");
+        let mut sema = load(&bytes, asts, files, EntryMode::Build, false, &f.sources).expect("reads back");
         sema.library_keys = (0..count).map(|i| format!("key{i}")).collect();
         sema.library_consts = sema.const_decls.len();
         sema
@@ -554,4 +566,108 @@ fn a_library_is_checked_on_top_of_the_one_before_it() {
     let bodies = checked(&alone);
     assert!(bodies.contains(&"mid.kept".to_string()) && bodies.contains(&instance.name), "{bodies:?}");
     assert!(!bodies.contains(&"std.lib.unused".to_string()), "{bodies:?}");
+}
+
+/// The library `mid` of the test below: it reads an earlier library's bodies and constant, gives an instance of its
+/// generic type and a method to its type, and has declarations of its own.
+const MID: &str = "use std.lib
+
+interface Tagged {
+    fn tag(&self): i32
+}
+
+lib.Pair: Tagged {
+    fn tag(&self): i32 { self.a + lib.BASE }
+}
+
+fn kept(): u8 {
+    let h = lib.Holder<u8> { value: 7 as u8 }
+    h.get()
+}
+
+fn twice(x: i32 = 4): i32 { lib.add(x, x) + lib.apply(x) }
+";
+
+/// The program on top of `sema`, the state after the two libraries of `packages`, written out.
+fn program_of<'a>(sema: Sema<'a>, packages: &'a [Package<'a>], cache: &mut CheckCache) -> String {
+    let mut diags = Diagnostics::default();
+    let program = program_round(sema, packages, &NONE_DORMANT, (2, 0), EntryMode::Build, &mut diags, cache);
+    assert_eq!(errors(&diags), Vec::<String>::new());
+    format!("{:?}", program.expect("the program").0)
+}
+
+/// The state after a second library is a layer: what its round added, which with the layer before it is the state that
+/// a save in full holds (CL12). A layer that does not have the ones below it is refused.
+#[test]
+fn a_state_on_top_of_another_holds_what_its_round_added() {
+    let lib: String = format!("{LIB}\n")
+        + &(0..60).map(|i| format!("fn more{i}(x: i32): i32 {{ let y = x * {i}\n    y + x }}\n")).collect::<String>();
+    let main = "use mid\nuse mid.Tagged\nuse std.lib\n\nfn main() {\n    let a = mid.twice() + lib.add(1) + lib.more7(2)\n    \
+                let p = lib.Pair { a: 1, b: 2 }\n    let b = p.tag() + p.sum()\n    let c = mid.kept()\n}\n";
+    let parse_mid = |f: &mut Files| {
+        let file = f.sources.add("mid.ct".to_string(), MID.to_string());
+        let mut diags = Diagnostics::default();
+        let ast = carrot_syntax::parse(file, MID, &mut diags);
+        assert!(!diags.has_errors(), "{:?}", errors(&diags));
+        (file, ast)
+    };
+    let mut f = files_with(&lib, main);
+    let (mid_file, mid_ast) = parse_mid(&mut f);
+    let packages = packages_with(&f, mid_file, &mid_ast);
+    let mut cache = CheckCache::disabled();
+
+    // The entries and the head of a state.
+    let shared = |Encoded { entries, head }| [entries, head].map(SharedBytes::from_vec);
+
+    let first = check_library(&packages, &f.sources, &mut cache).expect("the first library checks");
+    assert!(snapshot::save_on(&first).is_none(), "it was read from no state");
+    let [below, below_head] = shared(snapshot::save(&first));
+    let read = snapshot::load(
+        std::slice::from_ref(&below),
+        &below_head,
+        vec![&f.lib_ast],
+        vec![f.lib_file],
+        EntryMode::Build,
+        false,
+        &f.sources,
+    );
+    let second = crate::check_library(read.expect("reads back"), &packages, 1, |_, _| {}, &mut cache)
+        .expect("the second library checks");
+    let [added, head] = shared(snapshot::save_on(&second).expect("it was read from a state"));
+    let [whole, whole_head] = shared(snapshot::save(&second));
+    assert!(added.len() < whole.len() / 2, "{} of {} bytes", added.len(), whole.len());
+
+    let load = |layers: &[SharedBytes], head: &SharedBytes| {
+        let (asts, files) = (vec![&f.lib_ast, &mid_ast], vec![f.lib_file, mid_file]);
+        snapshot::load(layers, head, asts, files, EntryMode::Build, false, &f.sources)
+    };
+    let layers = [below.clone(), added.clone()];
+    let loaded = load(&layers, &head).expect("the layers read back");
+    assert_eq!(snapshot::save(&loaded).entries.len(), whole.len(), "the layers hold what a whole state does");
+    let whole = [whole];
+    let expected = program_of(load(&whole, &whole_head).expect("the whole state reads back"), &packages, &mut cache);
+    assert_eq!(program_of(loaded, &packages, &mut cache), expected);
+
+    // The layers are the same bytes in a program whose files have other ids.
+    let mut other = files_after(3, &lib, main);
+    let (other_mid, other_ast) = parse_mid(&mut other);
+    let load_other = |layers: &[SharedBytes], head: &SharedBytes| {
+        let (asts, files) = (vec![&other.lib_ast, &other_ast], vec![other.lib_file, other_mid]);
+        snapshot::load(layers, head, asts, files, EntryMode::Build, false, &other.sources).expect("reads back")
+    };
+    let other_packages = packages_with(&other, other_mid, &other_ast);
+    let whole_program = program_of(load_other(&whole, &whole_head), &other_packages, &mut cache);
+    assert_eq!(program_of(load_other(&layers, &head), &other_packages, &mut cache), whole_program);
+
+    assert!(load(&layers[1..], &head).is_none(), "the layer below is missing");
+    assert!(load(&layers[..1], &head).is_none(), "its own entries are missing");
+    assert!(load(&[added.clone(), below.clone()], &head).is_none(), "the layers are in the wrong order");
+    for part in [0, 1, head.len() / 3, head.len() - 1] {
+        assert!(load(&layers, &head.slice(0..part)).is_none(), "a head cut at {part} was read");
+    }
+    for part in [0, 1, added.len() / 3, added.len() - 1] {
+        assert!(load(&[below.clone(), added.slice(0..part)], &head).is_none(), "entries cut at {part} were read");
+    }
+    // Entries of the layer below that this state does not refer to may be cut; its checksum tells that before a read.
+    assert!(load(&[below.slice(0..below.len() / 3), added], &head).is_none(), "a layer below cut in the middle");
 }

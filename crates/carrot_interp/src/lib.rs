@@ -6,6 +6,7 @@
 //! sees programs they accepted, and it depends only on `carrot_tir` and `carrot_diag`.
 
 mod interp;
+mod library;
 pub mod memo;
 mod memory;
 mod prims;
@@ -21,9 +22,10 @@ use carrot_tir::{
     Block, ConstId, ConstKind, Expr, ExprKind as K, FuncId, Function, Local, Program, Signature, Stmt, Ty,
 };
 use interp::{ConstState, Fault, Interp};
+pub use library::Evaluated;
 pub use session::{Bindings, Fault as SessionFault};
 pub use session::{drop_bindings, eval_stmts, session_function};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 pub use value::{Place, Root, Step, Value};
 
 /// How one `carrot test --interpret` case ended (`spec/test-runner.md`, "Interpreting a test").
@@ -120,7 +122,7 @@ pub fn eval_text_call(program: &Program, func: FuncId, texts: &[&str], opts: Opt
 /// The default step budget of one evaluation (CE8).
 pub const DEFAULT_STEPS: u64 = 10_000_000;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Options {
     /// Integer overflow panics (`spec/const-eval.md`, CE1); when off it wraps, as `release` did before profiles.
     pub overflow_checks: bool,
@@ -146,7 +148,14 @@ impl Default for Options {
 /// expression unless an evaluation reads it: those are known to evaluate, so a run that generates no code needs none of
 /// their values.
 pub fn evaluate(program: &mut Program, opts: Options, diags: &mut Diagnostics) {
-    evaluate_with_memo(program, opts, diags, None);
+    evaluate_consts_and_conditions(program, opts, diags, None, None);
+}
+
+/// As [`evaluate`], for the programs of the libraries of one chain, each on top of the one before it (`spec/ctlib.md`,
+/// CL14): a constant of an earlier library that `earlier` has a value for is not evaluated again. `earlier` then holds
+/// the values of this program's libraries.
+pub fn evaluate_library(program: &mut Program, opts: Options, diags: &mut Diagnostics, earlier: &mut Evaluated) {
+    evaluate_consts_and_conditions(program, opts, diags, None, Some(earlier));
 }
 
 /// As [`evaluate`], optionally recording and reusing successful pure scalar evaluations.
@@ -154,11 +163,26 @@ pub fn evaluate_with_memo(
     program: &mut Program,
     opts: Options,
     diags: &mut Diagnostics,
+    memo: Option<&mut dyn memo::EvalMemo>,
+) {
+    evaluate_consts_and_conditions(program, opts, diags, memo, None);
+}
+
+fn evaluate_consts_and_conditions(
+    program: &mut Program,
+    opts: Options,
+    diags: &mut Diagnostics,
     mut memo: Option<&mut dyn memo::EvalMemo>,
+    mut earlier: Option<&mut Evaluated>,
 ) {
     let mut consts: Vec<ConstState> = program.consts.iter().map(|_| ConstState::Pending).collect();
     let mut ran = BTreeSet::new();
-    evaluate_consts(program, &mut consts, opts, &mut ran, diags, &mut memo);
+    // What each constant's evaluation ran, which the next library's program needs with its value.
+    let mut runs = match &mut earlier {
+        Some(earlier) => earlier.restore(program, opts, &mut consts, &mut ran),
+        None => BTreeMap::new(),
+    };
+    evaluate_consts(program, &mut consts, opts, &mut ran, &mut runs, diags, &mut memo);
     let mut rw = Rewriter { p: program, consts, opts, ran, diags, memo, site: (0, 0, 0) };
     let mut bodies: Vec<(usize, Block)> = Vec::new();
     for (i, f) in rw.p.functions.made() {
@@ -206,6 +230,9 @@ pub fn evaluate_with_memo(
     for (i, body) in closure_bodies {
         program.closures[i].func.body = body;
     }
+    if let Some(earlier) = earlier {
+        earlier.keep(program, opts, consts, runs);
+    }
     program.evaluated = ran.into_iter().map(FuncId).collect();
     program.static_init = static_init(program);
 }
@@ -250,13 +277,14 @@ fn static_init(program: &mut Program) -> Option<FuncId> {
     Some(id)
 }
 
-/// Evaluates every constant in declaration order (CE2).
-/// The functions it runs are added to `ran`.
+/// Evaluates every constant in declaration order (CE2) that has no value yet.
+/// The functions it runs are added to `ran`, and those of each constant to `runs`.
 fn evaluate_consts(
     program: &Program,
     consts: &mut Vec<ConstState>,
     opts: Options,
     ran: &mut BTreeSet<usize>,
+    runs: &mut BTreeMap<usize, Vec<usize>>,
     diags: &mut Diagnostics,
     memo: &mut Option<&mut dyn memo::EvalMemo>,
 ) {
@@ -273,8 +301,14 @@ fn evaluate_consts(
             continue;
         }
         let input = memo::EvalInput { program, site: (0, id, 0), expr: &c.value, locals: &c.locals };
-        match eval_query(input, consts, opts, ran, memo) {
-            Ok(v) => consts[id] = ConstState::Done(v),
+        let mut own = BTreeSet::new();
+        let result = eval_query(input, consts, opts, &mut own, memo);
+        ran.extend(&own);
+        match result {
+            Ok(v) => {
+                consts[id] = ConstState::Done(v);
+                runs.insert(id, own.into_iter().collect());
+            }
             Err((fault, trace)) => {
                 consts[id] = ConstState::Failed;
                 // A module-level `const assert` is a hidden constant with no name of its own (CE13).

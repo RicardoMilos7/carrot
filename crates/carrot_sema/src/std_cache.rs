@@ -72,7 +72,7 @@ pub(crate) fn compute_key(globals: &Globals, sources: &SourceMap, traces: bool) 
     hasher.update(b"\0");
     hasher.update(carrot_tir::target::current().triple().as_bytes());
     hasher.update(&[u8::from(traces)]);
-    for m in &globals.modules {
+    for m in globals.modules.iter() {
         if m.package != std_pkg {
             continue;
         }

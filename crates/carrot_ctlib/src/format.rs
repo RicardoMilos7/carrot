@@ -28,7 +28,7 @@ use std::io::{self, Read, Seek, Write};
 pub const MAGIC: [u8; 8] = *b"CTLIB\x00\r\n";
 /// The layout of the records. A reader rejects any other version.
 // Stored-view summaries, closure markers and the native inline String ABI cannot mix with earlier archives.
-pub const VERSION: u32 = 23;
+pub const VERSION: u32 = 24;
 
 const HEADER_LEN: usize = 48;
 const SECTION_ENTRY_LEN: usize = 24;
@@ -48,8 +48,12 @@ pub(crate) mod tag {
     pub const PACKAGE: [[u8; 4]; 7] = [META, STRX, MODS, SYMS, STRS, SRCS, SYNT];
 }
 
-/// The checked state of the package and of everything it is checked on top of (`spec/ctlib.md`, CL12).
+/// The checked state after the package: what its round added to the layers before it (`spec/ctlib.md`, CL12).
 pub const CHECKED: [u8; 4] = *b"CHCK";
+/// The entries of the tables of [`CHECKED`] that its round added, apart because the layers after it refer to them (CL12).
+pub const ENTRIES: [u8; 4] = *b"ENTR";
+/// The layers [`CHECKED`] is on top of: the libraries whose [`ENTRIES`] it refers to, and what each must be (CL12).
+pub const BASE: [u8; 4] = *b"BASE";
 /// What else the package was built from and links: the files its `embed` items read, and its native libraries (CL9).
 pub const INPUTS: [u8; 4] = *b"INPT";
 
@@ -487,6 +491,11 @@ impl LibraryFile {
     /// The length of one section, read from the section table alone. `None` when the file has no such section.
     pub fn section_len(&self, tag: [u8; 4]) -> Option<usize> {
         self.table.find(tag).map(|entry| entry.len as usize)
+    }
+
+    /// The checksum of one section ([`hash64`]), as the section table has it.
+    pub fn section_checksum(&self, tag: [u8; 4]) -> Option<u64> {
+        self.table.find(tag).map(|entry| entry.checksum)
     }
 
     /// The bytes of one section, verified.
