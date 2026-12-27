@@ -1,6 +1,7 @@
 // Companion to hash.ct. Compare stdout to answers.csv before interpreting a timing;
 // the checked-in full digests do not share the optimized or portable Carrot code.
 use checksum.{crc32, crc32c}
+use compress
 use crypto
 
 fn main() {
@@ -11,6 +12,16 @@ fn main() {
     let sizes: [usize; 11] = [0, 1, 16, 63, 64, 65, 255, 256, 257, 4096, 1048576]
     for size in sizes {
         let part = data[0..size]
-        println("{size},{crypto.sha256(part).to_hex()},{crc32(part)},{crc32c(part)}")
+        let ieee = crc32(part)
+        let castagnoli = crc32c(part)
+        assert_eq(compress.crc32(part), ieee)
+        assert_eq(compress.crc32c(part), castagnoli)
+        // Streaming can stop mid-chunk; splitting at an odd offset must not change its result.
+        let split = size / 3
+        let mut stream = compress.Crc32.new()
+        stream.update(part[0..split])
+        stream.update(part[split..size])
+        assert_eq(stream.value(), ieee)
+        println("{size},{crypto.sha256(part).to_hex()},{ieee},{castagnoli}")
     }
 }

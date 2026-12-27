@@ -41,24 +41,21 @@ priv fn crc32_update(crc: u32, data: [u8]): u32 {
     let mut c = start
     let mut i = done
     let n = data.len()
-    while i + 8 <= n {
+    // The intrinsic may return a consumed prefix. Prove a complete eight-byte chunk once.
+    let limit = n - (n - i) % 8
+    while i < limit {
+        let chunk = data[i..i + 8]
         let a =
-            c ^
-            (
-                (data[i] as u32) |
-                    ((data[i + 1] as u32) << 8) |
-                    ((data[i + 2] as u32) << 16) |
-                    ((data[i + 3] as u32) << 24)
-            )
+            c ^ ((chunk[0] as u32) | ((chunk[1] as u32) << 8) | ((chunk[2] as u32) << 16) | ((chunk[3] as u32) << 24))
         c =
             CRC32_TABLE[1792 + (a & 0xff) as usize] ^
             CRC32_TABLE[1536 + ((a >> 8) & 0xff) as usize] ^
             CRC32_TABLE[1280 + ((a >> 16) & 0xff) as usize] ^
             CRC32_TABLE[1024 + (a >> 24) as usize] ^
-            CRC32_TABLE[768 + data[i + 4] as usize] ^
-            CRC32_TABLE[512 + data[i + 5] as usize] ^
-            CRC32_TABLE[256 + data[i + 6] as usize] ^
-            CRC32_TABLE[data[i + 7] as usize]
+            CRC32_TABLE[768 + chunk[4] as usize] ^
+            CRC32_TABLE[512 + chunk[5] as usize] ^
+            CRC32_TABLE[256 + chunk[6] as usize] ^
+            CRC32_TABLE[chunk[7] as usize]
         i = i + 8
     }
     while i < n {
@@ -174,24 +171,21 @@ fn crc32c(data: [u8]): u32 {
     let mut c = start
     let mut i = done
     let n = data.len()
-    while i + 8 <= n {
+    // The intrinsic may return a consumed prefix. Prove a complete eight-byte chunk once.
+    let limit = n - (n - i) % 8
+    while i < limit {
+        let chunk = data[i..i + 8]
         let a =
-            c ^
-            (
-                (data[i] as u32) |
-                    ((data[i + 1] as u32) << 8) |
-                    ((data[i + 2] as u32) << 16) |
-                    ((data[i + 3] as u32) << 24)
-            )
+            c ^ ((chunk[0] as u32) | ((chunk[1] as u32) << 8) | ((chunk[2] as u32) << 16) | ((chunk[3] as u32) << 24))
         c =
             CRC32C_TABLE[1792 + (a & 0xff) as usize] ^
             CRC32C_TABLE[1536 + ((a >> 8) & 0xff) as usize] ^
             CRC32C_TABLE[1280 + ((a >> 16) & 0xff) as usize] ^
             CRC32C_TABLE[1024 + (a >> 24) as usize] ^
-            CRC32C_TABLE[768 + data[i + 4] as usize] ^
-            CRC32C_TABLE[512 + data[i + 5] as usize] ^
-            CRC32C_TABLE[256 + data[i + 6] as usize] ^
-            CRC32C_TABLE[data[i + 7] as usize]
+            CRC32C_TABLE[768 + chunk[4] as usize] ^
+            CRC32C_TABLE[512 + chunk[5] as usize] ^
+            CRC32C_TABLE[256 + chunk[6] as usize] ^
+            CRC32C_TABLE[chunk[7] as usize]
         i = i + 8
     }
     while i < n {
