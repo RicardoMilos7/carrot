@@ -39,6 +39,9 @@
 //! `cargo bench -p carrot_bench -- <filter>` measures only the cases whose name contains `filter`
 //! (`lex`, `sema`, `large`, `query`, ...).
 
+#[path = "cases/ctfe.rs"]
+mod ctfe;
+
 use std::hint::black_box;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -341,6 +344,29 @@ fn measure(filter: Option<&str>) -> Vec<Measurement> {
             }
         }
     }
+    // No parsing or setup in the reported CTFE phase. Also report whole-query time so a
+    // faster interpreter phase isn't mistaken for a proportional end-to-end gain.
+    if enabled(filter, "query-ctfe", "forward-closure") || enabled(filter, "query-ctfe-eval", "forward-closure") {
+        let (cold, edits) = ctfe::sample_edits();
+        println!(
+            "  first analysis: {} total, {} CTFE; whole-root cache hits on edits: {:?}",
+            format_duration(cold.wall),
+            format_duration(cold.eval),
+            edits.iter().map(|s| s.hits).collect::<Vec<_>>(),
+        );
+        for (stage, mut values) in [
+            ("query-ctfe", edits.iter().map(|s| s.wall).collect::<Vec<_>>()),
+            ("query-ctfe-eval", edits.iter().map(|s| s.eval).collect()),
+        ] {
+            if enabled(filter, stage, "forward-closure") {
+                values.sort_unstable();
+                let median = values[values.len() / 2];
+                println!("{stage}/forward-closure: {} per edit (n={})", format_duration(median), values.len());
+                measurements.push(measurement(stage, "forward-closure", median));
+            }
+        }
+    }
+
     for &(size, variants) in ENUM_SIZES {
         // The wide-enum input uses `Option` and `List`, which the empty-prelude `check` above cannot see, so
         // these cases run a fresh `Db` analysis (std included, a constant offset across sizes; the `std/check`

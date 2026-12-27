@@ -80,3 +80,16 @@ change. On reproducible native linkers the executable must also match the source
 byte. Use `--release` for the Carrot release profile or `--direct` for the alternate archive policy.
 The output records all paired wall-clock samples, archive size, binary identity, and whether
 direct lowering actually ran. Do not compare a cold source build with an executable-cache hit.
+
+### Pure compile-time dependency graphs (#2027)
+
+Run `cargo bench -p carrot_bench -- query-ctfe` for the focused pair, or
+`cargo bench -p carrot_bench -- query` to include the ordinary incremental workloads.
+The input in `fixtures/ctfe_forward.ct` initializes two later constants and runs a
+stateful, locally captured closure 25,000 times at compile time. After one cold analysis
+the harness changes an unrelated function nine times. Every analysis must still produce
+150,014, 75,007 and 75,000 for the outer, intermediate and innermost constants.
+`query-ctfe/forward-closure` records median whole-query elapsed time;
+`query-ctfe-eval/forward-closure` records just its compile-time evaluation phase.
+Cold timings and the per-edit hit counts are printed separately. These benchmarks
+measure compilation, not execution speed of the resulting Carrot program.
