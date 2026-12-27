@@ -91,7 +91,10 @@ and `simd128` on Wasm. A leading `+` is optional per name; duplicates, unknown f
 options for a different destination are errors. A profile inherits the field independently
 from `target-cpu`; setting it to `""` clears the additions. Neither field samples the host.
 Carrot does not enable Wasm SIMD by default (separately built foreign objects can have their own requirements); only use `+simd128` where **every** target engine supports
-it. This is a compilation promise, not a way to turn a runtime probe on.
+it. This is a compilation promise, not a way to turn a runtime probe on. On the browser target,
+`mul_add` remains fused and `round` remains ties-away with or without `simd128`. Lanes use the
+same exact host operations as their scalar equivalents where Wasm has no matching instruction;
+the compiler does not substitute a double-rounded multiply/add or require native `libm`.
 
 Different CPU/feature contracts do not share compiled artifacts. This setting promises support on
 the deployment machine; it does not select kernels by probing the host at runtime. Independent of that setting, the

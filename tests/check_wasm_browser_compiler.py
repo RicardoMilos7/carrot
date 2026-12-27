@@ -162,6 +162,30 @@ def caller_slot_contracts(carrot, node, profile, cwd, env):
     return artifact
 
 
+def simd_deployment_profiles(carrot, node, cwd, env):
+    """The same public program must link/run with and without a Wasm SIMD promise."""
+    project = cwd / "cpu-profile"
+    (project / "src").mkdir(parents=True)
+    source = project / "src" / "main.ct"
+    shutil.copyfile(ROOT / "tests/simd/codegen/src/main.ct", source)
+    (project / "carrot.toml").write_text(
+        '[package]\nname = "cpu_profile"\n[profile.vectors]\ninherits = "release"\n'
+        'target-features = "+simd128"\n', encoding="utf-8",
+    )
+    case = Case(source, project)
+    modules = []
+    for profile in ("release", "vectors"):
+        artifact = cwd / f"cpu-{profile}.wasm"
+        build(carrot, case, ("--profile", profile), artifact, (*TARGET, "--emit", "asm"), cwd, env)
+        asm = artifact.with_suffix(".s").read_text(encoding="utf-8")
+        has_vectors = any(op in asm for op in ("i32x4.mul", "f32x4.sqrt", "i8x16.add_sat_u"))
+        require(has_vectors == (profile == "vectors"), f"{profile}: unexpected SIMD instructions")
+        compare(f"{profile}: browser SIMD program", run([node, "--", artifact.with_suffix(".mjs"), artifact],
+                cwd=cwd, env=env), (0, b"40\n", b""))
+        modules.append(artifact)
+    return modules
+
+
 def program_matrix(carrot, node, profile, cwd, env):
     modules = []
     for i, relative in enumerate(PROGRAMS):
@@ -196,6 +220,8 @@ def program_matrix(carrot, node, profile, cwd, env):
     build(carrot, numeric, profile, artifact, TARGET, cwd, env)
     compare("browser clocks/entropy/float math", run([node, "--", artifact.with_suffix(".mjs"), artifact], cwd=cwd, env=env), expected)
     modules.append(artifact)
+    if profile:  # Both deployment contracts use release optimization.
+        modules.extend(simd_deployment_profiles(carrot, node, cwd, env))
     success(run([node, FIXTURES / "verify_modules.mjs", *modules], cwd=cwd, env=env))
 
 
