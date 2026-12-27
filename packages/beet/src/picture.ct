@@ -540,55 +540,65 @@ priv fn raster_native(picture: &Picture, key: RasterKey): Option<Picture> {
     if region.is_empty() {
         return Option.None
     }
-    let fw = key.width.checked_mul(key.profile.cell_width)?
-    let fh = key.height.checked_mul(key.profile.cell_height)?
-    if fw == 0 || fh == 0 || fw > 65536 || fh > 65536 {
-        return Option.None
-    }
+    let fw = (key.width as u128) * key.profile.cell_width as u128
+    let fh = (key.height as u128) * key.profile.cell_height as u128
     let w = key.clip.width.checked_mul(key.profile.cell_width)?
     let h = key.clip.height.checked_mul(key.profile.cell_height)?
     let pixels = w.checked_mul(h)?
-    if pixels == 0 || pixels > 4194304 {
+    if fw == 0 || fh == 0 || pixels == 0 || pixels > 4194304 {
         return Option.None
     }
-    let dw = fw as u64
-    let dh = fh as u64
-    let sw = region.width as u64
-    let sh = region.height as u64
-    let narrow = sw.checked_mul(dh)? < sh.checked_mul(dw)?
+    let sw = region.width as u128
+    let sh = region.height as u128
     let mut tw = fw
     let mut th = fh
-    match key.fit {
-        PictureFit.Stretch => {}
-        PictureFit.Contain => if narrow {
-            tw = ((sw * dh / sh) as usize).max(1)
-        } else {
-            th = ((sh * dw / sw) as usize).max(1)
-        }
-        PictureFit.Cover => if narrow {
-            let count = ((sw * dh / dw) as usize).max(1)
-            region.y += (region.height - count) / 2
-            region.height = count
-        } else {
-            let count = ((sh * dw / dh) as usize).max(1)
-            region.x += (region.width - count) / 2
-            region.width = count
+    if key.fit != PictureFit.Stretch {
+        let vertical = sw.checked_mul(fh)?
+        let horizontal = sh.checked_mul(fw)?
+        let narrow = vertical < horizontal
+        match key.fit {
+            PictureFit.Contain => if narrow { tw = (vertical / sh).max(1) } else { th = (horizontal / sw).max(1) }
+            PictureFit.Cover => if narrow {
+                let count = ((vertical / fw) as usize).max(1)
+                region.y += (region.height - count) / 2
+                region.height = count
+            } else {
+                let count = ((horizontal / fh) as usize).max(1)
+                region.x += (region.width - count) / 2
+                region.width = count
+            }
+            PictureFit.Stretch => {}
         }
     }
     let margin_x = (fw - tw) / 2
     let margin_y = (fh - th) / 2
-    let left = key.clip.x * key.profile.cell_width
-    let top = key.clip.y * key.profile.cell_height
+    let left = key.clip.x as u128 * key.profile.cell_width as u128
+    let top = key.clip.y as u128 * key.profile.cell_height as u128
+    // Coordinates of a huge virtual canvas need not fit a terminal index; only visible offsets allocate.
+    // Compute divisions once per column and row rather than once per pixel.
+    let mut columns = List<usize>.with_capacity(w)
+    for col in 0..w {
+        let x = left + col as u128
+        if x < margin_x || x >= margin_x + tw {
+            columns.push(usize.MAX)
+        } else {
+            columns.push(region.x + ((x - margin_x).checked_mul(region.width as u128)? / tw) as usize)
+        }
+    }
     let mut bytes = List<u8>.with_capacity(pixels * 4)
-    for y in top..(top + h) {
-        for x in left..(left + w) {
-            if x < margin_x || x >= margin_x + tw || y < margin_y || y >= margin_y + th {
+    for row in 0..h {
+        let y = top + row as u128
+        let mut yy = usize.MAX
+        if y >= margin_y && y < margin_y + th {
+            yy = region.y + ((y - margin_y).checked_mul(region.height as u128)? / th) as usize
+        }
+        for col in 0..w {
+            let xx = columns[col]
+            if xx == usize.MAX || yy == usize.MAX {
                 for _ in 0..4 {
                     bytes.push(0)
                 }
             } else {
-                let xx = region.x + (((x - margin_x) as u64 * region.width as u64) / (tw as u64)) as usize
-                let yy = region.y + (((y - margin_y) as u64 * region.height as u64) / (th as u64)) as usize
                 let off = (yy * picture.width + xx) * 4
                 for c in 0..(4 as usize) {
                     bytes.push(picture.pixels[off + c])
@@ -639,6 +649,10 @@ PictureView {
             && !(requested == ImageProtocol.Kitty && profile.mode == GraphicsMode.Kitty)
             && !(requested == ImageProtocol.Sixel && profile.mode == GraphicsMode.Sixel) {
             return false
+        }
+        // Writing half of a wide glyph can erase its other column *outside* our rectangle; preserve the glyph.
+        if !buf.can_own_image(visible) {
+            return true
         }
         let key = RasterKey {
             profile,
@@ -747,6 +761,40 @@ PictureView : StatefulWidgetRef<PictureState> {
             state.cleanup.push_str(clear_protocol_sequence(prev.id, prev.protocol).as_str())
         }
         state.protocol = resolved
+        if area.area() > 262144 || area.width > 65536 || area.height > 65536 {
+            // An almost entirely offscreen logical surface must not allocate or iterate its full dimensions.
+            // Sample only visible tiles, bounded by 64x64 cells, then use the ordinary cell glyph/color renderer.
+            let glyph_w: usize = if resolved == ImageProtocol.Braille { 2 } else { 1 }
+            let glyph_h: usize = if resolved == ImageProtocol.Braille { 4 } else { 2 }
+            let mut y = visible.y
+            while y < visible.bottom() {
+                let height = (visible.bottom() - y).min(64)
+                let mut x = visible.x
+                while x < visible.right() {
+                    let width = (visible.right() - x).min(64)
+                    let key = RasterKey {
+                        profile: GraphicsProfile.native(GraphicsMode.Kitty, glyph_w, glyph_h),
+                        fit: self.fit,
+                        crop: self.crop_region,
+                        width: area.width,
+                        height: area.height,
+                        clip: Rect.new(x - area.x, y - area.y, width, height),
+                    }
+                    if let Option.Some(sampled) = raster_native(self.picture, key) {
+                        let mut tile_state = PictureState.new(state.image_id)
+                        PictureView
+                            .new(&sampled)
+                            .protocol(resolved)
+                            .fit(PictureFit.Stretch)
+                            .color_level(self.level)
+                            .render_stateful_ref(Rect.new(x, y, width, height), &mut *buf, &mut tile_state)
+                    }
+                    x += width
+                }
+                y += height
+            }
+            return
+        }
         if resolved == ImageProtocol.Braille {
             let sub_cols = area.width.saturating_mul(2)
             let sub_rows = area.height.saturating_mul(4)
@@ -1066,4 +1114,71 @@ test "managed native coverage removes only the covered picture, sends new bytes 
     let shutdown = term.remove_images()
     assert(shutdown.contains("_Ga=d,d=I,i=98,"))?
     assert(!shutdown.contains("[2J"))?
+}
+
+test "tiny visible viewport on a huge virtual canvas never allocates the logical picture" {
+    let picture = Picture.from_fn(1, 1, |_: usize, _: usize|: (u8, u8, u8) { (255, 0, 0) })
+    let mut s = PictureState.new()
+    let huge = Rect.new(0, 0, usize.MAX, usize.MAX)
+    let mut term = Terminal.new(2, 2)
+    let fallback = paint_native(&mut term, &picture, &mut s, huge)
+    assert(fallback.contains("▀"))?
+    assert_eq(term.current_buffer().plain().as_str(), "▀▀\n▀▀")?
+    term.set_graphics(GraphicsProfile.native(GraphicsMode.Kitty, 8, 16))
+    let native = paint_native(&mut term, &picture, &mut s, huge)
+    assert(native.contains("f=32,s=16,v=32,"))?
+    assert(native.contains(",c=2,r=2,"))?
+}
+
+test "Kitty chunks cap base64 slabs at 4096 characters and terminate each direct transfer" {
+    let source = Picture.from_fn(769, 1, |_: usize, _: usize|: (u8, u8, u8) { (1, 2, 3) })
+    let encoded = kitty_upload(&source, 452, false)
+    let header = format("{ESC}_Ga=t,t=d,f=32,s=769,v=1,i=452,q=2,m=1;")
+    assert(encoded.starts_with(header.as_str()))?
+    let first = encoded.as_str().find_str("{ESC}\\").unwrap()
+    assert_eq(first - header.len(), 4096)?
+    assert(encoded.ends_with("{ESC}_Gm=0;AQID/w=={ESC}\\"))?
+}
+
+test "managed backdrops repaint changed underlay without a Kitty reupload; split wide neighbors are protected" {
+    let picture = Picture.from_fn(1, 1, |_: usize, _: usize|: (u8, u8, u8) { (0, 0, 255) })
+    let mut s = PictureState.new(4)
+    let mut term = Terminal.new(8, 3)
+    term.set_graphics(GraphicsProfile.native(GraphicsMode.Kitty, 1, 1))
+    let rect = Rect.new(1, 1, 2, 1)
+    let f = term.get_frame()
+    f.buffer.set_string(1, 1, "ab", Style.new())
+    PictureView.new(&picture).render_stateful_ref(rect, &mut f.buffer, &mut s)
+    assert(term.flush().contains("ab"))?
+    term.swap_buffers()
+    let f = term.get_frame()
+    f.buffer.set_string(1, 1, "xy", Style.new())
+    PictureView.new(&picture).render_stateful_ref(rect, &mut f.buffer, &mut s)
+    let delta = term.flush()
+    assert(delta.contains("xy"))?
+    assert(delta.contains("_Ga=p,i=4,"))?
+    assert(!delta.contains("_Ga=t,"))?
+    term.swap_buffers()
+    let f = term.get_frame()
+    f.buffer.set_string(0, 1, "界", Style.new())
+    PictureView.new(&picture).render_stateful_ref(rect, &mut f.buffer, &mut s)
+    let guarded = term.flush()
+    assert(guarded.contains("界"))?
+    assert(!guarded.contains("_Ga=p,"))?
+}
+
+test "Sixel resize erases only the part still on the physical screen and redraws a clipped bitmap" {
+    let source = Picture.from_fn(1, 1, |_: usize, _: usize|: (u8, u8, u8) { (255, 0, 0) })
+    let mut term = Terminal.new(8, 5)
+    let mut s = PictureState.new()
+    term.set_graphics(GraphicsProfile.native(GraphicsMode.Sixel, 1, 1))
+    let original = paint_native(&mut term, &source, &mut s, Rect.new(3, 2, 4, 3))
+    assert(original.contains("{ESC}[3;4H{ESC}P0;1q\"1;1;4;3"))?
+    term.resize(5, 3)
+    let clipped = paint_native(&mut term, &source, &mut s, Rect.new(3, 2, 4, 3))
+    assert(clipped.contains("{ESC}[3;4H{ESC}[2X"))?
+    assert(!clipped.contains("{ESC}[4;4H"))?
+    assert(clipped.contains("{ESC}[3;4H{ESC}P0;1q\"1;1;2;1"))?
+    let removed = term.remove_images()
+    assert_eq(removed.as_str(), "{ESC}[3;4H{ESC}[2X".as_str())?
 }

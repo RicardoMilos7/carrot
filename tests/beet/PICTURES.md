@@ -29,9 +29,10 @@ python3 tests/beet/verify_pictures.py /tmp/beet-pictures --live sixel
 
 The live test relays the actual terminal's replies rather than injecting
 capabilities. To exercise both from a Linux build worker, install Xvfb, xauth,
-xterm (built with Sixel), Kitty, X11 fonts and Mesa software GL and run
+xterm (built with Sixel), Kitty, X11 fonts, Mesa software GL, ImageMagick and Pillow and run
 `bash tests/beet/live-pictures.sh /tmp/beet-pictures`. The CI step uses an
-authenticated virtual X display, two genuine emulator processes and software GL;
+authenticated virtual X display, two genuine emulator processes and software GL. It samples
+the dedicated display to confirm the two colored regions move and disappear under an overlay;
 it does not certify a physical display, hardware GPU or every terminal.
 
 For a human visual check, directly run the gallery: a red left half and blue

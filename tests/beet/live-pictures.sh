@@ -12,7 +12,7 @@ trap 'rm -rf -- "$tmp"' EXIT
 export LIBGL_ALWAYS_SOFTWARE=1
 unset TMUX STY
 # A terminal does not necessarily propagate its child's status. Save the Python status through an explicit receipt.
-runner='if python3 "$1" "$2" --live "$3" >"$4" 2>&1; then printf "ok\n" >"$5"; fi'
+runner='if /usr/bin/python3 "$1" "$2" --live "$3" --check-display >"$4" 2>&1; then printf "ok\n" >"$5"; fi'
 for mode in kitty sixel; do
     if [[ $mode == kitty ]]; then
         command=(kitty --config NONE -o linux_display_server=x11 -o enable_audio_bell=no)

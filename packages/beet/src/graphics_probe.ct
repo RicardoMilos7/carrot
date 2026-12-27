@@ -180,6 +180,16 @@ fn kitty_reply(data: [u8]): Option<(usize, bool)> {
     if data.len() < prefix.len() {
         return Option.Some((0, false))
     }
+    // Kitty replies are OK, or a terminal error code beginning with E. A broken response ending in regular keyboard
+    // input must not hold that input hostage waiting for another 256 bytes or an unrelated escape sequence.
+    let body = prefix.len()
+    if data.len() > body && data[body] != 69 {
+        if data[body] != 79
+            || (data.len() > body + 1 && data[body + 1] != 75)
+            || (data.len() > body + 2 && data[body + 2] != 27) {
+            return Option.Some((body, false))
+        }
+    }
     let mut i = prefix.len()
     while i < data.len() && i < 256 {
         if data[i] == 27 {

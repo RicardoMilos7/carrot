@@ -184,7 +184,7 @@ Terminal {
             let empty = List<NativeLayer>.new()
             let retired = erase_layers(&self.retired, &empty, true)
             let erase = erase_layers(&self.front.native_layers, &self.back.buffer.native_layers, self.invalid)
-            let place = place_layers(&self.front.native_layers, &self.back.buffer.native_layers, self.invalid)
+            let place = place_layers(&self.front, &self.back.buffer, self.invalid)
             if !retired.is_empty() || !erase.is_empty() || !place.is_empty() {
                 // The explicit frame cursor is restored below. Never touch DECSC: inline sessions already use it.
                 output = format("{retired}{erase}{output}{place}")

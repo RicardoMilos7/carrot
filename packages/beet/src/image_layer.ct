@@ -1,4 +1,5 @@
 //! Frame-owned terminal graphics. Only the public profile crosses the application boundary.
+priv use buffer.Buffer
 priv use layout.Rect
 priv const ESC: char = (27 as u32).to_char().unwrap()
 
@@ -156,20 +157,26 @@ fn erase_layers(previous: &List<NativeLayer>, next: &List<NativeLayer>, force: b
     out
 }
 
-fn place_layers(previous: &List<NativeLayer>, next: &List<NativeLayer>, force: bool): String {
+fn place_layers(previous: &Buffer, next: &Buffer, force: bool): String {
     let mut out = String.new()
-    for layer in next.iter() {
+    for layer in next.native_layers.iter() {
+        let mut transmit = true
         if !force {
-            if let Option.Some(old) = find_layer(&*previous, layer.id) {
+            if let Option.Some(old) = find_layer(&previous.native_layers, layer.id) {
                 if layer.same_data(old) {
-                    if layer.area != old.area {
-                        out.push_str(layer.place(false))
+                    if layer.area == old.area {
+                        if next.same_backdrop(previous, layer.area) {
+                            continue
+                        }
+                        // A transparent image can reveal ordinary text beneath it even if no native pixels changed.
+                        out.push_str(old.remove(true))
                     }
-                    continue
+                    transmit = false
                 }
             }
         }
-        out.push_str(layer.place(true))
+        out.push_str(next.backdrop(layer.area))
+        out.push_str(layer.place(transmit))
     }
     out
 }

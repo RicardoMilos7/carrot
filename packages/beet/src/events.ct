@@ -139,7 +139,7 @@ InputParser {
                     at = at + 1
                 }
             } else {
-                if self.graphics.is_some() {
+                if self.pending[at] == ESC && self.graphics.is_some() {
                     if let Option.Some((used, good)) = kitty_reply(self.pending[at..self.pending.len()]) {
                         if used == 0 {
                             break
@@ -158,10 +158,12 @@ InputParser {
                     break
                 }
                 let sequence = self.pending[at..at + decoded.used]
-                if let Option.Some(g) = self.graphics {
-                    let mut probe = g
-                    probe.accept_csi(sequence)
-                    self.graphics = Option.Some(probe)
+                if sequence.len() >= 5 && sequence[0] == ESC && sequence[1] == 91 {
+                    if let Option.Some(g) = self.graphics {
+                        let mut probe = g
+                        probe.accept_csi(sequence)
+                        self.graphics = Option.Some(probe)
+                    }
                 }
                 if let Option.Some(point) = cursor_report(sequence) {
                     self.report = Option.Some(point)
@@ -186,6 +188,11 @@ InputParser {
     /// Resolves an Escape key or ambiguous Alt chord after the inter-byte timeout.
     fn flush_escape(&mut self): Option<Input> {
         if self.in_paste || self.pending.len() == 0 || self.pending[0] != ESC {
+            return Option.None
+        }
+        // An identified split Kitty reply is not a slow Alt chord: retain it across the ordinary ESC timeout.
+        // kitty_reply bounds the pending data and preserves the following key if the header stops matching.
+        if self.graphics.is_some() && self.pending.len() >= 4 && kitty_reply(self.pending.as_slice()).is_some() {
             return Option.None
         }
         let event = match self.pending.len() {
@@ -518,7 +525,12 @@ Events<M> {
                 h = size.height / dims.height
             }
         }
-        let probe = GraphicsProbe.new(settings, tmux, screen, w, h)
+        let selected = if settings.mode == GraphicsMode.Auto && term == "dumb" {
+            GraphicsSettings.force(GraphicsMode.Cells, 0, 0)
+        } else {
+            settings
+        }
+        let probe = GraphicsProbe.new(selected, tmux, screen, w, h)
         let request = probe.queries()
         if !request.is_empty() {
             session.write(request.as_str())?
@@ -809,6 +821,7 @@ test "graphics probe handles fragmented replies, preserves typed keys and bracke
     let inputs = p.feed("a{e}_Gi=4312".as_bytes())
     assert_eq(inputs.len(), 1)?
     assert_eq(&inputs[0], &key(KeyCode.Char('a'), 0))?
+    assert(p.flush_escape().is_none())?
     assert(p.feed("681;OK{e}".as_bytes()).is_empty())?
     let inputs = p.feed("\\b{e}[?62;4;6c{e}[6;16;8t{e}[A".as_bytes())
     assert_eq(inputs.len(), 2)?
