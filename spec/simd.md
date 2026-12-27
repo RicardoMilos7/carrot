@@ -90,7 +90,7 @@ the selected target, not the host. Native build scripts retain a generic host ba
 and `simd128` on Wasm. A leading `+` is optional per name; duplicates, unknown features and
 options for a different destination are errors. A profile inherits the field independently
 from `target-cpu`; setting it to `""` clears the additions. Neither field samples the host.
-Wasm builds are scalar by default; only use `+simd128` where **every** target engine supports
+Carrot does not enable Wasm SIMD by default (separately built foreign objects can have their own requirements); only use `+simd128` where **every** target engine supports
 it. This is a compilation promise, not a way to turn a runtime probe on.
 
 Different CPU/feature contracts do not share compiled artifacts. This setting promises support on

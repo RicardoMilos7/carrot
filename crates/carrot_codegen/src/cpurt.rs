@@ -10,7 +10,7 @@ pub(crate) const SHA: u32 = 4;
 pub(crate) const CRC: u32 = 8;
 pub(crate) const CRCC: u32 = 16;
 
-fn x86_deployment(cpu: CpuBaseline) -> u32 {
+pub(super) fn x86_deployment(cpu: CpuBaseline) -> u32 {
     (u32::from(cpu.guarantees_x86("avx2")) * WIDE)
         | (u32::from(cpu.guarantees_x86("sha") && cpu.guarantees_x86("sse4.1")) * SHA)
         | (u32::from(cpu.guarantees_x86("pclmul") && cpu.guarantees_x86("sse4.1")) * CRC)

@@ -908,7 +908,15 @@ fn add_codegen_attributes(module: &Module<'_>, level: OptLevel, cpu: CpuBaseline
                 // profile adds to those, never replaces them when bitcode is reloaded.
                 let existing = f.get_string_attribute(AttributeLoc::Function, "target-features");
                 let local = existing.as_ref().and_then(|a| a.get_string_value().to_str().ok()).unwrap_or("");
-                let merged = if local.is_empty() { features.clone() } else { format!("{features},{local}") };
+                // Reapplying this pass after partitioning must be idempotent. Explicit
+                // per-function exclusions also take precedence over a global addition.
+                let overlaps = |feature: &&str| local.split(',').any(|other| other.get(1..) == feature.get(1..));
+                let merged = features
+                    .split(',')
+                    .filter(|f| !overlaps(f))
+                    .chain(local.split(',').filter(|f| !f.is_empty()))
+                    .collect::<Vec<_>>()
+                    .join(",");
                 f.add_attribute(AttributeLoc::Function, cx.create_string_attribute("target-features", &merged));
             }
         }
@@ -1160,6 +1168,22 @@ exit:
             rest.trim().split(',').next().and_then(|power| power.trim().parse::<u32>().ok()).expect("a power of two")
         });
         1 << power.max().unwrap_or(0)
+    }
+
+    #[test]
+    fn per_function_isa_survives_repeated_profile_application() {
+        use inkwell::attributes::AttributeLoc;
+        let cx = Context::create();
+        let text = br#"define void @kernel() "target-features"="+pclmul,-avx2" { ret void }"#;
+        let bytes = MemoryBuffer::create_from_memory_range_copy(text, "features");
+        let module = cx.create_module_from_ir(bytes).unwrap();
+        let cpu = super::CpuBaseline::GENERIC.with_features("+avx2,+sha,+pclmul").unwrap();
+        for _ in 0..2 {
+            add_codegen_attributes(&module, OptLevel::O2, cpu);
+            let f = module.get_function("kernel").unwrap();
+            let attr = f.get_string_attribute(AttributeLoc::Function, "target-features").unwrap();
+            assert_eq!(attr.get_string_value().to_str().unwrap(), "+sha,+pclmul,-avx2");
+        }
     }
 
     #[test]
