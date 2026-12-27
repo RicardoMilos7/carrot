@@ -388,6 +388,27 @@ fn List<T>.par_sort_by_key<K: Ord, F: Fn(&T): K + Send + Sync>(&mut self, key: F
     self.par_sort_by(|a, b| key(a).cmp(&key(b)))
 }
 
+// Adapt an already-lent shared comparator, without creating an additional
+// capturing closure around `&F`. The original closure owns its captures; this
+// local only owns a CL12 view of them. RF5c still follows the comparator's
+// retention effect all the way to its caller.
+priv unsafe fn shared_merge_run<T, F: Fn(&T, &T): Ordering>(
+    ptr: CPtr<T>,
+    scratch: CPtr<T>,
+    lo: usize,
+    hi: usize,
+    merge_mid: Option<usize>,
+    compare: F,
+) {
+    let mut compare = compare
+    unsafe {
+        match merge_mid {
+            Option.Some(mid) => merge_if_needed(ptr, scratch, lo, mid, hi, &mut compare),
+            Option.None => merge_sort_rec(ptr, scratch, lo, hi, &mut compare),
+        }
+    }
+}
+
 priv unsafe fn par_merge_sort<T: Send, F: Fn(&T, &T): Ordering + Sync>(
     base: usize,
     scratch_base: usize,
@@ -401,8 +422,7 @@ priv unsafe fn par_merge_sort<T: Send, F: Fn(&T, &T): Ordering + Sync>(
         // Within a leaf the sequential sorter only uses scratch space starting at this leaf's offset.
         unsafe {
             let scratch = (scratch_base as CPtr<T>) + (lo / 2)
-            let mut compare = |a: &T, b: &T| f(a, b)
-            merge_sort_rec(base as CPtr<T>, scratch, lo, hi, &mut compare)
+            shared_merge_run(base as CPtr<T>, scratch, lo, hi, Option.None, &*f)
         }
         return
     }
@@ -414,8 +434,7 @@ priv unsafe fn par_merge_sort<T: Send, F: Fn(&T, &T): Ordering + Sync>(
     })
     unsafe {
         let scratch = (scratch_base as CPtr<T>) + (lo / 2)
-        let mut compare = |a: &T, b: &T| f(a, b)
-        merge_if_needed(base as CPtr<T>, scratch, lo, mid, hi, &mut compare)
+        shared_merge_run(base as CPtr<T>, scratch, lo, hi, Option.Some(mid), &*f)
     }
 }
 
