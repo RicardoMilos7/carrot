@@ -28,6 +28,7 @@ GUARD = b'Pictures: m move | c cover | q quit'
 # `cov` followed by SGR and `er`. Ignore only SGR when looking for visible text;
 # retain cursor moves, erase operations and image protocol bytes for other checks.
 SGR = re.compile(rb'\x1b\[[0-9;:]*m')
+DA = re.compile(rb'\x1b\[\?[0-9;]+c')
 
 def contains_text(raw, text):
     return text in SGR.sub(b'', raw)
@@ -38,23 +39,58 @@ def require(condition, why):
         raise AssertionError(why)
 
 
-def exercise(binary, mode, live=False, display_pixels=False):
+def write_all(fd, data):
+    # Blocking PTYs usually write the whole block, but a short write must not truncate an APC or a Sixel image.
+    data = memoryview(data)
+    while data:
+        count = os.write(fd, data)
+        require(count > 0, 'short PTY write')
+        data = data[count:]
+
+
+def terminal_ready(terminal):
+    # A new Kitty software GL process may launch its child before the window and parser finish initialization.
+    # Wait for a real primary device-attributes reply and a usable text viewport before starting Beet's deadline.
+    # Do NOT forward this preflight response to the gallery, which must negotiate its own actual capabilities.
+    write_all(terminal, ESC + b'[c')
+    reply = bytearray()
+    until = time.monotonic() + 6
+    rows = cols = 0
+    while time.monotonic() < until:
+        size = fcntl.ioctl(terminal, termios.TIOCGWINSZ, bytes(8))
+        rows, cols, _, _ = struct.unpack('HHHH', size)
+        if DA.search(reply) and rows >= 5 and cols >= len(GUARD):
+            return size
+        if select.select([terminal], [], [], .03)[0]:
+            reply.extend(os.read(terminal, 4096))
+            require(len(reply) <= 8192, 'oversized DA readiness response')
+    raise AssertionError(f'actual terminal never became ready: viewport={rows}x{cols}; reply={bytes(reply)!r}')
+
+
+def exercise(binary, mode, live=False, display_pixels=False, slow=False):
     master, slave = pty.openpty()
     terminal = None
     original = None
     proc = None
     log = bytearray()  # only child output; never save/read other session contents
+    # Captured during this test's own active terminal session, with bounded diagnostic storage.
+    replies = []
+    reply_bytes = 0
+    began = time.monotonic()
+    probe_sent = None
     try:
         # Keep ioctl cell-pixel fallback out of the simulated tests: dimensions must come from the reply.
         ws = struct.pack('HHHH', 24, 80, 0, 0)
         if live:
             terminal = os.open('/dev/tty', os.O_RDWR | os.O_NOCTTY)
             original = termios.tcgetattr(terminal)
-            ws = fcntl.ioctl(terminal, termios.TIOCGWINSZ, bytes(8))
             tty.setraw(terminal)
+            ws = terminal_ready(terminal)
         fcntl.ioctl(slave, termios.TIOCSWINSZ, ws)
         saved = termios.tcgetattr(slave)
         flags = ['--cells'] if mode == 'cells' else []
+        if live or slow:
+            flags.append('--slow-probe')
         env = os.environ.copy()
         if not live:
             for k in ('TMUX', 'STY', 'KITTY_WINDOW_ID', 'TERM_PROGRAM'):
@@ -65,6 +101,12 @@ def exercise(binary, mode, live=False, display_pixels=False):
         proc = subprocess.Popen([binary, *flags], stdin=slave, stdout=slave, stderr=slave, env=env)
 
         def pump(wait):
+            nonlocal ws, probe_sent, reply_bytes
+            if live:
+                current = fcntl.ioctl(terminal, termios.TIOCGWINSZ, bytes(8))
+                if current != ws:
+                    fcntl.ioctl(slave, termios.TIOCSWINSZ, current)
+                    ws = current
             fds = [master] if not live else [master, terminal]
             ready = select.select(fds, [], [], max(0, wait))[0]
             for fd in ready:
@@ -76,17 +118,24 @@ def exercise(binary, mode, live=False, display_pixels=False):
                     raise
                 if fd == master:
                     log.extend(block)
+                    if probe_sent is None and QUERY in log:
+                        probe_sent = time.monotonic()
                     if live:
-                        os.write(terminal, block)
+                        write_all(terminal, block)
                 else:
                     # Only relay real input/replies, never synthesize capability responses in live mode.
-                    os.write(master, block)
+                    if reply_bytes < 4096 and KITTY not in log and SIXEL not in log:
+                        recorded = block[:4096 - reply_bytes]
+                        replies.append((round((time.monotonic() - (probe_sent or began)) * 1000), recorded))
+                        reply_bytes += len(recorded)
+                    write_all(master, block)
 
         def wait_until(predicate, label, timeout=6):
             until = time.monotonic() + timeout
             while not predicate() and time.monotonic() < until:
                 pump(min(.03, until - time.monotonic()))
-            require(predicate(), f'{mode}: timed out waiting for {label}; observed {bytes(log[-450:])!r}')
+            require(predicate(), f'{mode}: timed out waiting for {label}; observed {bytes(log[-450:])!r}; '
+                    f'viewport={struct.unpack("HHHH", ws)}; actual replies (ms from query)={replies!r}')
 
         def assert_display(previous=None, disappeared=False):
             # Only enabled on a dedicated virtual display. Standalone live tests do not capture the user's desktop.
@@ -122,6 +171,14 @@ def exercise(binary, mode, live=False, display_pixels=False):
             wait_until(lambda: QUERY in log, 'capability query')
             if not live:
                 if mode == 'kitty':
+                    if slow:
+                        # Longer than the ordinary 150ms deadline. The app must already draw its fallback while
+                        # negotiating under the explicitly longer budget, then accept the genuine-format reply.
+                        wait_until(lambda: contains_text(log, GUARD), 'first frame during slow probe')
+                        until = time.monotonic() + .30
+                        while time.monotonic() < until:
+                            pump(.02)
+                        require(KITTY not in log, 'graphics appeared before the delayed capability reply')
                     os.write(master, b'z' + OK[:9])
                     os.write(master, OK[9:] + SIZE + ESC + b'[?62;4c')
                 elif mode == 'sixel':
@@ -201,7 +258,7 @@ def exercise(binary, mode, live=False, display_pixels=False):
             if original is not None:
                 termios.tcsetattr(terminal, termios.TCSANOW, original)
             os.close(terminal)
-    print(f'PASS {"live terminal" if live else "simulated PTY"}: {mode}')
+    print(f'PASS {"live terminal" if live else "simulated PTY"}: {mode}{" (delayed reply)" if slow else ""}')
 
 
 def error_cleanup(binary, panic):
@@ -243,6 +300,9 @@ if __name__ == '__main__':
     modes = [args.live] if args.live else ['kitty', 'sixel', 'silent', 'rejected', 'late', 'cells', 'mux']
     for name in modes:
         exercise(os.path.abspath(args.binary), name, bool(args.live), args.check_display)
+
+    if not args.live:
+        exercise(os.path.abspath(args.binary), 'kitty', slow=True)
 
     if args.failure_fixture:
         for panic in (False, True): error_cleanup(os.path.abspath(args.failure_fixture), panic)

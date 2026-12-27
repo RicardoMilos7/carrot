@@ -22,7 +22,8 @@ for mode in kitty sixel; do
     log=$tmp/$mode.log
     receipt=$tmp/$mode.pass
     ok=true
-    timeout 40s "${command[@]}" sh -c "$runner" beet "$here/verify_pictures.py" "$binary" "$mode" "$log" "$receipt" || ok=false
+    # Allow the bounded six-second readiness handshake in addition to the display checks.
+    timeout 50s "${command[@]}" sh -c "$runner" beet "$here/verify_pictures.py" "$binary" "$mode" "$log" "$receipt" || ok=false
     [[ ! -f $log ]] || cat "$log"
     [[ $ok == true && -f $receipt ]] || { echo "Failed real terminal: $mode" >&2; exit 1; }
 done

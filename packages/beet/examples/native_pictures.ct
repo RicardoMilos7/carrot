@@ -74,6 +74,10 @@ fn main(): Result<()> {
         if arg == "--cells" {
             settings = GraphicsSettings.force(GraphicsMode.Cells, 0, 0)
         }
+        if arg == "--slow-probe" {
+            // Slow remote or freshly started software-rendered terminals can need a longer round trip.
+            settings.timeout_ms = 1000
+        }
         if arg == "--allow-tmux" {
             settings = settings.through_tmux(true)
         }
