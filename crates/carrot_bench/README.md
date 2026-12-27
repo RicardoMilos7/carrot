@@ -93,3 +93,20 @@ the harness changes an unrelated function nine times. Every analysis must still 
 `query-ctfe-eval/forward-closure` records just its compile-time evaluation phase.
 Cold timings and the per-edit hit counts are printed separately. These benchmarks
 measure compilation, not execution speed of the resulting Carrot program.
+
+Against main `5b62af03`, the dependency-graph replay reduced median CTFE time for
+this fixture from **31.45 ms to 0.129 ms** and whole-query time from **48.44 ms
+to 21.21 ms** (56% less). The baseline reinterpreted the root on every edit;
+the candidate reused it on all 36 edits. Both checked all three initializer
+values on every run. This does not measure a cold build, generated program speed,
+or packages without expensive constants.
+
+The [raw paired samples](results/ctfe-forward-closure.tsv) compare the same
+fixture and benchmark code linked to each revision's query library, both built
+with Rust 1.100.0's release profile on Linux x86-64. Four processes per
+revision each measured nine edits after an unmeasured initial analysis. Runs
+alternated in `ABBA ABBA` order, pinned to the same CPU with one query worker;
+the machine was shared (one-minute load 13.35–14.08). Candidate per-process
+medians ranged from 16.89 to 37.10 ms for the whole query. To repeat the
+comparison on this historical main, backport the benchmark-only change
+`1ad58063` before running the focused command above on both revisions.
