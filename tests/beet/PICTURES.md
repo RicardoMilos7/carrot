@@ -4,13 +4,14 @@ Build the actual interactive app from the repository root:
 
 ```sh
 carrot build packages/beet/examples/native_pictures.ct -o /tmp/beet-pictures
-python3 tests/beet/verify_pictures.py /tmp/beet-pictures
+carrot build tests/beet/native_error.ct -o /tmp/beet-picture-error
+python3 tests/beet/verify_pictures.py /tmp/beet-pictures --failure-fixture /tmp/beet-picture-error
 ```
 
 This POSIX PTY test uses the real event reader, renderer and terminal session.
 It supplies **simulated replies**, decodes each Kitty RGBA pixel, checks Sixel
 palette planes and geometry, checks moving/covering/uncovering and shutdown
-bytes, and verifies raw mode restoration. It also exercises silent, negative
+bytes, and verifies raw mode restoration after a normal exit, a returned error and a panic. It also exercises silent, negative
 and late replies, tmux fallback and forced cells. It does **not** substitute
 for a terminal implementing the protocol.
 

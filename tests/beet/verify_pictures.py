@@ -197,9 +197,38 @@ def exercise(binary, mode, live=False, display_pixels=False):
     print(f'PASS {"live terminal" if live else "simulated PTY"}: {mode}')
 
 
+def error_cleanup(binary, panic):
+    master, slave = pty.openpty()
+    proc = None
+    try:
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 24, 80, 0, 0))
+        modes = termios.tcgetattr(slave)
+        proc = subprocess.Popen([binary] + (['--panic'] if panic else []), stdin=slave, stdout=slave, stderr=slave)
+        log = bytearray()
+        until = time.monotonic() + 8
+        while time.monotonic() < until:
+            if select.select([master], [], [], .05)[0]:
+                log.extend(os.read(master, 65536))
+            elif proc.poll() is not None:
+                break
+        require(proc.poll() not in (0, None), 'expected a failing child (not timeout)')
+        fragments = [ESC+b'_Ga=p,i=74,', ESC+b'_Ga=d,d=I,i=74,', ESC+b'8'+ESC+b'[?25h']
+        offsets = [log.find(f) for f in fragments]
+        require(0 <= offsets[0] < offsets[1] < offsets[2], f'missing ordered placement, scoped deletion or restore: {log!r}')
+        require(termios.tcgetattr(slave) == modes, 'terminal modes changed after failure')
+        print('PASS simulated PTY: scoped cleanup on', 'panic' if panic else 'returned error')
+    finally:
+        if proc and proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        os.close(slave)
+        os.close(master)
+
+
 if __name__ == '__main__':
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('binary', help='native packages/beet/examples/native_pictures.ct executable')
+    p.add_argument('--failure-fixture', help='also run the separately compiled tests/beet/native_error.ct')
     p.add_argument('--live', choices=['kitty', 'sixel'], help='run inside an actual terminal of this type')
     p.add_argument('--check-display', action='store_true', help='also sample pixels; ONLY on a dedicated virtual X11 display')
     args = p.parse_args()
@@ -207,3 +236,6 @@ if __name__ == '__main__':
     modes = [args.live] if args.live else ['kitty', 'sixel', 'silent', 'rejected', 'late', 'cells', 'mux']
     for name in modes:
         exercise(os.path.abspath(args.binary), name, bool(args.live), args.check_display)
+
+    if args.failure_fixture:
+        for panic in (False, True): error_cleanup(os.path.abspath(args.failure_fixture), panic)
