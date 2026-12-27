@@ -499,3 +499,100 @@ fn execute(args: &Args, options: &CompileOptions) -> Result<ExitCode, ExitCode> 
         .map(|status| ExitCode::from(crate::exit_code_of(status)))
         .map_err(|error| fail(format!("cannot run generated binary: {error}")))
 }
+
+/// Only selected entry-package scalar leaves can be moved to Cranelift. LLVM keeps the complete
+/// test runner ABI and owns fallible operations, language runtime and process entry.
+#[derive(Clone, Copy)]
+pub(crate) struct TestPolicy {
+    pub strict: bool,
+    verbose: bool,
+}
+
+impl TestPolicy {
+    pub fn select(args: &Args, options: &CompileOptions) -> Option<Self> {
+        let strict = args.backend == Some(Backend::Cranelift);
+        let automatic = cfg!(all(feature = "cranelift", target_os = "linux", target_arch = "x86_64"))
+            && args.backend.is_none()
+            && !args.metrics
+            && !args.interpret
+            && !args.mutate;
+        if strict || automatic {
+            #[cfg(feature = "cranelift")]
+            if strict || (doc_profile(options) && options.emit.is_none() && options.emit_ir.is_none()) {
+                return Some(Self { strict, verbose: args.verbose });
+            }
+            #[cfg(not(feature = "cranelift"))]
+            {
+                let _ = options;
+                if strict {
+                    return Some(Self { strict, verbose: args.verbose });
+                }
+            }
+        }
+        None
+    }
+}
+
+pub(crate) struct TestSidecar {
+    /// Keep the temporary native input alive until the linker has closed it, including on Windows.
+    _work: crate::TempDir,
+    pub object: std::path::PathBuf,
+    pub names: std::sync::Arc<std::collections::BTreeMap<usize, String>>,
+}
+
+pub(crate) fn test_sidecar(
+    policy: TestPolicy,
+    program: &carrot_tir::Program,
+    sources: &carrot_diag::SourceMap,
+    loaded: &crate::package::Workspace,
+    options: &CompileOptions,
+) -> Result<Option<TestSidecar>, ExitCode> {
+    // A package can consist entirely of doctests. There is no dispatcher work to select there.
+    if program.tests.is_empty() {
+        return Ok(None);
+    }
+    #[cfg(feature = "cranelift")]
+    let attempt = || -> Result<TestSidecar, String> {
+        if !doc_profile(options) || options.emit.is_some() || options.emit_ir.is_some() {
+            return Err("only uninstrumented native O0 tests with generic target CPU are supported".into());
+        }
+        let work = crate::TempDir::new().map_err(|e| e.to_string())?;
+        let object = work.path.join(if cfg!(windows) { "cranelift.obj" } else { "cranelift.o" });
+        let entry = &loaded.packages[loaded.entry_package];
+        let start = loaded.packages[..loaded.entry_package].iter().map(|p| p.modules.len()).sum::<usize>();
+        let files = start..start + entry.modules.len();
+        let cache = entry.dir.as_deref().and_then(|path| leaf_cache(path, options));
+        let settings = carrot_codegen::cranelift::CraneliftOptions {
+            overflow_checks: options.profile.overflow_checks,
+            debug_assertions: options.profile.debug_assertions,
+        };
+        let names =
+            carrot_codegen::cranelift::emit_test_sidecar(program, sources, files, &object, &settings, cache.as_ref())?;
+        if names.is_empty() {
+            return Err("no supported reachable entry-package scalar functions".into());
+        }
+        Ok(TestSidecar { _work: work, object, names: std::sync::Arc::new(names) })
+    };
+    #[cfg(not(feature = "cranelift"))]
+    let attempt = || -> Result<TestSidecar, String> {
+        let _ = (sources, loaded, options);
+        Err("the compiler was built without the cranelift feature".into())
+    };
+    match attempt() {
+        Ok(sidecar) => {
+            if policy.verbose {
+                eprintln!("codegen backend: Cranelift ({} test leaves; LLVM test harness)", sidecar.names.len());
+            }
+            Ok(Some(sidecar))
+        }
+        Err(reason) if policy.strict => {
+            Err(cli::usage_error("test", &format!("cannot select Cranelift: {reason}; use --backend llvm")))
+        }
+        Err(reason) => {
+            if policy.verbose {
+                eprintln!("codegen backend: LLVM (test sidecar not selected: {reason})");
+            }
+            Ok(None)
+        }
+    }
+}

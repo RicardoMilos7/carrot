@@ -223,6 +223,9 @@ pub struct Options {
     /// The functions the linked archives define, those of the earlier libraries when an archive is built
     /// ([`Emitted::library_functions`]).
     pub library_functions: std::collections::HashSet<String>,
+    /// Checked functions whose native bodies are in the test sidecar passed to the final link.
+    /// The caller must supply the matching declarations and object from the SAME checked program.
+    pub test_sidecar: std::sync::Arc<std::collections::BTreeMap<usize, String>>,
     /// What the names of the module's local symbols start with once it is split: an archive needs one no other object
     /// of a program has.
     pub local_prefix: String,
@@ -248,6 +251,7 @@ impl Default for Options {
             package_flags: Vec::new(),
             library_code: LibraryCode::Inline,
             library_functions: Default::default(),
+            test_sidecar: Default::default(),
             local_prefix: "carrot.cgu".to_string(),
             library: false,
             profile_alloc: false,
@@ -803,6 +807,7 @@ fn new_codegen<'ctx, 'a>(
     )?;
     cg.target_cpu = opts.target_cpu;
     cg.library_functions = opts.library_functions.clone();
+    cg.test_sidecar = opts.test_sidecar.clone();
     cg.import_library = opts.opt_level.optimized();
     cg.undefined_checks = opts.sanitize.undefined;
     cg.static_profile = opts.safety_report.is_some();

@@ -739,3 +739,45 @@ fn relocation_free_aot_leaf_cache_reuses_unedited_function_and_repairs_corruptio
     assert_eq!(run("--backend=cranelift"), Some((0, 4)));
     assert_eq!(run("--backend=cranelift"), Some((2, 4)));
 }
+
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn ordinary_mixed_tests_use_real_leaves_and_preserve_structured_failure() {
+    let source = r#"fn mix(n: i64): i64 { n ^ 73 }
+
+test "mixed scalar and owned runtime" {
+    let word = String.from("owned")
+    assert(word.len() == 5)?
+    assert(mix(9) == 64)?
+}
+"#;
+    let temp = fixture(source);
+    let test = |backend: Option<&str>| {
+        let mut cmd = temp.driver();
+        cmd.args(["test", "--lib", "--offline", "-j1", "-v", "main.ct"]);
+        if let Some(b) = backend {
+            cmd.args(["--backend", b]);
+        }
+        cmd.env("CARROT_NO_VERDICT_CACHE", "1");
+        cmd.output().unwrap()
+    };
+    for backend in [None, Some("cranelift"), Some("llvm")] {
+        let out = test(backend);
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success() && text.contains("1 passed"), "{text}");
+        assert_eq!(text.contains("1 test leaves; LLVM test harness"), backend != Some("llvm"), "{text}");
+    }
+
+    // Same typed failure under both modes, rather than a crash or a false pass through a stub.
+    std::fs::write(temp.0.join("main.ct"), source.replace("== 64", "== 65")).unwrap();
+    for b in ["cranelift", "llvm"] {
+        let out = test(Some(b));
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert_eq!(out.status.code(), Some(1), "{text}");
+        assert!(text.contains("1 failed") && text.contains("mix(9) == 65"), "{text}");
+    }
+    std::fs::write(temp.0.join("main.ct"), "test \"no leaves\" { assert(true)? }\n").unwrap();
+    let out = test(Some("cranelift"));
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("no supported reachable"));
+    assert!(test(None).status.success());
+}

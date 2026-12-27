@@ -347,6 +347,14 @@ native x86-64 and ARM64 macOS or native x86-64 Windows MSVC. JIT remains Linux-o
 These same native AOT hosts can opt into `carrot test --doc --backend cranelift`: it selects only the checked
 nontrapping runtime-parity subset. The normal doc runner still checks output and runs each example in its own child;
 unmarked selection outside Linux x86-64 remains LLVM, and strict selection refuses unsupported examples.
+
+Ordinary native O0 package and integration tests use a mixed test image on the same hosts. The compiler
+lowers supported reachable 32/64-bit integer leaf functions from the entry package into a Cranelift object.
+LLVM declares those exact symbols, calls them directly, and retains ownership of the normal test entry point,
+allocator, runtime, snapshots, panics and hooks. References, effects, external exports, checked arithmetic and
+ambiguously named functions are not moved across this ABI. Automatic selection falls back to LLVM when there
+is no eligible body; `test --backend cranelift` requires a real Cranelift body instead. Use `-v` to see the choice.
+Release, instrumented, cross and other unsupported configurations do not select this mode.
 It supports scalar computation, structured control flow, scalar borrowing, direct calls and literal
 output. Explicit modes also support bounded local scalar arrays with literal indices, including copies
 and assignments between named locals of the same type. This does not add an aggregate calling

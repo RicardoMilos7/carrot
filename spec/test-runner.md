@@ -698,10 +698,19 @@ through immediately rather than waiting for daemon shutdown. Stopping, restartin
 configured target directory or losing the connection never turns an unproven test into a pass.
 The ordinary runner still compiles and executes every test without a verified receipt.
 
-### Native doc-test backend selection
+### Native backend selection
 
 Feature-enabled native Linux x86-64 builds may compile runnable O0 doc examples with Cranelift
 when their checked code meets the same runtime-parity rules as development programs. Ordinary
 test blocks, compile-fail/no-run checking, selection, timeouts, captured output and per-case
 process isolation keep their existing behavior. `carrot test --doc --backend llvm` disables the
 choice, and `--backend cranelift` rejects a runnable example outside the supported subset.
+
+
+On feature-enabled native development builds, `carrot test --lib --backend cranelift` may link
+pure scalar helpers compiled by Cranelift into the ordinary LLVM test executable. The same
+checked function owns one body in the linked image. Test dispatch, memory checks, isolated
+working directories and captured child output do not change. Strict selection on a package with
+test blocks but no qualifying reachable helper is an error; `--backend llvm` always bypasses the sidecar.
+Use `-v` for the backend and number of selected leaves. A compile-only cache or another backend’s
+passing verdict does not satisfy a strict request.

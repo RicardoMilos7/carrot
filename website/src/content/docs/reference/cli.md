@@ -569,11 +569,16 @@ while the daemon stays up. Set `CARROT_NO_VERDICT_CACHE=1` to force execution. S
 
 After a declaration edit, the compiler can reuse small functions that call named functions, read scalar constants or project scalar fields from plain records. Adding a different record or moving a function does not by itself invalidate these bodies. Changing an imported function’s signature, a used field type or a used constant rechecks its consumers. Calls through traits, borrow summaries and other dependencies that cannot be proven unchanged still take the ordinary checking path.
 
-### Choosing a backend for documentation tests
+### Choosing a development backend for tests
 
 `carrot test --doc --backend llvm` forces LLVM. On a compiler built with the Cranelift feature,
 `carrot test --doc --backend cranelift` builds eligible uninstrumented O0 examples on native Linux
 (x86-64/ARM64), macOS (including Apple silicon), and Windows MSVC x64
 and reports unsupported examples rather than silently using LLVM. Without an override, only native Linux x86-64
-tries this backend automatically. Unsupported examples and ordinary test dispatchers keep LLVM. Each runnable example still executes in its own
-child process with the usual output checks and timeout.
+tries this backend automatically. Each runnable example still executes in its own child process with the usual output checks and timeout.
+
+Use `carrot test --lib --backend cranelift -v` to exercise Cranelift on the ordinary test blocks in a package.
+Cranelift builds the reachable pure 32/64-bit integer helpers it supports, and the standard LLVM dispatcher
+calls those functions. Strings, structured test failures, timeouts, snapshots and leak checks keep the normal
+runtime. The verbose report says how many helpers used Cranelift. If none qualify, an explicit request
+reports that instead of silently passing with LLVM. Use `--backend llvm` as a comparison.

@@ -47,6 +47,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             // backtrace can name them. The `carrot.` prefix keeps them apart from C symbols. An exported function
             // takes its plain C symbol and reuses an `extern` declaration of the same symbol (issue #489).
             let name = match self.partition {
+                _ if self.test_sidecar.contains_key(&i) => self.test_sidecar[&i].clone(),
                 _ if f.exported => format!("carrot.c.body.{}", f.name),
                 Some((plan, _)) => plan.symbol(i, f),
                 None => format!("carrot.{}", f.name),
@@ -86,8 +87,9 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             self.define_closure_drops(&reach.closures)?;
         }
         for (i, &value) in self.functions.clone().iter().enumerate() {
-            if self.is_library_leaf(i) || (value == unused && !reach.functions[i]) {
-                // The declaration is enough: the body is in the library archive.
+            if self.test_sidecar.contains_key(&i) || self.is_library_leaf(i) || (value == unused && !reach.functions[i])
+            {
+                // The declaration is enough: the body is in the native sidecar or library archive.
                 continue;
             }
             let f = &program.functions[i];

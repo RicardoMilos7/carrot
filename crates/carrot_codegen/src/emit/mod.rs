@@ -155,6 +155,7 @@ pub(crate) struct Codegen<'ctx, 'a> {
     /// With [`crate::LibraryCode::Link`], the names of the functions the archive defines, and a flag per function
     /// of the program.
     pub(crate) library_functions: HashSet<String>,
+    pub(crate) test_sidecar: std::sync::Arc<std::collections::BTreeMap<usize, String>>,
     library_owned: std::borrow::Cow<'a, [bool]>,
     /// Compile the small functions of other archives for the inliner, and which ones those are.
     pub(crate) import_library: bool,
@@ -387,6 +388,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             library: flags.library,
             library_code: flags.library_code,
             library_functions: HashSet::new(),
+            test_sidecar: Default::default(),
             library_owned: Default::default(),
             import_library: false,
             library_imported: Default::default(),

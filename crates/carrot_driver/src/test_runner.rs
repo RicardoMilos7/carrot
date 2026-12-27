@@ -16,7 +16,7 @@ pub(crate) mod verdicts;
 
 use crate::package::{self, Workspace};
 use crate::workspace;
-use crate::{Args, CompileOptions, EntryMode, Site, TempDir, TestFormat, compile};
+use crate::{Args, CompileOptions, EntryMode, Site, TempDir, TestFormat};
 use carrot_tir::{TestAttrs, TestEntry};
 use doc_tests::{DocAttrs, DocExample};
 use select::FailedRecord;
@@ -368,6 +368,10 @@ pub(crate) fn run(args: &Args) -> ExitCode {
         fuzz_target: None,
         verbose: false,
     };
+    let policy = crate::dev_backend::TestPolicy::select(args, &options);
+    let compile = |target: &Path, output: &Path| {
+        crate::compile_under_policy(target, &binaries.path, Some(output), &options, None, false, false, policy)
+    };
     // `--doc` runs only the doc tests, so no `test` block is compiled.
     let mut compiled = Vec::new();
     if !args.doc_only {
@@ -375,7 +379,7 @@ pub(crate) fn run(args: &Args) -> ExitCode {
             let package = &workspace.packages[index];
             let target = package_target(&workspace, args, index);
             let exe = binaries.path.join(&package.name).with_extension(crate::platform::exe_extension());
-            match compile(&target, &binaries.path, Some(&exe), &options) {
+            match compile(&target, &exe) {
                 Ok(built) => {
                     let replays = if args.fuzz_replay {
                         let root = crate::fuzz_runner::fuzz_root(&target, package.dir.as_deref());
@@ -422,7 +426,7 @@ pub(crate) fn run(args: &Args) -> ExitCode {
                         .path
                         .join(format!("{}_test_{}", package.name, int_test.name))
                         .with_extension(crate::platform::exe_extension());
-                    match compile(&staged, &binaries.path, Some(&int_exe), &options) {
+                    match compile(&staged, &int_exe) {
                         Ok(built) => compiled.push(CompiledPackage {
                             name: format!("{}::tests::{}", package.name, int_test.name),
                             exe: int_exe,
