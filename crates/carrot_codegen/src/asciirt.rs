@@ -202,23 +202,23 @@ mod tests {
             text.push_str("define i32 @test.mask(i32 %next) {\n %old = atomicrmw xchg ptr @carrot.cpu.mask.v2, i32 %next seq_cst, align 4\n ret i32 %old\n}\n");
             let raw = MemoryBuffer::create_from_memory_range_copy(text.as_bytes(), "byte-scan-cache");
             let module = cx.create_module_from_ir(raw).unwrap();
-            let engine = module.create_jit_execution_engine(OptimizationLevel::Default).unwrap();
+            let image = crate::native_test_image::NativeTestImage::new(module, &[kind.entry(), "test.mask"]);
             type Scan = unsafe extern "C" fn(*const u8, usize, u32) -> usize;
             type Mask = unsafe extern "C" fn(u32) -> u32;
             // SAFETY: both signatures match the native module above; the byte view is valid for its own length.
             unsafe {
-                let scan = engine.get_function::<Scan>(kind.entry()).unwrap();
-                let state = engine.get_function::<Mask>("test.mask").unwrap();
+                let scan: Scan = image.function(kind.entry());
+                let state: Mask = image.function("test.mask");
                 let text = [b'a'; 128];
-                assert_eq!(scan.call(text.as_ptr(), 31, 3), 31);
-                assert_eq!(scan.call(text.as_ptr(), 128, 0), 128);
-                assert_eq!(state.call(1), 0);
-                assert_eq!(scan.call(text.as_ptr(), 128, 3), 128);
-                assert_eq!(state.call(0), 1); // a reentrant caller didn't overwrite the elected probe's state
-                assert_eq!(scan.call(text.as_ptr(), 128, 3), 128);
-                assert!(state.call(32) & 32 != 0);
-                assert_eq!(scan.call(text.as_ptr(), 128, 3), 128);
-                assert_eq!(state.call(0), 32); // no per-call reprobe when the certified answer was scalar
+                assert_eq!(scan(text.as_ptr(), 31, 3), 31);
+                assert_eq!(scan(text.as_ptr(), 128, 0), 128);
+                assert_eq!(state(1), 0);
+                assert_eq!(scan(text.as_ptr(), 128, 3), 128);
+                assert_eq!(state(0), 1); // a reentrant caller didn't overwrite the elected probe's state
+                assert_eq!(scan(text.as_ptr(), 128, 3), 128);
+                assert!(state(32) & 32 != 0);
+                assert_eq!(scan(text.as_ptr(), 128, 3), 128);
+                assert_eq!(state(0), 32); // no per-call reprobe when the certified answer was scalar
             }
         }
     }
@@ -231,10 +231,10 @@ mod tests {
             let text = ir(Target::host(), CpuBaseline::GENERIC, kind);
             let bytes = MemoryBuffer::create_from_memory_range_copy(text.as_bytes(), "ascii");
             let module = cx.create_module_from_ir(bytes).unwrap();
-            let engine = module.create_jit_execution_engine(OptimizationLevel::Default).unwrap();
+            let image = crate::native_test_image::NativeTestImage::new(module, &[kind.entry()]);
             type Scan = unsafe extern "C" fn(*const u8, usize, u32) -> usize;
-            // SAFETY: this is the native-target module's exact ABI. The engine is alive for all calls below.
-            let scan = unsafe { engine.get_function::<Scan>(kind.entry()) }.unwrap();
+            // SAFETY: this is the native-target module's exact ABI. The image is alive for all calls below.
+            let scan: Scan = unsafe { image.function(kind.entry()) };
             let mut bytes =
                 if kind == Kernel::Ascii { [0x7f; 160] } else { std::array::from_fn(|i| [32, 127, 128, 255][i % 4]) };
             for start in 0..32 {
@@ -253,7 +253,7 @@ mod tests {
                         for mask in [0, 1, 2, 3, u32::MAX] {
                             let slice = &bytes[start..start + len];
                             // SAFETY: the pointer and length describe a live readable slice, including length zero.
-                            let found = unsafe { scan.call(slice.as_ptr(), slice.len(), mask) };
+                            let found = unsafe { scan(slice.as_ptr(), slice.len(), mask) };
                             assert_eq!(found, high, "start={start} len={len} mask={mask}");
                         }
                         if high < len {

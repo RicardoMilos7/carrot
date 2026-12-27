@@ -79,9 +79,13 @@ fn generic_cpu_does_not_assume_all_x86_cores_report_the_same_flags() {
 fn racing_first_call_publishes_one_mask_and_does_not_spin() {
     LlvmTarget::initialize_native(&InitializationConfig::default()).unwrap();
     let cx = Context::create();
-    let cache = include_str!("cache.ll.in").replace("@MASK_COMDAT@", "").replace("@FN_COMDAT@", "");
+    let win = Target::host().os == Os::Windows;
+    let cache = include_str!("cache.ll.in")
+        .replace("@MASK_COMDAT@", if win { ", comdat" } else { "" })
+        .replace("@FN_COMDAT@", if win { "comdat" } else { "" });
+    let comdats = if win { "$carrot.cpu.mask.v2 = comdat any\n$carrot.cpu.available.v2 = comdat any\n" } else { "" };
     let text = format!(
-        "{cache}
+        "{comdats}{cache}
 @calls = internal global i32 0, align 4
 define internal i32 @carrot.cpu.probe() {{
   %n = atomicrmw add ptr @calls, i32 1 monotonic
@@ -101,17 +105,13 @@ define i32 @probe_calls() {{
     );
     let bytes = MemoryBuffer::create_from_memory_range_copy(text.as_bytes(), "once-cache");
     let module = cx.create_module_from_ir(bytes).unwrap();
-    module.verify().unwrap();
-    let engine = module.create_jit_execution_engine(OptimizationLevel::Default).unwrap();
+    let image = crate::native_test_image::NativeTestImage::new(module, &["read_mask", "probe_calls"]);
     type Get = unsafe extern "C" fn() -> u32;
-    // Look up a strong C-ABI wrapper, not the weak_odr hidden cache entry. MCJIT's
-    // COFF symbol table need not publish the latter by name. Both the wrapper and
-    // the reentrant probe call the actual cache template with unmodified linkage.
-    // SAFETY: both functions take no arguments and return an i32. The engine is
+    // SAFETY: both functions take no arguments and return an i32. The image is
     // kept alive through every join; workers share only generated atomic memory.
     unsafe {
-        let get: Get = engine.get_function::<Get>("read_mask").unwrap().as_raw();
-        let calls = engine.get_function::<Get>("probe_calls").unwrap();
+        let get: Get = image.function("read_mask");
+        let calls: Get = image.function("probe_calls");
         let gate = std::sync::Barrier::new(8);
         std::thread::scope(|s| {
             for _ in 0..8 {
@@ -125,7 +125,7 @@ define i32 @probe_calls() {{
             }
         });
         assert_eq!(get(), 33);
-        assert_eq!(calls.call(), 1);
+        assert_eq!(calls(), 1);
     }
 }
 

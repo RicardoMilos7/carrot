@@ -104,10 +104,10 @@ fn native_kernels_match_the_portable_hashes_at_every_length_and_offset() {
     for kernel in KERNELS {
         let text = ir(Target::host(), cpu, kernel);
         let bytes = MemoryBuffer::create_from_memory_range_copy(text.as_bytes(), "hash");
-        let engine =
-            cx.create_module_from_ir(bytes).unwrap().create_jit_execution_engine(OptimizationLevel::Default).unwrap();
-        // SAFETY: this is the ABI of the native target's entry point, and the engine outlives every call.
-        let entry = unsafe { engine.get_function::<Entry>(&kernel.entry()) }.unwrap();
+        let module = cx.create_module_from_ir(bytes).unwrap();
+        let image = crate::native_test_image::NativeTestImage::new(module, &[&kernel.entry()]);
+        // SAFETY: this is the ABI of the native target's entry point, and the image outlives every call.
+        let entry: Entry = unsafe { image.function(&kernel.entry()) };
         let (least, block) = kernel.sizes();
         let mut ran = false;
         for start in 0..17 {
@@ -117,7 +117,7 @@ fn native_kernels_match_the_portable_hashes_at_every_length_and_offset() {
                 for allow in [u32::MAX, kernel.bit(), 0, !kernel.bit()] {
                     let mut state = before;
                     // SAFETY: the state has the eight words the largest kernel writes, and the input is `len` bytes.
-                    let took = unsafe { entry.call(state.as_mut_ptr(), input.as_ptr(), len, allow) };
+                    let took = unsafe { entry(state.as_mut_ptr(), input.as_ptr(), len, allow) };
                     if took > 0 {
                         ran = true;
                         assert_eq!(took, len / block as usize * block as usize);

@@ -43,6 +43,8 @@ mod clif_leaf;
 mod cpu;
 mod cpurt;
 mod hashrt;
+#[cfg(test)]
+mod native_test_image;
 mod unit_ir;
 pub use cpu::CpuBaseline;
 mod emit;
