@@ -11,7 +11,7 @@ dependencies = ["uuid"]
 name = "crypto"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:ec829e766ccb41492ff15a1ebe918380807e08653a036e8b17f33aadb2977282"
+checksum = "sha256:1559ce2d62b455ab58b4127795c43e72f93d982898f3935dac9d7d90467b906b"
 dependencies = ["simd"]
 
 [[package]]

@@ -18,7 +18,7 @@ dependencies = ["json", "turnip"]
 name = "compress"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:dd0dccc96f0fed84c21966b90617d429502f843632a15a877c791be0fb62f966"
+checksum = "sha256:393ae8f8073e6513d9c9239e7f86f6c58b4be9cdc1e71413a7a8008e56c18cb6"
 dependencies = []
 
 [[package]]
@@ -39,7 +39,7 @@ dependencies = ["datetime"]
 name = "crypto"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:ec829e766ccb41492ff15a1ebe918380807e08653a036e8b17f33aadb2977282"
+checksum = "sha256:1559ce2d62b455ab58b4127795c43e72f93d982898f3935dac9d7d90467b906b"
 dependencies = ["simd"]
 
 [[package]]
