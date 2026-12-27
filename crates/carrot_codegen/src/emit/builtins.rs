@@ -2478,7 +2478,7 @@ fn c_math_name(ft: FloatTy, base: &str) -> String {
 }
 
 // Keep this table synchronized with the browser loader's carrot_host.math ABI.
-fn browser_math_op(op: FloatOp, ty: FloatTy) -> Option<u64> {
+pub(super) fn browser_math_op(op: FloatOp, ty: FloatTy) -> Option<u64> {
     Some(match op {
         FloatOp::Cbrt => 0,
         FloatOp::Powi => 1,

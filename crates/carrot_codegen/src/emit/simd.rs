@@ -2,7 +2,7 @@
 
 use super::{Codegen, GenResult, Mode, llvm_err};
 use carrot_diag::Span;
-use carrot_tir::{Expr, SimdOp, Ty};
+use carrot_tir::{Expr, FloatOp, SimdOp, Ty};
 use inkwell::llvm_sys::{LLVMIntPredicate, LLVMRealPredicate, core::*};
 use inkwell::types::AsTypeRef;
 use inkwell::values::{AsValueRef, BasicValueEnum, VectorValue};
@@ -90,6 +90,28 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         }
         let result: BasicValueEnum<'ctx> = match op {
             Validate => a.into(),
+            // Browser Wasm has neither a strict fused multiply-add nor ties-away round,
+            // even with simd128. LLVM would emit unresolved fma[f]/round[f] libc
+            // calls. Reuse scalar browser math per lane: never split a fused result
+            // into two rounded operations or silently choose relaxed SIMD.
+            MulAdd | Round if self.triple == "wasm32-unknown-unknown" => {
+                let Ty::Float(ft) = **elem else { return Err("invalid browser SIMD float operand".into()) };
+                let operation = if op == MulAdd { FloatOp::MulAdd } else { FloatOp::Round };
+                let dispatch = super::builtins::browser_math_op(operation, ft).ok_or("missing browser math ABI")?;
+                let mut out = a.get_type().get_undef();
+                for i in 0..*n {
+                    let lane = self.cx.i32_type().const_int(i, false);
+                    let inputs = vectors
+                        .iter()
+                        .map(|&vector| {
+                            self.builder.build_extract_element(vector, lane, "simd.math.in").map_err(llvm_err)
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let exact = self.browser_math(dispatch, ft, &inputs)?;
+                    out = self.builder.build_insert_element(out, exact, lane, "simd.math.out").map_err(llvm_err)?;
+                }
+                out.into()
+            }
             Sqrt | MulAdd | Floor | Ceil | Round | Trunc => {
                 let name = match op {
                     Sqrt => "sqrt",
