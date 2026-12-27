@@ -23,14 +23,37 @@ def sample(program):
     return {kernel: rows[1:] for kernel, rows in values.items()}
 
 
-def compare(baseline, candidate, repetitions):
+def paired_summary(baseline_ns, candidate_ns):
+    med = statistics.median
+    return {
+        "baseline_median_ns": med(baseline_ns),
+        "candidate_median_ns": med(candidate_ns),
+        "median_paired_change_pct": med(100 * (y / x - 1) for x, y in zip(baseline_ns, candidate_ns)),
+        "faster_pairs": sum(y < x for x, y in zip(baseline_ns, candidate_ns)),
+        "pairs": len(baseline_ns),
+    }
+
+
+def compare(baseline, candidate, repetitions, *, child_cpu_clock=None):
     runs = []
+    cpu_runs = []
     for pair in range(repetitions):
         # Key by role, not path: even an A/A test must run two independent processes.
         paths = [("baseline", baseline), ("candidate", candidate)]
         if pair % 2:
             paths.reverse()
-        data = {role: sample(exe) for role, exe in paths}
+        data, cpu = {}, {}
+        for role, exe in paths:
+            if child_cpu_clock:
+                before = child_cpu_clock()
+            data[role] = sample(exe)
+            if child_cpu_clock:
+                elapsed = child_cpu_clock() - before
+                if elapsed <= 0:
+                    raise ValueError(f"insufficient child CPU timer resolution for {exe}")
+                cpu[role] = elapsed
+        if cpu:
+            cpu_runs.append(cpu)
         base, cand = data["baseline"], data["candidate"]
         if base.keys() != cand.keys() or (runs and base.keys() != runs[0].keys()):
             raise ValueError("different workloads between runs")
@@ -53,14 +76,14 @@ def compare(baseline, candidate, repetitions):
         med = statistics.median
         baseline_ns = [med(r[kernel]["baseline_ns"]) for r in runs]
         candidate_ns = [med(r[kernel]["candidate_ns"]) for r in runs]
-        summary[kernel] = {
-            "baseline_median_ns": med(baseline_ns),
-            "candidate_median_ns": med(candidate_ns),
-            "median_paired_change_pct": med(100 * (y / x - 1) for x, y in zip(baseline_ns, candidate_ns)),
-            "faster_pairs": sum(y < x for x, y in zip(baseline_ns, candidate_ns)),
-            "pairs": repetitions,
+        summary[kernel] = paired_summary(baseline_ns, candidate_ns)
+    result = {"runs": runs, "summary": summary}
+    if cpu_runs:
+        result["whole_process_cpu"] = {
+            "runs_ns": cpu_runs,
+            "summary": paired_summary([r["baseline"] for r in cpu_runs], [r["candidate"] for r in cpu_runs]),
         }
-    return {"runs": runs, "summary": summary}
+    return result
 
 
 if __name__ == "__main__":
@@ -68,7 +91,19 @@ if __name__ == "__main__":
     parser.add_argument("baseline")
     parser.add_argument("candidate")
     parser.add_argument("--pairs", type=int, default=12)
+    parser.add_argument("--process-cpu", action="store_true", help="also record whole-child user+system CPU (Unix; includes setup, warmup and oracle)")
     args = parser.parse_args()
     if args.pairs < 1:
         parser.error("--pairs must be positive")
-    print(json.dumps(compare(args.baseline, args.candidate, args.pairs), indent=2))
+    cpu_clock = None
+    if args.process_cpu:
+        try:
+            import resource
+        except ImportError:
+            parser.error("--process-cpu requires Unix getrusage; omit it for portable elapsed measurements")
+
+        def cpu_clock():
+            usage = resource.getrusage(resource.RUSAGE_CHILDREN)
+            return round((usage.ru_utime + usage.ru_stime) * 1_000_000_000)
+
+    print(json.dumps(compare(args.baseline, args.candidate, args.pairs, child_cpu_clock=cpu_clock), indent=2))

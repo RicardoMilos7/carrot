@@ -18,6 +18,16 @@ class ComparisonTests(unittest.TestCase):
         self.assertEqual(runs["summary"]["work"]["faster_pairs"], 2)
 
     @patch("compare.subprocess.check_output")
+    def test_accounts_whole_child_cpu_separately_from_kernel_elapsed(self, output):
+        output.side_effect = [report(100), report(70), report(80), report(90)]
+        ticks = iter([0, 1000, 1000, 1800, 1800, 2500, 2500, 3500])
+        result = compare.compare("base", "new", 2, child_cpu_clock=lambda: next(ticks))
+        self.assertEqual(result["whole_process_cpu"]["runs_ns"], [
+            {"baseline": 1000, "candidate": 800}, {"candidate": 700, "baseline": 1000}])
+        self.assertEqual(result["whole_process_cpu"]["summary"]["candidate_median_ns"], 750)
+        self.assertEqual(result["summary"]["work"]["candidate_median_ns"], 75)
+
+    @patch("compare.subprocess.check_output")
     def test_rejects_determinism_changes_across_pairs(self, output):
         output.side_effect = [report(10), report(11), report(9, 100), report(8, 100)]
         with self.assertRaisesRegex(ValueError, "result or trial count mismatch"):
