@@ -1,8 +1,9 @@
 //@ run
 //> ok
 
-// Two different environments share a structural signature. Passing the
-// comparator through a function and branching at run time must retain identity.
+// Distinct code and environments share one signature. The first two candidates
+// fit the promotion budget, but a real third comparator must pass through the
+// guarded indirect fallback and still see its own captured state.
 use std.atomic.AtomicUsize
 use std.sync.Shared
 
@@ -17,7 +18,7 @@ fn ranked(xs: &mut List<Record>, f: FnMut(&Record, &Record): Ordering) {
     xs.sort_unstable_by(f)
 }
 
-fn run(up: bool) {
+fn run(mode: i32) {
     let mask: u64 = black_box(37 as u64)
     let mut xs = List<Record>.new()
     for i in 0..1024 {
@@ -26,15 +27,54 @@ fn run(up: bool) {
     }
     let calls = Shared.new(AtomicUsize.new(0))
     let counter = calls.clone()
-    if up {
+    if mode == 0 {
         ranked(&mut xs, |a, b| {
             let _ = counter.get().fetch_add(1)
             (a.rank ^ mask).cmp(&(b.rank ^ mask))
         })
-    } else {
+    } else if mode == 1 {
         ranked(&mut xs, |a, b| {
             let _ = counter.get().fetch_add(1)
             (b.rank ^ mask).cmp(&(a.rank ^ mask))
+        })
+    } else {
+        ranked(&mut xs, |a, b| {
+            let _ = counter.get().fetch_add(1)
+            // A four-part lexicographic key, expressed deliberately in the body
+            // rather than delegated to a tiny leaf. Every tie stage is reachable.
+            let a0 = a.rank / 8
+            let b0 = b.rank / 8
+            if a0 < b0 {
+                return Ordering.Less
+            }
+            if a0 > b0 {
+                return Ordering.Greater
+            }
+            let a1 = a.rank % 8
+            let b1 = b.rank % 8
+            if a1 > b1 {
+                return Ordering.Less
+            }
+            if a1 < b1 {
+                return Ordering.Greater
+            }
+            let a2 = a.seq / 64
+            let b2 = b.seq / 64
+            if a2 < b2 {
+                return Ordering.Less
+            }
+            if a2 > b2 {
+                return Ordering.Greater
+            }
+            let a3 = a.seq % 64
+            let b3 = b.seq % 64
+            if a3 > b3 {
+                return Ordering.Less
+            }
+            if a3 < b3 {
+                return Ordering.Greater
+            }
+            Ordering.Equal
         })
     }
     assert(calls.get().load() > xs.len())
@@ -47,13 +87,21 @@ fn run(up: bool) {
         if i > 0 {
             let prev = xs[i - 1].rank ^ mask
             let here = x.rank ^ mask
-            assert(if up { prev <= here } else { prev >= here })
+            if mode == 2 {
+                let p = &xs[i - 1]
+                let pk = (p.rank / 8 * 8 + (7 - p.rank % 8)) * 1024 + p.seq / 64 * 64 + (63 - p.seq % 64)
+                let xk = (x.rank / 8 * 8 + (7 - x.rank % 8)) * 1024 + x.seq / 64 * 64 + (63 - x.seq % 64)
+                assert(pk < xk)
+            } else {
+                assert(if mode == 0 { prev <= here } else { prev >= here })
+            }
         }
     }
 }
 
 fn main() {
-    run(black_box(true))
-    run(black_box(false))
+    run(black_box(0))
+    run(black_box(1))
+    run(black_box(2))
     println("ok")
 }
