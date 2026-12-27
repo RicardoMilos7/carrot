@@ -63,20 +63,31 @@ temporarily invalid. See the
 ### Experimental development backend
 
 On native Linux, a compiler built with `cargo build -p carrot_driver --features cranelift` can opt in
-to Cranelift for standalone scalar programs:
+to Cranelift for eligible dev programs, package examples and tests:
 
 ```console
 $ carrot build --backend cranelift -o hello hello.ct
 $ carrot run --backend cranelift hello.ct
 $ carrot run --jit hello.ct
+$ carrot run --jit -p app --example basic
+$ carrot test --jit -p app
 ```
 
 On a feature-enabled compiler, `CARROT_CRANELIFT_LEAF_CACHE=1 carrot build --backend cranelift` enables a bounded cache of unchanged, relocation-free native functions. It lives in the project's build directory and is never used by JIT or LLVM. Add `CARROT_TRACE_CRANELIFT_CACHE=1` to see how many functions were reused after an edit.
 
 The JIT runs in a child process and skips system linking. This is a limited dev-mode experiment,
 not selected automatically. A feature-enabled driver on x86-64 Linux can select Cranelift AOT by default
-for simple standalone dev programs. It uses LLVM when the program needs unsupported runtime behaviour.
-`--backend llvm` pins LLVM, and release builds and tests still use LLVM.
+for supported programs and ordinary tests with eligible scalar helpers. Unmarked development tests
+retain the native runtime and allocator; `test --backend llvm` forces the canonical backend. Release
+and instrumented builds keep LLVM.
+
+On supported native Linux hosts, `test --jit` runs each case without a system linker or temporary
+native executable. The Cranelift dispatcher selects the test; canonical runtime code executes in the
+same isolated process. Working directories, failures, snapshots and captured output still belong
+to the normal runner. Use `-v` for backend selection. Run applications using
+`carrot run --jit . -- arg1 arg2`; a supported mixed program can use the normal environment, cwd
+and process arguments. JIT is not supported on Windows or macOS; eligible native O0 tests on
+Apple Silicon or Windows x64 can explicitly use `test --backend cranelift` instead.
 
 A baseline is a deployment requirement, not a feature probe on the developer's computer. For example, the
 standard library's UTF-8 validator skips a long initial ASCII run, and the JSON reader scans long string literals
