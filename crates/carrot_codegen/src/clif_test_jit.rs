@@ -188,8 +188,13 @@ pub unsafe fn run(
             return Err("no native entry for test JIT".into());
         }
         let argc: i32 = argv.len().try_into().map_err(|_| "too many test arguments")?;
-        let pointers: Vec<_> = argv.iter().map(|s| s.as_ptr()).chain(std::iter::once(ptr::null())).collect();
         ready()?;
+        // Like argv from a real process entry, both the vector and its strings must remain
+        // live for OS threads or exit hooks until process teardown, not merely until main returns.
+        let argv = Box::leak(argv.to_vec().into_boxed_slice());
+        let pointers = Box::leak(
+            argv.iter().map(|s| s.as_ptr()).chain(std::iter::once(ptr::null())).collect::<Vec<_>>().into_boxed_slice(),
+        );
         // A test may register atexit handlers or leave worker threads running. The OS reclaims
         // all mappings at process exit; dropping the engine now would invalidate live code.
         std::mem::forget(engine);

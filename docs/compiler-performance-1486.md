@@ -277,3 +277,19 @@ cargo test --locked -p carrot_driver --features cranelift --test dev_backend
 ```
 
 The benchmark changes one helper on every iteration, runs all helpers in one genuine test, verifies its computed result and output, disables verdict replay, warms each backend and rotates the order. Results are workload- and host-specific. There is no persistent cache of JIT machine code or mutable executable pages across projects, daemons or watch invocations. Such a cache needs a separate lifetime and invalidation design; it is not required for this per-process JIT.
+
+A pinned-CPU, five-pair run of that harness, with the unoptimized 0.13.1 driver, LLVM
+23.1.8 and native Linux x86-64, gave these whole edit/test medians (milliseconds):
+
+| Reachable changed-package helpers | LLVM | Mixed Cranelift AOT | Process-isolated JIT |
+|---:|---:|---:|---:|
+| 4 | 1,328 | 1,148 | 1,895 |
+| 128 | 2,479 | 2,374 | 3,357 |
+
+[All 30 timed samples](../benches/compiler/development-tests/linux-x64-debug.json) include frontend,
+code generation, invocation and the actual test. The changed helper and expected test result are
+recompiled every round. AOT won three of five pairs at each size; process-isolated JIT won two.
+These noisy medians do **not** establish a general test speedup. Avoiding an external linker is
+useful on its own, but paying for an in-process canonical runtime for each isolated test was
+more expensive here. This is why JIT remains explicit rather than becoming a slower default.
+The package edit/run and leaf-cache measurements above exercise separate workloads.

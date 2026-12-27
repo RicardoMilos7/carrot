@@ -714,3 +714,12 @@ working directories and captured child output do not change. Strict selection on
 test blocks but no qualifying reachable helper is an error; `--backend llvm` always bypasses the sidecar.
 Use `-v` for the backend and number of selected leaves. A compile-only cache or another backend’s
 passing verdict does not satisfy a strict request.
+
+
+`carrot test --jit` uses native per-case execution rather than interpreting source. On supported
+Linux hosts the runner builds a checked recipe, then a fresh child JIT-compiles the ordinary
+test table and its supported helpers, along with the canonical runtime for the rest. The parent
+still owns timeout, stdout/stderr, test-directory and snapshot handling. A startup/materialization
+failure is a runner error, not a result eligible for `should_panic`, `should_fail` or verdict
+replay. Unlike strict mixed AOT, the JIT also supports a table with no eligible helper bodies.
+See [BT14](build-tool.md#bt14-experimental-cranelift-development-backend).
