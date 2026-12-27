@@ -6,6 +6,7 @@
 
 use std.io.stdout
 use std.rw.Write
+use std.sync.Mutex
 use std.target.{Os, os}
 
 priv use terminal_unix as unix
@@ -29,9 +30,12 @@ error enum TerminalError {
 /// An owned raw-mode console session. Drop it to restore the console.
 struct Session {
     priv active: bool,
+    // Stable storage for the panic hook; only accessed under the runtime cleanup lock.
+    priv image_slot: Heap<Mutex<String>>,
 }
 
 // A session can move to another task. Keep a value snapshot, never a pointer to its stack.
+priv static mut SAVED_IMAGES: usize = 0
 priv static mut SAVED: Option<(ConsoleMode, bool)> = Option.None
 
 c {
@@ -68,12 +72,18 @@ Session {
     priv fn enter(alternate: bool): Result<Session, TerminalError> {
         let mut output = stdout()
         let _ = output.flush()
-        // Serialize mode changes and screen setup with cleanup in other tasks.
+        // Allocate before taking the panic lock. Heap's element address does not change when Session moves.
+        let image_slot = Heap.new(Mutex.new(String.new()))
         unsafe { carrot_cleanup_acquire() }
         let result = acquire(alternate)
-        unsafe { carrot_cleanup_release() }
+        unsafe {
+            if result.is_ok() {
+                SAVED_IMAGES = (&*image_slot) as CPtr<Mutex<String>> as usize
+            }
+            carrot_cleanup_release()
+        }
         result?
-        Result.Ok(Session { active: true })
+        Result.Ok(Session { active: true, image_slot })
     }
 
     /// Writes and flushes text or ANSI control sequences.
@@ -82,6 +92,19 @@ Session {
             windows.write_output(data)
         } else {
             unix.write_output(data)
+        }
+    }
+
+    // Keep the emitted cleanup bytes for this one active session. Restoration must work even when a write fails or
+    // the application panics between frames, and must never erase images belonging to some other terminal client.
+    fn record_image_cleanup(&self, bytes: String) {
+        let mut next = bytes
+        unsafe {
+            carrot_cleanup_acquire()
+            if SAVED_IMAGES != 0 {
+                (*self.image_slot).lock(|slot: &mut String| { std.mem.swap(&mut *slot, &mut next) })
+            }
+            carrot_cleanup_release()
         }
     }
 
@@ -149,6 +172,16 @@ priv fn restore() {
     let saved = unsafe { SAVED }
     unsafe { SAVED = Option.None }
     if let Option.Some((mode, alternate)) = saved {
+        let images = unsafe { SAVED_IMAGES }
+        unsafe { SAVED_IMAGES = 0 }
+        if images != 0 {
+            let ptr = unsafe { images as CPtr<Mutex<String>> }
+            unsafe { (*ptr).lock(|slot| {
+                    if !slot.is_empty() {
+                        let _ = write_control(slot.as_str())
+                    }
+                }) }
+        }
         let _ = write_control(DISABLE)
         let _ = write_control(if alternate { LEAVE } else { RESTORE_CURSOR })
         match mode {

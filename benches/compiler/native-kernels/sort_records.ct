@@ -1,0 +1,46 @@
+// Independently authored 100,000 x 40-byte record workload. Only the in-place
+// sort is timed; the oracle checks order, all IDs, and untouched payloads.
+use std.time.Instant
+struct Entry : Copy, Clone {
+    size: u64,
+    tie: u64,
+    id: u64,
+    x: u64,
+    y: u64,
+}
+fn cmp(a: &Entry, b: &Entry, bias: u64): Ordering {
+    let ord = b.size.cmp(&a.size)
+    if ord != Ordering.Equal {
+        return ord
+    }
+    let x = a.tie ^ bias
+    x.cmp(&(b.tie ^ bias))
+}
+fn main() {
+    let bias: u64 = black_box(23 as u64)
+    for pass in 0..7 {
+        let mut xs = List<Entry>.with_capacity(100000)
+        let mut state: u64 = 7
+        for i in 0..100000 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1)
+            let id = i as u64
+            xs.push(Entry { size: (state >> 25) % 1000000, tie: id, id: id, x: !id, y: id ^ bias })
+        }
+        let start = Instant.now()
+        xs.sort_unstable_by(|a, b| cmp(a, b, bias))
+        let elapsed = start.elapsed().as_nanos()
+        let mut seen = List<bool>.new()
+        seen.resize(100000, false)
+        let mut digest: u64 = 0
+        for i in 0..xs.len() {
+            let id = xs[i].id
+            assert(id < 100000 && !seen[id as usize] && xs[i].x == !id && xs[i].y == (id ^ bias))
+            seen[id as usize] = true
+            digest = digest.wrapping_mul(65599).wrapping_add(id)
+            if i > 0 {
+                assert(cmp(&xs[i - 1], &xs[i], bias) != Ordering.Greater)
+            }
+        }
+        println("sort {pass} {elapsed} {digest}")
+    }
+}

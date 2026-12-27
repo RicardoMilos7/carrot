@@ -335,6 +335,19 @@ jobs:
           [ "$(installed/bin/carrot run installed-smoke.ct)" = "installed release" ]
           [ "$(installed/bin/carrot run --offline --backend=cranelift installed-smoke.ct)" = "installed release" ]
           [ "$(installed/bin/carrot run --offline --jit installed-smoke.ct)" = "installed release" ]
+          # A static-LLVM bundle must resolve the ordinary JIT runtime, not just a scalar
+          # standalone main. A missing compiler driver makes an accidental AOT link observable.
+          cat > installed-test.ct <<'EOF'
+          fn mask(n: i64): i64 { n ^ 73 }
+          test "installed mixed ABI" {
+              assert(mask(9) == 64)?
+              assert(env.args().len() == 2)?
+              println("installed test output")
+          }
+          EOF
+          CARROT_CC="$PWD/missing-linker" installed/bin/carrot test --offline --jit --lib -j1 -v installed-test.ct > installed-test.log 2>&1
+          grep -F 'installed test output' installed-test.log
+          grep -F '1 passed, 0 failed' installed-test.log
           # The installed carrot is the toolchain manager's proxy: the release is its default toolchain.
           installed/bin/carrot toolchain list
           installed/bin/carrot toolchain show

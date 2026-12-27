@@ -1,8 +1,13 @@
 priv use std.target.{Os, os}
-priv use std.time.{Duration, sleep}
+priv use std.time.{Duration, Instant, sleep}
 
 priv use worker_requests.{WorkerOutcome, WorkerSubmitError}
 priv use worker_transport.{LocalWorker, LocalWorkerConfig}
+
+// This is an external process, not a deterministic simulated clock. CI can
+// schedule the interpreter much later than the parent; keep the test bounded
+// by the same real deadline used to decide whether work expired.
+priv const WORKER_TEST_TIMEOUT_MS: u64 = 10_000
 
 priv fn python_program(): str {
     if os == Os.Windows {
@@ -13,7 +18,7 @@ priv fn python_program(): str {
 }
 
 test "local thumbnail worker completes work, fails in-flight jobs on injected exit, and reconnects without duplicating completed work" {
-    let script = r#"import sys
+    let script = r#"import sys, time
 for line in sys.stdin:
     parts = line.rstrip('\r\n').split(':', 2)
     if len(parts) != 3:
@@ -23,6 +28,8 @@ for line in sys.stdin:
         sys.exit(2)
     if body.startswith('HOLD'):
         continue
+    if body == 'photo-a.png':
+        time.sleep(1.25)
     print(f'{g}:{r}:thumb:{body}', flush=True)
 "#
     let args = ["-u".to_string(), "-c".to_string(), script.to_string()].to_list()
@@ -34,11 +41,15 @@ for line in sys.stdin:
     }
     assert(worker.is_connected())?
 
-    // Job 1 completes cleanly.
-    let t1 = worker.submit("photo-a.png", 0, 5000).unwrap()
-    let mut now: u64 = 10
+    // Job 1 completes cleanly even when a worker replies after the old one-second
+    // polling budget. Use a monotonic clock for all three phases.
+    let clock = Instant.now()
+    let mut now = clock.elapsed().as_millis()
+    let first_deadline = now + WORKER_TEST_TIMEOUT_MS
+    let t1 = worker.submit("photo-a.png", now, first_deadline).unwrap()
     let mut got_t1 = false
-    for _ in 0..100 {
+    loop {
+        now = clock.elapsed().as_millis()
         worker.poll(now)
         if let Option.Some(outcome) = worker.take_outcome(t1) {
             assert(
@@ -50,25 +61,32 @@ for line in sys.stdin:
             got_t1 = true
             break
         }
+        if now >= first_deadline {
+            break
+        }
         sleep(Duration.from_millis(10))
-        now += 10
     }
     assert(got_t1)?
     // Completed work is never duplicated on a second drain.
     assert(worker.take_outcome(t1).is_none())?
 
     // Submit an in-flight job, then inject an unexpected worker exit.
-    let t2 = worker.submit("HOLD-photo-b.png", now, now + 5000).unwrap()
-    let _crash = worker.submit("CRASH", now, now + 5000).unwrap()
+    now = clock.elapsed().as_millis()
+    let crash_deadline = now + WORKER_TEST_TIMEOUT_MS
+    let t2 = worker.submit("HOLD-photo-b.png", now, crash_deadline).unwrap()
+    let _crash = worker.submit("CRASH", now, crash_deadline).unwrap()
     let mut disconnected = false
-    for _ in 0..100 {
+    loop {
+        now = clock.elapsed().as_millis()
         worker.poll(now)
         if !worker.is_connected() {
             disconnected = true
             break
         }
+        if now >= crash_deadline {
+            break
+        }
         sleep(Duration.from_millis(10))
-        now += 10
     }
     assert(disconnected)?
     assert(
@@ -83,9 +101,12 @@ for line in sys.stdin:
     // Explicit app-owned reconnect starts a fresh generation and completes new work.
     let _gen2 = worker.start()?
     assert(worker.is_connected())?
-    let t3 = worker.submit("photo-c.png", now, now + 5000).unwrap()
+    now = clock.elapsed().as_millis()
+    let reconnect_deadline = now + WORKER_TEST_TIMEOUT_MS
+    let t3 = worker.submit("photo-c.png", now, reconnect_deadline).unwrap()
     let mut got_t3 = false
-    for _ in 0..100 {
+    loop {
+        now = clock.elapsed().as_millis()
         worker.poll(now)
         if let Option.Some(outcome) = worker.take_outcome(t3) {
             assert(
@@ -97,8 +118,10 @@ for line in sys.stdin:
             got_t3 = true
             break
         }
+        if now >= reconnect_deadline {
+            break
+        }
         sleep(Duration.from_millis(10))
-        now += 10
     }
     assert(got_t3)?
     worker.kill()

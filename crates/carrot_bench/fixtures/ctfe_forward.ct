@@ -1,0 +1,22 @@
+// One cold root computes the nested, forward-declared values. Reusing the result of TOTAL
+// without preserving these values or the closure's captured update is observably wrong.
+fn count(n: i32): i32 {
+    let stride: i32 = 3
+    let mut total: i32 = 0
+    let mut next = || { total = total + stride }
+    for _i in 0..n {
+        next()
+    }
+    total
+}
+
+const TOTAL: i32 = MIDDLE + MIDDLE
+const MIDDLE: i32 = LEAF + 7
+const LEAF: i32 = count(25000)
+
+fn spare(): i32 {
+    41001
+}
+fn main() {
+    const assert(TOTAL == 150014 && MIDDLE == 75007 && LEAF == 75000)
+}

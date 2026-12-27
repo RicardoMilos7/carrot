@@ -262,3 +262,9 @@ Every item below is automated; run it before the first real tag and after a chan
 The pipeline does not yet provide code signing, an SBOM or provenance attestation, a package-manager formula, a
 bundled LLVM runtime, or Windows PDB symbols. The arm64 Windows and Intel macOS runner labels are GitHub-hosted
 images; the first real rehearsal confirms they are available to the repository.
+
+
+The native Linux x86-64 bundle gate also exercises `carrot test --offline --jit` with an
+ordinary test case that reads process arguments, calls a scalar helper and writes captured output.
+It sets `CARROT_CC` to a nonexistent executable so a silent system-linker fallback cannot pass.
+This supplements the standalone AOT/JIT smoke checks; it does not change release-mode code generation.

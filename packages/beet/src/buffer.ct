@@ -1,4 +1,6 @@
+priv use image_layer.{GraphicsProfile, NativeLayer}
 use layout.Rect
+priv use layout.Position
 use style.{Style, write_style}
 priv use style.{Color, Modifier, push_number}
 
@@ -129,6 +131,8 @@ Cell {
 struct Buffer : Clone {
     area: Rect,
     priv cells: List<Cell>,
+    graphics: Option<GraphicsProfile>,
+    native_layers: List<NativeLayer>,
     priv has_clusters: bool,
     priv dirty: bool,
 }
@@ -141,7 +145,98 @@ Buffer {
         for _ in 0..count {
             cells.push(Cell.blank(Style.new()))
         }
-        Buffer { area: area, cells: cells, has_clusters: false, dirty: false }
+        Buffer {
+            area,
+            cells,
+            graphics: Option.None,
+            native_layers: List<NativeLayer>.new(),
+            has_clusters: false,
+            dirty: false,
+        }
+    }
+
+    // A native placement belongs to this frame, in paint order. Ordinary buffers have no layers and do not pay
+    // for a per-cell owner ID. A later overlapping painter removes the placement as one unit.
+    fn can_own_image(&self, area: Rect): bool {
+        if area.is_empty() || self.area.intersection(area) != area {
+            return false
+        }
+        for y in area.y..area.bottom() {
+            if self.cell(area.x, y).unwrap().columns == 0 || self.cell(area.right() - 1, y).unwrap().columns == 2 {
+                return false
+            }
+        }
+        true
+    }
+
+    fn same_backdrop(&self, other: &Buffer, area: Rect): bool {
+        for y in area.y..area.bottom() {
+            for x in area.x..area.right() {
+                let left = self.cell(x, y) orelse return false
+                let right = other.cell(x, y) orelse return false
+                if !left.same(right) {
+                    return false
+                }
+            }
+        }
+        true
+    }
+
+    fn backdrop(&self, area: Rect): String {
+        // On initial placement or a changed underlay, write the *current* underlying text before transparent pixels,
+        // never the unknown text from a preceding terminal frame. No whole-screen clear is involved.
+        let mut patch = Buffer.empty(area)
+        for y in area.y..area.bottom() {
+            for x in area.x..area.right() {
+                let cell = self.cell(x, y).unwrap()
+                if cell.columns != 0 && cell.width() <= area.right() - x {
+                    patch.write_glyph((y - area.y) * area.width + (x - area.x), cell.symbol(), cell.width(), cell.style)
+                }
+            }
+        }
+        patch.ansi()
+    }
+
+    fn own_image(&mut self, layer: NativeLayer) {
+        self.cover_native(layer.area, Option.Some(layer.id))
+        for y in layer.area.y..layer.area.bottom() {
+            for x in layer.area.x..layer.area.right() {
+                self.set_diff_option(x, y, DiffOption.Skip)
+            }
+        }
+        self.native_layers.push(layer)
+        self.dirty = true
+    }
+
+    priv fn cover_native(&mut self, rect: Rect, id: Option<u32>) {
+        let mut i: usize = 0
+        while i < self.native_layers.len() {
+            if id == Option.Some(self.native_layers[i].id)
+                || !self.native_layers[i].area.intersection(rect).is_empty() {
+                let old = self.native_layers.remove(i)
+                for y in old.area.y..old.area.bottom() {
+                    for x in old.area.x..old.area.right() {
+                        self.set_policy_raw(x, y, DiffOption.Normal)
+                    }
+                }
+            } else {
+                i += 1
+            }
+        }
+    }
+
+    priv fn cover_columns(&mut self, index: usize, columns: usize) {
+        let y = self.area.y + index / self.area.width
+        let mut left = self.area.x + index % self.area.width
+        let mut width = columns
+        if self.cells[index + columns - 1].columns == 2 {
+            width += 1
+        }
+        if self.cells[index].columns == 0 {
+            left -= 1
+            width += 1
+        }
+        self.cover_native(Rect.new(left, y, width, 1), Option.None)
     }
 
     /// The screen rectangle covered by this buffer.
@@ -187,6 +282,14 @@ Buffer {
     /// Mark either column of a wide glyph to control the entire glyph.
     /// Apply after writing text. Replacing or clearing a glyph resets its policy.
     fn set_diff_option(&mut self, x: usize, y: usize, policy: DiffOption) {
+        if !self.native_layers.is_empty() && policy != DiffOption.Skip {
+            if let Option.Some(index) = self.index_of(x, y) {
+                self.cover_columns(index, 1)
+            }
+        }
+        self.set_policy_raw(x, y, policy)
+    }
+    priv fn set_policy_raw(&mut self, x: usize, y: usize, policy: DiffOption) {
         if self.cell(x, y).is_none() {
             return
         }
@@ -266,6 +369,9 @@ Buffer {
     }
 
     priv fn write_ascii(&mut self, index: usize, byte: u8, patch: Style, plain_style: bool) {
+        if !self.native_layers.is_empty() {
+            self.cover_columns(index, 1)
+        }
         self.dirty = true
         let clusters = self.has_clusters
         if self.cells[index].columns != 1 {
@@ -295,6 +401,9 @@ Buffer {
     }
 
     priv fn write_glyph(&mut self, index: usize, symbol: str, columns: usize, patch: Style) {
+        if !self.native_layers.is_empty() {
+            self.cover_columns(index, columns)
+        }
         self.dirty = true
         let style = self.cells[index].style.patch(patch)
         for offset in 0..columns {
@@ -322,6 +431,9 @@ Buffer {
 
     /// Patch styles in the intersection with `area`. Wide symbols keep one style.
     fn set_style(&mut self, area: Rect, style: Style) {
+        if !self.native_layers.is_empty() {
+            self.cover_native(area, Option.None)
+        }
         let clipped = self.area.intersection(area)
         if clipped.is_empty() {
             return
@@ -352,6 +464,9 @@ Buffer {
 
     /// Clear a rectangle to unstyled blanks, including any wide symbol it touches.
     fn clear(&mut self, area: Rect) {
+        if !self.native_layers.is_empty() {
+            self.cover_native(area, Option.None)
+        }
         let clipped = self.area.intersection(area)
         if clipped.is_empty() {
             return
@@ -385,8 +500,26 @@ Buffer {
                 if cell.columns != 0 && cell.width() <= visible.right() - x {
                     let index = (y - self.area.y) * self.area.width + (x - self.area.x)
                     self.write_glyph(index, cell.symbol(), cell.width(), cell.style)
-                    self.set_diff_option(x, y, cell.policy)
+                    let mut policy = cell.policy
+                    if policy == DiffOption.Skip {
+                        for layer in other.native_layers.iter() {
+                            if layer.area.contains(Position.new(x, y)) {
+                                policy = DiffOption.Normal
+                                break
+                            }
+                        }
+                    }
+                    self.set_diff_option(x, y, policy)
                 }
+            }
+        }
+        for layer in other.native_layers.iter() {
+            // A pre-encoded raster cannot be clipped again without resampling. Preserve only entire compatible layers;
+            // otherwise the cells underneath are visible rather than an orphaned Skip rectangle.
+            if self.graphics == Option.Some(layer.profile)
+                && visible.intersection(layer.area) == layer.area
+                && self.can_own_image(layer.area) {
+                self.own_image(layer.clone())
             }
         }
     }
@@ -424,6 +557,7 @@ Buffer {
     fn resize(&mut self, area: Rect) {
         if area != self.area {
             let mut next = Buffer.empty(area)
+            next.graphics = self.graphics
             next.overlay(&*self)
             *self = next
         }
@@ -438,6 +572,7 @@ Buffer {
 
     /// Restore blank cells and the default style.
     fn reset(&mut self) {
+        self.native_layers.clear()
         if !self.dirty {
             return
         }

@@ -1,0 +1,13 @@
+//@ run
+//> development
+
+// A standalone program has no owner manifest, even when the working directory is a package.
+// This is an ordinary optional constant: no environment variable, embed or runtime I/O (PKG65).
+use package_info
+
+const VERSION: str = package_info.version orelse "development"
+const assert(VERSION == "development")
+
+fn main() {
+    println(VERSION)
+}

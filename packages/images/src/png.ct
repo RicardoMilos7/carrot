@@ -1,3 +1,4 @@
+priv use compress.zlib as deflate_zlib
 use color.ColorType
 use errors.ImageError
 use image.{Image, Limits}
@@ -446,17 +447,88 @@ priv fn write_png_chunk(out: &mut List<u8>, tag: [u8], payload: [u8]) {
     out.push(tag[1])
     out.push(tag[2])
     out.push(tag[3])
-    let mut i: usize = 0
-    while i < payload.len() {
-        out.push(payload[i])
-        i = i + 1
-    }
+    out.extend_from_slice(payload)
     let check = crc32(out.as_slice()[start..out.len()])
     push_u32_be(out, check)
 }
 
-/// Encode `img` as a valid PNG byte stream.
+/// Choose a PNG scanline filter. Both choices are lossless.
+///
+/// ```carrot
+/// use images.{PngFilter, PngOptions}
+/// let custom = PngOptions { level: 3, filter: PngFilter.Sub }
+/// assert_eq(custom.filter, PngFilter.Sub)
+/// ```
+enum PngFilter : Copy, Clone, Eq, Debug {
+    /// Write unmodified scanline bytes. The fast and default presets use this.
+    NoFilter,
+    /// Write differences from the previous pixel's channel, resetting on each row.
+    Sub,
+}
+
+/// Static PNG encoding options. Faster encodes may produce larger files.
+///
+/// ```carrot
+/// use images.{PngFilter, PngOptions}
+/// let preview = PngOptions { level: 1, filter: PngFilter.Sub }
+/// assert_eq(preview.level, 1)
+/// ```
+struct PngOptions : Copy, Clone, Eq, Debug {
+    /// Zlib compression level, inclusive 0 (stored) to 9 (highest effort).
+    level: u32,
+    /// Lossless scanline transformation applied before compression.
+    filter: PngFilter,
+}
+
+PngOptions {
+    /// The original `encode_png` settings: level 6, unfiltered scanlines.
+    ///
+    /// ```carrot
+    /// use images.PngOptions
+    /// assert_eq(PngOptions.default().level, 6)
+    /// ```
+    fn default(): PngOptions {
+        PngOptions { level: 6, filter: PngFilter.NoFilter }
+    }
+
+    /// Level 1, unfiltered scanlines. Use for interactive exports or previews.
+    ///
+    /// ```carrot
+    /// use images.PngOptions
+    /// assert_eq(PngOptions.fast().level, 1)
+    /// ```
+    fn fast(): PngOptions {
+        PngOptions { level: 1, filter: PngFilter.NoFilter }
+    }
+}
+
+/// Encode `img` as a lossless PNG with the original level-6 compression.
+///
+/// ```carrot
+/// use images.{Image, Rgba, encode_png}
+/// let png = encode_png(&Image.filled(1, 1, Rgba.white()).unwrap()).unwrap()
+/// assert_eq(png[0], 137)
+/// ```
 fn encode_png(img: &Image): Result<List<u8>, ImageError> {
+    encode_png_with(img, PngOptions.default())
+}
+
+/// Encode a PNG with an explicit compression level and scanline filter.
+/// Invalid options, dimensions and pixel lengths return `ImageError.InvalidParameter`.
+///
+/// ```carrot
+/// use images.{Image, PngOptions, Rgba, decode, encode_png_with}
+/// let img = Image.filled(3, 2, Rgba.rgb(20, 40, 60)).unwrap()
+/// let png = encode_png_with(&img, PngOptions.fast()).unwrap()
+/// assert_eq(decode(png.as_slice()).unwrap(), img)
+/// ```
+fn encode_png_with(img: &Image, options: PngOptions): Result<List<u8>, ImageError> {
+    if options.level > 9 {
+        return Result.Err(ImageError.InvalidParameter(String.from("PNG compression level must be 0..=9")))
+    }
+    if img.width == 0 || img.height == 0 || img.width > 0x7FFFFFFF || img.height > 0x7FFFFFFF {
+        return Result.Err(ImageError.InvalidParameter(String.from("PNG dimensions must be in 1..=2147483647")))
+    }
     let png_ct: u8 = match img.color_type {
         ColorType.Gray8 => 0,
         ColorType.Rgb8 => 2,
@@ -464,25 +536,40 @@ fn encode_png(img: &Image): Result<List<u8>, ImageError> {
         ColorType.Rgba8 => 6,
     }
     let bpp = img.color_type.bytes_per_pixel()
-    let row_bytes = (img.width as usize) * bpp
     let h = img.height as usize
-
-    // Build filtered scanlines (Sub filter on row > 0 or None filter)
-    let mut raw = List<u8>.with_capacity(h * (row_bytes + 1))
-    let mut y: usize = 0
-    while y < h {
-        raw.push(0) // Filter type 0 (None)
-        let base = y * row_bytes
-        let mut x: usize = 0
-        while x < row_bytes {
-            raw.push(img.data[base + x])
-            x = x + 1
+    let row_bytes =
+        (img.width as usize).checked_mul(bpp)
+        orelse return Result.Err(
+            ImageError.InvalidParameter(String.from("PNG row size overflow")),
+        )
+    if row_bytes.checked_mul(h) != Option.Some(img.data.len()) {
+        return Result.Err(ImageError.InvalidParameter(String.from("PNG pixel length does not match dimensions")))
+    }
+    let raw_len =
+        img.data.len().checked_add(h)
+        orelse return Result.Err(
+            ImageError.InvalidParameter(String.from("PNG scanline size overflow")),
+        )
+    let mut raw = List<u8>.with_capacity(raw_len)
+    for y in 0..h {
+        let start = y * row_bytes
+        let row = img.data.as_slice()[start..start + row_bytes]
+        match options.filter {
+            PngFilter.NoFilter => {
+                raw.push(0)
+                raw.extend_from_slice(row)
+            }
+            PngFilter.Sub => {
+                raw.push(1)
+                raw.extend_from_slice(row[0..bpp])
+                for i in bpp..row_bytes {
+                    raw.push(row[i].wrapping_sub(row[i - bpp]))
+                }
+            }
         }
-        y = y + 1
     }
 
-    let compressed = zlib_compress(raw.as_slice())
-
+    let compressed = deflate_zlib.compress(raw.as_slice(), options.level)
     let mut out = List<u8>.with_capacity(compressed.len() + 64)
     // PNG signature
     out.push(137)
@@ -508,7 +595,13 @@ fn encode_png(img: &Image): Result<List<u8>, ImageError> {
 
     // IDAT
     let idat_tag: [u8; 4] = [73, 68, 65, 84]
-    write_png_chunk(&mut out, idat_tag[0..4], compressed.as_slice())
+    // Each individual chunk length is bounded by the PNG specification.
+    let mut offset: usize = 0
+    while offset < compressed.len() {
+        let end = offset + (compressed.len() - offset).min(0x7FFFFFFF)
+        write_png_chunk(&mut out, idat_tag[0..4], compressed.as_slice()[offset..end])
+        offset = end
+    }
 
     // IEND
     let iend_tag: [u8; 4] = [73, 69, 78, 68]

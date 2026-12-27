@@ -194,3 +194,46 @@ fn workspace_packages_load_lazily_and_evict_inactive_databases() {
     assert_eq!(client.shutdown(), 0);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn unsaved_manifest_import_adds_the_typed_package_constant() {
+    let dir = fresh_dir("package-info");
+    let member = dir.join("app");
+    let file = member.join("src/main.ct");
+    let manifest = dir.join("carrot.toml");
+    let workspace = |v| format!("[workspace]\nmembers = [\"app\"]\n[workspace.package]\nversion = \"{v}\"\n");
+    std::fs::create_dir_all(member.join("src")).unwrap();
+    std::fs::write(&manifest, workspace("1.2.3")).unwrap();
+    std::fs::write(member.join("carrot.toml"), "[package]\nname = \"app\"\nversion.workspace = true\n").unwrap();
+    std::fs::write(&file, "fn main() {}\n").unwrap();
+    let mut client = Client::new(&[&dir]);
+    let (main, _) = client.open(&file);
+    client.diagnostics(&main, |_| true);
+    let source =
+        "use package_info\nconst RELEASE: str = package_info.version orelse \"dev\"\nfn main() { println(RELEASE) }\n";
+    client.change(&main, 2, source);
+    let errors = client.diagnostics(&main, |p| p.get("version").as_i64() == Some(2));
+    assert!(errors.iter().all(|d| d.get("severity").as_i64() != Some(1)), "{errors:?}");
+    let params = client.at(&main, source, ".version", 0, 3);
+    let hover = client.call("textDocument/hover", params.clone());
+    assert!(hover.to_text().contains("Option<str>") && hover.to_text().contains("1.2.3"), "{hover:?}");
+    // Only the root manifest changed; the editor's unsaved import must survive rediscovery.
+    std::fs::write(&manifest, workspace("2.0.0")).unwrap();
+    let change = Json::obj().with("uri", uri(&manifest)).with("type", 2);
+    client.notify("workspace/didChangeWatchedFiles", Json::obj().with("changes", Json::Arr(vec![change])));
+    let hover = client.call("textDocument/hover", params.clone());
+    assert!(hover.to_text().contains("2.0.0"), "{hover:?}");
+    // Clients without file watchers still refresh inherited constants during ordinary requests.
+    std::fs::write(&manifest, workspace("3.0.0-beta.1")).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let hover = client.call("textDocument/hover", params.clone());
+        if hover.to_text().contains("3.0.0-beta.1") {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "stale hover after changing inherited version: {hover:?}");
+    }
+    assert_eq!(client.shutdown(), 0);
+    std::fs::remove_dir_all(dir).unwrap();
+}

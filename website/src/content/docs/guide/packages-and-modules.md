@@ -23,6 +23,27 @@ kind with `carrot new <name>` or `carrot new <name> --lib`.
 
 Each `.ct` file is a module. Its path, from `src/`, is its name: `src/shapes/square.ct` is `shapes.square`.
 
+## Reading your package version
+
+Import `package_info` to use your own manifest version in a constant. For example, an updater can keep its version in
+`carrot.toml` instead of maintaining a second copy in source:
+
+```carrot
+use package_info
+
+const CURRENT_VERSION: str = package_info.version orelse "development"
+
+fn main() {
+    println(CURRENT_VERSION)
+}
+```
+
+`package_info.version` is an `Option<str>`. A library sees **its own** version even when the application has a different
+one. A workspace member that sets `version.workspace = true` gets the value from `[workspace.package]`. A package
+without a version, or a standalone file run directly, gets `Option.None`; the fallback string above is your choice.
+There is nothing to embed or read at runtime. To display the **entry program's** version instead, use
+`build.package_version` from `std.build`.
+
 ## use
 
 A `use` line brings names into scope. Its forms:

@@ -1,0 +1,182 @@
+//! Frame-owned terminal graphics. Only the public profile crosses the application boundary.
+priv use buffer.Buffer
+priv use layout.Rect
+priv const ESC: char = (27 as u32).to_char().unwrap()
+
+/// Choose automatic terminal probing, an explicit native protocol, or ordinary cells.
+///
+/// ```carrot
+/// use beet.GraphicsMode
+/// let mode = GraphicsMode.Cells
+/// assert_eq(mode, GraphicsMode.Cells)
+/// ```
+enum GraphicsMode : Copy, Clone, Eq, Debug {
+    Auto,
+    Cells,
+    Kitty,
+    Sixel,
+}
+
+/// A negotiated (or explicitly configured) terminal cell size, in physical pixels.
+///
+/// ```carrot
+/// use beet.{GraphicsMode, GraphicsProfile}
+/// let p = GraphicsProfile.native(GraphicsMode.Kitty, 8, 16)
+/// assert_eq(p.cell_height, 16)
+/// ```
+struct GraphicsProfile : Copy, Clone, Eq, Debug {
+    mode: GraphicsMode,
+    cell_width: usize,
+    cell_height: usize,
+    tmux: bool,
+}
+
+GraphicsProfile {
+    /// Plain cell rendering, including terminal sessions that never answer a query.
+    ///
+    /// ```carrot
+    /// use beet.{GraphicsMode, GraphicsProfile}
+    /// assert_eq(GraphicsProfile.cells().mode, GraphicsMode.Cells)
+    /// ```
+    fn cells(): GraphicsProfile {
+        GraphicsProfile { mode: GraphicsMode.Cells, cell_width: 0, cell_height: 0, tmux: false }
+    }
+
+    /// Explicit non-probing override. Invalid dimensions or non-native modes select cells.
+    ///
+    /// ```carrot
+    /// use beet.{GraphicsMode, GraphicsProfile}
+    /// assert_eq(GraphicsProfile.native(GraphicsMode.Sixel, 10, 20).cell_width, 10)
+    /// ```
+    fn native(mode: GraphicsMode, width: usize, height: usize): GraphicsProfile {
+        if width == 0
+            || height == 0
+            || width > 512
+            || height > 512
+            || (mode != GraphicsMode.Kitty && mode != GraphicsMode.Sixel) {
+            return GraphicsProfile.cells()
+        }
+        GraphicsProfile { mode, cell_width: width, cell_height: height, tmux: false }
+    }
+}
+
+// Immutable, printable payload shared between PictureState and its two frame buffers.
+struct NativeLayer : Clone {
+    id: u32,
+    area: Rect,
+    profile: GraphicsProfile,
+    data: Shared<String>,
+}
+
+NativeLayer {
+    fn same_data(&self, other: &NativeLayer): bool {
+        self.id == other.id && self.profile == other.profile && Shared<String>.ptr_eq(&self.data, &other.data)
+    }
+
+    fn remove(&self, keep_data: bool): String {
+        if self.profile.mode == GraphicsMode.Kitty {
+            let code = if keep_data { "i" } else { "I" }
+            return wire(format("{ESC}_Ga=d,d={code},i={},q=2{ESC}\\", self.id).as_str(), self.profile.tmux)
+        }
+        if self.area.is_empty() {
+            return String.new()
+        }
+        // ECH clears Sixel-covered cells without moving the cursor or writing in adjacent rows.
+        let mut out = String.new()
+        for y in self.area.y..self.area.bottom() {
+            out.push_str(format("{ESC}[{};{}H{ESC}[{}X", y + 1, self.area.x + 1, self.area.width))
+        }
+        out
+    }
+
+    fn place(&self, transmit: bool): String {
+        let mut out = format("{ESC}[{};{}H", self.area.y + 1, self.area.x + 1)
+        if self.profile.mode == GraphicsMode.Kitty {
+            if transmit {
+                out.push_str(self.data.get().as_str())
+            }
+            out.push_str(
+                wire(
+                    format(
+                        "{ESC}_Ga=p,i={},p=1,c={},r={},C=1,q=2{ESC}\\",
+                        self.id,
+                        self.area.width,
+                        self.area.height,
+                    ).as_str(),
+                    self.profile.tmux,
+                ),
+            )
+        } else {
+            out.push_str(self.data.get().as_str())
+        }
+        out
+    }
+}
+
+// tmux passthrough must be explicitly permitted by both the app and the multiplexer.
+fn wire(data: str, tmux: bool): String {
+    if !tmux {
+        return data.to_string()
+    }
+    let mut out = format("{ESC}Ptmux;")
+    for ch in data.chars() {
+        if ch == ESC {
+            out.push(ESC)
+        }
+        out.push(ch)
+    }
+    out.push(ESC)
+    out.push('\\')
+    out
+}
+
+fn find_layer(layers: &List<NativeLayer>, id: u32): Option<&NativeLayer> {
+    for layer in layers.iter() {
+        if layer.id == id {
+            return Option.Some(&layer)
+        }
+    }
+    Option.None
+}
+
+fn erase_layers(previous: &List<NativeLayer>, next: &List<NativeLayer>, force: bool): String {
+    let mut out = String.new()
+    for old in previous.iter() {
+        let new = find_layer(&*next, old.id)
+        if let Option.Some(n) = new {
+            if !force && old.same_data(n) {
+                if n.area == old.area {
+                    continue
+                }
+                out.push_str(old.remove(true))
+                continue
+            }
+        }
+        out.push_str(old.remove(false))
+    }
+    out
+}
+
+fn place_layers(previous: &Buffer, next: &Buffer, force: bool): String {
+    let mut out = String.new()
+    for layer in next.native_layers.iter() {
+        let mut transmit = true
+        if !force {
+            if let Option.Some(old) = find_layer(&previous.native_layers, layer.id) {
+                if layer.same_data(old) {
+                    if layer.area == old.area {
+                        if next.same_backdrop(previous, layer.area) {
+                            continue
+                        }
+                        // A transparent image can reveal ordinary text beneath it even if no native pixels changed.
+                        out.push_str(old.remove(true))
+                    }
+                    transmit = false
+                }
+            }
+        }
+        out.push_str(next.backdrop(layer.area))
+        out.push_str(layer.place(transmit))
+    }
+    out
+}

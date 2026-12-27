@@ -1,0 +1,26 @@
+; CPU bits are necessary but not sufficient: migration between two CPUID samples can
+; only *remove* an instruction certified for the whole deployment/OS, never grant it.
+define internal i32 @carrot.cpu.probe() nounwind {
+entry:
+  @POLICY@
+  %r0 = call {i32,i32,i32,i32} asm sideeffect "cpuid", "={ax},={bx},={cx},={dx},{ax},{cx},~{dirflag},~{fpsr},~{flags}"(i32 0, i32 0)
+  %max = extractvalue {i32,i32,i32,i32} %r0, 0
+  %leaf1 = icmp uge i32 %max, 1
+  br i1 %leaf1, label %cpu, label %base
+base:
+  ret i32 1
+cpu:
+  %r1 = call {i32,i32,i32,i32} asm sideeffect "cpuid", "={ax},={bx},={cx},={dx},{ax},{cx},~{dirflag},~{fpsr},~{flags}"(i32 1, i32 0)
+  %ecx = extractvalue {i32,i32,i32,i32} %r1, 2
+  %leaf7 = icmp uge i32 %max, 7
+  br i1 %leaf7, label %extended, label %decode
+extended:
+  %r7 = call {i32,i32,i32,i32} asm sideeffect "cpuid", "={ax},={bx},={cx},={dx},{ax},{cx},~{dirflag},~{fpsr},~{flags}"(i32 7, i32 0)
+  %ebx = extractvalue {i32,i32,i32,i32} %r7, 1
+  br label %decode
+decode:
+  %ext = phi i32 [ 0, %cpu ], [ %ebx, %extended ]
+  @AVX_STATE@
+  %result = call i32 @carrot.cpu.decode(i32 %system, i32 %ecx, i32 %ext, i32 %xcr0)
+  ret i32 %result
+}

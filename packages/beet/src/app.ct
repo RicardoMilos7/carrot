@@ -8,6 +8,7 @@ use std.time.Duration
 priv use buffer.{Buffer, width}
 priv use events.{Event, EventSender, Events, Input, Modifiers, Mouse, MouseButton, MouseKind}
 priv use frame.{Frame, Terminal, Viewport}
+priv use graphics_probe.GraphicsSettings
 priv use interaction.{Focus, HitMap, key_script}
 priv use layout.{Position, Rect}
 priv use terminal.{Session, TerminalError, TerminalSize}
@@ -297,6 +298,7 @@ struct AppConfig : Copy, Clone, Eq, Debug {
     viewport: Viewport,
     color_level: Option<ColorLevel>,
     synchronized_output: bool,
+    graphics: GraphicsSettings,
 }
 
 AppConfig {
@@ -307,6 +309,7 @@ AppConfig {
             viewport: Viewport.Fullscreen,
             color_level: Option.None,
             synchronized_output: true,
+            graphics: GraphicsSettings.auto(),
         }
     }
 
@@ -322,6 +325,15 @@ AppConfig {
         AppConfig { color_level: level, ..self }
     }
 
+    /// Configure automatic terminal graphics, force a protocol and cell size, or opt out.
+    ///
+    /// ```carrot
+    /// use beet.{AppConfig, GraphicsSettings, GraphicsMode}
+    /// let no_images = AppConfig.default().graphics(GraphicsSettings.force(GraphicsMode.Cells,0,0))
+    /// ```
+    fn graphics(self, settings: GraphicsSettings): AppConfig {
+        AppConfig { graphics: settings, ..self }
+    }
     fn synchronized_output(self, enabled: bool): AppConfig {
         AppConfig { synchronized_output: enabled, ..self }
     }
@@ -359,13 +371,14 @@ fn run_app_with<A: App>(app: &mut A, config: AppConfig): Result<(), TerminalErro
         Viewport.Inline(_) => Session.open_inline()?,
         _ => Session.open()?,
     }
-    let events = Events<A.Message>.start(session, config.tick)
+    let mut events = Events<A.Message>.start_with_graphics(session, config.tick, config.graphics)?
     let level = config.color_level orelse ColorLevel.detect()
     app.start(events.sender())
     let mut term = Terminal.with_viewport(0, 0, config.viewport).with_synchronized_output(config.synchronized_output)
     let mut flow = Flow.Draw
     loop {
         if flow == Flow.Draw {
+            term.set_graphics(events.graphics_profile())
             if let Result.Err(reason) = term.draw_on(events.session(), |frame: &mut Frame| {
                 app.view(&mut *frame)
                 frame.buffer.limit_colors(level)

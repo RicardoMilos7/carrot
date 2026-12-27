@@ -135,6 +135,8 @@ pub(crate) struct Codegen<'ctx, 'a> {
     debug_assertions: bool,
     /// Whether the profile optimizes; the debug metadata records it (`spec/profiles.md`).
     optimized: bool,
+    /// Speed-oriented profile (O2/O3), where emitting guarded copies is acceptable.
+    speed_versions: bool,
     pub(crate) target_cpu: crate::CpuBaseline,
     /// Panic on integer overflow, unless a package's override turns it off (`spec/profiles.md`).
     overflow_checks: bool,
@@ -155,6 +157,8 @@ pub(crate) struct Codegen<'ctx, 'a> {
     /// With [`crate::LibraryCode::Link`], the names of the functions the archive defines, and a flag per function
     /// of the program.
     pub(crate) library_functions: HashSet<String>,
+    pub(crate) test_sidecar: std::sync::Arc<std::collections::BTreeMap<usize, String>>,
+    pub(crate) jit_test_dispatch: bool,
     library_owned: std::borrow::Cow<'a, [bool]>,
     /// Compile the small functions of other archives for the inliner, and which ones those are.
     pub(crate) import_library: bool,
@@ -268,6 +272,9 @@ pub(crate) struct Codegen<'ctx, 'a> {
     /// The closure that a capture borrows, by the capturing closure and its local for the capture, when it is one of
     /// the `local_closures` of the function that made both.
     captured_closures: HashMap<(usize, tir::LocalId), usize>,
+    /// Small reachable target sets for comparison callbacks (#2147). An actual code-pointer
+    /// identity test, never a type assumption, guards each direct call.
+    comparator_targets: HashMap<&'a tir::FnSig, Vec<usize>>,
     /// The cleanup and return block of each distinct set of locals in scope at a `return` with no live
     /// temporaries, keyed by the locals in declaration order. Every `return` with that same scope snapshot drops
     /// the same locals in the same order, so it stores its value and branches to the shared block instead of
@@ -300,6 +307,7 @@ pub(super) enum SafepointMode {
 pub(crate) struct ProfileFlags {
     pub(crate) debug_assertions: bool,
     pub(crate) optimized: bool,
+    pub(crate) speed_versions: bool,
     pub(crate) overflow_checks: bool,
     pub(crate) packages: Vec<crate::PackageFlags>,
     /// A library rather than a program (`spec/library.md`).
@@ -375,7 +383,8 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             sources,
             debug_assertions: flags.debug_assertions,
             optimized: flags.optimized,
-            target_cpu: crate::CpuBaseline::Generic,
+            speed_versions: flags.speed_versions,
+            target_cpu: crate::CpuBaseline::GENERIC,
             overflow_checks: flags.overflow_checks,
             package_flags: flags.packages,
             undefined_checks: false,
@@ -384,6 +393,8 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             library: flags.library,
             library_code: flags.library_code,
             library_functions: HashSet::new(),
+            test_sidecar: Default::default(),
+            jit_test_dispatch: false,
             library_owned: Default::default(),
             import_library: false,
             library_imported: Default::default(),
@@ -443,6 +454,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             local_closures: None,
             closure_index: None,
             captured_closures: HashMap::new(),
+            comparator_targets: HashMap::new(),
             return_cleanup: HashMap::new(),
             return_slot: None,
             return_env: None,

@@ -50,24 +50,22 @@ priv fn crc32_table_update(table: &[u32; 2048], start: u32, data: [u8]): u32 {
     let mut c = start
     let mut i: usize = 0
     let n = data.len()
-    while i + 8 <= n {
+    // Bound a complete chunk once. Its eight fixed-offset byte reads do not
+    // each need an independent bounds check, and the limit cannot wrap.
+    let limit = n - n % 8
+    while i < limit {
+        let chunk = data[i..i + 8]
         let a =
-            c ^
-            (
-                (data[i] as u32) |
-                    ((data[i + 1] as u32) << 8) |
-                    ((data[i + 2] as u32) << 16) |
-                    ((data[i + 3] as u32) << 24)
-            )
+            c ^ ((chunk[0] as u32) | ((chunk[1] as u32) << 8) | ((chunk[2] as u32) << 16) | ((chunk[3] as u32) << 24))
         c =
             table[1792 + (a & 0xff) as usize] ^
             table[1536 + ((a >> 8) & 0xff) as usize] ^
             table[1280 + ((a >> 16) & 0xff) as usize] ^
             table[1024 + ((a >> 24) & 0xff) as usize] ^
-            table[768 + data[i + 4] as usize] ^
-            table[512 + data[i + 5] as usize] ^
-            table[256 + data[i + 6] as usize] ^
-            table[data[i + 7] as usize]
+            table[768 + chunk[4] as usize] ^
+            table[512 + chunk[5] as usize] ^
+            table[256 + chunk[6] as usize] ^
+            table[chunk[7] as usize]
         i = i + 8
     }
     while i < n {

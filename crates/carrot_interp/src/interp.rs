@@ -148,9 +148,9 @@ pub(crate) struct Interp<'p, 'c> {
     models: HashMap<usize, Option<SharedOp>>,
     /// The same for the methods of `std`'s `List<T>`, `Map<K, V>`, and `ListIntoIter<T>`.
     list_models: HashMap<usize, Option<ListModel>>,
-    /// Only present while tracing an eligible root. A lazy read, unsupported input, or closure
-    /// makes this evaluation fall back: replay must not skip evaluation of another constant.
-    pub(crate) memo_reads: Option<std::collections::BTreeMap<usize, crate::memo::Owned>>,
+    /// Only present while tracing a whole eligible root. Oversized or unrepresentable
+    /// inputs/effects make this root take the ordinary interpreter path on the next revision.
+    pub(crate) trace: Option<crate::memo::Trace>,
     /// The functions the evaluation ran.
     pub(crate) ran: BTreeSet<usize>,
 }
@@ -323,7 +323,7 @@ impl<'p, 'c> Interp<'p, 'c> {
             raw_memory: false,
             models: HashMap::new(),
             list_models: HashMap::new(),
-            memo_reads: None,
+            trace: None,
             ran: BTreeSet::new(),
         }
     }
@@ -569,7 +569,7 @@ impl<'p, 'c> Interp<'p, 'c> {
             K::Builtin(b, args) => self.builtin(*b, args, &e.ty, span)?,
             K::Method(m, args) => self.method(*m, args, &e.ty, span)?,
             K::Closure { closure, captures } => {
-                self.memo_reads = None;
+                self.record_closure(*closure);
                 let mut env = Vec::with_capacity(captures.len());
                 for c in captures {
                     let place = Expr { kind: K::Local(c.local), ty: c.ty.clone(), span };
@@ -828,24 +828,24 @@ impl<'p, 'c> Interp<'p, 'c> {
         }
     }
 
-    fn const_value(&mut self, id: usize, span: Span) -> R<Value> {
-        if let Some(reads) = &mut self.memo_reads
-            && !reads.contains_key(&id)
+    fn record_closure(&mut self, index: usize) {
+        if let Some(trace) = &mut self.trace
+            && trace.record_closure(index).is_none()
         {
-            if let ConstState::Done(v) = &self.consts[id]
-                && reads.len() < 256
-                && let Some(value) = crate::memo::Owned::from_value(v)
-                && value.as_bytes().len() + reads.values().map(|r| r.as_bytes().len()).sum::<usize>() <= 32 * 1024
-            {
-                reads.insert(id, value);
-            } else {
-                // In particular a pending constant must be evaluated normally: a hit must not
-                // skip its step usage or miss diagnostics and reached callees.
-                self.memo_reads = None;
-            }
+            self.trace = None;
         }
+    }
+
+    fn const_value(&mut self, id: usize, span: Span) -> R<Value> {
         match &self.consts[id] {
-            ConstState::Done(v) => return Ok(v.clone()),
+            ConstState::Done(v) => {
+                if let Some(trace) = &mut self.trace
+                    && trace.record_value(id, v, false).is_none()
+                {
+                    self.trace = None;
+                }
+                return Ok(v.clone());
+            }
             ConstState::Running => return Err(Fault::Cycle(id, span).into()),
             ConstState::Failed => return Err(Fault::Reported.into()),
             ConstState::Pending => {}
@@ -872,6 +872,11 @@ impl<'p, 'c> Interp<'p, 'c> {
         self.frames.pop();
         match result {
             Ok(v) => {
+                if let Some(trace) = &mut self.trace
+                    && trace.record_value(id, &v, true).is_none()
+                {
+                    self.trace = None;
+                }
                 self.consts[id] = ConstState::Done(v.clone());
                 Ok(v)
             }
@@ -1460,7 +1465,7 @@ impl<'p, 'c> Interp<'p, 'c> {
             let (i, p) = self.viewed_closure(p, span)?;
             (i, Some(p), None)
         };
-        self.memo_reads = None;
+        self.record_closure(index);
         let clos = &self.p.closures[index];
         let func = &clos.func;
         let mut slots: Vec<Slot> = func.locals.iter().map(|_| Slot::Val(Value::Moved)).collect();

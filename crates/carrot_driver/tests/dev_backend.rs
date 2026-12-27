@@ -739,3 +739,215 @@ fn relocation_free_aot_leaf_cache_reuses_unedited_function_and_repairs_corruptio
     assert_eq!(run("--backend=cranelift"), Some((0, 4)));
     assert_eq!(run("--backend=cranelift"), Some((2, 4)));
 }
+
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn ordinary_mixed_tests_use_real_leaves_and_preserve_structured_failure() {
+    let source = r#"fn mix(n: i64): i64 { n ^ 73 }
+
+test "mixed scalar and owned runtime" {
+    let word = String.from("owned")
+    assert(word.len() == 5)?
+    assert(mix(9) == 64)?
+}
+"#;
+    let temp = fixture(source);
+    let test = |backend: Option<&str>| {
+        let mut cmd = temp.driver();
+        cmd.args(["test", "--lib", "--offline", "-j1", "-v", "main.ct"]);
+        if let Some(b) = backend {
+            cmd.args(["--backend", b]);
+        }
+        cmd.env("CARROT_NO_VERDICT_CACHE", "1");
+        cmd.output().unwrap()
+    };
+    for backend in [None, Some("cranelift"), Some("llvm")] {
+        let out = test(backend);
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success() && text.contains("1 passed"), "{text}");
+        assert_eq!(text.contains("1 test leaves; LLVM test harness"), backend != Some("llvm"), "{text}");
+    }
+
+    // Same typed failure under both modes, rather than a crash or a false pass through a stub.
+    std::fs::write(temp.0.join("main.ct"), source.replace("== 64", "== 65")).unwrap();
+    for b in ["cranelift", "llvm"] {
+        let out = test(Some(b));
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert_eq!(out.status.code(), Some(1), "{text}");
+        assert!(text.contains("1 failed") && text.contains("mix(9) == 65"), "{text}");
+    }
+    std::fs::write(temp.0.join("main.ct"), "test \"no leaves\" { assert(true)? }\n").unwrap();
+    let out = test(Some("cranelift"));
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("no supported reachable"));
+    assert!(test(None).status.success());
+}
+
+#[test]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+fn ordinary_linker_free_jit_preserves_case_abi_outputs_isolation_and_panic() {
+    let source = r#"fn mix(n: i64): i64 { n ^ 73 }
+
+#[pass_env("CARROT_JIT_ALLOWED")]
+test "first isolated case" {
+    assert(env.get("CARROT_JIT_ALLOWED").unwrap().as_str() == "opt-in")?
+    assert_snapshot(List<i32>.new(), @"[]")
+    assert(mix(9) == 64)?
+    assert(env.get("CARROT_JIT_MUST_NOT_LEAK").is_none())?
+    assert(env.args().len() == 2)?
+    assert(env.args()[0].as_str().ends_with("/main"))?
+    assert(fs.read_dir(".").unwrap().is_empty())?
+    assert(!fs.exists("fresh-case-token"))?
+    fs.create_dir("fresh-case-token").unwrap()
+    println("jit stdout: hello")
+    eprintln("jit stderr: hello")
+}
+
+test "second isolated case" {
+    assert(env.get("CARROT_JIT_ALLOWED").is_none())?
+    assert(!fs.exists("fresh-case-token"))?
+    println("second stdout")
+}
+
+#[should_panic("expected jit panic")]
+test "expected panic" { panic("expected jit panic") }
+#[should_fail]
+test "expected failure" { assert(false)? }
+"#;
+    let t = fixture(source);
+    let run = |arg: &str| {
+        let mut cmd = t.driver();
+        cmd.env("CARROT_NO_VERDICT_CACHE", "1")
+            .env("CARROT_JIT_MUST_NOT_LEAK", "1")
+            .env("CARROT_JIT_ALLOWED", "opt-in")
+            .args(["test", "--lib", "--offline", "-v", "-j1", arg, "main.ct"]);
+        if arg == "--jit" {
+            cmd.env("CARROT_CC", t.0.join("no-such-linker"));
+        }
+        let out = cmd.output().unwrap();
+        (out.status.code(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+    };
+    for arg in ["--backend=llvm", "--jit"] {
+        let (code, text) = run(arg);
+        assert_eq!(code, Some(0), "{arg}: {text}");
+        for wanted in ["4 passed", "jit stdout: hello", "jit stderr: hello", "second stdout"] {
+            assert!(text.contains(wanted), "{arg}: missing {wanted}: {text}");
+        }
+        assert_eq!(text.contains("JIT; dynamic dispatcher"), arg == "--jit", "{text}");
+    }
+    // AOT already excludes compilation from case deadlines; explicit JIT must do the same.
+    // Conversely, cancelling native code *after* materialization must still honor its timeout.
+    std::fs::write(t.0.join("main.ct"), "#[timeout(50)]\ntest \"quick\" { println(\"fast result\") }\n#[timeout(50)]\ntest \"loop\" { while true { thread.yield_now() } }\n").unwrap();
+    for arg in ["--backend=llvm", "--jit"] {
+        let (code, text) = run(arg);
+        assert_eq!(code, Some(1), "{arg}: {text}");
+        for want in ["PASS quick", "fast result", "FAIL loop", "timed out after 50 ms", "1 passed, 1 failed"] {
+            assert!(text.contains(want), "{arg}: missing {want}: {text}");
+        }
+    }
+    std::fs::write(t.0.join("main.ct"), r#"test "no scalar helpers" { println("table only") }"#).unwrap();
+    let (code, text) = run("--jit");
+    assert_eq!(code, Some(0), "{text}");
+    assert!(text.contains("0 test leaves") && text.contains("table only") && text.contains("1 passed"), "{text}");
+    std::fs::write(t.0.join("main.ct"), r#"test "honest failure" { assert(false)? }"#).unwrap();
+    let (code, text) = run("--jit");
+    assert_eq!(code, Some(1), "{text}");
+    assert!(text.contains("1 failed") && text.contains("assert(false)"), "{text}");
+
+    std::fs::write(t.0.join("main.ct"), "/// ```\n/// println(\"dynamic doc\")\n/// ```\nfn documented() {}\n")
+        .unwrap();
+    let doc = t
+        .driver()
+        .env("CARROT_CC", t.0.join("no-such-linker"))
+        .args(["test", "--doc", "--jit", "-v", "-j1", "main.ct"])
+        .output()
+        .unwrap();
+    let text = format!("{}{}", String::from_utf8_lossy(&doc.stdout), String::from_utf8_lossy(&doc.stderr));
+    assert!(doc.status.success() && text.contains("dynamic doc") && text.contains("1 passed"), "{text}");
+}
+
+#[test]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+fn mixed_program_jit_passes_native_argv_cwd_env_streams_and_exit_without_a_linker() {
+    let source = r#"fn token(n: i64): i64 { n ^ 42 }
+fn main() {
+    let a = env.args()
+    assert(a.len() == 3)
+    assert(a[1].as_str() == "two words")
+    assert(a[2].as_str() == "café")
+    assert(env.get("CARROT_MIXED_JIT_VALUE").unwrap().as_str() == "from-parent")
+    assert(fs.exists("from-current-dir"))
+    assert(token(8) == 34)
+    print("flushed on exit")
+    eprintln("err from native app")
+    process.exit(17)
+}
+"#;
+    let t = fixture(source);
+    std::fs::write(t.0.join("from-current-dir"), b"").unwrap();
+    for mode in ["--backend=llvm", "--jit"] {
+        let mut cmd = t.driver();
+        cmd.env("CARROT_MIXED_JIT_VALUE", "from-parent").args([
+            "run",
+            mode,
+            "--offline",
+            "main.ct",
+            "--",
+            "two words",
+            "café",
+        ]);
+        if mode == "--jit" {
+            cmd.env("CARROT_CC", t.0.join("missing-linker"));
+        }
+        let out = cmd.output().unwrap();
+        assert_result("native process behavior", mode, &out, 17, b"flushed on exit");
+        assert_eq!(out.stderr, b"err from native app\n");
+    }
+}
+
+#[test]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+fn mixed_jit_executes_real_task_switch_os_thread_and_shared_static() {
+    // Do not settle for linking the context switcher: run a yielding task and a native thread.
+    // Both closures call a real Cranelift leaf through the canonical task/atomic runtime.
+    let t = fixture(
+        r#"use std.atomic.AtomicU64
+priv static COUNT: AtomicU64 = AtomicU64.new(10)
+fn token(x: i64): i64 { x ^ 73 }
+test "native scheduling crosses Cranelift and canonical task runtime" {
+    let t = task.spawn(|| {
+        task.yield()
+        let _ = COUNT.fetch_add(1)
+        token(9)
+    })
+    let h = thread.spawn(|| {
+        let _ = COUNT.fetch_add(2)
+        token(8)
+    })
+    assert_eq(t.join(), 64)?
+    assert_eq(h.join(), 65)?
+    assert_eq(COUNT.load(), 13)?
+    println("native task/thread/static parity")
+}
+"#,
+    );
+    for mode in ["--backend=llvm", "--jit"] {
+        let mut cmd = t.driver();
+        cmd.env("CARROT_NO_VERDICT_CACHE", "1").args(["test", mode, "--offline", "--lib", "-v", "-j1", "main.ct"]);
+        if mode == "--jit" {
+            cmd.env("CARROT_CC", t.0.join("no-linker"));
+        }
+        let out = cmd.output().unwrap();
+        let messages = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success()
+                && messages.contains("native task/thread/static parity")
+                && messages.contains("1 passed"),
+            "{mode}: {messages}"
+        );
+        assert_eq!(
+            messages.contains("1 test leaves; LLVM test harness; JIT; dynamic dispatcher"),
+            mode == "--jit",
+            "{mode}: {messages}"
+        );
+    }
+}

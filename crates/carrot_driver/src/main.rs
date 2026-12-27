@@ -63,6 +63,7 @@ mod static_profile;
 mod symbolize;
 mod targets;
 mod tasks;
+mod test_jit;
 mod test_runner;
 mod timings;
 mod vendor;
@@ -359,7 +360,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
                     return Err("`--backend` takes one backend".to_string());
                 }
             }
-            "--jit" if args.command == "run" => args.jit = flag_without_value(a, inline)?,
+            "--jit" if matches!(args.command.as_str(), "run" | "test") => args.jit = flag_without_value(a, inline)?,
             "--profile" => args.profile_name = Some(option_value(&mut it, inline, a, "a profile name")?),
             "-O" => {
                 let value = option_value(&mut it, inline, a, "an optimization level (0, 1, 2, 3, s, or z)")?;
@@ -1074,6 +1075,10 @@ pub(crate) fn parse_number(option: &str, value: &str) -> Result<usize, String> {
 const COMPILER_STACK: usize = 1 << 30;
 
 fn main() -> ExitCode {
+    // Bootstrap before compiler worker threads exist; only this child can execute JIT test code.
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(test_jit::CHILD)) {
+        return test_jit::child();
+    }
     let code = match std::thread::Builder::new().name("carrot".into()).stack_size(COMPILER_STACK).spawn(driver_main) {
         Ok(handle) => handle.join().unwrap_or(ExitCode::from(101)),
         Err(e) => {
@@ -1291,10 +1296,39 @@ fn driver_main() -> ExitCode {
         fuzz_target: None,
         verbose: args.verbose && matches!(args.command.as_str(), "build" | "run"),
     };
-    if args.command == "test" && args.backend == Some(dev_backend::Backend::Cranelift) && !args.doc_only {
-        return cli::usage_error("test", "explicit Cranelift currently requires --doc; ordinary test blocks use LLVM");
+    if args.command == "test"
+        && args.backend == Some(dev_backend::Backend::Cranelift)
+        && (args.metrics || args.mutate || args.interpret)
+    {
+        return cli::usage_error(
+            "test",
+            "explicit Cranelift is incompatible with metrics, mutation and interpreter modes",
+        );
     }
-    if jit_child || args.jit || (args.command != "test" && args.backend == Some(dev_backend::Backend::Cranelift)) {
+    if args.command == "test"
+        && args.jit
+        && (!cfg!(all(
+            feature = "cranelift",
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )) || args.backend == Some(dev_backend::Backend::Llvm)
+            || args.metrics
+            || args.mutate
+            || args.interpret
+            || args.release
+            || args.debug
+            || args.lto
+            || args.cross.is_some())
+    {
+        return cli::usage_error(
+            "test",
+            "--jit requires native Linux, a Cranelift-enabled compiler and uninstrumented O0 test mode",
+        );
+    }
+    if jit_child
+        || (args.jit && args.command != "test")
+        || (args.command != "test" && args.backend == Some(dev_backend::Backend::Cranelift))
+    {
         return dev_backend::dispatch(&args, &options, &argv, jit_child);
     }
     match args.command.as_str() {
@@ -2623,6 +2657,22 @@ fn compile_bin_with_policy(
     automatic_cranelift: bool,
     script_library: bool,
 ) -> Result<Compiled, ExitCode> {
+    compile_under_policy(target, output_dir, output, options, bin, automatic_cranelift, script_library, None)
+}
+
+/// The test policy applies to ordinary package tests only. It must not leak into benchmarks,
+/// build scripts, archive generation, instrumentation, cross builds or explicit LLVM builds.
+#[allow(clippy::too_many_arguments)]
+fn compile_under_policy(
+    target: &Path,
+    output_dir: &Path,
+    output: Option<&Path>,
+    options: &CompileOptions,
+    bin: Option<&str>,
+    automatic_cranelift: bool,
+    script_library: bool,
+    test_policy: Option<dev_backend::TestPolicy>,
+) -> Result<Compiled, ExitCode> {
     let record_timings = timings::is_active();
     let unit_start = if record_timings { timings::session_elapsed() } else { std::time::Duration::ZERO };
     let unit_instant = std::time::Instant::now();
@@ -2835,6 +2885,7 @@ fn compile_bin_with_policy(
                 &recorded_warnings,
                 &libraries,
                 automatic_cranelift,
+                test_policy,
             )?
         }
     }
@@ -2910,6 +2961,7 @@ fn write_executable(
     warnings: &str,
     libraries: &library_code::Libraries<'_>,
     automatic: bool,
+    test_policy: Option<dev_backend::TestPolicy>,
 ) -> Result<(), ExitCode> {
     // Use the ordinary package fingerprint and atomic publication regardless of which
     // backend accepts this checked graph. A rejected automatic trial emits no executable.
@@ -2917,7 +2969,18 @@ fn write_executable(
         if automatic && rust_libs.is_empty() && dev_backend::try_automatic(program, sources, loaded, out, options)? {
             return Ok(());
         }
-        emit_program_cached(
+        let sidecar = if let Some(policy) = test_policy {
+            dev_backend::test_sidecar(policy, program, sources, loaded, options)?
+        } else {
+            None
+        };
+        if test_policy.is_some_and(|p| p.jit) {
+            if program.tests.is_empty() && program.test_hooks.is_empty() && program.fuzzes.is_empty() {
+                return Ok(());
+            }
+            return test_jit::prepare(program, sources, loaded, options, rust_libs, sidecar.as_ref(), out);
+        }
+        emit_program_with_sidecar(
             program,
             sources,
             &loaded.stem,
@@ -2929,8 +2992,14 @@ fn write_executable(
             Product::Program,
             Some(libraries),
             record,
+            sidecar.as_ref(),
         )
     };
+    // A strict request must prove a body was actually lowered; never satisfy that request with
+    // an automatic fallback executable. The regular automatic test cache is separate from LLVM.
+    if test_policy.is_some_and(|p| p.strict) {
+        return emit(output, None, None);
+    }
     let Some(plan) = artifact::Plan::for_build(
         loaded,
         files,
@@ -2939,7 +3008,7 @@ fn write_executable(
         rust_libs,
         warnings,
         options,
-        automatic,
+        automatic || test_policy.is_some(),
     ) else {
         return emit(output, None, None);
     };
@@ -3187,6 +3256,37 @@ pub(crate) fn emit_program_cached(
     libraries: Option<&library_code::Libraries<'_>>,
     relink: Option<&artifact::Plan>,
 ) -> Result<(), ExitCode> {
+    emit_program_with_sidecar(
+        program,
+        sources,
+        stem,
+        output,
+        options,
+        rust_libs,
+        loaded,
+        object_cache,
+        product,
+        libraries,
+        relink,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_program_with_sidecar(
+    program: &carrot_tir::Program,
+    sources: &SourceMap,
+    stem: &str,
+    output: &Path,
+    options: &CompileOptions,
+    rust_libs: &[String],
+    loaded: &package::Workspace,
+    object_cache: Option<carrot_codegen::ObjectCache>,
+    product: Product,
+    libraries: Option<&library_code::Libraries<'_>>,
+    relink: Option<&artifact::Plan>,
+    sidecar: Option<&dev_backend::TestSidecar>,
+) -> Result<(), ExitCode> {
     let fail = |msg: String| {
         eprintln!("error: {msg}");
         ExitCode::from(2)
@@ -3230,7 +3330,11 @@ pub(crate) fn emit_program_cached(
         emit_asm: artifact(emit::EmitKind::Asm),
         asm_syntax: emit.map_or(Default::default(), |e| e.asm_syntax),
         sanitize: options.sanitize,
-        object_cache,
+        // The ordinary CGU object cache keys are not a proof of which process owns a test body.
+        // Keep them out of mixed builds; the dedicated Cranelift leaf cache remains available.
+        object_cache: if sidecar.is_some() { None } else { object_cache },
+        test_sidecar: sidecar.map(|s| s.names.clone()).unwrap_or_default(),
+        jit_test_dispatch: false,
         library_code: carrot_codegen::LibraryCode::Inline,
         library_functions: Default::default(),
         local_prefix: "carrot.cgu".to_string(),
@@ -3324,7 +3428,11 @@ pub(crate) fn emit_program_cached(
             pgo_object(&dir.path, &ir, profile, options.profile.opt_level).map_err(fail)?;
             vec![dir.path.join(if cfg!(windows) { "program.pgo.obj" } else { "program.pgo.o" })]
         }
-        None => objects.into_iter().chain(archives.into_iter().flat_map(|a| a.paths)).collect(),
+        None => objects
+            .into_iter()
+            .chain(sidecar.map(|s| s.object.clone()))
+            .chain(archives.into_iter().flat_map(|a| a.paths))
+            .collect(),
     };
     let program_options = LinkOptions::program(options);
     let link_opts = LinkOptions {

@@ -1,0 +1,26 @@
+//@ compile-fail
+
+// A CL12 lent closure has the same retention effect as its original. RF5c
+// must reject the call with the retaining callback, not the generic forwarding
+// `&mut *f` inside the callee.
+fn with_local<F: FnMut(&String): ()>(f: F) {
+    let text = "local".to_string()
+    let mut f = f
+    f(&text)
+}
+
+fn forward<F: FnMut(&String): ()>(f: &mut F) {
+    with_local(&mut *f)
+}
+
+fn main() {
+    let mut sizes = List<usize>.new()
+    {
+        let mut size = |text: &String| { sizes.push(text.len()) }
+        forward(&mut size)
+    }
+    assert_eq(sizes, [5 as usize].to_list())
+    let mut kept = List<&String>.new()
+    let mut keep = |text: &String| { kept.push(text) }
+    forward(&mut keep) //~ E0123
+}

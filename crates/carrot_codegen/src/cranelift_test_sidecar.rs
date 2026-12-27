@@ -47,19 +47,15 @@ impl Visit for Pure {
     }
 }
 
-/// Write a relocatable *without* process entry, runtime, statics, or archive ownership changes.
-/// Empty selection never writes an object. Map keys refer to checked names only in the entry
-/// package; public C functions and already-compiled dependency symbols are excluded.
-pub fn emit_test_sidecar(
+/// Admit exactly those bodies whose native ABI and effects are independent of the test runtime.
+pub(super) fn selection(
     program: &Program,
-    sources: &SourceMap,
-    path: &Path,
+    entry_files: std::ops::Range<usize>,
     options: &CraneliftOptions,
-    cache: Option<&crate::ObjectCache>,
-) -> Result<BTreeMap<String, String>, String> {
+) -> BTreeMap<usize, String> {
     let mut names = BTreeMap::new();
-    if !(native_linux() || native_apple_aot() || native_windows_aot()) || program.tests.is_empty() {
-        return Ok(names);
+    if !(native_linux() || native_apple_aot() || native_windows_aot()) {
+        return names;
     }
     let reach =
         Selection { program, library_code: crate::LibraryCode::Inline, library: false, owned: &[], imported: &[] }
@@ -70,9 +66,18 @@ pub fn emit_test_sidecar(
         .map(|e| e.symbol.as_str())
         .chain(program.functions.made().filter(|(_, f)| f.exported).map(|(_, f)| f.name.as_str()))
         .collect();
-    let mut ids = Vec::new();
+    // Distinct instantiations with the same spelling must not alias an object symbol.
+    let mut seen = HashSet::new();
+    let mut duplicate = HashSet::new();
+    for (_, f) in program.functions.made() {
+        if !seen.insert(f.name.as_str()) {
+            duplicate.insert(f.name.as_str());
+        }
+    }
     for (id, f) in program.functions.made() {
         if !reach.functions[id]
+            || !entry_files.contains(&(f.span.file.0 as usize))
+            || duplicate.contains(f.name.as_str())
             || !f.body_checked
             || f.symbolic
             || f.exported
@@ -97,12 +102,27 @@ pub fn emit_test_sidecar(
         if occupied.contains(name.as_str()) {
             continue;
         }
-        ids.push(id);
-        names.insert(f.name.clone(), name);
+        names.insert(id, name);
     }
-    if ids.is_empty() {
+    names
+}
+
+/// Write a relocatable *without* process entry, runtime, statics, or archive ownership changes.
+/// Empty selection never writes an object. Map keys are checked function IDs in the entry
+/// package; public C functions and already-compiled dependency symbols are excluded.
+pub fn emit_test_sidecar(
+    program: &Program,
+    sources: &SourceMap,
+    entry_files: std::ops::Range<usize>,
+    path: &Path,
+    options: &CraneliftOptions,
+    cache: Option<&crate::ObjectCache>,
+) -> Result<BTreeMap<usize, String>, String> {
+    let names = selection(program, entry_files, options);
+    if names.is_empty() {
         return Ok(names);
     }
+    let ids = names.keys().copied().collect::<Vec<_>>();
     let builder = ObjectBuilder::new(native_isa(Output::Object(cache))?, "carrot-test-leaves", default_libcall_names())
         .map_err(|e| e.to_string())?;
     let mut module = ObjectModule::new(builder);
@@ -110,8 +130,7 @@ pub fn emit_test_sidecar(
     for &id in &ids {
         let f = &program.functions[id];
         let sig = signature(&module, program, f, false)?;
-        functions[id] =
-            Some(module.declare_function(&names[&f.name], Linkage::Export, &sig).map_err(|e| e.to_string())?);
+        functions[id] = Some(module.declare_function(&names[&id], Linkage::Export, &sig).map_err(|e| e.to_string())?);
     }
     define_bodies(
         program,

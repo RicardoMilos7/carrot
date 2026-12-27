@@ -1,5 +1,4 @@
 use super::*;
-use crate::CpuBaseline;
 use inkwell::{
     OptimizationLevel,
     context::Context,
@@ -14,32 +13,39 @@ fn every_destination_verifies_and_guards_the_instructions() {
     let cx = Context::create();
     for (target, _) in Target::SUPPORTED {
         let triple = TargetTriple::create(target.backend_triple());
-        let machine = LlvmTarget::from_triple(&triple)
-            .unwrap()
-            .create_target_machine(
-                &triple,
-                CpuBaseline::Generic.spelling(),
-                "",
-                OptimizationLevel::Default,
-                if target.is_wasm() { RelocMode::Static } else { RelocMode::PIC },
-                CodeModel::Default,
-            )
-            .unwrap();
-        for kernel in KERNELS {
-            let text = ir(target, kernel);
-            let bytes = MemoryBuffer::create_from_memory_range_copy(text.as_bytes(), "hash");
-            let module = cx.create_module_from_ir(bytes).unwrap_or_else(|e| panic!("{target:?} {kernel:?}: {e}"));
-            module.set_triple(&triple);
-            module.set_data_layout(&machine.get_target_data().get_data_layout());
-            module.verify().unwrap();
-            let object = machine.write_to_memory_buffer(&module, FileType::Object).unwrap();
-            assert!(!object.as_slice().is_empty(), "{target:?} {kernel:?}");
-            if target.is_wasm() {
-                assert!(!text.contains("target-features"));
-            } else {
-                // Only the kernel may use the extra instructions, and only a mask that names it reaches it.
-                assert!(text.contains(&format!("target-features\"=\"{}\"", kernel.features(target.arch))));
-                assert!(text.contains("br i1 %has, label %run, label %none"));
+        let tuned = match target.arch {
+            Arch::X86_64 => "+avx2,+pclmul,+sha,+sse4.2",
+            Arch::Aarch64 => "+neon,+sha2,+crc",
+            Arch::Wasm32 => "+simd128",
+        };
+        for cpu in [CpuBaseline::GENERIC, CpuBaseline::GENERIC.with_features(tuned).unwrap()] {
+            let machine = LlvmTarget::from_triple(&triple)
+                .unwrap()
+                .create_target_machine(
+                    &triple,
+                    cpu.spelling(),
+                    &cpu.llvm_features(),
+                    OptimizationLevel::Default,
+                    if target.is_wasm() { RelocMode::Static } else { RelocMode::PIC },
+                    CodeModel::Default,
+                )
+                .unwrap();
+            for kernel in KERNELS {
+                let text = ir(target, cpu, kernel);
+                let bytes = MemoryBuffer::create_from_memory_range_copy(text.as_bytes(), "hash");
+                let module = cx.create_module_from_ir(bytes).unwrap_or_else(|e| panic!("{target:?} {kernel:?}: {e}"));
+                module.set_triple(&triple);
+                module.set_data_layout(&machine.get_target_data().get_data_layout());
+                module.verify().unwrap();
+                let object = machine.write_to_memory_buffer(&module, FileType::Object).unwrap();
+                assert!(!object.as_slice().is_empty(), "{target:?} {kernel:?}");
+                if !cpurt::possible(target, cpu, kernel.lane()) {
+                    assert!(!text.contains("target-features"));
+                } else {
+                    // Only the kernel may use the extra instructions, and only a mask that names it reaches it.
+                    assert!(text.contains(&format!("target-features\"=\"{}\"", kernel.features(target.arch))));
+                    assert!(text.contains("br i1 %has, label %run, label %none"));
+                }
             }
         }
     }
@@ -90,13 +96,18 @@ fn native_kernels_match_the_portable_hashes_at_every_length_and_offset() {
     LlvmTarget::initialize_native(&InitializationConfig::default()).unwrap();
     let cx = Context::create();
     let data: Vec<u8> = (0..1200u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+    // A CI lane or operator can run this on a certified/pinned CPU. Never derive
+    // permission for optional instructions from whichever CPU happens to run rustc.
+    let cpu =
+        CpuBaseline::GENERIC.with_features(&std::env::var("CARROT_TEST_CPU_FEATURES").unwrap_or_default()).unwrap();
+    cpu.check(Target::host().arch).unwrap();
     for kernel in KERNELS {
-        let text = ir(Target::host(), kernel);
+        let text = ir(Target::host(), cpu, kernel);
         let bytes = MemoryBuffer::create_from_memory_range_copy(text.as_bytes(), "hash");
-        let engine =
-            cx.create_module_from_ir(bytes).unwrap().create_jit_execution_engine(OptimizationLevel::Default).unwrap();
-        // SAFETY: this is the ABI of the native target's entry point, and the engine outlives every call.
-        let entry = unsafe { engine.get_function::<Entry>(&kernel.entry()) }.unwrap();
+        let module = cx.create_module_from_ir(bytes).unwrap();
+        let image = crate::native_test_image::NativeTestImage::new(module, &[&kernel.entry()]);
+        // SAFETY: this is the ABI of the native target's entry point, and the image outlives every call.
+        let entry: Entry = unsafe { image.function(&kernel.entry()) };
         let (least, block) = kernel.sizes();
         let mut ran = false;
         for start in 0..17 {
@@ -106,7 +117,7 @@ fn native_kernels_match_the_portable_hashes_at_every_length_and_offset() {
                 for allow in [u32::MAX, kernel.bit(), 0, !kernel.bit()] {
                     let mut state = before;
                     // SAFETY: the state has the eight words the largest kernel writes, and the input is `len` bytes.
-                    let took = unsafe { entry.call(state.as_mut_ptr(), input.as_ptr(), len, allow) };
+                    let took = unsafe { entry(state.as_mut_ptr(), input.as_ptr(), len, allow) };
                     if took > 0 {
                         ran = true;
                         assert_eq!(took, len / block as usize * block as usize);
@@ -122,6 +133,9 @@ fn native_kernels_match_the_portable_hashes_at_every_length_and_offset() {
                 }
             }
         }
-        println!("{kernel:?}: {}", if ran { "hardware" } else { "not available on this CPU" });
+        if Target::host().arch == Arch::X86_64 && cpurt::x86_deployment(cpu) & kernel.lane() != 0 {
+            assert!(ran, "explicitly certified {kernel:?} never consumed data");
+        }
+        println!("{kernel:?}: {}", if ran { "hardware" } else { "scalar" });
     }
 }

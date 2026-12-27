@@ -1,0 +1,45 @@
+use std.time.Instant
+
+// Reproducible interactive-export workload for #2145. Construction, verification and file I/O are not timed.
+use images.{ColorType, Image, PngFilter, PngOptions, decode, encode_png_with}
+
+fn main(): Result<()> {
+    let mut pixels = List<u8>.with_capacity(1200 * 750 * 4)
+    for y in 0..750 {
+        for x in 0..1200 {
+            // Alternating report tiles, each with a small lighting gradient and solid borders.
+            let tile = (x / 74 + 3 * (y / 38)) % 16
+            let shade = (x % 74 + y % 38) / 8
+            let edge = x % 74 == 0 || y % 38 == 0
+            pixels.push(if edge { 20 } else { (60 + tile * 7 + shade) as u8 })
+            pixels.push(if edge { 24 } else { (180 - tile * 5 + shade) as u8 })
+            pixels.push(if edge { 25 } else { (150 + tile * 3 - shade) as u8 })
+            pixels.push(255)
+        }
+    }
+    let img = Image.from_raw(1200, 750, ColorType.Rgba8, pixels)?
+    let arguments = env.args()
+    for iteration in 0..8 {
+        for j in 0..4 {
+            let mode = if iteration % 2 == 0 { j } else { 3 - j }
+            let options = match mode {
+                0 => PngOptions.default(),
+                1 => PngOptions.fast(),
+                2 => PngOptions { level: 1, filter: PngFilter.Sub },
+                _ => PngOptions { level: 0, filter: PngFilter.NoFilter },
+            }
+            let start = Instant.now()
+            let encoded = encode_png_with(&img, options)?
+            let elapsed = start.elapsed().as_secs_f64() * 1000.0
+            if iteration == 0 {
+                assert_eq(decode(encoded.as_slice())?, img)
+                if arguments.len() > 1 {
+                    fs.write("{arguments[1]}/preset-{mode}.png", encoded.as_slice())?
+                }
+            } else {
+                println("{iteration},{mode},{elapsed},{encoded.len()}")
+            }
+        }
+    }
+    Result.Ok(())
+}

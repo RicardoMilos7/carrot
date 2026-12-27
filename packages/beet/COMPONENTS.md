@@ -127,8 +127,8 @@ Name  Ada
   and control characters appear as text.
 - `Code` and `CodeView` show source with line numbers. `Code.new(text, "rs")` knows Carrot, Rust, C, JavaScript, Go,
   Python, shell, JSON and TOML. `Code.with_tokens` takes tokens from your own parser.
-- `Picture` and `PictureView` draw pixels with half blocks. `color_level` selects fewer colors, or characters for a
-  terminal without any. Terminal graphics protocols such as Kitty and Sixel are not supported.
+- `Picture` and `PictureView` draw negotiated Kitty RGBA images or eight-color Sixel bitmaps in a live app, falling back
+  to Unicode half blocks. Choose Braille, monochrome or an explicit protocol/cell size with `GraphicsSettings`.
 
 ## Themes and animation
 

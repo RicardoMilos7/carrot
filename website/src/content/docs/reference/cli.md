@@ -63,20 +63,31 @@ temporarily invalid. See the
 ### Experimental development backend
 
 On native Linux, a compiler built with `cargo build -p carrot_driver --features cranelift` can opt in
-to Cranelift for standalone scalar programs:
+to Cranelift for eligible dev programs, package examples and tests:
 
 ```console
 $ carrot build --backend cranelift -o hello hello.ct
 $ carrot run --backend cranelift hello.ct
 $ carrot run --jit hello.ct
+$ carrot run --jit -p app --example basic
+$ carrot test --jit -p app
 ```
 
 On a feature-enabled compiler, `CARROT_CRANELIFT_LEAF_CACHE=1 carrot build --backend cranelift` enables a bounded cache of unchanged, relocation-free native functions. It lives in the project's build directory and is never used by JIT or LLVM. Add `CARROT_TRACE_CRANELIFT_CACHE=1` to see how many functions were reused after an edit.
 
 The JIT runs in a child process and skips system linking. This is a limited dev-mode experiment,
 not selected automatically. A feature-enabled driver on x86-64 Linux can select Cranelift AOT by default
-for simple standalone dev programs. It uses LLVM when the program needs unsupported runtime behaviour.
-`--backend llvm` pins LLVM, and release builds and tests still use LLVM.
+for supported programs and ordinary tests with eligible scalar helpers. Unmarked development tests
+retain the native runtime and allocator; `test --backend llvm` forces the canonical backend. Release
+and instrumented builds keep LLVM.
+
+On supported native Linux hosts, `test --jit` runs each case without a system linker or temporary
+native executable. The Cranelift dispatcher selects the test; canonical runtime code executes in the
+same isolated process. Working directories, failures, snapshots and captured output still belong
+to the normal runner. Use `-v` for backend selection. Run applications using
+`carrot run --jit . -- arg1 arg2`; a supported mixed program can use the normal environment, cwd
+and process arguments. JIT is not supported on Windows or macOS; eligible native O0 tests on
+Apple Silicon or Windows x64 can explicitly use `test --backend cranelift` instead.
 
 A baseline is a deployment requirement, not a feature probe on the developer's computer. For example, the
 standard library's UTF-8 validator skips a long initial ASCII run, and the JSON reader scans long string literals
@@ -456,6 +467,15 @@ If every machine you deploy to supports x86-64-v3, set
 is a named AArch64 baseline. The compiler checks the target architecture
 but does **not** check the CPU of the machine that eventually runs the binary.
 
+For a known fleet you can also promise individual instructions:
+`target-features = "+sse4.1,+pclmul,+sha"` on x86-64, or
+`target-features = "+simd128"` for Wasm engines that all support SIMD.
+The compiler rejects unknown names and options for the wrong destination. Leave
+the string empty for portable deployments: a nonempty setting can place those
+instructions anywhere in the program, not just inside runtime-dispatched kernels.
+Features and CPU name are inherited independently. Different settings never reuse
+incompatible objects or package code.
+
 ### Inspecting experimental codegen-unit reuse
 
 For a native LLVM **package executable** compiled with library code inline, set
@@ -560,11 +580,16 @@ while the daemon stays up. Set `CARROT_NO_VERDICT_CACHE=1` to force execution. S
 
 After a declaration edit, the compiler can reuse small functions that call named functions, read scalar constants or project scalar fields from plain records. Adding a different record or moving a function does not by itself invalidate these bodies. Changing an imported function’s signature, a used field type or a used constant rechecks its consumers. Calls through traits, borrow summaries and other dependencies that cannot be proven unchanged still take the ordinary checking path.
 
-### Choosing a backend for documentation tests
+### Choosing a development backend for tests
 
 `carrot test --doc --backend llvm` forces LLVM. On a compiler built with the Cranelift feature,
 `carrot test --doc --backend cranelift` builds eligible uninstrumented O0 examples on native Linux
 (x86-64/ARM64), macOS (including Apple silicon), and Windows MSVC x64
 and reports unsupported examples rather than silently using LLVM. Without an override, only native Linux x86-64
-tries this backend automatically. Unsupported examples and ordinary test dispatchers keep LLVM. Each runnable example still executes in its own
-child process with the usual output checks and timeout.
+tries this backend automatically. Each runnable example still executes in its own child process with the usual output checks and timeout.
+
+Use `carrot test --lib --backend cranelift -v` to exercise Cranelift on the ordinary test blocks in a package.
+Cranelift builds the reachable pure 32/64-bit integer helpers it supports, and the standard LLVM dispatcher
+calls those functions. Strings, structured test failures, timeouts, snapshots and leak checks keep the normal
+runtime. The verbose report says how many helpers used Cranelift. If none qualify, an explicit request
+reports that instead of silently passing with LLVM. Use `--backend llvm` as a comparison.

@@ -1,0 +1,22 @@
+//@ run
+//> 162 81 80
+
+// The first root is a static. Replaying only its integer would leave the later constants
+// unevaluated when they are embedded in main; a full replay restores every materialized value.
+static DISPLAY: i32 = SIDE + SIDE
+const SIDE: i32 = LEAF + 1
+const LEAF: i32 = counted()
+
+fn counted(): i32 {
+    let stride: i32 = 2
+    let mut total: i32 = 0
+    let mut bump = || { total = total + stride }
+    for _i in 0..40 {
+        bump()
+    }
+    total
+}
+
+fn main() {
+    println("{DISPLAY} {SIDE} {LEAF}")
+}

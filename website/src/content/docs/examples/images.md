@@ -18,6 +18,24 @@ Runnable example packages live in
 - [`gif_animation`](https://github.com/RicardoMilos7/carrot/tree/main/packages/images/examples/gif_animation) —
   construct a multi-frame `GifAnimation` with per-frame delays and transparency, encode it, and decode the frames back.
 
+## Choose PNG export speed
+
+Use `encode_png_with(&image, PngOptions.fast())` for previews or reports. It uses zlib level 1.
+The existing `encode_png(&image)` keeps its default level 6 and unfiltered scanlines. For custom
+settings, `PngOptions { level: 0, filter: PngFilter.NoFilter }` stores uncompressed scanlines;
+level 9 spends more CPU searching for matches. `PngFilter.Sub` differences neighboring pixels
+on each row, which can help smooth gradients. All options preserve the pixels exactly.
+
+```carrot
+use images.{Image, PngOptions, Rgba, decode, encode_png_with}
+
+fn main() {
+    let image = Image.filled(40, 30, Rgba.rgb(10, 40, 70)).unwrap()
+    let preview = encode_png_with(&image, PngOptions.fast()).unwrap()
+    assert_eq(decode(preview.as_slice()).unwrap(), image)
+}
+```
+
 ## Decode APNG frames
 
 `images.decode_apng` reads an animated PNG. It is a named decoder rather than part of the GIF API: the default image

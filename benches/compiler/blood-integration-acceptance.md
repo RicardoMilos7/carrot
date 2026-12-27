@@ -14,7 +14,7 @@ The code-generation follow-up at `d66f429a` passed workspace formatting and stri
 
 - Native Windows/macOS/mobile execution and real device/accessibility/hardware acceptance require hosted CI or physical devices. Cross-emitted COFF/Mach-O/ELF objects and relocatable links are not native OS runs.
 - Native Unix-domain socket binding is denied by the local cloud policy. The corresponding stdio and fallback paths were exercised; the strict socket tests are retained for CI.
-- Ordinary tests still use LLVM. Cranelift was extended for eligible doc tests and optional per-function AOT backing; the existing AOT object is not a linkable sidecar for the ordinary LLVM harness. See [the actual ELF probe](../../docs/compiler-performance-1486.md#ordinary-test-blocks-current-mixed-backend-boundary).
+- At the acceptance snapshots above, ordinary tests still used LLVM. Standalone Cranelift AOT objects were not linkable test sidecars. The subsequent #2031 work added ABI-checked test sidecars and an opt-in Linux mixed JIT; see [mixed native tests](../../docs/compiler-performance-1486.md#mixed-native-tests-2031) for the updated backend boundaries and measurements.
 - Direct archive emission and unit IR reuse remain guarded rather than silently forcing defaults without sufficient target/ownership and whole-command evidence.
 - The unprofitable little-endian wide-load experiment was excluded. IPv4 compatibility costs and the controlled UDP mitigation are recorded in [the IPv4 receipt](ipv4/README.md); the mitigation does not establish a TCP gain.
 

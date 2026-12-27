@@ -73,6 +73,10 @@ pub(crate) struct Plan {
 }
 
 impl Plan {
+    pub(crate) fn caches_unit_ir(&self) -> bool {
+        self.ir_keys.is_some()
+    }
+
     /// The actual LLVM optimization tier after hot/cold ownership is settled; part of each IR key.
     pub(crate) fn unit_level(&self, index: usize) -> crate::OptLevel {
         self.levels[index]
@@ -112,7 +116,7 @@ fn eligible(opts: &Options) -> bool {
 
 /// The number of expressions in `body`, counting no further than `limit`. An array of literals counts as one: it is
 /// a constant, not code (a `const` made by `embed` can be an array of 65,536 of them).
-fn expressions(body: &tir::Block, limit: usize) -> usize {
+pub(crate) fn expressions(body: &tir::Block, limit: usize) -> usize {
     use tir::visit::{Visit, walk_expr};
     struct Count(usize, usize);
     impl Visit for Count {

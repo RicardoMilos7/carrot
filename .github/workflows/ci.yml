@@ -615,6 +615,14 @@ jobs:
       - name: Check the beet package
         if: matrix.part == 'tools-pkg-runtime'
         run: target/carrot_test_driver check_beet
+      - name: Exercise Beet native pictures in Kitty and Sixel xterm
+        if: matrix.part == 'tools-pkg-runtime'
+        run: |
+          bash .github/scripts/retry.sh sudo apt-get install -y --no-install-recommends kitty xterm xvfb xauth xfonts-base fonts-dejavu-core libgl1-mesa-dri imagemagick python3-pil
+          target/ci/carrot build packages/beet/examples/native_pictures.ct -o "$RUNNER_TEMP/beet-pictures"
+          target/ci/carrot build tests/beet/native_error.ct -o "$RUNNER_TEMP/beet-picture-error"
+          python3 tests/beet/verify_pictures.py "$RUNNER_TEMP/beet-pictures" --failure-fixture "$RUNNER_TEMP/beet-picture-error"
+          bash tests/beet/live-pictures.sh "$RUNNER_TEMP/beet-pictures"
       - name: Check the collections package
         if: matrix.part == 'tools-pkg-data'
         run: target/carrot_test_driver check_collections

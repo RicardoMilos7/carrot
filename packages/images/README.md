@@ -32,6 +32,24 @@ fn main() {
 | PNM | Yes | Yes | P1–P6 (PBM, PGM, PPM) and P7 PAM |
 | TIFF | Yes | Yes | Baseline TIFF (`II` and `MM`), uncompressed, PackBits, and Deflate; Gray, RGB, RGBA, Palette |
 
+## Choose PNG export speed
+
+Use `encode_png_with(&image, PngOptions.fast())` for previews or reports. It uses zlib level 1.
+The existing `encode_png(&image)` keeps its default level 6 and unfiltered scanlines. For custom
+settings, `PngOptions { level: 0, filter: PngFilter.NoFilter }` stores uncompressed scanlines;
+level 9 spends more CPU searching for matches. `PngFilter.Sub` differences neighboring pixels
+on each row, which can help smooth gradients. All options preserve the pixels exactly.
+
+```carrot
+use images.{Image, PngOptions, Rgba, decode, encode_png_with}
+
+fn main() {
+    let image = Image.filled(40, 30, Rgba.rgb(10, 40, 70)).unwrap()
+    let preview = encode_png_with(&image, PngOptions.fast()).unwrap()
+    assert_eq(decode(preview.as_slice()).unwrap(), image)
+}
+```
+
 ## Decode and encode APNG frames
 
 APNG goes through explicitly named functions, not the GIF facade: an APNG has a default image that may sit

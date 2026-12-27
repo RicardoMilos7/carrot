@@ -253,7 +253,7 @@ fn compute(p: &Program, src: &SourceMap, name: &str, o: &Options, plan: &Plan) -
         triple.as_str().to_str().ok()?,
         carrot_tir::target::current().triple(),
         o.opt_level.spelling(),
-        o.target_cpu.spelling(),
+        &o.target_cpu.cache_key(),
         &plan.prefix,
     ] {
         part(&mut shared, s.as_bytes());

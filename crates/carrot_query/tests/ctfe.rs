@@ -194,3 +194,213 @@ fn a_costly_compile_time_condition_replays_but_a_changed_build_fact_selects_a_ne
     assert_ne!(no, yes, "the CE4 branch must change");
     assert_eq!(no, body(&mut db(&changed, None, None)));
 }
+
+/// Only TOTAL is evaluated as a root; its transitive reads of later declarations initialize
+/// LEAF then MIDDLE. The second read of MIDDLE must not make it an external cache input.
+const LAZY: &str = r#"
+fn leaf(n: i32): i32 {
+    let mut sum = 0
+    for _i in 0..n { sum = sum + 2 }
+    sum
+}
+fn middle(): i32 { LEAF + 3 }
+fn total(): i32 { MIDDLE + MIDDLE }
+const TOTAL: i32 = total()
+const MIDDLE: i32 = middle()
+const LEAF: i32 = leaf(100)
+fn spare(): i32 { 99 }
+fn main() { }
+"#;
+
+#[test]
+fn forward_constant_graph_is_replayed_atomically_in_memory_and_on_disk() {
+    fn values(db: &mut Db) -> ([i128; 3], Vec<usize>) {
+        let a = db.analyze().unwrap();
+        assert!(!a.diagnostics.has_errors(), "{}", a.diagnostics.render(db.sources()));
+        let p = a.program.unwrap();
+        let wanted = ["TOTAL", "MIDDLE", "LEAF"].map(|name| {
+            let c = p.consts.iter().find(|c| c.name.ends_with(name)).unwrap();
+            let ExprKind::Int(n) = c.value.kind else { panic!("failed to materialize {name}") };
+            n
+        });
+        (wanted, p.evaluated.iter().map(|f| f.0).collect())
+    }
+
+    let dir = std::env::temp_dir().join(format!("carrot-ctfe-lazy-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cache = Some(dir.join("app.ctincr"));
+    let mut live = db(LAZY, cache.clone(), None);
+    let initial = values(&mut live);
+    assert_eq!(initial.0, [406, 203, 200]);
+    assert!(initial.1.len() >= 3);
+    assert!(live.stats().const_stored > 0, "{:?}", live.stats());
+    for src in [LAZY.to_owned(), LAZY.replace("99", "1001")] {
+        live.set_file("main.ct", &src);
+        for mut warm in [None, Some(db(&src, cache.clone(), None))] {
+            let d = warm.as_mut().unwrap_or(&mut live);
+            assert_eq!(values(d), initial);
+            assert!(d.stats().const_hits > 0, "{:?}", d.stats());
+        }
+    }
+
+    for (from, to, expected) in [
+        ("+ 2", "+ 1", [206, 103, 100]),
+        ("leaf(100)", "leaf(20)", [86, 43, 40]),
+        ("LEAF + 3", "LEAF + 8", [416, 208, 200]),
+    ] {
+        let src = LAZY.replace(from, to);
+        live.set_file("main.ct", &src);
+        let got = values(&mut live);
+        assert_eq!(got.0, expected);
+        assert_eq!(got, values(&mut db(&src, None, None)));
+    }
+    for (src, steps, diagnostic) in [
+        (LAZY.replace("LEAF + 3", "LEAF / 0"), None, "E0222"),
+        (LAZY.replace("LEAF + 3", "TOTAL + 3"), None, "E0009"),
+        (LAZY.to_owned(), Some(20), "E0225"),
+    ] {
+        let mut warm = db(&src, cache.clone(), steps);
+        let got = warm.analyze().unwrap().diagnostics.render(warm.sources());
+        let mut fresh = db(&src, None, steps);
+        assert_eq!(got, fresh.analyze().unwrap().diagnostics.render(fresh.sources()));
+        assert!(got.contains(diagnostic), "{got}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn changing_only_a_closed_over_computation_invalidates_its_root_and_preserves_diagnostics() {
+    let src = r#"
+fn work(): i32 {
+    let base = 5
+    let mut sum = 0
+    let mut add = || { sum = sum + base }
+    for _i in 0..100 { add() }
+    sum
+}
+const TOTAL: i32 = work()
+fn main() {}
+"#;
+    let mut live = db(src, None, None);
+    assert_eq!(checked(&mut live).0, 500);
+    assert!(live.stats().const_stored > 0, "{:?}", live.stats());
+    assert_eq!(checked(&mut live).0, 500);
+    assert!(live.stats().const_hits > 0, "{:?}", live.stats());
+    let change = src.replace("+ base", "- base");
+    live.set_file("main.ct", &change);
+    let got = checked(&mut live);
+    assert_eq!(got.0, -500);
+    assert_eq!(got, checked(&mut db(&change, None, None)));
+    let panic = src.replace("+ base", "+ base / 0");
+    live.set_file("main.ct", &panic);
+    let got = live.analyze().unwrap().diagnostics.render(live.sources());
+    assert!(got.contains("E0222"), "{got}");
+    let mut fresh = db(&panic, None, None);
+    assert_eq!(got, fresh.analyze().unwrap().diagnostics.render(fresh.sources()));
+}
+
+#[test]
+fn an_already_initialized_input_is_not_the_same_as_a_pending_one_under_a_step_budget() {
+    // At 600 steps, each accumulate() finishes on its own. TOTAL cannot also initialize
+    // LEAF within this budget. Only the unrelated prime() body changes, never LEAF's value.
+    let preloaded = r#"
+fn accumulate(): i32 {
+    let mut n = 0
+    for _i in 0..100 { n = n + 1 }
+    n
+}
+fn prime(): i32 { LEAF }
+const FIRST: i32 = prime()
+const TOTAL: i32 = LEAF + accumulate()
+const LEAF: i32 = accumulate()
+fn main() {}
+"#;
+    let pending = preloaded.replace("fn prime(): i32 { LEAF }", "fn prime(): i32 { 0 }");
+    let dir = std::env::temp_dir().join(format!("carrot-ctfe-step-state-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cache = Some(dir.join("app.ctincr"));
+    let mut live = db(preloaded, cache.clone(), Some(600));
+    assert_eq!(checked(&mut live).0, 200);
+    assert_eq!(checked(&mut live).0, 200);
+    assert!(live.stats().const_hits >= 2, "{:?}", live.stats());
+    let mut fresh = db(&pending, None, Some(600));
+    let expected = fresh.analyze().unwrap().diagnostics.render(fresh.sources());
+    let line = pending.lines().position(|l| l.starts_with("const TOTAL")).unwrap() + 1;
+    assert!(expected.contains(&format!("main.ct:{line}:7: error[E0225]")), "{expected}");
+    // Create both readers before editing so they consult a preloaded receipt.
+    let disk = db(&pending, cache, Some(600));
+    live.set_file("main.ct", &pending);
+    for mut d in [live, disk] {
+        assert_eq!(d.analyze().unwrap().diagnostics.render(d.sources()), expected);
+        // Failing with this input does not poison the restored source, nor cache a false success.
+        d.set_file("main.ct", preloaded);
+        assert_eq!(checked(&mut d).0, 200);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn replacing_a_case_list_updates_both_its_compile_time_data_and_generated_tests() {
+    let dir = std::env::temp_dir().join(format!("carrot-ctfe-case-list-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("carrot.toml"), "[package]\nname = \"app\"\n").unwrap();
+    std::fs::write(
+        dir.join("src/main.ct"),
+        r#"
+fn fingerprint(): i32 {
+    let bytes: [u8] = embed("cases.json")
+    let mut total: i32 = 0
+    for i in 0..bytes.len() { total = total + bytes[i] as i32 }
+    total
+}
+const TOTAL: i32 = fingerprint()
+#[cases_from("cases.json")]
+test "from json" (n: i32) { assert(n < TOTAL)? }
+"#,
+    )
+    .unwrap();
+    let cases = dir.join("src/cases.json");
+    let checkpoint = dir.join("app.ctincr");
+    let open = |keep_in| {
+        Db::open(&dir, Options { mode: carrot_query::EntryMode::Test, keep_in, ..Options::default() }).unwrap()
+    };
+    let get = |db: &mut Db| {
+        let a = db.analyze().unwrap();
+        assert!(!a.diagnostics.has_errors(), "{}", a.diagnostics.render(db.sources()));
+        let p = a.program.unwrap();
+        let c = p.consts.iter().find(|c| c.name.ends_with("TOTAL")).unwrap();
+        let ExprKind::Int(sum) = c.value.kind else { panic!("no checksum") };
+        (sum, p.tests.len())
+    };
+    let mut live = None;
+    for (json, count) in [("[[1],[2]]", 2), ("[[2],[3]]", 2), ("[[0],[4],[5]]", 3)] {
+        std::fs::write(&cases, json).unwrap();
+        let want = (json.bytes().map(i128::from).sum(), count);
+        let mut disk = open(Some(checkpoint.clone()));
+        let resident = live.get_or_insert_with(|| open(None));
+        assert_eq!(get(&mut open(None)), want);
+        assert_eq!(get(resident), want);
+        assert_eq!(get(&mut disk), want);
+        let mut warm = open(Some(checkpoint.clone()));
+        assert_eq!(get(&mut warm), want);
+        assert!(warm.stats().const_hits > 0, "{:?}", warm.stats());
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn no_retention_budget_executes_without_collecting_or_replaying_ctfe_receipts() {
+    let mut live = db(LAZY, None, None);
+    let expected = checked(&mut live);
+    assert!(live.stats().const_stored > 0);
+    live.set_budget(carrot_query::Budget { bodies: 0 });
+    assert_eq!(checked(&mut live), expected);
+    assert_eq!((live.stats().const_hits, live.stats().const_misses, live.stats().const_stored), (0, 0, 0));
+    // No old receipts appear when the budget is restored; only this new run can populate them.
+    live.set_budget(carrot_query::Budget::default());
+    assert_eq!(checked(&mut live), expected);
+    assert_eq!(live.stats().const_hits, 0);
+    assert!(live.stats().const_stored > 0);
+    assert_eq!(checked(&mut live), expected);
+    assert!(live.stats().const_hits > 0);
+}

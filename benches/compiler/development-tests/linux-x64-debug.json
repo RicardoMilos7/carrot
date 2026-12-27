@@ -1,0 +1,75 @@
+{
+  "compiler_version": "carrot 0.13.1\nchannel: dev\ntarget: x86_64-unknown-linux-gnu\nllvm: 23.1.8\ncommit: 3df07fb411c8\nprofile: debug",
+  "host": "Linux x86_64",
+  "cpu_affinity": [
+    8
+  ],
+  "rounds": 5,
+  "method": "paired changed-source edit+test; rotating order; first round discarded",
+  "data": {
+    "4": {
+      "llvm": {
+        "median_ms": 1327.974771,
+        "samples_ms": [
+          858.61112,
+          2225.639571,
+          2157.107207,
+          1327.974771,
+          760.770845
+        ]
+      },
+      "cranelift": {
+        "median_ms": 1148.48917,
+        "samples_ms": [
+          662.432299,
+          1148.48917,
+          1025.19929,
+          1509.307294,
+          2890.511213
+        ]
+      },
+      "jit": {
+        "median_ms": 1895.217219,
+        "samples_ms": [
+          776.818973,
+          1895.217219,
+          2450.157447,
+          1742.517853,
+          2956.003618
+        ]
+      }
+    },
+    "128": {
+      "llvm": {
+        "median_ms": 2479.033335,
+        "samples_ms": [
+          3000.258618,
+          3995.967991,
+          2475.801948,
+          2155.735232,
+          2479.033335
+        ]
+      },
+      "cranelift": {
+        "median_ms": 2374.223968,
+        "samples_ms": [
+          2277.007841,
+          3666.068125,
+          4101.874877,
+          2374.223968,
+          2305.486441
+        ]
+      },
+      "jit": {
+        "median_ms": 3356.904693,
+        "samples_ms": [
+          1991.602633,
+          5473.48048,
+          3356.904693,
+          2121.594059,
+          3649.163162
+        ]
+      }
+    }
+  }
+}

@@ -1,0 +1,98 @@
+//@ run
+//> ok
+
+use std.atomic.AtomicUsize
+use std.sync.Shared
+
+// Release may choose a narrower private counter for floating point pixel
+// coordinates. The public index and the wide fallback still hold the full u64.
+fn inclusive(lo: u64, hi: u64): List<(u64, u32)> {
+    let mut result = List<(u64, u32)>.new()
+    for i in lo..=hi {
+        let v = i as f32
+        result.push((i, v.sqrt().to_bits()))
+    }
+    result
+}
+
+fn exclusive(lo: u64, hi: u64): List<u32> {
+    let mut out = List<u32>.new()
+    let span = lo..hi
+    for i in span {
+        out.push((i as f32).sqrt().to_bits())
+    }
+    out
+}
+
+fn verify(lo: u64, hi: u64, n: usize) {
+    let got = inclusive(black_box(lo), black_box(hi))
+    assert_eq(got.len(), n)
+    let short = exclusive(black_box(lo), black_box(hi))
+    assert_eq(short.len(), if n == 0 { 0 } else { n - 1 })
+    for offset in 0..n {
+        let i = lo + offset as u64
+        let expected = (black_box(i) as f32).sqrt().to_bits()
+        assert_eq(got[offset].0, i)
+        assert_eq(got[offset].1, expected)
+        if offset < short.len() {
+            assert_eq(short[offset], expected)
+        }
+    }
+}
+
+// Both private loop bodies have normal language control flow and run
+// destructors exactly once on continue, break, and return.
+struct Probe {
+    drops: Shared<AtomicUsize>,
+}
+Probe : Drop {
+    fn drop(&mut self) {
+        let _ = self.drops.get().fetch_add(1)
+    }
+}
+fn exits(start: u64, drops: &Shared<AtomicUsize>, early: bool): usize {
+    let mut total: usize = 0
+    for i in start..start + 8 {
+        let _owned = Probe { drops: (*drops).clone() }
+        let x = i as f32
+        let read = || x.to_bits()
+        assert(read() == (black_box(i) as f32).to_bits())
+        let offset = i - start
+        if offset == 1 {
+            continue
+        }
+        if offset == 3 && early {
+            return total
+        }
+        if offset == 5 {
+            break
+        }
+        total = total + 1
+    }
+    total
+}
+fn main() {
+    // Strict operations, including signed zero and subnormal input: this change
+    // must not turn square roots into approximate reciprocals or flush to zero.
+    let sqrt32 = |bits: u32| f32.from_bits(black_box(bits)).sqrt().to_bits()
+    assert_eq(sqrt32(0x80000000), 0x80000000)
+    assert_eq(sqrt32(0x7f800000), 0x7f800000)
+    assert_eq(sqrt32(0x00000002), 0x1a800000)
+    assert(f32.from_bits(sqrt32(0xbf800000)).is_nan())
+    let starts: [u64; 2] = [1, 4294967296]
+    for lo in starts {
+        let drops = Shared.new(AtomicUsize.new(0))
+        assert_eq(exits(black_box(lo), &drops, true), 2)
+        assert_eq(drops.get().load(), 4)
+        assert_eq(exits(black_box(lo), &drops, false), 4)
+        assert_eq(drops.get().load(), 10)
+    }
+    verify(0, 0, 1)
+    verify(5, 24, 20)
+    verify(2147483645, 2147483647, 3)
+    verify(2147483646, 2147483648, 3)
+    verify(4294967294, 4294967300, 7)
+    verify(u64.MAX - 2, u64.MAX, 3)
+    verify(u64.MAX, 1, 0)
+    println("ok")
+}

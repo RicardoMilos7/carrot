@@ -64,6 +64,7 @@ A `[profile.<name>]` table accepts exactly these keys:
 | `cold-units` | `true` or `false`: split one-shot initialization and panic-only leaves into a separate O1 unit | inherited; false by default |
 | `codegen-units` | a number from 1 to 256: into how many units the program is split and compiled in parallel | inherited; by the program's size |
 | `target-cpu` | `"generic"` or a supported named baseline (see [SIMD](simd.md)) | inherited; built-ins use `"generic"` |
+| `target-features` | comma-separated additional instructions (see [SIMD](simd.md#whole-program-cpu-baseline)); an empty string clears inherited features | inherited; empty by default |
 | `debug` | `true`, `false` | inherited |
 | `debug-assertions` | `true`, `false` | inherited |
 | `overflow-checks` | `true`, `false` | inherited |

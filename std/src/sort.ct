@@ -32,13 +32,20 @@ priv fn floor_log2(n: usize): usize {
     k
 }
 
-priv fn is_less_at<T, F: FnMut(&T, &T): Ordering>(
-    list: &List<T>,
-    a: usize,
-    b: usize,
-    f: &mut F,
-): bool {
-    f(&list[a], &list[b]).is_lt()
+// The introsort implementation owns an initialized range of a list that is not
+// reallocated while sorting. These operations are private to that range. Swaps
+// move values without invoking Clone, assignment destructors, or a comparator.
+priv unsafe fn swap_at<T>(ptr: CPtr<T>, a: usize, b: usize) {
+    if a != b {
+        unsafe {
+            // The generic borrow checker cannot prove these offsets disjoint.
+            // Read each element exactly once, then initialize both holes before
+            // any user callback can observe them. This is safe even for Drop T.
+            let left = __read(ptr + a)
+            __write(ptr + a, __read(ptr + b))
+            __write(ptr + b, left)
+        }
+    }
 }
 
 priv fn insertion_sort<T, F: FnMut(&T, &T): Ordering>(
@@ -47,7 +54,7 @@ priv fn insertion_sort<T, F: FnMut(&T, &T): Ordering>(
     hi: usize,
     f: &mut F,
 ) {
-    unsafe { insertion_sort_ptr(list.ptr, lo, hi, f) }
+    unsafe { insertion_sort_ptr(list.ptr, lo, hi, &mut *f) }
 }
 
 /// Stable insertion sort on the initialized range `[lo, hi)`.
@@ -55,11 +62,13 @@ priv unsafe fn insertion_sort_ptr<T, F: FnMut(&T, &T): Ordering>(
     ptr: CPtr<T>,
     lo: usize,
     hi: usize,
-    f: &mut F,
+    f: F,
 ) {
-    if hi <= lo + 1 {
+    if hi - lo <= 1 {
         return
     }
+    // lint: allow(unused_mut): FnMut is called through this lent view.
+    let mut f = f
     unsafe {
         let mut i = lo + 1
         while i < hi {
@@ -125,7 +134,7 @@ priv unsafe fn merge_sort_rec<T, F: FnMut(&T, &T): Ordering>(
 ) {
     unsafe {
         if hi - lo <= INSERTION_THRESHOLD {
-            insertion_sort_ptr(ptr, lo, hi, f)
+            insertion_sort_ptr(ptr, lo, hi, &mut *f)
             return
         }
         let mid = lo + (hi - lo) / 2
@@ -139,7 +148,7 @@ priv unsafe fn merge_sort_rec<T, F: FnMut(&T, &T): Ordering>(
 /// `n / 2` elements. Runs of at most `INSERTION_THRESHOLD` elements are insertion sorted.
 priv unsafe fn sort_raw<T, F: FnMut(&T, &T): Ordering>(ptr: CPtr<T>, n: usize, f: &mut F) {
     if n <= INSERTION_THRESHOLD {
-        unsafe { insertion_sort_ptr(ptr, 0, n, f) }
+        unsafe { insertion_sort_ptr(ptr, 0, n, &mut *f) }
         return
     }
     let scratch = List<T>.with_capacity(n / 2)
@@ -161,128 +170,154 @@ priv unsafe fn merge_if_needed<T, F: FnMut(&T, &T): Ordering>(
     }
 }
 
-priv fn sift_down<T, F: FnMut(&T, &T): Ordering>(
-    list: &mut List<T>,
+priv unsafe fn sift_down<T, F: FnMut(&T, &T): Ordering>(
+    ptr: CPtr<T>,
     lo: usize,
     root: usize,
     len: usize,
-    f: &mut F,
+    f: F,
 ) {
-    let mut root = root
-    loop {
-        let left = 2 * root + 1
-        if left >= len {
-            break
+    // lint: allow(unused_mut): FnMut is called through this lent view.
+    let mut f = f
+    unsafe {
+        let mut root = root
+        // A non-leaf root has a left child; testing before multiplying also
+        // avoids wrapping at the top of the usize range.
+        while root < len / 2 {
+            let left = 2 * root + 1
+            let mut child = left
+            let right = left + 1
+            if right < len && f(&*(ptr + (lo + left)), &*(ptr + (lo + right))).is_lt() {
+                child = right
+            }
+            if !f(&*(ptr + (lo + root)), &*(ptr + (lo + child))).is_lt() {
+                break
+            }
+            swap_at(ptr, lo + root, lo + child)
+            root = child
         }
-        let mut child = left
-        let right = left + 1
-        if right < len && is_less_at(&*list, lo + left, lo + right, f) {
-            child = right
-        }
-        if !is_less_at(&*list, lo + root, lo + child, f) {
-            break
-        }
-        list.swap(lo + root, lo + child)
-        root = child
     }
 }
 
-priv fn heapsort<T, F: FnMut(&T, &T): Ordering>(
-    list: &mut List<T>,
+priv unsafe fn heapsort<T, F: FnMut(&T, &T): Ordering>(
+    ptr: CPtr<T>,
     lo: usize,
     hi: usize,
     f: &mut F,
 ) {
-    let len = hi - lo
-    if len <= 1 {
-        return
-    }
-    let mut i = len / 2
-    while i > 0 {
-        i = i - 1
-        sift_down(list, lo, i, len, f)
-    }
-    let mut end = len
-    while end > 1 {
-        end = end - 1
-        list.swap(lo, lo + end)
-        sift_down(list, lo, 0, end, f)
+    unsafe {
+        let len = hi - lo
+        if len <= 1 {
+            return
+        }
+        let mut i = len / 2
+        while i > 0 {
+            i = i - 1
+            sift_down(ptr, lo, i, len, &mut *f)
+        }
+        let mut end = len
+        while end > 1 {
+            end = end - 1
+            swap_at(ptr, lo, lo + end)
+            sift_down(ptr, lo, 0, end, &mut *f)
+        }
     }
 }
 
-priv fn median_of_three<T, F: FnMut(&T, &T): Ordering>(
-    list: &mut List<T>,
+// Select a pivot by index instead of shuffling three full records. The
+// partition scans below are explicitly bounded and need no sorted sentinels.
+priv unsafe fn median_index<T, F: FnMut(&T, &T): Ordering>(
+    ptr: CPtr<T>,
     a: usize,
     b: usize,
     c: usize,
-    f: &mut F,
-) {
-    if is_less_at(&*list, b, a, f) {
-        list.swap(a, b)
-    }
-    if is_less_at(&*list, c, b, f) {
-        list.swap(b, c)
-        if is_less_at(&*list, b, a, f) {
-            list.swap(a, b)
+    f: F,
+): usize {
+    // lint: allow(unused_mut): FnMut is called through this lent view.
+    let mut f = f
+    unsafe {
+        if f(&*(ptr + a), &*(ptr + b)).is_lt() {
+            if f(&*(ptr + b), &*(ptr + c)).is_lt() {
+                b
+            } else if f(&*(ptr + a), &*(ptr + c)).is_lt() {
+                c
+            } else {
+                a
+            }
+        } else if f(&*(ptr + a), &*(ptr + c)).is_lt() {
+            a
+        } else if f(&*(ptr + b), &*(ptr + c)).is_lt() {
+            c
+        } else {
+            b
         }
     }
 }
 
-priv fn partition<T, F: FnMut(&T, &T): Ordering>(
-    list: &mut List<T>,
+// CL12: the caller lends, rather than transfers or clones, its comparator. The
+// leaf owns no capture record. Code identity is constant for the entire scan,
+// while FnMut updates the same environment seen by every other partition.
+priv unsafe fn partition<T, F: FnMut(&T, &T): Ordering>(
+    ptr: CPtr<T>,
     lo: usize,
     hi: usize,
-    f: &mut F,
+    f: F,
 ): usize {
-    let mid = lo + (hi - lo) / 2
-    median_of_three(list, lo, mid, hi - 1, f)
-    list.swap(lo, mid)
-    let mut i = lo
-    let mut j = hi
-    loop {
-        i = i + 1
-        while i < hi && is_less_at(&*list, i, lo, f) {
+    // lint: allow(unused_mut): FnMut is called through this lent view.
+    let mut f = f
+    unsafe {
+        let mid = lo + (hi - lo) / 2
+        let pivot = median_index(ptr, lo, mid, hi - 1, &mut f)
+        swap_at(ptr, lo, pivot)
+        let mut i = lo
+        let mut j = hi
+        loop {
             i = i + 1
-        }
-        j = j - 1
-        while j > lo && is_less_at(&*list, lo, j, f) {
+            while i < hi && f(&*(ptr + i), &*(ptr + lo)).is_lt() {
+                i = i + 1
+            }
             j = j - 1
+            while j > lo && f(&*(ptr + lo), &*(ptr + j)).is_lt() {
+                j = j - 1
+            }
+            if i >= j {
+                break
+            }
+            swap_at(ptr, i, j)
         }
-        if i >= j {
-            break
-        }
-        list.swap(i, j)
+        swap_at(ptr, lo, j)
+        j
     }
-    list.swap(lo, j)
-    j
 }
 
-priv fn introsort_rec<T, F: FnMut(&T, &T): Ordering>(
-    list: &mut List<T>,
+priv unsafe fn introsort_rec<T, F: FnMut(&T, &T): Ordering>(
+    ptr: CPtr<T>,
     lo: usize,
     hi: usize,
     depth_limit: usize,
     f: &mut F,
 ) {
-    let mut lo = lo
-    let mut hi = hi
-    let mut depth_limit = depth_limit
-    while hi - lo > INSERTION_THRESHOLD {
-        if depth_limit == 0 {
-            heapsort(list, lo, hi, f)
-            return
+    unsafe {
+        let mut lo = lo
+        let mut hi = hi
+        let mut depth_limit = depth_limit
+        while hi - lo > INSERTION_THRESHOLD {
+            if depth_limit == 0 {
+                heapsort(ptr, lo, hi, f)
+                return
+            }
+            depth_limit = depth_limit - 1
+            let p = partition(ptr, lo, hi, &mut *f)
+            if p - lo < hi - (p + 1) {
+                introsort_rec(ptr, lo, p, depth_limit, f)
+                lo = p + 1
+            } else {
+                introsort_rec(ptr, p + 1, hi, depth_limit, f)
+                hi = p
+            }
         }
-        depth_limit = depth_limit - 1
-        let p = partition(list, lo, hi, f)
-        if p - lo < hi - (p + 1) {
-            introsort_rec(list, lo, p, depth_limit, f)
-            lo = p + 1
-        } else {
-            introsort_rec(list, p + 1, hi, depth_limit, f)
-            hi = p
-        }
+        insertion_sort_ptr(ptr, lo, hi, &mut *f)
     }
-    insertion_sort(list, lo, hi, f)
 }
 
 /// Sorts the list with the comparator `f`, which returns how its first argument orders against its second. The sort is
@@ -353,6 +388,27 @@ fn List<T>.par_sort_by_key<K: Ord, F: Fn(&T): K + Send + Sync>(&mut self, key: F
     self.par_sort_by(|a, b| key(a).cmp(&key(b)))
 }
 
+// Adapt an already-lent shared comparator, without creating an additional
+// capturing closure around `&F`. The original closure owns its captures; this
+// local only owns a CL12 view of them. RF5c still follows the comparator's
+// retention effect all the way to its caller.
+priv unsafe fn shared_merge_run<T, F: Fn(&T, &T): Ordering>(
+    ptr: CPtr<T>,
+    scratch: CPtr<T>,
+    lo: usize,
+    hi: usize,
+    merge_mid: Option<usize>,
+    compare: F,
+) {
+    let mut compare = compare
+    unsafe {
+        match merge_mid {
+            Option.Some(mid) => merge_if_needed(ptr, scratch, lo, mid, hi, &mut compare),
+            Option.None => merge_sort_rec(ptr, scratch, lo, hi, &mut compare),
+        }
+    }
+}
+
 priv unsafe fn par_merge_sort<T: Send, F: Fn(&T, &T): Ordering + Sync>(
     base: usize,
     scratch_base: usize,
@@ -366,8 +422,7 @@ priv unsafe fn par_merge_sort<T: Send, F: Fn(&T, &T): Ordering + Sync>(
         // Within a leaf the sequential sorter only uses scratch space starting at this leaf's offset.
         unsafe {
             let scratch = (scratch_base as CPtr<T>) + (lo / 2)
-            let mut compare = |a: &T, b: &T| f(a, b)
-            merge_sort_rec(base as CPtr<T>, scratch, lo, hi, &mut compare)
+            shared_merge_run(base as CPtr<T>, scratch, lo, hi, Option.None, &*f)
         }
         return
     }
@@ -379,8 +434,7 @@ priv unsafe fn par_merge_sort<T: Send, F: Fn(&T, &T): Ordering + Sync>(
     })
     unsafe {
         let scratch = (scratch_base as CPtr<T>) + (lo / 2)
-        let mut compare = |a: &T, b: &T| f(a, b)
-        merge_if_needed(base as CPtr<T>, scratch, lo, mid, hi, &mut compare)
+        shared_merge_run(base as CPtr<T>, scratch, lo, hi, Option.Some(mid), &*f)
     }
 }
 
@@ -468,7 +522,8 @@ fn List<T>.sort_unstable_by<F: FnMut(&T, &T): Ordering>(&mut self, f: F) {
     }
     let mut f = f
     let depth_limit = 2 * floor_log2(n)
-    introsort_rec(self, 0, n, depth_limit, &mut f)
+    // Our exclusive borrow fixes the buffer for the duration of the sort.
+    unsafe { introsort_rec(self.ptr, 0, n, depth_limit, &mut f) }
 }
 
 /// Like `sort_by_key`, with no promise about the order of equal elements.

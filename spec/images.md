@@ -40,6 +40,12 @@ that at least that share of the pixels do not exceed. `split` maximizes the vari
 `auto_contrast` maps the `clip` and `1 - clip` percentiles to black and white, and `equalize` flattens the cumulative
 histogram of the luma; both use one curve for the three color channels.
 
+**IP8. Static PNG encoding.** `encode_png` retains its existing default output (zlib level 6 and PNG filter 0).
+`encode_png_with` accepts zlib levels 0 through 9 and a fixed None or Sub scanline filter. The fast preset selects
+level 1 and no filter; level 0 stores the scanline data without compression. Sub subtracts the left sample of the same
+channel modulo 256, resetting at each row. Neither the filter nor the compression level changes pixel values.
+Invalid levels, dimensions or mismatched pixel storage fail before scanning or compressing the input.
+
 ## Verification
 
 `packages/images/src/pipeline_tests.ct` has known answers for the operations, compares every operation on the GPU with
