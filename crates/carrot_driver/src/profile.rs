@@ -110,9 +110,9 @@ impl Profile {
                 PanicStrategy::Abort => "abort",
             }
         );
-        if self.target_cpu != carrot_codegen::CpuBaseline::Generic {
+        if self.target_cpu != carrot_codegen::CpuBaseline::GENERIC {
             key.push_str(";target-cpu=");
-            key.push_str(self.target_cpu.spelling());
+            key.push_str(&self.target_cpu.cache_key());
         }
         if self.cold_units {
             key.push_str(";cold-units=true");
@@ -414,7 +414,7 @@ fn apply(
             }
             // The program is linked as one binary, so these are properties of the whole build, not of a package
             // in it (`spec/profiles.md`, BP7).
-            "opt-level" | "target-cpu" | "cold-units" | "codegen-units" | "debug" | "panic" => {
+            "opt-level" | "target-cpu" | "target-features" | "cold-units" | "codegen-units" | "debug" | "panic" => {
                 return Err(Failure::Manifest(format!(
                     "{}: `{}` is a setting of the whole build; `[{}]` can override only `overflow-checks` and \
                      `debug-assertions`",
@@ -467,7 +467,16 @@ fn apply(
         }
         "target-cpu" => {
             let value = parse_string(&entry.value).map_err(|e| Failure::Manifest(format!("{}: {e}", where_())))?;
-            profile.target_cpu = carrot_codegen::CpuBaseline::parse(&value)
+            profile.target_cpu = profile
+                .target_cpu
+                .with_processor(&value)
+                .map_err(|e| Failure::Manifest(format!("{}: {e}", where_())))?;
+        }
+        "target-features" => {
+            let value = parse_string(&entry.value).map_err(|e| Failure::Manifest(format!("{}: {e}", where_())))?;
+            profile.target_cpu = profile
+                .target_cpu
+                .with_features(&value)
                 .map_err(|e| Failure::Manifest(format!("{}: {e}", where_())))?;
         }
         "opt-level" => {
@@ -505,7 +514,7 @@ fn apply(
         }
         other => {
             return Err(Failure::Manifest(format!(
-                "{}: `{other}` is not a profile setting (`opt-level`, `target-cpu`, `cold-units`, `codegen-units`, `debug`, \
+                "{}: `{other}` is not a profile setting (`opt-level`, `target-cpu`, `target-features`, `cold-units`, `codegen-units`, `debug`, \
                  `debug-assertions`, \
                  `overflow-checks`, `panic`)",
                 where_()
@@ -663,6 +672,28 @@ mod tests {
         let portable = entry("profile.arm-hosts", "target-cpu", "\"generic\"", 5);
         apply(&mut profile, &portable, None, "carrot.toml").unwrap();
         assert_eq!(profile.key(), portable_key);
+    }
+
+    #[test]
+    fn isa_features_replace_inherited_additions_and_partition_artifacts() {
+        let mut profile = Profile::release();
+        let base = profile.key();
+        let flags = entry("profile.release", "target-features", r#""+sha,sse4.1""#, 1);
+        let cpu = entry("profile.release", "target-cpu", r#""x86-64-v2""#, 2);
+        apply(&mut profile, &flags, None, "carrot.toml").unwrap();
+        apply(&mut profile, &cpu, None, "carrot.toml").unwrap();
+        let key = profile.key();
+        let mut reverse = Profile::release();
+        apply(&mut reverse, &cpu, None, "carrot.toml").unwrap();
+        assert_ne!(reverse.key(), key);
+        apply(&mut reverse, &flags, None, "carrot.toml").unwrap();
+        assert_eq!(reverse.key(), key);
+        assert!(apply(&mut profile, &flags, Some("std"), "carrot.toml").is_err());
+        assert_ne!(base, key);
+        let reset = entry("profile.release", "target-features", r#""""#, 3);
+        apply(&mut profile, &reset, None, "carrot.toml").unwrap();
+        assert_ne!(profile.key(), key);
+        assert_eq!(profile.target_cpu.cache_key(), "x86-64-v2");
     }
 
     #[test]

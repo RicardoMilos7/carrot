@@ -698,10 +698,33 @@ through immediately rather than waiting for daemon shutdown. Stopping, restartin
 configured target directory or losing the connection never turns an unproven test into a pass.
 The ordinary runner still compiles and executes every test without a verified receipt.
 
-### Native doc-test backend selection
+### Native backend selection
 
 Feature-enabled native Linux x86-64 builds may compile runnable O0 doc examples with Cranelift
 when their checked code meets the same runtime-parity rules as development programs. Ordinary
 test blocks, compile-fail/no-run checking, selection, timeouts, captured output and per-case
 process isolation keep their existing behavior. `carrot test --doc --backend llvm` disables the
 choice, and `--backend cranelift` rejects a runnable example outside the supported subset.
+
+
+On feature-enabled native development builds, `carrot test --lib --backend cranelift` may link
+pure scalar helpers compiled by Cranelift into the ordinary LLVM test executable. The same
+checked function owns one body in the linked image. Test dispatch, memory checks, isolated
+working directories and captured child output do not change. Strict selection on a package with
+test blocks but no qualifying reachable helper is an error; `--backend llvm` always bypasses the sidecar.
+Use `-v` for the backend and number of selected leaves. A compile-only cache or another backend’s
+passing verdict does not satisfy a strict request.
+
+
+`carrot test --jit` uses native per-case execution rather than interpreting source. On supported
+Linux hosts the runner builds a checked recipe, then a fresh child JIT-compiles the ordinary
+test table and its supported helpers, along with the canonical runtime for the rest. The parent
+still owns timeout, stdout/stderr, test-directory and snapshot handling. A startup/materialization
+failure is a runner error, not a result eligible for `should_panic`, `should_fail` or verdict
+replay. Unlike strict mixed AOT, the JIT also supports a table with no eligible helper bodies.
+Each test receives the usual package/executable basename in `env.args()[0]`, pointing to the
+sealed (non-executable) JIT image. Children start with an empty working directory; the private
+loader handshake is kept outside it. A per-case timeout starts once native code is ready,
+not while compiling the image. Loader startup has its own 120-second limit. A program that
+needs to launch its own executable from disk should use AOT.
+See [BT14](build-tool.md#bt14-experimental-cranelift-development-backend).

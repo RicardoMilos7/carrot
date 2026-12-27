@@ -50,11 +50,17 @@ impl Codegen<'_, '_> {
                 }
                 closures_done[i] = true;
                 progress = true;
+                self.share_comparator_target(i);
                 self.define_closure_drop(i)?;
                 self.closure_body(self.closure_funcs[i], i, clos)?;
             }
             for (i, f) in program.functions.made() {
-                if done[i] || !reach.functions[i] || self.is_library_leaf(i) || !used(self.functions[i]) {
+                if done[i]
+                    || !reach.functions[i]
+                    || self.test_sidecar.contains_key(&i)
+                    || self.is_library_leaf(i)
+                    || !used(self.functions[i])
+                {
                     continue;
                 }
                 let library_import = self.library_imported.get(i).copied().unwrap_or(false);

@@ -4,7 +4,8 @@
 //! the CPU lacks the instructions, so the portable code of the package that calls it is always the fallback, and also
 //! hashes the tail.
 
-use carrot_tir::target::{Arch, Os, Target};
+use crate::{CpuBaseline, cpurt};
+use carrot_tir::target::{Arch, Target};
 use inkwell::{
     memory_buffer::MemoryBuffer,
     module::{Linkage, Module},
@@ -21,11 +22,10 @@ pub(crate) enum Kernel {
     Crc32c,
 }
 
-/// The bits of the process's feature mask. `READY` marks a mask that was computed.
+/// Stable bits of the public, disable-only builtin argument, not the process-wide cache.
 const SHA256: u32 = 1;
 const CRC32: u32 = 2;
 const CRC32C: u32 = 4;
-const READY: u32 = 8;
 
 const SHA256_K: [u32; 64] = [
     0x428a_2f98,
@@ -115,6 +115,14 @@ impl Kernel {
         }
     }
 
+    fn lane(self) -> u32 {
+        match self {
+            Self::Sha256 => cpurt::SHA,
+            Self::Crc32 => cpurt::CRC,
+            Self::Crc32c => cpurt::CRCC,
+        }
+    }
+
     /// The fewest bytes worth a call, and the block size: the kernel takes a multiple of it.
     fn sizes(self) -> (u32, u32) {
         match self {
@@ -128,7 +136,8 @@ impl Kernel {
         match (self, arch) {
             (Self::Sha256, Arch::X86_64) => "+sha,+sse4.1",
             (Self::Crc32, Arch::X86_64) => "+pclmul,+sse4.1",
-            (Self::Crc32c, Arch::X86_64) => "+sse4.2,+crc32",
+            // The integer CRC32 instruction needs no vector string-comparison operation.
+            (Self::Crc32c, Arch::X86_64) => "+crc32",
             (Self::Sha256, _) => "+sha2",
             (Self::Crc32 | Self::Crc32c, _) => "+crc",
         }
@@ -235,58 +244,36 @@ fn sha256(arch: Arch) -> String {
         .replace("@LEAVE_Y@", leave_y)
 }
 
-/// The function that computes the feature mask.
-///
-/// The x86-64 kernels use only the registers every x86-64 system saves, so the CPU's own answer is enough and the
-/// operating system need not be asked. The answer of one core stands for all: SHA, PCLMULQDQ, and SSE4 are the same on
-/// every core of the hybrid x86-64 processors there are.
-fn probe(target: Target) -> String {
-    if target.arch == Arch::X86_64 {
-        return include_str!("hashrt/x86-probe.ll.in").to_string();
-    }
-    let always = |mask: u32| format!("define internal i32 @carrot.hash.probe() {{\n  ret i32 {}\n}}\n", mask | READY);
-    match target.os {
-        // HWCAP_SHA2 is bit 6 and HWCAP_CRC32 is bit 7.
-        Os::Linux | Os::Android => include_str!("hashrt/arm-probe.ll.in")
-            .replace("@DECLARE@", "declare i64 @getauxval(i64)")
-            .replace("@SHA@", "%hw = call i64 @getauxval(i64 16)\n  %s = and i64 %hw, 64\n  %sha = icmp ne i64 %s, 0")
-            .replace("@CRC@", "%c = and i64 %hw, 128\n  %crc = icmp ne i64 %c, 0"),
-        // PF_ARM_V8_CRYPTO_INSTRUCTIONS_AVAILABLE and PF_ARM_V8_CRC32_INSTRUCTIONS_AVAILABLE.
-        Os::Windows => include_str!("hashrt/arm-probe.ll.in")
-            .replace("@DECLARE@", "declare i32 @IsProcessorFeaturePresent(i32)")
-            .replace("@SHA@", "%s = call i32 @IsProcessorFeaturePresent(i32 30)\n  %sha = icmp ne i32 %s, 0")
-            .replace("@CRC@", "%c = call i32 @IsProcessorFeaturePresent(i32 31)\n  %crc = icmp ne i32 %c, 0"),
-        // Every Apple silicon Mac has both; an older 64-bit iPhone has only the SHA instructions.
-        Os::MacOs => always(SHA256 | CRC32 | CRC32C),
-        Os::Ios | Os::IosSimulator => always(SHA256),
-        _ => always(0),
-    }
-}
-
-fn ir(target: Target, kernel: Kernel) -> String {
+fn ir(target: Target, cpu: CpuBaseline, kernel: Kernel) -> String {
     let name = kernel.name();
-    if target.arch == Arch::Wasm32 {
+    if !cpurt::possible(target, cpu, kernel.lane()) {
+        let size = if target.is_wasm() { "i32" } else { "i64" };
         return format!(
-            "define i32 @carrot.hash.{name}(ptr %state, ptr %data, i32 %len, i32 %allow) nounwind {{\n  ret i32 0\n}}\n"
+            "define {size} @carrot.hash.{name}(ptr %state, ptr %data, {size} %len, i32 %allow) nounwind {{\n  ret {size} 0\n}}\n"
         );
     }
     let (least, block) = kernel.sizes();
     let mut out = include_str!("hashrt/dispatch.ll.in")
         .replace("@LEAST@", &least.to_string())
         .replace("@BLOCKS@", &(-i64::from(block)).to_string())
-        .replace("@BIT@", &kernel.bit().to_string());
+        .replace("@BIT@", &kernel.bit().to_string())
+        .replace("@LANE@", &kernel.lane().to_string());
     out.push_str(&kernel.body(target.arch).replace("@FEATURES@", kernel.features(target.arch)));
-    out.push_str(&probe(target));
+    out.push_str(&cpurt::ir(target, cpu));
     out.replace("@K@", name)
 }
 
 /// The entry point of `kernel` in `module`, linked in on the first use:
 /// `(state, data, length, allowed features) -> bytes hashed`.
-pub(crate) fn get<'ctx>(module: &Module<'ctx>, kernel: Kernel) -> Result<FunctionValue<'ctx>, String> {
+pub(crate) fn get<'ctx>(
+    module: &Module<'ctx>,
+    cpu: CpuBaseline,
+    kernel: Kernel,
+) -> Result<FunctionValue<'ctx>, String> {
     if let Some(f) = module.get_function(&kernel.entry()) {
         return Ok(f);
     }
-    let text = ir(carrot_tir::target::current(), kernel);
+    let text = ir(carrot_tir::target::current(), cpu, kernel);
     let bytes = MemoryBuffer::create_from_memory_range_copy(text.as_bytes(), "carrot.hash.runtime");
     let sub = module.get_context().create_module_from_ir(bytes).map_err(|e| format!("hash kernel: {e}"))?;
     sub.set_triple(&module.get_triple());

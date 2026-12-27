@@ -59,6 +59,9 @@ makes every older fingerprint mismatch. Then come one line per input, in this or
 - `package <name> overflow-checks=<b> debug-assertions=<b>` for each per-package override, in the manifest's order;
 - `link-lib <name>` for each `--link-lib`, in the order given;
 - `manifest <sha256> <path>` for the `carrot.toml` of each package in the closure;
+- when that package imports `package_info` and inherits its version, `inherited-version <sha256> <member-manifest>`
+  records the resolved version bytes (PKG65). A pre-frontend hit resolves the member again: editing only the
+  workspace version can change the executable, whereas unrelated workspace values are not inputs of this constant;
 - `dir <sha256> <path>` for the `src/` directory of each package in the closure (the SHA-256 of its sorted `.ct`
   relative paths), so adding or removing a module file invalidates the cache;
 - `source <sha256> <path>` for each source file on disk the front end read, hashed as it was checked, so the generated
@@ -194,7 +197,7 @@ Tests: `carrot_test_driver check_target` (an edit to one function keeps the obje
 earlier build are gone).
 
 **TG16. Constant evaluation.** Object cache hits do not skip the front end. Eligible pure evaluation results can be reused by its
-query cache (QL14 in `spec/query.md`); evaluated results are
+query cache (QL14 in `spec/query.md`), including a validated root's forward-constant results; evaluated results are
 in the module, so a result that changes changes the key of the units it reaches. The same bounded incremental file can retain successful built-in
 derive parses keyed by the exact generated code, without retaining diagnostics or trusting old
 source locations (QL14).

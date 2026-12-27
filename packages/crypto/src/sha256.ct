@@ -234,15 +234,6 @@ Sha256 {
     }
 }
 
-priv fn round(a: u32, b: u32, c: u32, d: u32, e: u32, f: u32, g: u32, h: u32, kw: u32): (u32, u32) {
-    let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25)
-    let choose = g ^ (e & (f ^ g))
-    let t1 = h.wrapping_add(s1).wrapping_add(choose).wrapping_add(kw)
-    let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22)
-    let majority = (a & b) | (c & (a | b))
-    (d.wrapping_add(t1), t1.wrapping_add(s0).wrapping_add(majority))
-}
-
 // The compression function over each 64-byte block of `blocks`.
 priv fn compress(state: &mut [u32; 8], blocks: [u8]) {
     let (next, done) = __sha256_blocks(*state, blocks, 1)
@@ -284,34 +275,22 @@ priv fn compress_block(state: &mut [u32; 8], block: [u8]) {
     let mut f = state[5]
     let mut g = state[6]
     let mut h = state[7]
-    // Eight rounds a turn, so the eight words never move between registers.
-    let mut t: usize = 0
-    while t < 64 {
-        let (d0, h0) = round(a, b, c, d, e, f, g, h, SHA256_K[t].wrapping_add(w[t]))
-        d = d0
-        h = h0
-        let (c1, g1) = round(h, a, b, c, d, e, f, g, SHA256_K[t + 1].wrapping_add(w[t + 1]))
-        c = c1
-        g = g1
-        let (b2, f2) = round(g, h, a, b, c, d, e, f, SHA256_K[t + 2].wrapping_add(w[t + 2]))
-        b = b2
-        f = f2
-        let (a3, e3) = round(f, g, h, a, b, c, d, e, SHA256_K[t + 3].wrapping_add(w[t + 3]))
-        a = a3
-        e = e3
-        let (h4, d4) = round(e, f, g, h, a, b, c, d, SHA256_K[t + 4].wrapping_add(w[t + 4]))
-        h = h4
-        d = d4
-        let (g5, c5) = round(d, e, f, g, h, a, b, c, SHA256_K[t + 5].wrapping_add(w[t + 5]))
-        g = g5
-        c = c5
-        let (f6, b6) = round(c, d, e, f, g, h, a, b, SHA256_K[t + 6].wrapping_add(w[t + 6]))
-        f = f6
-        b = b6
-        let (e7, a7) = round(b, c, d, e, f, g, h, a, SHA256_K[t + 7].wrapping_add(w[t + 7]))
-        e = e7
-        a = a7
-        t = t + 8
+    // Keep the working state in this one loop. Calling a tuple-returning helper
+    // for every round spills the eight live words across the package ABI.
+    for t in 0..(64 as usize) {
+        let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25)
+        let choose = g ^ (e & (f ^ g))
+        let t1 = h.wrapping_add(s1).wrapping_add(choose).wrapping_add(SHA256_K[t]).wrapping_add(w[t])
+        let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22)
+        let majority = (a & b) | (c & (a | b))
+        h = g
+        g = f
+        f = e
+        e = d.wrapping_add(t1)
+        d = c
+        c = b
+        b = a
+        a = t1.wrapping_add(s0).wrapping_add(majority)
     }
     state[0] = state[0].wrapping_add(a)
     state[1] = state[1].wrapping_add(b)

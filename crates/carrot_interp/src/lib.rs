@@ -158,7 +158,7 @@ pub fn evaluate_library(program: &mut Program, opts: Options, diags: &mut Diagno
     evaluate_consts_and_conditions(program, opts, diags, None, Some(earlier));
 }
 
-/// As [`evaluate`], optionally recording and reusing successful pure scalar evaluations.
+/// As [`evaluate`], optionally recording and reusing successful pure root evaluations.
 pub fn evaluate_with_memo(
     program: &mut Program,
     opts: Options,
@@ -410,25 +410,29 @@ fn eval_query(
     memo: &mut Option<&mut dyn memo::EvalMemo>,
 ) -> Result<Value, (Fault, Vec<(String, Span)>)> {
     if let Some(cache) = memo {
-        let read = |id| match consts.get(id)? {
-            ConstState::Done(v) => memo::Owned::from_value(v),
+        let state = |id| match consts.get(id)? {
+            ConstState::Done(v) => memo::Owned::from_value(v).map(memo::InputState::Done),
+            ConstState::Pending => Some(memo::InputState::Pending),
             _ => None,
         };
-        if let Some((v, used)) = cache.lookup(&input, &read) {
-            ran.extend(used);
-            return Ok(v);
+        if let Some(hit) = cache.lookup(&input, &state) {
+            for (id, v) in hit.initialized {
+                consts[id] = ConstState::Done(v);
+            }
+            ran.extend(hit.ran);
+            return Ok(hit.value);
         }
     }
     let mut it = Interp::new(input.program, consts, opts.steps, opts.overflow_checks, opts.debug_assertions);
-    it.memo_reads = memo.is_some().then(Default::default);
+    it.trace = memo.is_some().then(Default::default);
     let result = it.eval_root(input.locals, input.expr);
     // Reinterpreting a literal is cheaper than validating/storing its typed tree.
     if it.steps >= 32
         && it.ran.len() <= 256
-        && let (Some(cache), Ok(v), Some(reads)) = (memo, &result, it.memo_reads)
+        && let (Some(cache), Ok(v), Some(trace)) = (memo, &result, it.trace)
         && let Some(value) = memo::Owned::from_value(v)
     {
-        cache.remember(&input, value, &it.ran, reads);
+        cache.remember(&input, value, &it.ran, trace);
     }
     ran.append(&mut it.ran);
     result.map_err(|f| (f, it.fault_trace))

@@ -38,7 +38,7 @@ pub struct RevisionStats {
     pub derive_hits: usize,
     /// Eligible generated impl bodies parsed afresh on a cache miss.
     pub derive_parses: usize,
-    /// Successful scalar CTFE evaluations replayed without running the interpreter.
+    /// Successful whole-root CTFE evaluations replayed without running the interpreter.
     pub const_hits: usize,
     /// Interpreter roots evaluated afresh while the incremental memo was enabled.
     pub const_misses: usize,

@@ -1,0 +1,13 @@
+%allowed = and i32 %system, 2
+  %systemwide = icmp ne i32 %allowed, 0
+  %bits = and i32 %ecx, 469762048
+  %saved = icmp eq i32 %bits, 469762048
+  %local = and i1 %leaf7, %saved
+  %safe = and i1 %local, %systemwide
+  br i1 %safe, label %xget, label %finish
+xget:
+  %xr = call {i32,i32} asm sideeffect "xgetbv", "={ax},={dx},{cx},~{dirflag},~{fpsr},~{flags}"(i32 0)
+  %lo = extractvalue {i32,i32} %xr, 0
+  br label %finish
+finish:
+  %xcr0 = phi i32 [ 0, %decode ], [ %lo, %xget ]

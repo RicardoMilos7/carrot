@@ -347,12 +347,32 @@ native x86-64 and ARM64 macOS or native x86-64 Windows MSVC. JIT remains Linux-o
 These same native AOT hosts can opt into `carrot test --doc --backend cranelift`: it selects only the checked
 nontrapping runtime-parity subset. The normal doc runner still checks output and runs each example in its own child;
 unmarked selection outside Linux x86-64 remains LLVM, and strict selection refuses unsupported examples.
-It supports scalar computation, structured control flow, scalar borrowing, direct calls and literal
+
+Ordinary native O0 package and integration tests use a mixed test image on the same hosts. The compiler
+lowers supported reachable 32/64-bit integer leaf functions from the entry package into a Cranelift object.
+LLVM declares those exact symbols, calls them directly, and retains ownership of the normal test entry point,
+allocator, runtime, snapshots, panics and hooks. References, effects, external exports, checked arithmetic and
+ambiguously named functions are not moved across this ABI. Automatic selection falls back to LLVM when there
+is no eligible body; `test --backend cranelift` requires a real Cranelift body instead. Use `-v` to see the choice.
+Release, instrumented, cross and other unsupported configurations do not select this mode.
+On native x86-64 or AArch64 Linux with the feature enabled, `carrot test --jit` is an explicit,
+linker-free alternative. The parent stages checked TIR and canonical test ABI bitcode, not an
+executable or cached machine code. A separate child for each case compiles the dispatch table and
+eligible integer helpers in Cranelift and the runtime and tests in LLVM's in-process JIT. Test indices
+are bounds-checked before the callback; hooks and fuzz replay keep their native entry conventions.
+The normal test runner supplies isolated working directories, captured output, `pass_env`, snapshot paths
+and timeouts. Startup/resolution errors cannot count as a successful expected panic. Pure supported
+doctests use Cranelift alone. External native libraries/build scripts, non-host targets, sanitizers
+and non-dev profiles need AOT. Neither explicit JIT option falls back to running an AOT binary.
+
+The bare program backend supports scalar computation, structured control flow, scalar borrowing, direct calls and literal
 output. Explicit modes also support bounded local scalar arrays with literal indices, including copies
 and assignments between named locals of the same type. This does not add an aggregate calling
 convention or dynamic indexing. Statics accessed at run time, most aggregates and runtime services, external
-libraries and FFI, program arguments, instrumented builds, cross-compilation, and `carrot test --jit`
-are not part of this checkpoint. The same checked front end runs first in each mode. An unsupported
+libraries and FFI, instrumented builds, and cross-compilation are not supported by the bare backend.
+On Linux, if the bare program cannot implement the required ABI but there are eligible entry-package
+scalar functions, `run --jit` compiles them in Cranelift and uses the canonical in-process LLVM runtime
+for the rest. The mixed program receives normal arguments after `--` and inherits cwd and environment. The same checked front end runs first in each mode. An unsupported
 program fails before execution or output-file replacement. Experimental panic diagnostics do not
 provide LLVM's full source-level backtrace.
 

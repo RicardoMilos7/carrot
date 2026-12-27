@@ -28,6 +28,8 @@
 //! Every function starts with an `entry` block that holds only stack slots and their initialization, and branches to
 //! the body. After a terminator (`return`, `break`, a panic, ...) code generation continues in a fresh block without
 //! predecessors, so the rest of the tree can be generated without special cases.
+#[cfg(all(feature = "cranelift", target_os = "linux"))]
+pub mod clif_test_jit;
 #[cfg(feature = "cranelift")]
 pub mod cranelift;
 
@@ -39,7 +41,10 @@ mod cache_record;
 #[cfg(feature = "cranelift")]
 mod clif_leaf;
 mod cpu;
+mod cpurt;
 mod hashrt;
+#[cfg(test)]
+mod native_test_image;
 mod unit_ir;
 pub use cpu::CpuBaseline;
 mod emit;
@@ -222,6 +227,11 @@ pub struct Options {
     /// The functions the linked archives define, those of the earlier libraries when an archive is built
     /// ([`Emitted::library_functions`]).
     pub library_functions: std::collections::HashSet<String>,
+    /// Checked functions whose native bodies are in the test sidecar passed to the final link.
+    /// The caller must supply the matching declarations and object from the SAME checked program.
+    pub test_sidecar: std::sync::Arc<std::collections::BTreeMap<usize, String>>,
+    /// A Cranelift JIT child owns bounded indexed dispatch among ordinary test wrappers.
+    pub jit_test_dispatch: bool,
     /// What the names of the module's local symbols start with once it is split: an archive needs one no other object
     /// of a program has.
     pub local_prefix: String,
@@ -240,13 +250,15 @@ impl Default for Options {
     fn default() -> Options {
         Options {
             opt_level: OptLevel::None,
-            target_cpu: CpuBaseline::Generic,
+            target_cpu: CpuBaseline::GENERIC,
             cold_units: false,
             debug_assertions: true,
             overflow_checks: true,
             package_flags: Vec::new(),
             library_code: LibraryCode::Inline,
             library_functions: Default::default(),
+            test_sidecar: Default::default(),
+            jit_test_dispatch: false,
             local_prefix: "carrot.cgu".to_string(),
             library: false,
             profile_alloc: false,
@@ -427,7 +439,7 @@ fn target_machine(level: OptLevel, cpu: CpuBaseline) -> Result<TargetMachine, St
     // memory/table base convention, which a WASI command does not use.
     let reloc = if triple.as_str().to_bytes().starts_with(b"wasm32-") { RelocMode::Static } else { RelocMode::PIC };
     target
-        .create_target_machine(&triple, cpu.spelling(), "", level, reloc, CodeModel::Default)
+        .create_target_machine(&triple, cpu.spelling(), &cpu.llvm_features(), level, reloc, CodeModel::Default)
         .ok_or_else(|| format!("LLVM cannot create a target machine for {}", triple.as_str().to_string_lossy()))
 }
 
@@ -785,6 +797,7 @@ fn new_codegen<'ctx, 'a>(
         emit::ProfileFlags {
             debug_assertions: opts.debug_assertions,
             optimized: opts.opt_level.optimized(),
+            speed_versions: matches!(opts.opt_level, OptLevel::O2 | OptLevel::O3),
             overflow_checks: opts.overflow_checks,
             packages: opts.package_flags.clone(),
             library: opts.library,
@@ -802,6 +815,8 @@ fn new_codegen<'ctx, 'a>(
     )?;
     cg.target_cpu = opts.target_cpu;
     cg.library_functions = opts.library_functions.clone();
+    cg.test_sidecar = opts.test_sidecar.clone();
+    cg.jit_test_dispatch = opts.jit_test_dispatch;
     cg.import_library = opts.opt_level.optimized();
     cg.undefined_checks = opts.sanitize.undefined;
     cg.static_profile = opts.safety_report.is_some();
@@ -885,11 +900,12 @@ fn emit_single(
 /// functions as-is; LLVM disallows combining that attribute with `optsize` or `minsize`.
 fn add_codegen_attributes(module: &Module<'_>, level: OptLevel, cpu: CpuBaseline) {
     let size = matches!(level, OptLevel::Os | OptLevel::Oz);
-    if !size && cpu == CpuBaseline::Generic {
+    if !size && cpu == CpuBaseline::GENERIC {
         return;
     }
     let cx = module.get_context();
     let target_cpu = cx.create_string_attribute("target-cpu", cpu.spelling());
+    let features = cpu.llvm_features();
     let optnone = Attribute::get_named_enum_kind_id("optnone");
     let optsize = cx.create_enum_attribute(Attribute::get_named_enum_kind_id("optsize"), 0);
     let minsize = cx.create_enum_attribute(Attribute::get_named_enum_kind_id("minsize"), 0);
@@ -899,8 +915,24 @@ fn add_codegen_attributes(module: &Module<'_>, level: OptLevel, cpu: CpuBaseline
         }
         // Persist the baseline in bitcode as well: external PGO and LTO tools otherwise
         // reconstruct a generic target machine and can silently lose the setting.
-        if cpu != CpuBaseline::Generic {
+        if cpu != CpuBaseline::GENERIC {
             f.add_attribute(AttributeLoc::Function, target_cpu);
+            if !features.is_empty() {
+                // A guarded kernel may already carry its own optional instructions. The
+                // profile adds to those, never replaces them when bitcode is reloaded.
+                let existing = f.get_string_attribute(AttributeLoc::Function, "target-features");
+                let local = existing.as_ref().and_then(|a| a.get_string_value().to_str().ok()).unwrap_or("");
+                // Reapplying this pass after partitioning must be idempotent. Explicit
+                // per-function exclusions also take precedence over a global addition.
+                let overlaps = |feature: &&str| local.split(',').any(|other| other.get(1..) == feature.get(1..));
+                let merged = features
+                    .split(',')
+                    .filter(|f| !overlaps(f))
+                    .chain(local.split(',').filter(|f| !f.is_empty()))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                f.add_attribute(AttributeLoc::Function, cx.create_string_attribute("target-features", &merged));
+            }
         }
         if size && f.get_enum_attribute(AttributeLoc::Function, optnone).is_none() {
             f.add_attribute(AttributeLoc::Function, optsize);
@@ -1150,6 +1182,22 @@ exit:
             rest.trim().split(',').next().and_then(|power| power.trim().parse::<u32>().ok()).expect("a power of two")
         });
         1 << power.max().unwrap_or(0)
+    }
+
+    #[test]
+    fn per_function_isa_survives_repeated_profile_application() {
+        use inkwell::attributes::AttributeLoc;
+        let cx = Context::create();
+        let text = br#"define void @kernel() "target-features"="+pclmul,-avx2" { ret void }"#;
+        let bytes = MemoryBuffer::create_from_memory_range_copy(text, "features");
+        let module = cx.create_module_from_ir(bytes).unwrap();
+        let cpu = super::CpuBaseline::GENERIC.with_features("+avx2,+sha,+pclmul").unwrap();
+        for _ in 0..2 {
+            add_codegen_attributes(&module, OptLevel::O2, cpu);
+            let f = module.get_function("kernel").unwrap();
+            let attr = f.get_string_attribute(AttributeLoc::Function, "target-features").unwrap();
+            assert_eq!(attr.get_string_value().to_str().unwrap(), "+sha,+pclmul,-avx2");
+        }
     }
 
     #[test]

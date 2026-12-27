@@ -11,7 +11,7 @@ dependencies = ["images"]
 name = "compress"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:dd0dccc96f0fed84c21966b90617d429502f843632a15a877c791be0fb62f966"
+checksum = "sha256:393ae8f8073e6513d9c9239e7f86f6c58b4be9cdc1e71413a7a8008e56c18cb6"
 dependencies = []
 
 [[package]]
@@ -25,7 +25,7 @@ dependencies = ["window_handles"]
 name = "images"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:513278f507cbf95561f176de7072a68324e0b32f6711c6581655f40b3fadb535"
+checksum = "sha256:a6e758d439d3ced7dd184ec7fb91e4dcb580dcbffbb3499e6ec435555297f676"
 dependencies = ["compress", "gpu"]
 
 [[package]]

@@ -1,7 +1,7 @@
 //! Private target-specific byte scanners. They are linked only into units that ask for them.
 //! The fixed-size vector loads and scalar tail never touch storage beyond the caller's slice.
 use crate::CpuBaseline;
-use carrot_tir::target::{Arch, Os, Target};
+use carrot_tir::target::{Arch, Target};
 use inkwell::{
     memory_buffer::MemoryBuffer,
     module::{Linkage, Module},
@@ -81,52 +81,17 @@ fn ir(target: Target, cpu: CpuBaseline, kind: Kernel) -> String {
         // SSE2 is in every supported x86-64 ABI. A sample from one core does not certify *all* CPUs.
         baseline = "sse2";
         out.push_str(&vector(kind, "sse2", "+sse2", 16, false));
-        let deployment = matches!(cpu, CpuBaseline::X86_64V3 | CpuBaseline::X86_64V4);
-        if target.os == Os::Windows || deployment {
-            let platform = if deployment {
-                "br label %check"
-            } else {
-                out.push_str("declare i32 @IsProcessorFeaturePresent(i32)\n");
-                "%pf = call i32 @IsProcessorFeaturePresent(i32 40)\n  %present = icmp ne i32 %pf, 0\n  br i1 %present, label %check, label %fallback"
-            };
-            out.push_str(&include_str!("asciirt/x86-avx2.ll.in").replace("@PLATFORM@", platform));
+        if crate::cpurt::possible(target, cpu, crate::cpurt::WIDE) {
             out.push_str(&vector(kind, "avx2", "+avx2", 32, false));
             wide = "%ymm = and i32 %use, 2\n  %has = icmp ne i32 %ymm, 0\n  br i1 %has, label %call32, label %narrow\ncall32:\n  %b = call i64 @carrot.@K@.avx2(ptr %data, i64 %len)\n  ret i64 %b";
-        } else {
-            out.push_str("define internal i32 @carrot.@K@.probe() { ret i32 5 }\n");
         }
     } else {
         baseline = "neon";
         out.push_str("declare i8 @llvm.vector.reduce.umax.v16i8(<16 x i8>)\n");
         out.push_str(&vector(kind, "neon", "+neon", 16, true));
-        let detection = match target.os {
-            Os::Linux | Os::Android => {
-                out.push_str("declare i64 @getauxval(i64)\n");
-                "%hw = call i64 @getauxval(i64 16)\n  %simd = and i64 %hw, 2\n  %ok = icmp ne i64 %simd, 0"
-            }
-            Os::Windows => {
-                out.push_str("declare i32 @IsProcessorFeaturePresent(i32)\n");
-                "%pf = call i32 @IsProcessorFeaturePresent(i32 19)\n  %ok = icmp ne i32 %pf, 0"
-            }
-            // Advanced SIMD is part of the Apple arm64 ABI.
-            Os::MacOs | Os::Ios | Os::IosSimulator => "%ok = icmp eq i32 0, 0",
-            _ => "%ok = icmp ne i32 0, 0",
-        };
-        out.push_str(&format!("define internal i32 @carrot.@K@.probe() {{\n  {detection}\n  %mask = select i1 %ok, i32 5, i32 4\n  ret i32 %mask\n}}\n"));
     }
-    let comdat = if target.os == Os::Windows {
-        // COFF merges the weak definitions of several objects through their COMDAT.
-        out.push_str("$carrot.ascii.mask.v1 = comdat any\n");
-        ", comdat"
-    } else {
-        ""
-    };
-    out.push_str(
-        &include_str!("asciirt/dispatch.ll.in")
-            .replace("@WIDE@", wide)
-            .replace("@BASE@", baseline)
-            .replace("@COMDAT@", comdat),
-    );
+    out.push_str(&crate::cpurt::ir(target, cpu));
+    out.push_str(&include_str!("asciirt/dispatch.ll.in").replace("@WIDE@", wide).replace("@BASE@", baseline));
     out.replace("@K@", kind.name())
 }
 
@@ -162,9 +127,9 @@ mod tests {
             let triple = TargetTriple::create(target.backend_triple());
             let backend = LlvmTarget::from_triple(&triple).unwrap();
             let cpus = if target.arch == Arch::X86_64 {
-                &[CpuBaseline::Generic, CpuBaseline::X86_64V3][..]
+                &[CpuBaseline::GENERIC, CpuBaseline::parse("x86-64-v3").unwrap()][..]
             } else {
-                &[CpuBaseline::Generic][..]
+                &[CpuBaseline::GENERIC][..]
             };
             for &cpu in cpus {
                 for kind in [Kernel::Ascii, Kernel::JsonString] {
@@ -192,13 +157,12 @@ mod tests {
                         continue;
                     }
                     assert!(text.contains("cmpxchg") && text.contains("and i32 %allow, %available"));
-                    let optional_avx =
-                        target.arch == Arch::X86_64 && (target.os == Os::Windows || cpu == CpuBaseline::X86_64V3);
+                    let optional_avx = crate::cpurt::possible(target, cpu, crate::cpurt::WIDE);
                     assert_eq!(text.contains(r#""target-features"="+avx2""#), optional_avx);
                     assert_eq!(text.contains("xgetbv"), optional_avx);
                     if optional_avx {
-                        assert!(text.contains("%state = and i32 %xcr0, 6"));
-                        assert!(text.contains("br i1 %safe, label %os, label %fallback"));
+                        assert!(text.contains("%enabled = and i32 %xcr0, 6"));
+                        assert!(text.contains("br i1 %safe, label %xget, label %finish"));
                         assert!(text.contains("br i1 %has, label %call32, label %narrow"));
                     }
                 }
@@ -207,16 +171,24 @@ mod tests {
     }
 
     #[test]
-    fn both_scanners_share_one_linked_program_cache() {
+    fn scanners_and_hash_kernels_share_one_linked_program_cache() {
         let cx = Context::create();
         let module = cx.create_module("shared-byte-scanners");
-        let ascii = get(&module, CpuBaseline::Generic, Kernel::Ascii).unwrap();
-        let json = get(&module, CpuBaseline::Generic, Kernel::JsonString).unwrap();
-        assert_eq!(get(&module, CpuBaseline::Generic, Kernel::Ascii).unwrap(), ascii);
-        assert_eq!(get(&module, CpuBaseline::Generic, Kernel::JsonString).unwrap(), json);
+        let cpu = if Target::host().arch == Arch::X86_64 {
+            CpuBaseline::GENERIC.with_features("pclmul,sse4.2,sha").unwrap()
+        } else {
+            CpuBaseline::GENERIC
+        };
+        let ascii = get(&module, cpu, Kernel::Ascii).unwrap();
+        let json = get(&module, cpu, Kernel::JsonString).unwrap();
+        for kind in [crate::hashrt::Kernel::Sha256, crate::hashrt::Kernel::Crc32, crate::hashrt::Kernel::Crc32c] {
+            crate::hashrt::get(&module, cpu, kind).unwrap();
+        }
+        assert_eq!(get(&module, cpu, Kernel::Ascii).unwrap(), ascii);
+        assert_eq!(get(&module, cpu, Kernel::JsonString).unwrap(), json);
         module.verify().unwrap();
         let ir = module.print_to_string().to_string();
-        assert_eq!(ir.lines().filter(|line| line.starts_with("@carrot.ascii.mask.")).count(), 1);
+        assert_eq!(ir.lines().filter(|line| line.starts_with("@carrot.cpu.mask.")).count(), 1);
     }
 
     #[test]
@@ -224,29 +196,29 @@ mod tests {
         LlvmTarget::initialize_native(&InitializationConfig::default()).unwrap();
         let cx = Context::create();
         for kind in [Kernel::Ascii, Kernel::JsonString] {
-            let mut text = ir(Target::host(), CpuBaseline::Generic, kind);
+            let mut text = ir(Target::host(), CpuBaseline::GENERIC, kind);
             // Test-only observer. Seed only uninitialized, initializing, or scalar states, never
             // an unchecked ISA flag. The scanner still makes every actual feature decision itself.
-            text.push_str("define i32 @test.mask(i32 %next) {\n %old = atomicrmw xchg ptr @carrot.ascii.mask.v1, i32 %next seq_cst, align 4\n ret i32 %old\n}\n");
+            text.push_str("define i32 @test.mask(i32 %next) {\n %old = atomicrmw xchg ptr @carrot.cpu.mask.v2, i32 %next seq_cst, align 4\n ret i32 %old\n}\n");
             let raw = MemoryBuffer::create_from_memory_range_copy(text.as_bytes(), "byte-scan-cache");
             let module = cx.create_module_from_ir(raw).unwrap();
-            let engine = module.create_jit_execution_engine(OptimizationLevel::Default).unwrap();
+            let image = crate::native_test_image::NativeTestImage::new(module, &[kind.entry(), "test.mask"]);
             type Scan = unsafe extern "C" fn(*const u8, usize, u32) -> usize;
             type Mask = unsafe extern "C" fn(u32) -> u32;
             // SAFETY: both signatures match the native module above; the byte view is valid for its own length.
             unsafe {
-                let scan = engine.get_function::<Scan>(kind.entry()).unwrap();
-                let state = engine.get_function::<Mask>("test.mask").unwrap();
+                let scan: Scan = image.function(kind.entry());
+                let state: Mask = image.function("test.mask");
                 let text = [b'a'; 128];
-                assert_eq!(scan.call(text.as_ptr(), 31, 3), 31);
-                assert_eq!(scan.call(text.as_ptr(), 128, 0), 128);
-                assert_eq!(state.call(1), 0);
-                assert_eq!(scan.call(text.as_ptr(), 128, 3), 128);
-                assert_eq!(state.call(0), 1); // a reentrant caller didn't overwrite the elected probe's state
-                assert_eq!(scan.call(text.as_ptr(), 128, 3), 128);
-                assert!(matches!(state.call(4), 4 | 5 | 7));
-                assert_eq!(scan.call(text.as_ptr(), 128, 3), 128);
-                assert_eq!(state.call(0), 4); // no per-call reprobe when the certified answer was scalar
+                assert_eq!(scan(text.as_ptr(), 31, 3), 31);
+                assert_eq!(scan(text.as_ptr(), 128, 0), 128);
+                assert_eq!(state(1), 0);
+                assert_eq!(scan(text.as_ptr(), 128, 3), 128);
+                assert_eq!(state(0), 1); // a reentrant caller didn't overwrite the elected probe's state
+                assert_eq!(scan(text.as_ptr(), 128, 3), 128);
+                assert!(state(32) & 32 != 0);
+                assert_eq!(scan(text.as_ptr(), 128, 3), 128);
+                assert_eq!(state(0), 32); // no per-call reprobe when the certified answer was scalar
             }
         }
     }
@@ -256,13 +228,13 @@ mod tests {
         LlvmTarget::initialize_native(&InitializationConfig::default()).unwrap();
         let cx = Context::create();
         for kind in [Kernel::Ascii, Kernel::JsonString] {
-            let text = ir(Target::host(), CpuBaseline::Generic, kind);
+            let text = ir(Target::host(), CpuBaseline::GENERIC, kind);
             let bytes = MemoryBuffer::create_from_memory_range_copy(text.as_bytes(), "ascii");
             let module = cx.create_module_from_ir(bytes).unwrap();
-            let engine = module.create_jit_execution_engine(OptimizationLevel::Default).unwrap();
+            let image = crate::native_test_image::NativeTestImage::new(module, &[kind.entry()]);
             type Scan = unsafe extern "C" fn(*const u8, usize, u32) -> usize;
-            // SAFETY: this is the native-target module's exact ABI. The engine is alive for all calls below.
-            let scan = unsafe { engine.get_function::<Scan>(kind.entry()) }.unwrap();
+            // SAFETY: this is the native-target module's exact ABI. The image is alive for all calls below.
+            let scan: Scan = unsafe { image.function(kind.entry()) };
             let mut bytes =
                 if kind == Kernel::Ascii { [0x7f; 160] } else { std::array::from_fn(|i| [32, 127, 128, 255][i % 4]) };
             for start in 0..32 {
@@ -281,7 +253,7 @@ mod tests {
                         for mask in [0, 1, 2, 3, u32::MAX] {
                             let slice = &bytes[start..start + len];
                             // SAFETY: the pointer and length describe a live readable slice, including length zero.
-                            let found = unsafe { scan.call(slice.as_ptr(), slice.len(), mask) };
+                            let found = unsafe { scan(slice.as_ptr(), slice.len(), mask) };
                             assert_eq!(found, high, "start={start} len={len} mask={mask}");
                         }
                         if high < len {

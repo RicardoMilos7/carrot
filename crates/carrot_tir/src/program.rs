@@ -8,7 +8,7 @@ use crate::ty::Ty;
 use carrot_diag::Span;
 
 /// A type-checked program: the input of the memory checks and then of code generation.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct Program {
     /// What the program takes from a library is made when something reads it ([`LazyVec`]): the functions that are
     /// made are the ones the program can use, and only they have a checked body.

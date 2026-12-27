@@ -1,0 +1,18 @@
+; Native Apple ABI: sysctlbyname(name, oldp, oldlenp, newp, newlen).
+; On an absent selector, or an unexpected result width/value, do not enable anything.
+declare i32 @sysctlbyname(ptr, ptr, ptr, ptr, i64)
+define internal i1 @carrot.cpu.apple(ptr %key) {
+  %value = alloca i32, align 4
+  %size = alloca i64, align 8
+  store i32 0, ptr %value, align 4
+  store i64 4, ptr %size, align 8
+  %err = call i32 @sysctlbyname(ptr %key, ptr %value, ptr %size, ptr null, i64 0)
+  %ok = icmp eq i32 %err, 0
+  %n = load i64, ptr %size, align 8
+  %full = icmp eq i64 %n, 4
+  %v = load i32, ptr %value, align 4
+  %on = icmp sgt i32 %v, 0
+  %success = and i1 %ok, %full
+  %result = and i1 %success, %on
+  ret i1 %result
+}

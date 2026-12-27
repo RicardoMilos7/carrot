@@ -173,11 +173,64 @@ pub struct EvalInput<'a> {
     pub locals: &'a [Local],
 }
 
-/// A hit is valid only for the same query input and for identical already-evaluated reads.
-/// `ran` is part of the observable program and must be restored on a hit.
+/// The state seen at the start of the root. A not-yet-evaluated initializer and an already
+/// materialized one may cost different numbers of interpreter steps, even if they yield equal values.
+pub enum InputState {
+    Pending,
+    Done(Owned),
+}
+
+/// Inputs and side effects of one successful, complete interpretation. The cache may replay them
+/// together or not at all. No live frame, capture, or intermediate expression survives the run.
+#[derive(Default)]
+pub struct Trace {
+    pub reads: BTreeMap<usize, Owned>,
+    pub initialized: BTreeMap<usize, Owned>,
+    pub closures: BTreeSet<usize>,
+    bytes: usize,
+}
+
+pub const MAX_INPUTS: usize = 256;
+pub const MAX_TRACE_BYTES: usize = 32 * 1024;
+
+impl Trace {
+    pub(crate) fn record_value(&mut self, id: usize, v: &Value, initialized: bool) -> Option<()> {
+        // Repeated reads of a value we initialized are effects, never external inputs.
+        if self.reads.contains_key(&id) || self.initialized.contains_key(&id) {
+            return Some(());
+        }
+        if self.reads.len() + self.initialized.len() == MAX_INPUTS {
+            return None;
+        }
+        let value = Owned::from_value(v)?;
+        self.bytes = self.bytes.checked_add(value.as_bytes().len())?;
+        if self.bytes > MAX_TRACE_BYTES {
+            return None;
+        }
+        (if initialized { &mut self.initialized } else { &mut self.reads }).insert(id, value);
+        Some(())
+    }
+
+    pub(crate) fn record_closure(&mut self, index: usize) -> Option<()> {
+        if self.closures.len() >= MAX_INPUTS && !self.closures.contains(&index) {
+            return None;
+        }
+        self.closures.insert(index);
+        Some(())
+    }
+}
+
+/// A whole-root replay: restore its lazy constant writes and function reachability together with
+/// its final value. A failed validation never changes the interpreter's execution state.
+pub struct Replay {
+    pub value: Value,
+    pub ran: Vec<usize>,
+    pub initialized: Vec<(usize, Value)>,
+}
+
 pub trait EvalMemo {
-    fn lookup(&mut self, input: &EvalInput<'_>, read: &dyn Fn(usize) -> Option<Owned>) -> Option<(Value, Vec<usize>)>;
-    fn remember(&mut self, input: &EvalInput<'_>, value: Owned, ran: &BTreeSet<usize>, reads: BTreeMap<usize, Owned>);
+    fn lookup(&mut self, input: &EvalInput<'_>, state: &dyn Fn(usize) -> Option<InputState>) -> Option<Replay>;
+    fn remember(&mut self, input: &EvalInput<'_>, value: Owned, ran: &BTreeSet<usize>, trace: Trace);
 }
 
 #[cfg(test)]
@@ -203,6 +256,32 @@ mod tests {
         let Value::Map(mut pairs) = recovered else { panic!("map lost") };
         pairs.swap(0, 1);
         assert_ne!(Owned::from_value(&Value::Map(pairs)).unwrap(), original);
+    }
+
+    #[test]
+    fn trace_keeps_read_and_write_origins_distinct_and_bounds_all_inputs() {
+        let mut trace = Trace::default();
+        for id in 0..MAX_INPUTS {
+            trace.record_value(id, &Value::Int(id as i128), id % 2 == 0).unwrap();
+        }
+        let bytes = trace.bytes;
+        for id in 0..MAX_INPUTS {
+            trace.record_value(id, &Value::Int(id as i128), false).unwrap();
+            assert_eq!(trace.initialized.contains_key(&id), id % 2 == 0);
+            assert_eq!(trace.reads.contains_key(&id), id % 2 != 0);
+            assert_eq!(trace.bytes, bytes);
+            trace.record_closure(id).unwrap();
+        }
+        assert!(trace.record_value(MAX_INPUTS, &Value::Unit, true).is_none());
+        assert!(trace.record_closure(MAX_INPUTS).is_none());
+        assert!(trace.record_closure(0).is_some());
+        // Reads and lazy results draw from the same byte allowance.
+        let mut trace = Trace::default();
+        let data = Value::String(vec![0; MAX_SIZE - 5]);
+        trace.record_value(0, &data, false).unwrap();
+        trace.record_value(1, &data, true).unwrap();
+        assert_eq!(trace.bytes, MAX_TRACE_BYTES);
+        assert!(trace.record_value(2, &Value::Unit, true).is_none());
     }
 
     #[test]

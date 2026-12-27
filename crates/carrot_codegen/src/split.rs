@@ -219,7 +219,7 @@ pub(crate) fn emit_units(
     prefix: &str,
     library_code: LibraryCode,
 ) -> Result<(Vec<PathBuf>, Vec<Duration>), String> {
-    let plan = prepare(module, units, prefix, crate::CpuBaseline::Generic);
+    let plan = prepare(module, units, prefix, crate::CpuBaseline::GENERIC);
     let bitcode = module.write_bitcode_to_memory();
     let bitcode = bitcode.as_slice();
     let paths: Vec<PathBuf> = (0..plan.units).map(|index| unit_path(object, index)).collect();
@@ -474,10 +474,10 @@ mod tests {
                 let context = Context::create();
                 let module =
                     context.create_module_from_ir(MemoryBuffer::create_from_memory_range_copy(ir, "one-unit")).unwrap();
-                let machine = crate::target_machine(level, crate::CpuBaseline::Generic).unwrap();
+                let machine = crate::target_machine(level, crate::CpuBaseline::GENERIC).unwrap();
                 module.set_triple(&crate::target_triple().unwrap());
                 module.set_data_layout(&machine.get_target_data().get_data_layout());
-                let plan = prepare(&module, 1, "carrot.cgu", crate::CpuBaseline::Generic);
+                let plan = prepare(&module, 1, "carrot.cgu", crate::CpuBaseline::GENERIC);
                 assert_eq!(plan.units, 1);
                 let bitcode = module.write_bitcode_to_memory();
                 let copied_context = Context::create();
@@ -509,7 +509,7 @@ mod tests {
         let context = Context::create();
         let module =
             context.create_module_from_ir(MemoryBuffer::create_from_memory_range_copy(ir, "callback")).unwrap();
-        prepare(&module, 1, "carrot.cgu", crate::CpuBaseline::Generic);
+        prepare(&module, 1, "carrot.cgu", crate::CpuBaseline::GENERIC);
         let callback = module.get_function("carrot.cgu.carrot.c.callback.lost").unwrap();
         assert!(callback.as_global_value().get_comdat().is_none());
         module.verify().unwrap();

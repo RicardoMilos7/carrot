@@ -28,6 +28,7 @@ pub mod executable;
 pub mod foreign;
 pub mod foreign_cache;
 mod imports;
+mod metadata;
 pub mod rust_cache;
 
 /// One source file of a package.
@@ -199,11 +200,13 @@ pub fn in_memory<'a>(files: impl IntoIterator<Item = (&'a str, &'a str)>) -> Res
     let local: BTreeSet<&str> = modules.iter().filter_map(|module| module.path.first().map(String::as_str)).collect();
     let mut manifest = empty_manifest("app");
     let declared = BTreeSet::new();
+    let metadata = used.contains(metadata::MODULE) && !local.contains(metadata::MODULE);
     for name in implicit_from_uses(used, &official, &declared, "app", |name| !local.contains(name)) {
         manifest.deps.push(official_dependency(name));
     }
     let mut loader = Loader::new(None);
     let root = loader.add_node(PathBuf::new(), PathBuf::from("<memory>"), manifest)?;
+    loader.nodes[root].metadata = metadata;
     loader.activate(root, false, &FeatureRequest::default())?;
     let (mut packages, foreign) = loader.into_packages(Some(modules))?;
     // The in-memory entry module answers `use <package>` itself, as the old in-memory package did.
@@ -536,7 +539,10 @@ fn load_impl(
         }
         let stem = target.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "a".into());
         let path = source_path_text(target);
-        let text = std::fs::read_to_string(target).map_err(|e| format!("cannot read {path}: {e}"))?;
+        let text = match texts.get(&path) {
+            Some(overlay) => overlay.clone(),
+            None => std::fs::read_to_string(target).map_err(|e| format!("cannot read {path}: {e}"))?,
+        };
         let manifest = script_manifest(&text).map_err(|e| format!("{path}:{e}"))?.unwrap_or_default();
         let base = target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
         let script = ModuleFile { path: Vec::new(), file: target.to_path_buf(), text: None };
@@ -591,9 +597,10 @@ fn load_impl(
             patches: Vec::new(),
         };
         // A script has no `src/` to scan, so its own text says which official packages it imports (PKG15).
-        add_implicit_official_deps_in_text(&mut script_manifest, &text);
+        let metadata = add_implicit_deps_in_text(&mut script_manifest, &text);
         let mut loader = Loader::new(None);
         let root = loader.add_node(base.to_path_buf(), target.to_path_buf(), script_manifest)?;
+        loader.nodes[root].metadata = metadata;
         loader.activate(root, false, request)?;
         let (mut packages, foreign) = loader.into_packages(Some(vec![script]))?;
         attach_std(&mut packages);
@@ -789,35 +796,40 @@ pub fn official_names() -> Vec<String> {
 pub fn implicit_official_deps(dir: &Path, manifest: &Manifest) -> Vec<String> {
     let target = carrot_tir::target::current();
     let cached = foreign_cache::load(dir, manifest, target.triple());
-    implicit_official_deps_with(dir, manifest, &HashMap::new(), &cached.bindings, false, target.is_browser())
+    implicit_uses_with(dir, manifest, &HashMap::new(), &cached.bindings, false, target.is_browser())
         .unwrap_or_default()
+        .official
 }
 
 /// Lock both native and browser source sets independently of local binding caches.
 pub fn lock_official_deps(dir: &Path, manifest: &Manifest) -> Vec<String> {
     let empty = HashMap::new();
-    let native = implicit_official_deps_with(dir, manifest, &empty, &[], true, false).unwrap_or_default();
+    let native = implicit_uses_with(dir, manifest, &empty, &[], true, false).unwrap_or_default().official;
     if !dir.join(browser_sources::DIRECTORY).exists() {
         return native;
     }
-    let browser = implicit_official_deps_with(dir, manifest, &empty, &[], true, true).unwrap_or_default();
+    let browser = implicit_uses_with(dir, manifest, &empty, &[], true, true).unwrap_or_default().official;
     native.into_iter().chain(browser).collect::<BTreeSet<_>>().into_iter().collect()
 }
 
-/// [`implicit_official_deps`] with the text of files an editor has open, which replaces the copy on disk: the LSP
+#[derive(Default)]
+struct ImplicitUses {
+    official: Vec<String>,
+    /// A compiler-supplied module, not a package dependency or lockfile entry.
+    metadata: bool,
+}
+
+/// [`implicit_official_deps`] and optional manifest facts, with the text of files an editor has open, which replaces the copy on disk: the LSP
 /// must see a `use json` that has not been saved (`spec/lsp.md`).
-fn implicit_official_deps_with(
+fn implicit_uses_with(
     dir: &Path,
     manifest: &Manifest,
     texts: &HashMap<String, String>,
     generated: &[foreign_cache::Binding],
     potential: bool,
     browser: bool,
-) -> Result<Vec<String>, String> {
+) -> Result<ImplicitUses, String> {
     let official = official_names();
-    if official.is_empty() {
-        return Ok(Vec::new());
-    }
     let src = dir.join("src");
     let declared: BTreeSet<String> = manifest
         .deps
@@ -860,6 +872,11 @@ fn implicit_official_deps_with(
     }
     let open_text = |file: &SourceFile| if texts.is_empty() { None } else { texts.get(&source_path_text(&file.path)) };
     let overlay_dir = dir.join(browser_sources::DIRECTORY);
+    let local_metadata = files.iter().any(|f| {
+        local(&f.path, &src)
+            .or_else(|| local(&f.path, &overlay_dir))
+            .is_some_and(|p| p.first().is_some_and(|s| s == metadata::MODULE))
+    });
     let local_modules: BTreeSet<String> = files
         .iter()
         .filter_map(|file| {
@@ -867,6 +884,12 @@ fn implicit_official_deps_with(
             (parts.len() == 1).then(|| parts[0].clone())
         })
         .collect();
+    // A named binary may live outside src/. Its manifest imports belong to this package, too.
+    for path in manifest.bins.iter().filter_map(|bin| bin.path.as_ref()).map(|rel| dir.join(rel)) {
+        if !path.starts_with(&src) && path.is_file() {
+            files.push(SourceFile::new(path));
+        }
+    }
     for file in &files {
         if let Some(text) = open_text(file) {
             used.extend(used_package_names(text));
@@ -876,17 +899,22 @@ fn implicit_official_deps_with(
     for names in imports::of_package(dir, &files).into_iter().flatten() {
         used.extend(names.iter().cloned());
     }
-    Ok(implicit_from_uses(used, &official, &declared, &manifest.name, |name| !local_modules.contains(name)))
+    let metadata = used.contains(metadata::MODULE)
+        && !declared.contains(metadata::MODULE)
+        && !local_metadata
+        && manifest.name != metadata::MODULE;
+    let official = implicit_from_uses(used, &official, &declared, &manifest.name, |name| !local_modules.contains(name));
+    Ok(ImplicitUses { official, metadata })
 }
 
-/// The official packages a source text imports with `use`, sorted. A caller whose package layout is fixed, such as
+/// The implicit packages and generated manifest module a source text imports with `use`, sorted. A caller whose package layout is fixed, such as
 /// the REPL's session, uses this to notice that a new import needs the layout to be reopened (PKG15).
-pub fn official_uses(text: &str) -> Vec<String> {
+pub fn implicit_uses(text: &str) -> Vec<String> {
     let official = official_names();
-    if official.is_empty() {
-        return Vec::new();
-    }
-    used_package_names(text).into_iter().filter(|name| official.binary_search(name).is_ok()).collect()
+    used_package_names(text)
+        .into_iter()
+        .filter(|name| name == metadata::MODULE || official.binary_search(name).is_ok())
+        .collect()
 }
 
 /// Every name a source text imports at its top level with `use`, sorted and deduplicated. The `use` may name a
@@ -956,17 +984,16 @@ fn official_dependency(name: String) -> Dependency {
 
 /// Adds the official packages a script imports (`use json`) to its manifest. A script has no directory to scan, so
 /// the script's own text is scanned instead.
-fn add_implicit_official_deps_in_text(manifest: &mut Manifest, text: &str) {
+fn add_implicit_deps_in_text(manifest: &mut Manifest, text: &str) -> bool {
     let official = official_names();
-    if official.is_empty() {
-        return;
-    }
     let declared: BTreeSet<String> =
         manifest.deps.iter().chain(&manifest.dev_deps).map(|dep| dep.name.clone()).collect();
     let used = used_package_names(text);
+    let metadata = used.contains(metadata::MODULE) && !declared.contains(metadata::MODULE);
     for name in implicit_from_uses(used, &official, &declared, &manifest.name, |_| true) {
         manifest.deps.push(official_dependency(name));
     }
+    metadata
 }
 
 /// The directory of the official package `name`, or the error that explains why there is none (no such package, or
@@ -1007,6 +1034,7 @@ struct Node {
     manifest_path: PathBuf,
     manifest: Manifest,
     foreign: foreign_cache::Snapshot,
+    metadata: bool,
     state: Activation,
     /// The dependencies this package loads in this build: `(name used by use, node)`, in declaration order.
     edges: Vec<(String, usize)>,
@@ -1113,15 +1141,18 @@ impl Loader {
         let id = self.nodes.len();
         self.by_dir.insert(dir.clone(), id);
         let foreign = foreign_cache::load(&dir, &manifest, carrot_tir::target::current().triple());
+        let mut metadata = false;
         if manifest_path.file_name().is_some_and(|name| name == "carrot.toml") {
-            for name in implicit_official_deps_with(
+            let uses = implicit_uses_with(
                 &dir,
                 &manifest,
                 &self.texts,
                 &foreign.bindings,
                 false,
                 Host::current().os == "browser",
-            )? {
+            )?;
+            metadata = uses.metadata;
+            for name in uses.official {
                 manifest.deps.push(official_dependency(name));
             }
         }
@@ -1130,6 +1161,7 @@ impl Loader {
             manifest_path,
             manifest,
             foreign,
+            metadata,
             state: Activation::default(),
             edges: Vec::new(),
         });
@@ -1382,6 +1414,9 @@ impl Loader {
                     .position(|m| m.path.len() == 1 && m.path[0] == manifest.name)
                     .or_else(|| modules.iter().position(|m| m.path.len() == 1 && m.path[0] == "lib"))
             };
+            if node.metadata {
+                modules.push(metadata::module(&manifest.name, manifest.version.as_deref()));
+            }
             if node.generates_features() {
                 if modules.iter().any(|m| m.path == ["features"]) {
                     return Err(format!(

@@ -1,0 +1,71 @@
+// Strict single- and double-precision row shading with dynamic unsigned bounds.
+// Input/output validation and checksumming are deliberately outside the timer.
+use std.time.Instant
+
+c fn shade32(dst: CPtr<f32>, lo: usize, hi: usize, k: f32, o: f32) {
+    for ix in lo..hi {
+        let nx = (ix as f32) * k + o
+        let lit = (nx * 0.7 + 0.4) / (nx * nx + 1.3).sqrt()
+        unsafe { *(dst + ix) = lit }
+    }
+}
+
+fn sample32(pass: i32) {
+    let width: usize = black_box(1280 as usize)
+    let height: usize = black_box(720 as usize)
+    let mut dst = List<f32>.with_capacity(width * height)
+    dst.resize(width * height, 0.0)
+    let ptr = unsafe { &mut dst[0] as CPtr<f32> }
+    let start = Instant.now()
+    for row in 0..height {
+        let offset = (row as f32) * 0.001
+        unsafe { shade32(ptr + row * width, 0, width, 0.003, offset) }
+    }
+    let elapsed = start.elapsed().as_nanos()
+    let mut digest: u64 = 0
+    for i in 0..dst.len() {
+        assert(dst[i] > 0.0 && dst[i] < 2.0)
+        digest = digest.wrapping_mul(65599).wrapping_add(dst[i].to_bits() as u64)
+    }
+    println("f32 {pass} {elapsed} {digest}")
+}
+
+c fn shade64(dst: CPtr<f64>, lo: usize, hi: usize, k: f64, o: f64) {
+    for ix in lo..hi {
+        let nx = (ix as f64) * k + o
+        let lit = (nx * 0.7 + 0.4) / (nx * nx + 1.3).sqrt()
+        unsafe { *(dst + ix) = lit }
+    }
+}
+
+fn sample64(pass: i32) {
+    let width: usize = black_box(1280 as usize)
+    let height: usize = black_box(720 as usize)
+    let mut dst = List<f64>.with_capacity(width * height)
+    dst.resize(width * height, 0.0)
+    let ptr = unsafe { &mut dst[0] as CPtr<f64> }
+    let start = Instant.now()
+    for row in 0..height {
+        let offset = (row as f64) * 0.001
+        unsafe { shade64(ptr + row * width, 0, width, 0.003, offset) }
+    }
+    let elapsed = start.elapsed().as_nanos()
+    let mut digest: u64 = 0
+    for i in 0..dst.len() {
+        assert(dst[i] > 0.0 && dst[i] < 2.0)
+        digest = digest.wrapping_mul(65599).wrapping_add(dst[i].to_bits() as u64)
+    }
+    println("f64 {pass} {elapsed} {digest}")
+}
+
+fn main() {
+    for pass in 0..7 {
+        if pass % 2 == 0 {
+            sample32(pass)
+            sample64(pass)
+        } else {
+            sample64(pass)
+            sample32(pass)
+        }
+    }
+}

@@ -59,6 +59,13 @@ pub fn root_of(dir: &Path) -> Result<Option<PathBuf>, String> {
     Ok(None)
 }
 
+/// Does this member read `[workspace.package] version`? The artifact cache only needs an
+/// extra input for a generated compile-time version when the on-disk member manifest cannot
+/// account for its value by itself (PKG65).
+pub fn inherits_version(dir: &Path) -> Result<bool, String> {
+    Ok(read_document(dir)?.is_some_and(|doc| matches!(doc.fields.version, Some(package::Slot::Inherit(_)))))
+}
+
 /// The directory the lockfile of the package in `dir` lives in: the workspace root's, or `dir` itself when the package
 /// is standalone (WS14).
 pub fn lock_dir(dir: &Path) -> Result<PathBuf, String> {

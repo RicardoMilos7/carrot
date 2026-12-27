@@ -1,12 +1,27 @@
 use std.random.Random
 use std.time.{Instant, SystemTime}
 
+use simd
+
 fn main() {
     let a: f64 = 0.1
     let b: f32 = -0.5
     assert_eq(a.mul_add(10.0, -1.0).to_bits(), 0x3c90000000000000)
     assert(((f64.PI / 2.0).sin() - 1.0).abs() < 0.000000000000001)
     assert_eq((3.0).hypot(4.0), 5.0)
+    // Distinguish fused results from a multiply then add, and ties-away from nearest-even.
+    let f = simd.f32x4.splat(black_box(1.0 as f32 + 1.0 / 8192.0))
+    let g = simd.f32x4.splat(black_box(1.0 as f32 - 1.0 / 8192.0))
+    let bias = simd.f32x4.splat(-1.0 as f32)
+    let fused = f.mul_add(&g, &bias).to_array()
+    assert_eq(fused[0].to_bits(), 0xb2800000)
+    let d = simd.f64x2.splat(black_box(0.1))
+    let ten = simd.f64x2.splat(10.0)
+    let neg = simd.f64x2.splat(-1.0)
+    let exact = d.mul_add(&ten, &neg).to_array()
+    assert_eq(exact[1].to_bits(), 0x3c90000000000000)
+    let rounded = simd.f32x4.from_array(black_box([-0.5 as f32, 0.5, -2.5, 2.5])).round().to_array()
+    assert_eq(rounded, [-1.0 as f32, 1.0, -3.0, 3.0])
     assert(SystemTime.now().unix_secs() > 1600000000)
     let before = Instant.now()
     assert(Instant.now() >= before)

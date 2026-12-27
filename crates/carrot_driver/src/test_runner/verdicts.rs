@@ -25,7 +25,8 @@ impl Policy {
         let root = failed_file.and_then(Path::parent).and_then(Path::parent).map(|p| p.join("verdicts/v1"));
         // An explicit backend selection is a request to exercise that implementation. A passing
         // receipt from an automatic or other backend must not stand in for running it.
-        let replay = !args.metrics
+        let replay = !args.jit
+            && !args.metrics
             && args.backend.is_none()
             && !args.failed
             && args.shard.is_none()

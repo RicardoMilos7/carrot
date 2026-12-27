@@ -850,6 +850,16 @@ needs no resource compiler, also with `--target`. `carrot new --radish` writes a
 Tests: `crates/carrot_query/src/package/executable.rs`, `crates/carrot_driver/src/windows_exe.rs`, and
 `carrot_test_driver check_link` (the header and resources of a built program, on Windows).
 
+**PKG65. Compile-time package metadata.** `use package_info` imports a generated module of the *declaring*
+package. Its `const version: Option<str>` is `Option.Some` of the resolved `[package] version`, including
+`version.workspace = true` (WS15), or `Option.None` when omitted. A standalone file or REPL session has no manifest
+version. A library sees its own manifest, never the application's. Examples, integration tests and benches see the
+package that declares them, not the staging wrapper. A `.ct` module emitted by a build script likewise belongs to
+its package; the host `build.ct` program itself is compiled as a standalone script. Explicit local modules and dependencies take priority over the
+generated module. No environment variable or runtime filesystem access supplies the value. Editing the inherited
+workspace value invalidates compiled results and editor analysis. `build.package_version` remains the runtime
+string for the *entry* package; these are distinct APIs.
+
 ## Foreign registry packages
 
 See [Foreign registry dependencies](foreign-dependencies.md) (FD1–FD6) for the separate npm, PyPI, crates.io, and Maven declarations, artifact lock, and editor cache.

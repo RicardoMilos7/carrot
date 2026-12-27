@@ -1,0 +1,23 @@
+// Small exported ABI probes retain the scalar and vectorizable row functions
+// for assembly inspection without depending on which benchmark calls inline.
+c fn scalar32(x: f32): f32 {
+    x.sqrt()
+}
+c fn scalar64(x: f64): f64 {
+    x.sqrt()
+}
+c fn row32(dst: CPtr<f32>, n: usize, k: f32, o: f32) {
+    for i in 0..n {
+        let nx = (i as f32) * k + o
+        let y = (nx * 0.7 + 0.4) / (nx * nx + 1.3).sqrt()
+        unsafe { *(dst + i) = y }
+    }
+}
+c fn row64(dst: CPtr<f64>, n: usize, k: f64, o: f64) {
+    for i in 0..n {
+        let nx = (i as f64) * k + o
+        let y = (nx * 0.7 + 0.4) / (nx * nx + 1.3).sqrt()
+        unsafe { *(dst + i) = y }
+    }
+}
+fn main() {}

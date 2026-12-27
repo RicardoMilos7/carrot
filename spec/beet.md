@@ -171,11 +171,21 @@ Raw HTML, unknown languages and control characters are shown as plain text; no
 part of a document can emit a terminal command. A highlighter gives ordered byte
 ranges, and ranges that overlap, leave the text or cut a character are ignored.
 
-Pictures support source cropping (`crop`), aspect-ratio fitting (`Contain`,
-`Cover`, `Stretch`), capability-based protocol selection (`ImageCapabilities`,
-`ImageProtocol`: `Kitty`, `ITerm2`, `Sixel`, `HalfBlock`, `Braille`, `Monochrome`),
-cell diff coordination via `DiffOption.Skip`, and cleanup sequences (`hide`,
-`take_cleanup`) when images move, resize, are covered by overlays, or disappear.
+A live picture starts as cells. In automatic mode the event loop asks for Kitty graphics, primary device
+attributes (Sixel flag 4), and cell dimensions in pixels (CSI 16 t). The first frame never waits; only replies during
+the bounded negotiation window enable a protocol. Without a positive answer and usable dimensions the cell renderer
+remains active. An application can force cells or a known protocol and measured cell size. Multiplexers are cell-only
+unless explicitly enabled. Known Kitty and Sixel replies must not turn into keystrokes or consume unrelated input.
+
+Native images use the same source crop and Contain, Cover or Stretch fit as cells, but in actual pixels. Clip against
+the viewport before encoding. A live frame owns its placements: remove a picture when a later painter covers it, it is
+omitted, the viewport changes, or the session exits. Erase only the previously occupied rectangle; never clear the
+entire screen to remove an image. Scrollback and cells belonging to other applications are not drawing surfaces.
+Kitty uploads each retained raster once and places it by ID, including on moves. Sixel uses a bounded palette and
+redraws only changed placements. Do not write untrusted text as a graphics command. Bounds, IDs and data come from
+the renderer, and the pixel-data transport uses an encoding with no embedded control sequences. Native raster sizes
+are bounded; oversized pictures fall back to cells. Existing standalone buffer rendering keeps `ImagePlacement`,
+`hide` and `take_cleanup` for custom backends.
 
 ## BEET8. Themes, color levels and motion (#1400–#1401)
 

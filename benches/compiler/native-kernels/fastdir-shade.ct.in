@@ -1,0 +1,15 @@
+// Appended after the fixture helpers from the pinned upstream FastDir checkout.
+fn main() {
+    let tree = flat_tree(10000)
+    for pass in 0..7 {
+        let start = Instant.now()
+        let rgba = render(&tree, tree.root(), 1280, 720, [0, 0, 0], &options())
+        let elapsed = start.elapsed().as_nanos()
+        assert_eq(rgba.len(), 1280 * 720 * 4)
+        let mut digest: u64 = 0
+        for i in 0..rgba.len() {
+            digest = digest.wrapping_mul(65599).wrapping_add(rgba[i] as u64)
+        }
+        println("fastdir_shade {pass} {elapsed} {digest}")
+    }
+}

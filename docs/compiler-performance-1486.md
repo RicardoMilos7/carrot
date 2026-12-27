@@ -17,8 +17,8 @@ and returns still require LLVM. An element can be borrowed as a scalar place. Ex
 Cranelift rejects programs outside the checked subset. Automatic selection falls back
 within the same checked frontend and uses a separate executable cache key. It is narrower than
 explicit mode: local arrays, potentially trapping integer operations, assertions, early or repeated
-output, and deep or recursive calls use LLVM to preserve runtime behaviour. Package builds, broad runtime and FFI coverage, full panic
-backtraces and `carrot test --jit` are not implemented here. See the native macOS preview below and the
+output, and deep or recursive calls use LLVM to preserve runtime behaviour. The original bare program prototype did not cover package builds, the full runtime, FFI or test JIT.
+For the subsequent package/test implementation see [mixed native tests](#mixed-native-tests-2031) below. See the native macOS preview below and the
 [Windows MSVC x64 preview](cranelift-windows-preview.md) for bare AOT on other hosts.
 
 ## Explicit-mode measurements
@@ -216,7 +216,7 @@ intact. This private representation is not the LLVM or C aggregate ABI.
 Owned immutable parameters in direct Cranelift-to-Cranelift calls now use the
 same private encoding and the callee initializes its own storage. Borrowed
 or mutable parameters, mutable storage, foreign ABI calls, drop glue, and
-`AnyError` are outside this preview; `carrot test --jit` is still not implemented.
+`AnyError` are outside this preview; `carrot test --jit` is not part of that early AOT-only measurement.
 
 The Linux differential checks compare both outcomes with LLVM, including the
 Unit payload's side effect, and reject larger and borrowed Result forms before
@@ -248,7 +248,7 @@ source, but native execution remains pending CI.
 For the same exact small Result, `?` now propagates the checked error without
 running subsequent statements. The compiler-generated match can bind the Unit
 success payload without allocating storage for it. The error branch returns the
-original signed payload. This does not enable owned `AnyError` or test JIT.
+original signed payload. This early propagation measurement did not exercise owned `AnyError` or the later test JIT.
 
 The propagation fixture measured **77.60 ms LLVM vs. 47.21 ms canonical
 Cranelift AOT** across nine alternating pinned Linux x64 warm edit-and-run pairs
@@ -262,6 +262,59 @@ reuse the fixture; execution awaits CI.
 
 On one shared Linux x86-64 host with a development compiler build (five pairs), the uncached/cache-on medians were **233.36/82.48 ms** for Cranelift codegen and **405.25/272.88 ms** for the whole edit/run. This is a deliberately leaf-heavy workload, not evidence that every package benefits. Relocation-bearing functions still compile and link normally; the cache stays off by default.
 
-#### Ordinary test blocks: current mixed-backend boundary
+### Mixed native tests (#2031)
 
-This intentionally does not switch the ordinary test dispatcher to Cranelift. A Linux ELF probe with a pure `fn leaf(): i32 { 42 }` and an ordinary `test "actual ordinary block" { assert_eq(leaf(), 42)? }` passed with LLVM, while explicit `carrot test check.ct --backend cranelift` correctly refused it. A standalone Cranelift AOT program calling the same leaf from `fn main() { if leaf() == 42 { println("ok") } }` emitted local `t carrot.leaf` and `t carrot.main`, plus the strong `T main` process entry (`nm standalone`). Its AOT executable cannot serve as a linkable sidecar for the LLVM test harness: the leaf is not externally resolvable and the entry point conflicts. The current per-leaf cache stores machine-code bytes and alignment within an existing Cranelift object module, not independent ABI, symbol, relocation or unwind contracts. A future mixed-backend test path needs a genuine sidecar emitter, ownership and cache/relink contracts, and matching argument lowering (including edition 2027 references), error/panic/allocator behavior and test hooks. Do not waive these checks or relabel LLVM test runs as Cranelift runs.
+Earlier standalone Cranelift executables had a strong `main` and local user functions; appending them to a test executable was not a valid backend. The test-specific sidecar now exports distinct, ABI-checked leaf symbols and no entry point. The LLVM harness owns process initialization, its checking allocator, test errors, callbacks and ordinary platform runtime. Word parameters honor their checked passing convention, including legacy by-address parameters. An explicit `test --backend cranelift` requires at least one reachable supported function. Duplicate or externally reserved symbols, fallible operations, unsupported argument shapes and unknown representations stay on the canonical backend.
+
+`carrot test --jit` on native Linux is a separate implementation, not a relabelled AOT binary: the child lowers checked TIR into a live Cranelift JIT module; ordinary tests dispatch through its bounds-checked O(1) callback table even when there are no eligible extracted functions. LLVM ORC materializes the canonical runtime and remaining code inside that process. The CLI writes neither a linked test executable nor a native sidecar object. Each case gets fresh JIT memory and the usual isolated cwd and environment. Checked source recipes are limited to 256 MiB and sealed before launching user code. The reduced startup benefit from avoiding a linker must be weighed against per-child compilation; opt in for now. External build products, instrumented profiles and cross-target testing stay on the AOT path. `run --jit` can also execute a mixed program with native argv, stdout/stderr and the canonical runtime when it has an eligible entry-package function.
+
+To cover the complete edit/check/compile/test loop rather than only code generation:
+
+```sh
+cargo build --locked -p carrot_driver --features cranelift
+python3 crates/carrot_bench/compare_development_tests.py target/debug/carrot --rounds 7 --sizes 4 128
+cargo test --locked -p carrot_driver --features cranelift --test dev_backend
+```
+
+The benchmark changes one helper on every iteration, runs all helpers in one genuine test, verifies its computed result and output, disables verdict replay, warms each backend and rotates the order. Results are workload- and host-specific. There is no persistent cache of JIT machine code or mutable executable pages across projects, daemons or watch invocations. Such a cache needs a separate lifetime and invalidation design; it is not required for this per-process JIT.
+
+A pinned-CPU, five-pair run of that harness, with the unoptimized 0.13.1 driver, LLVM
+23.1.8 and native Linux x86-64, gave these whole edit/test medians (milliseconds):
+
+| Reachable changed-package helpers | LLVM | Mixed Cranelift AOT | Process-isolated JIT |
+|---:|---:|---:|---:|
+| 4 | 1,328 | 1,148 | 1,895 |
+| 128 | 2,479 | 2,374 | 3,357 |
+
+[All 30 timed samples](../benches/compiler/development-tests/linux-x64-debug.json) include frontend,
+code generation, invocation and the actual test. The changed helper and expected test result are
+recompiled every round. AOT won three of five pairs at each size; process-isolated JIT won two.
+These noisy medians do **not** establish a general test speedup. Avoiding an external linker is
+useful on its own, but paying for an in-process canonical runtime for each isolated test was
+more expensive here. This is why JIT remains explicit rather than becoming a slower default.
+The package edit/run and leaf-cache measurements above exercise separate workloads.
+
+
+#### Runnable documentation in the same edit/test loop
+
+`python3 crates/carrot_bench/compare_development_tests.py target/debug/carrot --shape doc --rounds 7 --sizes 4 128`
+uses the same generated and changed helpers, this time in a standalone **runnable doc example**.
+The example prints its success marker only if the result of calling every helper is correct.
+The JIT process is given an intentionally missing system linker. Entries below are median
+whole-command wall times in milliseconds; the first round was discarded. Each run was
+pinned to one logical CPU on a shared Linux x86-64 host, not a dedicated performance machine.
+
+| Paired run | Helpers | LLVM O0 | Cranelift AOT | Process-isolated JIT |
+|---|---:|---:|---:|---:|
+| [7 pairs, CPU 8](../benches/compiler/development-tests/linux-x64-debug-doc-1.json) | 4 | 833 | 506 | 372 |
+| same | 128 | 1,641 | 703 | 965 |
+| [11 pairs, CPU 5](../benches/compiler/development-tests/linux-x64-debug-doc-2.json) | 4 | 3,087 | 1,178 | 1,443 |
+| same | 128 | 2,095 | 1,678 | 1,143 |
+
+Across the two separate runs, both Cranelift modes beat LLVM in all 18 small-doc pairs.
+At 128 helpers, AOT won 14/18 versus LLVM and JIT won 16/18. Which Cranelift mode won
+by median changed between repeats at *both* sizes. The results support native Cranelift
+for eligible documentation tests, but not a threshold that silently switches AOT to JIT.
+Unlike ordinary test blocks, this verified standalone doc subset needs no LLVM runtime
+materialization in the JIT child. These times concern compiler/dev iteration, not the
+runtime speed of an application or performance on another platform.

@@ -1,0 +1,33 @@
+// A real scoped image emitted before a normal error or a panic (#2061). Used only by the POSIX PTY checker.
+use beet.{
+    Frame,
+    GraphicsMode,
+    GraphicsProfile,
+    Picture,
+    PictureState,
+    PictureView,
+    Rect,
+    Session,
+    Terminal,
+    TerminalError,
+}
+
+fn exercise(should_panic: bool): Result<(), TerminalError> {
+    let session = Session.open_inline()?
+    let mut term = Terminal.new(0, 0)
+    term.set_graphics(GraphicsProfile.native(GraphicsMode.Kitty, 1, 1))
+    let picture = Picture.from_fn(1, 1, |_: usize, _: usize|: (u8, u8, u8) { (255, 0, 0) })
+    let mut state = PictureState.new(74)
+    term.draw_on(&session, |f: &mut Frame| {
+        f.render_stateful_widget(PictureView.new(&picture), Rect.new(1, 1, 1, 1), &mut state)
+    })?
+    if should_panic {
+        panic("expected Beet image cleanup panic")
+    }
+    Result.Err(TerminalError.Read)
+}
+
+fn main(): Result<()> {
+    exercise(env.args().len() > 1)?
+    Result.Ok(())
+}
