@@ -90,6 +90,10 @@ define internal i32 @carrot.cpu.probe() {{
   %ok = select i1 %scalar, i32 1, i32 2
   ret i32 %ok
 }}
+define i32 @read_mask() {{
+  %mask = call i32 @carrot.cpu.available.v2()
+  ret i32 %mask
+}}
 define i32 @probe_calls() {{
   %n = load atomic i32, ptr @calls monotonic, align 4
   ret i32 %n
@@ -97,12 +101,16 @@ define i32 @probe_calls() {{
     );
     let bytes = MemoryBuffer::create_from_memory_range_copy(text.as_bytes(), "once-cache");
     let module = cx.create_module_from_ir(bytes).unwrap();
+    module.verify().unwrap();
     let engine = module.create_jit_execution_engine(OptimizationLevel::Default).unwrap();
     type Get = unsafe extern "C" fn() -> u32;
+    // Look up a strong C-ABI wrapper, not the weak_odr hidden cache entry. MCJIT's
+    // COFF symbol table need not publish the latter by name. Both the wrapper and
+    // the reentrant probe call the actual cache template with unmodified linkage.
     // SAFETY: both functions take no arguments and return an i32. The engine is
     // kept alive through every join; workers share only generated atomic memory.
     unsafe {
-        let get: Get = engine.get_function::<Get>("carrot.cpu.available.v2").unwrap().as_raw();
+        let get: Get = engine.get_function::<Get>("read_mask").unwrap().as_raw();
         let calls = engine.get_function::<Get>("probe_calls").unwrap();
         let gate = std::sync::Barrier::new(8);
         std::thread::scope(|s| {
