@@ -18,6 +18,7 @@ use crate::workspace;
 use carrot_diag::{Diagnostics, FileId};
 use carrot_sema::EntryMode;
 use carrot_syntax::token::TokenKind;
+use imports::SourceFile;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
@@ -26,6 +27,7 @@ mod browser_sources;
 pub mod executable;
 pub mod foreign;
 pub mod foreign_cache;
+mod imports;
 pub mod rust_cache;
 
 /// One source file of a package.
@@ -795,6 +797,9 @@ pub fn implicit_official_deps(dir: &Path, manifest: &Manifest) -> Vec<String> {
 pub fn lock_official_deps(dir: &Path, manifest: &Manifest) -> Vec<String> {
     let empty = HashMap::new();
     let native = implicit_official_deps_with(dir, manifest, &empty, &[], true, false).unwrap_or_default();
+    if !dir.join(browser_sources::DIRECTORY).exists() {
+        return native;
+    }
     let browser = implicit_official_deps_with(dir, manifest, &empty, &[], true, true).unwrap_or_default();
     native.into_iter().chain(browser).collect::<BTreeSet<_>>().into_iter().collect()
 }
@@ -841,8 +846,8 @@ fn implicit_official_deps_with(
         used.extend(used_package_names(&binding.source));
     }
     let mut files = Vec::new();
-    collect_source_files(&src, &mut files);
-    files.extend(unsaved_modules(&src, texts).into_iter().map(|(path, _)| path));
+    imports::source_files(&src, &mut files);
+    files.extend(unsaved_modules(&src, texts).into_iter().map(|(path, _)| SourceFile::new(path)));
     let local = |file: &Path, root: &Path| {
         file.strip_prefix(root)
             .ok()
@@ -850,30 +855,26 @@ fn implicit_official_deps_with(
     };
     if browser {
         let overlay = browser_sources::Overlay::load(dir)?;
-        files.retain(|file| local(file, &src).is_none_or(|name| overlay.includes(&name)));
-        files.extend(overlay.files().cloned());
+        files.retain(|file| local(&file.path, &src).is_none_or(|name| overlay.includes(&name)));
+        files.extend(overlay.files().cloned().map(SourceFile::new));
     }
+    let open_text = |file: &SourceFile| if texts.is_empty() { None } else { texts.get(&source_path_text(&file.path)) };
     let overlay_dir = dir.join(browser_sources::DIRECTORY);
     let local_modules: BTreeSet<String> = files
         .iter()
         .filter_map(|file| {
-            let parts = local(file, &src).or_else(|| local(file, &overlay_dir))?;
+            let parts = local(&file.path, &src).or_else(|| local(&file.path, &overlay_dir))?;
             (parts.len() == 1).then(|| parts[0].clone())
         })
         .collect();
-    for file in files {
-        let text = match texts.get(&source_path_text(&file)) {
-            Some(text) => text.clone(),
-            None => match std::fs::read_to_string(&file) {
-                Ok(text) => text,
-                Err(_) => continue,
-            },
-        };
-        // Most files import no official package that an earlier one did not; only lex those that might.
-        let news = |name: &str| official.binary_search_by(|o| o.as_str().cmp(name)).is_ok() && !used.contains(name);
-        if may_import(&text, news) {
-            used.extend(used_package_names(&text));
+    for file in &files {
+        if let Some(text) = open_text(file) {
+            used.extend(used_package_names(text));
         }
+    }
+    files.retain(|file| open_text(file).is_none());
+    for names in imports::of_package(dir, &files).into_iter().flatten() {
+        used.extend(names.iter().cloned());
     }
     Ok(implicit_from_uses(used, &official, &declared, &manifest.name, |name| !local_modules.contains(name)))
 }
@@ -938,20 +939,6 @@ fn implicit_from_uses(
         .filter(|name| official.binary_search(name).is_ok())
         .filter(|name| usable(name))
         .collect()
-}
-
-/// Every `.ct` file under `dir`, recursively, in no particular order. A directory that cannot be read contributes
-/// nothing: the loader reports the real error when it discovers the modules.
-fn collect_source_files(dir: &Path, files: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            collect_source_files(&path, files);
-        } else if path.extension().is_some_and(|extension| extension == "ct") {
-            files.push(path);
-        }
-    }
 }
 
 /// An implicit official dependency, with no keys that shape it: default features, not optional, on every platform.
@@ -3736,13 +3723,13 @@ mod tests {
         // Every `use` of the standard library and the official packages.
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let mut files = Vec::new();
-        collect_source_files(&root.join("std"), &mut files);
-        collect_source_files(&root.join("packages"), &mut files);
+        imports::source_files(&root.join("std"), &mut files);
+        imports::source_files(&root.join("packages"), &mut files);
         assert!(files.len() > 100, "{}", files.len());
         for file in files {
-            let text = std::fs::read_to_string(&file).unwrap();
+            let text = std::fs::read_to_string(&file.path).unwrap();
             for used in used_package_names(&text) {
-                assert!(may_import(&text, |name| name == used), "{}: {used}", file.display());
+                assert!(may_import(&text, |name| name == used), "{}: {used}", file.path.display());
             }
         }
     }

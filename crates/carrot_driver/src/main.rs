@@ -2113,6 +2113,28 @@ pub(crate) fn sync_dependencies(target: &Path, locked: bool, offline: bool, quie
     }
 }
 
+/// [`sync_dependencies`] for several members of one workspace: they share its lockfile and its graph
+/// (`spec/workspaces.md`, WS14), so the workspace is resolved once for all of them. A member that can resolve in
+/// another way (its own `[patch]` table or its own `offline` setting) is resolved on its own as well.
+pub(crate) fn sync_members(members: &[&Path], options: &CompileOptions) -> Result<(), ExitCode> {
+    let mut phases = Phases::start(options.verbose);
+    let sync = |dir: &Path| sync_dependencies(dir, options.locked, options.offline, options.diagnostics.quiet);
+    let root = members.first().and_then(|dir| carrot_query::workspace::root_of(dir).ok().flatten());
+    let offline = root.as_deref().map(|root| effective_offline(options.offline, root));
+    let shares = |dir: &Path| {
+        offline == Some(effective_offline(options.offline, dir)) && carrot_pkg::resolve::resolves_as_workspace(dir)
+    };
+    let (shared, own): (Vec<&Path>, Vec<&Path>) = members.iter().copied().partition(|dir| shares(dir));
+    if let Some(root) = root.filter(|_| !shared.is_empty()) {
+        sync(&root)?;
+    }
+    for dir in own {
+        sync(dir)?;
+    }
+    phases.mark("dependencies");
+    Ok(())
+}
+
 impl Args {
     /// [`lock_mode`] for a command that has not made its [`CompileOptions`] yet.
     pub(crate) fn lock_mode(&self, dir: &Path) -> carrot_pkg::resolve::Mode {
@@ -2166,7 +2188,7 @@ pub(crate) fn front_end_seeded(
     project_dir: &Path,
 ) -> Result<FrontEnd, ExitCode> {
     report_error(carrot_pkg::resolve::seed(target, project_dir, lock_mode(options, project_dir)))?;
-    open_front_end_impl(target, options, overrides, None, true)?.check(options)
+    open_front_end_impl(target, options, overrides, None, true, None)?.check(options)
 }
 
 /// Checks `target` through the compiler front end without printing to stderr, returning `Ok(())` when it compiles
@@ -2250,16 +2272,19 @@ pub(crate) fn open_front_end(
     overrides: &SourceOverrides,
     bin: Option<&str>,
 ) -> Result<Opened, ExitCode> {
-    open_front_end_impl(target, options, overrides, bin, false)
+    open_front_end_impl(target, options, overrides, bin, false, None)
 }
 
 /// In [`EntryMode::Library`], the package is opened as a dependency of an empty program ([`source_library::build`]).
-fn open_front_end_impl(
+/// `turn` is given back once the package is loaded and its build scripts have run: nothing after that prints or changes
+/// what another package loads.
+pub(crate) fn open_front_end_impl(
     target: &Path,
     options: &CompileOptions,
     overrides: &SourceOverrides,
     bin: Option<&str>,
     dependencies_synced: bool,
+    turn: Option<std::sync::MutexGuard<'_, usize>>,
 ) -> Result<Opened, ExitCode> {
     // A library is checked the way `carrot check --tests` checks one: its `main` is not required, and its tests are
     // checked (`spec/library.md`, LB3). Only a build or a check asks for that; `test`, `bench`, and `fuzz` already do.
@@ -2391,6 +2416,7 @@ fn open_front_end_impl(
         }
     }
     phases.mark("build scripts");
+    drop(turn);
 
     if source_library {
         loaded.add_library_program();
@@ -2470,7 +2496,7 @@ fn open_front_end_impl(
 
 impl Opened {
     /// Checks the program.
-    fn check(self, options: &CompileOptions) -> Result<FrontEnd, ExitCode> {
+    pub(crate) fn check(self, options: &CompileOptions) -> Result<FrontEnd, ExitCode> {
         let Opened {
             loaded,
             files: file_info,

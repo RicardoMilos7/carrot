@@ -782,10 +782,12 @@ impl<'t> Sema<'t> {
     }
 
     /// The lowest layer whose round checked a query of an annotation on a run-time value before every use of it was
-    /// declared (`Globals::value_queries`), or `None` when every such query lists them all.
-    pub(crate) fn stale_value_queries(&self) -> Option<usize> {
+    /// declared (`Globals::value_queries`), or `None` when every such query lists them all. The `dormant` layers are
+    /// left out.
+    pub(crate) fn stale_value_queries(&self, dormant: &[bool]) -> Option<usize> {
         let uses = &self.globals.annotation_uses;
         (self.globals.value_queries.borrow().iter())
+            .filter(|&&(_, _, layer)| !dormant[layer])
             .filter(|&&(annotation, declared, _)| uses[declared..].iter().any(|u| u.annotation == annotation))
             .map(|&(_, _, layer)| layer)
             .min()

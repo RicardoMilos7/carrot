@@ -194,9 +194,10 @@ its own functions, the instances of library generics that no library made, and i
 archive of `std` also has the generated runtime and the task runtime. The objects agree on the symbols they share:
 
 - A library function is `carrot.<name>`, defined by its library's archive. Its index and name come from the checked
-  state, so they are the same in every program (`tir::Precompiled`). A library function whose signature the
-  large-aggregate pass rewrites is compiled by the program as well, as a local function, because it cannot be called
-  through a declaration.
+  state, so they are the same in every program (`tir::Precompiled`).
+- A parameter or result with 32 or more scalar parts passes by pointer
+  (`crates/carrot_codegen/src/legalize.rs`). The rule looks at the type alone, so a program and an archive agree on it
+  from a declaration, at every optimization level (issue #2139).
 - An archive has what the library's public functions reach. A private function they do not reach is left out: it may
   be another platform's and name C functions this one lacks, or be there for the library's tests only. A function is
   private when no other package can name it: it is `priv`, it is a method of a `priv` type, or it is an instance of a
@@ -252,7 +253,8 @@ form a loop when both have the instances and the linker keeps one of each. `-v` 
 whole libraries instead of the functions the program reaches, and hello world took about 1.4 times as long to build, for
 a program of the same size.
 
-Tests: `crates/carrot_driver/tests/library_code.rs` (including an exported `c fn` in a library dependency).
+Tests: `crates/carrot_driver/tests/library_code.rs` (including an exported `c fn` in a library dependency, and
+`large_values_cross_between_a_program_and_an_archive`).
 
 **CL15. What a program takes from an archive.** An archive has up to 64 members, and each function has a section of
 its own (a COMDAT on Windows, and in ELF a section group that also holds the function's jump tables), so the linker
@@ -301,7 +303,9 @@ package of the program reaches them, so they are *dormant*: their exported funct
 are not evaluated, their statics are not initialized, and their archives are not linked. An archive takes only from the
 archives of the libraries its package depends on. A dormant package can also implement an interface for a type of `std`,
 such as `Shared<T>`; the methods that gives the instances of the program's own libraries are not compiled either, so
-those libraries never need the native libraries of a package the program does not use (issue #2057). A program that does not fit (one that edits an official package, or
+those libraries never need the native libraries of a package the program does not use (issue #2057). What the bodies of
+a dormant package read at compile time, such as an annotation a later library declares, does not make the program
+check its libraries again: nothing runs those bodies (issue #2138). A program that does not fit (one that edits an official package, or
 whose packages are not the bundle's) gets its own chain, made on first use as before. A check repeated from source in
 one round (CL11, CL18) leaves the dormant packages out.
 
@@ -309,8 +313,10 @@ The keys cover the identity of the compiler: the size and modification time of i
 changes. A packaged compiler is known by its content instead: `lib/carrot/compiler` has the executable's size and its
 SHA-256, and is ignored when the size is not that of the executable beside it. Compiling `std` twice gives the same
 bytes, so a release stays reproducible (`docs/releasing.md`).
-Tests: `a_packaged_compiler_uses_the_std_it_came_with` and `a_packaged_compiler_uses_the_official_packages_it_came_with`
-(`crates/carrot_driver/tests/library_code.rs`), which also checks that an edited official package is compiled again.
+Tests: `a_packaged_compiler_uses_the_std_it_came_with`, `a_packaged_compiler_uses_the_official_packages_it_came_with`,
+which also checks that an edited official package is compiled again, and
+`an_unused_official_package_that_reads_an_annotation_leaves_a_programs_libraries_alone`
+(`crates/carrot_driver/tests/library_code.rs`).
 
 ## The same answer as from source
 

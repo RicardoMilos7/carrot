@@ -965,7 +965,7 @@ fn leaked(bytes: &carrot_diag::SharedBytes, files: Vec<FileId>) -> Leaked {
     use carrot_diag::SharedBytes;
     use std::sync::{Arc, Mutex, OnceLock, Weak};
     type WeakLeaked = Weak<Mutex<HashMap<usize, Arc<dyn std::any::Any + Send + Sync>>>>;
-    type Entry = (Option<Weak<[u8]>>, WeakLeaked);
+    type Entry = (Option<Weak<Vec<u8>>>, WeakLeaked);
     type Reads = HashMap<(usize, usize, Vec<FileId>), Entry>;
     static READS: OnceLock<Mutex<Reads>> = OnceLock::new();
     let reads = READS.get_or_init(|| Mutex::new(HashMap::new()));

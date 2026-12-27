@@ -52,8 +52,9 @@ pub fn root_of(dir: &Path) -> Result<Option<PathBuf>, String> {
         let Some(section) = doc.workspace else {
             continue;
         };
-        let members = member_dirs(ancestor, doc.package_seen, &section)?;
-        return Ok(members.contains(&dir).then(|| ancestor.to_path_buf()));
+        let member =
+            is_listed(ancestor, &section, &dir)? || member_dirs(ancestor, doc.package_seen, &section)?.contains(&dir);
+        return Ok(member.then(|| ancestor.to_path_buf()));
     }
     Ok(None)
 }
@@ -113,9 +114,10 @@ pub fn layout(root: &Path) -> Result<Layout, String> {
     }
     let mut members: Vec<Member> = Vec::new();
     let mut root_package = None;
-    for dir in dirs {
+    let read = carrot_jobs::read_each(&dirs, |dir| (read_document(dir), package::parse_manifest(&dir.join(MANIFEST))));
+    for (dir, (member_doc, parsed)) in dirs.into_iter().zip(read) {
         let member_manifest = dir.join(MANIFEST);
-        let member_doc = read_document(&dir)?.unwrap_or_default();
+        let member_doc = member_doc?.unwrap_or_default();
         if dir != root {
             if !member_doc.package_seen {
                 return Err(format!(
@@ -132,7 +134,7 @@ pub fn layout(root: &Path) -> Result<Layout, String> {
                 ));
             }
         }
-        let parsed = package::parse_manifest(&member_manifest)?;
+        let parsed = parsed?;
         if let Some(other) = members.iter().find(|member| member.name == parsed.name) {
             return Err(format!(
                 "packages `{}` and `{}` share the name `{}`: a workspace's package names are unique (WS4)",
@@ -170,6 +172,41 @@ pub fn layout(root: &Path) -> Result<Layout, String> {
         picked
     };
     Ok(Layout { root, members, root_package, default_members })
+}
+
+/// Whether the entries of `section` name the package in `dir` (canonical, under `root`), told from its path alone:
+/// a command asks this many times, and [`member_dirs`] looks at every member each time. `false` when the paths do not
+/// decide it, as with a link or an `exclude` with a `*`. An entry without `*` that names no package is still an error.
+fn is_listed(root: &Path, section: &WorkspaceSection, dir: &Path) -> Result<bool, String> {
+    let Some(relative) = dir.strip_prefix(root).ok().and_then(|path| {
+        path.iter().map(|part| part.to_str()).collect::<Option<Vec<&str>>>().filter(|parts| !parts.is_empty())
+    }) else {
+        return Ok(false);
+    };
+    let mut decided = true;
+    for (entry, line) in &section.exclude {
+        decided &= !entry.contains('*') && !expand(root, entry, *line)?.iter().any(|excluded| excluded == dir);
+    }
+    let mut listed = false;
+    for (entry, line) in &section.members {
+        if !entry.contains('*') {
+            listed |= expand(root, entry, *line)?.iter().any(|member| member == dir);
+            continue;
+        }
+        let normalized = entry.trim().replace('\\', "/");
+        let parts: Vec<&str> = normalized.split('/').filter(|part| !part.is_empty() && *part != ".").collect();
+        if normalized.starts_with('/') || normalized.contains(':') || parts.contains(&"..") {
+            // An error, which the full reading reports.
+            decided = false;
+            continue;
+        }
+        let fits = |(part, name): (&&str, &&str)| match part.contains('*') {
+            true => !name.starts_with('.') && glob_matches(part, name),
+            false => part == name,
+        };
+        listed |= parts.len() == relative.len() && parts.iter().zip(&relative).all(fits);
+    }
+    Ok(decided && listed && dir.join(MANIFEST).is_file())
 }
 
 /// The directories a workspace lists, in order, without reading any member's manifest: the root package first when
@@ -217,22 +254,22 @@ fn expand(root: &Path, entry: &str, line: usize) -> Result<Vec<PathBuf>, String>
     }
     let parts: Vec<&str> = normalized.split('/').filter(|part| !part.is_empty() && *part != ".").collect();
     let wildcard = parts.iter().any(|part| part.contains('*'));
+    // The directories a `*` finds are canonical, because they are read from a canonical one: asking the system for the
+    // canonical path of each would be most of the time a large workspace takes to list.
     let mut current = vec![root.to_path_buf()];
+    let mut canonical = false;
     for part in &parts {
         let mut next = Vec::new();
         for base in &current {
             if part.contains('*') {
-                for child in subdirectories(base)? {
-                    let name = child.file_name().and_then(|name| name.to_str()).unwrap_or_default();
-                    if !name.starts_with('.') && glob_matches(part, name) {
-                        next.push(child);
-                    }
-                }
+                let base = if canonical { base.clone() } else { base.canonicalize().unwrap_or_else(|_| base.clone()) };
+                next.extend(subdirectories(&base, |name| !name.starts_with('.') && glob_matches(part, name))?);
             } else if base.join(part).is_dir() {
                 next.push(base.join(part));
             }
         }
         current = next;
+        canonical = part.contains('*');
     }
     if !wildcard {
         let Some(dir) = current.pop() else {
@@ -247,7 +284,7 @@ fn expand(root: &Path, entry: &str, line: usize) -> Result<Vec<PathBuf>, String>
     let mut dirs = Vec::new();
     for dir in current {
         if dir.join(MANIFEST).is_file() {
-            dirs.push(dir.canonicalize().map_err(|e| format!("{at}: {e}"))?);
+            dirs.push(if canonical { dir } else { dir.canonicalize().map_err(|e| format!("{at}: {e}"))? });
         }
     }
     Ok(dirs)
@@ -269,13 +306,26 @@ pub fn glob_matches(pattern: &str, name: &str) -> bool {
     rest.ends_with(last)
 }
 
-/// The subdirectories of `dir`, sorted by name.
-fn subdirectories(dir: &Path) -> Result<Vec<PathBuf>, String> {
+/// The subdirectories of `dir` whose names fit, sorted by name. They are canonical when `dir` is: only a link leads
+/// somewhere else, and it is followed.
+fn subdirectories(dir: &Path, fits: impl Fn(&str) -> bool) -> Result<Vec<PathBuf>, String> {
     let entries = std::fs::read_dir(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
-    let mut out: Vec<PathBuf> =
-        entries.filter_map(Result::ok).map(|entry| entry.path()).filter(|p| p.is_dir()).collect();
-    out.sort();
-    Ok(out)
+    let mut found: Vec<(std::ffi::OsString, PathBuf)> = Vec::new();
+    for entry in entries.filter_map(Result::ok) {
+        let name = entry.file_name();
+        if !fits(name.to_str().unwrap_or_default()) {
+            continue;
+        }
+        let path = entry.path();
+        match entry.file_type() {
+            Ok(kind) if kind.is_dir() => found.push((name, path)),
+            Ok(kind) if kind.is_file() => {}
+            _ if path.is_dir() => found.push((name, path.canonicalize().unwrap_or(path))),
+            _ => {}
+        }
+    }
+    found.sort();
+    Ok(found.into_iter().map(|(_, path)| path).collect())
 }
 
 /// The parsed manifest in `dir`, or `None` when the directory has none.
@@ -358,6 +408,36 @@ members = [\"apps/*\"]
         assert!(!glob_matches("a*a", "a"));
         assert!(glob_matches("a*a", "aa"));
         assert!(!glob_matches("a*b", "ba"));
+    }
+
+    #[test]
+    fn a_path_alone_never_makes_a_member_the_full_list_does_not_have() {
+        let temp = TempDir::new("listed");
+        for name in ["app", "libs/core", "libs/old", "libs/.hidden", "libs/deep/er", "outside"] {
+            temp.write(&format!("{name}/carrot.toml"), &package("p"));
+        }
+        fs::create_dir_all(temp.0.join("libs/empty")).unwrap();
+        for (members, exclude) in [
+            ("\"app\", \"libs/*\"", "\"libs/old\""),
+            ("\"./libs/c*\", \"*\"", ""),
+            ("\"libs/*/er\"", ""),
+            ("\"libs/*\"", "\"libs/o*\""),
+        ] {
+            temp.write("carrot.toml", &format!("[workspace]\nmembers = [{members}]\nexclude = [{exclude}]\n"));
+            let section = read_document(&temp.0).unwrap().unwrap().workspace.unwrap();
+            let all = member_dirs(&temp.0, false, &section).unwrap();
+            assert!(!all.is_empty());
+            for name in ["app", "libs/core", "libs/old", "libs/.hidden", "libs/deep/er", "libs/empty", "outside"] {
+                let dir = name.split('/').fold(temp.0.clone(), |dir, part| dir.join(part));
+                let listed = is_listed(&temp.0, &section, &dir).unwrap();
+                assert!(!listed || all.contains(&dir), "{name} in {members}");
+                assert_eq!(root_of(&dir).unwrap().is_some(), all.contains(&dir), "{name} in {members}");
+                // The paths decide it, unless a pattern excludes some.
+                assert!(listed == all.contains(&dir) || exclude.contains('*'), "{name} in {members}");
+            }
+        }
+        temp.write("carrot.toml", "[workspace]\nmembers = [\"libs/*\", \"gone\"]\n");
+        assert!(root_of(&temp.0.join("libs").join("core")).unwrap_err().contains("`gone`"));
     }
 
     #[test]

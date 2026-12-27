@@ -2,8 +2,10 @@
 //!
 //! Code generation treats arrays, tuples, and structs as SSA values: it loads a whole value, builds one with
 //! `insertvalue`, stores it whole, and passes and returns it directly. LLVM's instruction selection splits such a
-//! value into one node per element and fails at 65536 of them (a `[u8; 65536]`), and is slow well before that. This
-//! pass runs on the finished module and moves every large aggregate value into memory, as clang does for C:
+//! value into one node per element and fails at 65536 of them (a `[u8; 65536]`). It is slow long before that: with
+//! enums of 33 to 325 words, selecting and allocating registers took four fifths of a large program's build, and gave
+//! code eight times the size (issue #2139). This pass runs on the finished module and moves every large aggregate
+//! value into memory, as clang does for C:
 //!
 //! 1. A Carrot function that returns a large aggregate gets a leading pointer parameter it stores the result
 //!    through, and a large by-value parameter becomes a pointer to a copy the caller makes; every call changes to
@@ -14,6 +16,9 @@
 //!    `freeze`) gets a stack slot and writes its value there with `memcpy`, and its uses read the slot: a `store`
 //!    becomes a `memcpy`, and an `extractvalue` a load of the one element. A stored large constant is copied from a
 //!    private global, or zeroed with `memset`.
+//!
+//! The slots of step 2 are many: each value has one. LLVM gives each its own place in the frame, so a build that does
+//! not optimize lets values share a slot when none lives across a block and no two live at once.
 //!
 //! A smaller aggregate stays a value, but a `load` whose only use is the `store` right after it is a copy of memory
 //! and becomes a `memmove` from [`COPIED_AGGREGATE_LEAVES`] scalars on. Without optimization every such value would
@@ -33,8 +38,9 @@ use inkwell::llvm_sys::target::{
 use inkwell::llvm_sys::{LLVMAttributeFunctionIndex, LLVMAttributeReturnIndex, LLVMLinkage, LLVMOpcode, LLVMTypeKind};
 use inkwell::module::Module;
 
-/// The number of scalar leaves from which an array or struct is kept in memory rather than as an SSA value.
-pub(crate) const LARGE_AGGREGATE_LEAVES: u64 = 1024;
+/// The number of scalar leaves from which an array or struct is kept in memory rather than as an SSA value. It is part
+/// of the calling convention (step 1), which a program and the archives it links share. A 4x4 matrix stays a value.
+const LARGE_AGGREGATE_LEAVES: u64 = 32;
 
 /// The number of scalar leaves from which a `load` and the `store` after it are one copy of memory.
 const COPIED_AGGREGATE_LEAVES: u64 = 16;
@@ -42,8 +48,14 @@ const COPIED_AGGREGATE_LEAVES: u64 = 16;
 /// Moves every large aggregate value in `module` into memory (see the module documentation). `c_abi` names the
 /// functions that keep their C signature: the exported ones and the C declarations. `carrot` names the Carrot
 /// functions of the program, including those another codegen unit defines, whose declarations take the same Carrot
-/// signature as their definitions (`partition.rs`).
-pub(crate) fn legalize_large_aggregates(module: &Module<'_>, c_abi: &HashSet<String>, carrot: &HashSet<String>) {
+/// signature as their definitions (`partition.rs`). `share` lets values that do not live at once share a slot: an
+/// optimized build wants a slot for each value, which its passes then remove.
+pub(crate) fn legalize_large_aggregates(
+    module: &Module<'_>,
+    c_abi: &HashSet<String>,
+    carrot: &HashSet<String>,
+    share: bool,
+) {
     // SAFETY: the module is valid and owned by the caller for the whole pass, and every reference the pass creates
     // or reads belongs to it and its context.
     unsafe {
@@ -53,17 +65,12 @@ pub(crate) fn legalize_large_aggregates(module: &Module<'_>, c_abi: &HashSet<Str
             if LLVMCountBasicBlocks(f) > 0 {
                 pass.demote(f);
                 pass.copies(f);
+                if share {
+                    pass.share_slots(f);
+                }
             }
         }
     }
-}
-
-/// Whether the pass rewrites a Carrot function of type `fn_ty`: the function cannot be called from another object
-/// through a plain declaration.
-pub(crate) fn rewrites_signature(module: &Module<'_>, fn_ty: inkwell::types::FunctionType<'_>) -> bool {
-    use inkwell::types::AsTypeRef;
-    // SAFETY: the type belongs to the module's context, and the pass only reads types here.
-    unsafe { Pass::new(module.as_mut_ptr()).signature_is_large(fn_ty.as_type_ref()) }
 }
 
 struct Pass {
@@ -80,6 +87,10 @@ struct Pass {
     constants: HashMap<LLVMValueRef, LLVMValueRef>,
     /// The stack slot (or reused source pointer) of each large value of the function being demoted.
     homes: HashMap<LLVMValueRef, Home>,
+    /// The slots that hold one value each, by function: written where the value is made, and then only read.
+    slots: HashMap<LLVMValueRef, Vec<LLVMValueRef>>,
+    /// The slots calls return a large result through.
+    results: HashSet<LLVMValueRef>,
 }
 
 #[derive(Clone, Copy)]
@@ -113,6 +124,8 @@ impl Pass {
                 leaves: HashMap::new(),
                 constants: HashMap::new(),
                 homes: HashMap::new(),
+                slots: HashMap::new(),
+                results: HashSet::new(),
             }
         }
     }
@@ -224,6 +237,9 @@ impl Pass {
                 LLVMRemoveBasicBlockFromParent(bb);
                 LLVMAppendExistingBasicBlock(nf, bb);
             }
+            for (index, attribute) in self.pointer_attributes(ret_large, &large) {
+                LLVMAddAttributeAtIndex(nf, index, attribute);
+            }
             // A large parameter is read from its address once, at entry; step 2 turns the load into a copy.
             let entry = LLVMGetEntryBasicBlock(nf);
             for (i, &l) in large.iter().enumerate() {
@@ -256,6 +272,25 @@ impl Pass {
             LLVMReplaceAllUsesWith(f, nf);
             LLVMDeleteFunction(f);
         }
+    }
+
+    /// What the optimizer is told of the pointers in a Carrot signature, by attribute index: each is to a slot of the
+    /// call's own, and the function neither keeps it nor writes to the one of a parameter.
+    unsafe fn pointer_attributes(&self, ret_large: bool, large: &[bool]) -> Vec<(u32, LLVMAttributeRef)> {
+        let result = ret_large.then_some((1, false));
+        let params = (0..large.len()).filter(|&i| large[i]).map(|i| (i as u32 + 1 + u32::from(ret_large), true));
+        let mut out = Vec::new();
+        for (index, param) in result.into_iter().chain(params) {
+            for name in ["noalias", "captures", "readonly"].iter().take(if param { 3 } else { 2 }) {
+                // SAFETY: the kind is one LLVM knows. It takes no value, or zero says the most (`captures(none)`).
+                unsafe {
+                    let kind = LLVMGetEnumAttributeKindForName(name.as_ptr().cast(), name.len());
+                    debug_assert_ne!(kind, 0, "LLVM has no attribute `{name}`");
+                    out.push((index, LLVMCreateEnumAttribute(self.cx, kind, 0)));
+                }
+            }
+        }
+        out
     }
 
     /// Replaces the declaration `f` with one of the Carrot signature, as `rewrite_function` does for a definition.
@@ -342,9 +377,10 @@ impl Pass {
             let (new_ty, ret_large, large) = self.carrot_signature(fn_ty);
             let function = LLVMGetBasicBlockParent(LLVMGetInstructionParent(call));
             let ret_ty = LLVMGetReturnType(fn_ty);
-            let ret_slot = ret_large.then(|| self.entry_alloca(function, ret_ty));
+            let ret_slot = ret_large.then(|| self.value_slot(function, ret_ty));
+            self.results.extend(ret_slot);
             let arg_slots: Vec<Option<LLVMValueRef>> = (0..large.len())
-                .map(|i| large[i].then(|| self.entry_alloca(function, LLVMTypeOf(LLVMGetOperand(call, i as u32)))))
+                .map(|i| large[i].then(|| self.value_slot(function, LLVMTypeOf(LLVMGetOperand(call, i as u32)))))
                 .collect();
             self.at(call);
             let mut args: Vec<LLVMValueRef> = ret_slot.into_iter().collect();
@@ -366,6 +402,9 @@ impl Pass {
             LLVMGetCallSiteAttributes(call, LLVMAttributeFunctionIndex, attributes.as_mut_ptr());
             for attribute in attributes {
                 LLVMAddCallSiteAttribute(new, LLVMAttributeFunctionIndex, attribute);
+            }
+            for (index, attribute) in self.pointer_attributes(ret_large, &large) {
+                LLVMAddCallSiteAttribute(new, index, attribute);
             }
             if let Some(slot) = ret_slot {
                 let value = LLVMBuildLoad2(self.builder, ret_ty, slot, c"".as_ptr());
@@ -411,11 +450,15 @@ impl Pass {
             }
             self.homes.clear();
             for &inst in &demoted {
-                let home = if self.load_reuses_source(inst) {
+                let load = LLVMGetInstructionOpcode(inst) == LLVMOpcode::LLVMLoad;
+                let home = if load && self.results.contains(&LLVMGetOperand(inst, 0)) {
+                    // Only the call writes the slot, and it does not run again before the value is made again.
+                    Home { ptr: LLVMGetOperand(inst, 0), align: self.align(LLVMTypeOf(inst)), fresh: true }
+                } else if self.load_reuses_source(inst) {
                     Home { ptr: LLVMGetOperand(inst, 0), align: LLVMGetAlignment(inst).max(1), fresh: false }
                 } else {
                     let ty = LLVMTypeOf(inst);
-                    Home { ptr: self.entry_alloca(f, ty), align: self.align(ty), fresh: true }
+                    Home { ptr: self.value_slot(f, ty), align: self.align(ty), fresh: true }
                 };
                 self.homes.insert(inst, home);
             }
@@ -465,6 +508,42 @@ impl Pass {
         }
     }
 
+    /// Gives the values of `f` that live within one block a slot together when no two of them live at once.
+    unsafe fn share_slots(&mut self, f: LLVMValueRef) {
+        unsafe {
+            let slots = self.slots.remove(&f).unwrap_or_default();
+            if slots.len() < 2 {
+                return;
+            }
+            let mut positions = HashMap::new();
+            for (b, block) in blocks(f).into_iter().enumerate() {
+                let mut inst = LLVMGetFirstInstruction(block);
+                while !inst.is_null() {
+                    positions.insert(inst, (b, positions.len()));
+                    inst = LLVMGetNextInstruction(inst);
+                }
+            }
+            let mut lives: Vec<(usize, usize, usize, LLVMValueRef)> = slots
+                .into_iter()
+                .filter_map(|slot| block_life(slot, &positions).map(|(block, first, last)| (first, last, block, slot)))
+                .collect();
+            lives.sort_unstable_by_key(|life| life.0);
+            // For each type, the slots in use and where the last value in each ends.
+            let mut shared: HashMap<LLVMTypeRef, Vec<(usize, usize, LLVMValueRef)>> = HashMap::new();
+            for (first, last, block, slot) in lives {
+                let taken = shared.entry(LLVMGetAllocatedType(slot)).or_default();
+                match taken.iter_mut().find(|(b, end, _)| *b != block || *end < first) {
+                    Some(free) => {
+                        LLVMReplaceAllUsesWith(slot, free.2);
+                        LLVMInstructionEraseFromParent(slot);
+                        (free.0, free.1) = (block, last);
+                    }
+                    None => taken.push((block, last, slot)),
+                }
+            }
+        }
+    }
+
     /// Whether `inst` is a non-volatile `load` whose sole use is the immediately following instruction.
     ///
     /// With no instruction between the load and its use, nothing can overwrite the source memory in between, so
@@ -490,7 +569,7 @@ impl Pass {
             let home = self.homes[&inst];
             match LLVMGetInstructionOpcode(inst) {
                 LLVMOpcode::LLVMLoad => {
-                    if home.fresh {
+                    if home.fresh && home.ptr != LLVMGetOperand(inst, 0) {
                         self.at(inst);
                         self.memcpy(home.ptr, home.align, LLVMGetOperand(inst, 0), LLVMGetAlignment(inst), ty);
                     }
@@ -625,7 +704,7 @@ impl Pass {
             if !LLVMIsAConstant(value).is_null() {
                 return (self.constant_global(value), align);
             }
-            let slot = self.entry_alloca(f, ty);
+            let slot = self.value_slot(f, ty);
             self.at(before);
             LLVMBuildStore(self.builder, value, slot);
             (slot, align)
@@ -669,6 +748,14 @@ impl Pass {
             LLVMSetAlignment(slot, self.align(ty));
             slot
         }
+    }
+
+    /// A stack slot in `f` for one value of type `ty`, which is written before it is read.
+    unsafe fn value_slot(&mut self, f: LLVMValueRef, ty: LLVMTypeRef) -> LLVMValueRef {
+        // SAFETY: as for `entry_alloca`.
+        let slot = unsafe { self.entry_alloca(f, ty) };
+        self.slots.entry(f).or_default().push(slot);
+        slot
     }
 
     /// The address of the field an `insertvalue` or `extractvalue` names, inside the aggregate of type `ty` at
@@ -766,6 +853,34 @@ unsafe fn function_instructions(f: LLVMValueRef) -> Vec<LLVMValueRef> {
     }
 }
 
+/// The block that has every use of `slot`, with the first and the last of them, by their `positions`. `None` when the
+/// uses are in several blocks, or the slot's address becomes another value that is not an address inside it.
+unsafe fn block_life(
+    slot: LLVMValueRef,
+    positions: &HashMap<LLVMValueRef, (usize, usize)>,
+) -> Option<(usize, usize, usize)> {
+    unsafe {
+        let mut life: Option<(usize, usize, usize)> = None;
+        let mut addresses = vec![slot];
+        while let Some(address) = addresses.pop() {
+            for user in users(address) {
+                match LLVMGetInstructionOpcode(user) {
+                    LLVMOpcode::LLVMGetElementPtr => addresses.push(user),
+                    LLVMOpcode::LLVMLoad | LLVMOpcode::LLVMStore | LLVMOpcode::LLVMCall => {}
+                    _ => return None,
+                }
+                let &(block, at) = positions.get(&user)?;
+                let (known, first, last) = life.unwrap_or((block, at, at));
+                if known != block {
+                    return None;
+                }
+                life = Some((block, first.min(at), last.max(at)));
+            }
+        }
+        life
+    }
+}
+
 /// The distinct users of `value`.
 unsafe fn users(value: LLVMValueRef) -> Vec<LLVMValueRef> {
     unsafe {
@@ -817,6 +932,7 @@ fn cstring(text: &str) -> std::ffi::CString {
 mod tests {
     use super::legalize_large_aggregates;
     use inkwell::context::Context;
+    use inkwell::memory_buffer::MemoryBuffer;
     use std::collections::HashSet;
 
     #[test]
@@ -837,7 +953,7 @@ mod tests {
 
         let c_abi = HashSet::new();
         let carrot: HashSet<String> = ["carrot.callee".to_string()].into_iter().collect();
-        legalize_large_aggregates(&module, &c_abi, &carrot);
+        legalize_large_aggregates(&module, &c_abi, &carrot, false);
 
         let callee = module.get_function("carrot.callee").unwrap();
         let ty = callee.get_type();
@@ -851,5 +967,91 @@ mod tests {
             "the declaration and call in the other unit take the Carrot signature:\n{ir}"
         );
         module.verify().unwrap();
+    }
+
+    fn legalized(ir: &str, share: bool) -> String {
+        let context = Context::create();
+        let text = format!("{ir}\0");
+        let buffer = MemoryBuffer::create_from_memory_range_copy(&text.as_bytes()[..ir.len()], "legalize");
+        let module = context.create_module_from_ir(buffer).unwrap();
+        let carrot = module.get_functions().map(|f| f.get_name().to_string_lossy().to_string()).collect();
+        legalize_large_aggregates(&module, &HashSet::new(), &carrot, share);
+        module.verify().unwrap_or_else(|e| panic!("{}\n{}", e.to_string_lossy(), module.print_to_string().to_string()));
+        module.print_to_string().to_string()
+    }
+
+    /// Issue #2139: an enum of a few dozen words, passed and returned as one node per word, made instruction selection
+    /// and register allocation most of a build.
+    #[test]
+    fn an_enum_of_33_words_lives_in_memory_and_a_matrix_does_not() {
+        let ir = "declare { i32, [32 x i64] } @carrot.make({ i32, [32 x i64] })\n\
+                  declare [16 x float] @carrot.matrix([16 x float])\n\
+                  define void @carrot.main(ptr %out, ptr %m) {\n\
+                    %v = load { i32, [32 x i64] }, ptr %out\n\
+                    %w = insertvalue { i32, [32 x i64] } %v, i32 1, 0\n\
+                    %r = call { i32, [32 x i64] } @carrot.make({ i32, [32 x i64] } %w)\n\
+                    store { i32, [32 x i64] } %r, ptr %out\n\
+                    %a = load [16 x float], ptr %m\n\
+                    %b = call [16 x float] @carrot.matrix([16 x float] %a)\n\
+                    store [16 x float] %b, ptr %m\n\
+                    ret void }\n";
+        let out = legalized(ir, false);
+        assert!(
+            out.contains("declare void @carrot.make(ptr, ptr)")
+                && out.contains("call void @carrot.make(ptr noalias captures(none) ")
+                && out.contains(", ptr noalias readonly captures(none) "),
+            "{out}"
+        );
+        for op in ["load", "store", "insertvalue"] {
+            assert!(!out.contains(&format!("{op} {{ i32, [32 x i64] }}")), "{op}:\n{out}");
+        }
+        assert!(out.contains("call [16 x float] @carrot.matrix([16 x float]"), "{out}");
+    }
+
+    #[test]
+    fn a_call_result_is_read_where_the_call_wrote_it() {
+        let ir = "declare [40 x i64] @carrot.make()\n\
+                  define i64 @carrot.main() {\n\
+                    %r = call [40 x i64] @carrot.make()\n\
+                    %a = extractvalue [40 x i64] %r, 0\n\
+                    %b = extractvalue [40 x i64] %r, 39\n\
+                    %c = add i64 %a, %b\n\
+                    ret i64 %c }\n";
+        let out = legalized(ir, false);
+        assert_eq!(out.matches("= alloca").count(), 1, "{out}");
+        assert!(!out.contains("memcpy"), "{out}");
+    }
+
+    #[test]
+    fn values_share_a_slot_only_when_they_do_not_live_at_once() {
+        // `%x` and `%y` live together, `%z` after them; `%k` is read in another block, so its slot is its own.
+        let ir = "declare void @carrot.use([40 x i64])\n\
+                  declare void @carrot.two([40 x i64], [40 x i64])\n\
+                  declare [40 x i64] @carrot.make()\n\
+                  define void @carrot.main(i1 %c) {\n\
+                  entry:\n\
+                    %k = call [40 x i64] @carrot.make()\n\
+                    %x = call [40 x i64] @carrot.make()\n\
+                    %y = call [40 x i64] @carrot.make()\n\
+                    call void @carrot.two([40 x i64] %x, [40 x i64] %y)\n\
+                    %z = call [40 x i64] @carrot.make()\n\
+                    call void @carrot.use([40 x i64] %z)\n\
+                    br i1 %c, label %then, label %done\n\
+                  then:\n\
+                    call void @carrot.use([40 x i64] %k)\n\
+                    ret void\n\
+                  done:\n\
+                    ret void }\n";
+        // A slot for each of the four values and the four arguments, or `%k`'s and the three that are in use at once.
+        assert_eq!(legalized(ir, false).matches("= alloca").count(), 8);
+        let out = legalized(ir, true);
+        assert_eq!(out.matches("= alloca").count(), 4, "{out}");
+        let result = |name: usize| -> String {
+            let call = out.lines().filter(|l| l.contains("call void @carrot.make(")).nth(name).unwrap();
+            call.rsplit(' ').next().unwrap().trim_end_matches(')').to_string()
+        };
+        assert_ne!(result(1), result(2), "`%x` and `%y` live at once:\n{out}");
+        assert!((1..4).all(|i| result(i) != result(0)), "`%k` outlives its block:\n{out}");
+        assert!(result(3) == result(1) || result(3) == result(2), "`%z` takes a slot that is free:\n{out}");
     }
 }

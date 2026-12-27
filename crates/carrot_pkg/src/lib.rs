@@ -19,6 +19,7 @@ pub mod cache;
 pub mod deny;
 pub mod git;
 pub mod metadata;
+mod official_sums;
 pub mod registry;
 pub mod resolve;
 pub mod semver_check;

@@ -220,6 +220,10 @@ root is rejected (WS8).
   `error: could not check <members> (N errors)`, naming the members whose checks found errors; the JSON format ends
   with one check summary for the whole run (CK12), whose `files` counts each file once. A member that cannot be loaded
   prints its `error:` line and makes the exit status 1, and the others are still checked.
+- **Shared work.** The dependencies of the workspace are resolved once for the run, not once per member, and members are
+  checked at the same time, on the job slots of the command (`spec/build-tool.md`, BT15) and within the free memory
+  (BT16). Neither changes what is printed or its order: `-j 1` says the same (issue #2138; test
+  `a_workspace_check_says_the_same_with_one_job_and_with_many` in `crates/carrot_driver/tests/build_tool_issues.rs`).
 - **One program.** `--print-instances`, `--explain-ownership`, and `--explain` look at one checked program, so with
   more than one member to check they are a usage error that asks for `-p`. When the selection leaves one member, the
   command is exactly the check of that member, and its closing line names it.

@@ -9,11 +9,16 @@ use std::hash::{Hash, Hasher};
 use std::ops::{Deref, Range};
 use std::sync::Arc;
 
-/// A read-only byte slice backed either by `'static` data or an `Arc<[u8]>` subrange.
+/// A read-only byte slice backed either by `'static` data or a subrange of a shared buffer.
 #[derive(Clone)]
 pub enum SharedBytes {
     Static(&'static [u8]),
-    Arc { buf: Arc<[u8]>, start: usize, end: usize },
+    /// The `Vec` itself, so that sharing a large buffer that was just read or written does not copy it.
+    Arc {
+        buf: Arc<Vec<u8>>,
+        start: usize,
+        end: usize,
+    },
 }
 
 impl Default for SharedBytes {
@@ -29,14 +34,14 @@ impl SharedBytes {
     }
 
     /// Wraps a shared heap buffer.
-    pub fn from_arc(buf: Arc<[u8]>) -> Self {
+    pub fn from_arc(buf: Arc<Vec<u8>>) -> Self {
         let end = buf.len();
         SharedBytes::Arc { buf, start: 0, end }
     }
 
-    /// Wraps an owned `Vec<u8>` in an `Arc<[u8]>`.
+    /// Shares an owned `Vec<u8>`, without copying it.
     pub fn from_vec(bytes: Vec<u8>) -> Self {
-        SharedBytes::from_arc(Arc::from(bytes))
+        SharedBytes::from_arc(Arc::new(bytes))
     }
 
     /// Returns the underlying bytes.
@@ -133,7 +138,7 @@ mod tests {
 
     #[test]
     fn shared_bytes_slices_and_releases_backing_arc() {
-        let buf: Arc<[u8]> = Arc::from(&b"hello world"[..]);
+        let buf = Arc::new(b"hello world".to_vec());
         let weak = Arc::downgrade(&buf);
         let whole = SharedBytes::from_arc(buf);
         let sub = whole.slice(6..11);

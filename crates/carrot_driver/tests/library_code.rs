@@ -973,6 +973,125 @@ fn an_unused_official_package_adds_no_methods_to_a_librarys_types() {
     assert_eq!(carrot("keeping", false), "9 9\n");
 }
 
+/// An official package the program does not use may read at run time an annotation a library of the program writes.
+/// Nothing calls it, so the program's libraries are still compiled once (issue #2139).
+#[test]
+fn an_unused_official_package_that_reads_an_annotation_leaves_a_programs_libraries_alone() {
+    let dir = TempDir::new("dormant-annotations");
+    let manifest = |name: &str, rest: &str| format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n{rest}");
+    dir.write("packages/labels/carrot.toml", &manifest("labels", ""));
+    dir.write(
+        "packages/labels/src/labels.ct",
+        "annotation label on field {\n    name: str,\n}\n\nfn version(): i32 {\n    1\n}\n",
+    );
+    dir.write("packages/viewer/carrot.toml", &manifest("viewer", ""));
+    dir.write(
+        "packages/viewer/src/viewer.ct",
+        "use labels.{label}\n\nfn label_of(f: FieldInfo): str {\n    match f.get<label>() {\n        Option.Some(l) \
+         => l.name,\n        Option.None => \"none\",\n    }\n}\n",
+    );
+    dir.write("core/carrot.toml", &manifest("core", ""));
+    dir.write(
+        "core/src/lib.ct",
+        "use labels.{label}\n\nstruct Row {\n    #[label(\"first\")]\n    a: i32,\n}\n\nfn answer(): i32 {\n    \
+         Row { a: 42 }.a\n}\n",
+    );
+    dir.write("app/carrot.toml", &manifest("app", "\n[dependencies]\ncore = { path = \"../core\" }\n"));
+    dir.write("app/src/main.ct", "use core\n\nfn main() {\n    println(\"{core.answer()}\")\n}\n");
+    dir.write("uses_all.ct", "use labels\nuse viewer\n\nfn main() {\n    println(\"{labels.version()}\")\n}\n");
+    let exe = dir.0.join(if cfg!(windows) { "main.exe" } else { "main" });
+    let carrot = |program: &str, bundle: bool| -> (String, String) {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_carrot"));
+        command.args(["build", "--backend", "llvm", "-v", program, "-o"]).arg(&exe).current_dir(&dir.0);
+        command
+            .env_remove("CARROT_NO_LIBRARY_CODE")
+            .env_remove("CARROT_NO_STD_CACHE")
+            .env_remove("CARROT_MAKE_BUNDLE")
+            .env("CARROT_HOME", dir.0.join("home"))
+            .env("CARROT_STD_CACHE_DIR", dir.0.join("cache"))
+            .env("CARROT_PACKAGES", dir.0.join("packages"));
+        if bundle {
+            command.env("CARROT_MAKE_BUNDLE", "1");
+        }
+        let out = command.output().expect("run carrot");
+        assert!(out.status.success(), "{program}: {}", text(&out.stderr));
+        (text(&out.stderr), run(&exe))
+    };
+    assert_eq!(carrot("uses_all.ct", true).1, "1\n");
+    let (log, printed) = carrot("app", false);
+    assert_eq!(printed, "42\n");
+    assert!(log.contains("phase library code `core`:"), "{log}");
+}
+
+/// A value of 32 words or more is passed and returned through memory (`legalize.rs`), and a program calls a library's
+/// archive with the same convention, directly, through a function value, and from a closure (issue #2139).
+#[test]
+fn large_values_cross_between_a_program_and_an_archive() {
+    let dir = TempDir::new("large-values");
+    dir.write("wide/carrot.toml", "[package]\nname = \"wide\"\nversion = \"0.1.0\"\n");
+    dir.write(
+        "wide/src/lib.ct",
+        "enum Shape {\n    Empty,\n    Grid([i64; 40]),\n    Named(String, [i64; 36]),\n}\n\nfn grid(from: i64): Shape {\n    \
+         let mut cells: [i64; 40] = [0; 40]\n    for i in 0 as usize..40 {\n        cells[i] = from + (i as i64)\n    }\n    \
+         Shape.Grid(cells)\n}\n\nfn total(shape: Shape): i64 {\n    match shape {\n        Shape.Empty => 0,\n        \
+         Shape.Grid(cells) => {\n            let mut sum: i64 = 0\n            for c in cells.iter() {\n                \
+         sum += c\n            }\n            sum\n        }\n        Shape.Named(name, cells) => (name.len() as i64) + \
+         cells[35],\n    }\n}\n\nfn renamed(shape: Shape, name: String): Shape {\n    match shape {\n        Shape.Grid(cells) \
+         => {\n            let mut kept: [i64; 36] = [0; 36]\n            for i in 0 as usize..36 {\n                kept[i] = \
+         cells[i]\n            }\n            Shape.Named(name, kept)\n        }\n        other => other,\n    }\n}\n\nfn \
+         twice(make: Fn(i64): Shape, from: i64): i64 {\n    total(make(from)) + total(make(from + 1))\n}\n",
+    );
+    dir.write(
+        "app/src/main.ct",
+        "use wide.{Shape, grid, renamed, total, twice}\n\nfn main() {\n    println(\"{total(grid(1))}\")\n    let mut \
+         shapes = List<Shape>.new()\n    for i in 0..3 {\n        shapes.push(renamed(grid(i as i64), \"shape\".to_string()))\n    \
+         }\n    shapes.push(Shape.Empty)\n    let mut sum: i64 = 0\n    for s in shapes.into_iter() {\n        sum += total(s)\n    }\n    \
+         println(\"{sum}\")\n    println(\"{twice(grid, 0)}\")\n    let base: i64 = 10\n    println(\"{twice(|n| grid(n + \
+         base), 0)}\")\n}\n",
+    );
+    let exe = dir.0.join(if cfg!(windows) { "main.exe" } else { "main" });
+    for profile in [&[][..], &["--release"][..]] {
+        // One module for the program, and one module for each unit, declare the archive's functions alike.
+        for units in [1, 4] {
+            dir.write(
+                "app/carrot.toml",
+                &format!(
+                    "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nwide = {{ path = \"../wide\" }}\n\n\
+                     [profile.dev]\ncodegen-units = {units}\n\n[profile.release]\ncodegen-units = {units}\n"
+                ),
+            );
+            let mut command = Command::new(env!("CARGO_BIN_EXE_carrot"));
+            command.args(["build", "--backend", "llvm", "app", "-o"]).arg(&exe).args(profile).current_dir(&dir.0);
+            command
+                .env_remove("CARROT_NO_LIBRARY_CODE")
+                .env("CARROT_HOME", dir.0.join("home"))
+                .env("CARROT_STD_CACHE_DIR", dir.0.join("cache"))
+                .env_remove("CARROT_CODEGEN_UNITS")
+                .env("CARROT_VERIFY_IR", "1");
+            let out = command.output().expect("run carrot");
+            assert!(out.status.success(), "{}", text(&out.stderr));
+            assert_eq!(run(&exe), "820\n123\n1600\n2400\n", "{profile:?}, {units} units");
+        }
+        let _ = fs::remove_dir_all(dir.0.join("app/target"));
+    }
+    // The archive has the functions, so the program does not compile copies of its own.
+    let archives = fs::read_dir(dir.0.join("cache/libraries")).expect("read the libraries");
+    let defined: Vec<String> = archives
+        .map(|entry| entry.expect("read an entry").path())
+        .filter(|path| {
+            path.file_name().is_some_and(|name| name.to_string_lossy().starts_with("wide-"))
+                && path.extension().is_some_and(|extension| extension == "code")
+        })
+        .map(|path| fs::read_to_string(path).expect("read what the archive defines"))
+        .collect();
+    assert!(!defined.is_empty());
+    for list in &defined {
+        for function in ["wide.grid", "wide.total", "wide.renamed", "wide.twice"] {
+            assert!(list.contains(function), "{function}: {list}");
+        }
+    }
+}
+
 /// Libraries are checked in layers, and each layer knows more packages than the one before. What a layer can use is
 /// worked out again for it, not kept from the layer below (issue #2057).
 #[test]

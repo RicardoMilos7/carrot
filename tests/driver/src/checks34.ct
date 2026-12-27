@@ -748,6 +748,27 @@ fn check_bench_operations34(checker: &mut Checker, carrot: str, work: str) {
 }
 
 /// `check_bench` (issues #251, #653-#655): `carrot bench` measurement, formats, selection, baselines.
+/// The benches of the standard library compile and link on this platform, and the ones that redirect standard input
+/// read the whole file: nothing else in CI builds `benches/std`.
+fn check_std_benches34(checker: &mut Checker, carrot: str, root: str, work: str) {
+    let package = format("{}/stdbench", work)
+    copy_library(format("{}/benches/std", root).as_str(), package.as_str())
+    let args = List<String>.from(
+        [
+            "stdin read".to_string(),
+            "from array".to_string(),
+            "--warmup=1".to_string(),
+            "--sample-count=2".to_string(),
+            "--sample-time=1".to_string(),
+        ],
+    )
+    let (status, out_text, err_text) = bench_run(carrot, work, package.as_str(), &args)
+    checker.check(
+        status == Option.Some(0) && out_text.contains("4 measured, 0 failed"),
+        format("the benches of std failed: exit {}\n{}{}", code34(status), out_text, err_text).as_str(),
+    )
+}
+
 fn check_bench(_args: &List<String>): i32 {
     let root = repo_root()
     let carrot = carrot_or_exit34(root.as_str())
@@ -761,6 +782,7 @@ fn check_bench(_args: &List<String>): i32 {
     }
     let _ = fs.copy_file(format("{}/single.ct", fixtures).as_str(), format("{}/single.ct", work_path).as_str())
     check_bench_operations34(&mut checker, carrot.as_str(), work_path.as_str())
+    check_std_benches34(&mut checker, carrot.as_str(), root.as_str(), work_path.as_str())
     let basic = format("{}/basic", work_path)
     let small = List<String>.from(
         [

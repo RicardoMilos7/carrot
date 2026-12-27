@@ -77,6 +77,10 @@ validated, not only the selected one, so a typo cannot hide in an unused profile
 reported. A package that names a profile that does not exist sees a usage error that lists the profiles available
 (the built-ins and the ones the manifest defines).
 
+On x86-64, levels 1 to 3 start innermost loops at a multiple of 32 bytes. LLVM's own 16 let the speed of a loop
+depend on the size of unrelated code before it. Level 0 and the size levels add no such padding. Test:
+`an_inner_loop_starts_a_block_unless_the_code_is_for_size` (`crates/carrot_codegen/src/lib.rs`).
+
 The `opt-level` of a `[profile.<name>]` table is the level a build with that profile uses. The command line can
 replace it for one invocation with `-O` (BP4). A profile with no `opt-level` keeps its built-in level: 0 for `dev`
 and `test`, 2 for `release` and `bench`.

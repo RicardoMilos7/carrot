@@ -273,7 +273,12 @@ lockfile when there is none (PKG6). The files are not immutable the way a checko
 newer packages), so a checksum that differs is not an error in itself: it is a difference like a changed version.
 A build without `--locked` rewrites the lockfile; `--locked` fails and says that the official package is not the
 one `carrot.lock` pinned. An official package a source imports implicitly (PKG15) is a dependency of the graph just
-like a declared one, so the lockfile pins it too, and the entry package's own `dependencies` list names it. Tests:
+like a declared one, so the lockfile pins it too, and the entry package's own `dependencies` list names it.
+
+The checksum of an official package is kept in `<home>/cache/official` with the path, size, and modification time of
+each of its files, and used again while those are the same (issue #2138). Which packages its files import is kept in
+`<home>/cache/imports` in the same way. A file changed in the last three seconds is always read, and so is every file
+of a git checkout (PKG7). `carrot clean --cache` removes both (PKG19). Tests:
 `carrot_test_driver check_packages` (golden lockfile, `--locked`, and the implicit dependency),
 `carrot_test_driver check_lockfiles` (every committed lockfile under `packages/`, `tests/`, and `benches/` is
 current, excluding fixtures that are stale on purpose by name), `lockfile.rs` (`render_is_the_documented_text`),
@@ -311,7 +316,7 @@ file selection, `vendor.rs` for the copies, and `git::restore` for offline check
 (default: the working directory), which holds everything a build writes: executables, generated modules and build
 script output, and the test, bench, and documentation output. `<dir>` must hold a `carrot.toml`; otherwise the command
 exits 1 and says so. It prints `Removed <path>`, or `Nothing to remove: <path> does not exist`. With `--cache` it also
-removes `cache/` (compiled single-file scripts, `spec/scripts.md` SC6) and `git/` (the git cache, PKG3) under the
+removes `cache/` (compiled single-file scripts, `spec/scripts.md` SC6, and what PKG17 keeps) and `git/` (the git cache, PKG3) under the
 Carrot home, and prints each path it removed. It never removes `vendor/` (PKG23): that copy is what an offline build
 needs. Cleaning a cache costs only time: the next build fetches or recompiles what it needs. Tests:
 `carrot_test_driver check_package_tools`.

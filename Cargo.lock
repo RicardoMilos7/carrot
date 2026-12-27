@@ -244,6 +244,7 @@ name = "carrot_pkg"
 version = "0.13.0"
 dependencies = [
  "carrot_diag",
+ "carrot_jobs",
  "carrot_json",
  "carrot_query",
  "carrot_sha256",

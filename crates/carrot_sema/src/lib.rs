@@ -414,8 +414,10 @@ fn library_rounds<'a>(
             count -= 1;
         }
     }
-    // Nothing after a package that is known not to check as a library can be one.
-    for (i, key) in keys.iter().enumerate() {
+    // Nothing after a package that is known not to check as a library can be one. The state after the last library
+    // says that all of them do, without a look at each one's file.
+    let all_checked = count > 0 && library::has_state(&packages[count - 1].name, &keys[count - 1]);
+    for (i, key) in keys.iter().enumerate().filter(|_| !all_checked) {
         if library::refused(&packages[i].name, key) {
             count = count.min(i);
             break;
@@ -524,12 +526,29 @@ fn check_library<'a>(
     Some(sema)
 }
 
+/// Which of `packages` the program only has because the bundle of the official packages does (`spec/ctlib.md`, CL17):
+/// the ones that come with the compiler and that no other package reaches.
+fn dormant(packages: &[Package]) -> Vec<bool> {
+    let mut dormant = vec![true; packages.len()];
+    let mut pending: Vec<usize> = (0..packages.len())
+        .filter(|&i| packages[i].library != library::Library::Bundled || packages[i].name == "std")
+        .collect();
+    while let Some(i) = pending.pop() {
+        if std::mem::replace(&mut dormant[i], false) {
+            pending.extend(packages[i].deps.iter().map(|&(_, dep)| dep));
+        }
+    }
+    dormant
+}
+
 /// The last round (CL11): the packages of `packages` after the libraries, on top of the library rounds' `sema`. With
 /// the program, the first layer whose frozen bodies read annotations at run time of which a later package writes more
 /// (`spec/reflection.md`, RFL18), if one does: that layer must be checked together with the package that writes them.
+/// Nothing runs the bodies of a `dormant` layer, so what they read does not count.
 fn program_round<'a>(
     mut sema: Sema<'a>,
     packages: &'a [Package<'a>],
+    dormant: &[bool],
     (entry_package, entry_module): (usize, usize),
     mode: EntryMode,
     diags: &mut Diagnostics,
@@ -546,7 +565,7 @@ fn program_round<'a>(
     sema.built_library = built_library(packages, entry_package, mode);
     sema.declare_all(diags);
     let (functions, consts, closures) = sema.settle(diags, cache)?;
-    let stale = sema.stale_value_queries();
+    let stale = sema.stale_value_queries(dormant);
     Some((sema.finish(functions, consts, closures, diags), stale))
 }
 
@@ -574,6 +593,7 @@ fn run_rounds<'a>(
     let (reordered, new_index, chain) = libraries_first(packages, sources)?;
     let entry = (new_index[entry_package], entry_module);
     let mut layers = chain.keys.len();
+    let dormant = dormant(&reordered);
     let r = loop {
         let mut library_cache = cache.detached();
         let (sema, count) = library_rounds(&reordered, &chain, layers, traces, sources, memory, &mut library_cache)?;
@@ -583,7 +603,7 @@ fn run_rounds<'a>(
             || portable_body::domain(keys, rest, true, entry, mode, traces, sources),
         );
         let mut round_diags = Diagnostics::default();
-        let (r, stale) = program_round(sema, &reordered, entry, mode, &mut round_diags, cache)?;
+        let (r, stale) = program_round(sema, &reordered, &dormant, entry, mode, &mut round_diags, cache)?;
         match stale {
             // A library reads at run time the annotations the program writes: its bodies are checked again with them.
             Some(layer) if layer < count && layer > 0 => layers = layer,

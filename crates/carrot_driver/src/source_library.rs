@@ -35,7 +35,7 @@ pub(crate) fn build(
     });
     // What the check finds is kept as a library, not in the memo of the packages checked as the entry.
     let options = &CompileOptions { mode: EntryMode::Library, incremental: false, ..options.clone() };
-    let opened = open_front_end_impl(target, options, &SourceOverrides::new(), None, false)?;
+    let opened = open_front_end_impl(target, options, &SourceOverrides::new(), None, false, None)?;
     let FrontEnd {
         loaded,
         files,

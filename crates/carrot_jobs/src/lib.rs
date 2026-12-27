@@ -21,7 +21,8 @@ use std::cell::RefCell;
 use std::io::Write;
 use std::marker::PhantomData;
 use std::process::Command;
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// The variable the pool is passed in. Cargo reads it first and sets it alone for build scripts, because GNU make
@@ -122,6 +123,33 @@ impl Drop for Slot {
             drop(held);
         }
     }
+}
+
+/// Calls `read` with each of `items`, several at once, and gives the answers in order. It is for reading many small
+/// files, where a thread mostly waits for the system, so the threads take no slot and there are few of them.
+pub fn read_each<T: Sync, R: Send>(items: &[T], read: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    const ITEMS_PER_THREAD: usize = 4;
+    const MAX_THREADS: usize = 8;
+    let next = AtomicUsize::new(0);
+    let answers: Mutex<Vec<(usize, R)>> = Mutex::new(Vec::with_capacity(items.len()));
+    let work = || {
+        loop {
+            let index = next.fetch_add(1, Ordering::Relaxed);
+            let Some(item) = items.get(index) else { break };
+            let answer = read(item);
+            answers.lock().unwrap_or_else(PoisonError::into_inner).push((index, answer));
+        }
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..items.len().div_ceil(ITEMS_PER_THREAD).min(MAX_THREADS) {
+            // This thread does the work of one that does not start.
+            let _ = std::thread::Builder::new().spawn_scoped(scope, work);
+        }
+        work();
+    });
+    let mut answers = answers.into_inner().unwrap_or_else(PoisonError::into_inner);
+    answers.sort_unstable_by_key(|(index, _)| *index);
+    answers.into_iter().map(|(_, answer)| answer).collect()
 }
 
 /// Waits for a slot of the pool. A thread that already holds one does not take another.
@@ -225,7 +253,14 @@ fn trace(change: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn read_each_answers_in_order_however_many_items_there_are() {
+        for count in [0, 1, 5, 100] {
+            let items: Vec<usize> = (0..count).collect();
+            assert_eq!(read_each(&items, |i| i * 2), items.iter().map(|i| i * 2).collect::<Vec<_>>());
+        }
+    }
 
     #[test]
     fn the_last_pool_named_in_the_flags_counts() {
