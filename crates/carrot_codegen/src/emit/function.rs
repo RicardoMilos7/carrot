@@ -205,6 +205,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                     self.static_init,
                     self.windows,
                     self.sanitized,
+                    self.jit_test_dispatch,
                 )?
             }
         }

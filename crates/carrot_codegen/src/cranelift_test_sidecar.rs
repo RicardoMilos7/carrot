@@ -47,20 +47,15 @@ impl Visit for Pure {
     }
 }
 
-/// Write a relocatable *without* process entry, runtime, statics, or archive ownership changes.
-/// Empty selection never writes an object. Map keys are checked function IDs in the entry
-/// package; public C functions and already-compiled dependency symbols are excluded.
-pub fn emit_test_sidecar(
+/// Admit exactly those bodies whose native ABI and effects are independent of the test runtime.
+pub(super) fn selection(
     program: &Program,
-    sources: &SourceMap,
     entry_files: std::ops::Range<usize>,
-    path: &Path,
     options: &CraneliftOptions,
-    cache: Option<&crate::ObjectCache>,
-) -> Result<BTreeMap<usize, String>, String> {
+) -> BTreeMap<usize, String> {
     let mut names = BTreeMap::new();
-    if !(native_linux() || native_apple_aot() || native_windows_aot()) || program.tests.is_empty() {
-        return Ok(names);
+    if !(native_linux() || native_apple_aot() || native_windows_aot()) {
+        return names;
     }
     let reach =
         Selection { program, library_code: crate::LibraryCode::Inline, library: false, owned: &[], imported: &[] }
@@ -79,7 +74,6 @@ pub fn emit_test_sidecar(
             duplicate.insert(f.name.as_str());
         }
     }
-    let mut ids = Vec::new();
     for (id, f) in program.functions.made() {
         if !reach.functions[id]
             || !entry_files.contains(&(f.span.file.0 as usize))
@@ -108,12 +102,27 @@ pub fn emit_test_sidecar(
         if occupied.contains(name.as_str()) {
             continue;
         }
-        ids.push(id);
         names.insert(id, name);
     }
-    if ids.is_empty() {
+    names
+}
+
+/// Write a relocatable *without* process entry, runtime, statics, or archive ownership changes.
+/// Empty selection never writes an object. Map keys are checked function IDs in the entry
+/// package; public C functions and already-compiled dependency symbols are excluded.
+pub fn emit_test_sidecar(
+    program: &Program,
+    sources: &SourceMap,
+    entry_files: std::ops::Range<usize>,
+    path: &Path,
+    options: &CraneliftOptions,
+    cache: Option<&crate::ObjectCache>,
+) -> Result<BTreeMap<usize, String>, String> {
+    let names = selection(program, entry_files, options);
+    if names.is_empty() {
         return Ok(names);
     }
+    let ids = names.keys().copied().collect::<Vec<_>>();
     let builder = ObjectBuilder::new(native_isa(Output::Object(cache))?, "carrot-test-leaves", default_libcall_names())
         .map_err(|e| e.to_string())?;
     let mut module = ObjectModule::new(builder);

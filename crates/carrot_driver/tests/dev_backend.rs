@@ -781,3 +781,112 @@ test "mixed scalar and owned runtime" {
     assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("no supported reachable"));
     assert!(test(None).status.success());
 }
+
+#[test]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+fn ordinary_linker_free_jit_preserves_case_abi_outputs_isolation_and_panic() {
+    let source = r#"fn mix(n: i64): i64 { n ^ 73 }
+
+test "first isolated case" {
+    assert(mix(9) == 64)?
+    assert(env.get("CARROT_JIT_MUST_NOT_LEAK").is_none())?
+    assert(env.args().len() == 2)?
+    assert(!fs.exists("fresh-case-token"))?
+    fs.create_dir("fresh-case-token").unwrap()
+    println("jit stdout: hello")
+    eprintln("jit stderr: hello")
+}
+
+test "second isolated case" {
+    assert(!fs.exists("fresh-case-token"))?
+    println("second stdout")
+}
+
+test "expected panic" [should_panic("expected jit panic")] { panic("expected jit panic") }
+test "expected failure" [should_fail] { assert(false)? }
+"#;
+    let t = fixture(source);
+    let run = |arg: &str| {
+        let mut cmd = t.driver();
+        cmd.env("CARROT_NO_VERDICT_CACHE", "1").env("CARROT_JIT_MUST_NOT_LEAK", "1").args([
+            "test",
+            "--lib",
+            "--offline",
+            "-v",
+            "-j1",
+            arg,
+            "main.ct",
+        ]);
+        if arg == "--jit" {
+            cmd.env("CARROT_CC", t.0.join("no-such-linker"));
+        }
+        let out = cmd.output().unwrap();
+        (out.status.code(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+    };
+    for arg in ["--backend=llvm", "--jit"] {
+        let (code, text) = run(arg);
+        assert_eq!(code, Some(0), "{arg}: {text}");
+        for wanted in ["4 passed", "jit stdout: hello", "jit stderr: hello", "second stdout"] {
+            assert!(text.contains(wanted), "{arg}: missing {wanted}: {text}");
+        }
+        assert_eq!(text.contains("JIT; dynamic dispatcher"), arg == "--jit", "{text}");
+    }
+    std::fs::write(t.0.join("main.ct"), r#"test "no scalar helpers" { println("table only") }"#).unwrap();
+    let (code, text) = run("--jit");
+    assert_eq!(code, Some(0), "{text}");
+    assert!(text.contains("0 test leaves") && text.contains("table only") && text.contains("1 passed"), "{text}");
+    std::fs::write(t.0.join("main.ct"), r#"test "honest failure" { assert(false)? }"#).unwrap();
+    let (code, text) = run("--jit");
+    assert_eq!(code, Some(1), "{text}");
+    assert!(text.contains("1 failed") && text.contains("assert(false)"), "{text}");
+
+    std::fs::write(t.0.join("main.ct"), "/// ```\n/// println(\"dynamic doc\")\n/// ```\nfn documented() {}\n")
+        .unwrap();
+    let doc = t
+        .driver()
+        .env("CARROT_CC", t.0.join("no-such-linker"))
+        .args(["test", "--doc", "--jit", "-v", "-j1", "main.ct"])
+        .output()
+        .unwrap();
+    let text = format!("{}{}", String::from_utf8_lossy(&doc.stdout), String::from_utf8_lossy(&doc.stderr));
+    assert!(doc.status.success() && text.contains("dynamic doc") && text.contains("1 passed"), "{text}");
+}
+
+#[test]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+fn mixed_program_jit_passes_native_argv_cwd_env_streams_and_exit_without_a_linker() {
+    let source = r#"fn token(n: i64): i64 { n ^ 42 }
+fn main() {
+    let a = env.args()
+    assert(a.len() == 3)
+    assert(a[1].as_str() == "two words")
+    assert(a[2].as_str() == "café")
+    assert(env.get("CARROT_MIXED_JIT_VALUE").unwrap().as_str() == "from-parent")
+    assert(fs.exists("from-current-dir"))
+    assert(token(8) == 34)
+    print("flushed on exit")
+    eprintln("err from native app")
+    process.exit(17)
+}
+"#;
+    let t = fixture(source);
+    std::fs::write(t.0.join("from-current-dir"), b"").unwrap();
+    for mode in ["--backend=llvm", "--jit"] {
+        let mut cmd = t.driver();
+        cmd.env("CARROT_MIXED_JIT_VALUE", "from-parent").args([
+            "run",
+            mode,
+            "--offline",
+            "main.ct",
+            "--",
+            "two words",
+            "café",
+        ]);
+        if mode == "--jit" {
+            cmd.env("CARROT_CC", t.0.join("missing-linker"));
+        }
+        let out = cmd.output().unwrap();
+        assert_result("native process behavior", mode, &out, 17, b"flushed on exit");
+        assert_eq!(out.stderr, b"err from native app\n");
+    }
+}

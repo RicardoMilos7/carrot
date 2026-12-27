@@ -2371,3 +2371,8 @@ fn main() {
 #[path = "cranelift_test_sidecar.rs"]
 mod test_sidecar;
 pub use test_sidecar::emit_test_sidecar;
+#[cfg(target_os = "linux")]
+#[path = "clif_test_recipe.rs"]
+mod test_recipe;
+#[cfg(target_os = "linux")]
+pub use test_recipe::{jit_doc_recipe, jit_test_recipe, load_jit_recipe};

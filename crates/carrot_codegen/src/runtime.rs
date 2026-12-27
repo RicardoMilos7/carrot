@@ -754,6 +754,7 @@ pub(crate) fn define_test_main<'ctx>(
     statics: Option<FunctionValue<'ctx>>,
     windows: bool,
     sanitized: bool,
+    jit_dispatch: bool,
 ) -> GenResult<()> {
     let i32_ty = cx.i32_type();
     let ptr_ty = cx.ptr_type(AddressSpace::default());
@@ -787,13 +788,67 @@ pub(crate) fn define_test_main<'ctx>(
         .expect("atoi returns an int")
         .into_int_value();
 
+    // A mixed JIT keeps Result ABI and leak checking in these canonical shims. Cranelift
+    // receives only a bounds-checked table of () -> i32 pointers; it never guesses enum layout.
+    let mut wrappers = Vec::new();
+    let continuation = if jit_dispatch && !tests.is_empty() {
+        let callback_ty = i32_ty.fn_type(&[], false);
+        for i in 0..tests.len() {
+            wrappers.push(module.add_function(
+                &format!("carrot.jit.test.case.{i}"),
+                callback_ty,
+                Some(Linkage::Internal),
+            ));
+        }
+        let entries: Vec<_> = wrappers.iter().map(|f| f.as_global_value().as_pointer_value()).collect();
+        let data = ptr_ty.const_array(&entries);
+        let table = module.add_global(data.get_type(), None, "carrot.jit.test.table");
+        table.set_linkage(Linkage::Private);
+        table.set_constant(true);
+        table.set_initializer(&data);
+        let size = u32::try_from(tests.len()).map_err(|_| "too many test cases for JIT")?;
+        let dispatch = module.add_function(
+            "__carrot.jit.dispatch",
+            i32_ty.fn_type(&[i32_ty.into(), i32_ty.into(), ptr_ty.into()], false),
+            Some(Linkage::External),
+        );
+        let result = b
+            .build_call(
+                dispatch,
+                &[index.into(), i32_ty.const_int(u64::from(size), false).into(), table.as_pointer_value().into()],
+                "case.code",
+            )
+            .map_err(llvm_err)?
+            .try_as_basic_value()
+            .basic()
+            .expect("dispatch returns i32")
+            .into_int_value();
+        let found =
+            b.build_int_compare(IntPredicate::NE, result, i32_ty.const_all_ones(), "ordinary").map_err(llvm_err)?;
+        let done = cx.append_basic_block(f, "dispatched");
+        let other = cx.append_basic_block(f, "nonordinary");
+        b.build_conditional_branch(found, done, other).map_err(llvm_err)?;
+        b.position_at_end(done);
+        b.build_return(Some(&result)).map_err(llvm_err)?;
+        Some(other)
+    } else {
+        None
+    };
     for (i, test) in tests.iter().enumerate() {
-        let case = cx.append_basic_block(f, &format!("test.{i}"));
-        let next = cx.append_basic_block(f, &format!("next.{i}"));
-        let is =
-            b.build_int_compare(IntPredicate::EQ, index, i32_ty.const_int(i as u64, false), "").map_err(llvm_err)?;
-        b.build_conditional_branch(is, case, next).map_err(llvm_err)?;
-        b.position_at_end(case);
+        let owner = wrappers.get(i).copied().unwrap_or(f);
+        let next = if continuation.is_some() {
+            b.position_at_end(cx.append_basic_block(owner, "entry"));
+            None
+        } else {
+            let case = cx.append_basic_block(f, &format!("test.{i}"));
+            let next = cx.append_basic_block(f, &format!("next.{i}"));
+            let is = b
+                .build_int_compare(IntPredicate::EQ, index, i32_ty.const_int(i as u64, false), "")
+                .map_err(llvm_err)?;
+            b.build_conditional_branch(is, case, next).map_err(llvm_err)?;
+            b.position_at_end(case);
+            Some(next)
+        };
         if let Some(start) = module.get_function(crate::perf_metrics::BEGIN) {
             b.build_call(start, &[], "").map_err(llvm_err)?;
         }
@@ -812,8 +867,8 @@ pub(crate) fn define_test_main<'ctx>(
         let ok = b.build_int_compare(IntPredicate::EQ, tag, i32_ty.const_zero(), "ok").map_err(llvm_err)?;
         // A test that passed is checked for leaked allocations: the checking allocator reports them on standard
         // error and the test fails (`spec/allocators.md`, AL9). A test that already failed keeps its own verdict.
-        let pass = cx.append_basic_block(f, &format!("pass.{i}"));
-        let fail = cx.append_basic_block(f, &format!("fail.{i}"));
+        let pass = cx.append_basic_block(owner, &format!("pass.{i}"));
+        let fail = cx.append_basic_block(owner, &format!("fail.{i}"));
         b.build_conditional_branch(ok, pass, fail).map_err(llvm_err)?;
         b.position_at_end(pass);
         let code = match leak_check {
@@ -836,6 +891,11 @@ pub(crate) fn define_test_main<'ctx>(
         b.build_return(Some(&code)).map_err(llvm_err)?;
         b.position_at_end(fail);
         b.build_return(Some(&i32_ty.const_int(1, false))).map_err(llvm_err)?;
+        if let Some(next) = next {
+            b.position_at_end(next);
+        }
+    }
+    if let Some(next) = continuation {
         b.position_at_end(next);
     }
     for (j, fuzz) in fuzzes.iter().enumerate() {

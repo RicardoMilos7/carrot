@@ -158,6 +158,7 @@ pub(crate) struct Codegen<'ctx, 'a> {
     /// of the program.
     pub(crate) library_functions: HashSet<String>,
     pub(crate) test_sidecar: std::sync::Arc<std::collections::BTreeMap<usize, String>>,
+    pub(crate) jit_test_dispatch: bool,
     library_owned: std::borrow::Cow<'a, [bool]>,
     /// Compile the small functions of other archives for the inliner, and which ones those are.
     pub(crate) import_library: bool,
@@ -393,6 +394,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             library_code: flags.library_code,
             library_functions: HashSet::new(),
             test_sidecar: Default::default(),
+            jit_test_dispatch: false,
             library_owned: Default::default(),
             import_library: false,
             library_imported: Default::default(),

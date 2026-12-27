@@ -28,6 +28,8 @@
 //! Every function starts with an `entry` block that holds only stack slots and their initialization, and branches to
 //! the body. After a terminator (`return`, `break`, a panic, ...) code generation continues in a fresh block without
 //! predecessors, so the rest of the tree can be generated without special cases.
+#[cfg(all(feature = "cranelift", target_os = "linux"))]
+pub mod clif_test_jit;
 #[cfg(feature = "cranelift")]
 pub mod cranelift;
 
@@ -226,6 +228,8 @@ pub struct Options {
     /// Checked functions whose native bodies are in the test sidecar passed to the final link.
     /// The caller must supply the matching declarations and object from the SAME checked program.
     pub test_sidecar: std::sync::Arc<std::collections::BTreeMap<usize, String>>,
+    /// A Cranelift JIT child owns bounded indexed dispatch among ordinary test wrappers.
+    pub jit_test_dispatch: bool,
     /// What the names of the module's local symbols start with once it is split: an archive needs one no other object
     /// of a program has.
     pub local_prefix: String,
@@ -252,6 +256,7 @@ impl Default for Options {
             library_code: LibraryCode::Inline,
             library_functions: Default::default(),
             test_sidecar: Default::default(),
+            jit_test_dispatch: false,
             local_prefix: "carrot.cgu".to_string(),
             library: false,
             profile_alloc: false,
@@ -809,6 +814,7 @@ fn new_codegen<'ctx, 'a>(
     cg.target_cpu = opts.target_cpu;
     cg.library_functions = opts.library_functions.clone();
     cg.test_sidecar = opts.test_sidecar.clone();
+    cg.jit_test_dispatch = opts.jit_test_dispatch;
     cg.import_library = opts.opt_level.optimized();
     cg.undefined_checks = opts.sanitize.undefined;
     cg.static_profile = opts.safety_report.is_some();

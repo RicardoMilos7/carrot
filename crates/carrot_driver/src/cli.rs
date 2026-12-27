@@ -785,6 +785,7 @@ fn test() -> Command {
             .arg(target_or_here())
             .arg(filters("Run only tests whose full path (`module.test name`) contains any filter"))
             .arg(option("backend", "llvm|cranelift", "Choose the native development backend for test functions and runnable doc examples"))
+            .arg(flag("jit", "JIT supported native tests in isolated child processes, without a system linker"))
             .args(selection("tests"))
             .args(runtime_metrics())
             .args(

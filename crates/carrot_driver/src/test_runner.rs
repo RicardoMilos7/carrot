@@ -371,6 +371,12 @@ pub(crate) fn run(args: &Args) -> ExitCode {
     let policy = crate::dev_backend::TestPolicy::select(args, &options);
     let compile = |target: &Path, output: &Path| {
         crate::compile_under_policy(target, &binaries.path, Some(output), &options, None, false, false, policy)
+            .and_then(|mut built| {
+                if args.jit && !(built.tests.is_empty() && built.test_hooks.is_empty() && built.fuzzes.is_empty()) {
+                    built.exe = crate::test_jit::seal(output)?;
+                }
+                Ok(built)
+            })
     };
     // `--doc` runs only the doc tests, so no `test` block is compiled.
     let mut compiled = Vec::new();
@@ -397,7 +403,7 @@ pub(crate) fn run(args: &Args) -> ExitCode {
                     };
                     compiled.push(CompiledPackage {
                         name: package.name.clone(),
-                        exe,
+                        exe: built.exe,
                         tests: built.tests,
                         proofs: built.test_proofs,
                         sites: built.test_sites,
@@ -429,7 +435,7 @@ pub(crate) fn run(args: &Args) -> ExitCode {
                     match compile(&staged, &int_exe) {
                         Ok(built) => compiled.push(CompiledPackage {
                             name: format!("{}::tests::{}", package.name, int_test.name),
-                            exe: int_exe,
+                            exe: built.exe,
                             tests: built.tests,
                             proofs: built.test_proofs,
                             sites: built.test_sites,
@@ -587,7 +593,7 @@ pub(crate) fn run(args: &Args) -> ExitCode {
             &doc_indices,
             &plan.tests,
             &uninstrumented,
-            (args.backend, args.verbose),
+            (args.backend, args.verbose, args.jit),
             args.jobs,
             stream.as_ref(),
         ) {
@@ -660,7 +666,7 @@ pub(crate) fn run(args: &Args) -> ExitCode {
                 continue;
             }
             ran_before_all_scopes.insert(scope.clone());
-            if let Err(err) = run_hook_process(&pkg.exe, h_idx, &hook.name, &shared_dir) {
+            if let Err(err) = run_hook_process(&pkg.exe, h_idx, &hook.name, &shared_dir, args.jit) {
                 eprintln!("error: #[before_all] `{}` failed:\n{err}", hook.name);
                 failed_scopes.insert(scope);
             }
@@ -728,7 +734,7 @@ pub(crate) fn run(args: &Args) -> ExitCode {
             if !active_scopes.contains(&scope) && !ran_before_all_scopes.contains(&scope) {
                 continue;
             }
-            if let Err(err) = run_hook_process(&pkg.exe, h_idx, &hook.name, &shared_dir) {
+            if let Err(err) = run_hook_process(&pkg.exe, h_idx, &hook.name, &shared_dir, args.jit) {
                 eprintln!("error: #[after_all] `{}` failed:\n{err}", hook.name);
                 after_all_failed = true;
             }
@@ -1513,7 +1519,14 @@ fn run_one(
         std::fs::File::create(&stdout_path).map_err(|e| format!("cannot create {}: {e}", stdout_path.display()))?;
     let stderr_file =
         std::fs::File::create(&stderr_path).map_err(|e| format!("cannot create {}: {e}", stderr_path.display()))?;
-    let mut command = if crate::platform::browser() { crate::browser_wasm::program(exe)? } else { Command::new(exe) };
+    let ready = work.path.join(".carrot-jit-ready");
+    let mut command = if args.jit {
+        crate::test_jit::command(exe, &ready)?
+    } else if crate::platform::browser() {
+        crate::browser_wasm::program(exe)?
+    } else {
+        Command::new(exe)
+    };
     isolate(&mut command, &work.path, display);
     if let Run::DocExe(_, Some(number)) = run {
         command.env(doc_tests::DOC_TEST_INDEX, number.to_string());
@@ -1552,6 +1565,9 @@ fn run_one(
     if let Run::Replay { input, .. } = run {
         command.arg(input);
     }
+    if args.jit {
+        crate::test_jit::bootstrap_loader(&mut command);
+    }
     let start = Instant::now();
     let mut child = command.spawn().map_err(|e| format!("cannot run {}: {e}", exe.display()))?;
     let mut timed_out_after = None;
@@ -1574,6 +1590,9 @@ fn run_one(
     let duration = start.elapsed();
     let stdout = std::fs::read(&stdout_path).unwrap_or_default();
     let mut stderr = std::fs::read(&stderr_path).unwrap_or_default();
+    if args.jit && !ready.exists() && timed_out_after.is_none() {
+        return Err(format!("JIT did not start test code: {}", String::from_utf8_lossy(&stderr)));
+    }
     // Runtime skip via `skip(...)` / `t.skip(...)` / `assume(...)` exits with code 10 (#1230).
     if timed_out_after.is_none() && status.code() == Some(10) && skip_path.exists() {
         let reason = std::fs::read_to_string(&skip_path).unwrap_or_else(|_| "skipped".to_string());
@@ -1896,8 +1915,15 @@ fn doc_output_edit(
 }
 
 /// Runs a `#[before_all]` or `#[after_all]` hook in its own process via negative dispatcher index `-(idx + 1)` (#1231).
-fn run_hook_process(exe: &Path, hook_idx: usize, name: &str, shared_dir: &Path) -> Result<(), String> {
-    let mut cmd = if crate::platform::browser() { crate::browser_wasm::program(exe)? } else { Command::new(exe) };
+fn run_hook_process(exe: &Path, hook_idx: usize, name: &str, shared_dir: &Path, jit: bool) -> Result<(), String> {
+    let hook_work = jit.then(TempDir::new).transpose().map_err(|e| e.to_string())?;
+    let mut cmd = if let Some(work) = &hook_work {
+        crate::test_jit::command(exe, &work.path.join("ready"))?
+    } else if crate::platform::browser() {
+        crate::browser_wasm::program(exe)?
+    } else {
+        Command::new(exe)
+    };
     cmd.env("CARROT_TEST_SHARED", shared_dir);
     carrot_jobs::hide_from(&mut cmd);
     let work = if crate::platform::wasi() {

@@ -553,7 +553,7 @@ type Results = Vec<(usize, Built)>;
 struct Setup<'a> {
     root: &'a Path,
     options: &'a CompileOptions<'a>,
-    backend: (Option<crate::dev_backend::Backend>, bool),
+    backend: (Option<crate::dev_backend::Backend>, bool, bool),
     /// Whether several programs are built at once.
     parallel: bool,
 }
@@ -566,7 +566,7 @@ pub(super) fn build(
     doc: &[usize],
     tests: &[super::Planned],
     options: &CompileOptions,
-    backend: (Option<crate::dev_backend::Backend>, bool),
+    backend: (Option<crate::dev_backend::Backend>, bool, bool),
     jobs: Option<usize>,
     stream: Option<&super::report::Stream>,
 ) -> Result<Results, ExitCode> {
@@ -580,7 +580,8 @@ pub(super) fn build(
         })
         .collect();
     // A browser's module has no environment to select an example with, and an explicit backend judges each example.
-    let merging = !crate::platform::browser() && backend.0 != Some(crate::dev_backend::Backend::Cranelift);
+    let merging =
+        !backend.2 && !crate::platform::browser() && backend.0 != Some(crate::dev_backend::Backend::Cranelift);
     let programs = group(&selected, merging);
     // A program uses several threads itself, for its checks and its code generation units, and each program holds the
     // whole package it is checked with. Half as many programs as threads keep the CPUs busy with half that memory.
@@ -891,6 +892,9 @@ fn link_package(
     let sources = named;
     let checked = program.expect("no errors means checking produced a program");
     let exe = dir.join("program").with_extension(crate::platform::exe_extension());
+    if setup.backend.2 {
+        return crate::test_jit::doc(&checked, &sources, &loaded, options, &rust_libs, &exe);
+    }
     let backend = setup.backend.0;
     if rust_libs.is_empty() && crate::dev_backend::try_doc(backend, &checked, &sources, &loaded, &exe, options)? {
         return Ok(exe);

@@ -63,6 +63,7 @@ mod static_profile;
 mod symbolize;
 mod targets;
 mod tasks;
+mod test_jit;
 mod test_runner;
 mod timings;
 mod vendor;
@@ -359,7 +360,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
                     return Err("`--backend` takes one backend".to_string());
                 }
             }
-            "--jit" if args.command == "run" => args.jit = flag_without_value(a, inline)?,
+            "--jit" if matches!(args.command.as_str(), "run" | "test") => args.jit = flag_without_value(a, inline)?,
             "--profile" => args.profile_name = Some(option_value(&mut it, inline, a, "a profile name")?),
             "-O" => {
                 let value = option_value(&mut it, inline, a, "an optimization level (0, 1, 2, 3, s, or z)")?;
@@ -1074,6 +1075,10 @@ pub(crate) fn parse_number(option: &str, value: &str) -> Result<usize, String> {
 const COMPILER_STACK: usize = 1 << 30;
 
 fn main() -> ExitCode {
+    // Bootstrap before compiler worker threads exist; only this child can execute JIT test code.
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(test_jit::CHILD)) {
+        return test_jit::child();
+    }
     let code = match std::thread::Builder::new().name("carrot".into()).stack_size(COMPILER_STACK).spawn(driver_main) {
         Ok(handle) => handle.join().unwrap_or(ExitCode::from(101)),
         Err(e) => {
@@ -1300,7 +1305,30 @@ fn driver_main() -> ExitCode {
             "explicit Cranelift is incompatible with metrics, mutation and interpreter modes",
         );
     }
-    if jit_child || args.jit || (args.command != "test" && args.backend == Some(dev_backend::Backend::Cranelift)) {
+    if args.command == "test"
+        && args.jit
+        && (!cfg!(all(
+            feature = "cranelift",
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )) || args.backend == Some(dev_backend::Backend::Llvm)
+            || args.metrics
+            || args.mutate
+            || args.interpret
+            || args.release
+            || args.debug
+            || args.lto
+            || args.cross.is_some())
+    {
+        return cli::usage_error(
+            "test",
+            "--jit requires native Linux, a Cranelift-enabled compiler and uninstrumented O0 test mode",
+        );
+    }
+    if jit_child
+        || (args.jit && args.command != "test")
+        || (args.command != "test" && args.backend == Some(dev_backend::Backend::Cranelift))
+    {
         return dev_backend::dispatch(&args, &options, &argv, jit_child);
     }
     match args.command.as_str() {
@@ -2946,6 +2974,12 @@ fn write_executable(
         } else {
             None
         };
+        if test_policy.is_some_and(|p| p.jit) {
+            if program.tests.is_empty() && program.test_hooks.is_empty() && program.fuzzes.is_empty() {
+                return Ok(());
+            }
+            return test_jit::prepare(program, sources, loaded, options, rust_libs, sidecar.as_ref(), out);
+        }
         emit_program_with_sidecar(
             program,
             sources,
@@ -3300,6 +3334,7 @@ fn emit_program_with_sidecar(
         // Keep them out of mixed builds; the dedicated Cranelift leaf cache remains available.
         object_cache: if sidecar.is_some() { None } else { object_cache },
         test_sidecar: sidecar.map(|s| s.names.clone()).unwrap_or_default(),
+        jit_test_dispatch: false,
         library_code: carrot_codegen::LibraryCode::Inline,
         library_functions: Default::default(),
         local_prefix: "carrot.cgu".to_string(),

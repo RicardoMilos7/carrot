@@ -47,7 +47,7 @@ fn development_target(path: &std::path::Path) -> bool {
 }
 
 #[cfg(feature = "cranelift")]
-fn needs_native_build(loaded: &crate::package::Workspace) -> bool {
+pub(super) fn needs_native_build(loaded: &crate::package::Workspace) -> bool {
     crate::windows_exe::applies(loaded)
         || loaded
             .packages
@@ -99,7 +99,7 @@ pub(crate) fn automatic_requested(args: &Args, options: &CompileOptions) -> bool
 /// uninstrumented native O0, and let the existing semantic/runtime gate inspect the checked TIR.
 /// A doc compile-fail/no-run case never reaches the backend.
 #[cfg(feature = "cranelift")]
-fn doc_profile(options: &CompileOptions) -> bool {
+pub(super) fn doc_profile(options: &CompileOptions) -> bool {
     matches!(options.profile.name.as_str(), "test" | "dev")
         && !options.profile.opt_level.optimized()
         && options.profile.target_cpu == carrot_codegen::CpuBaseline::GENERIC
@@ -270,7 +270,7 @@ pub(crate) fn dispatch(args: &Args, options: &CompileOptions, argv: &[String], c
         || options.emit_deps.is_some()
         || args.timings.is_some()
         || !args.link_libs.is_empty()
-        || !args.program_args.is_empty()
+        || (!args.jit && !args.program_args.is_empty())
     {
         return cli::usage_error(
             &args.command,
@@ -457,7 +457,32 @@ fn execute(args: &Args, options: &CompileOptions) -> Result<ExitCode, ExitCode> 
     if args.jit {
         // This is the dedicated JIT child. open_front_end().check() ran the checked frontend, including
         // memory checks and const evaluation, and returned no diagnostics errors for this program.
-        let code = unsafe { cranelift::run_jit(&program, &sources, &opts) }.map_err(fail)?;
+        let code = {
+            #[cfg(target_os = "linux")]
+            match cranelift::validate(&program, &opts) {
+                Ok(_) => unsafe { cranelift::run_jit(&program, &sources, &opts) }.map_err(fail)?,
+                Err(reason) => {
+                    let entry = &loaded.packages[loaded.entry_package];
+                    let start = loaded.packages[..loaded.entry_package].iter().map(|p| p.modules.len()).sum::<usize>();
+                    // Only try the mixed representation before any user code ran. A native error
+                    // after materialization or a nonzero program exit must never run the app again.
+                    crate::test_jit::mixed_program(
+                        &program,
+                        &sources,
+                        &loaded,
+                        options,
+                        start..start + entry.modules.len(),
+                        args,
+                        &reason,
+                    )
+                    .map_err(fail)?
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                unsafe { cranelift::run_jit(&program, &sources, &opts) }.map_err(fail)?
+            }
+        };
         if options.verbose {
             eprintln!("phase Cranelift JIT compile and run: {}", crate::format_ms(started.elapsed()));
         }
@@ -505,12 +530,13 @@ fn execute(args: &Args, options: &CompileOptions) -> Result<ExitCode, ExitCode> 
 #[derive(Clone, Copy)]
 pub(crate) struct TestPolicy {
     pub strict: bool,
+    pub jit: bool,
     verbose: bool,
 }
 
 impl TestPolicy {
     pub fn select(args: &Args, options: &CompileOptions) -> Option<Self> {
-        let strict = args.backend == Some(Backend::Cranelift);
+        let strict = args.jit || args.backend == Some(Backend::Cranelift);
         let automatic = cfg!(all(feature = "cranelift", target_os = "linux", target_arch = "x86_64"))
             && args.backend.is_none()
             && !args.metrics
@@ -519,13 +545,13 @@ impl TestPolicy {
         if strict || automatic {
             #[cfg(feature = "cranelift")]
             if strict || (doc_profile(options) && options.emit.is_none() && options.emit_ir.is_none()) {
-                return Some(Self { strict, verbose: args.verbose });
+                return Some(Self { strict, jit: args.jit, verbose: args.verbose });
             }
             #[cfg(not(feature = "cranelift"))]
             {
                 let _ = options;
                 if strict {
-                    return Some(Self { strict, verbose: args.verbose });
+                    return Some(Self { strict, jit: args.jit, verbose: args.verbose });
                 }
             }
         }
@@ -548,7 +574,7 @@ pub(crate) fn test_sidecar(
     options: &CompileOptions,
 ) -> Result<Option<TestSidecar>, ExitCode> {
     // A package can consist entirely of doctests. There is no dispatcher work to select there.
-    if program.tests.is_empty() {
+    if program.tests.is_empty() && (!policy.jit || (program.test_hooks.is_empty() && program.fuzzes.is_empty())) {
         return Ok(None);
     }
     #[cfg(feature = "cranelift")]
@@ -557,18 +583,36 @@ pub(crate) fn test_sidecar(
             return Err("only uninstrumented native O0 tests with generic target CPU are supported".into());
         }
         let work = crate::TempDir::new().map_err(|e| e.to_string())?;
-        let object = work.path.join(if cfg!(windows) { "cranelift.obj" } else { "cranelift.o" });
+        let object = work.path.join(if policy.jit {
+            "checked-functions.tir"
+        } else if cfg!(windows) {
+            "cranelift.obj"
+        } else {
+            "cranelift.o"
+        });
         let entry = &loaded.packages[loaded.entry_package];
         let start = loaded.packages[..loaded.entry_package].iter().map(|p| p.modules.len()).sum::<usize>();
         let files = start..start + entry.modules.len();
-        let cache = entry.dir.as_deref().and_then(|path| leaf_cache(path, options));
+        let cache = if policy.jit { None } else { entry.dir.as_deref().and_then(|path| leaf_cache(path, options)) };
         let settings = carrot_codegen::cranelift::CraneliftOptions {
             overflow_checks: options.profile.overflow_checks,
             debug_assertions: options.profile.debug_assertions,
         };
-        let names =
-            carrot_codegen::cranelift::emit_test_sidecar(program, sources, files, &object, &settings, cache.as_ref())?;
-        if names.is_empty() {
+        let names = if policy.jit {
+            #[cfg(target_os = "linux")]
+            {
+                let (names, recipe) = carrot_codegen::cranelift::jit_test_recipe(program, sources, files, &settings)?;
+                std::fs::write(&object, recipe).map_err(|e| e.to_string())?;
+                names
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                return Err("test JIT is not supported on this host".into());
+            }
+        } else {
+            carrot_codegen::cranelift::emit_test_sidecar(program, sources, files, &object, &settings, cache.as_ref())?
+        };
+        if names.is_empty() && !policy.jit {
             return Err("no supported reachable entry-package scalar functions".into());
         }
         Ok(TestSidecar { _work: work, object, names: std::sync::Arc::new(names) })
@@ -581,7 +625,11 @@ pub(crate) fn test_sidecar(
     match attempt() {
         Ok(sidecar) => {
             if policy.verbose {
-                eprintln!("codegen backend: Cranelift ({} test leaves; LLVM test harness)", sidecar.names.len());
+                let mode = if policy.jit { "JIT; dynamic dispatcher" } else { "AOT" };
+                eprintln!(
+                    "codegen backend: Cranelift ({} test leaves; LLVM test harness; {mode})",
+                    sidecar.names.len()
+                );
             }
             Ok(Some(sidecar))
         }
