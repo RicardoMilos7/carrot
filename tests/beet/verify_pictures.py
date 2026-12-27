@@ -2,7 +2,6 @@
 """POSIX PTY oracle for the real gallery executable; --live relays a real terminal, not simulated replies."""
 import argparse
 import base64
-import enum
 import errno
 import fcntl
 import os
@@ -11,7 +10,6 @@ import re
 import select
 import struct
 import subprocess
-import sys
 import termios
 import time
 import tty

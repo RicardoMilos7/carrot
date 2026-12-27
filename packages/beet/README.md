@@ -132,3 +132,16 @@ branding assets are outside this package.
 
 Run `target/carrot_test_driver check_beet` for both test profiles, public examples, the
 screen fixture, ANSI checks, official package resolution and Unix PTY checks.
+
+
+## Terminal pictures
+
+Pass a `PictureView` and a retained `PictureState` to `frame.render_stateful_widget`.
+`run_app` starts with Unicode cells and negotiates Kitty RGBA or eight-color Sixel
+without blocking input. Moves reuse Kitty image data; later overlapping widgets,
+omission and session exit clean up owned graphics. Multiplexers default to cells.
+
+Run `carrot run packages/beet/examples/native_pictures.ct` in a terminal.
+Press **m** to move, **c** to cover, and **q** to quit. See the
+[graphics guide](../../website/src/content/docs/beet/docs/images.md) for sizing,
+fallbacks, explicit overrides and custom backend cleanup.
