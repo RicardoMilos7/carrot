@@ -293,3 +293,28 @@ These noisy medians do **not** establish a general test speedup. Avoiding an ext
 useful on its own, but paying for an in-process canonical runtime for each isolated test was
 more expensive here. This is why JIT remains explicit rather than becoming a slower default.
 The package edit/run and leaf-cache measurements above exercise separate workloads.
+
+
+#### Runnable documentation in the same edit/test loop
+
+`python3 crates/carrot_bench/compare_development_tests.py target/debug/carrot --shape doc --rounds 7 --sizes 4 128`
+uses the same generated and changed helpers, this time in a standalone **runnable doc example**.
+The example prints its success marker only if the result of calling every helper is correct.
+The JIT process is given an intentionally missing system linker. Entries below are median
+whole-command wall times in milliseconds; the first round was discarded. Each run was
+pinned to one logical CPU on a shared Linux x86-64 host, not a dedicated performance machine.
+
+| Paired run | Helpers | LLVM O0 | Cranelift AOT | Process-isolated JIT |
+|---|---:|---:|---:|---:|
+| [7 pairs, CPU 8](../benches/compiler/development-tests/linux-x64-debug-doc-1.json) | 4 | 833 | 506 | 372 |
+| same | 128 | 1,641 | 703 | 965 |
+| [11 pairs, CPU 5](../benches/compiler/development-tests/linux-x64-debug-doc-2.json) | 4 | 3,087 | 1,178 | 1,443 |
+| same | 128 | 2,095 | 1,678 | 1,143 |
+
+Across the two separate runs, both Cranelift modes beat LLVM in all 18 small-doc pairs.
+At 128 helpers, AOT won 14/18 versus LLVM and JIT won 16/18. Which Cranelift mode won
+by median changed between repeats at *both* sizes. The results support native Cranelift
+for eligible documentation tests, but not a threshold that silently switches AOT to JIT.
+Unlike ordinary test blocks, this verified standalone doc subset needs no LLVM runtime
+materialization in the JIT child. These times concern compiler/dev iteration, not the
+runtime speed of an application or performance on another platform.
