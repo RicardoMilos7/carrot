@@ -722,4 +722,9 @@ test table and its supported helpers, along with the canonical runtime for the r
 still owns timeout, stdout/stderr, test-directory and snapshot handling. A startup/materialization
 failure is a runner error, not a result eligible for `should_panic`, `should_fail` or verdict
 replay. Unlike strict mixed AOT, the JIT also supports a table with no eligible helper bodies.
+Each test receives the usual package/executable basename in `env.args()[0]`, pointing to the
+sealed (non-executable) JIT image. Children start with an empty working directory; the private
+loader handshake is kept outside it. A per-case timeout starts once native code is ready,
+not while compiling the image. Loader startup has its own 120-second limit. A program that
+needs to launch its own executable from disk should use AOT.
 See [BT14](build-tool.md#bt14-experimental-cranelift-development-backend).

@@ -51,7 +51,11 @@ pub(crate) fn seal(out: &Path) -> Result<PathBuf, ExitCode> {
     let bytes = bounded(out).map_err(fail)?;
     let dir = out.with_extension("test-jit");
     std::fs::create_dir(&dir).map_err(fail)?;
-    let dest = dir.join(carrot_sha256::hex(&bytes));
+    // Keep argv[0]'s conventional package/test name. The content address belongs to the
+    // parent directory, not the program name observed by Carrot code.
+    let receipt = dir.join(carrot_sha256::hex(&bytes));
+    std::fs::create_dir(&receipt).map_err(fail)?;
+    let dest = receipt.join(out.file_name().ok_or_else(|| fail("missing JIT image name"))?);
     std::fs::rename(out, &dest).map_err(fail)?;
     Ok(dest)
 }
@@ -231,7 +235,9 @@ pub(crate) fn child() -> ExitCode {
             let image = PathBuf::from(args.next().ok_or("missing test image")?);
             let ready = PathBuf::from(args.next().ok_or("missing test startup receipt")?);
             let bytes = bounded(&image)?;
-            if image.file_name().and_then(|s| s.to_str()) != Some(carrot_sha256::hex(&bytes).as_str()) {
+            if image.parent().and_then(Path::file_name).and_then(|s| s.to_str())
+                != Some(carrot_sha256::hex(&bytes).as_str())
+            {
                 return Err("test image changed after compilation".into());
             }
             let (bc, recipe) = parts(&bytes)?;

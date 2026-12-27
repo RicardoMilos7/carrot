@@ -794,6 +794,8 @@ test "first isolated case" {
     assert(mix(9) == 64)?
     assert(env.get("CARROT_JIT_MUST_NOT_LEAK").is_none())?
     assert(env.args().len() == 2)?
+    assert(env.args()[0].as_str().ends_with("/main"))?
+    assert(fs.read_dir(".").unwrap().is_empty())?
     assert(!fs.exists("fresh-case-token"))?
     fs.create_dir("fresh-case-token").unwrap()
     println("jit stdout: hello")
@@ -831,6 +833,16 @@ test "expected failure" { assert(false)? }
             assert!(text.contains(wanted), "{arg}: missing {wanted}: {text}");
         }
         assert_eq!(text.contains("JIT; dynamic dispatcher"), arg == "--jit", "{text}");
+    }
+    // AOT already excludes compilation from case deadlines; explicit JIT must do the same.
+    // Conversely, cancelling native code *after* materialization must still honor its timeout.
+    std::fs::write(t.0.join("main.ct"), "#[timeout(50)]\ntest \"quick\" { println(\"fast result\") }\n#[timeout(50)]\ntest \"loop\" { while true { thread.yield_now() } }\n").unwrap();
+    for arg in ["--backend=llvm", "--jit"] {
+        let (code, text) = run(arg);
+        assert_eq!(code, Some(1), "{arg}: {text}");
+        for want in ["PASS quick", "fast result", "FAIL loop", "timed out after 50 ms", "1 passed, 1 failed"] {
+            assert!(text.contains(want), "{arg}: missing {want}: {text}");
+        }
     }
     std::fs::write(t.0.join("main.ct"), r#"test "no scalar helpers" { println("table only") }"#).unwrap();
     let (code, text) = run("--jit");

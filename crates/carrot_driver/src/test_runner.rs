@@ -1519,9 +1519,12 @@ fn run_one(
         std::fs::File::create(&stdout_path).map_err(|e| format!("cannot create {}: {e}", stdout_path.display()))?;
     let stderr_file =
         std::fs::File::create(&stderr_path).map_err(|e| format!("cannot create {}: {e}", stderr_path.display()))?;
-    let ready = work.path.join(".carrot-jit-ready");
-    let mut command = if args.jit {
-        crate::test_jit::command(exe, &ready)?
+    // The test starts in an empty cwd, exactly as with AOT. Bootstrap state belongs in a
+    // separate private directory, including across --repeat and parallel case invocations.
+    let bootstrap = args.jit.then(TempDir::new).transpose().map_err(|e| format!("cannot stage JIT startup: {e}"))?;
+    let ready = bootstrap.as_ref().map(|dir| dir.path.join("ready"));
+    let mut command = if let Some(ready) = &ready {
+        crate::test_jit::command(exe, ready)?
     } else if crate::platform::browser() {
         crate::browser_wasm::program(exe)?
     } else {
@@ -1570,6 +1573,26 @@ fn run_one(
     }
     let start = Instant::now();
     let mut child = command.spawn().map_err(|e| format!("cannot run {}: {e}", exe.display()))?;
+    // AOT linkage is outside a case's timeout. Likewise, do not charge LLVM/Cranelift
+    // materialization to a quick JIT test. Keep a separate bounded startup deadline so a
+    // stuck loader cannot hang an otherwise untimed suite. On early exit the original
+    // compiler diagnostic is still read below; an expected panic cannot hide it.
+    let start = if let Some(ready) = &ready {
+        loop {
+            if ready.is_file() || child.try_wait().map_err(|e| format!("cannot wait for JIT startup: {e}"))?.is_some() {
+                break;
+            }
+            if start.elapsed() >= Duration::from_secs(120) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("JIT did not start test code within 120 seconds".to_string());
+            }
+            std::thread::sleep(POLL_INTERVAL);
+        }
+        Instant::now()
+    } else {
+        start
+    };
     let mut timed_out_after = None;
     let status = match *timeout {
         None => child.wait().map_err(|e| format!("cannot wait for {}: {e}", exe.display()))?,
@@ -1590,7 +1613,7 @@ fn run_one(
     let duration = start.elapsed();
     let stdout = std::fs::read(&stdout_path).unwrap_or_default();
     let mut stderr = std::fs::read(&stderr_path).unwrap_or_default();
-    if args.jit && !ready.exists() && timed_out_after.is_none() {
+    if ready.is_some_and(|p| !p.is_file()) && timed_out_after.is_none() {
         return Err(format!("JIT did not start test code: {}", String::from_utf8_lossy(&stderr)));
     }
     // Runtime skip via `skip(...)` / `t.skip(...)` / `assume(...)` exits with code 10 (#1230).
