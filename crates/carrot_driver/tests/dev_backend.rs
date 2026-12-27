@@ -787,7 +787,10 @@ test "mixed scalar and owned runtime" {
 fn ordinary_linker_free_jit_preserves_case_abi_outputs_isolation_and_panic() {
     let source = r#"fn mix(n: i64): i64 { n ^ 73 }
 
+#[pass_env("CARROT_JIT_ALLOWED")]
 test "first isolated case" {
+    assert(env.get("CARROT_JIT_ALLOWED").unwrap().as_str() == "opt-in")?
+    assert_snapshot(List<i32>.new(), @"[]")
     assert(mix(9) == 64)?
     assert(env.get("CARROT_JIT_MUST_NOT_LEAK").is_none())?
     assert(env.args().len() == 2)?
@@ -798,25 +801,23 @@ test "first isolated case" {
 }
 
 test "second isolated case" {
+    assert(env.get("CARROT_JIT_ALLOWED").is_none())?
     assert(!fs.exists("fresh-case-token"))?
     println("second stdout")
 }
 
-test "expected panic" [should_panic("expected jit panic")] { panic("expected jit panic") }
-test "expected failure" [should_fail] { assert(false)? }
+#[should_panic("expected jit panic")]
+test "expected panic" { panic("expected jit panic") }
+#[should_fail]
+test "expected failure" { assert(false)? }
 "#;
     let t = fixture(source);
     let run = |arg: &str| {
         let mut cmd = t.driver();
-        cmd.env("CARROT_NO_VERDICT_CACHE", "1").env("CARROT_JIT_MUST_NOT_LEAK", "1").args([
-            "test",
-            "--lib",
-            "--offline",
-            "-v",
-            "-j1",
-            arg,
-            "main.ct",
-        ]);
+        cmd.env("CARROT_NO_VERDICT_CACHE", "1")
+            .env("CARROT_JIT_MUST_NOT_LEAK", "1")
+            .env("CARROT_JIT_ALLOWED", "opt-in")
+            .args(["test", "--lib", "--offline", "-v", "-j1", arg, "main.ct"]);
         if arg == "--jit" {
             cmd.env("CARROT_CC", t.0.join("no-such-linker"));
         }

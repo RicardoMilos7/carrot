@@ -92,6 +92,8 @@ pub unsafe fn run(
             return Ok(status);
         }
         let bitcode = bitcode.ok_or("test JIT recipe missing checked dispatcher")?;
+        // Use ORC's host target builder, not the AOT machine template. Its emulated TLS
+        // supplies a distinct slot for each OS thread without unsupported native-TLS relocations.
         let mut engine = ptr::null_mut();
         result(LLVMOrcCreateLLJIT(&mut engine, ptr::null_mut()))?;
         let engine = Engine(engine);
@@ -146,6 +148,29 @@ pub unsafe fn run(
                 LLVMDisposeModule(module);
                 LLVMContextDispose(context);
                 return Err("invalid checked test dispatcher signature or module".into());
+            }
+            // The context-switch assembly is in this same monolithic module. ORC derives its
+            // interface from LLVM IR; exporting assembly-only symbols would add undeclared
+            // definitions when ORC materializes the object. Preserve both routines and all
+            // instructions, but make just these internal ELF definitions translation-unit local.
+            let mut size = 0;
+            let asm = LLVMGetModuleInlineAsm(module, &mut size);
+            if size > 0 && !asm.is_null() {
+                let text = std::slice::from_raw_parts(asm.cast::<u8>(), size);
+                let mut out = Vec::with_capacity(text.len());
+                for line in text.split_inclusive(|&byte| byte == b'\n') {
+                    let directive = line.strip_suffix(b"\n").unwrap_or(line);
+                    let symbol = directive.strip_prefix(b".globl ").or_else(|| directive.strip_prefix(b".weak "));
+                    match symbol {
+                        Some(name @ (b"carrot_rt_ctx_asm_switch" | b"carrot_rt_ctx_boot")) => {
+                            out.extend_from_slice(b".local ");
+                            out.extend_from_slice(name);
+                            out.push(b'\n');
+                        }
+                        _ => out.extend_from_slice(line),
+                    }
+                }
+                LLVMSetModuleInlineAsm2(module, out.as_ptr().cast(), out.len());
             }
             let atexit = LLVMGetNamedFunction(module, c"atexit".as_ptr());
             if !atexit.is_null() && LLVMCountBasicBlocks(atexit) == 0 {

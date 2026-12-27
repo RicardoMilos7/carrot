@@ -63,7 +63,8 @@ test "ABI" {
     assert(word(-1) == -74)?
     println("mixed ABI passed")
 }
-test "negative" [should_fail] { assert(word(9) != 64)? }
+#[should_fail]
+test "negative" { assert(word(9) != 64)? }
 "#,
     )
     .unwrap();
