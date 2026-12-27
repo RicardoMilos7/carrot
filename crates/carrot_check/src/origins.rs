@@ -644,7 +644,9 @@ impl<'a> Analyzer<'a> {
             })
         };
         match &callback.kind {
-            tir::ExprKind::Ref { place, .. } => self.forwarded_callback(place),
+            // CL12 passes a view of the same capture record. Forward the retention effect
+            // to the original callback just as when passing it through an ordinary reference.
+            tir::ExprKind::Ref { place, .. } | tir::ExprKind::ClosureView(place) => self.forwarded_callback(place),
             // A closure written around the caller's callback (`List.sort_by_key`) keeps what that one keeps.
             tir::ExprKind::Closure { captures, .. } => {
                 captures.iter().filter(|c| keeps_views(&c.ty)).find_map(|c| param(c.local))

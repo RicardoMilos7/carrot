@@ -1,0 +1,33 @@
+//@ run
+//> ok
+
+fn main() {
+    // Identical to the par_sort_by_key documentation example. It must also
+    // instantiate the nested generic sorter for its small sequential leaf.
+    let mut xs = [-3, 1, -2].to_list()
+    xs.par_sort_by_key(|x| if *x < 0 { -*x } else { *x })
+    assert_eq(xs, [1, -2, -3].to_list())
+
+    // A nontrivial captured key, small and genuinely parallel by the same API.
+    // Equal keys preserve input order even across merge runs.
+    let modulus = black_box(7)
+    let mut pairs = List<(i32, i32)>.new()
+    for i in 0..8192 {
+        pairs.push(((i * 13) % 31, i))
+    }
+    pairs.par_sort_by_key(|x| x.0 % modulus)
+    let mut seen: [bool; 8192] = [false; 8192]
+    for i in 0..pairs.len() {
+        let x = pairs[i]
+        assert(!seen[x.1 as usize])
+        seen[x.1 as usize] = true
+        assert_eq(x.0, (x.1 * 13) % 31)
+        if i > 0 {
+            let a = pairs[i - 1]
+            let key = x.0 % modulus
+            let prev = a.0 % modulus
+            assert(prev < key || prev == key && a.1 < x.1)
+        }
+    }
+    println("ok")
+}
