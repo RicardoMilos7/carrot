@@ -143,5 +143,5 @@ omission and session exit clean up owned graphics. Multiplexers default to cells
 
 Run `carrot run packages/beet/examples/native_pictures.ct` in a terminal.
 Press **m** to move, **c** to cover, and **q** to quit. See the
-[graphics guide](../../website/src/content/docs/beet/docs/images.md) for sizing,
+[graphics guide](https://github.com/RicardoMilos7/carrot/blob/main/website/src/content/docs/beet/docs/images.md) for sizing,
 fallbacks, explicit overrides and custom backend cleanup.
