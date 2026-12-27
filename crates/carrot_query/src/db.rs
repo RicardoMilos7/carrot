@@ -972,7 +972,12 @@ impl Db {
             if target.is_wasm() {
                 self.gate_native_abi_assertions(&mut program, &parsed);
             }
-            if cache_wanted && let Some(shape) = self.check_cache.body_keys().program {
+            // With no retention budget, recording closure calls/aggregate reads would only
+            // discard the trace. Execute directly, just as a one-shot uncached frontend does.
+            if cache_wanted
+                && self.budget.bodies != 0
+                && let Some(shape) = self.check_cache.body_keys().program
+            {
                 let mut memo = self.ctfe.revision(shape, options, self.budget.bodies);
                 carrot_interp::evaluate_with_memo(&mut program, options, &mut diags, Some(&mut memo));
                 self.last.const_hits = memo.hits;

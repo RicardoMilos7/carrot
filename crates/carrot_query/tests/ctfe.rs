@@ -387,3 +387,20 @@ test "from json" (n: i32) { assert(n < TOTAL)? }
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn no_retention_budget_executes_without_collecting_or_replaying_ctfe_receipts() {
+    let mut live = db(LAZY, None, None);
+    let expected = checked(&mut live);
+    assert!(live.stats().const_stored > 0);
+    live.set_budget(carrot_query::Budget { bodies: 0 });
+    assert_eq!(checked(&mut live), expected);
+    assert_eq!((live.stats().const_hits, live.stats().const_misses, live.stats().const_stored), (0, 0, 0));
+    // No old receipts appear when the budget is restored; only this new run can populate them.
+    live.set_budget(carrot_query::Budget::default());
+    assert_eq!(checked(&mut live), expected);
+    assert_eq!(live.stats().const_hits, 0);
+    assert!(live.stats().const_stored > 0);
+    assert_eq!(checked(&mut live), expected);
+    assert!(live.stats().const_hits > 0);
+}
