@@ -1,0 +1,202 @@
+//! Native terminal capability negotiation. No reads: the event stream is the only owner of stdin.
+priv use image_layer.{GraphicsMode, GraphicsProfile, wire}
+priv const ESC: char = (27 as u32).to_char().unwrap()
+priv const KITTY_REPLY: str = "{ESC}_Gi=4312681;".as_str()
+
+/// Configure terminal image negotiation. Auto never blocks the first frame; lack of a reply keeps ordinary cells.
+///
+/// ```carrot
+/// use beet.{GraphicsSettings, GraphicsMode}
+/// let autodetect = GraphicsSettings.auto()
+/// let forced = GraphicsSettings.force(GraphicsMode.Sixel, 8, 16)
+/// assert_eq(forced.mode, GraphicsMode.Sixel)
+/// ```
+struct GraphicsSettings : Copy, Clone, Eq, Debug {
+    mode: GraphicsMode,
+    cell_width: usize,
+    cell_height: usize,
+    timeout_ms: u64,
+    allow_tmux: bool,
+}
+
+GraphicsSettings {
+    /// Probe direct terminals for up to 150 ms while drawing and accepting normal input.
+    fn auto(): GraphicsSettings {
+        GraphicsSettings { mode: GraphicsMode.Auto, cell_width: 0, cell_height: 0, timeout_ms: 150, allow_tmux: false }
+    }
+    /// Force a particular native protocol and cell size without querying the terminal. Use Cells to opt out.
+    fn force(mode: GraphicsMode, width: usize, height: usize): GraphicsSettings {
+        GraphicsSettings { mode, cell_width: width, cell_height: height, ..GraphicsSettings.auto() }
+    }
+    /// Opt in only if the surrounding tmux has `allow-passthrough` enabled. GNU screen remains cell-only.
+    fn through_tmux(self, enabled: bool): GraphicsSettings {
+        GraphicsSettings { allow_tmux: enabled, ..self }
+    }
+}
+
+struct GraphicsProbe : Copy, Clone {
+    enabled: bool,
+    tmux: bool,
+    timeout: u64,
+    mode: GraphicsMode,
+    width: usize,
+    height: usize,
+    kitty: bool,
+    sixel: bool,
+}
+
+GraphicsProbe {
+    fn new(
+        settings: GraphicsSettings,
+        tmux: bool,
+        screen: bool,
+        pixel_width: usize,
+        pixel_height: usize,
+    ): GraphicsProbe {
+        let permit = !screen && (!tmux || settings.allow_tmux)
+        let mode = if permit { settings.mode } else { GraphicsMode.Cells }
+        let mut probe = GraphicsProbe {
+            mode,
+            tmux,
+            timeout: settings.timeout_ms.min(1000),
+            enabled: mode == GraphicsMode.Auto && settings.timeout_ms > 0,
+            width: 0,
+            height: 0,
+            kitty: false,
+            sixel: false,
+        }
+        if mode == GraphicsMode.Auto {
+            probe.set_pixels(pixel_width, pixel_height)
+        } else {
+            probe.set_pixels(settings.cell_width, settings.cell_height)
+        }
+        probe
+    }
+    fn set_pixels(&mut self, w: usize, h: usize) {
+        if w > 0 && h > 0 && w <= 512 && h <= 512 {
+            self.width = w
+            self.height = h
+        }
+    }
+    fn profile(&self): GraphicsProfile {
+        let mode = match self.mode {
+            GraphicsMode.Auto => if self.kitty {
+                GraphicsMode.Kitty
+            } else if self.sixel {
+                GraphicsMode.Sixel
+            } else {
+                GraphicsMode.Cells
+            }
+            other => other,
+        }
+        let mut profile = GraphicsProfile.native(mode, self.width, self.height)
+        if profile.mode != GraphicsMode.Cells {
+            profile.tmux = self.tmux
+        }
+        profile
+    }
+    fn queries(&self): String {
+        if !self.enabled {
+            return String.new()
+        }
+        // Query a direct-transfer pixel without displaying or retaining it. Attribute 4 in primary DA means Sixel.
+        let mut bytes = wire("{ESC}_Ga=q,t=d,f=32,s=1,v=1,i=4312681;AAAAAA=={ESC}\\", self.tmux)
+        bytes.push_str(wire("{ESC}[c", self.tmux))
+        bytes.push_str(wire("{ESC}[16t", self.tmux))
+        bytes
+    }
+    fn accept_csi(&mut self, bytes: [u8]) {
+        if bytes.len() < 5 || bytes[0] != 27 || bytes[1] != 91 {
+            return
+        }
+        let payload = bytes[2..bytes.len() - 1]
+        if bytes[bytes.len() - 1] == 99 && payload[0] == 63 {
+            // Validate every field, including the primary device class; only subsequent fields are features.
+            let mut field: usize = 0
+            let mut value: usize = 0
+            let mut digits: usize = 0
+            let mut has_sixel = false
+            for b in payload[1..payload.len()] {
+                if b == 59 {
+                    if digits == 0 {
+                        return
+                    }
+                    if field > 0 && value == 4 {
+                        has_sixel = true
+                    }
+                    digits = 0
+                    value = 0
+                    field += 1
+                } else if b >= 48 && b <= 57 && digits < 5 {
+                    digits += 1
+                    value = value * 10 + (b - 48) as usize
+                } else {
+                    return
+                }
+            }
+            if digits > 0 && (has_sixel || (field > 0 && value == 4)) {
+                self.sixel = true
+            }
+        } else if bytes[bytes.len() - 1] == 116 && payload.len() >= 5 && payload[0] == 54 && payload[1] == 59 {
+            let mut h: usize = 0
+            let mut w: usize = 0
+            let mut second = false
+            for b in payload[2..payload.len()] {
+                if b == 59 && !second && h > 0 {
+                    second = true
+                } else if b >= 48 && b <= 57 {
+                    if second {
+                        w = w * 10 + (b - 48) as usize
+                    } else {
+                        h = h * 10 + (b - 48) as usize
+                    }
+                    if w > 512 || h > 512 {
+                        return
+                    }
+                } else {
+                    return
+                }
+            }
+            if second {
+                self.set_pixels(w, h)
+            }
+        }
+    }
+}
+
+// Return None if ordinary input; zero if more bytes needed; positive count for a complete (possibly negative) reply.
+// Match the query ID, not arbitrary Alt+underscore chords. Never interpret bracketed paste here.
+fn kitty_reply(data: [u8]): Option<(usize, bool)> {
+    let prefix = KITTY_REPLY.as_bytes()
+    if data.len() < 2 || data[0] != 27 || data[1] != 95 {
+        return Option.None
+    }
+    let n = data.len().min(prefix.len())
+    for i in 0..n {
+        if data[i] != prefix[i] {
+            return Option.None
+        }
+    }
+    if data.len() < prefix.len() {
+        return Option.Some((0, false))
+    }
+    let mut i = prefix.len()
+    while i < data.len() && i < 256 {
+        if data[i] == 27 {
+            if i + 1 == data.len() {
+                return Option.Some((0, false))
+            }
+            if data[i + 1] == 92 {
+                return Option.Some(
+                    (i + 2, i == prefix.len() + 2 && data[prefix.len()] == 79 && data[prefix.len() + 1] == 75),
+                )
+            }
+            return Option.Some((i, false))
+        }
+        if data[i] < 32 || data[i] > 126 {
+            return Option.Some((i, false))
+        }
+        i += 1
+    }
+    Option.Some((if i == 256 { i } else { 0 }, false))
+}

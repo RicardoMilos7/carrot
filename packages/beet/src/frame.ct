@@ -126,8 +126,14 @@ Terminal {
     fn resize(&mut self, width: usize, height: usize) {
         let area = self.viewport.area(Rect.new(0, 0, width, height))
         if area != self.front.area {
+            // Clamp pixel erasure to the physical terminal: an offscreen CUP clamps to the last row/column.
+            for old in self.retired.iter_mut() {
+                old.area = old.area.intersection(Rect.new(0, 0, width, height))
+            }
             while let Option.Some(layer) = self.front.native_layers.pop() {
-                self.retired.push(layer)
+                let mut old = layer
+                old.area = old.area.intersection(Rect.new(0, 0, width, height))
+                self.retired.push(old)
             }
             self.front = Buffer.empty(area)
             self.back.buffer = Buffer.empty(area)
@@ -180,8 +186,8 @@ Terminal {
             let erase = erase_layers(&self.front.native_layers, &self.back.buffer.native_layers, self.invalid)
             let place = place_layers(&self.front.native_layers, &self.back.buffer.native_layers, self.invalid)
             if !retired.is_empty() || !erase.is_empty() || !place.is_empty() {
-                // Save/restore cursor around native graphics; a DCS image must not change the app's cursor.
-                output = format("{esc}7{retired}{erase}{esc}8{output}{esc}7{place}{esc}8")
+                // The explicit frame cursor is restored below. Never touch DECSC: inline sessions already use it.
+                output = format("{retired}{erase}{output}{place}")
             }
         }
         match self.back.cursor {
@@ -267,8 +273,11 @@ Terminal {
         if result.is_empty() {
             return result
         }
-        let esc = 27 as u32 as char
-        format("{esc}7{result}{esc}8")
+        if let Option.Some(point) = self.cursor {
+            let esc = 27 as u32 as char
+            result.push_str(format("{esc}[{};{}H", point.y + 1, point.x + 1))
+        }
+        result
     }
 
     /// Scroll the rows above an inline viewport and insert a rendered log entry.
@@ -318,9 +327,26 @@ Terminal {
         render(self.get_frame())
         let output = self.flush()
         if !output.is_empty() {
+            let owns_graphics =
+                !self.front.native_layers.is_empty()
+                || !self.back.buffer.native_layers.is_empty()
+                || !self.retired.is_empty()
+            if owns_graphics {
+                // A failed/partial write may have shown either frame. The raw-session panic hook can only replay
+                // precomputed bytes: never rasterize/allocate during error recovery.
+                let empty = List<NativeLayer>.new()
+                let mut cleanup = erase_layers(&self.retired, &empty, true)
+                cleanup.push_str(erase_layers(&self.front.native_layers, &empty, true))
+                cleanup.push_str(erase_layers(&self.back.buffer.native_layers, &empty, true))
+                session.record_image_cleanup(cleanup)
+            }
             if let Result.Err(reason) = session.write(output) {
                 self.invalidate()
                 return Result.Err(reason)
+            }
+            if owns_graphics {
+                let empty = List<NativeLayer>.new()
+                session.record_image_cleanup(erase_layers(&self.back.buffer.native_layers, &empty, true))
             }
         }
         self.swap_buffers()

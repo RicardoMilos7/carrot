@@ -1,0 +1,83 @@
+// A small, interactive terminal picture. Run under Kitty or a Sixel terminal, or try any text-only terminal.
+use std.io.stdout
+
+use beet.{
+    App,
+    AppConfig,
+    Event,
+    Flow,
+    Frame,
+    GraphicsMode,
+    GraphicsSettings,
+    Input,
+    KeyCode,
+    Picture,
+    PictureFit,
+    PictureState,
+    PictureView,
+    Rect,
+    Style,
+    run_app_with,
+}
+
+struct Gallery {
+    picture: Picture,
+    state: PictureState,
+    moved: bool,
+    covered: bool,
+}
+
+Gallery : App {
+    type Message = ()
+    fn update(&mut self, event: Event<()>): Flow {
+        if let Event.Input(Input.Key(key)) = event {
+            match key.code {
+                KeyCode.Char('q') | KeyCode.Escape => return Flow.Quit,
+                KeyCode.Char('m') => {
+                    self.moved = !self.moved
+                    return Flow.Draw
+                }
+                KeyCode.Char('c') => {
+                    self.covered = !self.covered
+                    return Flow.Draw
+                }
+                _ => {}
+            }
+        }
+        Flow.Wait
+    }
+    fn view(&mut self, frame: &mut Frame) {
+        frame.buffer.set_string(0, 0, "Pictures: m move | c cover | q quit", Style.new())
+        let area = Rect.new(if self.moved { 10 } else { 2 }, 2, 6, 3)
+        frame.render_stateful_widget(PictureView.new(&self.picture).fit(PictureFit.Stretch), area, &mut self.state)
+        if self.covered {
+            frame.buffer.set_string(area.x, area.y, "cover", Style.new())
+        }
+    }
+}
+
+fn main(): Result<()> {
+    if !stdout().is_terminal() {
+        println("Run in a terminal to see native pictures or their text fallback. Press m / c / q.")
+        return Result.Ok(())
+    }
+    let picture = Picture.from_fn(2, 1, |x: usize, _: usize|: (u8, u8, u8) {
+        if x == 0 {
+            (255, 0, 0)
+        } else {
+            (0, 0, 255)
+        }
+    })
+    let mut gallery = Gallery { picture, state: PictureState.new(73), moved: false, covered: false }
+    let mut settings = GraphicsSettings.auto()
+    for arg in env.args().iter() {
+        if arg == "--cells" {
+            settings = GraphicsSettings.force(GraphicsMode.Cells, 0, 0)
+        }
+        if arg == "--allow-tmux" {
+            settings = settings.through_tmux(true)
+        }
+    }
+    run_app_with(&mut gallery, AppConfig.default().graphics(settings))?
+    Result.Ok(())
+}

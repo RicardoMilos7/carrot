@@ -77,6 +77,9 @@ NativeLayer {
             let code = if keep_data { "i" } else { "I" }
             return wire(format("{ESC}_Ga=d,d={code},i={},q=2{ESC}\\", self.id).as_str(), self.profile.tmux)
         }
+        if self.area.is_empty() {
+            return String.new()
+        }
         // ECH clears Sixel-covered cells without moving the cursor or writing in adjacent rows.
         let mut out = String.new()
         for y in self.area.y..self.area.bottom() {

@@ -1,10 +1,11 @@
 //! Images with cropping, aspect-ratio fitting, terminal graphics protocol selection, and Unicode fallbacks.
 
 use std.encoding.base64_encode
-priv use std.atomic.AtomicU32
+priv use std.atomic.{AtomicU32, AtomicU64}
 
 priv use image_layer.{GraphicsMode, GraphicsProfile, NativeLayer, wire}
 
+priv static NEXT_SOURCE: AtomicU64 = AtomicU64.new(1)
 priv static NEXT_IMAGE: AtomicU32 = AtomicU32.new(1)
 
 priv use buffer.{Buffer, DiffOption}
@@ -15,6 +16,7 @@ priv use widget.{StatefulWidget, StatefulWidgetRef}
 
 /// Pixels in memory. Decode a file with the `images` package, or draw them yourself.
 struct Picture : Clone {
+    priv source_id: u64,
     priv width: usize,
     priv height: usize,
     // Red, green, blue and alpha for each pixel, row by row.
@@ -28,15 +30,21 @@ Picture {
         if pixels.len() != bytes || bytes == 0 {
             return Option.None
         }
-        Option.Some(Picture { width, height, pixels })
+        Option.Some(Picture { source_id: NEXT_SOURCE.fetch_add(1), width, height, pixels })
     }
 
     /// Compute each pixel. An empty picture becomes one transparent pixel.
     fn from_fn<F: Fn(usize, usize): (u8, u8, u8)>(width: usize, height: usize, color: F): Picture {
         if width == 0 || height == 0 {
-            return Picture { width: 1, height: 1, pixels: List<u8>.from([0, 0, 0, 0]) }
+            return Picture {
+                source_id: NEXT_SOURCE.fetch_add(1),
+                width: 1,
+                height: 1,
+                pixels: List<u8>.from([0, 0, 0, 0]),
+            }
         }
-        let mut pixels = List<u8>.with_capacity(width * height * 4)
+        let count = width.checked_mul(height).and_then(|n| n.checked_mul(4)) orelse return Picture.from_fn(0, 0, color)
+        let mut pixels = List<u8>.with_capacity(count)
         for y in 0..height {
             for x in 0..width {
                 let (red, green, blue) = color(x, y)
@@ -46,7 +54,7 @@ Picture {
                 pixels.push(255)
             }
         }
-        Picture { width, height, pixels }
+        Picture { source_id: NEXT_SOURCE.fetch_add(1), width, height, pixels }
     }
 
     /// The size in pixels.
@@ -73,7 +81,9 @@ Picture {
                 out.push(bytes[row + i])
             }
         }
-        Option.Some(Picture { width: bounds.width, height: bounds.height, pixels: out })
+        Option.Some(
+            Picture { source_id: NEXT_SOURCE.fetch_add(1), width: bounds.width, height: bounds.height, pixels: out },
+        )
     }
 
     // The average color of a region, or `None` where it is mostly transparent.
@@ -210,8 +220,8 @@ priv struct RasterKey : Copy, Clone, Eq, Debug {
 
 /// The scaled pixels and active protocol placement of the last draw.
 ///
-/// Keep one per picture on the screen, `clear` it when the picture changes, and `hide` it when an overlay covers the
-/// picture or the widget disappears so stale graphics are removed cleanly.
+/// Keep one per visible picture. Managed terminals automatically handle content changes, overlays and omission.
+/// For a standalone buffer with manually emitted native escapes, drain `take_cleanup` and `hide` yourself.
 struct PictureState {
     priv size: (usize, usize),
     priv fit: Option<PictureFit>,
@@ -224,6 +234,7 @@ struct PictureState {
     priv cleanup: String,
     // One entry per sample point, row by row.
     priv scaled: List<Option<(u8, u8, u8)>>,
+    priv source_id: u64,
 }
 
 PictureState {
@@ -239,6 +250,7 @@ PictureState {
             protocol: ImageProtocol.HalfBlock,
             image_id: id,
             native_key: Option.None,
+            source_id: 0,
             native_data: Option.None,
             active_placement: Option.None,
             cleanup: String.new(),
@@ -656,6 +668,10 @@ PictureView {
 
 PictureView : StatefulWidgetRef<PictureState> {
     fn render_stateful_ref(&self, area: Rect, buf: &mut Buffer, state: &mut PictureState) {
+        if state.source_id != self.picture.source_id {
+            state.clear()
+            state.source_id = self.picture.source_id
+        }
         let visible = area.intersection(buf.area)
         if area.is_empty() || visible.is_empty() {
             if let Option.Some(prev) = state.active_placement.take() {
@@ -680,7 +696,12 @@ PictureView : StatefulWidgetRef<PictureState> {
             }
         }
         if managed
-            && (resolved == ImageProtocol.Kitty || resolved == ImageProtocol.Sixel || resolved == ImageProtocol.Auto) {
+            && (
+                resolved == ImageProtocol.Kitty
+                    || resolved == ImageProtocol.Sixel
+                    || resolved == ImageProtocol.ITerm2
+                    || resolved == ImageProtocol.Auto
+            ) {
             resolved = ImageCapabilities.fallback(self.level).select(ImageProtocol.Auto)
         }
         let is_native =
@@ -1013,4 +1034,36 @@ test "managed native raster keeps clipping, containment alpha, source changes an
     let empty = term.draw(|_: &mut Frame| {})
     assert(empty.contains("{ESC}[2;3H{ESC}[2X"))?
     assert(!empty.contains("[2J"))?
+}
+
+test "managed native coverage removes only the covered picture, sends new bytes for a different source, and cleans resize" {
+    let red = Picture.from_fn(1, 1, |_: usize, _: usize|: (u8, u8, u8) { (255, 0, 0) })
+    let blue = Picture.from_fn(1, 1, |_: usize, _: usize|: (u8, u8, u8) { (0, 0, 255) })
+    let mut s = PictureState.new(98)
+    let mut other = PictureState.new(99)
+    let mut term = Terminal.new(10, 4)
+    term.set_graphics(GraphicsProfile.native(GraphicsMode.Kitty, 1, 1))
+    let rect = Rect.new(1, 1, 2, 2)
+    let _ = paint_native(&mut term, &red, &mut s, rect)
+    let replacement = paint_native(&mut term, &blue, &mut s, rect)
+    assert(replacement.contains("_Ga=d,d=I,i=98,"))?
+    assert(replacement.contains("_Ga=t,"))?
+    let f = term.get_frame()
+    PictureView.new(&blue).fit(PictureFit.Stretch).render_stateful_ref(rect, &mut f.buffer, &mut s)
+    PictureView.new(&red).render_stateful_ref(Rect.new(7, 1, 1, 1), &mut f.buffer, &mut other)
+    // A later painter overlaps just the first image, which must be deleted so the cell is not obscured.
+    f.buffer.set_string(2, 1, "x", Style.new())
+    let covered = term.flush()
+    assert(covered.contains("_Ga=d,d=I,i=98,"))?
+    assert(covered.contains("_Ga=p,i=99,"))?
+    assert(!covered.contains("_Ga=p,i=98,"))?
+    term.swap_buffers()
+    term.resize(3, 3)
+    let after_resize = term.draw(|_: &mut Frame| {})
+    assert(after_resize.contains("_Ga=d,d=I,i=99,"))?
+    assert(!after_resize.contains("_Ga=d,d=a"))?
+    let _ = paint_native(&mut term, &red, &mut s, rect)
+    let shutdown = term.remove_images()
+    assert(shutdown.contains("_Ga=d,d=I,i=98,"))?
+    assert(!shutdown.contains("[2J"))?
 }
