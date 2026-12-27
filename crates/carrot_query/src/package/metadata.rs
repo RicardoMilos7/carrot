@@ -2,7 +2,7 @@
 //! library and object fingerprints, just like a generated features module (PKG32).
 use super::{ModuleFile, PackageFiles, imports, lockfile};
 use std::borrow::Cow;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub(super) const MODULE: &str = "package_info";
 
@@ -35,7 +35,7 @@ impl PackageFiles {
     fn is_version_module(&self, m: &ModuleFile) -> bool {
         m.path == [MODULE]
             && m.text.is_some()
-            && m.file == PathBuf::from(format!("<metadata of {}>/package_info.ct", self.name))
+            && m.file == Path::new(&format!("<metadata of {}>/package_info.ct", self.name))
     }
 
     /// Build output can be the first source to import `package_info` or can supply its own module
