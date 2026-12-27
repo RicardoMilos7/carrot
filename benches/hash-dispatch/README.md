@@ -67,6 +67,25 @@ process medians. Reproduction details:
   85/0/0/85 SHA, PCLMUL and CRC32 opcode sites in the four executables (not dynamic invocation counts).
   Whole ELF sizes in that same order: 130,040 / 126,544 / 124,480 / 128,296 bytes. No ARM hardware timing is claimed.
 
+## Portable batch CPU time
+
+To distinguish executed work from a wall-clock stall, [throughput.ct](throughput.ct) changes one input byte before
+every hash. On the same shared Linux guest, **seven matched old-scalar/new-portable process pairs** per algorithm
+were pinned to the same CPU. The order flipped every pair. The table shows median **total user-mode CPU time per
+process** (`getrusage(RUSAGE_CHILDREN).ru_utime`, including startup and constructing the buffer). All 42 runs
+produced matching per-algorithm checksums. CPU time still varies with shared cache, frequency and virtualization.
+
+| Algorithm | 1 MiB calls/batch | Old scalar (ms CPU) | New portable (ms CPU) | Faster new runs |
+| --- | ---: | ---: | ---: | ---: |
+| SHA-256 | 64 | 968.3 | 852.0 | 6/7 |
+| CRC-32 | 512 | 747.5 | 568.8 | 4/7 |
+| CRC-32C | 512 | 1,053.3 | 792.1 | 4/7 |
+
+See the [raw CPU times, run order indices, and folded results](results/linux-epyc9v74-cpu.csv). Build the batch
+with each release compiler/package configuration as above, then e.g. `taskset -c 8 /usr/bin/time -f "%U user seconds"
+./batch crc32`. Compare CPU medians and the paired counts, not one wall-clock or CPU sample. These shared-host
+CRC timings are not a portable performance guarantee.
+
 ## Historical Windows measurement
 
 The Windows table below was collected **before** the process-wide dispatch policy changed. It compares then-portable
