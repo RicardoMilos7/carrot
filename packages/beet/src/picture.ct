@@ -1,6 +1,11 @@
 //! Images with cropping, aspect-ratio fitting, terminal graphics protocol selection, and Unicode fallbacks.
 
 use std.encoding.base64_encode
+priv use std.atomic.AtomicU32
+
+priv use image_layer.{GraphicsMode, GraphicsProfile, NativeLayer, wire}
+
+priv static NEXT_IMAGE: AtomicU32 = AtomicU32.new(1)
 
 priv use buffer.{Buffer, DiffOption}
 priv use layout.Rect
@@ -193,6 +198,16 @@ struct ImagePlacement : Clone, Eq, Debug {
     sequence: String,
 }
 
+// The relative clip is part of the key; a simple move does not change it.
+priv struct RasterKey : Copy, Clone, Eq, Debug {
+    profile: GraphicsProfile,
+    fit: PictureFit,
+    crop: Option<Rect>,
+    width: usize,
+    height: usize,
+    clip: Rect,
+}
+
 /// The scaled pixels and active protocol placement of the last draw.
 ///
 /// Keep one per picture on the screen, `clear` it when the picture changes, and `hide` it when an overlay covers the
@@ -204,19 +219,27 @@ struct PictureState {
     priv protocol: ImageProtocol,
     priv image_id: u32,
     priv active_placement: Option<ImagePlacement>,
+    priv native_key: Option<RasterKey>,
+    priv native_data: Option<Shared<String>>,
     priv cleanup: String,
     // One entry per sample point, row by row.
     priv scaled: List<Option<(u8, u8, u8)>>,
 }
 
 PictureState {
-    fn new(image_id: u32 = 1): PictureState {
+    fn new(image_id: u32 = 0): PictureState {
+        let mut id = image_id
+        while id == 0 {
+            id = NEXT_IMAGE.fetch_add(1)
+        }
         PictureState {
             size: (0, 0),
             fit: Option.None,
             crop: Option.None,
             protocol: ImageProtocol.HalfBlock,
-            image_id: image_id.max(1),
+            image_id: id,
+            native_key: Option.None,
+            native_data: Option.None,
             active_placement: Option.None,
             cleanup: String.new(),
             scaled: List<Option<(u8, u8, u8)>>.new(),
@@ -225,6 +248,8 @@ PictureState {
 
     /// Invalidate cached scaled pixels and protocol placement (call when the image data changes).
     fn clear(&mut self) {
+        self.native_key = Option.None
+        self.native_data = Option.None
         self.fit = Option.None
         if let Option.Some(prev) = self.active_placement.take() {
             self.cleanup.push_str(clear_protocol_sequence(prev.id, prev.protocol).as_str())
@@ -327,7 +352,7 @@ PictureView {
             fit: PictureFit.Contain,
             level: ColorLevel.TrueColor,
             crop_region: Option.None,
-            protocol: ImageProtocol.HalfBlock,
+            protocol: ImageProtocol.Auto,
             caps: Option.None,
         }
     }
@@ -434,10 +459,15 @@ priv fn encode_iterm2(picture: &Picture, area: Rect): String {
 
 /// Encode pixels into a compact 6-row-band DEC Sixel DCS sequence.
 priv fn encode_sixel(picture: &Picture, area: Rect): String {
+    format("{ESC}[{};{}H{}", area.y + 1, area.x + 1, sixel_body(picture, false))
+}
+
+priv fn sixel_body(picture: &Picture, transparent: bool): String {
     let (w, h) = picture.size()
     let rgba = picture.as_rgba()
     let mut out = String.with_capacity(w * h + 64)
-    out.push_str(format("{ESC}[{};{}H{ESC}Pq\"1;1;{w};{h}", area.y + 1, area.x + 1).as_str())
+    let mode = if transparent { "0;1" } else { "" }
+    out.push_str(format("{ESC}P{mode}q\"1;1;{w};{h}").as_str())
     // Define an 8-color RGB cube palette (registers 0..7) for deterministic compact output.
     for idx in 0..8 {
         let r = if (idx & 4) != 0 { 100 } else { 0 }
@@ -490,6 +520,140 @@ priv fn encode_sixel(picture: &Picture, area: Rect): String {
     out
 }
 
+// Construct only the visible pixel rectangle. Use the original area for fitting and the relative clip for sampling;
+// a clipped image must not stretch its entire source into whatever is left onscreen.
+priv fn raster_native(picture: &Picture, key: RasterKey): Option<Picture> {
+    let source = Rect.new(0, 0, picture.width, picture.height)
+    let mut region = source.intersection(key.crop orelse source)
+    if region.is_empty() {
+        return Option.None
+    }
+    let fw = key.width.checked_mul(key.profile.cell_width)?
+    let fh = key.height.checked_mul(key.profile.cell_height)?
+    if fw == 0 || fh == 0 || fw > 65536 || fh > 65536 {
+        return Option.None
+    }
+    let w = key.clip.width.checked_mul(key.profile.cell_width)?
+    let h = key.clip.height.checked_mul(key.profile.cell_height)?
+    let pixels = w.checked_mul(h)?
+    if pixels == 0 || pixels > 4194304 {
+        return Option.None
+    }
+    let dw = fw as u64
+    let dh = fh as u64
+    let sw = region.width as u64
+    let sh = region.height as u64
+    let narrow = sw.checked_mul(dh)? < sh.checked_mul(dw)?
+    let mut tw = fw
+    let mut th = fh
+    match key.fit {
+        PictureFit.Stretch => {}
+        PictureFit.Contain => if narrow {
+            tw = ((sw * dh / sh) as usize).max(1)
+        } else {
+            th = ((sh * dw / sw) as usize).max(1)
+        }
+        PictureFit.Cover => if narrow {
+            let count = ((sw * dh / dw) as usize).max(1)
+            region.y += (region.height - count) / 2
+            region.height = count
+        } else {
+            let count = ((sh * dw / dh) as usize).max(1)
+            region.x += (region.width - count) / 2
+            region.width = count
+        }
+    }
+    let margin_x = (fw - tw) / 2
+    let margin_y = (fh - th) / 2
+    let left = key.clip.x * key.profile.cell_width
+    let top = key.clip.y * key.profile.cell_height
+    let mut bytes = List<u8>.with_capacity(pixels * 4)
+    for y in top..(top + h) {
+        for x in left..(left + w) {
+            if x < margin_x || x >= margin_x + tw || y < margin_y || y >= margin_y + th {
+                for _ in 0..4 {
+                    bytes.push(0)
+                }
+            } else {
+                let xx = region.x + (((x - margin_x) as u64 * region.width as u64) / (tw as u64)) as usize
+                let yy = region.y + (((y - margin_y) as u64 * region.height as u64) / (th as u64)) as usize
+                let off = (yy * picture.width + xx) * 4
+                for c in 0..(4 as usize) {
+                    bytes.push(picture.pixels[off + c])
+                }
+            }
+        }
+    }
+    Picture.from_rgba(w, h, bytes)
+}
+
+// Transmit but do not place. Kitty limits each base64 slab to 4096 characters.
+priv fn kitty_upload(picture: &Picture, id: u32, tmux: bool): String {
+    let raw = picture.as_rgba()
+    let mut out = String.with_capacity(raw.len() + raw.len() / 2)
+    let mut at: usize = 0
+    while at < raw.len() {
+        let end = (at + 3072).min(raw.len())
+        let more = if end < raw.len() { 1 } else { 0 }
+        let data = base64_encode(raw[at..end])
+        let first = if at == 0 {
+            format("a=t,t=d,f=32,s={},v={},i={id},q=2,", picture.width, picture.height)
+        } else {
+            String.new()
+        }
+        out.push_str(wire(format("{ESC}_G{first}m={more};{data}{ESC}\\").as_str(), tmux))
+        at = end
+    }
+    out
+}
+
+PictureView {
+    priv fn render_native(
+        &self,
+        area: Rect,
+        visible: Rect,
+        buf: &mut Buffer,
+        state: &mut PictureState,
+        profile: GraphicsProfile,
+    ): bool {
+        if profile.mode != GraphicsMode.Kitty && profile.mode != GraphicsMode.Sixel {
+            return false
+        }
+        let requested = match self.caps {
+            Option.Some(caps) => caps.select(self.protocol),
+            Option.None => self.protocol,
+        }
+        if requested != ImageProtocol.Auto
+            && !(requested == ImageProtocol.Kitty && profile.mode == GraphicsMode.Kitty)
+            && !(requested == ImageProtocol.Sixel && profile.mode == GraphicsMode.Sixel) {
+            return false
+        }
+        let key = RasterKey {
+            profile,
+            fit: self.fit,
+            crop: self.crop_region,
+            width: area.width,
+            height: area.height,
+            clip: Rect.new(visible.x - area.x, visible.y - area.y, visible.width, visible.height),
+        }
+        if state.native_key != Option.Some(key) || state.native_data.is_none() {
+            let raster = raster_native(self.picture, key) orelse return false
+            let data = if profile.mode == GraphicsMode.Kitty {
+                kitty_upload(&raster, state.image_id, profile.tmux)
+            } else {
+                wire(sixel_body(&raster, true).as_str(), profile.tmux)
+            }
+            state.native_data = Option.Some(Shared.new(data))
+            state.native_key = Option.Some(key)
+        }
+        if let Option.Some(data) = state.native_data {
+            buf.own_image(NativeLayer { id: state.image_id, area: visible, profile, data: data.clone() })
+            return true
+        }
+        false
+    }
+}
+
 PictureView : StatefulWidgetRef<PictureState> {
     fn render_stateful_ref(&self, area: Rect, buf: &mut Buffer, state: &mut PictureState) {
         let visible = area.intersection(buf.area)
@@ -499,13 +663,25 @@ PictureView : StatefulWidgetRef<PictureState> {
             }
             return
         }
-        let resolved = match self.caps {
+        let mut managed = false
+        let active_profile: Option<GraphicsProfile> = buf.graphics
+        if let Option.Some(profile) = active_profile {
+            managed = true
+            if self.render_native(area, visible, &mut *buf, &mut *state, profile) {
+                return
+            }
+        }
+        let mut resolved = match self.caps {
             Option.Some(caps) => caps.select(self.protocol),
             Option.None => if self.protocol == ImageProtocol.Auto {
                 ImageCapabilities.fallback(self.level).select(ImageProtocol.Auto)
             } else {
                 self.protocol
             }
+        }
+        if managed
+            && (resolved == ImageProtocol.Kitty || resolved == ImageProtocol.Sixel || resolved == ImageProtocol.Auto) {
+            resolved = ImageCapabilities.fallback(self.level).select(ImageProtocol.Auto)
         }
         let is_native =
             resolved == ImageProtocol.Kitty || resolved == ImageProtocol.Sixel || resolved == ImageProtocol.ITerm2
@@ -768,4 +944,73 @@ test "terminal graphics protocols select by capability, coordinate DiffOption.Sk
             &mut istate,
         )
     assert(istate.placement().unwrap().sequence.contains("]1337;File=inline=1"))?
+}
+
+priv use frame.Frame
+priv use frame.Terminal
+
+priv fn paint_native(term: &mut Terminal, picture: &Picture, state: &mut PictureState, rect: Rect): String {
+    let frame = term.get_frame()
+    PictureView.new(picture).fit(PictureFit.Stretch).render_stateful_ref(rect, &mut frame.buffer, &mut *state)
+    let out = term.flush()
+    term.swap_buffers()
+    out
+}
+
+test "managed Kitty transmits once and reuses an image when only its origin moves" {
+    let picture = Picture.from_fn(1, 1, |_: usize, _: usize|: (u8, u8, u8) { (255, 0, 0) })
+    let mut s = PictureState.new(77)
+    let mut term = Terminal.new(10, 4)
+    term.set_graphics(GraphicsProfile.native(GraphicsMode.Kitty, 1, 1))
+    let origin = Rect.new(1, 1, 1, 1)
+    let first = paint_native(&mut term, &picture, &mut s, origin)
+    assert(first.contains("{ESC}_Ga=t,t=d,f=32,s=1,v=1,i=77,q=2,m=0;/wAA/w=={ESC}\\"))?
+    assert(first.contains("{ESC}_Ga=p,i=77,p=1,c=1,r=1,C=1,q=2{ESC}\\"))?
+    assert_eq(paint_native(&mut term, &picture, &mut s, origin).len(), 0)?
+    let moved = paint_native(&mut term, &picture, &mut s, Rect.new(6, 1, 1, 1))
+    assert(moved.contains("{ESC}_Ga=d,d=i,i=77,q=2{ESC}\\"))?
+    assert(moved.contains("{ESC}[2;7H{ESC}_Ga=p,i=77,p=1,c=1,r=1,C=1,q=2{ESC}\\"))?
+    assert(!moved.contains("_Ga=t,"))?
+    let empty = term.draw(|_: &mut Frame| {})
+    assert(empty.contains("{ESC}_Ga=d,d=I,i=77,q=2{ESC}\\"))?
+    assert(!empty.contains("_Ga=p,"))?
+    assert(term.remove_images().is_empty())?
+}
+
+test "managed native raster keeps clipping, containment alpha, source changes and sixel transparency" {
+    let picture = Picture.from_fn(2, 1, |x: usize, _: usize|: (u8, u8, u8) {
+        if x == 0 {
+            (255, 0, 0)
+        } else {
+            (0, 0, 255)
+        }
+    })
+    let base = RasterKey {
+        profile: GraphicsProfile.native(GraphicsMode.Kitty, 1, 1),
+        fit: PictureFit.Stretch,
+        crop: Option.None,
+        width: 4,
+        height: 1,
+        clip: Rect.new(2, 0, 2, 1),
+    }
+    let clipped = raster_native(&picture, base).unwrap()
+    assert_eq(clipped.as_rgba()[2], 255)?
+    assert_eq(clipped.as_rgba()[0], 0)?
+    let contain = raster_native(
+        &picture,
+        RasterKey { fit: PictureFit.Contain, width: 2, height: 3, clip: Rect.new(0, 0, 2, 3), ..base },
+    ).unwrap()
+    assert_eq(contain.as_rgba()[3], 0)?
+    assert_eq(contain.as_rgba()[11], 255)?
+    assert_eq(contain.as_rgba()[19], 0)?
+    let mut term = Terminal.new(8, 3)
+    term.set_graphics(GraphicsProfile.native(GraphicsMode.Sixel, 1, 1))
+    let mut s = PictureState.new()
+    let placed = paint_native(&mut term, &picture, &mut s, Rect.new(2, 1, 2, 1))
+    assert(placed.contains("{ESC}[2;3H{ESC}P0;1q"))?
+    assert(placed.contains("#1?@$#4@?"))?
+    assert(!placed.contains("[2J"))?
+    let empty = term.draw(|_: &mut Frame| {})
+    assert(empty.contains("{ESC}[2;3H{ESC}[2X"))?
+    assert(!empty.contains("[2J"))?
 }

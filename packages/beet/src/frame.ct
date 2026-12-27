@@ -1,4 +1,5 @@
 priv use buffer.Buffer
+priv use image_layer.{GraphicsProfile, NativeLayer, erase_layers, place_layers}
 priv use layout.{Position, Rect, Size}
 priv use terminal.{Session, TerminalError}
 priv use widget.{StatefulWidget, StatefulWidgetRef, Widget, WidgetRef}
@@ -73,6 +74,8 @@ struct Terminal {
     priv invalid: bool,
     priv cursor: Option<Position>,
     priv synchronized: bool,
+    priv profile: GraphicsProfile,
+    priv retired: List<NativeLayer>,
 }
 
 Terminal {
@@ -88,6 +91,8 @@ Terminal {
             invalid: true,
             cursor: Option.None,
             synchronized: false,
+            profile: GraphicsProfile.cells(),
+            retired: List<NativeLayer>.new(),
         }
     }
     /// Wrap non-empty frame flushes in DEC synchronized update markers (mode 2026) to avoid tearing on live terminals.
@@ -98,6 +103,17 @@ Terminal {
     fn set_synchronized_output(&mut self, enabled: bool) {
         self.synchronized = enabled
     }
+    /// Select native pictures using a negotiated or explicit graphics profile.
+    ///
+    /// ```carrot
+    /// use beet.{GraphicsMode, GraphicsProfile, Terminal}
+    /// let mut screen = Terminal.new(80, 24)
+    /// screen.set_graphics(GraphicsProfile.native(GraphicsMode.Kitty, 8, 16))
+    /// ```
+    fn set_graphics(&mut self, profile: GraphicsProfile) {
+        self.profile = profile
+    }
+
     fn area(&self): Rect {
         self.front.area
     }
@@ -110,6 +126,9 @@ Terminal {
     fn resize(&mut self, width: usize, height: usize) {
         let area = self.viewport.area(Rect.new(0, 0, width, height))
         if area != self.front.area {
+            while let Option.Some(layer) = self.front.native_layers.pop() {
+                self.retired.push(layer)
+            }
             self.front = Buffer.empty(area)
             self.back.buffer = Buffer.empty(area)
             self.back.cursor = Option.None
@@ -139,6 +158,7 @@ Terminal {
 
     priv fn begin(&mut self) {
         self.back.buffer.reset()
+        self.back.buffer.graphics = Option.Some(self.profile)
         self.back.cursor = Option.None
     }
 
@@ -152,6 +172,18 @@ Terminal {
     fn flush(&self): String {
         let mut output = if self.invalid { self.back.buffer.ansi() } else { self.front.diff(&self.back.buffer) }
         let esc = 27 as u32 as char
+        if !self.front.native_layers.is_empty()
+            || !self.back.buffer.native_layers.is_empty()
+            || !self.retired.is_empty() {
+            let empty = List<NativeLayer>.new()
+            let retired = erase_layers(&self.retired, &empty, true)
+            let erase = erase_layers(&self.front.native_layers, &self.back.buffer.native_layers, self.invalid)
+            let place = place_layers(&self.front.native_layers, &self.back.buffer.native_layers, self.invalid)
+            if !retired.is_empty() || !erase.is_empty() || !place.is_empty() {
+                // Save/restore cursor around native graphics; a DCS image must not change the app's cursor.
+                output = format("{esc}7{retired}{erase}{esc}8{output}{esc}7{place}{esc}8")
+            }
+        }
         match self.back.cursor {
             Option.Some(point) => {
                 if output.len() != 0 || self.cursor != self.back.cursor || self.invalid {
@@ -179,9 +211,11 @@ Terminal {
 
     /// Commit the pending frame as the next diff base.
     fn swap_buffers(&mut self) {
+        self.retired.clear()
         self.cursor = self.back.cursor
         self.invalid = false
         std.mem.swap(&mut self.front, &mut self.back.buffer)
+        self.back.buffer.native_layers.clear()
         self.back.number = self.back.number.wrapping_add(1)
     }
 
@@ -211,6 +245,30 @@ Terminal {
             self.swap_buffers()
         }
         result
+    }
+
+    /// Remove all native images owned by this terminal (including a partially written pending frame).
+    /// Write the returned bytes when shutting down a custom backend. The live app loop does this automatically.
+    ///
+    /// ```carrot
+    /// use beet.Terminal
+    /// let mut terminal = Terminal.new(80, 24)
+    /// assert(terminal.remove_images().is_empty())
+    /// ```
+    fn remove_images(&mut self): String {
+        let empty = List<NativeLayer>.new()
+        let mut result = erase_layers(&self.retired, &empty, true)
+        result.push_str(erase_layers(&self.front.native_layers, &empty, true))
+        result.push_str(erase_layers(&self.back.buffer.native_layers, &empty, true))
+        self.retired.clear()
+        self.front.native_layers.clear()
+        self.back.buffer.native_layers.clear()
+        self.invalidate()
+        if result.is_empty() {
+            return result
+        }
+        let esc = 27 as u32 as char
+        format("{esc}7{result}{esc}8")
     }
 
     /// Scroll the rows above an inline viewport and insert a rendered log entry.

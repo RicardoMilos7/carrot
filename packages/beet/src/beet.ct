@@ -32,6 +32,7 @@ use extras.{Badge, CommandEntry, CommandPalette, CommandPaletteState, KeyValueLi
 use files.{FileBrowser, FileEntry, FileEvent, FileSort, FileView, format_size, list_directory}
 use form.{Form, FormView}
 use frame.{Backend, Frame, Terminal, Viewport}
+use image_layer.{GraphicsMode, GraphicsProfile}
 use interaction.{Binding, Focus, HitMap, KeyMap, Outcome, Shortcut, key_script}
 use layout.{
     Alignment,
