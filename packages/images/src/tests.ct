@@ -6,6 +6,7 @@ use ico.{decode_ico_entries}
 use image.{Image, Limits}
 use images.{Format, decode, decode_with_limits, detect_format, encode, format_from_path, open, save}
 use jpeg.{decode_jpeg, encode_jpeg}
+use png.{PngFilter, PngOptions, encode_png, encode_png_with}
 
 priv fn make_test_rgba(w: u32, h: u32): Image {
     let mut img = Image.new(w, h, ColorType.Rgba8).unwrap()
@@ -292,4 +293,32 @@ test "file save and open roundtrip" {
     save(&img, "roundtrip.qoi").unwrap()
     let loaded_qoi = open("roundtrip.qoi").unwrap()
     assert_eq(loaded_qoi, img)?
+}
+
+test "PNG encoding presets round trip all channel layouts and filter boundaries" {
+    let source = make_test_rgba(9, 7)
+    for img in [source.to_gray8(), source.to_gray_alpha8(), source.to_rgb8(), source] {
+        assert_eq(encode_png(&img).unwrap(), encode_png_with(&img, PngOptions.default()).unwrap())?
+        for level in [0 as u32, 1, 3, 6, 9] {
+            for filter in [PngFilter.NoFilter, PngFilter.Sub] {
+                let bytes = encode_png_with(&img, PngOptions { level, filter }).unwrap()
+                assert_eq(decode(bytes.as_slice()).unwrap(), img)?
+            }
+        }
+        let fast = encode_png_with(&img, PngOptions.fast()).unwrap()
+        assert_eq(decode(fast.as_slice()).unwrap(), img)?
+    }
+}
+
+test "PNG encoder validates inputs instead of panicking on malformed storage" {
+    let mut img = Image.filled(1, 1, Rgba.white()).unwrap()
+    assert(encode_png_with(&img, PngOptions { level: 10, filter: PngFilter.Sub }).is_err())?
+    img.width = u32.MAX
+    img.height = u32.MAX
+    assert(encode_png(&img).is_err())?
+    img.width = 0
+    assert(encode_png(&img).is_err())?
+    img.width = 3
+    img.height = 1
+    assert(encode_png(&img).is_err())?
 }
