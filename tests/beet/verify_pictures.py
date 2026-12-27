@@ -24,6 +24,13 @@ DELETE = ESC + b'_Ga=d,d=I,i=73,q=2' + ESC + b'\\'
 UNPLACE = ESC + b'_Ga=d,d=i,i=73,q=2' + ESC + b'\\'
 PLACE = ESC + b'_Ga=p,i=73,'
 GUARD = b'Pictures: m move | c cover | q quit'
+# The renderer can change foreground/background inside a single word, e.g.
+# `cov` followed by SGR and `er`. Ignore only SGR when looking for visible text;
+# retain cursor moves, erase operations and image protocol bytes for other checks.
+SGR = re.compile(rb'\x1b\[[0-9;:]*m')
+
+def contains_text(raw, text):
+    return text in SGR.sub(b'', raw)
 
 
 def require(condition, why):
@@ -121,7 +128,7 @@ def exercise(binary, mode, live=False, display_pixels=False):
                     os.write(master, ESC + b'[?62;4;6c' + SIZE)
                 elif mode == 'rejected':
                     os.write(master, ESC + b'_Gi=4312681;EINVAL' + ESC + b'\\' + ESC + b'[?62;14c' + SIZE)
-        wait_until(lambda: GUARD in log, 'first frame (not waiting for the probe)')
+        wait_until(lambda: contains_text(log, GUARD), 'first frame (not waiting for the probe)')
         if mode in ('kitty', 'sixel'):
             marker = KITTY if mode == 'kitty' else SIXEL
             wait_until(lambda: marker in log, 'first native image')
@@ -153,7 +160,7 @@ def exercise(binary, mode, live=False, display_pixels=False):
             assert_display(previous=position)
             start = len(log)
             os.write(master, b'c')
-            wait_until(lambda: b'cover' in log[start:], 'covering text')
+            wait_until(lambda: contains_text(log[start:], b'cover'), 'covering text')
             require((DELETE if mode == 'kitty' else ESC + b'[3;11H' + ESC + b'[6X') in log[start:],
                     'old bitmap still covers the new text')
             assert_display(disappeared=True)
@@ -171,7 +178,7 @@ def exercise(binary, mode, live=False, display_pixels=False):
             # Input after a timeout still reaches the app.
             start = len(log)
             os.write(master, b'c')
-            wait_until(lambda: b'cover' in log[start:], 'fallback input')
+            wait_until(lambda: contains_text(log[start:], b'cover'), 'fallback input')
             require(KITTY not in log and SIXEL not in log, 'fallback unexpectedly emitted graphics')
         start = len(log)
         os.write(master, b'q')
