@@ -208,8 +208,10 @@ system can rebuild when one changes.
 ## Incremental checks
 
 Carrot can reuse a successful, nontrivial initializer or condition when you edit an unrelated function.
-The memo checks the actual typed expression, called function bodies, and the contents of any already-evaluated constants
-it read. Changing embedded bytes, the compilation target, overflow or assertion settings, or `--const-steps`
+The memo checks the typed expression, functions and closures it used, and the contents of constants that
+already had values. If an initializer first evaluated a constant declared later, a hit restores both results
+together. Changing that later initializer or even making it run earlier forces a fresh evaluation. A closure
+can compute a cached result; the compiler validates its body and capture layout without saving a live closure. Changing embedded bytes, the compilation target, overflow or assertion settings, or `--const-steps`
 cannot reuse an incompatible result. Scalars, text, records, arrays, lists, maps and variants can be reused
 when their complete values fit within the cache limit. A result containing a reference to a place, a closure,
 an iterator or a heap allocation is interpreted again, as are short computations and failures.

@@ -194,3 +194,107 @@ fn a_costly_compile_time_condition_replays_but_a_changed_build_fact_selects_a_ne
     assert_ne!(no, yes, "the CE4 branch must change");
     assert_eq!(no, body(&mut db(&changed, None, None)));
 }
+
+/// Only TOTAL is evaluated as a root; its transitive reads of later declarations initialize
+/// LEAF then MIDDLE. The second read of MIDDLE must not make it an external cache input.
+const LAZY: &str = r#"
+fn leaf(n: i32): i32 {
+    let mut sum = 0
+    for _i in 0..n { sum = sum + 2 }
+    sum
+}
+fn middle(): i32 { LEAF + 3 }
+fn total(): i32 { MIDDLE + MIDDLE }
+const TOTAL: i32 = total()
+const MIDDLE: i32 = middle()
+const LEAF: i32 = leaf(100)
+fn spare(): i32 { 99 }
+fn main() { }
+"#;
+
+#[test]
+fn forward_constant_graph_is_replayed_atomically_in_memory_and_on_disk() {
+    fn values(db: &mut Db) -> ([i128; 3], Vec<usize>) {
+        let a = db.analyze().unwrap();
+        assert!(!a.diagnostics.has_errors(), "{}", a.diagnostics.render(db.sources()));
+        let p = a.program.unwrap();
+        let wanted = ["TOTAL", "MIDDLE", "LEAF"].map(|name| {
+            let c = p.consts.iter().find(|c| c.name.ends_with(name)).unwrap();
+            let ExprKind::Int(n) = c.value.kind else { panic!("failed to materialize {name}") };
+            n
+        });
+        (wanted, p.evaluated.iter().map(|f| f.0).collect())
+    }
+
+    let dir = std::env::temp_dir().join(format!("carrot-ctfe-lazy-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cache = Some(dir.join("app.ctincr"));
+    let mut live = db(LAZY, cache.clone(), None);
+    let initial = values(&mut live);
+    assert_eq!(initial.0, [406, 203, 200]);
+    assert!(initial.1.len() >= 3);
+    assert!(live.stats().const_stored > 0, "{:?}", live.stats());
+    for src in [LAZY.to_owned(), LAZY.replace("99", "1001")] {
+        live.set_file("main.ct", &src);
+        for mut warm in [None, Some(db(&src, cache.clone(), None))] {
+            let d = warm.as_mut().unwrap_or(&mut live);
+            assert_eq!(values(d), initial);
+            assert!(d.stats().const_hits > 0, "{:?}", d.stats());
+        }
+    }
+
+    for (from, to, expected) in [
+        ("+ 2", "+ 1", [206, 103, 100]),
+        ("leaf(100)", "leaf(20)", [86, 43, 40]),
+        ("LEAF + 3", "LEAF + 8", [416, 208, 200]),
+    ] {
+        let src = LAZY.replace(from, to);
+        live.set_file("main.ct", &src);
+        let got = values(&mut live);
+        assert_eq!(got.0, expected);
+        assert_eq!(got, values(&mut db(&src, None, None)));
+    }
+    for (src, steps, diagnostic) in [
+        (LAZY.replace("LEAF + 3", "LEAF / 0"), None, "E0222"),
+        (LAZY.replace("LEAF + 3", "TOTAL + 3"), None, "E0009"),
+        (LAZY.to_owned(), Some(20), "E0225"),
+    ] {
+        let mut warm = db(&src, cache.clone(), steps);
+        let got = warm.analyze().unwrap().diagnostics.render(warm.sources());
+        let mut fresh = db(&src, None, steps);
+        assert_eq!(got, fresh.analyze().unwrap().diagnostics.render(fresh.sources()));
+        assert!(got.contains(diagnostic), "{got}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn changing_only_a_closed_over_computation_invalidates_its_root_and_preserves_diagnostics() {
+    let src = r#"
+fn work(): i32 {
+    let base = 5
+    let mut sum = 0
+    let mut add = || { sum = sum + base }
+    for _i in 0..100 { add() }
+    sum
+}
+const TOTAL: i32 = work()
+fn main() {}
+"#;
+    let mut live = db(src, None, None);
+    assert_eq!(checked(&mut live).0, 500);
+    assert!(live.stats().const_stored > 0, "{:?}", live.stats());
+    assert_eq!(checked(&mut live).0, 500);
+    assert!(live.stats().const_hits > 0, "{:?}", live.stats());
+    let change = src.replace("+ base", "- base");
+    live.set_file("main.ct", &change);
+    let got = checked(&mut live);
+    assert_eq!(got.0, -500);
+    assert_eq!(got, checked(&mut db(&change, None, None)));
+    let panic = src.replace("+ base", "+ base / 0");
+    live.set_file("main.ct", &panic);
+    let got = live.analyze().unwrap().diagnostics.render(live.sources());
+    assert!(got.contains("E0222"), "{got}");
+    let mut fresh = db(&panic, None, None);
+    assert_eq!(got, fresh.analyze().unwrap().diagnostics.render(fresh.sources()));
+}
