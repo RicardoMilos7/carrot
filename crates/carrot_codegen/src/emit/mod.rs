@@ -375,7 +375,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             sources,
             debug_assertions: flags.debug_assertions,
             optimized: flags.optimized,
-            target_cpu: crate::CpuBaseline::Generic,
+            target_cpu: crate::CpuBaseline::GENERIC,
             overflow_checks: flags.overflow_checks,
             package_flags: flags.packages,
             undefined_checks: false,

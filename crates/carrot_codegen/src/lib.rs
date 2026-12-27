@@ -240,7 +240,7 @@ impl Default for Options {
     fn default() -> Options {
         Options {
             opt_level: OptLevel::None,
-            target_cpu: CpuBaseline::Generic,
+            target_cpu: CpuBaseline::GENERIC,
             cold_units: false,
             debug_assertions: true,
             overflow_checks: true,
@@ -427,7 +427,7 @@ fn target_machine(level: OptLevel, cpu: CpuBaseline) -> Result<TargetMachine, St
     // memory/table base convention, which a WASI command does not use.
     let reloc = if triple.as_str().to_bytes().starts_with(b"wasm32-") { RelocMode::Static } else { RelocMode::PIC };
     target
-        .create_target_machine(&triple, cpu.spelling(), "", level, reloc, CodeModel::Default)
+        .create_target_machine(&triple, cpu.spelling(), &cpu.llvm_features(), level, reloc, CodeModel::Default)
         .ok_or_else(|| format!("LLVM cannot create a target machine for {}", triple.as_str().to_string_lossy()))
 }
 
@@ -885,11 +885,12 @@ fn emit_single(
 /// functions as-is; LLVM disallows combining that attribute with `optsize` or `minsize`.
 fn add_codegen_attributes(module: &Module<'_>, level: OptLevel, cpu: CpuBaseline) {
     let size = matches!(level, OptLevel::Os | OptLevel::Oz);
-    if !size && cpu == CpuBaseline::Generic {
+    if !size && cpu == CpuBaseline::GENERIC {
         return;
     }
     let cx = module.get_context();
     let target_cpu = cx.create_string_attribute("target-cpu", cpu.spelling());
+    let features = cpu.llvm_features();
     let optnone = Attribute::get_named_enum_kind_id("optnone");
     let optsize = cx.create_enum_attribute(Attribute::get_named_enum_kind_id("optsize"), 0);
     let minsize = cx.create_enum_attribute(Attribute::get_named_enum_kind_id("minsize"), 0);
@@ -899,8 +900,16 @@ fn add_codegen_attributes(module: &Module<'_>, level: OptLevel, cpu: CpuBaseline
         }
         // Persist the baseline in bitcode as well: external PGO and LTO tools otherwise
         // reconstruct a generic target machine and can silently lose the setting.
-        if cpu != CpuBaseline::Generic {
+        if cpu != CpuBaseline::GENERIC {
             f.add_attribute(AttributeLoc::Function, target_cpu);
+            if !features.is_empty() {
+                // A guarded kernel may already carry its own optional instructions. The
+                // profile adds to those, never replaces them when bitcode is reloaded.
+                let existing = f.get_string_attribute(AttributeLoc::Function, "target-features");
+                let local = existing.as_ref().and_then(|a| a.get_string_value().to_str().ok()).unwrap_or("");
+                let merged = if local.is_empty() { features.clone() } else { format!("{features},{local}") };
+                f.add_attribute(AttributeLoc::Function, cx.create_string_attribute("target-features", &merged));
+            }
         }
         if size && f.get_enum_attribute(AttributeLoc::Function, optnone).is_none() {
             f.add_attribute(AttributeLoc::Function, optsize);

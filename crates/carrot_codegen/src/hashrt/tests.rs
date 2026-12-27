@@ -18,7 +18,7 @@ fn every_destination_verifies_and_guards_the_instructions() {
             .unwrap()
             .create_target_machine(
                 &triple,
-                CpuBaseline::Generic.spelling(),
+                CpuBaseline::GENERIC.spelling(),
                 "",
                 OptimizationLevel::Default,
                 if target.is_wasm() { RelocMode::Static } else { RelocMode::PIC },

@@ -456,6 +456,15 @@ If every machine you deploy to supports x86-64-v3, set
 is a named AArch64 baseline. The compiler checks the target architecture
 but does **not** check the CPU of the machine that eventually runs the binary.
 
+For a known fleet you can also promise individual instructions:
+`target-features = "+sse4.1,+pclmul,+sha"` on x86-64, or
+`target-features = "+simd128"` for Wasm engines that all support SIMD.
+The compiler rejects unknown names and options for the wrong destination. Leave
+the string empty for portable deployments: a nonempty setting can place those
+instructions anywhere in the program, not just inside runtime-dispatched kernels.
+Features and CPU name are inherited independently. Different settings never reuse
+incompatible objects or package code.
+
 ### Inspecting experimental codegen-unit reuse
 
 For a native LLVM **package executable** compiled with library code inline, set

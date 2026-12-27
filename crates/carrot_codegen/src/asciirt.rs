@@ -81,7 +81,7 @@ fn ir(target: Target, cpu: CpuBaseline, kind: Kernel) -> String {
         // SSE2 is in every supported x86-64 ABI. A sample from one core does not certify *all* CPUs.
         baseline = "sse2";
         out.push_str(&vector(kind, "sse2", "+sse2", 16, false));
-        let deployment = matches!(cpu, CpuBaseline::X86_64V3 | CpuBaseline::X86_64V4);
+        let deployment = cpu.guarantees_x86("avx2");
         if target.os == Os::Windows || deployment {
             let platform = if deployment {
                 "br label %check"
@@ -162,9 +162,9 @@ mod tests {
             let triple = TargetTriple::create(target.backend_triple());
             let backend = LlvmTarget::from_triple(&triple).unwrap();
             let cpus = if target.arch == Arch::X86_64 {
-                &[CpuBaseline::Generic, CpuBaseline::X86_64V3][..]
+                &[CpuBaseline::GENERIC, CpuBaseline::parse("x86-64-v3").unwrap()][..]
             } else {
-                &[CpuBaseline::Generic][..]
+                &[CpuBaseline::GENERIC][..]
             };
             for &cpu in cpus {
                 for kind in [Kernel::Ascii, Kernel::JsonString] {
@@ -192,8 +192,8 @@ mod tests {
                         continue;
                     }
                     assert!(text.contains("cmpxchg") && text.contains("and i32 %allow, %available"));
-                    let optional_avx =
-                        target.arch == Arch::X86_64 && (target.os == Os::Windows || cpu == CpuBaseline::X86_64V3);
+                    let optional_avx = target.arch == Arch::X86_64
+                        && (target.os == Os::Windows || cpu == CpuBaseline::parse("x86-64-v3").unwrap());
                     assert_eq!(text.contains(r#""target-features"="+avx2""#), optional_avx);
                     assert_eq!(text.contains("xgetbv"), optional_avx);
                     if optional_avx {
@@ -210,10 +210,10 @@ mod tests {
     fn both_scanners_share_one_linked_program_cache() {
         let cx = Context::create();
         let module = cx.create_module("shared-byte-scanners");
-        let ascii = get(&module, CpuBaseline::Generic, Kernel::Ascii).unwrap();
-        let json = get(&module, CpuBaseline::Generic, Kernel::JsonString).unwrap();
-        assert_eq!(get(&module, CpuBaseline::Generic, Kernel::Ascii).unwrap(), ascii);
-        assert_eq!(get(&module, CpuBaseline::Generic, Kernel::JsonString).unwrap(), json);
+        let ascii = get(&module, CpuBaseline::GENERIC, Kernel::Ascii).unwrap();
+        let json = get(&module, CpuBaseline::GENERIC, Kernel::JsonString).unwrap();
+        assert_eq!(get(&module, CpuBaseline::GENERIC, Kernel::Ascii).unwrap(), ascii);
+        assert_eq!(get(&module, CpuBaseline::GENERIC, Kernel::JsonString).unwrap(), json);
         module.verify().unwrap();
         let ir = module.print_to_string().to_string();
         assert_eq!(ir.lines().filter(|line| line.starts_with("@carrot.ascii.mask.")).count(), 1);
@@ -224,7 +224,7 @@ mod tests {
         LlvmTarget::initialize_native(&InitializationConfig::default()).unwrap();
         let cx = Context::create();
         for kind in [Kernel::Ascii, Kernel::JsonString] {
-            let mut text = ir(Target::host(), CpuBaseline::Generic, kind);
+            let mut text = ir(Target::host(), CpuBaseline::GENERIC, kind);
             // Test-only observer. Seed only uninitialized, initializing, or scalar states, never
             // an unchecked ISA flag. The scanner still makes every actual feature decision itself.
             text.push_str("define i32 @test.mask(i32 %next) {\n %old = atomicrmw xchg ptr @carrot.ascii.mask.v1, i32 %next seq_cst, align 4\n ret i32 %old\n}\n");
@@ -256,7 +256,7 @@ mod tests {
         LlvmTarget::initialize_native(&InitializationConfig::default()).unwrap();
         let cx = Context::create();
         for kind in [Kernel::Ascii, Kernel::JsonString] {
-            let text = ir(Target::host(), CpuBaseline::Generic, kind);
+            let text = ir(Target::host(), CpuBaseline::GENERIC, kind);
             let bytes = MemoryBuffer::create_from_memory_range_copy(text.as_bytes(), "ascii");
             let module = cx.create_module_from_ir(bytes).unwrap();
             let engine = module.create_jit_execution_engine(OptimizationLevel::Default).unwrap();

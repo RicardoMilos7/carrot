@@ -84,7 +84,16 @@ detect the build machine's features. Supported x86-64 choices are `x86-64-v2`,
 and `cortex-a72`. Wasm accepts only `generic`. A named baseline is validated against
 the selected target, not the host. Native build scripts retain a generic host baseline.
 
-Different baselines do not share compiled artifacts. This setting promises support on
+`target-features` is an additional whole-program deployment promise, for example
+`target-features = "+sse4.1,+pclmul,+sha"` for a known x86-64 fleet. The supported names are
+`aes,avx2,avx512f,pclmul,sha,sse4.1,sse4.2` on x86-64, `aes,crc,neon,sha2` on ARM64,
+and `simd128` on Wasm. A leading `+` is optional per name; duplicates, unknown features and
+options for a different destination are errors. A profile inherits the field independently
+from `target-cpu`; setting it to `""` clears the additions. Neither field samples the host.
+Wasm builds are scalar by default; only use `+simd128` where **every** target engine supports
+it. This is a compilation promise, not a way to turn a runtime probe on.
+
+Different CPU/feature contracts do not share compiled artifacts. This setting promises support on
 the deployment machine; it does not select kernels by probing the host at runtime. Independent of that setting, the
 standard library and official packages may guard optional private kernels on the *running* machine. For UTF-8
 validation and JSON string scanning, read

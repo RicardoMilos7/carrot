@@ -65,7 +65,7 @@ pub(crate) fn automatic_requested(args: &Args, options: &CompileOptions) -> bool
         && !args.release
         && options.profile.name == "dev"
         && !options.profile.opt_level.optimized()
-        && options.profile.target_cpu == carrot_codegen::CpuBaseline::Generic
+        && options.profile.target_cpu == carrot_codegen::CpuBaseline::GENERIC
         && options.profile.packages.is_empty()
         && !carrot_query::library::make_bundle()
         && development_target(&args.target)
@@ -102,7 +102,7 @@ pub(crate) fn automatic_requested(args: &Args, options: &CompileOptions) -> bool
 fn doc_profile(options: &CompileOptions) -> bool {
     matches!(options.profile.name.as_str(), "test" | "dev")
         && !options.profile.opt_level.optimized()
-        && options.profile.target_cpu == carrot_codegen::CpuBaseline::Generic
+        && options.profile.target_cpu == carrot_codegen::CpuBaseline::GENERIC
         && options.profile.packages.is_empty()
         && !options.debug
         && !options.profile.debug
@@ -235,8 +235,11 @@ fn canonical_runtime_requested() -> bool {
 }
 
 pub(crate) fn dispatch(args: &Args, options: &CompileOptions, argv: &[String], child: bool) -> ExitCode {
-    if options.profile.target_cpu != carrot_codegen::CpuBaseline::Generic {
-        return cli::usage_error(&args.command, "a named target-cpu requires the LLVM backend");
+    if options.profile.target_cpu != carrot_codegen::CpuBaseline::GENERIC {
+        return cli::usage_error(
+            &args.command,
+            "an explicit target-cpu or target-features setting requires the LLVM backend",
+        );
     }
     if args.jit && canonical_runtime_requested() {
         return cli::usage_error(&args.command, "the private canonical-runtime experiment is AOT-only");

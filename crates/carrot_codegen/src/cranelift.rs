@@ -774,7 +774,7 @@ pub fn emit_canonical_process_objects(
 
 fn emit_runtime_support(path: &Path, target: tir::target::Target) -> Result<(), String> {
     use inkwell::{context::Context, passes::PassBuilderOptions, targets::FileType};
-    let machine = crate::target_machine(crate::OptLevel::None, crate::CpuBaseline::Generic)?;
+    let machine = crate::target_machine(crate::OptLevel::None, crate::CpuBaseline::GENERIC)?;
     let cx = Context::create();
     let module = cx.create_module("carrot-cranelift-process-runtime");
     let data = machine.get_target_data();

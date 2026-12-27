@@ -353,7 +353,7 @@ impl Libraries<'_> {
             opts.overflow_checks
         );
         let fingerprint = build::compiler_fingerprint();
-        let cpu = opts.target_cpu.spelling();
+        let cpu = opts.target_cpu.cache_key();
         // The program does not link the archive of a library the bundle of the official packages gave it, which
         // nothing it uses depends on (CL17); the run that makes the bundle makes every archive.
         let extra = |layer: &Layer| layer.extra && !library::make_bundle();
@@ -365,7 +365,7 @@ impl Libraries<'_> {
                 [fingerprint.as_str(), &flags, &layer.package, &layer.content]
                     .into_iter()
                     .chain(before.iter().flat_map(|l| [l.package.as_str(), &l.interface]))
-                    .chain((opts.target_cpu != carrot_codegen::CpuBaseline::Generic).then_some(cpu))
+                    .chain((opts.target_cpu != carrot_codegen::CpuBaseline::GENERIC).then_some(cpu.as_str()))
                     .chain(carrot_codegen::direct_archives_requested().then_some("direct-archive-v2")),
             )
         };
