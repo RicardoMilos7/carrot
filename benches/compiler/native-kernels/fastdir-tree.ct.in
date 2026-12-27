@@ -1,0 +1,30 @@
+// Appended after the fixture helpers from the pinned upstream FastDir checkout.
+fn main() {
+    for pass in 0..7 {
+        let start = Instant.now()
+        let mut dir = DirBuilder.new(0)
+        let mut rng = Rng { state: 7 }
+        fill(&mut dir, &mut rng, 100000)
+        dir.finish()
+        let elapsed = start.elapsed().as_nanos()
+        let mut arena = Arena.new()
+        let root = dir.commit(&mut arena)
+        let tree = Subtree.new(arena, "root", root)
+        let children = tree.children(tree.root())
+        assert_eq(children.len(), 100000)
+        let mut digest: u64 = 0
+        for i in 0..children.len() {
+            if i > 0 {
+                assert(children[i - 1].size >= children[i].size)
+                if children[i - 1].size == children[i].size {
+                    assert(tree.name(&children[i - 1]) <= tree.name(&children[i]))
+                }
+            }
+            digest = digest.wrapping_mul(65599).wrapping_add(children[i].size)
+            for c in tree.name(&children[i]).bytes() {
+                digest = digest.wrapping_mul(257).wrapping_add(c as u64)
+            }
+        }
+        println("fastdir_tree {pass} {elapsed} {digest}")
+    }
+}
