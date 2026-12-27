@@ -32,7 +32,7 @@ use images.{Image, PngOptions, Rgba, decode, encode_png_with}
 fn main() {
     let image = Image.filled(40, 30, Rgba.rgb(10, 40, 70)).unwrap()
     let preview = encode_png_with(&image, PngOptions.fast()).unwrap()
-    assert_eq(decode(preview.as_slice()).unwrap(), image).unwrap()
+    assert_eq(decode(preview.as_slice()).unwrap(), image)
 }
 ```
 
