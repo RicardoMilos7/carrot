@@ -1,6 +1,9 @@
 //@ run
 //> ok
 
+use std.atomic.AtomicUsize
+use std.sync.Shared
+
 // Release may choose a narrower private counter for floating point pixel
 // coordinates. The public index and the wide fallback still hold the full u64.
 fn inclusive(lo: u64, hi: u64): List<(u64, u32)> {
@@ -37,7 +40,46 @@ fn verify(lo: u64, hi: u64, n: usize) {
     }
 }
 
+// Both private loop bodies have normal language control flow and run
+// destructors exactly once on continue, break, and return.
+struct Probe {
+    drops: Shared<AtomicUsize>,
+}
+Probe : Drop {
+    fn drop(&mut self) {
+        let _ = self.drops.get().fetch_add(1)
+    }
+}
+fn exits(start: u64, drops: &Shared<AtomicUsize>, early: bool): usize {
+    let mut total: usize = 0
+    for i in start..start + 8 {
+        let _owned = Probe { drops: (*drops).clone() }
+        let x = i as f32
+        let read = || x.to_bits()
+        assert(read() == (black_box(i) as f32).to_bits())
+        let offset = i - start
+        if offset == 1 {
+            continue
+        }
+        if offset == 3 && early {
+            return total
+        }
+        if offset == 5 {
+            break
+        }
+        total = total + 1
+    }
+    total
+}
 fn main() {
+    let starts: [u64; 2] = [1, 4294967296]
+    for lo in starts {
+        let drops = Shared.new(AtomicUsize.new(0))
+        assert_eq(exits(black_box(lo), &drops, true), 2)
+        assert_eq(drops.get().load(), 4)
+        assert_eq(exits(black_box(lo), &drops, false), 4)
+        assert_eq(drops.get().load(), 10)
+    }
     verify(0, 0, 1)
     verify(5, 24, 20)
     verify(2147483645, 2147483647, 3)
