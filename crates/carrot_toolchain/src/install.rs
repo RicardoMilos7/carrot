@@ -40,24 +40,78 @@ impl Context {
         self.home.toolchains().join(format!(".staging-{what}-{}", std::process::id()))
     }
 
-    /// The version a toolchain name stands for now: a channel's latest release, or the exact version.
+    /// The version a release toolchain name stands for now: a channel's latest release, or the exact version.
     pub fn resolve(&self, name: &ToolchainName) -> Result<Version, String> {
         match name {
             ToolchainName::Channel(channel) => self.source.latest(*channel),
             ToolchainName::Exact(version) => Ok(version.clone()),
+            ToolchainName::Main => Err("`main` is built from source; it has no release to resolve".to_string()),
         }
     }
 
-    /// Downloads and verifies one archive of `version`; `missing` is the error when the release does not list it.
-    fn fetch(&self, version: &Version, file: &str, missing: String) -> Result<PathBuf, String> {
-        let expected = self.source.expected_sha256(version, file)?.ok_or(missing)?;
-        dist::fetch_verified(&self.source, version, file, &expected, &self.home.downloads())
+    /// Installs `name` from wherever it comes from: `main` is built from source, a release name from `source`.
+    pub fn install_named(&self, name: &ToolchainName, components: &[String]) -> Result<Version, String> {
+        match name {
+            ToolchainName::Main => crate::sourcebuild::install_main(self, components),
+            _ => {
+                let version = self.resolve(name)?;
+                self.install(name, &version, components)?;
+                Ok(version)
+            }
+        }
     }
 
-    /// Installs (or replaces) the toolchain `name` at `version` with `components`.
-    pub fn install(&self, name: &ToolchainName, version: &Version, components: &[String]) -> Result<(), String> {
+    /// The local release root of the installed `main` toolchain, for components added later.
+    pub fn main_dist_source(&self) -> Result<Source, String> {
+        let root = self.home.sources().join("main").join("dist");
+        if !root.is_dir() {
+            return Err(format!(
+                "the built archives of main are missing from {}; run `carrot toolchain update main` to build it again",
+                root.display()
+            ));
+        }
+        Ok(Source::Root(dist::Location::Dir(root)))
+    }
+
+    /// Adds `component` to the installed toolchain `name`, from its own release source.
+    pub fn add_component_for(
+        &self,
+        name: &ToolchainName,
+        dir: &Path,
+        version: &Version,
+        component: &str,
+    ) -> Result<(), String> {
+        match name {
+            ToolchainName::Main => {
+                let source = self.main_dist_source()?;
+                self.add_component_from(&source, dir, version, component)
+            }
+            _ => self.add_component_into(dir, version, component),
+        }
+    }
+
+    /// Downloads and verifies one archive of `version` from `source`; `missing` is the error when it is not listed.
+    fn fetch_from(&self, source: &Source, version: &Version, file: &str, missing: String) -> Result<PathBuf, String> {
+        let expected = source.expected_sha256(version, file)?.ok_or(missing)?;
+        dist::fetch_verified(source, version, file, &expected, &self.home.downloads())
+    }
+
+    /// Installs (or replaces) the toolchain `name` at `version` with `components` from `source`.
+    pub(crate) fn install_from(
+        &self,
+        source: &Source,
+        name: &ToolchainName,
+        version: &Version,
+        components: &[String],
+        commit: Option<&str>,
+    ) -> Result<(), String> {
         let archive = format!("carrot-{version}-{}.tar.gz", self.target);
-        let file = self.fetch(version, &archive, format!("release {version} has no archive for {}", self.target))?;
+        let file = self.fetch_from(
+            source,
+            version,
+            &archive,
+            format!("release {version} has no archive for {}", self.target),
+        )?;
         let staging = self.staging(&name.to_string());
         let result = (|| {
             let _ = fs::remove_dir_all(&staging);
@@ -69,16 +123,27 @@ impl Context {
                     self.target
                 ));
             }
-            Record { version: version.clone(), target: self.target.to_string(), components: Vec::new() }
-                .write(&root)?;
+            Record {
+                version: version.clone(),
+                target: self.target.to_string(),
+                components: Vec::new(),
+                commit: commit.map(str::to_string),
+            }
+            .write(&root)?;
             for component in components {
-                self.add_component_into(&root, version, component)?;
+                self.add_component_from(source, &root, version, component)?;
             }
             self.place(&root, &self.home.toolchain_dir(name))
         })();
         let _ = fs::remove_dir_all(&staging);
         let _ = fs::remove_file(&file);
         result
+    }
+
+    /// Installs (or replaces) the toolchain `name` at `version` with `components` from the configured release
+    /// source.
+    pub fn install(&self, name: &ToolchainName, version: &Version, components: &[String]) -> Result<(), String> {
+        self.install_from(&self.source, name, version, components, None)
     }
 
     /// Installs the toolchain `name` from an unpacked, already verified release directory (the installers'
@@ -92,7 +157,7 @@ impl Context {
             let _ = fs::remove_dir_all(&staging);
             let root = staging.join("toolchain");
             copy_tree(dir, &root)?;
-            Record { version: version.clone(), target: self.target.to_string(), components: Vec::new() }
+            Record { version: version.clone(), target: self.target.to_string(), components: Vec::new(), commit: None }
                 .write(&root)?;
             self.place(&root, &self.home.toolchain_dir(name))
         })();
@@ -120,11 +185,26 @@ impl Context {
 
     /// Adds `component` of `version` to the toolchain directory `dir` and records its files.
     pub fn add_component_into(&self, dir: &Path, version: &Version, component: &str) -> Result<(), String> {
+        self.add_component_from(&self.source, dir, version, component)
+    }
+
+    /// Adds `component` of `version` from `source` to the toolchain directory `dir` and records its files.
+    pub fn add_component_from(
+        &self,
+        source: &Source,
+        dir: &Path,
+        version: &Version,
+        component: &str,
+    ) -> Result<(), String> {
         check_component(component)?;
         let target = self.target;
         let archive = format!("carrot-{component}-{version}-{target}.tar.gz");
-        let file =
-            self.fetch(version, &archive, format!("release {version} has no {component} component for {target}"))?;
+        let file = self.fetch_from(
+            source,
+            version,
+            &archive,
+            format!("release {version} has no {component} component for {target}"),
+        )?;
         let staging = self.staging(&format!("component-{component}"));
         let result = (|| {
             let _ = fs::remove_dir_all(&staging);

@@ -89,6 +89,39 @@ impl Source {
         let sums = fetch_text(&location).map_err(|e| format!("release {version}: {e}"))?;
         Ok(find_sum(&sums, file))
     }
+
+    /// The latest commit of the `main` branch (TC16): from the commits API on GitHub, or `channels/main` under a
+    /// distribution root.
+    pub fn main_revision(&self) -> Result<String, String> {
+        let text = match self {
+            Source::Root(root) => fetch_text(&root.join("channels/main"))?,
+            Source::GitHub => {
+                let url = format!("https://api.github.com/repos/{REPO}/commits/main");
+                let json = Json::parse(&fetch_text(&Location::Url(url))?)
+                    .map_err(|e| format!("the GitHub commits API answered with invalid JSON: {e}"))?;
+                json.get("sha").as_str().ok_or_else(|| "GitHub reports no commit for main".to_string())?.to_string()
+            }
+        };
+        let revision = text.trim().to_string();
+        if !is_revision(&revision) {
+            return Err(format!("the main channel names `{revision}`, which is not a commit revision"));
+        }
+        Ok(revision)
+    }
+
+    /// The source archive of `main` at `revision`: `main/<revision>.tar.gz` under a distribution root, or the
+    /// GitHub branch archive of that commit.
+    pub fn main_source(&self, revision: &str) -> Location {
+        match self {
+            Source::Root(root) => root.join(&format!("main/{revision}.tar.gz")),
+            Source::GitHub => Location::Url(format!("https://github.com/{REPO}/archive/{revision}.tar.gz")),
+        }
+    }
+}
+
+/// Whether `text` looks like a commit revision: a short or full hexadecimal hash.
+pub fn is_revision(text: &str) -> bool {
+    !text.is_empty() && text.len() <= 64 && text.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 /// The checksum `sums` (the `sha256sum` format, `<hex>  <name>` or `<hex> *<name>`) lists for `file`.
@@ -208,6 +241,15 @@ pub fn sha256_of(path: &Path) -> Result<String, String> {
     Ok(hasher.finish_hex())
 }
 
+/// Downloads `location` into `dest`, replacing what is there. The caller verifies or extracts it; a failed transfer
+/// leaves what arrived at `dest` for the caller to discard.
+pub fn fetch_to(location: &Location, dest: &Path) -> Result<(), String> {
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).map_err(|e| io_error("create", parent, e))?;
+    }
+    download(location, dest, false)
+}
+
 /// Downloads `file` of release `version` into `downloads` and verifies it against `expected` (TC5). A partial
 /// download left by an interrupted run is resumed; if the resumed file does not verify, it is discarded and fetched
 /// again from the start. A file that still does not verify is deleted and is an error, so nothing unverified is
@@ -284,6 +326,15 @@ mod tests {
         assert_eq!(find_sum(&sums, "other"), Some("b".repeat(64)));
         assert_eq!(find_sum(&sums, "missing"), None);
         assert_eq!(find_sum("abc  short\n", "short"), None);
+    }
+
+    #[test]
+    fn validates_main_revisions() {
+        assert!(is_revision("9a1bbdf130000000000000000000000000000000"));
+        assert!(is_revision("abc123"));
+        assert!(!is_revision(""));
+        assert!(!is_revision("../abc"));
+        assert!(!is_revision(&"a".repeat(65)));
     }
 
     #[test]

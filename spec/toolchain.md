@@ -14,10 +14,11 @@ stay as its bootstrap (TC13).
 
 ## Rules
 
-**TC1. Toolchain names.** A toolchain is `stable`, `nightly`, or an exact version (`0.4.1`,
-`0.5.0-nightly.20261118`). A channel follows its latest release through `update`; an exact version never changes.
-The name is also the toolchain's directory. Anything else is refused with "`x` is not a toolchain". Versions order by
-SemVer: a prerelease sorts before its release, and numeric prerelease identifiers compare as numbers.
+**TC1. Toolchain names.** A toolchain is `main`, `stable`, `nightly`, or an exact version (`0.4.1`,
+`0.5.0-nightly.20261118`). `stable` and `nightly` follow their latest release through `update`, `main` follows the
+latest commit of the repository's main branch (TC16), and an exact version never changes. The name is also the
+toolchain's directory. Anything else is refused with "`x` is not a toolchain". Versions order by SemVer: a prerelease
+sorts before its release, and numeric prerelease identifiers compare as numbers.
 
 **TC2. Targets.** The host target is one of the five release targets (`docs/releasing.md`), derived from the
 manager's own architecture and operating system. On any other host the manager refuses to install.
@@ -26,8 +27,9 @@ manager's own architecture and operating system. On any other host the manager r
 
 ```
 <home>/toolchains/<name>/            one toolchain: the unpacked release archive (with the compiled `std`, spec/ctlib.md CL17), plus
-<home>/toolchains/<name>/.installed.toml      its version, target, and components (and the mark that the manager made it)
+<home>/toolchains/<name>/.installed.toml      its version, target, components, and for `main` the commit built (and the mark that the manager made it)
 <home>/toolchains/<name>/.components/<c>.files   the files each component added
+<home>/toolchains/sources/main/      the `main` channel's build tree (TC16): `src/`, `target/`, `archives/`, and the local release root `dist/`
 <home>/toolchains/settings.toml      the default toolchain
 <home>/toolchains/downloads/         partial downloads, kept for resuming
 <home>/toolchains/receipt            what was created outside <home>/toolchains (TC14)
@@ -56,10 +58,10 @@ error. Exit status 0 is success, 1 a failure, 2 a usage error.
 | Command | Behavior |
 | --- | --- |
 | `install <toolchain>... [--component <c>]...` | installs each (`installed stable 0.4.0`); an installed one is reported (`stable 0.4.0 is already installed`) and gets any missing requested component; the first becomes the default when none is set (`default toolchain: stable`) |
-| `update [<toolchain>...]` | without names, every installed channel; `stable: updated 0.4.0 -> 0.4.1` keeping the components, `stable: 0.4.1 is up to date`, or `0.3.0: 0.3.0 is an exact version and never changes`; a failure is reported per toolchain and makes the status 1 |
+| `update [<toolchain>...]` | without names, every installed channel and `main`; `stable: updated 0.4.0 -> 0.4.1` keeping the components, `stable: 0.4.1 is up to date`, `main: 0.13.1-dev.abc123def456 is up to date`, `main: updated 0.13.1-dev.abc123def456 -> 0.13.2-dev.def456abc123` keeping the components (TC16), or `0.3.0: 0.3.0 is an exact version and never changes`; a failure is reported per toolchain and makes the status 1 |
 | `list` | `<name> <version>` per toolchain, sorted by name, the default marked ` (default)`; `no toolchains are installed` |
 | `default [<toolchain>]` | prints the default (status 1 when none), or sets it, installing it first if needed |
-| `remove <toolchain>...` | removes the toolchain directory; removing the default clears it and says so |
+| `remove <toolchain>...` | removes the toolchain directory (and `sources/` when the toolchain is `main`); removing the default clears it and says so |
 | `show` | `active toolchain:`, `selected by:`, and `installed:` lines (TC7) |
 | `which [carrot\|carrot-lsp]` | the path of the active toolchain's binary |
 | `component list\|add\|remove` | TC10 |
@@ -110,8 +112,9 @@ yet (issue #282)". The host cannot be removed. When cross-compilation lands, a t
 runtime pieces.
 
 **TC12. `self show`.** Prints the manager's version and where each piece lives: the home, the toolchains directory and
-each toolchain's directory, the settings, the downloads, the receipt, each proxy, and each recorded startup line or
-user `PATH` entry (`proxy: none recorded` when the manager was not installed by an installer).
+each toolchain's directory, the settings, the sources directory, the downloads, the receipt, each proxy, and each
+recorded startup line or user `PATH` entry (`proxy: none recorded` when the manager was not installed by an
+installer).
 
 **TC13. The installers are the bootstrap.** `install.sh` and `install.ps1` download and verify the release as before.
 When the archive carries `carrot-toolchain`, they run `carrot-toolchain toolchain self install --from <unpacked
@@ -124,7 +127,7 @@ record --startup-line <file> <line>` (`install.sh`) or `--user-path <dir>` (`ins
 
 **TC14. `self uninstall`.** Removes exactly what the installers and the manager created: the recorded proxies (and a
 leftover `.old`/`.new` beside them), every toolchain directory that has an `.installed.toml`, the downloads, the
-settings, staging leftovers, the receipt, each recorded startup line (with the blank line the installer wrote before
+sources directory, the settings, staging leftovers, the receipt, each recorded startup line (with the blank line the installer wrote before
 it), each recorded user `PATH` entry (Windows, through the raw `HKCU\Environment` value as `install.ps1` writes it), and
 the toolchains directory when it is then empty. Anything else is left and reported (`left <path> (not created by
 carrot toolchain)`); nothing outside the receipt and `<home>/toolchains` is touched. Without `--yes` it prints what it
@@ -137,22 +140,56 @@ temporary file (on Windows the running executable is renamed to `<name>.old` fir
 Otherwise it prints `carrot toolchain V is up to date (the latest stable release is W)`. Without a recorded proxy it is
 an error.
 
+**TC16. The `main` channel.** `main` is the latest commit of the repository's main branch, built from source on the
+host and installed like a release so it works like one, including the compiled `std` and the bundle of all official
+packages (`spec/ctlib.md`, CL17), the optional components, and the archive layout (`docs/releasing.md`).
+
+- **Where the source comes from.** On GitHub, the commit is the `sha` of `main` from the commits API
+  (`repos/<repository>/commits/main`), and its source is the archive of that commit. Under `CARROT_DIST_ROOT`
+  (TC4), `channels/main` holds the revision and `main/<revision>.tar.gz` is its source archive.
+- **Version and record.** A `main` build reports the workspace version of the source with the `-dev.<commit>`
+  prerelease on the first 12 characters of the commit, on the `dev` channel, with the commit in `--version`. Its
+  record stores the full commit; `list` and `show` show that version.
+- **The build.** `install main` and `update main` unpack the source into `<home>/toolchains/sources/main/src`
+  (keeping `target/` between updates) and build with the release pipeline (`carrot_test_driver build_release`,
+  `docs/releasing.md`): the release compiler, manager, and language server, smoke tests of build/run/test, the
+  compiled `std` and official package bundle in `lib/carrot`, the official packages, and all four component archives
+  with checksums into a local release root. That root is `dist/`, laid out as a release root, so installing the
+  toolchain checksums and verifies the archive, and `component add` later reads the component archives from it.
+  `build_release` needs what any release build needs: the pinned Rust toolchain, LLVM 23, a C compiler driver, and
+  Python 3 for the pinned wgpu-native library. `CARROT_STATIC_LLVM`, `RUSTFLAGS`, and `SOURCE_DATE_EPOCH` apply as
+  for a release build; without `SOURCE_DATE_EPOCH` the timestamp is fixed at 1980-01-01.
+- **Updates.** `update main` resolves the latest commit and compares it with the record: the same commit prints
+  `main: <version> is up to date` without building; a different commit builds and replaces the toolchain, keeping
+  its components, and prints `main: updated <old version> -> <new version>`. A failed fetch, build, or verification
+  leaves the installed toolchain and its local release root as they were, and removes its build directories.
+  `install main` when already installed reports it as installed, like any other toolchain. `carrot +main ...`,
+  `CARROT_TOOLCHAIN=main`, and `carrot-toolchain.toml` with `channel = "main"` select and first-use install it like
+  any toolchain.
+
 ## Tests
 
 `target/carrot_test_driver check_toolchain` (every CI job) builds `tests/toolchain/fake_carrot.rs` as the compiler of fixture
-releases and checks TC1-TC15 with exact output: nothing installed, install/list/default/remove/which, the proxy's
+releases and checks TC1-TC16 with exact output: nothing installed, install/list/default/remove/which, the proxy's
 arguments and exit status, the four selection sources and `show`, first-use installs from a file and from a later
 component, bad files, update (kept components, exact versions, a failed verification leaving the old toolchain),
 resumed and re-fetched downloads, missing archives and releases, HTTP through `curl` with a range request, components
 and their removal, targets, `install.sh` (or `install.ps1` on Windows) bootstrapping from a release with the manager,
-`self show`, `self update`, and `self uninstall` leaving foreign files alone. `carrot_test_driver check_release` checks the
-release packaging: the manager in the compiler archive and the four component archives in `SHA256SUMS.<target>`.
+`self show`, `self update`, and `self uninstall` leaving foreign files alone, and `main` (TC16): install from a
+fixture source archive, component add from the local release root, up-to-date and updated revisions keeping
+components, a failed update leaving the old toolchain, and remove/uninstall removing the build tree. The check uses a
+fixture builder named by the internal `CARROT_MAIN_BUILDER` environment variable in place of the real source build.
+`carrot_test_driver check_release` checks the release packaging: the manager in the compiler archive and the four
+component archives in `SHA256SUMS.<target>`.
 
 ## Manual checklist
 
 These need the real network or the real user environment and are checked by hand before a release:
 
 - `carrot toolchain install stable` against the GitHub releases (TC4's API path) on Linux, macOS, and Windows.
+- `carrot toolchain install main` and `carrot toolchain update main` against the GitHub main branch and a clean
+  checkout, on Linux, macOS, and Windows: the build completes, `carrot +main run` uses the compiled `std` and every
+  official package without building them, and `component add lsp` works from the local release root.
 - `install.ps1` without `-NoModifyPath`, then `carrot toolchain self uninstall --yes`: the user `PATH` entry is gone
   and `carrot.exe` is deleted after the command exits.
 - Interrupting a large download (Ctrl-C) and rerunning the install resumes it.

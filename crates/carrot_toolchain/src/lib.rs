@@ -12,6 +12,7 @@ pub mod install;
 pub mod proxy;
 pub mod select;
 pub mod selfcmd;
+pub mod sourcebuild;
 pub mod toml;
 pub mod version;
 

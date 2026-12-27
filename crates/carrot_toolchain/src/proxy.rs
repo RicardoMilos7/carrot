@@ -77,14 +77,13 @@ pub fn install_for_file(ctx: &Context, selection: &Selection) -> Result<(), Fail
     match ctx.home.record(name) {
         None => {
             eprintln!("info: installing {name} for {}", file.path.display());
-            let version = ctx.resolve(name)?;
-            ctx.install(name, &version, &file.components)?;
+            ctx.install_named(name, &file.components)?;
         }
         Some(record) => {
             for component in &file.components {
                 if !record.components.contains(component) {
                     eprintln!("info: installing component {component} of {name} for {}", file.path.display());
-                    ctx.add_component_into(&dir, &record.version, component)?;
+                    ctx.add_component_for(name, &dir, &record.version, component)?;
                 }
             }
         }

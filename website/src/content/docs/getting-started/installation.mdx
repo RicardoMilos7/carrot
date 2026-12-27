@@ -70,6 +70,24 @@ Check the installation:
 $ carrot --version
 ```
 
+## Use the development version
+
+To track the latest commit of `main` (the development channel), use the toolchain manager from an installed Carrot:
+
+```console
+$ carrot toolchain install main
+$ carrot toolchain update main
+```
+
+`main` is built from source on your machine the same way a release is: the compiler, the language server, the
+standard library, and every official package are compiled, smoke-tested, and installed as a toolchain, so
+`carrot +main build`, `run`, `test`, and `component add` work like a release. Building needs the same tools as
+building from source (listed below): the pinned Rust toolchain, LLVM 23 with its development files, a C compiler
+driver, and Python 3. `carrot toolchain update` without a name updates every installed channel, including `main`;
+when the branch has not moved it prints the installed version and builds nothing. Select it with `carrot +main ...`
+or make it the default with `carrot toolchain default main`. `carrot toolchain remove main` removes the toolchain and
+its build tree.
+
 ## Build from source
 
 Building needs three things: the Rust toolchain, LLVM 23 with its development files, and a C compiler driver.

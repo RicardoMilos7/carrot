@@ -478,7 +478,24 @@ fn base_removals64(): List<String> {
         "CARROT_TOOLCHAIN_DIR".to_string(),
         "CARROT_DIST_ROOT".to_string(),
         "CARROT_HOME".to_string(),
+        "CARROT_MAIN_BUILDER".to_string(),
+        "FAKE_MAIN_RELEASES".to_string(),
+        "FAKE_MAIN_FAIL".to_string(),
     ])
+}
+
+fn main_build_left64(path: str): bool {
+    match fs.read_dir(path) {
+        Result.Ok(names) => {
+            for name in names.iter() {
+                if name.starts_with(".dist-") || name.starts_with(".src-") || name.starts_with(".extract-") {
+                    return true
+                }
+            }
+            false
+        }
+        Result.Err(_) => false,
+    }
 }
 
 struct TcRun64 {
@@ -786,14 +803,69 @@ fn check_toolchain(_args: &List<String>): i32 {
         fake: fake_bytes.clone(),
         manager_bytes: manager_bytes.clone(),
     }
+    // The fixture source builder for the `main` channel.
+    let fake_builder = format("{}/fake_main_build{}", work, exe)
+    let mut builder_args = List<String>.from(["--edition".to_string(), "2021".to_string()])
+    match env.get(linker_var.as_str()) {
+        Option.Some(linker) => {
+            if linker.len() > 0 {
+                builder_args.push("-C".to_string())
+                builder_args.push(format("linker={}", linker))
+            }
+        }
+        Option.None => {}
+    }
+    builder_args.push("-o".to_string())
+    builder_args.push(fake_builder.clone())
+    builder_args.push(format("{}/tests/toolchain/fake_main_build.rs", root))
+    let built_builder = run_command_r("rustc", &builder_args, "", &List<String>.new(), &List<String>.new(), "", 1800)
+    if built_builder.code != Option.Some(0) {
+        eprintln(
+            "cannot build the fake main builder:\n{}",
+            strip_cr(format("{}{}", built_builder.stdout, built_builder.stderr).as_str()),
+        )
+        return 1
+    }
+    let main_rev1 = "1111111111111111111111111111111111111111".to_string()
+    let main_rev2 = "2222222222222222222222222222222222222222".to_string()
+    let main_rev3 = "3333333333333333333333333333333333333333".to_string()
+    let main_version1 = "0.13.1-dev.111111111111".to_string()
+    let main_version2 = "0.13.2-dev.222222222222".to_string()
     make_release64(&ctx, "0.3.0", &List<String>.from(["std-src".to_string()]), &manager_bytes, false, true)
     make_release64(&ctx, "0.4.0", &components, &manager_bytes, false, true)
     make_release64(&ctx, "0.4.1", &components, &manager_bytes, false, true)
     make_release64(&ctx, "0.5.0-nightly.20261118", &components, &manager_bytes, false, true)
     make_release64(&ctx, "0.5.0-nightly.20261119", &components, &manager_bytes, true, true)
     make_release64(&ctx, "0.2.0", &components, &manager_bytes, false, false)
+    make_release64(&ctx, main_version1.as_str(), &components, &manager_bytes, false, true)
+    make_release64(&ctx, main_version2.as_str(), &components, &manager_bytes, false, true)
     set_channel64(dist.as_str(), "stable", "0.4.0")
     set_channel64(dist.as_str(), "nightly", "0.5.0-nightly.20261118")
+    // The main branch's source archives: a Cargo.toml with the workspace package version.
+    for (revision, manifest_version) in [
+        (main_rev1.clone(), "0.13.1".to_string()),
+        (main_rev2.clone(), "0.13.2".to_string()),
+        (main_rev3.clone(), "0.13.3".to_string()),
+    ] {
+        let files = List<(String, List<u8>)>.from([
+            (
+                "Cargo.toml".to_string(),
+                format(
+                    "[workspace]\nresolver = \"3\"\nmembers = [\"crates/*\"]\n\n[workspace.package]\nversion = \"{}\"\nedition = \"2024\"\n",
+                    manifest_version,
+                )
+                    .as_bytes()
+                    .to_list(),
+            ),
+            ("README.md".to_string(), "fixture main source\n".as_bytes().to_list()),
+        ])
+        make_archive64(
+            &ctx,
+            format("{}/main/{}.tar.gz", dist, revision).as_str(),
+            format("carrot-{}", revision).as_str(),
+            &files,
+        )
+    }
 
     let toolchains = format("{}/toolchains", home)
     let make_env = |home_dir: &String, root_dir: &String, extra: &List<String>| {
@@ -1526,6 +1598,242 @@ fn check_toolchain(_args: &List<String>): i32 {
         "a refused install left a toolchain".to_string(),
     )
 
+    // --- The source-built main channel (TC16) ---
+    set_channel64(dist.as_str(), "main", main_rev1.as_str())
+    let main_home = format("{}/home-main", work)
+    let main_env = List<String>.from([
+        format("CARROT_MAIN_BUILDER={}", fake_builder),
+        format("FAKE_MAIN_RELEASES={}", dist),
+    ])
+    expect64(
+        &mut checker,
+        "install main",
+        &run_tc(
+            &manager,
+            &List<String>.from(["toolchain".to_string(), "install".to_string(), "main".to_string()]),
+            &work,
+            &main_home,
+            &default_dist,
+            &main_env,
+        ),
+        0,
+        &Option.Some(format("installed main {}\ndefault toolchain: main\n", main_version1)),
+        &List<String>.from([
+            "info: fetching main 111111111111".to_string(),
+            format("info: building main {}", main_version1),
+        ]),
+    )
+    checker.check(
+        is_file(format("{}/toolchains/main/carrot{}", main_home, exe).as_str()),
+        "install main did not install the compiler".to_string(),
+    )
+    checker.check(
+        is_file(
+            format(
+                "{}/toolchains/sources/main/dist/v{}/carrot-{}-{}.tar.gz",
+                main_home,
+                main_version1,
+                main_version1,
+                host,
+            ).as_str(),
+        ),
+        "install main did not keep the local release root".to_string(),
+    )
+    checker.check(
+        read_text(format("{}/toolchains/sources/main/src/Cargo.toml", main_home).as_str()).contains("0.13.1")
+            && read_text(format("{}/toolchains/main/.installed.toml", main_home).as_str()).contains(main_rev1.as_str()),
+        "install main did not unpack the source or record the commit".to_string(),
+    )
+    expect64(
+        &mut checker,
+        "list main",
+        &run_tc(
+            &manager,
+            &List<String>.from(["toolchain".to_string(), "list".to_string()]),
+            &work,
+            &main_home,
+            &default_dist,
+            &main_env,
+        ),
+        0,
+        &Option.Some(format("main {} (default)\n", main_version1)),
+        &empty_needles,
+    )
+    expect64(
+        &mut checker,
+        "the main proxy runs",
+        &run_tc(
+            &manager,
+            &List<String>.from(["+main".to_string(), "x".to_string()]),
+            &work,
+            &main_home,
+            &default_dist,
+            &main_env,
+        ),
+        0,
+        &Option.Some(fake_line64("carrot", main_version1.as_str(), "x", "main")),
+        &empty_needles,
+    )
+    let main_proj = format("{}/main-proj", work)
+    let _ = fs.create_dir_all(main_proj.as_str())
+    write_text(
+        format("{}/carrot-toolchain.toml", main_proj).as_str(),
+        "[toolchain]\nchannel = \"main\"\n",
+    )
+    let main_file_home = format("{}/home-main-file", work)
+    expect64(
+        &mut checker,
+        "a toolchain file installs main on first use",
+        &run_tc(
+            &manager,
+            &List<String>.from(["check".to_string()]),
+            &main_proj,
+            &main_file_home,
+            &default_dist,
+            &main_env,
+        ),
+        0,
+        &Option.Some(fake_line64("carrot", main_version1.as_str(), "check", "main")),
+        &List<String>.from(["info: installing main for <work>/main-proj/carrot-toolchain.toml".to_string()]),
+    )
+    checker.check(
+        is_file(format("{}/toolchains/main/carrot{}", main_file_home, exe).as_str()),
+        "the file's main toolchain was not installed".to_string(),
+    )
+    let empty_dist = format("{}/empty-dist", work)
+    expect64(
+        &mut checker,
+        "component add to main uses the built archives",
+        &run_tc(
+            &manager,
+            &List<String>.from(
+                [
+                    "toolchain".to_string(),
+                    "component".to_string(),
+                    "add".to_string(),
+                    "lsp".to_string(),
+                ],
+            ),
+            &work,
+            &main_home,
+            &empty_dist,
+            &main_env,
+        ),
+        0,
+        &Option.Some("installed lsp in main\n".to_string()),
+        &empty_needles,
+    )
+    let mut main_fail_env = main_env.clone()
+    main_fail_env.push("FAKE_MAIN_FAIL=1".to_string())
+    expect64(
+        &mut checker,
+        "update main when up to date",
+        &run_tc(
+            &manager,
+            &List<String>.from(["toolchain".to_string(), "update".to_string(), "main".to_string()]),
+            &work,
+            &main_home,
+            &default_dist,
+            &main_fail_env,
+        ),
+        0,
+        &Option.Some(format("main: {} is up to date\n", main_version1)),
+        &empty_needles,
+    )
+    set_channel64(dist.as_str(), "main", main_rev2.as_str())
+    expect64(
+        &mut checker,
+        "update main builds the new commit",
+        &run_tc(
+            &manager,
+            &List<String>.from(["toolchain".to_string(), "update".to_string()]),
+            &work,
+            &main_home,
+            &default_dist,
+            &main_env,
+        ),
+        0,
+        &Option.Some(format("main: updated {} -> {}\n", main_version1, main_version2)),
+        &empty_needles,
+    )
+    checker.check(
+        read_text(format("{}/toolchains/sources/main/src/Cargo.toml", main_home).as_str()).contains("0.13.2")
+            && is_file(format("{}/toolchains/main/carrot-lsp{}", main_home, exe).as_str()),
+        "update main did not replace the source or keep the lsp component".to_string(),
+    )
+    expect64(
+        &mut checker,
+        "the updated main component runs",
+        &run_tc(
+            &lsp_proxy,
+            &List<String>.from(["+main".to_string(), "--stdio".to_string()]),
+            &work,
+            &main_home,
+            &default_dist,
+            &main_env,
+        ),
+        0,
+        &Option.Some(fake_line64("carrot-lsp", main_version2.as_str(), "--stdio", "main")),
+        &empty_needles,
+    )
+    set_channel64(dist.as_str(), "main", main_rev3.as_str())
+    expect64(
+        &mut checker,
+        "a failed main update",
+        &run_tc(
+            &manager,
+            &List<String>.from(["toolchain".to_string(), "update".to_string(), "main".to_string()]),
+            &work,
+            &main_home,
+            &default_dist,
+            &main_fail_env,
+        ),
+        1,
+        &Option.Some(String.new()),
+        &List<String>.from(["error: main: the main builder".to_string(), "failed".to_string()]),
+    )
+    expect64(
+        &mut checker,
+        "the old main survives a failed update",
+        &run_tc(
+            &manager,
+            &List<String>.from(["+main".to_string(), "x".to_string()]),
+            &work,
+            &main_home,
+            &default_dist,
+            &main_env,
+        ),
+        0,
+        &Option.Some(fake_line64("carrot", main_version2.as_str(), "x", "main")),
+        &empty_needles,
+    )
+    checker.check(
+        !main_build_left64(format("{}/toolchains/sources/main", main_home).as_str()),
+        "a failed main update left a build directory behind".to_string(),
+    )
+    expect64(
+        &mut checker,
+        "remove main removes its build tree",
+        &run_tc(
+            &manager,
+            &List<String>.from(["toolchain".to_string(), "remove".to_string(), "main".to_string()]),
+            &work,
+            &main_home,
+            &default_dist,
+            &main_env,
+        ),
+        0,
+        &Option.Some(
+            "removed main\nmain was the default toolchain; no default is set now\n".to_string(),
+        ),
+        &empty_needles,
+    )
+    checker.check(
+        !is_dir(format("{}/toolchains/main", main_home).as_str())
+            && !is_dir(format("{}/toolchains/sources", main_home).as_str()),
+        "remove main left its toolchain or build tree".to_string(),
+    )
+
     // --- Default, remove, which (TC6) ---
     expect64(
         &mut checker,
@@ -2218,7 +2526,7 @@ fn check_toolchain(_args: &List<String>): i32 {
         )
     }
     let self_show_expected = format(
-        "carrot toolchain {}\nhome: <work>/home-inst\ntoolchains: <work>/home-inst/toolchains\ntoolchain 0.4.1 0.4.1: <work>/home-inst/toolchains/0.4.1\nsettings: <work>/home-inst/toolchains/settings.toml\ndownloads: <work>/home-inst/toolchains/downloads\nreceipt: <work>/home-inst/toolchains/receipt\nproxy: <work>/inst/bin/carrot{}\nproxy: <work>/inst/bin/carrot-lsp{}\n{}",
+        "carrot toolchain {}\nhome: <work>/home-inst\ntoolchains: <work>/home-inst/toolchains\ntoolchain 0.4.1 0.4.1: <work>/home-inst/toolchains/0.4.1\nsettings: <work>/home-inst/toolchains/settings.toml\nsources: <work>/home-inst/toolchains/sources\ndownloads: <work>/home-inst/toolchains/downloads\nreceipt: <work>/home-inst/toolchains/receipt\nproxy: <work>/inst/bin/carrot{}\nproxy: <work>/inst/bin/carrot-lsp{}\n{}",
         own_version,
         exe,
         exe,
@@ -2358,6 +2666,8 @@ fn check_toolchain(_args: &List<String>): i32 {
 
     let _ = fs.create_dir_all(format("{}/git", inst_home).as_str())
     write_text(format("{}/git/cache.txt", inst_home).as_str(), "a git checkout\n")
+    let _ = fs.create_dir_all(format("{}/toolchains/sources/main/src", inst_home).as_str())
+    write_text(format("{}/toolchains/sources/main/src/Cargo.toml", inst_home).as_str(), "[workspace]\n")
     write_text(format("{}/toolchains/notes.txt", inst_home).as_str(), "mine\n")
     write_text(format("{}/other.txt", inst_bin).as_str(), "mine\n")
     expect64(
@@ -2400,6 +2710,7 @@ fn check_toolchain(_args: &List<String>): i32 {
         proxy,
         format("{}/carrot-lsp{}", inst_bin, exe),
         format("{}/toolchains/0.4.1", inst_home),
+        format("{}/toolchains/sources", inst_home),
         format("{}/toolchains/settings.toml", inst_home),
         format("{}/toolchains/receipt", inst_home),
     ] {
