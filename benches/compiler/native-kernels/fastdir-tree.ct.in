@@ -5,7 +5,9 @@ fn main() {
         let mut dir = DirBuilder.new(0)
         let mut rng = Rng { state: 7 }
         fill(&mut dir, &mut rng, 100000)
+        let finish_start = Instant.now()
         dir.finish()
+        let finish_elapsed = finish_start.elapsed().as_nanos()
         let elapsed = start.elapsed().as_nanos()
         let mut arena = Arena.new()
         let root = dir.commit(&mut arena)
@@ -26,5 +28,6 @@ fn main() {
             }
         }
         println("fastdir_tree {pass} {elapsed} {digest}")
+        println("fastdir_finish {pass} {finish_elapsed} {digest}")
     }
 }

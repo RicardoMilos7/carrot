@@ -12,33 +12,40 @@ def sample(program):
     values = defaultdict(list)
     for line in out.splitlines():
         kernel, trial, nanos, digest = line.split()
-        if int(trial):  # First invocation is warmup, independently in each fresh process.
-            values[kernel].append((int(nanos), int(digest)))
-    if not values:
-        raise ValueError(f"{program} reported no measured samples")
-    return values
+        rows = values[kernel]
+        if int(trial) != len(rows) or int(nanos) <= 0:
+            raise ValueError(f"{program}: unordered trial or nonpositive interval for {kernel}")
+        rows.append((int(nanos), int(digest)))
+    if not values or any(len(rows) < 2 for rows in values.values()):
+        raise ValueError(f"{program} needs a warmup and at least one measured sample per kernel")
+    if any(len({d for _, d in rows}) != 1 for rows in values.values()):
+        raise ValueError(f"{program} changed a result digest between trials")
+    return {kernel: rows[1:] for kernel, rows in values.items()}
 
 
 def compare(baseline, candidate, repetitions):
     runs = []
     for pair in range(repetitions):
-        paths = [baseline, candidate]
+        # Key by role, not path: even an A/A test must run two independent processes.
+        paths = [("baseline", baseline), ("candidate", candidate)]
         if pair % 2:
             paths.reverse()
-        data = {exe: sample(exe) for exe in paths}
-        base, cand = data[baseline], data[candidate]
-        if base.keys() != cand.keys():
-            raise ValueError("the two executables measured different workloads")
+        data = {role: sample(exe) for role, exe in paths}
+        base, cand = data["baseline"], data["candidate"]
+        if base.keys() != cand.keys() or (runs and base.keys() != runs[0].keys()):
+            raise ValueError("different workloads between runs")
         result = {}
         for kernel in sorted(base):
             left, right = base[kernel], cand[kernel]
-            ds = {d for _, d in left + right}
-            if len(ds) != 1 or len(left) != len(right):
-                raise ValueError(f"{kernel}: result mismatch")
+            digest = left[0][1]
+            if (right[0][1] != digest or len(left) != len(right)
+                    or (runs and (runs[0][kernel]["digest"] != digest
+                                  or len(runs[0][kernel]["baseline_ns"]) != len(left)))):
+                raise ValueError(f"{kernel}: result or trial count mismatch")
             result[kernel] = {
                 "baseline_ns": [t for t, _ in left],
                 "candidate_ns": [t for t, _ in right],
-                "digest": ds.pop(),
+                "digest": digest,
             }
         runs.append(result)
     summary = {}
