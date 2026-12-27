@@ -107,3 +107,72 @@ test "quad additive uses both source alpha conventions and preserves disjoint da
     let damage = List<u8>.from([80, 32, 64, 192, 16, 32, 64, 128, 0, 0, 255, 255, 16, 32, 64, 128, 16, 132, 64, 228])
     assert_eq(device.read_rgba_raw(&target)?, damage)?
 }
+
+#[
+    pass_env("CARROT_WGPU_LIBRARY"),
+    pass_env("CARROT_GPU_REQUIRE_QUAD_BLEND"),
+    pass_env("LIBGL_ALWAYS_SOFTWARE"),
+    pass_env("EGL_PLATFORM"),
+    pass_env("XDG_RUNTIME_DIR"),
+    pass_env("LD_LIBRARY_PATH"),
+    pass_env("LP_NUM_THREADS"),
+]
+test "LCD coverage blends each channel over an opaque target and keeps painter order" {
+    let mut device = quad_blend_device()?
+    // The coverage's own alpha means nothing.
+    let coverage: [u8; 8] = [255, 128, 0, 0, 0, 64, 255, 255]
+    let atlases = [device.rgba_texture(2, 1, coverage[0..8])?]
+    let target = device.render_target(6, 1)?
+    let mut batch = QuadBatch.new()
+    // A leading fill, two colours, a clipped mask, a translucent one, and a fill on top.
+    batch.rect(5.0, 0.0, 1.0, 1.0, 0.0, 0xffffffff)
+    batch.lcd_mask(0.0, 0.0, 2.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0xffffffff)
+    batch.lcd_mask(5.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.5, 1.0, 0x000000ff)
+    batch.clip(3.0, 0.0, 1.0, 1.0)
+    batch.lcd_mask(2.0, 0.0, 2.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0x000000ff)
+    batch.reset_clip()
+    batch.lcd_mask(4.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.5, 1.0, 0xff000080)
+    batch.rect(1.0, 0.0, 1.0, 1.0, 0.0, 0x0000ffff)
+    assert_eq(batch.draw_count(), 5)?
+    let expected = List<u8>.from([
+        255,
+        148,
+        60,
+        255,
+        0,
+        0,
+        255,
+        255,
+        20,
+        40,
+        60,
+        255,
+        20,
+        30,
+        0,
+        255,
+        138,
+        30,
+        60,
+        255,
+        0,
+        127,
+        255,
+        255,
+    ])
+    device.draw_batches(&target, &batch, atlases[0..1], 0x14283cff)?
+    let pixels = device.read_rgba_raw(&target)?
+    for i in 0..expected.len() {
+        assert((pixels[i] as i32 - expected[i] as i32).abs() <= 1, "byte {i}: {pixels[i]}, not {expected[i]}")?
+    }
+    // The single-atlas path and an additive batch draw the same text.
+    device.draw_batch(&target, &batch, &atlases[0], 0x14283cff)?
+    assert_eq(device.read_rgba_raw(&target)?, pixels)?
+    batch.clear()
+    batch.set_blend(QuadBlend.Additive)
+    batch.lcd_mask(0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.5, 1.0, 0xffffffff)
+    device.append_batch(&target, &batch, &atlases[0])?
+    let twice = device.read_rgba_raw(&target)?
+    assert((twice[1] as i32 - 201).abs() <= 1, "{twice[1]}")?
+    assert_eq((twice[0], twice[2], twice[3]), (pixels[0], pixels[2], 255))?
+}

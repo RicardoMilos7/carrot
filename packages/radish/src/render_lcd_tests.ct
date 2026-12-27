@@ -1,0 +1,209 @@
+//! LCD text: per-channel coverage on opaque frames, the grayscale masks everywhere else, and the
+//! same pixels from both compositors.
+priv use std.env
+
+priv use fonts.{SansWeight, SubpixelOrder}
+priv use gpu.{Backend, Device}
+priv use graphics.{ColorType, Image, compare_images}
+
+priv use render_cpu.{Software, paint_rgb565_rows}
+priv use render_fonts.TextFace
+priv use render_gpu.GpuPainter
+priv use render_list.{DisplayList, Scissor}
+priv use render_text.{BaselinePositioning, TextAntialiasing, TextAtlas, TextPositioning}
+
+priv const RGB: TextAntialiasing = TextAntialiasing.Lcd(SubpixelOrder.Rgb)
+priv const BGR: TextAntialiasing = TextAntialiasing.Lcd(SubpixelOrder.Bgr)
+
+priv fn atlas(mode: TextAntialiasing): TextAtlas {
+    let mut atlas = TextAtlas.new()
+    atlas.use_text_face(TextFace.Sans)
+    let _ = atlas.set_text_antialiasing(mode)
+    atlas
+}
+
+priv fn draw(atlas: &mut TextAtlas, background: u32, ink: u32): DisplayList {
+    let mut list = DisplayList.new(150, 60, background)
+    list.scale(1.25)
+    let _ = atlas.line(&mut list, "Filter objects", 4.0, 3.0, 0.0, 18.0, 0.0, 13.0, ink)
+    let _ = atlas.line(&mut list, "Wavy @8", 4.3, 22.0, 0.0, 18.0, 0.0, 12.0, ink, SansWeight.SemiBold)
+    atlas.finish(&mut list)
+    list
+}
+
+priv fn fresh(mode: TextAntialiasing, background: u32, ink: u32): DisplayList {
+    let mut labels = atlas(mode)
+    draw(&mut labels, background, ink)
+}
+
+priv fn pixels(list: DisplayList): Image {
+    let mut cpu = Software.new()
+    cpu.paint(list)
+    cpu.image().unwrap()
+}
+
+test "LCD text blends one coverage for each stripe and mirrors with their order" {
+    let rgb = pixels(fresh(RGB, 0x000000ff, 0xffffffff))
+    let bgr = pixels(fresh(BGR, 0x000000ff, 0xffffffff))
+    let mut fringes: usize = 0
+    for i in 0..rgb.data.len() / 4 {
+        let (r, g, b) = (rgb.data[i * 4], rgb.data[i * 4 + 1], rgb.data[i * 4 + 2])
+        assert_eq((b, g, r), (bgr.data[i * 4], bgr.data[i * 4 + 1], bgr.data[i * 4 + 2]))?
+        assert_eq(rgb.data[i * 4 + 3], 255)?
+        if r != b {
+            fringes += 1
+        }
+    }
+    assert(fringes > 100)?
+    // White on black shows the coverage itself, so any other pair of colors follows from it.
+    let mixes = [(32, 224), (192, 48), (64, 16)]
+    let tinted = pixels(fresh(RGB, 0x20c040ff, 0xe0301080))
+    for i in 0..tinted.data.len() / 4 {
+        for channel in 0 as usize..3 {
+            let (below, ink) = mixes[channel]
+            let covered = rgb.data[i * 4 + channel] as i32 * 128
+            let expected = (below * (65025 - covered) + ink * covered + 32512) / 65025
+            // Neighbouring masks overlap, so a pixel can round twice.
+            assert((tinted.data[i * 4 + channel] as i32 - expected).abs() <= 2)?
+        }
+    }
+}
+
+test "LCD text is opt-in, keeps its width, and clears old masks when it changes" {
+    let mut labels = atlas(TextAntialiasing.Grayscale)
+    let before = draw(&mut labels, 0xffffffff, 0x000000ff)
+    let grey = pixels(before.clone())
+    for i in 0..grey.data.len() / 4 {
+        assert_eq(grey.data[i * 4], grey.data[i * 4 + 2])?
+    }
+    let width = labels.metrics("Filter objects", 16.25).0
+    assert(labels.set_text_antialiasing(RGB))?
+    assert(!labels.set_text_antialiasing(RGB))?
+    assert_eq(labels.metrics("Filter objects", 16.25).0, width)?
+    let after = pixels(draw(&mut labels, 0xffffffff, 0x000000ff))
+    assert(!compare_images(&after, &grey, 0).matches())?
+    // The recorded list still owns its grayscale masks.
+    assert(compare_images(&pixels(before), &grey, 0).matches())?
+    assert(labels.set_text_antialiasing(TextAntialiasing.Grayscale))?
+    assert(compare_images(&pixels(draw(&mut labels, 0xffffffff, 0x000000ff)), &grey, 0).matches())?
+}
+
+test "text that LCD masks cannot draw uses the ordinary grayscale masks" {
+    let mut lcd = atlas(RGB)
+    let mut grey = atlas(TextAntialiasing.Grayscale)
+    for background in [0 as u32, 0x20304080, 0xffffff00] {
+        let a = pixels(draw(&mut lcd, background, 0x4080c0ff))
+        let b = pixels(draw(&mut grey, background, 0x4080c0ff))
+        assert(compare_images(&a, &b, 0).matches(), "{background}")?
+    }
+    // A resized replay falls back too. At its own size it keeps LCD coverage, even when the
+    // recorded list was transparent.
+    for zoom in [0.5, 1.0, 2.0] {
+        let mut a = DisplayList.new(300, 120, 0xffffffff)
+        a.replay(&draw(&mut lcd, 0, 0x102030ff), 0.0, 0.0, zoom)
+        let mut b = DisplayList.new(300, 120, 0xffffffff)
+        b.replay(&draw(&mut grey, 0, 0x102030ff), 0.0, 0.0, zoom)
+        assert_eq(compare_images(&pixels(a), &pixels(b), 0).matches(), zoom != 1.0)?
+    }
+    // Faces without LCD masks, such as the embedded one, are unchanged.
+    lcd.use_text_face(TextFace.Embedded)
+    grey.use_text_face(TextFace.Embedded)
+    let a = pixels(draw(&mut lcd, 0xffffffff, 0x000000ff))
+    let b = pixels(draw(&mut grey, 0xffffffff, 0x000000ff))
+    assert(compare_images(&a, &b, 0).matches())?
+}
+
+test "quarter positioning moves LCD coverage without losing weight" {
+    let mut totals = List<i64>.new()
+    for quarters in [false, true] {
+        let mut labels = atlas(RGB)
+        if quarters {
+            let _ = labels.set_text_positioning(TextPositioning.QuarterCoverage)
+            let _ = labels.set_baseline_positioning(BaselinePositioning.QuarterCoverage)
+        }
+        let mut list = DisplayList.new(40, 40, 0x000000ff)
+        let _ = labels.text(&mut list, "l", 10.25, 25.75, 16.0, 0xffffffff)
+        let mut total: i64 = 0
+        let image = pixels(list)
+        for (i, byte) in image.data.iter().enumerate() {
+            total += if i % 4 == 3 { 0 } else { byte as i64 }
+        }
+        totals.push(total)
+    }
+    assert((totals[0] - totals[1]).abs() * 100 < totals[0], "{totals:?}")?
+}
+
+test "RGB565 rows and an unchanged repaint agree with the LCD frame" {
+    let scene = fresh(RGB, 0x18202aff, 0xe8ecf0ff)
+    let full = pixels(scene.clone())
+    assert(paint_rgb565_rows(&scene, Scissor.new(0, 0, 150, 60), |x, y, row| {
+            for i in 0..row.len() {
+                let at = (y as usize * 150 + x as usize + i) * 4
+                assert_eq(row[i] >> 11, full.data[at] as u16 >> 3)
+                assert_eq(row[i] & 31, full.data[at + 2] as u16 >> 3)
+            }
+        }))?
+    let mut cpu = Software.new()
+    cpu.paint(scene.clone())
+    cpu.paint(scene)
+    assert_eq(cpu.stats.drawn, 0)?
+}
+
+#[
+    pass_env("CARROT_UI_REQUIRE_GPU"),
+    pass_env("CARROT_UI_TEST_BACKEND"),
+    pass_env("CARROT_WGPU_LIBRARY"),
+    pass_env("LIBGL_ALWAYS_SOFTWARE"),
+    pass_env("EGL_PLATFORM"),
+    pass_env("XDG_RUNTIME_DIR"),
+    pass_env("XDG_CACHE_HOME"),
+    pass_env("MESA_SHADER_CACHE_DIR"),
+    pass_env("LP_NUM_THREADS"),
+    pass_env("LD_LIBRARY_PATH"),
+]
+test "GPU LCD text matches software, also in damage, and is grayscale on a transparent target" {
+    let backend = match env.get("CARROT_UI_TEST_BACKEND") {
+        Option.Some(name) => if name.as_str() == "gl" { Backend.GL } else { Backend.Vulkan }
+        Option.None => Backend.Auto,
+    }
+    let mut device = match Device.open(backend) {
+        Result.Ok(device) => device,
+        Result.Err(reason) => {
+            if env.get("CARROT_UI_REQUIRE_GPU").is_some() {
+                panic(format("GPU required but unavailable: {}", reason).as_str())
+            }
+            skip("No GPU adapter; use CARROT_UI_REQUIRE_GPU=1 to require the parity test")
+        }
+    }
+    let target = device.render_target(150, 60)?
+    let mut gpu = GpuPainter.new()
+    let mut cpu = Software.new()
+    let mut labels = atlas(RGB)
+    // Two text colors, translucent ink, and controls between and over the glyphs. The last frame
+    // only changes one line, which repaints part of the target.
+    let scenes: [(u32, u32); 5] = [
+        (0xffffffff, 0x101418ff),
+        (0x18202aff, 0xe8ecf0ff),
+        (0x18202aff, 0x40a0ffb0),
+        (0x18202aff, 0xe8ecf0ff),
+        (0x18202aff, 0xe8ecf0fe),
+    ]
+    for (background, ink) in scenes {
+        let mut list = draw(&mut labels, background, ink)
+        list.rect(20.0, 8.0, 40.0, 10.0, 3.0, 0xff800060)
+        let _ = labels.line(&mut list, "Over", 60.0, 20.0, 0.0, 18.0, 0.0, 14.0, 0xc02010ff, SansWeight.Medium)
+        labels.finish(&mut list)
+        gpu.paint(list.clone(), &mut device, &target)?
+        cpu.paint(list)
+        let actual = Image.from_raw(150, 60, ColorType.Rgba8, device.read_rgba(&target)?).unwrap()
+        let diff = compare_images(&actual, &cpu.image().unwrap(), 2)
+        assert(diff.matches(), "{background} {ink}: {diff:?}")?
+    }
+    // Nothing is left of LCD on a transparent target: the bytes are those of grayscale text.
+    let mut shots = List<List<u8>>.new()
+    for mode in [RGB, TextAntialiasing.Grayscale] {
+        gpu.paint(fresh(mode, 0, 0x40a0ffff), &mut device, &target)?
+        shots.push(device.read_rgba_raw(&target)?)
+    }
+    assert(shots[0] == shots[1])?
+}

@@ -1,0 +1,338 @@
+//! Horizontal grid fitting for Carrot Sans. Every vertical stem, straight or the side of a round letter,
+//! gets the same whole-pixel width and starts on a pixel boundary. The points between stems are
+//! interpolated along their own contour, as TrueType's IUP does, so two stems at different heights
+//! (the bowls of an `8`) move independently.
+
+/// A stretch of outline that runs straight up or down: a stem's side, or the extreme of a curve, whose
+/// control points share its x.
+priv struct Edge {
+    x: f64,
+    low: f64,
+    high: f64,
+    up: bool,
+    points: List<usize>,
+}
+
+/// Two facing edges with ink between them, and the pixel column the left one moves to.
+priv struct Stem : Copy, Clone {
+    left: usize,
+    right: usize,
+    low: f64,
+    high: f64,
+    width: f64,
+    // Where the left edge would be if the fitted stem kept its exact center.
+    ideal: f64,
+    at: f64,
+}
+
+// In ems. A longer drift or a shorter run is a diagonal or a corner, not an edge.
+priv const DRIFT: f64 = 0.008
+priv const SHORTEST: f64 = 0.03
+priv const OVERLAP: f64 = 0.015
+// A crossbar or a bowl cuts one side of a stem into edges that can be this far apart.
+priv const SAME_SIDE: f64 = 0.012
+// A stroke whose width differs more than this from the standard stem (a dot, the thin parts of an `@`)
+// keeps a width of its own.
+priv const OWN_WIDTH: f64 = 0.2
+// Stems this wide are already sharp, and rounding them would only change the letter.
+priv const WIDEST: f64 = 4.0
+// The search below tries two columns for each stem.
+priv const MOST_STEMS: usize = 8
+
+/// The whole-pixel width of every stem at this size, or None when the text is too large to fit.
+priv fn stem_pixels(standard: f64, scale: f64): Option<f64> {
+    let width = standard * scale
+    if width > WIDEST {
+        Option.None
+    } else {
+        Option.Some(whole(width))
+    }
+}
+
+// A near tie goes to the thinner stem: one pixel too many closes the gaps between small letters,
+// and makes Regular as heavy as Medium.
+priv fn whole(width: f64): f64 {
+    (width - 0.05).round().max(1.0)
+}
+
+priv fn edges(xs: &List<f64>, ys: &List<f64>, ends: &List<usize>, units: f64): List<Edge> {
+    let mut found = List<Edge>.new()
+    let mut first: usize = 0
+    for last in ends.iter() {
+        let n = last + 1 - first
+        // 1 up, -1 down, 0 for anything that is not close to vertical.
+        let mut heading = List<i32>.with_capacity(n)
+        for i in 0..n {
+            let a = first + i
+            let b = first + (i + 1) % n
+            let dy = ys[b] - ys[a]
+            let steep = (xs[b] - xs[a]).abs() <= 0.1 * dy.abs() && dy != 0.0
+            heading.push(if !steep { 0 } else if dy > 0.0 { 1 } else { -1 })
+        }
+        // Start between runs, so that none is cut in two where the contour closes.
+        let mut start: usize = 0
+        while start < n && heading[start] == heading[(start + n - 1) % n] {
+            start += 1
+        }
+        let mut i: usize = 0
+        while start < n && i < n {
+            let way = heading[(start + i) % n]
+            if way == 0 {
+                i += 1
+                continue
+            }
+            let from = first + (start + i) % n
+            let mut points = List<usize>.from([from])
+            let mut left = xs[from]
+            let mut right = left
+            while i < n && heading[(start + i) % n] == way {
+                let next = first + (start + i + 1) % n
+                let low = left.min(xs[next])
+                let high = right.max(xs[next])
+                if high - low > DRIFT * units {
+                    break
+                }
+                left = low
+                right = high
+                points.push(next)
+                i += 1
+            }
+            if points.len() == 1 {
+                i += 1
+                continue
+            }
+            let a = ys[from]
+            let b = ys[points[points.len() - 1]]
+            if (b - a).abs() >= SHORTEST * units {
+                found.push(Edge { x: 0.5 * (left + right), low: a.min(b), high: a.max(b), up: way > 0, points })
+            }
+        }
+        first = last + 1
+    }
+    found
+}
+
+priv fn facing(a: &Edge, b: &Edge, units: f64): bool {
+    a.high.min(b.high) - a.low.max(b.low) >= OVERLAP * units
+}
+
+// Outlines keep their ink on the right of the direction of travel, so a stem's left edge goes up.
+priv fn stems(edges: &List<Edge>, standard: f64, units: f64, scale: f64, width: f64): List<Stem> {
+    let mut found = List<Stem>.new()
+    for (i, left) in edges.iter().enumerate() {
+        if !left.up {
+            continue
+        }
+        let mut best: Option<usize> = Option.None
+        let mut near = 1.5 * standard
+        for (j, right) in edges.iter().enumerate() {
+            let gap = right.x - left.x
+            if !right.up && gap >= 0.6 * standard && gap < near && facing(left, right, units) {
+                near = gap
+                best = Option.Some(j)
+            }
+        }
+        if let Option.Some(j) = best {
+            let right = &edges[j]
+            let low = left.low.min(right.low)
+            let high = left.high.max(right.high)
+            // A crossbar cuts a stem into pieces, which stay one stem.
+            let known = found
+                .iter()
+                .position(|stem: Stem| {
+                    (edges[stem.left].x - left.x).abs() <= SAME_SIDE * units
+                        && (edges[stem.right].x - right.x).abs() <= SAME_SIDE * units
+                })
+            if let Option.Some(k) = known {
+                found[k].low = found[k].low.min(low)
+                found[k].high = found[k].high.max(high)
+                continue
+            }
+            let exact = right.x - left.x
+            let own = (exact - standard).abs() > OWN_WIDTH * standard
+            let width = if own { whole(exact * scale) } else { width }
+            let ideal = 0.5 * (left.x + right.x) * scale - 0.5 * width
+            found.push(Stem {
+                left: i,
+                right: j,
+                low,
+                high,
+                width,
+                ideal,
+                at: ideal.round(),
+            })
+        }
+    }
+    found.sort_by(|a: &Stem, b: &Stem|: Ordering {
+        if a.ideal < b.ideal {
+            Ordering.Less
+        } else if a.ideal > b.ideal {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    })
+    found
+}
+
+// Choose a column on either side of each stem's ideal place. Moving a stem, changing the distance
+// between two of them, and making the even counters of an `m` uneven all cost the squared error, the
+// first counting double so that a letter does not drift.
+// Returns false when no choice keeps a pixel of space between neighbours.
+priv fn place(stems: &mut List<Stem>): bool {
+    let n = stems.len()
+    if n == 0 || n > MOST_STEMS {
+        return false
+    }
+    let mut best = f64.INFINITY
+    let mut choice: usize = 0
+    for bits in 0..(1 as usize) << n {
+        let mut cost = 0.0
+        for i in 0..n {
+            let miss = column(&stems[i], bits, i) - stems[i].ideal
+            cost += 2.0 * miss * miss
+            for j in i + 1..n {
+                let gap = column(&stems[j], bits, j) - column(&stems[i], bits, i)
+                let level = stems[i].low < stems[j].high && stems[j].low < stems[i].high
+                if level && gap < stems[i].width + 1.0 {
+                    cost = f64.INFINITY
+                }
+                let change = gap - (stems[j].ideal - stems[i].ideal)
+                cost += change * change
+            }
+            if i + 2 < n {
+                let a = column(&stems[i], bits, i) - stems[i].ideal
+                let b = column(&stems[i + 1], bits, i + 1) - stems[i + 1].ideal
+                let c = column(&stems[i + 2], bits, i + 2) - stems[i + 2].ideal
+                let uneven = a - 2.0 * b + c
+                cost += uneven * uneven
+            }
+        }
+        if cost < best {
+            best = cost
+            choice = bits
+        }
+    }
+    if best == f64.INFINITY {
+        return false
+    }
+    for i in 0..n {
+        stems[i].at = column(&stems[i], choice, i)
+    }
+    true
+}
+
+priv fn column(stem: &Stem, bits: usize, index: usize): f64 {
+    stem.ideal.floor() + ((bits >> index) & 1) as f64
+}
+
+/// Scale design-unit x coordinates to pixels with every stem on whole pixels. `standard` is the
+/// weight's stem width and `width` its `stem_pixels`. A glyph without stems is only scaled.
+priv fn fit_stems(
+    xs: &List<f64>,
+    ys: &List<f64>,
+    ends: &List<usize>,
+    units: f64,
+    scale: f64,
+    standard: f64,
+    width: f64,
+): List<f64> {
+    let count = xs.len()
+    let mut out = List<f64>.with_capacity(count)
+    for x in xs.iter() {
+        out.push(x * scale)
+    }
+    let edges = edges(xs, ys, ends, units)
+    let mut stems = stems(&edges, standard, units, scale, width)
+    if !place(&mut stems) {
+        return out
+    }
+    let mut moved = List<bool>.new()
+    moved.resize(count, false)
+    for edge in edges.iter() {
+        for stem in stems.iter() {
+            let (side, target) = if edge.up {
+                (&edges[stem.left], stem.at)
+            } else {
+                (&edges[stem.right], stem.at + stem.width)
+            }
+            let beside = edge.high.min(stem.high) - edge.low.max(stem.low) >= OVERLAP * units
+            if (edge.x - side.x).abs() <= SAME_SIDE * units && beside {
+                for point in edge.points.iter() {
+                    out[point] = target
+                    moved[point] = true
+                }
+                break
+            }
+        }
+    }
+    let mut first: usize = 0
+    for last in ends.iter() {
+        interpolate(&mut out, &moved, xs, &stems, first, last, scale)
+        first = last + 1
+    }
+    out
+}
+
+// Carry the points between two moved ones along; a contour with none (an accent) follows its nearest stem.
+priv fn interpolate(
+    out: &mut List<f64>,
+    moved: &List<bool>,
+    xs: &List<f64>,
+    stems: &List<Stem>,
+    first: usize,
+    last: usize,
+    scale: f64,
+) {
+    let n = last + 1 - first
+    let mut anchor: Option<usize> = Option.None
+    let mut low = f64.INFINITY
+    let mut high = -f64.INFINITY
+    for i in first..last + 1 {
+        if moved[i] && anchor.is_none() {
+            anchor = Option.Some(i - first)
+        }
+        low = low.min(xs[i] * scale)
+        high = high.max(xs[i] * scale)
+    }
+    let Option.Some(start) = anchor else {
+        let mut near = f64.INFINITY
+        let mut shift = 0.0
+        for stem in stems.iter() {
+            let away = (stem.ideal - 0.5 * (low + high)).abs()
+            if away < near {
+                near = away
+                shift = stem.at - stem.ideal
+            }
+        }
+        for i in first..last + 1 {
+            out[i] += shift
+        }
+        return
+    }
+    let mut a = first + start
+    let mut step: usize = 1
+    while step <= n {
+        let mut span = step
+        while !moved[first + (start + span) % n] {
+            span += 1
+        }
+        let b = first + (start + span) % n
+        let (from, to) = if xs[a] <= xs[b] { (a, b) } else { (b, a) }
+        let (x0, x1) = (xs[from] * scale, xs[to] * scale)
+        let (y0, y1) = (out[from], out[to])
+        for k in step..span {
+            let i = first + (start + k) % n
+            let x = xs[i] * scale
+            out[i] = if x <= x0 {
+                x + y0 - x0
+            } else if x >= x1 {
+                x + y1 - x1
+            } else {
+                y0 + (x - x0) * (y1 - y0) / (x1 - x0)
+            }
+        }
+        a = b
+        step = span + 1
+    }
+}

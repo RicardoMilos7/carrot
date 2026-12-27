@@ -37,8 +37,10 @@ a replacement glyph for unsupported content. Use a native face for complex-scrip
 `Font.sans(size, weight)` is Carrot Sans: Inter 4.1 outlines in three weights (`SansWeight.Regular`, `Medium` and
 `SemiBold`) with kerning, built into the package. It needs no system font and no HarfBuzz or FreeType, so it draws
 the same pixels on every machine, which makes it the default face of Radish windows. Outlines are rasterized at the
-exact pixel size; at 72 pixels and below the baseline, x-height and cap height land on whole pixels unless hinting is
-`Hinting.None`.
+exact pixel size. `Hinting.Default`, which it starts with, puts the baseline, x-height and cap height on whole
+pixels up to 72 pixels, and gives the vertical stems of smaller text one whole-pixel width so that they stay
+sharp. `Hinting.Light` fits only the heights, and `Hinting.None` draws the exact outlines. None of them changes a
+width. `RasterOptions.new()` starts from `Light`, so set its `hinting` too when you pass one to Carrot Sans.
 
 ```carrot
 use fonts.{Font, SansWeight}
@@ -51,6 +53,27 @@ fn main() {
 
 It covers Latin, Greek and Cyrillic. Characters it lacks, such as Hebrew or symbols, are drawn from Carrot Mono in
 the same line. For complex scripts use a native face.
+
+### Rasterize for an LCD
+
+`font.rasterize_subpixels(id, order)` returns one coverage for each of a pixel's red, green and blue stripes, which
+is sharper than one coverage per pixel on a display that has them. Blend each channel of an **opaque** target by its
+own byte, and fall back to `rasterize` when it returns `None`:
+
+```carrot
+use fonts.{Font, SubpixelOrder}
+
+fn main() {
+    let font = Font.sans(14.0)
+    let id = font.shape("l").glyphs[0].id
+    if let Option.Some(mask) = font.rasterize_subpixels(id, SubpixelOrder.Rgb) {
+        println("{mask.width} by {mask.height} pixels, {mask.rgb.len()} bytes")
+    }
+}
+```
+
+Radish does this for you with
+[`Renderer.set_text_antialiasing`](../../radish/docs/rendering/#use-lcd-text).
 
 ## Use a system font
 
@@ -202,8 +225,8 @@ Gamma must be finite in [0.1,10], contrast in [0,4]; invalid values return
 and contrast around 0.5, preserving exact transparent/opaque endpoints. Default
 (1,1) allocates no table; custom coverage uses one immutable 256-entry lookup,
 not per-pixel powers. It does not change layout, intrinsic COLR colors/palette
-opacity, or perform RGB display color management. RGB LCD antialiasing and
-fractional-origin rasterization remain separate work.
+opacity, or perform RGB display color management. Fractional-origin
+rasterization remains separate work.
 
 ## Draw a native color glyph
 

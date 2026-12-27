@@ -248,11 +248,19 @@ can opt into `QuadBlend.Additive`, which sums the premultiplied RGB and
 alpha channels and clamps them to the target's range. The mode applies
 to the entire batch and survives `clear()`. Damage replacement is unblended.
 
+**GPU9a.** `QuadBatch.lcd_mask` samples an atlas of LCD coverage: a texel's red, green and blue are
+the coverages of those channels. With coverage `c`, tint color `t` and tint alpha `a`, each color
+channel of the target becomes `t * c * a + target * (1 - c * a)`. The atlas's alpha and alpha
+encoding are ignored, and so is the batch's blend. The target's alpha does not change, so the target
+must be opaque there. The tint is the pass's blend constant: masks of one color and atlas share a
+draw, and another color, or a fill or image between them, starts a new one. Browser and native
+devices draw the same, without an optional feature.
+
 **GPU10.** `draw_batch` clears, then draws a nonempty batch with one instanced
 draw of six procedural vertices. `append_batch` loads existing attachment
 contents. Sources are sampleable RGBA8 or BGRA8, distinct from the current
 attachment. A one-pixel white image suffices for an all-solid batch. The device
-lazily reuses a pipeline per used blend and alpha encoding, a sampler per
+lazily reuses a pipeline per used blend and alpha encoding, one for LCD masks, a sampler per
 used filter, the viewport uniform and a growing instance buffer. Each atlas
 lazily owns a bind group per used blend and filter. Updating its pixels does
 not invalidate the groups; dropping the texture releases them. Mixed encodings switch pipelines only between adjacent runs

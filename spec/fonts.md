@@ -31,6 +31,20 @@ the legacy 24px path. Advances, bearings, glyph ids, and invalid-size handling a
 [1,512], including NaN and infinity, select a 16-pixel default. Fixed masks and metrics let headless rendering
 tests run independently of installed fonts.
 
+`Font.sans(size, weight)` is Carrot Sans, embedded outlines rasterized at the exact size. Its hinting is
+`Hinting.Default` unless the caller chooses another, and `RasterOptions.new()` says `Light`:
+
+- `None` draws the exact outlines.
+- `Light` fits heights only, through 72 pixels: the baseline and the x-height land on whole pixel rows. The cap height
+  is the fitted x-height times the face's own cap-to-x ratio, rounded, so it is within half a pixel of that proportion.
+- `Default` also fits vertical stems while the standard stem of the weight (the width of its `l`) is at most 4
+  pixels: text up to 45, 37 and 31 pixels in Regular, Medium and SemiBold. Straight stems and the sides of round letters get one
+  whole-pixel width, at least one pixel, and start on a pixel column. A stroke whose width differs more than a fifth
+  from the standard, such as a dot, rounds its own width. Outline points between stems are interpolated. Diagonals and
+  horizontal strokes are not fitted. A glyph with more than eight stems, or whose stems would touch, keeps its shape.
+
+Hinting never changes advances, kerning or carets.
+
 ## FONT3. Native faces and ownership
 
 The native backend uses HarfBuzz OpenType shaping and FreeType 2 outline rasterization through an official C
@@ -84,8 +98,17 @@ Color loads retain the chosen hint target but explicitly render in NORMAL mode f
 `RasterOptions` additionally supplies finite grayscale gamma [0.1,10] and contrast [0,4]. An owned
 `Font.with_raster_options` rejects invalid values with `InvalidRasterOptions`, precomputes a 256-entry immutable
 lookup table for non-default coverage, and otherwise retains no table. It maps a^(1/gamma), then contrast around
-0.5 and clamps to [0,1]; 0 and 255 remain exact. This applies only to grayscale masks, not shaped metrics or
-intrinsic COLR colors/palette opacity. RGB LCD and fractional-origin rasterization are not supplied by this slice of #1727.
+0.5 and clamps to [0,1]; 0 and 255 remain exact. This applies only to coverage masks, not shaped metrics or
+intrinsic COLR colors/palette opacity. Fractional-origin rasterization is not supplied by this slice of #1727.
+
+`Font.rasterize_subpixels(id, order): Option<SubpixelBitmap>` gives LCD coverage: three bytes for each pixel, the
+coverage of its red, green and blue. `order` says which stripe is leftmost on the display, `SubpixelOrder.Rgb` (the
+default) or `Bgr`; the bytes stay in red, green, blue order either way. Carrot Sans samples its outline three times
+across a pixel, and filters across five samples (8, 77, 86, 77, 8 of 256) to limit color fringes, so the mask is one
+pixel wider than the ink on each side. Heights are fitted as in `rasterize`; stems are not, because their thirds
+already carry the position. `RasterOptions` curves apply to each channel. Native faces and Carrot Mono, including
+Carrot Mono glyphs inside a Carrot Sans line, return `None`; draw their grayscale mask instead. An LCD mask only blends
+correctly onto an opaque target, one texel to one pixel, on a display whose stripes stand upright.
 Unsupported pixel modes, invalid ids and empty glyphs produce empty masks. The bridge limits a coverage mask to 4096 per side.
 
 `pixel_size()` returns the physical size requested when opening the font, after fallback size validation.

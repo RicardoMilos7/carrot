@@ -53,6 +53,12 @@ priv const QUAD_FILTER_COUNT: u32 = 2
 priv const QUAD_SOURCE_OVER: u32 = 0
 priv const QUAD_ADDITIVE: u32 = 1
 priv const QUAD_BLEND_COUNT: u32 = 2
+// A run of LCD coverage is a third kind of source beside the two alpha encodings. It has one
+// pipeline, whatever the batch's blend.
+priv const QUAD_LCD: u32 = 2
+priv const QUAD_KIND_COUNT: u32 = 3
+priv const QUAD_PIPELINE_COUNT: usize = 5
+priv const QUAD_GROUP_COUNT: usize = 6
 priv const QUAD_BYTES: u64 = 64
 
 priv const HAS_PIPELINE: u32 = 1
@@ -237,7 +243,7 @@ priv struct Context : C, Copy {
     validation: CPtr<u8>,
     lost: CPtr<u8>,
     scope: CPtr<Scope>,
-    quads: [wb.WGPURenderPipeline; 4],
+    quads: [wb.WGPURenderPipeline; 5],
     replace_pipeline: wb.WGPURenderPipeline,
     replacement: wb.WGPUBindGroup,
     quad_samplers: [wb.WGPUSampler; 2],
@@ -302,7 +308,7 @@ priv struct Object : C, Copy {
     blit: wb.WGPURenderPipeline,
     surface_state: CPtr<SurfaceState>,
     source: wb.WGPUBindGroup,
-    paint: [wb.WGPUBindGroup; 4],
+    paint: [wb.WGPUBindGroup; 6],
     source_id: u64,
     view: wb.WGPUTextureView,
     mapping: CPtr<u8>,
@@ -359,6 +365,27 @@ priv struct PaintUniform : C, Copy {
 priv struct AtlasRun : C, Copy {
     start: usize,
     slot: usize,
+    // 0xRRGGBB01 for LCD coverage in that colour, 0 for an ordinary run.
+    lcd: u32,
+    pad: u32,
+}
+
+priv unsafe fn quad_kind(run: AtlasRun, atlas: CPtr<Object>): u32 {
+    if run.lcd != 0 {
+        QUAD_LCD
+    } else {
+        (*atlas).flags
+    }
+}
+
+priv fn quad_pipeline(blend: u32, kind: u32): usize {
+    let index = if kind == QUAD_LCD { 2 * QUAD_BLEND_COUNT } else { blend * 2 + kind }
+    index as usize
+}
+
+priv fn quad_group(blend: u32, kind: u32, filter: u32): usize {
+    let group = if kind == QUAD_LCD { QUAD_BLEND_COUNT } else { blend }
+    (group * QUAD_FILTER_COUNT + filter) as usize
 }
 
 priv struct Damage : C, Copy {
@@ -853,7 +880,7 @@ priv unsafe fn release_context(ctx: CPtr<Context>) {
         i += 1
     }
     i = 0
-    while i < 4 {
+    while i < QUAD_PIPELINE_COUNT {
         if !(*ctx).quads[i].is_null() {
             (*p).RenderPipelineRelease((*ctx).quads[i])
         }
@@ -974,7 +1001,7 @@ priv unsafe fn cgp_release(handle: CPtr<CVoid>) {
                 (*p).BufferUnmap((*obj).raw as wb.WGPUBuffer)
             }
             i = 0
-            while i < 4 {
+            while i < QUAD_GROUP_COUNT {
                 if !(*obj).paint[i].is_null() {
                     (*p).BindGroupRelease((*obj).paint[i])
                 }
@@ -3057,16 +3084,16 @@ priv unsafe fn prepare_replacement(ctx: CPtr<Context>): bool {
     true
 }
 
-priv unsafe fn prepare_quads(ctx: CPtr<Context>, bytes: u64, alpha_mask: u32, filter: u32, blend: u32): bool {
+priv unsafe fn prepare_quads(ctx: CPtr<Context>, bytes: u64, kinds: u32, filter: u32, blend: u32): bool {
     let p = procs_ptr()
     if bytes > (*ctx).limits.maxBufferSize {
         let _ = fail("quad batch exceeds device buffer limit")
         return false
     }
     let mut a: u32 = 0
-    while a < ALPHA_COUNT {
-        let index = blend * 2 + a
-        if (alpha_mask & (1 << a)) == 0 || !(*ctx).quads[index as usize].is_null() {
+    while a < QUAD_KIND_COUNT {
+        let index = quad_pipeline(blend, a)
+        if (kinds & (1 << a)) == 0 || !(*ctx).quads[index].is_null() {
             a += 1
             continue
         }
@@ -3095,11 +3122,18 @@ priv unsafe fn prepare_quads(ctx: CPtr<Context>, bytes: u64, alpha_mask: u32, fi
         (*layout).attributeCount = 6
         (*layout).attributes = (&attrs[0]) as CPtr<wb.WGPUVertexAttribute>
         let mut color = source_over()
-        if blend == QUAD_ADDITIVE {
+        if a == QUAD_LCD {
+            // The blend constant holds the text colour and the fragment one coverage per channel.
+            // The target is opaque, and keeps its alpha.
+            color.color.srcFactor = wb.WGPUBlendFactor_Constant
+            color.color.dstFactor = wb.WGPUBlendFactor_OneMinusSrc
+            color.alpha.srcFactor = wb.WGPUBlendFactor_Zero
+            color.alpha.dstFactor = wb.WGPUBlendFactor_One
+        } else if blend == QUAD_ADDITIVE {
             color.color.dstFactor = wb.WGPUBlendFactor_One
             color.alpha.dstFactor = wb.WGPUBlendFactor_One
         }
-        let fragment = if a == ALPHA_STRAIGHT { "fs" } else { "fs_premul" }
+        let fragment = if a == QUAD_LCD { "fs_lcd" } else if a == ALPHA_STRAIGHT { "fs" } else { "fs_premul" }
         let pipe = ui_pipeline_with_blend(
             ctx,
             FORMATS[0],
@@ -3112,7 +3146,7 @@ priv unsafe fn prepare_quads(ctx: CPtr<Context>, bytes: u64, alpha_mask: u32, fi
         if pipe.is_null() {
             return false
         }
-        (*ctx).quads[index as usize] = pipe
+        (*ctx).quads[index] = pipe
         a += 1
     }
     if (*ctx).quad_samplers[filter as usize].is_null() {
@@ -3149,10 +3183,10 @@ priv unsafe fn prepare_quads(ctx: CPtr<Context>, bytes: u64, alpha_mask: u32, fi
     true
 }
 
-priv unsafe fn prepare_paint(ctx: CPtr<Context>, atlas: CPtr<Object>, filter: u32, blend: u32): bool {
-    let index = blend * 2 + filter
-    let pipeline = blend * 2 + (*atlas).flags
-    if !(*atlas).paint[index as usize].is_null() {
+priv unsafe fn prepare_paint(ctx: CPtr<Context>, atlas: CPtr<Object>, filter: u32, blend: u32, kind: u32): bool {
+    let index = quad_group(blend, kind, filter)
+    let pipeline = quad_pipeline(blend, kind)
+    if !(*atlas).paint[index].is_null() {
         return true
     }
     let p = procs_ptr()
@@ -3169,7 +3203,7 @@ priv unsafe fn prepare_paint(ctx: CPtr<Context>, atlas: CPtr<Object>, filter: u3
     (*(entries + 1)).textureView = (*atlas).view
     (*(entries + 2)).sampler = (*ctx).quad_samplers[filter as usize]
     let desc = calloc(1, wb.WGPUBindGroupDescriptor.size()) as CPtr<wb.WGPUBindGroupDescriptor>
-    (*desc).layout = (*p).RenderPipelineGetBindGroupLayout((*ctx).quads[pipeline as usize], 0)
+    (*desc).layout = (*p).RenderPipelineGetBindGroupLayout((*ctx).quads[pipeline], 0)
     (*desc).entryCount = 3
     (*desc).entries = entries
     let fresh = (*p).DeviceCreateBindGroup((*ctx).device, desc)
@@ -3182,7 +3216,7 @@ priv unsafe fn prepare_paint(ctx: CPtr<Context>, atlas: CPtr<Object>, filter: u3
         }
         return false
     }
-    (*atlas).paint[index as usize] = fresh
+    (*atlas).paint[index] = fresh
     true
 }
 
@@ -3290,7 +3324,7 @@ priv unsafe fn native_cgp_paint_regions_blended(
             }
             i += 1
         }
-        let single = AtlasRun { start: 0, slot: 0 }
+        let single = AtlasRun { start: 0, slot: 0, lcd: 0, pad: 0 }
         let mut runs_ptr = runs
         let mut rcount = run_count
         if rcount == 0 {
@@ -3308,7 +3342,7 @@ priv unsafe fn native_cgp_paint_regions_blended(
             return 0
         }
         let mut previous: usize = 0
-        let mut alpha_mask: u32 = 0
+        let mut kinds: u32 = 0
         i = 0
         while i < rcount {
             let run = *((runs_ptr as CPtr<AtlasRun>) + i)
@@ -3325,7 +3359,7 @@ priv unsafe fn native_cgp_paint_regions_blended(
                 let _ = fail("expected a sampleable color atlas distinct from the current render attachment")
                 return 0
             }
-            alpha_mask = alpha_mask | (1 << (*src).flags)
+            kinds = kinds | (1 << quad_kind(run, src))
             previous = run.start
             i += 1
         }
@@ -3338,14 +3372,14 @@ priv unsafe fn native_cgp_paint_regions_blended(
         }
         let p = procs_ptr()
         if count != 0 {
-            if !prepare_quads(ctx, bytes as u64, alpha_mask, filter, blend) {
+            if !prepare_quads(ctx, bytes as u64, kinds, filter, blend) {
                 return 0
             }
             i = 0
             while i < rcount {
                 let run = *((runs_ptr as CPtr<AtlasRun>) + i)
                 let atlas = *((atlases + run.slot)) as CPtr<Object>
-                if !prepare_paint(ctx, atlas, filter, blend) {
+                if !prepare_paint(ctx, atlas, filter, blend, quad_kind(run, atlas)) {
                     return 0
                 }
                 i += 1
@@ -3389,21 +3423,25 @@ priv unsafe fn native_cgp_paint_regions_blended(
             }
         }
         if count != 0 {
-            let mut alpha = ALPHA_COUNT
+            let mut kind = QUAD_KIND_COUNT
             (*p).RenderPassEncoderSetVertexBuffer(pass, 0, (*ctx).instances, 0, bytes as u64)
             i = 0
             while i < rcount {
                 let run = *((runs_ptr as CPtr<AtlasRun>) + i)
                 let atlas = *((atlases + run.slot)) as CPtr<Object>
-                if alpha != (*atlas).flags {
-                    alpha = (*atlas).flags
-                    (*p).RenderPassEncoderSetPipeline(pass, (*ctx).quads[(blend * 2 + alpha) as usize])
+                if kind != quad_kind(run, atlas) {
+                    kind = quad_kind(run, atlas)
+                    (*p).RenderPassEncoderSetPipeline(pass, (*ctx).quads[quad_pipeline(blend, kind)])
+                }
+                if kind == QUAD_LCD {
+                    let tint = clear_color(run.lcd | 255, ALPHA_STRAIGHT)
+                    (*p).RenderPassEncoderSetBlendConstant(pass, (&tint) as CPtr<wb.WGPUColor>)
                 }
                 let end = if i + 1 == rcount { count } else { (*((runs_ptr as CPtr<AtlasRun>) + (i + 1))).start }
                 (*p).RenderPassEncoderSetBindGroup(
                     pass,
                     0,
-                    (*atlas).paint[(blend * 2 + filter) as usize],
+                    (*atlas).paint[quad_group(blend, kind, filter)],
                     0,
                     CPtr.null(),
                 )

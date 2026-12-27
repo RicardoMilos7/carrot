@@ -11,7 +11,9 @@ and [coordinate conventions](../../spec/fonts.md).
 | `font.line_height(): f64` | Ascent plus descent |
 | `font.shape(text: str): GlyphRun` | Width, ascent, descent and positioned glyphs |
 | `font.rasterize(id: u32): Bitmap` | Owned 8-bit coverage and signed bearings |
+| `font.rasterize_subpixels(id: u32, order: SubpixelOrder = SubpixelOrder.Rgb): Option<SubpixelBitmap>` | LCD coverage, three bytes for each pixel, from Carrot Sans; `None` for other faces |
 | `font.rasterize_color(id: u32, max_bytes: usize = 4194304): Option<ColorBitmap>` | Straight RGBA8 and signed bearings from an available native color glyph, or `None` |
+| `Font.sans(size: f64, weight: SansWeight = SansWeight.Regular): Font` | Carrot Sans, the embedded proportional UI face, with `Hinting.Default` |
 | `Font.system(size: f64): Font` | System sans-serif face, or the embedded mono face |
 | `Font.system_checked(size: f64): Result<Font, FontError>` | Native system face or an explicit size/backend/discovery error; never bitmap fallback |
 | `Font.open(path: str, size: f64): Result<Font, FontError>` | First face from a file |
@@ -23,7 +25,7 @@ and [coordinate conventions](../../spec/fonts.md).
 | `font.ascent(): f64`, `font.descent(): f64` | Primary face baseline metrics in physical pixels |
 | `font.metrics(): FontMetrics` | Primary ascent/descent, signed extra line gap and optional unhinted underline metrics |
 | `font.is_native(): bool` | Whether the font uses the HarfBuzz and FreeType bridge |
-| `font.with_hinting(mode: Hinting): Font` | Configure an owned font/family before cache ownership; `None`, `Light` (default), or `Default` normal grayscale hinting |
+| `font.with_hinting(mode: Hinting): Font` | Configure an owned font/family before cache ownership; `None`, `Light` (the default of native faces), or `Default` normal grayscale hinting, which in Carrot Sans also fits stems to whole pixels |
 | `font.hinting(): Hinting` | Requested immutable raster policy; shaping/caret metrics remain independent |
 | `RasterOptions.new(): RasterOptions` | Light hinting, identity grayscale gamma/contrast |
 | `font.with_raster_options(options: RasterOptions): Result<Font, FontError>` | Validate and configure owned hinting/grayscale coverage before cache ownership |

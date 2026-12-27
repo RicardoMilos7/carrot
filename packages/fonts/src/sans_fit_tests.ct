@@ -1,0 +1,155 @@
+//! Sharpness and proportions of hinted Carrot Sans at the sizes and display scales a UI uses.
+priv use fonts.{Bitmap, Font, Hinting, SansWeight, SubpixelOrder}
+priv use sans.{VerticalGrid, sans_glyph, standard_stem}
+priv use sans_fit.stem_pixels
+
+priv const WEIGHTS: [SansWeight; 3] = [SansWeight.Regular, SansWeight.Medium, SansWeight.SemiBold]
+
+// 11 to 14 logical pixels in half steps at 100%, 125%, 150% and 200%.
+priv fn ui_sizes(): List<f64> {
+    let mut sizes = List<f64>.new()
+    for scale in [1.0, 1.25, 1.5, 2.0] {
+        for half in 22..29 {
+            sizes.push(half as f64 * 0.5 * scale)
+        }
+    }
+    sizes
+}
+
+priv fn draw(font: &Font, letter: str): Bitmap {
+    font.rasterize(font.shape(letter).glyphs[0].id)
+}
+
+// Runs of ink in one row, as (first column, columns), and whether every pixel is nearly solid or empty.
+// The side of a round letter bends a little within its row, so `edge` says how much grey may stay.
+priv fn runs(mask: &Bitmap, row: usize, edge: u8): (List<(usize, usize)>, bool) {
+    let mut found = List<(usize, usize)>.new()
+    let mut solid = true
+    let mut start: Option<usize> = Option.None
+    for x in 0..mask.width + 1 {
+        let ink: u8 = if x < mask.width { mask.coverage[row * mask.width + x] } else { 0 }
+        solid = solid && (ink <= edge || ink >= 255 - edge)
+        if ink > 127 && start.is_none() {
+            start = Option.Some(x)
+        } else if ink <= 127 {
+            if let Option.Some(from) = start {
+                found.push((from, x - from))
+                start = Option.None
+            }
+        }
+    }
+    (found, solid)
+}
+
+test "capitals keep their proportion to the lowercase at every UI size" {
+    for weight in WEIGHTS {
+        for size in ui_sizes() {
+            let grid = VerticalGrid.new(weight, size, Hinting.Light)
+            let natural = grid.x_pixels * grid.cap_height / grid.x_height
+            assert((grid.cap_pixels - natural).abs() <= 0.5, "{weight:?} at {size}: {grid.cap_pixels} for {natural}")?
+        }
+    }
+    // Issue #2150: 12.5px at 125% drew 11-row capitals beside a 9-row x.
+    let font = Font.sans(15.625, SansWeight.Medium)
+    assert_eq((draw(&font, "H").top, draw(&font, "x").top), (12, 9))?
+}
+
+test "straight and round stems are solid and equally wide at every UI size" {
+    for weight in WEIGHTS {
+        for size in ui_sizes() {
+            let font = Font.sans(size, weight)
+            let width = stem_pixels(standard_stem(weight), size / 2048.0).unwrap() as usize
+            for (letter, count) in [
+                ("l", 1),
+                ("H", 2),
+                ("n", 2),
+                ("u", 2),
+                ("h", 2),
+                ("m", 3),
+                ("o", 2),
+                ("D", 2),
+                ("O", 2),
+            ] {
+                let mask = draw(&font, letter)
+                // Below the arches and crossbars, or through the widest part of a bowl.
+                let round = letter == "o" || letter == "O" || letter == "D"
+                let row = if letter == "u" {
+                    mask.height / 3
+                } else if round {
+                    mask.height / 2
+                } else {
+                    mask.height - 2
+                }
+                let (stems, solid) = runs(&mask, row, if round { 80 } else { 4 })
+                assert(solid, "{letter} {weight:?} at {size} has a grey stem")?
+                assert_eq(stems.len(), count as usize, "{letter} {weight:?} at {size}")?
+                for stem in stems {
+                    assert_eq(stem.1, width, "{letter} {weight:?} at {size}")?
+                }
+            }
+        }
+    }
+}
+
+test "fitting keeps the counters of an m even and a dot wider than a stem" {
+    for weight in WEIGHTS {
+        for size in ui_sizes() {
+            let mask = draw(&Font.sans(size, weight), "m")
+            let (stems, _) = runs(&mask, mask.height - 2, 4)
+            let (first, second) = ((stems[1].0 - stems[0].0) as i32, (stems[2].0 - stems[1].0) as i32)
+            assert((first - second).abs() <= 1, "{weight:?} at {size}: {first} and {second}")?
+        }
+    }
+    let font = Font.sans(28.0, SansWeight.Medium)
+    assert(draw(&font, ".").width > draw(&font, "l").width)?
+}
+
+test "stem fitting changes neither layout nor large text" {
+    for weight in WEIGHTS {
+        let fitted = Font.sans(16.25, weight)
+        let exact = Font.sans(16.25, weight).with_hinting(Hinting.None)
+        assert_eq(fitted.hinting(), Hinting.Default)?
+        assert_eq(fitted.measure("Filter objects"), exact.measure("Filter objects"))?
+        let large = Font.sans(48.0, weight)
+        let light = Font.sans(48.0, weight).with_hinting(Hinting.Light)
+        for letter in ["H", "o", "m", "@"] {
+            assert_eq(draw(&large, letter).coverage, draw(&light, letter).coverage)?
+        }
+        // No glyph drifts: its ink stays within a pixel of where the outline put it.
+        for glyph in 1..sans_glyph(weight, 'ž' as u32) {
+            let a = fitted.rasterize(glyph)
+            let b = exact.rasterize(glyph)
+            assert((a.left - b.left).abs() <= 1, "glyph {glyph}")?
+            assert((a.left + a.width as i32 - b.left - b.width as i32).abs() <= 1, "glyph {glyph}")?
+        }
+    }
+}
+
+test "subpixel masks follow the stripe order and keep a clear margin" {
+    let font = Font.sans(32.0)
+    let id = font.shape("l").glyphs[0].id
+    let rgb = font.rasterize_subpixels(id).unwrap()
+    let bgr = font.rasterize_subpixels(id, SubpixelOrder.Bgr).unwrap()
+    let grey = Font.sans(32.0).with_hinting(Hinting.Light).rasterize(id)
+    assert_eq((rgb.width, rgb.height, rgb.left, rgb.top), (grey.width + 2, grey.height, grey.left - 1, grey.top))?
+    let row = rgb.height / 2 * rgb.width * 3
+    for x in 0..rgb.width {
+        let at = row + x * 3
+        for channel in 0 as usize..3 {
+            assert_eq(rgb.rgb[at + channel], bgr.rgb[at + 2 - channel])?
+        }
+    }
+    // Read as subpixels from left to right, the stem rises once to full ink and falls once.
+    let across = rgb.width * 3
+    let mut peak: usize = 0
+    while peak + 1 < across && rgb.rgb[row + peak + 1] >= rgb.rgb[row + peak] {
+        peak += 1
+    }
+    assert_eq((rgb.rgb[row], rgb.rgb[row + peak], rgb.rgb[row + across - 1]), (0, 255, 0))?
+    for i in peak..across - 1 {
+        assert(rgb.rgb[row + i + 1] <= rgb.rgb[row + i])?
+    }
+    assert(font.rasterize_subpixels(font.shape(" ").glyphs[0].id).unwrap().rgb.is_empty())?
+    // A scalar drawn by Carrot Mono only has a grayscale mask.
+    assert(font.rasterize_subpixels(font.shape("א").glyphs[0].id).is_none())?
+}

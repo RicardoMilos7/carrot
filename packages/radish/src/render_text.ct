@@ -3,7 +3,7 @@
 
 priv use std.mem
 
-priv use fonts.{Bitmap, Font, LayoutCache, RasterOptions, SansWeight, WrappedLine}
+priv use fonts.{Bitmap, Font, LayoutCache, RasterOptions, SansWeight, SubpixelBitmap, SubpixelOrder, WrappedLine}
 priv use graphics.{ColorType, Image}
 
 priv use render_color.{ColorCache, ColorTile}
@@ -54,6 +54,35 @@ priv struct Slot : Copy, Clone {
     height: usize,
     left: i32,
     top: i32,
+    lcd: bool,
+}
+
+// One channel of a glyph's coverage, and where it lies in the tile being stored.
+priv struct Plane {
+    data: [u8],
+    width: usize,
+    height: usize,
+    stride: usize,
+    pixel: usize,
+    left: i32,
+    top: i32,
+}
+
+Plane {
+    priv fn at(&self, x: i32, y: i32): u32 {
+        let (column, row) = (x - self.left, y - self.top)
+        if column < 0 || row < 0 || column >= self.width as i32 || row >= self.height as i32 {
+            return 0
+        }
+        self.data[row as usize * self.stride + column as usize * self.pixel] as u32
+    }
+
+    // The coverage moved right and down by quarter pixels.
+    priv fn shifted(&self, x: i32, y: i32, phase_x: u32, phase_y: u32): u8 {
+        let row = (4 - phase_x) * self.at(x, y) + phase_x * self.at(x - 1, y)
+        let above = (4 - phase_x) * self.at(x, y - 1) + phase_x * self.at(x - 1, y - 1)
+        (((4 - phase_y) * row + phase_y * above + 8) / 16) as u8
+    }
 }
 
 priv struct Page {
@@ -73,31 +102,28 @@ Page {
         Page { pixels, front, changed: Scissor.new(0, 0, 0, 0), binding: Option.None, x: 0, y: 0, row: 0 }
     }
 
+    priv fn pack(
+        &mut self,
+        page: usize,
+        mask: &Bitmap,
+        lcd: &SubpixelBitmap,
+        phase_x: u32,
+        phase_y: u32,
+    ): Option<Slot> {
+        if lcd.width == 0 {
+            self.store(page, mask, phase_x, phase_y)
+        } else {
+            self.store_lcd(page, lcd, mask, phase_x, phase_y)
+        }
+    }
+
     // Pack tightly: shaders use nearest filtering, so neighbouring glyphs do not bleed into each other.
     priv fn store(&mut self, page: usize, mask: &Bitmap, phase_x: u32, phase_y: u32): Option<Slot> {
         let side = self.pixels.width() as usize
         let width = mask.width + if phase_x != 0 { 1 } else { 0 }
         let height = mask.height + if phase_y != 0 { 1 } else { 0 }
-        if width > side || height > side {
-            return Option.None
-        }
-        if self.x + width > side {
-            self.x = 0
-            self.y += self.row
-            self.row = 0
-        }
-        if self.y + height > side {
-            return Option.None
-        }
-        let slot = Slot {
-            page,
-            x: self.x,
-            y: self.y,
-            width,
-            height,
-            left: mask.left,
-            top: mask.top,
-        }
+        let (x, y) = self.reserve(width, height) orelse return Option.None
+        let slot = Slot { page, x, y, width, height, left: mask.left, top: mask.top, lcd: false }
         if phase_y == 0 {
             // Keep the original sampling loop for the default and horizontal-only paths.
             let mut y: usize = 0
@@ -121,16 +147,86 @@ Page {
         } else {
             self.vertical(&slot, mask, side, phase_x, phase_y)
         }
+        self.stored(&slot, width)
+        Option.Some(slot)
+    }
+
+    // The next free place on the shelves, or None if this page is full.
+    priv fn reserve(&mut self, width: usize, height: usize): Option<(usize, usize)> {
+        let side = self.pixels.width() as usize
+        if width > side || height > side {
+            return Option.None
+        }
+        if self.x + width > side {
+            self.x = 0
+            self.y += self.row
+            self.row = 0
+        }
+        if self.y + height > side {
+            return Option.None
+        }
+        Option.Some((self.x, self.y))
+    }
+
+    priv fn stored(&mut self, slot: &Slot, width: usize) {
         self.x += width
-        self.row = self.row.max(height)
+        self.row = self.row.max(slot.height)
         self.changed = self.changed.union(
-            Scissor.new(
-                slot.x as i32,
-                slot.y as i32,
-                (slot.x + slot.width) as i32,
-                (slot.y + slot.height) as i32,
-            ),
+            Scissor.new(slot.x as i32, slot.y as i32, (slot.x + width) as i32, (slot.y + slot.height) as i32),
         )
+    }
+
+    // Two tiles of one size side by side: the coverage of each channel, then the white grayscale
+    // mask that Quad.grayscale draws instead.
+    priv fn store_lcd(
+        &mut self,
+        page: usize,
+        lcd: &SubpixelBitmap,
+        grey: &Bitmap,
+        phase_x: u32,
+        phase_y: u32,
+    ): Option<Slot> {
+        let (left, top, width, height) = lcd_bounds(lcd, grey, phase_x, phase_y)
+        let (x, y) = self.reserve(2 * width, height) orelse return Option.None
+        let slot = Slot { page, x, y, width, height, left, top, lcd: true }
+        let side = self.pixels.width() as usize
+        for channel in 0 as usize..4 {
+            let plane = if channel < 3 {
+                Plane {
+                    data: lcd.rgb[channel..lcd.rgb.len()],
+                    width: lcd.width,
+                    height: lcd.height,
+                    stride: lcd.width * 3,
+                    pixel: 3,
+                    left: lcd.left - left,
+                    top: top - lcd.top,
+                }
+            } else {
+                Plane {
+                    data: grey.coverage.as_slice(),
+                    width: grey.width,
+                    height: grey.height,
+                    stride: grey.width,
+                    pixel: 1,
+                    left: grey.left - left,
+                    top: top - grey.top,
+                }
+            }
+            for row in 0..height {
+                for column in 0..width {
+                    let value = plane.shifted(column as i32, row as i32, phase_x, phase_y)
+                    let at = ((y + row) * side + x + column) * 4
+                    if channel < 3 {
+                        self.pixels.data[at + channel] = value
+                        self.pixels.data[at + 3] = 255
+                        self.pixels.data[at + width * 4 + channel] = 255
+                    } else {
+                        self.pixels.data[at + width * 4 + 3] = value
+                    }
+                }
+            }
+        }
+        self.stored(&slot, 2 * width)
         Option.Some(slot)
     }
 
@@ -190,6 +286,39 @@ Page {
     }
 }
 
+// The left, top, width and height that hold both masks of a glyph and their translated last column
+// and row.
+priv fn lcd_bounds(lcd: &SubpixelBitmap, grey: &Bitmap, phase_x: u32, phase_y: u32): (i32, i32, usize, usize) {
+    let left = lcd.left.min(grey.left)
+    let top = lcd.top.max(grey.top)
+    let right = (lcd.left + lcd.width as i32).max(grey.left + grey.width as i32)
+    let bottom = (lcd.top - lcd.height as i32).min(grey.top - grey.height as i32)
+    let width = (right - left) as usize + if phase_x != 0 { 1 } else { 0 }
+    let height = (top - bottom) as usize + if phase_y != 0 { 1 } else { 0 }
+    (left, top, width, height)
+}
+
+/// How the edges of glyphs are smoothed.
+///
+/// ```
+/// # use radish.{SubpixelOrder, TextAntialiasing, TextAtlas}
+/// let mut atlas = TextAtlas.new()
+/// assert_eq(atlas.text_antialiasing(), TextAntialiasing.Grayscale)
+/// assert(atlas.set_text_antialiasing(TextAntialiasing.Lcd(SubpixelOrder.Rgb)))
+/// ```
+enum TextAntialiasing : Copy, Clone, Eq, Debug {
+    /// One coverage per pixel. This is the default, and valid on every display and layer.
+    Grayscale,
+    /// One coverage for each of a pixel's red, green and blue stripes, in the display's order from
+    /// left to right. This is sharper on an LCD that has those stripes, and shows colored edges on
+    /// any other display.
+    ///
+    /// Carrot Sans has LCD masks; other faces keep grayscale ones. So does text on a list whose
+    /// background is not opaque, such as a memoized layer, and text that is replayed at another size.
+    /// On the GPU each change of text color is a separate draw.
+    Lcd(SubpixelOrder),
+}
+
 /// Horizontal placement of already rasterized grayscale and color glyphs.
 /// Shaped advances, hit testing and layout stay fractional in either mode.
 ///
@@ -215,8 +344,8 @@ enum BaselinePositioning : Copy, Clone, Eq, Debug {
     /// on the earlier row. No extra atlas row or vertical phase variant.
     Nearest,
     /// Translate raster coverage to the nearest physical quarter pixel
-    /// (ties toward increasing y). This can soften edges. It is not LCD
-    /// antialiasing or fractional-origin outline rasterization.
+    /// (ties toward increasing y). This can soften edges. It is not
+    /// fractional-origin outline rasterization.
     QuarterCoverage,
 }
 
@@ -232,6 +361,7 @@ enum BaselinePositioning : Copy, Clone, Eq, Debug {
 struct TextAtlas {
     priv positioning: TextPositioning,
     priv baseline_policy: BaselinePositioning,
+    priv antialiasing: TextAntialiasing,
     priv text_face: TextFace,
     priv pinned: bool,
     priv startup: Option<Shared<StartupFace>>,
@@ -255,6 +385,7 @@ TextAtlas {
         TextAtlas {
             positioning: TextPositioning.Snap,
             baseline_policy: BaselinePositioning.Nearest,
+            antialiasing: TextAntialiasing.Grayscale,
             text_face: TextFace.Embedded,
             pinned: false,
             startup: Option.None,
@@ -339,6 +470,30 @@ TextAtlas {
     /// Vertical glyph paint policy; using it never moves a laid-out caret.
     fn baseline_positioning(&self): BaselinePositioning {
         self.baseline_policy
+    }
+
+    /// Choose grayscale or LCD masks without changing shaped metrics.
+    /// Existing display lists retain their images. True means a redraw is needed.
+    ///
+    /// ```
+    /// # use radish.{SubpixelOrder, TextAntialiasing, TextAtlas}
+    /// let mut atlas = TextAtlas.new()
+    /// assert(atlas.set_text_antialiasing(TextAntialiasing.Lcd(SubpixelOrder.Bgr)))
+    /// assert(!atlas.set_text_antialiasing(TextAntialiasing.Lcd(SubpixelOrder.Bgr)))
+    /// ```
+    fn set_text_antialiasing(&mut self, antialiasing: TextAntialiasing): bool {
+        if self.antialiasing == antialiasing {
+            return false
+        }
+        self.antialiasing = antialiasing
+        self.slots.clear()
+        self.pages.clear()
+        true
+    }
+
+    /// Current smoothing of glyph edges; Grayscale is the default.
+    fn text_antialiasing(&self): TextAntialiasing {
+        self.antialiasing
     }
 
     /// Opt in to native color glyphs. Cap resident RGBA bytes across all
@@ -556,21 +711,33 @@ TextAtlas {
             return *cached
         }
         self.rasterized += 1
-        let mask = self.faces[face].runs.font().rasterize(glyph)
-        let mut slot = Slot { page: 0, x: 0, y: 0, width: 0, height: 0, left: 0, top: 0 }
+        let font = self.faces[face].runs.font()
+        let mask = font.rasterize(glyph)
+        let mut lcd = SubpixelBitmap { width: 0, height: 0, left: 0, top: 0, rgb: List<u8>.new() }
+        if let TextAntialiasing.Lcd(order) = self.antialiasing {
+            if let Option.Some(bitmap) = font.rasterize_subpixels(glyph, order) {
+                lcd = bitmap
+            }
+        }
+        let mut slot = Slot { page: 0, x: 0, y: 0, width: 0, height: 0, left: 0, top: 0, lcd: false }
         if mask.width > 0 && mask.height > 0 {
             let count = self.pages.len()
             let mut placed: Option<Slot> = Option.None
             if count > 0 {
                 let page_id = count - 1
-                placed = self.pages[count - 1].store(page_id, &mask, phase_x, phase_y)
+                placed = self.pages[count - 1].pack(page_id, &mask, &lcd, phase_x, phase_y)
             }
             if let Option.Some(packed) = placed {
                 slot = packed
             } else {
-                let height = mask.height + if phase_y != 0 { 1 } else { 0 }
-                let mut page = Page.new((mask.width + 1).max(height).max(256))
-                slot = page.store(count, &mask, phase_x, phase_y).unwrap()
+                let (width, height) = if lcd.width == 0 {
+                    (mask.width + 1, mask.height + if phase_y != 0 { 1 } else { 0 })
+                } else {
+                    let (_, _, width, height) = lcd_bounds(&lcd, &mask, phase_x, phase_y)
+                    (2 * width, height)
+                }
+                let mut page = Page.new(width.max(height).max(256))
+                slot = page.pack(count, &mask, &lcd, phase_x, phase_y).unwrap()
                 self.pages.push(page)
             }
         }
@@ -720,6 +887,7 @@ TextAtlas {
                     let id = self.pages[slot.page].bind(frame)
                     let w = slot.width as f64
                     let h = slot.height as f64
+                    let first = frame.len()
                     frame.sprite(
                         id,
                         slot.x as f64,
@@ -732,6 +900,9 @@ TextAtlas {
                         h / scale,
                         color,
                     )
+                    if slot.lcd {
+                        frame.mark_lcd(first)
+                    }
                 }
             }
             i += 1

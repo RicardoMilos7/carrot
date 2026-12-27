@@ -73,6 +73,11 @@ Source-over remains the default. The chosen blend survives `clear()`; put
 ordinary overlays in a separate source-over batch. A damage replacement
 still clears its region before applying the batch's blend.
 
+For LCD text, store each pixel's red, green and blue coverage in an RGBA atlas
+and draw it with `batch.lcd_mask(...)`, which takes the arguments of `image`.
+It blends each channel by its own coverage, needs an opaque target, and starts a
+new draw when the text color changes.
+
 For partial redraw, `device.draw_region(&target, &batch, textures.as_slice(), background, x, y, w, h)?`
 replaces just that rectangle, even for a transparent background. It also
 clips the entire batch to the rectangle, preserving everything outside it.

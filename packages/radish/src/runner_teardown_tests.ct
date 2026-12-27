@@ -108,6 +108,7 @@ priv fn retired_runner(): Runner<Document, Message> {
         gpu_capture: Option.None,
         fallback_reason: Option.None,
         follow_system_theme: true,
+        follow_text: false,
         services: Option.None,
         preview_handler: Option.None,
         preview: DropCue.new(),

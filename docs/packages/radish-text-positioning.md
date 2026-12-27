@@ -13,7 +13,8 @@ old display lists keep immutable images. Vertical placement is independent:
 `BaselinePositioning.Nearest` preserves the earlier-row half-pixel tie;
 `BaselinePositioning.QuarterCoverage` opts into filtering coverage between rows
 for a closer paint position without moving layout or carets. This is not
-true fractional-origin outline rasterization or RGB LCD antialiasing.
+true fractional-origin outline rasterization. LCD antialiasing is a separate
+choice, `set_text_antialiasing`, and works with either positioning.
 
 ## Reproducible coverage comparison
 

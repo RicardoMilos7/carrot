@@ -51,6 +51,9 @@ c {
         size: i32,
     ): i32
     priv fn SystemParametersInfoW(action: u32, param: u32, data: CPtr<CVoid>, win_ini: u32): i32
+    priv fn MonitorFromWindow(window: CPtr<CVoid>, flags: u32): CPtr<CVoid>
+    priv fn GetMonitorInfoW(monitor: CPtr<CVoid>, info: CPtr<MonitorInfoExW>): i32
+    priv fn EnumDisplaySettingsW(device: CPtr<u16>, mode: u32, out: CPtr<DevModeW>): i32
     priv fn GetDoubleClickTime(): u32
     priv fn GetSystemMetrics(index: i32): i32
     priv fn GetWindowLongPtrW(window: CPtr<CVoid>, index: i32): isize
@@ -530,6 +533,28 @@ struct HighContrastW : C {
     cb_size: u32,
     dw_flags: u32,
     default: CPtr<u16>,
+}
+
+struct MonitorInfoExW : C {
+    cb_size: u32,
+    monitor: [i32; 4],
+    work: [i32; 4],
+    flags: u32,
+    device: [u16; 32],
+}
+
+// The display member of DEVMODEW's first union.
+struct DevModeW : C {
+    device: [u16; 32],
+    spec_version: u16,
+    driver_version: u16,
+    size: u16,
+    driver_extra: u16,
+    fields: u32,
+    position: [i32; 2],
+    orientation: u32,
+    fixed_output: u32,
+    rest: [u32; 32],
 }
 
 struct GuidValue : C, Copy {
@@ -2763,6 +2788,73 @@ priv unsafe fn notify_platform(h: CPtr<Host>, title: CPtr<CChar>, message: CPtr<
         } else {
             fail("Notification service rejected request")
         }
+    }
+}
+
+// 0 for grayscale, 1 for red-green-blue stripes from left to right, 2 for blue-green-red.
+priv fn stripe_order(smoothing: bool, cleartype: bool, rgb: bool, orientation: u32): i32 {
+    // Quarter turns stack the stripes vertically, and half a turn reverses them.
+    if !smoothing || !cleartype || orientation == 1 || orientation == 3 {
+        0
+    } else if rgb == (orientation != 2) {
+        1
+    } else {
+        2
+    }
+}
+
+priv unsafe fn setting(action: u32): Option<u32> {
+    let mut value: u32 = 0
+    if SystemParametersInfoW(action, 0, (&mut value) as CPtr<u32> as CPtr<CVoid>, 0) != 0 {
+        Option.Some(value)
+    } else {
+        Option.None
+    }
+}
+
+priv unsafe fn window_orientation(window: CPtr<CVoid>): Option<u32> {
+    // The nearest monitor, also for a window that is off every screen.
+    let monitor = MonitorFromWindow(window, 2)
+    let mut info = MonitorInfoExW {
+        cb_size: MonitorInfoExW.size() as u32,
+        monitor: [0; 4],
+        work: [0; 4],
+        flags: 0,
+        device: [0; 32],
+    }
+    if monitor.is_null() || GetMonitorInfoW(monitor, (&mut info) as CPtr<MonitorInfoExW>) == 0 {
+        return Option.None
+    }
+    let mut mode = DevModeW {
+        device: [0; 32],
+        spec_version: 0,
+        driver_version: 0,
+        size: DevModeW.size() as u16,
+        driver_extra: 0,
+        fields: 0,
+        position: [0; 2],
+        orientation: 0,
+        fixed_output: 0,
+        rest: [0; 32],
+    }
+    // The current mode, which includes the rotation.
+    if EnumDisplaySettingsW((&info.device[0]) as CPtr<u16>, u32.MAX, (&mut mode) as CPtr<DevModeW>) == 0 {
+        return Option.None
+    }
+    Option.Some(mode.orientation)
+}
+
+c fn carrot_ui_text_stripes(id: u32): i32 {
+    unsafe {
+        let h = lookup(id)
+        if h.is_null() || os != Os.Windows || !(*h).live {
+            return 0
+        }
+        let smoothing = setting(0x4a) orelse return 0
+        let kind = setting(0x200a) orelse return 0
+        let order = setting(0x2012) orelse return 0
+        let orientation = window_orientation(native_hwnd(h)) orelse return 0
+        stripe_order(smoothing != 0, kind == 2, order == 1, orientation)
     }
 }
 
@@ -6211,6 +6303,20 @@ priv c fn fake_load_icon(module: CPtr<CVoid>, name: CPtr<u16>): CPtr<CVoid> {
 
 priv fn last_error_string(): String {
     unsafe { CStr.to_string(carrot_ui_error()) }
+}
+
+test "text stripes follow the ClearType settings and the display's rotation" {
+    assert_eq(MonitorInfoExW.size(), 104)?
+    assert_eq(DevModeW.size(), 220)?
+    assert_eq(stripe_order(true, true, true, 0), 1)?
+    assert_eq(stripe_order(true, true, false, 0), 2)?
+    assert_eq(stripe_order(true, true, true, 2), 2)?
+    assert_eq(stripe_order(true, true, false, 2), 1)?
+    // On its side, grayscale smoothing, and no smoothing at all.
+    assert_eq(stripe_order(true, true, true, 1), 0)?
+    assert_eq(stripe_order(true, true, true, 3), 0)?
+    assert_eq(stripe_order(true, false, true, 0), 0)?
+    assert_eq(stripe_order(false, true, true, 0), 0)?
 }
 
 test "desktop menu shortcuts and cocoa key equivalents" {

@@ -11,7 +11,7 @@ priv use wrap.{fit, lines}
 use caret.{CaretMap, SelectionSpan}
 use sans.SansWeight
 priv use caret.{collect_carets, collect_latin, fixed_columns}
-priv use sans.{sans_advance, sans_bitmap, sans_design, sans_glyph, sans_kerning}
+priv use sans.{sans_advance, sans_bitmap, sans_design, sans_glyph, sans_kerning, sans_subpixels}
 
 /// Errors opening explicit font data. System discovery instead falls back to the embedded face.
 ///
@@ -192,10 +192,44 @@ struct ColorBitmap {
     rgba: List<u8>,
 }
 
-/// Grayscale outline hinting for native FreeType faces. This affects raster
-/// coverage and bearings, not HarfBuzz shaping advances or caret positions.
+/// The order of a display's color stripes within one pixel, from left to right.
+///
+/// ```
+/// use fonts.SubpixelOrder
+/// assert(SubpixelOrder.Rgb != SubpixelOrder.Bgr)
+/// ```
+enum SubpixelOrder : Copy, Clone, Eq, Debug {
+    Rgb,
+    Bgr,
+}
+
+/// An LCD coverage mask: how much ink covers the red, green and blue stripe of each pixel.
+/// Blend each color channel with its own coverage, over an opaque background only.
+/// Draw its top left at origin + (left, -top).
+///
+/// ```
+/// use fonts.Font
+/// let font = Font.sans(16.0)
+/// let mask = font.rasterize_subpixels(font.shape("A").glyphs[0].id).unwrap()
+/// assert_eq(mask.rgb.len(), mask.width * mask.height * 3)
+/// ```
+struct SubpixelBitmap {
+    /// Number of columns, in whole pixels.
+    width: usize,
+    /// Number of rows.
+    height: usize,
+    /// Horizontal bearing, positive to the right.
+    left: i32,
+    /// Vertical bearing, positive above the baseline.
+    top: i32,
+    /// Tightly packed coverage for the R, G and B channel of each pixel, whatever the stripe order.
+    rgb: List<u8>,
+}
+
+/// Outline hinting for native FreeType faces and Carrot Sans. This affects raster
+/// coverage and bearings, not shaping advances or caret positions.
 /// The embedded bitmap face is unchanged. Grayscale coverage curves are
-/// configured separately through RasterOptions; RGB LCD rendering is not supplied.
+/// configured separately through RasterOptions.
 ///
 /// ```
 /// use fonts.{Font, Hinting}
@@ -207,8 +241,10 @@ enum Hinting : Copy, Clone, Eq, Debug {
     None,
     /// Request FreeType's light grayscale algorithm, the native default.
     /// Some native font hinters may select their own compatible algorithm.
+    /// Carrot Sans fits heights only, which keeps the exact width of every stem.
     Light,
     /// FreeType's normal grayscale hinting with the font's preferred hinter.
+    /// Carrot Sans, whose default this is, also fits vertical stems to whole pixels.
     Default,
 }
 
@@ -335,8 +371,10 @@ Font {
 
     /// Carrot Sans, the embedded proportional UI face (derived from Inter 4.1, SIL OFL 1.1), in Regular,
     /// Medium or SemiBold. Its outlines are rasterized in Carrot: no HarfBuzz, FreeType or system font is
-    /// needed, and the same text gives the same pixels on every platform. Light hinting (the default) puts
-    /// the baseline, x-height and cap height on whole pixels; `Hinting.None` keeps the exact outline.
+    /// needed, and the same text gives the same pixels on every platform. `Hinting.Default`, which this font
+    /// starts with, puts the baseline, x-height, cap height and vertical stems on whole pixels, so small
+    /// text is sharp and its stems are even. `Hinting.Light` fits the heights only, and `Hinting.None`
+    /// keeps the exact outline. Advances are the same in all three.
     /// Latin, Greek and Cyrillic come from Carrot Sans with pair kerning; other scalars use Carrot Mono.
     /// Sizes outside 1–512 pixels (including non-finite sizes) select the 16-pixel default.
     ///
@@ -356,6 +394,7 @@ Font {
         // Whole-pixel ascent and descent keep every baseline on the pixel grid.
         face.ascent = (design[0] * scale).round().max(1.0)
         face.descent = (design[1] * scale).round().max(1.0)
+        face.configure_hinting(Hinting.Default)
         Font { size: px, face, coverage: Option.None, sans: Option.Some(weight) }
     }
 
@@ -424,8 +463,8 @@ Font {
     }
 
     /// The raster hinting requested for this immutable font/cache identity.
-    /// Native faces default to Light; the embedded face records the request
-    /// without changing its deterministic bitmap data.
+    /// Native faces default to Light and Carrot Sans to Default; the embedded
+    /// face records the request without changing its deterministic bitmap data.
     ///
     /// ```
     /// use fonts.{Font, Hinting}
@@ -1043,5 +1082,35 @@ Font {
             }
         }
         mask
+    }
+
+    /// Rasterize a glyph with separate coverage for the three color stripes of an LCD pixel, about
+    /// three times the horizontal detail of `rasterize`. Heights are hinted as in `rasterize`; stems
+    /// keep their exact width and place. `order` is the display's stripe order. The coverage curve of
+    /// RasterOptions applies to each channel. Returns None for a glyph that only has a grayscale mask:
+    /// native faces, Carrot Mono, and the scalars Carrot Sans takes from it. Use `rasterize` for those.
+    ///
+    /// ```
+    /// use fonts.{Font, SubpixelOrder}
+    /// let font = Font.sans(16.0)
+    /// let id = font.shape("l").glyphs[0].id
+    /// let rgb = font.rasterize_subpixels(id).unwrap()
+    /// let bgr = font.rasterize_subpixels(id, SubpixelOrder.Bgr).unwrap()
+    /// assert_eq(rgb.rgb[0], bgr.rgb[2])
+    /// assert(Font.fallback(16.0).rasterize_subpixels(id).is_none())
+    /// ```
+    fn rasterize_subpixels(&self, id: u32, order: SubpixelOrder = SubpixelOrder.Rgb): Option<SubpixelBitmap> {
+        let weight = self.sans orelse return Option.None
+        if (id & MONO_IN_SANS) != 0 {
+            return Option.None
+        }
+        let mut mask = sans_subpixels(weight, id, self.size, self.face.hinting, order)
+        if let Option.Some(curve) = self.coverage {
+            let table = curve.get()
+            for i in 0..mask.rgb.len() {
+                mask.rgb[i] = table.table[mask.rgb[i] as usize]
+            }
+        }
+        Option.Some(mask)
     }
 }

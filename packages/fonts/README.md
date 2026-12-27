@@ -59,6 +59,10 @@ python3 packages/fonts/generate_sans.py --check /path/to/Inter-4.1/extras/ttf
 carrot test packages/fonts
 ```
 
+Heights and vertical stems are fitted to the pixel grid (`src/sans.ct`, `src/sans_fit.ct`); `Font.rasterize_subpixels`
+gives LCD coverage instead. `sans_fit_tests.ct` checks every UI size from 11 to 14 logical pixels at 100%, 125%, 150%
+and 200%. Look at enlarged renders too after changing the fitting: even weight is easier to see than to assert.
+
 See [LICENSE-INTER.txt](https://github.com/RicardoMilos7/carrot/blob/main/packages/fonts/LICENSE-INTER.txt) for the
 SIL Open Font License that covers these outlines.
 
@@ -164,7 +168,7 @@ COLR rendering keeps NORMAL color blending while applying the selected hinting t
 `font.with_raster_options(options)`. The default (1,1) allocates no lookup table. A custom curve builds one
 immutable 256-entry table, applying `a^(1/gamma)` then contrast around 0.5, with zero/full coverage preserved.
 It does not change shaped metrics or intrinsic COLR colors/palette opacity and is not RGB display color management.
-RGB LCD antialiasing and fractional raster origins remain separate work under #1727 and the text-phase issues.
+Native faces have no LCD masks. Those and fractional raster origins remain separate work under #1727 and the text-phase issues.
 
 The vectors and color fixtures use the existing licensed fixtures and check hinting modes at 13/16/24/32px,
 exact load flags, family inheritance, unchanged shaping and COLR pixel channels. From the repository root,

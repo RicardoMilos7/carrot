@@ -316,6 +316,8 @@ js fn paint_widget_quads(): i32 {
             }
             quads.bind(1)
             quads.image(4.0, 0.0, 4.0, 8.0, 0.0, 0.0, 1.0, 1.0, 0xffffffff)
+            // Full coverage in blue alone puts white's blue on the red corner.
+            quads.lcd_mask(0.0, 7.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0xffffffff)
             device.draw_batches(&target, &quads, atlases[0..2], 0x000000ff).unwrap()
             quads.clear()
             let damage = [Region { x: 2, y: 1, width: 4, height: 6 }]

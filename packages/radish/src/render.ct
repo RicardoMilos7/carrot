@@ -16,7 +16,7 @@ priv use render_effects.ShadowCache
 priv use render_gpu.GpuPainter
 priv use render_list.{DisplayList, Scissor}
 priv use render_style.Theme
-priv use render_text.{BaselinePositioning, TextAtlas, TextPositioning}
+priv use render_text.{BaselinePositioning, TextAntialiasing, TextAtlas, TextPositioning}
 priv use retained.{Node, Tree}
 priv use scrollbar.Axis
 priv use startup_font.AppFont
@@ -263,6 +263,29 @@ Renderer {
     /// Current vertical glyph paint policy; Nearest is the default.
     fn baseline_positioning(&self): BaselinePositioning {
         self.atlas.baseline_positioning()
+    }
+
+    /// Choose grayscale or LCD text. LCD is opt-in, because only the app and its user know whether
+    /// the display has the subpixels it needs; `system_text_antialiasing` asks the desktop, and
+    /// `Runner.follow_system_text_antialiasing` keeps following it.
+    /// Request a new frame after changing a running window's renderer.
+    ///
+    /// ```
+    /// # use radish.{Renderer, SubpixelOrder, TextAntialiasing}
+    /// let mut renderer = Renderer.new()
+    /// assert_eq(renderer.text_antialiasing(), TextAntialiasing.Grayscale)
+    /// renderer.set_text_antialiasing(TextAntialiasing.Lcd(SubpixelOrder.Rgb))
+    /// ```
+    fn set_text_antialiasing(&mut self, antialiasing: TextAntialiasing) {
+        if self.atlas.set_text_antialiasing(antialiasing) {
+            self.layers.clear()
+            self.layer_cache_bytes = 0
+        }
+    }
+
+    /// Current smoothing of glyph edges; Grayscale is the default.
+    fn text_antialiasing(&self): TextAntialiasing {
+        self.atlas.text_antialiasing()
     }
 
     /// Allow native color glyphs up to this resident tile budget. A zero

@@ -12,7 +12,8 @@
 //! - the outline pool: per glyph a u16 contour count, the u16 last point index of each contour,
 //!   one on-curve flag byte per point, and i16 x, y design coordinates per point (TrueType quadratics).
 
-priv use fonts.{Bitmap, Hinting}
+priv use fonts.{Bitmap, Hinting, SubpixelBitmap, SubpixelOrder}
+priv use sans_fit.{fit_stems, stem_pixels}
 
 /// The weights Carrot Sans is shipped in.
 ///
@@ -172,7 +173,8 @@ VerticalGrid {
         let design = sans_design(weight)
         let scale = size / design[7]
         let x_pixels = (design[4] * scale).round().max(1.0)
-        let cap_pixels = (design[3] * scale).round().max(x_pixels + 1.0)
+        // Follow the rounded x-height: rounding both on their own can squash the capitals by a pixel.
+        let cap_pixels = (x_pixels * design[3] / design[4]).round().max(x_pixels + 1.0)
         VerticalGrid {
             scale,
             x_height: design[4],
@@ -305,14 +307,14 @@ Accumulator {
         }
     }
 
-    fn coverage(&self): List<u8> {
-        let mut out = List<u8>.with_capacity(self.width * self.height)
+    /// Exact coverage of every cell from 0 to 1, row by row.
+    fn areas(&self): List<f64> {
+        let mut out = List<f64>.with_capacity(self.width * self.height)
         for row in 0..self.height {
             let mut sum = 0.0
             for column in 0..self.width {
                 sum += self.cells[row * self.stride + column]
-                let value = enhance(sum.abs().min(1.0))
-                out.push((value * 255.0 + 0.5) as u8)
+                out.push(sum.abs().min(1.0))
             }
         }
         out
@@ -333,6 +335,10 @@ priv const ENHANCED_CONTRAST: f64 = 1.0
 
 priv fn enhance(coverage: f64): f64 {
     coverage * (1.0 + ENHANCED_CONTRAST) / (1.0 + ENHANCED_CONTRAST * coverage)
+}
+
+priv fn coverage_byte(area: f64): u8 {
+    (enhance(area) * 255.0 + 0.5) as u8
 }
 
 priv fn outline(weight: SansWeight, glyph: u32): Outline {
@@ -424,58 +430,142 @@ priv fn trace_contour(acc: &mut Accumulator, xs: &List<f64>, ys: &List<f64>, on:
     }
 }
 
-/// Rasterize one glyph at `size` pixels per em with its origin on the baseline at x = 0.
-priv fn sans_bitmap(weight: SansWeight, glyph: u32, size: f64, hinting: Hinting): Bitmap {
+/// The weight's stem width in design units: the width of its `l`, a bare stem.
+priv fn standard_stem(weight: SansWeight): f64 {
+    let stem = outline(weight, sans_glyph(weight, 'l' as u32))
+    let mut low = f64.INFINITY
+    let mut high = -f64.INFINITY
+    for x in stem.xs.iter() {
+        low = low.min(x)
+        high = high.max(x)
+    }
+    high - low
+}
+
+/// A filled outline: cells `across` times finer than pixels horizontally, whose first
+/// column is pixel `left` and whose first row is `top` pixels above the baseline.
+priv struct Raster {
+    cells: Accumulator,
+    left: f64,
+    top: f64,
+}
+
+// `margin` adds empty pixels on both sides, for a filter that spreads the ink.
+priv fn fill(weight: SansWeight, glyph: u32, size: f64, hinting: Hinting, across: usize, margin: f64): Option<Raster> {
     let shape = outline(weight, glyph)
-    let empty = Bitmap { width: 0, height: 0, left: 0, top: 0, coverage: List<u8>.new() }
     if shape.ends.is_empty() {
-        return empty
+        return Option.None
     }
     let grid = VerticalGrid.new(weight, size, hinting)
     let count = shape.xs.len()
+    // A fitted stem fills whole pixels, so finer cells have nothing to gain from it.
+    let standard = standard_stem(weight)
+    let stem = if hinting == Hinting.Default && across == 1 { stem_pixels(standard, grid.scale) } else { Option.None }
     let mut px = List<f64>.with_capacity(count)
+    if let Option.Some(width) = stem {
+        px = fit_stems(&shape.xs, &shape.ys, &shape.ends, size / grid.scale, grid.scale, standard, width)
+    } else {
+        for x in shape.xs.iter() {
+            px.push(x * grid.scale)
+        }
+    }
     let mut py = List<f64>.with_capacity(count)
     let mut min_x = 1.0e9
     let mut max_x = -1.0e9
     let mut min_y = 1.0e9
     let mut max_y = -1.0e9
     for i in 0..count {
-        let x = shape.xs[i] * grid.scale
         let y = grid.map(shape.ys[i])
-        min_x = min_x.min(x)
-        max_x = max_x.max(x)
+        min_x = min_x.min(px[i])
+        max_x = max_x.max(px[i])
         min_y = min_y.min(y)
         max_y = max_y.max(y)
-        px.push(x)
         py.push(y)
     }
-    let left = min_x.floor()
+    let left = min_x.floor() - margin
     let top = max_y.ceil()
-    let width = (max_x.ceil() - left) as usize
+    let width = (max_x.ceil() + margin - left) as usize
     let height = (top - min_y.floor()) as usize
     if width == 0 || height == 0 || width > 2048 || height > 2048 {
-        return empty
+        return Option.None
     }
-    let mut acc = Accumulator.new(width, height)
+    let mut cells = Accumulator.new(width * across, height)
     let mut first: usize = 0
     for c in 0..shape.ends.len() {
         let last = shape.ends[c]
         if last < first || last >= count {
             break
         }
-        // Device coordinates: x from the bitmap's left edge, y down from its top edge.
+        // Cell coordinates: x from the bitmap's left edge, y down from its top edge.
         let mut xs = List<f64>.new()
         let mut ys = List<f64>.new()
         let mut on = List<bool>.new()
         for i in first..last + 1 {
-            xs.push(px[i] - left)
+            xs.push((px[i] - left) * across as f64)
             ys.push(top - py[i])
             on.push(shape.on[i])
         }
-        trace_contour(&mut acc, &xs, &ys, &on)
+        trace_contour(&mut cells, &xs, &ys, &on)
         first = last + 1
     }
-    Bitmap { width, height, left: left as i32, top: top as i32, coverage: acc.coverage() }
+    Option.Some(Raster { cells, left, top })
+}
+
+/// Rasterize one glyph at `size` pixels per em with its origin on the baseline at x = 0.
+priv fn sans_bitmap(weight: SansWeight, glyph: u32, size: f64, hinting: Hinting): Bitmap {
+    let Option.Some(raster) = fill(weight, glyph, size, hinting, 1, 0.0) else {
+        return Bitmap { width: 0, height: 0, left: 0, top: 0, coverage: List<u8>.new() }
+    }
+    let cells = &raster.cells
+    let mut coverage = List<u8>.with_capacity(cells.width * cells.height)
+    for area in cells.areas() {
+        coverage.push(coverage_byte(area))
+    }
+    Bitmap { width: cells.width, height: cells.height, left: raster.left as i32, top: raster.top as i32, coverage }
+}
+
+// FreeType's default LCD filter, in 1/256: each subpixel also takes light from two neighbours on
+// either side, which turns the color fringes of a sharp edge into a neutral one.
+priv const SUBPIXEL_FILTER: [f64; 5] = [8.0 / 256.0, 77.0 / 256.0, 86.0 / 256.0, 77.0 / 256.0, 8.0 / 256.0]
+
+/// Rasterize one glyph with separate coverage for the three subpixels of every pixel.
+priv fn sans_subpixels(
+    weight: SansWeight,
+    glyph: u32,
+    size: f64,
+    hinting: Hinting,
+    order: SubpixelOrder,
+): SubpixelBitmap {
+    let Option.Some(raster) = fill(weight, glyph, size, hinting, 3, 1.0) else {
+        return SubpixelBitmap { width: 0, height: 0, left: 0, top: 0, rgb: List<u8>.new() }
+    }
+    let cells = &raster.cells
+    let areas = cells.areas()
+    let mut rgb = List<u8>.with_capacity(areas.len())
+    for row in 0..cells.height {
+        for column in 0..cells.width {
+            // Color channel c of a BGR pixel is lit by its subpixel 2 - c.
+            let at = match order {
+                SubpixelOrder.Rgb => column,
+                SubpixelOrder.Bgr => column + 2 - 2 * (column % 3),
+            }
+            let mut sum = 0.0
+            for tap in 0..SUBPIXEL_FILTER.len() {
+                // The margin is empty, so what falls outside the bitmap has no ink.
+                if at + tap >= 2 && at + tap < cells.width + 2 {
+                    sum += SUBPIXEL_FILTER[tap] * areas[row * cells.width + at + tap - 2]
+                }
+            }
+            rgb.push(coverage_byte(sum.min(1.0)))
+        }
+    }
+    SubpixelBitmap {
+        width: cells.width / 3,
+        height: cells.height,
+        left: raster.left as i32,
+        top: raster.top as i32,
+        rgb,
+    }
 }
 
 test "Carrot Sans maps Latin, Greek and Cyrillic, and leaves the rest to Carrot Mono" {

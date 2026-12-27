@@ -26,17 +26,15 @@ priv fn emit(batch: &mut QuadBatch, q: Quad, frame: &DisplayList, clip: Scissor)
         // a quarter of one destination pixel even at extreme magnification.
         let u = 0.0001.min(0.25 * q.sw / q.width)
         let v = 0.0001.min(0.25 * q.sh / q.height)
-        batch.image(
-            x,
-            y,
-            w,
-            h,
-            ((q.sx + u) / iw) as f32,
-            ((q.sy + v) / ih) as f32,
-            ((q.sx + q.sw + u) / iw) as f32,
-            ((q.sy + q.sh + v) / ih) as f32,
-            q.color,
-        )
+        let u0 = ((q.sx + u) / iw) as f32
+        let v0 = ((q.sy + v) / ih) as f32
+        let u1 = ((q.sx + q.sw + u) / iw) as f32
+        let v1 = ((q.sy + q.sh + v) / ih) as f32
+        if q.lcd {
+            batch.lcd_mask(x, y, w, h, u0, v0, u1, v1, q.color)
+        } else {
+            batch.image(x, y, w, h, u0, v0, u1, v1, q.color)
+        }
     } else {
         batch.rect(x, y, w, h, q.radius as f32, q.color)
     }
@@ -423,7 +421,7 @@ GpuPainter {
         }
         let mut i: usize = 0
         while i < frame.len() {
-            let q = frame.commands[i]
+            let q = frame.paintable(i)
             let bounds = dirty.intersect(q.extent())
             if !bounds.empty() {
                 let mut emitted = false
