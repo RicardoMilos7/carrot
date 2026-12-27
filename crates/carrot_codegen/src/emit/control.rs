@@ -11,6 +11,45 @@ use inkwell::{AddressSpace, IntPredicate};
 /// Loop backedges between cooperative task polls.
 pub(super) const POLL_BUDGET: u64 = 4096;
 
+/// SSE2 has a packed signed-i32 to f32 conversion, but no packed u64 to f32
+/// conversion. Only consider small innermost loops which actually cast their
+/// induction variable. A fixed TIR budget bounds both analysis and code growth.
+fn uses_float_index(body: &tir::Block, var: tir::LocalId) -> bool {
+    use tir::visit::{Visit, walk_expr};
+    struct Probe {
+        var: tir::LocalId,
+        left: usize,
+        found: bool,
+    }
+    impl Visit for Probe {
+        fn expr(&mut self, e: &tir::Expr) {
+            use tir::ExprKind as K;
+            if self.left == 0 {
+                return;
+            }
+            self.left -= 1;
+            match &e.kind {
+                K::While(..)
+                | K::Loop(..)
+                | K::ForRange { .. }
+                | K::ForRangeValue { .. }
+                | K::ForArray { .. }
+                | K::ForSlice { .. }
+                | K::ForMap { .. } => self.left = 0,
+                K::Cast(x)
+                    if e.ty == Ty::Float(tir::FloatTy::F32) && matches!(x.kind, K::Local(id) if id == self.var) =>
+                {
+                    self.found = true
+                }
+                _ => walk_expr(self, e),
+            }
+        }
+    }
+    let mut probe = Probe { var, left: 192, found: false };
+    probe.block(body);
+    probe.left != 0 && probe.found
+}
+
 impl<'ctx, 'a> Codegen<'ctx, 'a> {
     fn loop_poll(&self, body: &tir::Block) -> Option<FunctionValue<'ctx>> {
         if self.safepoint_mode == SafepointMode::Disabled {
@@ -323,61 +362,124 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         body: &'a tir::Block,
         label: Option<&str>,
     ) -> GenResult<()> {
-        let signed = ity.signed();
+        let narrowable = self.optimized
+            && self.triple.starts_with("x86_64-")
+            && matches!(ity, tir::IntTy::U64 | tir::IntTy::Usize)
+            && self.int_ty(ity).get_bit_width() == 64
+            && var.is_some_and(|id| uses_float_index(body, id));
         self.version_loop(body, |this| {
-            let counter = this.alloca(this.int_ty(ity).into(), "for.counter")?;
-            this.builder.build_store(counter, lo_v).map_err(llvm_err)?;
-            let header = this.new_block("for.cond");
-            let body_bb = this.new_block("for.body");
-            let latch = this.new_block("for.next");
-            let exit = this.new_block("for.end");
-            this.builder.build_unconditional_branch(header).map_err(llvm_err)?;
-
-            this.builder.position_at_end(header);
-            let cur = this.builder.build_load(this.int_ty(ity), counter, "i").map_err(llvm_err)?.into_int_value();
-            let pred = match (inclusive, signed) {
-                (true, true) => IntPredicate::SLE,
-                (true, false) => IntPredicate::ULE,
-                (false, true) => IntPredicate::SLT,
-                (false, false) => IntPredicate::ULT,
-            };
-            let go = this.builder.build_int_compare(pred, cur, hi_v, "").map_err(llvm_err)?;
-            this.builder.build_conditional_branch(go, body_bb, exit).map_err(llvm_err)?;
-
-            this.builder.position_at_end(body_bb);
-            if let Some(var) = var
-                && let Some(slot) = this.slots[var.0]
-            {
-                this.builder.build_store(slot, cur).map_err(llvm_err)?;
+            if !narrowable {
+                return this.range_loop_width(var, ity, inclusive, lo_v, hi_v, fact, body, label, false);
             }
-            if let Some(fact) = fact {
-                this.bounds_facts.push(fact);
+            // Bounds are SSA values evaluated once. Test both: a high start with
+            // a low end is empty and must not wrap into a non-empty narrow loop.
+            let both = this.builder.build_or(lo_v, hi_v, "index.bounds").map_err(llvm_err)?;
+            let fits = this
+                .builder
+                .build_int_compare(
+                    IntPredicate::ULE,
+                    both,
+                    both.get_type().const_int(i32::MAX as u64, false),
+                    "index.fits",
+                )
+                .map_err(llvm_err)?;
+            let small = this.new_block("range.small");
+            let wide = this.new_block("range.wide");
+            let end = this.new_block("range.done");
+            this.builder.build_conditional_branch(fits, small, wide).map_err(llvm_err)?;
+            for (bb, narrow) in [(small, true), (wide, false)] {
+                this.builder.position_at_end(bb);
+                this.range_loop_width(var, ity, inclusive, lo_v, hi_v, fact, body, label, narrow)?;
+                this.builder.build_unconditional_branch(end).map_err(llvm_err)?;
             }
-            this.loop_body(body, latch, exit, label, None)?;
-            if fact.is_some() {
-                this.bounds_facts.pop();
-            }
-            this.builder.build_unconditional_branch(latch).map_err(llvm_err)?;
-
-            // `cur < hi` (or `cur != hi` for an inclusive range) holds here, so the increment cannot overflow.
-            this.builder.position_at_end(latch);
-            let cur = this.builder.build_load(this.int_ty(ity), counter, "i").map_err(llvm_err)?.into_int_value();
-            let inc = this.new_block("for.inc");
-            if inclusive {
-                let last = this.builder.build_int_compare(IntPredicate::EQ, cur, hi_v, "").map_err(llvm_err)?;
-                this.builder.build_conditional_branch(last, exit, inc).map_err(llvm_err)?;
-            } else {
-                this.builder.build_unconditional_branch(inc).map_err(llvm_err)?;
-            }
-            this.builder.position_at_end(inc);
-            let one = this.int_ty(ity).const_int(1, false);
-            let next = this.builder.build_int_add(cur, one, "").map_err(llvm_err)?;
-            this.builder.build_store(counter, next).map_err(llvm_err)?;
-            this.loop_back_edge(header, this.loop_poll(body))?;
-
-            this.builder.position_at_end(exit);
+            this.builder.position_at_end(end);
             Ok(())
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn range_loop_width(
+        &mut self,
+        var: Option<tir::LocalId>,
+        ity: carrot_tir::IntTy,
+        inclusive: bool,
+        lo_v: inkwell::values::IntValue<'ctx>,
+        hi_v: inkwell::values::IntValue<'ctx>,
+        fact: Option<(tir::LocalId, tir::LocalId)>,
+        body: &'a tir::Block,
+        label: Option<&str>,
+        narrow: bool,
+    ) -> GenResult<()> {
+        let signed = ity.signed();
+        let counter_ty = if narrow { self.cx.i32_type() } else { self.int_ty(ity) };
+        let narrow_bound = |v| {
+            if narrow { self.builder.build_int_truncate(v, counter_ty, "range.bound").map_err(llvm_err) } else { Ok(v) }
+        };
+        let (lo_v, hi_v) = (narrow_bound(lo_v)?, narrow_bound(hi_v)?);
+        let counter = self.alloca(counter_ty.into(), "for.counter")?;
+        self.builder.build_store(counter, lo_v).map_err(llvm_err)?;
+        let header = self.new_block("for.cond");
+        let body_bb = self.new_block("for.body");
+        let latch = self.new_block("for.next");
+        let exit = self.new_block("for.end");
+        self.builder.build_unconditional_branch(header).map_err(llvm_err)?;
+
+        self.builder.position_at_end(header);
+        let cur = self.builder.build_load(counter_ty, counter, "i").map_err(llvm_err)?.into_int_value();
+        let pred = match (inclusive, signed) {
+            (true, true) => IntPredicate::SLE,
+            (true, false) => IntPredicate::ULE,
+            (false, true) => IntPredicate::SLT,
+            (false, false) => IntPredicate::ULT,
+        };
+        let go = self.builder.build_int_compare(pred, cur, hi_v, "").map_err(llvm_err)?;
+        self.builder.build_conditional_branch(go, body_bb, exit).map_err(llvm_err)?;
+
+        self.builder.position_at_end(body_bb);
+        if let Some(var) = var
+            && let Some(slot) = self.slots[var.0]
+        {
+            // On the short path both endpoints fit i32::MAX. Only the private
+            // counter is narrowed; the source variable retains its exact u64 value,
+            // including when it is borrowed, stored, or used by other expressions.
+            let value = if narrow {
+                let nonnegative = self
+                    .builder
+                    .build_and(cur, counter_ty.const_int(i32::MAX as u64, false), "index.nonnegative")
+                    .map_err(llvm_err)?;
+                self.builder.build_int_z_extend(nonnegative, self.int_ty(ity), "index.wide").map_err(llvm_err)?
+            } else {
+                cur
+            };
+            self.builder.build_store(slot, value).map_err(llvm_err)?;
+        }
+        if let Some(fact) = fact {
+            self.bounds_facts.push(fact);
+        }
+        self.loop_body(body, latch, exit, label, None)?;
+        if fact.is_some() {
+            self.bounds_facts.pop();
+        }
+        self.builder.build_unconditional_branch(latch).map_err(llvm_err)?;
+
+        // `cur < hi` (or `cur != hi` for an inclusive range) holds here, so the increment cannot overflow.
+        self.builder.position_at_end(latch);
+        let cur = self.builder.build_load(counter_ty, counter, "i").map_err(llvm_err)?.into_int_value();
+        let inc = self.new_block("for.inc");
+        if inclusive {
+            let last = self.builder.build_int_compare(IntPredicate::EQ, cur, hi_v, "").map_err(llvm_err)?;
+            self.builder.build_conditional_branch(last, exit, inc).map_err(llvm_err)?;
+        } else {
+            self.builder.build_unconditional_branch(inc).map_err(llvm_err)?;
+        }
+        self.builder.position_at_end(inc);
+        let one = counter_ty.const_int(1, false);
+        let next = self.builder.build_int_add(cur, one, "").map_err(llvm_err)?;
+        self.builder.build_store(counter, next).map_err(llvm_err)?;
+        self.loop_back_edge(header, self.loop_poll(body))?;
+
+        self.builder.position_at_end(exit);
+        Ok(())
     }
 
     /// On exactly one edge `i < xs.len()` is proven. Restrict dynamic bounds and indices to

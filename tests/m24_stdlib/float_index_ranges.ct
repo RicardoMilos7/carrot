@@ -1,0 +1,49 @@
+//@ run
+//> ok
+
+// Release may choose a narrower private counter for floating point pixel
+// coordinates. The public index and the wide fallback still hold the full u64.
+fn inclusive(lo: u64, hi: u64): List<(u64, u32)> {
+    let mut result = List<(u64, u32)>.new()
+    for i in lo..=hi {
+        let v = i as f32
+        result.push((i, v.sqrt().to_bits()))
+    }
+    result
+}
+
+fn exclusive(lo: u64, hi: u64): List<u32> {
+    let mut out = List<u32>.new()
+    let span = lo..hi
+    for i in span {
+        out.push((i as f32).sqrt().to_bits())
+    }
+    out
+}
+
+fn verify(lo: u64, hi: u64, n: usize) {
+    let got = inclusive(black_box(lo), black_box(hi))
+    assert_eq(got.len(), n)
+    let short = exclusive(black_box(lo), black_box(hi))
+    assert_eq(short.len(), if n == 0 { 0 } else { n - 1 })
+    for offset in 0..n {
+        let i = lo + offset as u64
+        let expected = (black_box(i) as f32).sqrt().to_bits()
+        assert_eq(got[offset].0, i)
+        assert_eq(got[offset].1, expected)
+        if offset < short.len() {
+            assert_eq(short[offset], expected)
+        }
+    }
+}
+
+fn main() {
+    verify(0, 0, 1)
+    verify(5, 24, 20)
+    verify(2147483645, 2147483647, 3)
+    verify(2147483646, 2147483648, 3)
+    verify(4294967294, 4294967300, 7)
+    verify(u64.MAX - 2, u64.MAX, 3)
+    verify(u64.MAX, 1, 0)
+    println("ok")
+}
