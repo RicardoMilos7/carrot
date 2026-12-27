@@ -298,3 +298,92 @@ fn main() {}
     let mut fresh = db(&panic, None, None);
     assert_eq!(got, fresh.analyze().unwrap().diagnostics.render(fresh.sources()));
 }
+
+#[test]
+fn an_already_initialized_input_is_not_the_same_as_a_pending_one_under_a_step_budget() {
+    // At 600 steps, each accumulate() finishes on its own. TOTAL cannot also initialize
+    // LEAF within this budget. Only the unrelated prime() body changes, never LEAF's value.
+    let preloaded = r#"
+fn accumulate(): i32 {
+    let mut n = 0
+    for _i in 0..100 { n = n + 1 }
+    n
+}
+fn prime(): i32 { LEAF }
+const FIRST: i32 = prime()
+const TOTAL: i32 = LEAF + accumulate()
+const LEAF: i32 = accumulate()
+fn main() {}
+"#;
+    let pending = preloaded.replace("fn prime(): i32 { LEAF }", "fn prime(): i32 { 0 }");
+    let dir = std::env::temp_dir().join(format!("carrot-ctfe-step-state-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cache = Some(dir.join("app.ctincr"));
+    let mut live = db(preloaded, cache.clone(), Some(600));
+    assert_eq!(checked(&mut live).0, 200);
+    assert_eq!(checked(&mut live).0, 200);
+    assert!(live.stats().const_hits >= 2, "{:?}", live.stats());
+    let mut fresh = db(&pending, None, Some(600));
+    let expected = fresh.analyze().unwrap().diagnostics.render(fresh.sources());
+    let line = pending.lines().position(|l| l.starts_with("const TOTAL")).unwrap() + 1;
+    assert!(expected.contains(&format!("main.ct:{line}:7: error[E0225]")), "{expected}");
+    // Create both readers before editing so they consult a preloaded receipt.
+    let disk = db(&pending, cache, Some(600));
+    live.set_file("main.ct", &pending);
+    for mut d in [live, disk] {
+        assert_eq!(d.analyze().unwrap().diagnostics.render(d.sources()), expected);
+        // Failing with this input does not poison the restored source, nor cache a false success.
+        d.set_file("main.ct", preloaded);
+        assert_eq!(checked(&mut d).0, 200);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn replacing_a_case_list_updates_both_its_compile_time_data_and_generated_tests() {
+    let dir = std::env::temp_dir().join(format!("carrot-ctfe-case-list-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("carrot.toml"), "[package]\nname = \"app\"\n").unwrap();
+    std::fs::write(
+        dir.join("src/main.ct"),
+        r#"
+fn fingerprint(): i32 {
+    let bytes: [u8] = embed("cases.json")
+    let mut total: i32 = 0
+    for i in 0..bytes.len() { total = total + bytes[i] as i32 }
+    total
+}
+const TOTAL: i32 = fingerprint()
+#[cases_from("cases.json")]
+test "from json" (n: i32) { assert(n < TOTAL)? }
+"#,
+    )
+    .unwrap();
+    let cases = dir.join("src/cases.json");
+    let checkpoint = dir.join("app.ctincr");
+    let open = |keep_in| {
+        Db::open(&dir, Options { mode: carrot_query::EntryMode::Test, keep_in, ..Options::default() }).unwrap()
+    };
+    let get = |db: &mut Db| {
+        let a = db.analyze().unwrap();
+        assert!(!a.diagnostics.has_errors(), "{}", a.diagnostics.render(db.sources()));
+        let p = a.program.unwrap();
+        let c = p.consts.iter().find(|c| c.name.ends_with("TOTAL")).unwrap();
+        let ExprKind::Int(sum) = c.value.kind else { panic!("no checksum") };
+        (sum, p.tests.len())
+    };
+    let mut live = None;
+    for (json, count) in [("[[1],[2]]", 2), ("[[2],[3]]", 2), ("[[0],[4],[5]]", 3)] {
+        std::fs::write(&cases, json).unwrap();
+        let want = (json.bytes().map(i128::from).sum(), count);
+        let mut disk = open(Some(checkpoint.clone()));
+        let resident = live.get_or_insert_with(|| open(None));
+        assert_eq!(get(&mut open(None)), want);
+        assert_eq!(get(resident), want);
+        assert_eq!(get(&mut disk), want);
+        let mut warm = open(Some(checkpoint.clone()));
+        assert_eq!(get(&mut warm), want);
+        assert!(warm.stats().const_hits > 0, "{:?}", warm.stats());
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}

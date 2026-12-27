@@ -259,6 +259,32 @@ mod tests {
     }
 
     #[test]
+    fn trace_keeps_read_and_write_origins_distinct_and_bounds_all_inputs() {
+        let mut trace = Trace::default();
+        for id in 0..MAX_INPUTS {
+            trace.record_value(id, &Value::Int(id as i128), id % 2 == 0).unwrap();
+        }
+        let bytes = trace.bytes;
+        for id in 0..MAX_INPUTS {
+            trace.record_value(id, &Value::Int(id as i128), false).unwrap();
+            assert_eq!(trace.initialized.contains_key(&id), id % 2 == 0);
+            assert_eq!(trace.reads.contains_key(&id), id % 2 != 0);
+            assert_eq!(trace.bytes, bytes);
+            trace.record_closure(id).unwrap();
+        }
+        assert!(trace.record_value(MAX_INPUTS, &Value::Unit, true).is_none());
+        assert!(trace.record_closure(MAX_INPUTS).is_none());
+        assert!(trace.record_closure(0).is_some());
+        // Reads and lazy results draw from the same byte allowance.
+        let mut trace = Trace::default();
+        let data = Value::String(vec![0; MAX_SIZE - 5]);
+        trace.record_value(0, &data, false).unwrap();
+        trace.record_value(1, &data, true).unwrap();
+        assert_eq!(trace.bytes, MAX_TRACE_BYTES);
+        assert!(trace.record_value(2, &Value::Unit, true).is_none());
+    }
+
+    #[test]
     fn pointer_deep_large_truncated_and_noncanonical_values_are_rejected() {
         for v in [
             Value::Moved,
