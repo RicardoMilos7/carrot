@@ -52,10 +52,42 @@ def package(out, name, dependency, checkout, code):
     (dest / "src/main.ct").write_text(code)
 
 
+
+def shader_probe(with_render_cpu):
+    body = (Path(__file__).parent / "fastdir-shade.ct.in").read_text()
+    if not with_render_cpu:
+        return body
+    # Keep ordinary cross-platform app and shader sources unchanged. The additional
+    # probe uses the official Linux bindings only in the opt-in benchmark package.
+    clock = """use linux.threads.{CLOCK_PROCESS_CPUTIME_ID, clock_gettime, timespec}
+
+priv fn process_nanos(): u64 {
+    let mut stamp = timespec { tv_sec: 0, tv_nsec: 0 }
+    let rc = unsafe { clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &mut stamp as CPtr<timespec>) }
+    assert(rc == 0)
+    stamp.tv_sec as u64 * 1000000000 + stamp.tv_nsec as u64
+}
+"""
+    # If a template is refactored, do not silently time another scope or emit
+    # ordinary wall times under CPU labels. Require each boundary exactly once.
+    for anchor, added, before in (
+        ("        let start = Instant.now()", "        let cpu_start = process_nanos()", False),
+        ("        let elapsed = start.elapsed().as_nanos()",
+         "        let cpu_elapsed = process_nanos() - cpu_start", True),
+        ('        println("fastdir_shade {pass} {elapsed} {digest}")',
+         '        println("fastdir_shade_process_cpu {pass} {cpu_elapsed} {digest}")', False),
+    ):
+        if body.count(anchor) != 1:
+            raise ValueError(f"missing or ambiguous CPU probe boundary: {anchor}")
+        body = body.replace(anchor, (added + "\n" + anchor) if before else (anchor + "\n" + added))
+    return clock + body
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checkout", type=Path)
     parser.add_argument("out", type=Path)
+    parser.add_argument("--linux-render-cpu", action="store_true", help="add process CPU nanoseconds over render() on all workers, native Linux only")
     args = parser.parse_args()
     if args.out.resolve().is_relative_to(args.checkout.resolve()):
         parser.error("choose a new destination outside the supplied checkout")
@@ -75,7 +107,7 @@ def main():
     helpers = section(bench, "priv const SEED", "priv fn nested_dir(") + section(bench, "priv fn options()", 'bench "squarify 1000"')
     for name, chk in (("shade", small), ("shade64", original)):
         package(args.out, name, "fastdir_treemap", chk,
-                "use std.time.Instant\nuse std.path\nuse fastdir_treemap.{Arena,DirBuilder,RenderOptions,Subtree,Tree,render}\n" + helpers + (Path(__file__).parent / "fastdir-shade.ct.in").read_text())
+                "use std.time.Instant\nuse std.path\nuse fastdir_treemap.{Arena,DirBuilder,RenderOptions,Subtree,Tree,render}\n" + helpers + shader_probe(args.linux_render_cpu))
 
 
 if __name__ == "__main__":

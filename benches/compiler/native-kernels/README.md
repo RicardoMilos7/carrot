@@ -144,3 +144,12 @@ renderer did not repeat its first speedup:** −0.5% elapsed, 6/12, and +13.4% w
 5/12 faster. Its whole-child CPU includes allocation, checksums and all setup, not just `render()`.
 The current evidence establishes the faster generated row path, not a general application frame-rate
 or Windows speedup. The JSON includes every sample from both series, including regressions.
+
+**Measure CPU inside the full parallel renderer on Linux.** `render()` dispatches strip tasks;
+measuring only the caller's thread would omit their work. To generate a separate, instrumented
+copy of the fixtures, run `python3 prepare_fastdir.py /path/to/FastDir /tmp/fastdir-cpu --linux-render-cpu`.
+Build `shade` and `shade64` from that directory with each driver as above. `fastdir_shade_process_cpu`
+measures user+system CPU across the entire process (all renderer workers) **only while `render()` is
+running**; `fastdir_shade` still measures elapsed time. The ordinary fixtures have no Linux dependency.
+Here the scheduler reported nine workers even when the process tree was pinned to one logical CPU;
+that limits what a single-core diagnostic can say about an ordinary multicore run.
