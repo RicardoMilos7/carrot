@@ -771,6 +771,18 @@ Tree<M> {
     /// enclosing panes, and the active root. ID zero represents the app
     /// context and is only visited when no modal covers it. Reuse this same
     /// resolver to compute a menu item's enablement. It does not fire actions.
+    ///
+    /// ```
+    /// # use radish.{ScopedAction, Tree, button, column}
+    /// let mut tree = Tree<i32>.new(120.0, 60.0)
+    /// tree.rebuild(column([button("Copy").on_press(1).key("copy")]))
+    /// let id = tree.nodes[tree.find_key("copy").unwrap()].id
+    /// let _ = tree.focus(id)
+    /// let action = tree.resolve_action(|node| {
+    ///     if node == id { ScopedAction.Enabled(1) } else { ScopedAction.Bubble }
+    /// })
+    /// assert(action.is_enabled())
+    /// ```
     fn resolve_action<A>(&self, lookup: Fn(usize): ScopedAction<A>): ScopedAction<A> {
         if self.nodes.is_empty() {
             return lookup(0)
@@ -792,7 +804,10 @@ Tree<M> {
             }
             if current == boundary {
                 if visited_anchor {
-                    return ScopedAction.Bubble
+                    if self.nodes[boundary].modal_surface() {
+                        return ScopedAction.Bubble
+                    }
+                    return lookup(0)
                 }
                 if let Option.Some(anchor) = self.contextual_anchor(modal) {
                     current = anchor

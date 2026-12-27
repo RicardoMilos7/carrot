@@ -1,6 +1,9 @@
 //! An explicit adapter for an externally owned child view. It is not a
 //! render node, and does not transfer ownership of the external handle.
 
+priv use retained.Tree
+priv use tree.Rect
+
 struct ChildViewRect : Copy, Clone, Eq, Debug {
     x: f64,
     y: f64,
@@ -9,6 +12,11 @@ struct ChildViewRect : Copy, Clone, Eq, Debug {
 }
 
 ChildViewRect {
+    /// Convert a Radish layout `Rect` into a `ChildViewRect`.
+    fn from_rect(rect: Rect): ChildViewRect {
+        ChildViewRect { x: rect.x, y: rect.y, width: rect.width, height: rect.height }
+    }
+
     priv fn valid(&self): bool {
         self.x.is_finite()
             && self.y.is_finite()
@@ -121,6 +129,36 @@ NativeChildView<H> {
         if focused != self.focused {
             self.host.focus_child(self.token, focused)?
             self.focused = focused
+        }
+        Result.Ok(())
+    }
+
+    /// Return the last placement sent to the child view host, if any.
+    fn placement(&self): Option<ChildViewPlacement> {
+        self.placement
+    }
+
+    /// True when the child view currently holds host focus.
+    fn is_focused(&self): bool {
+        self.focused
+    }
+
+    /// Synchronize placement, scroll clipping, display scale, and focus from a
+    /// keyed placeholder node in a laid-out Radish `Tree`.
+    fn sync_from_tree<M>(&mut self, tree: &Tree<M>, key: str, order: i32): Result<(), ChildViewError> {
+        let index =
+            tree.find_key(key)
+            orelse {
+                let empty = ChildViewRect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }
+                return self.place(empty, empty, tree.scale, order)
+            }
+        let node = &tree.nodes[index]
+        let frame = ChildViewRect.from_rect(node.bounds)
+        let clip = ChildViewRect.from_rect(node.clip)
+        self.place(frame, clip, tree.scale, order)?
+        let wants_focus = tree.focus_id == node.id && clip.width > 0.0 && clip.height > 0.0
+        if wants_focus != self.focused {
+            self.focus(wants_focus)?
         }
         Result.Ok(())
     }

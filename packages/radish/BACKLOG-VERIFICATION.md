@@ -50,12 +50,11 @@ mark an unavailable adapter or a killed test as passing.
 
 ## Implementation still open
 
-- Native child views need real platform providers; the app-host API alone
-  does not embed a native view.
-- Desktop rich clipboard needs native adapters. Browser adapters are opt-in
-  and require a trusted user gesture.
-- The worker request ledger needs a host transport before it can dispatch
-  background work.
+- Native child views ship an opt-in Win32 provider (`Win32ChildViewHost`);
+  macOS and Linux providers remain optional follow-ups.
+- Desktop rich clipboard ships an opt-in Windows CF_HTML provider
+  (`DesktopRichClipboard`); macOS and Linux HTML providers remain optional
+  follow-ups. Browser adapters are opt-in and require a trusted user gesture.
 - The video surface and WebVTT preview need a decoder and an audio pipeline
   for standalone playback.
 - The PDF exporter covers bounded Latin text and vector primitives, not

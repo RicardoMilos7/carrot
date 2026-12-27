@@ -2,8 +2,33 @@
 
 /// What a context says about an action lookup. An explicit block prevents a
 /// less specific context from accidentally interpreting the same shortcut.
-enum ScopedAction<A> {
+///
+/// ```
+/// # use radish.ScopedAction
+/// let resolved = ScopedAction.Enabled("copy")
+/// assert(resolved.is_enabled())
+/// assert(!ScopedAction<str>.Blocked.is_enabled())
+/// ```
+enum ScopedAction<A> : Clone, Eq, Debug {
     Bubble,
     Blocked,
     Enabled(A),
+}
+
+ScopedAction<A> {
+    /// True when the lookup resolved to an enabled action.
+    fn is_enabled(&self): bool {
+        match *self {
+            ScopedAction.Enabled(_) => true,
+            _ => false,
+        }
+    }
+
+    /// True when an enclosing context explicitly blocked the action from bubbling.
+    fn is_blocked(&self): bool {
+        match *self {
+            ScopedAction.Blocked => true,
+            _ => false,
+        }
+    }
 }

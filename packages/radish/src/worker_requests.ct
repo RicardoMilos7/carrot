@@ -7,6 +7,18 @@ struct WorkerTicket : Copy, Clone, Eq, Debug {
     priv request: u64,
 }
 
+WorkerTicket {
+    /// Connection generation that issued this ticket.
+    fn generation(&self): u64 {
+        self.generation
+    }
+
+    /// Monotonic request number within that connection generation.
+    fn request(&self): u64 {
+        self.request
+    }
+}
+
 enum WorkerSubmitError : Copy, Clone, Eq, Debug {
     Offline,
     AtCapacity,
@@ -29,6 +41,18 @@ priv struct WorkerSlot<R> {
 
 /// Bounded request ledger; transport, actual job cancellation, and restart
 /// backoff belong to the owning app. Late results do not become app messages.
+///
+/// ```
+/// # use radish.{WorkerOutcome, WorkerRequests}
+/// let mut ledger = WorkerRequests<String>.new(4)
+/// let _tag = ledger.attach().unwrap()
+/// let ticket = ledger.submit(0, 1000).unwrap()
+/// assert(ledger.reply(ticket, 50, "thumb-1".to_string()))
+/// assert(match ledger.take_outcome(ticket) {
+///     Option.Some(WorkerOutcome.Reply(_)) => true,
+///     _ => false,
+/// })
+/// ```
 struct WorkerRequests<R> {
     priv slots: List<WorkerSlot<R>>,
     priv capacity: usize,
@@ -46,6 +70,16 @@ WorkerRequests<R> {
             connected: false,
             next_request: 0,
         }
+    }
+
+    /// True while a transport generation is attached.
+    fn is_connected(&self): bool {
+        self.connected
+    }
+
+    /// Number of tracked slots (pending requests plus undrained outcomes).
+    fn pending_count(&self): usize {
+        self.slots.len()
     }
 
     /// Start a new connection after the app successfully establishes transport.

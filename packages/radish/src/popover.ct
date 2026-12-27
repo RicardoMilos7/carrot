@@ -189,6 +189,15 @@ Popover {
     /// anchor. The closure runs immediately and the portal keeps only its
     /// resulting elements. Scoped actions may bubble through the anchor's
     /// ancestors when the portal itself has no answer.
+    ///
+    /// ```
+    /// # use radish.{Popover, ViewContext, button}
+    /// let ctx = ViewContext<String>.new("Apply".to_string(), 1)
+    /// let panel = Popover.new("anchor").show_with_context(&ctx, |label: &String| {
+    ///     button(label.as_str()).on_press(1)
+    /// }, 0)
+    /// let _ = panel
+    /// ```
     fn show_with_context<M, T, F: FnOnce(&T): Element<M>>(
         self,
         context: &ViewContext<T>,

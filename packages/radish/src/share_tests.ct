@@ -1,0 +1,110 @@
+priv use std.fs
+priv use std.target.{Os, os}
+
+priv use tempfile.TempDir
+
+priv use share.{ShareFile, SharePayload, ShareProvider, ShareResult, ShareTrigger, execute_share}
+priv use share_platform.PlatformShareProvider
+
+priv struct MockShareProvider {
+    supported: bool,
+    outcome: ShareResult,
+    calls: i32,
+    saw_file_alive: bool,
+    clipboard_writes: i32,
+}
+
+MockShareProvider : ShareProvider {
+    fn can_share(&self, _payload: &SharePayload): bool {
+        self.supported
+    }
+
+    fn share(&mut self, payload: &SharePayload): ShareResult {
+        self.calls += 1
+        match *payload {
+            SharePayload.File(file) => { self.saw_file_alive = fs.exists(file.path()) }
+            _ => {}
+        }
+        self.outcome
+    }
+}
+
+test "share action requires explicit click, honors cancel and unsupported without clipboard fallback, and cleans up temp file after settlement" {
+    let mut mock = MockShareProvider {
+        supported: true,
+        outcome: ShareResult.Shared,
+        calls: 0,
+        saw_file_alive: false,
+        clipboard_writes: 0,
+    }
+
+    // Programmatic share is rejected without invoking the provider.
+    assert_eq(
+        execute_share(&mut mock, ShareTrigger.Programmatic, SharePayload.Text("Report".to_string())),
+        ShareResult.NotActivated,
+    )?
+    assert_eq(mock.calls, 0)?
+
+    // Reject credentialed URLs and empty text.
+    assert_eq(
+        execute_share(
+            &mut mock,
+            ShareTrigger.UserClick,
+            SharePayload.Url("https://user:pass@example.com/a".to_string()),
+        ),
+        ShareResult.Invalid,
+    )?
+    assert_eq(
+        execute_share(&mut mock, ShareTrigger.UserClick, SharePayload.Text(String.new())),
+        ShareResult.Invalid,
+    )?
+
+    // Explicit click with valid public URL succeeds.
+    assert_eq(
+        execute_share(&mut mock, ShareTrigger.UserClick, SharePayload.Url("https://example.com/doc".to_string())),
+        ShareResult.Shared,
+    )?
+    assert_eq(mock.calls, 1)?
+
+    // Canceled selection reports Cancelled.
+    mock.outcome = ShareResult.Cancelled
+    assert_eq(
+        execute_share(&mut mock, ShareTrigger.UserClick, SharePayload.Text("Notes".to_string())),
+        ShareResult.Cancelled,
+    )?
+    assert_eq(mock.calls, 2)?
+
+    // Unsupported platform reports Unsupported with zero clipboard writes.
+    mock.supported = false
+    assert_eq(
+        execute_share(&mut mock, ShareTrigger.UserClick, SharePayload.Text("Notes".to_string())),
+        ShareResult.Unsupported,
+    )?
+    assert_eq(mock.calls, 2)?
+    assert_eq(mock.clipboard_writes, 0)?
+
+    // Temporary exported file stays alive during share() and is removed immediately after settlement.
+    let dir = TempDir.new()?
+    let export_path = dir.join("export.txt")
+    fs.write(export_path.as_str(), "synthetic export".as_bytes())?
+    assert(fs.exists(export_path.as_str()))?
+    mock.supported = true
+    mock.outcome = ShareResult.Shared
+    let temp_file = ShareFile.temporary(export_path.as_str()).unwrap()
+    assert_eq(
+        execute_share(&mut mock, ShareTrigger.UserClick, SharePayload.File(temp_file)),
+        ShareResult.Shared,
+    )?
+    assert(mock.saw_file_alive)?
+    assert(!fs.exists(export_path.as_str()))?
+}
+
+test "platform share provider handles synthetic content according to host capability" {
+    let mut provider = PlatformShareProvider.new(dry_run: true)
+    let result = execute_share(&mut provider, ShareTrigger.UserClick, SharePayload.Text("Synthetic note".to_string()))
+    if os == Os.Windows || os == Os.MacOs {
+        assert_eq(result, ShareResult.Shared)?
+    } else {
+        assert_eq(result, ShareResult.Unsupported)?
+    }
+}

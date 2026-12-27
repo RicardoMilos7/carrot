@@ -1,0 +1,87 @@
+priv use app.App
+priv use driver.Driver
+priv use font_picker.{FontApply, FontChoice, FontPicker, FontPickerEvent}
+priv use tree.{Element, text}
+
+priv struct FontDemoModel {
+    catalog: List<FontChoice>,
+    picker: FontPicker,
+    query: String,
+    weight_filter: Option<i32>,
+    last_apply: FontApply,
+}
+
+FontDemoModel : App<FontPickerEvent> {
+    fn view(&self): Element<FontPickerEvent> {
+        let preview_label = match self.picker.preview() {
+            Option.Some(choice) => format("Preview: {} ({})", choice.family, choice.weight),
+            Option.None => "Preview: default".to_string(),
+        }
+        self.picker.panel(
+            self.catalog.as_slice(),
+            self.query.as_str(),
+            self.weight_filter,
+            text<FontPickerEvent>(preview_label.as_str()).key("live-preview"),
+            |ev: FontPickerEvent| ev,
+        )
+    }
+
+    fn update(&mut self, msg: FontPickerEvent) {
+        match msg {
+            FontPickerEvent.Search(q) => self.query = q,
+            FontPickerEvent.Preview(choice) => {
+                let _ = self.picker.pick(choice)
+            }
+            FontPickerEvent.Apply => { self.last_apply = self.picker.apply(self.catalog.as_slice()) }
+            FontPickerEvent.Cancel => {
+                self.picker.cancel()
+                self.last_apply = FontApply.Unchanged
+            }
+        }
+    }
+}
+
+test "font picker panel filters by family and weight, previews live, cancels, and handles removed faces" {
+    let sans = FontChoice.new("inter-400", "Inter", 400)
+    let sans_bold = FontChoice.new("inter-700", "Inter", 700)
+    let mono = FontChoice.new("jb-500", "JetBrains Mono", 500)
+    let mut picker = FontPicker.new(Option.Some(sans.clone()))
+    picker.open()
+
+    let model = FontDemoModel {
+        catalog: [sans.clone(), sans_bold.clone(), mono.clone()].to_list(),
+        picker,
+        query: String.new(),
+        weight_filter: Option.None,
+        last_apply: FontApply.Unchanged,
+    }
+    let mut driver = Driver<FontDemoModel, FontPickerEvent>.new(model, 420.0, 360.0)
+
+    // Search for "mono" and click the matching face to update live preview without committing.
+    driver.program.model.query = "mono".to_string()
+    let view1 = driver.program.model.view()
+    driver.program.tree.rebuild(view1)
+    assert(driver.click("font:jb-500"))?
+    assert_eq(driver.program.model.picker.preview(), Option.Some(mono.clone()))?
+    assert_eq(driver.program.model.picker.current(), Option.Some(sans.clone()))?
+    let preview_idx = driver.program.tree.find_key("live-preview").unwrap()
+    assert_eq(driver.program.tree.nodes[preview_idx].element.label.as_str(), "Preview: JetBrains Mono (500)")?
+
+    // Cancel discards the draft preview and preserves current.
+    assert(driver.click("font-cancel"))?
+    assert(!driver.program.model.picker.is_open())?
+    assert_eq(driver.program.model.picker.preview(), Option.Some(sans.clone()))?
+    assert_eq(driver.program.model.picker.current(), Option.Some(sans.clone()))?
+
+    // Re-open, filter by weight 700, pick Inter Bold, then remove it from the catalog before Apply.
+    driver.program.model.picker.open()
+    driver.program.model.query = "inter".to_string()
+    driver.program.model.weight_filter = Option.Some(700)
+    let view2 = driver.program.model.view()
+    driver.program.tree.rebuild(view2)
+    assert(driver.click("font:inter-700"))?
+    driver.program.model.catalog = [sans.clone(), mono].to_list()
+    assert(driver.click("font-apply"))?
+    assert_eq(driver.program.model.last_apply, FontApply.Unavailable(sans_bold))?
+    assert_eq(driver.program.model.picker.current(), Option.Some(sans))?
+}

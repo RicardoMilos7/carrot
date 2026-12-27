@@ -8,7 +8,7 @@ priv use app.App
 priv use driver.{Driver, DriverOptions, prepare_driver}
 priv use events.{Input, Key, Modifiers, PointerButton}
 priv use host_lifecycle.HostLifecycleEvent
-priv use layout_spacing.Insets
+priv use layout_spacing.{Insets, ViewportInsets}
 priv use platform_access.{AccessAction, AccessNode, Role, access_action, available, platform_accessibility}
 priv use render_style.Theme
 priv use retained.Tree
@@ -303,7 +303,7 @@ priv struct MobileRunner<A: App<M>, M: Clone> {
 }
 
 priv interface MobileApplication {
-    fn resize(&mut self, view: MobileViewport, insets: Insets): i32
+    fn resize(&mut self, view: MobileViewport, insets: ViewportInsets): i32
     fn frame(&mut self, delta_ms: f64, out: &mut MobileFrame): i32
     fn event(&mut self, kind: i32, x: f64, y: f64, a: i32, b: i32, text: String): i32
     fn accessibility(&mut self, out: &mut MobileBytes): i32
@@ -473,7 +473,7 @@ where
     A: App<M>,
     M: Clone,
 {
-    fn resize(&mut self, view: MobileViewport, insets: Insets): i32 {
+    fn resize(&mut self, view: MobileViewport, insets: ViewportInsets): i32 {
         if self.closed {
             return -1
         }
@@ -694,7 +694,7 @@ unsafe fn mobile_resize(
     keyboard_bottom: f64,
 ): i32 {
     let view = MobileViewport.new(width, height, scale) orelse return -2
-    let insets = Insets.new(top, right, bottom.max(keyboard_bottom), left)
+    let insets = ViewportInsets.new(Insets.new(top, right, bottom, left), Insets.new(0.0, 0.0, keyboard_bottom, 0.0))
     unsafe {
         if MOBILE_SLOT == 0 {
             return -1

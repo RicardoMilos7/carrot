@@ -1,0 +1,310 @@
+//! Optional nonblocking request/reply transport for an explicitly configured
+//! local worker subprocess. Combines `WorkerRequests<String>` with line-framed
+//! stdin/stdout pipes (`<generation>:<request>:<payload>\n`).
+//!
+//! No remote service, shell expansion, or automatic restart occurs: the
+//! application owns worker identity, deadlines, and restart policy.
+
+priv use std.io.IoErrorKind
+priv use std.target.{Os, os}
+priv use std.time.Duration
+
+priv use subprocess.{Child, Command, PipeReader, PipeWriter, Stdio}
+
+priv use worker_requests.{WorkerOutcome, WorkerRequests, WorkerSubmitError, WorkerTicket}
+
+priv const DEFAULT_MAX_LINE_BYTES: usize = 256 * 1024
+
+error enum WorkerTransportError : Copy, Clone, Eq, Debug {
+    InvalidConfig "Worker configuration is invalid",
+    SpawnFailed "Failed to start local worker process",
+    WriteFailed "Failed to write request to local worker",
+    AlreadyRunning "Local worker is already connected",
+    Unsupported "Local worker processes are not supported on this host",
+}
+
+/// Explicit configuration for a local worker subprocess.
+struct LocalWorkerConfig : Clone, Debug {
+    program: String,
+    args: List<String>,
+    capacity: usize,
+    max_line_bytes: usize,
+}
+
+LocalWorkerConfig {
+    /// Create a worker configuration for an explicit executable path or name.
+    fn new(program: str, args: [String], capacity: usize = 16): LocalWorkerConfig {
+        let mut list = List<String>.with_capacity(args.len())
+        for arg in args {
+            list.push(arg.clone())
+        }
+        LocalWorkerConfig {
+            program: program.to_string(),
+            args: list,
+            capacity,
+            max_line_bytes: DEFAULT_MAX_LINE_BYTES,
+        }
+    }
+}
+
+priv struct RunningWorker {
+    generation: u64,
+    child: Child,
+    stdin: PipeWriter,
+    stdout: PipeReader,
+    pending_bytes: List<u8>,
+}
+
+/// Nonblocking local worker transport backed by `WorkerRequests<String>`.
+/// Call `poll(now_ms)` from the Radish update/frame loop to drain replies,
+/// detect worker exits, and expire overdue requests without blocking the UI.
+struct LocalWorker {
+    priv config: LocalWorkerConfig,
+    priv ledger: WorkerRequests<String>,
+    priv running: Option<RunningWorker>,
+    priv tickets: Map<(u64, u64), WorkerTicket>,
+}
+
+priv fn parse_u64_ascii(s: str): Option<u64> {
+    if s.is_empty() {
+        return Option.None
+    }
+    let mut acc: u64 = 0
+    for b in s.as_bytes() {
+        if b < 48 || b > 57 {
+            return Option.None
+        }
+        let digit = (b - 48) as u64
+        if acc > (u64.MAX - digit) / 10 {
+            return Option.None
+        }
+        acc = acc * 10 + digit
+    }
+    Option.Some(acc)
+}
+
+LocalWorker {
+    /// Prepare a local worker handle without starting the process yet.
+    fn new(config: LocalWorkerConfig): Result<LocalWorker, WorkerTransportError> {
+        if config.program.is_empty()
+            || config.program.as_str().contains("\0")
+            || config.capacity == 0
+            || config.max_line_bytes == 0
+            || config.max_line_bytes > 1024 * 1024 {
+            return Result.Err(WorkerTransportError.InvalidConfig)
+        }
+        for arg in config.args.iter() {
+            if arg.as_str().contains("\0") {
+                return Result.Err(WorkerTransportError.InvalidConfig)
+            }
+        }
+        let capacity = config.capacity
+        Result.Ok(LocalWorker {
+            config,
+            ledger: WorkerRequests<String>.new(capacity),
+            running: Option.None,
+            tickets: Map<(u64, u64), WorkerTicket>.new(),
+        })
+    }
+
+    /// Explicitly start (or restart after disconnect) the local worker process.
+    /// Returns the new connection generation tag.
+    fn start(&mut self): Result<u64, WorkerTransportError> {
+        if os != Os.Linux && os != Os.MacOs && os != Os.Windows {
+            return Result.Err(WorkerTransportError.Unsupported)
+        }
+        if self.running.is_some() {
+            return Result.Err(WorkerTransportError.AlreadyRunning)
+        }
+        let mut cmd = Command.new(self.config.program.as_str())
+        for arg in self.config.args.iter() {
+            cmd.arg(arg.as_str())
+        }
+        cmd.stdin(Stdio.Pipe)
+        cmd.stdout(Stdio.Pipe)
+        cmd.stderr(Stdio.Null)
+        let mut child = cmd.spawn().map_err(|_| WorkerTransportError.SpawnFailed)?
+        let stdin =
+            child.stdin()
+            orelse {
+                let _ = child.kill()
+                return Result.Err(WorkerTransportError.SpawnFailed)
+            }
+        let stdout =
+            child.stdout()
+            orelse {
+                let _ = child.kill()
+                return Result.Err(WorkerTransportError.SpawnFailed)
+            }
+        let generation =
+            self.ledger.attach()
+            orelse {
+                let _ = child.kill()
+                return Result.Err(WorkerTransportError.AlreadyRunning)
+            }
+        self.running = Option.Some(RunningWorker {
+            generation,
+            child,
+            stdin,
+            stdout,
+            pending_bytes: List<u8>.new(),
+        })
+        Result.Ok(generation)
+    }
+
+    /// True while a worker process is attached.
+    fn is_connected(&self): bool {
+        self.running.is_some() && self.ledger.is_connected()
+    }
+
+    /// Submit one line-framed job payload (`\n` and `\r` are disallowed in payloads).
+    fn submit(&mut self, payload: str, now_ms: u64, deadline_ms: u64): Result<WorkerTicket, WorkerSubmitError> {
+        if !self.is_connected() {
+            return Result.Err(WorkerSubmitError.Offline)
+        }
+        if payload.contains("\n") || payload.contains("\r") || payload.len() > self.config.max_line_bytes {
+            return Result.Err(WorkerSubmitError.Expired)
+        }
+        let ticket = self.ledger.submit(now_ms, deadline_ms)?
+        let frame = format("{}:{}:{}\n", ticket.generation(), ticket.request(), payload)
+        let write_ok = self.running.is_some()
+        if !write_ok {
+            let _ = self.ledger.cancel(ticket)
+            return Result.Err(WorkerSubmitError.Offline)
+        }
+        let mut proc = self.running.take().unwrap()
+        let wrote = proc.stdin.write(frame.as_bytes())
+        if wrote.is_err() {
+            let gen = proc.generation
+            let _ = proc.child.kill()
+            let _ = self.ledger.disconnect(gen)
+            return Result.Err(WorkerSubmitError.Offline)
+        }
+        self.running = Option.Some(proc)
+        self.tickets.insert((ticket.generation(), ticket.request()), ticket)
+        Result.Ok(ticket)
+    }
+
+    /// Nonblocking poll: reads any complete reply lines, detects process exit
+    /// or EOF, and expires overdue tickets. Safe to call on the UI thread.
+    fn poll(&mut self, now_ms: u64) {
+        if let Option.Some(mut proc) = self.running.take() {
+            let mut disconnected = false
+            let mut chunk = List<u8>.new()
+            loop {
+                chunk.clear()
+                match proc.stdout.read(&mut chunk, 4096, Duration.from_millis(0)) {
+                    Result.Ok(0) => {
+                        disconnected = true
+                        break
+                    }
+                    Result.Ok(_) => {
+                        for b in chunk.iter() {
+                            if proc.pending_bytes.len() < self.config.max_line_bytes {
+                                proc.pending_bytes.push(b)
+                            }
+                        }
+                        if chunk.len() < 4096 {
+                            break
+                        }
+                    }
+                    Result.Err(err) => {
+                        if err.kind() != IoErrorKind.TimedOut {
+                            disconnected = true
+                        }
+                        break
+                    }
+                }
+            }
+            self.drain_lines(&mut proc.pending_bytes, proc.generation, now_ms)
+            if !disconnected {
+                match proc.child.try_wait() {
+                    Result.Ok(Option.Some(_)) => disconnected = true,
+                    Result.Err(_) => disconnected = true,
+                    Result.Ok(Option.None) => {}
+                }
+            }
+            if disconnected {
+                let gen = proc.generation
+                let _ = proc.child.kill()
+                let _ = self.ledger.disconnect(gen)
+            } else {
+                self.running = Option.Some(proc)
+            }
+        }
+        self.ledger.expire(now_ms)
+    }
+
+    priv fn drain_lines(&mut self, buf: &mut List<u8>, generation: u64, now_ms: u64) {
+        let mut start: usize = 0
+        let mut i: usize = 0
+        while i < buf.len() {
+            if buf[i] == 10 {
+                let mut end = i
+                if end > start && buf[end - 1] == 13 {
+                    end -= 1
+                }
+                let mut line_bytes = List<u8>.with_capacity(end - start)
+                for j in start..end {
+                    line_bytes.push(buf[j])
+                }
+                if let Result.Ok(line) = String.from_utf8(line_bytes) {
+                    self.apply_line(line.as_str(), generation, now_ms)
+                }
+                start = i + 1
+            }
+            i += 1
+        }
+        if start > 0 {
+            let mut rest = List<u8>.with_capacity(buf.len() - start)
+            for j in start..buf.len() {
+                rest.push(buf[j])
+            }
+            *buf = rest
+        }
+    }
+
+    priv fn apply_line(&mut self, line: str, active_gen: u64, now_ms: u64) {
+        let first = line.find(':') orelse return
+        let gen = parse_u64_ascii(line[0..first]) orelse return
+        if gen != active_gen {
+            return
+        }
+        let after_first = line[(first + 1)..line.len()]
+        let second = after_first.find(':') orelse return
+        let req = parse_u64_ascii(after_first[0..second]) orelse return
+        let payload = after_first[(second + 1)..after_first.len()].to_string()
+        if let Option.Some(ticket) = self.tickets.get(&(gen, req)) {
+            let _ = self.ledger.reply(*ticket, now_ms, payload)
+        }
+    }
+
+    /// Cancel delivery of a pending ticket.
+    fn cancel(&mut self, ticket: WorkerTicket): bool {
+        self.ledger.cancel(ticket)
+    }
+
+    /// Consume a completed, timed-out, cancelled, or disconnected outcome once.
+    fn take_outcome(&mut self, ticket: WorkerTicket): Option<WorkerOutcome<String>> {
+        let out = self.ledger.take_outcome(ticket)
+        if out.is_some() {
+            let _ = self.tickets.remove(&(ticket.generation(), ticket.request()))
+        }
+        out
+    }
+
+    /// Explicitly terminate the worker process and fail pending tickets as `Disconnected`.
+    fn kill(&mut self) {
+        if let Option.Some(proc) = self.running.take() {
+            let gen = proc.generation
+            let _ = proc.child.kill()
+            let _ = self.ledger.disconnect(gen)
+        }
+    }
+}
+
+LocalWorker : Drop {
+    fn drop(&mut self) {
+        self.kill()
+    }
+}

@@ -797,3 +797,51 @@ desktop window. They are screenshots, not web demos.
 ![Radish sprite editor with a mushroom sprite, a paint palette, zoom and pan controls, and local PNG actions](/radish/sprite-editor.png)
 
 ![A closer crop of the mushroom sprite at 16×, with the eraser selected and the transparent checkerboard visible](/radish/sprite-editor-detail.png)
+
+## Bounded backdrop blur and RGB565 scanline sinks
+
+`DisplayList.backdrop_blur` blurs already-recorded content behind a clipped
+panel and draws a tint over it, keeping temporary allocations bounded to the
+clipped region (at most 262,144 pixels) and falling back to an opaque color
+when `reduced_transparency` is enabled or the region exceeds the cap.
+
+```carrot
+use radish.DisplayList
+
+fn main() {
+    let mut scene = DisplayList.new(64, 40, 0xff0000ff)
+    scene.rect(32.0, 0.0, 32.0, 40.0, 0.0, 0x0000ffff)
+    scene.backdrop_blur(16.0, 8.0, 32.0, 24.0, 3.0, 0x20202040, 0x303030ff)
+    assert_eq(scene.images.len(), 1)
+}
+```
+
+For small embedded displays, `paint_rgb565_rows` replays an opaque `DisplayList`
+one dirty scanline at a time without allocating a full RGBA framebuffer. Use
+`rgb565_memory_comparison` to compare its scratch bytes against full-frame
+software rendering:
+
+```carrot
+use radish.{DisplayList, Scissor, paint_rgb565_rows, rgb565_memory_comparison}
+
+fn main() {
+    let scene = DisplayList.new(320, 240, 0x112233ff)
+    let mut emitted: usize = 0
+    assert(paint_rgb565_rows(&scene, Scissor.new(0, 0, 80, 16), |_x, _y, row| {
+        emitted += row.len()
+    }))
+    assert_eq(emitted, 80 * 16)
+    let mem = rgb565_memory_comparison(320, 240, 80)
+    assert(mem.scanline_bytes * 200 < mem.full_frame_bytes)
+}
+```
+
+## Optional font picker with live preview
+
+`FontPicker` manages a transactional font choice over an app-supplied catalog
+of `FontChoice` values, keeping font loading in the existing `AppFont`
+pipeline. Canceled edits leave the applied choice untouched, and a face removed
+between pick and apply returns `FontApply.Unavailable` without substituting
+another family.
+
+![Radish optional font picker panel with family search, list of faces, and live preview card](/radish/font-picker.png)

@@ -203,6 +203,14 @@ DisplayList {
     /// followed by a tint. This software prepass becomes an ordinary texture on
     /// either painter. Only opaque scenes are supported; oversized regions and
     /// reduced-transparency mode use the caller's opaque fallback color.
+    ///
+    /// ```
+    /// # use radish.DisplayList
+    /// let mut scene = DisplayList.new(48, 32, 0xff0000ff)
+    /// scene.rect(24.0, 0.0, 24.0, 32.0, 0.0, 0x0000ffff)
+    /// scene.backdrop_blur(12.0, 8.0, 24.0, 16.0, 3.0, 0x20202040, 0x303030ff)
+    /// assert_eq(scene.images.len(), 1)
+    /// ```
     fn backdrop_blur(
         &mut self,
         x: f64,

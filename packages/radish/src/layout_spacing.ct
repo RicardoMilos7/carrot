@@ -1,10 +1,10 @@
 //! Opt-in layout boxes built from ordinary retained Radish containers.
 //! They do not add geometry fields to Element or Node, or change leaf paint/hit areas.
-priv use tree.{Align, Element, Justify, Limits, column_of, row, row_of, spacer, stack}
+priv use tree.{Align, Element, Justify, Limits, Rect, column_of, row, row_of, spacer, stack}
 
 /// Four physical edges in logical pixels, ordered top, right, bottom, left.
 /// Negative and non-finite sizes are treated as zero by the builders.
-struct Insets : Copy, Clone, Debug {
+struct Insets : Copy, Clone, Eq, Debug {
     top: f64,
     right: f64,
     bottom: f64,
@@ -33,6 +33,121 @@ Insets {
     fn xy(horizontal: f64, vertical: f64): Insets {
         Insets.new(vertical, horizontal, vertical, horizontal)
     }
+
+    /// Return the per-edge maximum of two inset values.
+    fn union(self, other: Insets): Insets {
+        Insets.new(
+            self.top.max(other.top),
+            self.right.max(other.right),
+            self.bottom.max(other.bottom),
+            self.left.max(other.left),
+        )
+    }
+
+    /// Clamp insets so opposing edges do not exceed `width` and `height`.
+    fn clamp_to(self, width: f64, height: f64): Insets {
+        let w = inset_size(width)
+        let h = inset_size(height)
+        let left = inset_size(self.left).min(w)
+        let top = inset_size(self.top).min(h)
+        Insets.new(top, inset_size(self.right).min(w - left), inset_size(self.bottom).min(h - top), left)
+    }
+
+    /// Subtract these insets from a logical viewport of size `(width, height)`.
+    fn inset_rect(self, width: f64, height: f64): Rect {
+        let w = inset_size(width)
+        let h = inset_size(height)
+        let safe = self.clamp_to(w, h)
+        Rect.new(safe.left, safe.top, w - safe.left - safe.right, h - safe.top - safe.bottom)
+    }
+}
+
+/// Logical safe-area (status bars, notches, rounded corners) and obscured
+/// (software keyboard, IME, floating dock) insets, stored separately from
+/// window size and display scale.
+///
+/// ```
+/// # use radish.{Insets, ViewportInsets}
+/// let insets = ViewportInsets.zero()
+///     .with_safe_area(Insets.new(44.0, 0.0, 34.0, 0.0))
+///     .with_keyboard_bottom(280.0)
+/// assert_eq(insets.safe_area.bottom, 34.0)
+/// assert_eq(insets.obscured.bottom, 280.0)
+/// assert_eq(insets.effective().bottom, 280.0)
+/// ```
+struct ViewportInsets : Copy, Clone, Eq, Debug {
+    safe_area: Insets,
+    obscured: Insets,
+}
+
+ViewportInsets {
+    /// No safe-area or obscured insets on any edge.
+    fn zero(): ViewportInsets {
+        ViewportInsets { safe_area: Insets.all(0.0), obscured: Insets.all(0.0) }
+    }
+
+    /// Combine explicit logical safe-area and obscured insets.
+    fn new(safe_area: Insets, obscured: Insets): ViewportInsets {
+        ViewportInsets {
+            safe_area: Insets.new(safe_area.top, safe_area.right, safe_area.bottom, safe_area.left),
+            obscured: Insets.new(obscured.top, obscured.right, obscured.bottom, obscured.left),
+        }
+    }
+
+    /// Return a copy with updated safe-area insets.
+    fn with_safe_area(self, safe_area: Insets): ViewportInsets {
+        ViewportInsets.new(safe_area, self.obscured)
+    }
+
+    /// Return a copy with updated obscured insets.
+    fn with_obscured(self, obscured: Insets): ViewportInsets {
+        ViewportInsets.new(self.safe_area, obscured)
+    }
+
+    /// Return a copy with a bottom software keyboard / IME inset in logical pixels.
+    fn with_keyboard_bottom(self, bottom: f64): ViewportInsets {
+        ViewportInsets.new(self.safe_area, Insets.new(0.0, 0.0, bottom, 0.0))
+    }
+
+    /// Per-edge maximum of `safe_area` and `obscured` insets.
+    fn effective(&self): Insets {
+        self.safe_area.union(self.obscured)
+    }
+
+    /// Clamp both inset layers to a logical viewport of size `(width, height)`.
+    fn clamp_to(self, width: f64, height: f64): ViewportInsets {
+        ViewportInsets {
+            safe_area: self.safe_area.clamp_to(width, height),
+            obscured: self.obscured.clamp_to(width, height),
+        }
+    }
+
+    /// Logical rectangle clear of `safe_area` (ignoring `obscured`).
+    fn safe_rect(&self, width: f64, height: f64): Rect {
+        self.safe_area.inset_rect(width, height)
+    }
+
+    /// Logical rectangle clear of both `safe_area` and `obscured`.
+    fn usable_rect(&self, width: f64, height: f64): Rect {
+        self.effective().inset_rect(width, height)
+    }
+}
+
+/// How an element opts into viewport insets when the host supplies safe-area
+/// or obscured (IME) insets.
+enum ViewportFit : Copy, Clone, Eq, Debug {
+    /// Follow the parent box; a root with `Default` lays out inside the usable
+    /// viewport so existing apps stay clear of safe-area and keyboard insets.
+    Default,
+    /// Span the full logical window `(0, 0, width, height)` without shifting
+    /// when safe-area or keyboard insets change.
+    EdgeToEdge,
+    /// Lay out inside the logical `safe_area` rectangle (avoiding notches and
+    /// system bars while ignoring transient keyboard insets).
+    SafeArea,
+    /// Lay out inside the logical `usable_rect` (avoiding both safe-area and
+    /// obscured/keyboard insets).
+    UsableArea,
 }
 
 // The box takes the child's outer flex participation and positioning. A

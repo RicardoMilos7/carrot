@@ -1,0 +1,140 @@
+priv use editor_widget.text_input
+priv use keymap.KeyStroke
+priv use platform_menu.{MenuBar, MenuCommand, MenuSection}
+priv use retained.Tree
+priv use scoped_actions.ScopedAction
+priv use tree.{Element, Semantic, button, column, row, stack}
+priv use widgets.dialog
+
+priv enum WorkspaceAction : Copy, Clone, Eq, Debug {
+    DuplicateLine,
+    DeleteListItem,
+    SaveAll,
+}
+
+priv fn build_workspace(with_modal: bool): Element<i32> {
+    let editor_pane = column([
+        text_input<i32>("hello").key("editor-field"),
+    ]).key("editor-pane")
+    let list_pane = column([
+        button("Row 1").on_press(1).key("list-row").semantic(Semantic.ListItem(true)),
+    ]).key("list-pane")
+    let base = row([editor_pane, list_pane]).key("workspace")
+    if with_modal {
+        stack([
+            base,
+            dialog("Confirm", column([button("OK").on_press(2).key("modal-ok")]), 0).key("confirm-modal"),
+        ])
+    } else {
+        base
+    }
+}
+
+priv fn resolve_chord(
+    tree: &Tree<i32>,
+    stroke: KeyStroke,
+    editor_id: usize,
+    list_id: usize,
+    workspace_id: usize,
+    block_list_save: bool,
+): ScopedAction<WorkspaceAction> {
+    let primary_d = KeyStroke.primary('d')
+    let primary_s = KeyStroke.primary('s')
+    tree.resolve_action(|node: usize|: ScopedAction<WorkspaceAction> {
+        if stroke == primary_d {
+            if node == editor_id {
+                return ScopedAction.Enabled(WorkspaceAction.DuplicateLine)
+            }
+            if node == list_id {
+                return ScopedAction.Enabled(WorkspaceAction.DeleteListItem)
+            }
+            return ScopedAction.Bubble
+        }
+        if stroke == primary_s {
+            if node == list_id && block_list_save {
+                return ScopedAction.Blocked
+            }
+            if node == workspace_id || node == 0 {
+                return ScopedAction.Enabled(WorkspaceAction.SaveAll)
+            }
+        }
+        ScopedAction.Bubble
+    })
+}
+
+priv fn build_edit_menu(
+    tree: &Tree<i32>,
+    editor_id: usize,
+    list_id: usize,
+    workspace_id: usize,
+    block_list_save: bool,
+): MenuBar {
+    let primary_d = KeyStroke.primary('d')
+    let dup_enabled =
+        resolve_chord(tree, primary_d, editor_id, list_id, workspace_id, block_list_save) ==
+        ScopedAction.Enabled(WorkspaceAction.DuplicateLine)
+    let del_enabled =
+        resolve_chord(tree, primary_d, editor_id, list_id, workspace_id, block_list_save) ==
+        ScopedAction.Enabled(WorkspaceAction.DeleteListItem)
+    MenuBar
+        .new()
+        .section(
+            MenuSection
+                .new("Edit")
+                .item(MenuCommand.new("Duplicate Line", 1).disabled(!dup_enabled))
+                .item(MenuCommand.new("Delete Item", 2).disabled(!del_enabled)),
+        )
+}
+
+test "same chord resolves differently in text editor vs list, modal excludes background, and menu enablement follows focus" {
+    let mut tree = Tree<i32>.new(400.0, 240.0)
+    tree.rebuild(build_workspace(false))
+    let editor_id = tree.nodes[tree.find_key("editor-field").unwrap()].id
+    let list_id = tree.nodes[tree.find_key("list-row").unwrap()].id
+    let workspace_id = tree.nodes[tree.find_key("workspace").unwrap()].id
+
+    let primary_d = KeyStroke.primary('d')
+    let primary_s = KeyStroke.primary('s')
+
+    // Focus the text editor: primary+D -> DuplicateLine, primary+S bubbles to workspace/app.
+    assert(tree.focus(editor_id))?
+    assert_eq(
+        resolve_chord(&tree, primary_d, editor_id, list_id, workspace_id, false),
+        ScopedAction.Enabled(WorkspaceAction.DuplicateLine),
+    )?
+    assert_eq(
+        resolve_chord(&tree, primary_s, editor_id, list_id, workspace_id, false),
+        ScopedAction.Enabled(WorkspaceAction.SaveAll),
+    )?
+
+    // Menu enablement derived from the same resolver reflects editor focus.
+    let menu_editor = build_edit_menu(&tree, editor_id, list_id, workspace_id, false)
+    assert(menu_editor.sections[0].commands[0].enabled)?
+    assert(!menu_editor.sections[0].commands[1].enabled)?
+
+    // Move focus to the list row: same primary+D -> DeleteListItem, and explicit Blocked stops primary+S bubbling.
+    assert(tree.focus(list_id))?
+    assert_eq(
+        resolve_chord(&tree, primary_d, editor_id, list_id, workspace_id, true),
+        ScopedAction.Enabled(WorkspaceAction.DeleteListItem),
+    )?
+    assert_eq(
+        resolve_chord(&tree, primary_s, editor_id, list_id, workspace_id, true),
+        ScopedAction.Blocked,
+    )?
+    let menu_list = build_edit_menu(&tree, editor_id, list_id, workspace_id, true)
+    assert(!menu_list.sections[0].commands[0].enabled)?
+    assert(menu_list.sections[0].commands[1].enabled)?
+
+    // Open a modal dialog: background pane and app-level (id == 0) actions are excluded.
+    tree.rebuild(build_workspace(true))
+    assert(tree.modal() > 0)?
+    assert_eq(
+        resolve_chord(&tree, primary_d, editor_id, list_id, workspace_id, false),
+        ScopedAction.Bubble,
+    )?
+    assert_eq(
+        resolve_chord(&tree, primary_s, editor_id, list_id, workspace_id, false),
+        ScopedAction.Bubble,
+    )?
+}

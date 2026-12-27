@@ -2,6 +2,7 @@
 //! allocation, so an ordinary element carries a single empty field.
 priv use window.CursorIcon
 
+priv use layout_spacing.ViewportFit
 priv use spatial_focus.Direction
 priv use tree.Element
 
@@ -10,6 +11,7 @@ priv struct ElementExtra<M> {
     ratio: f64,
     sticky: bool,
     spatial: bool,
+    viewport_fit: ViewportFit,
     neighbors: List<(Direction, String)>,
     thresholds: List<f64>,
     branches: Option<Fn(usize): Element<M>>,
@@ -24,6 +26,7 @@ ElementExtra<M> {
             ratio: 0.0,
             sticky: false,
             spatial: false,
+            viewport_fit: ViewportFit.Default,
             neighbors: List<(Direction, String)>.new(),
             thresholds: List<f64>.new(),
             branches: Option.None,
@@ -177,8 +180,50 @@ Element<M> {
         Option.None
     }
 
+    /// Span the full logical viewport without shifting when safe-area or
+    /// obscured (keyboard/IME) insets change. Put this on a root `stack` so
+    /// full-bleed artwork stays edge-to-edge while interactive layers opt into
+    /// `.safe_area()` or `.usable_area()`.
+    ///
+    /// ```
+    /// # use radish.{Align, Insets, Tree, ViewportInsets, stack, text}
+    /// let mut tree = Tree<i32>.new(320.0, 640.0)
+    /// tree.set_viewport_insets(ViewportInsets.zero().with_safe_area(Insets.new(44.0, 0.0, 34.0, 0.0)))
+    /// tree.rebuild(stack([
+    ///     text<i32>("Art").key("art").edge_to_edge(),
+    ///     text<i32>("Body").key("body").usable_area(),
+    /// ]).edge_to_edge().align_children(Align.Stretch))
+    /// assert_eq(tree.nodes[tree.find_key("art").unwrap()].bounds.y, 0.0)
+    /// assert_eq(tree.nodes[tree.find_key("body").unwrap()].bounds.y, 44.0)
+    /// ```
+    fn edge_to_edge(self): Element<M> {
+        self.edit_extra(|extra: &mut ElementExtra<M>| { extra.viewport_fit = ViewportFit.EdgeToEdge })
+    }
+
+    /// Place this element inside the logical safe-area rectangle (clear of
+    /// notches and system bars, unaffected by transient keyboard insets).
+    fn safe_area(self): Element<M> {
+        self.edit_extra(|extra: &mut ElementExtra<M>| { extra.viewport_fit = ViewportFit.SafeArea })
+    }
+
+    /// Place this element inside the logical usable rectangle (clear of both
+    /// safe-area and obscured/keyboard insets).
+    fn usable_area(self): Element<M> {
+        self.edit_extra(|extra: &mut ElementExtra<M>| { extra.viewport_fit = ViewportFit.UsableArea })
+    }
+
+    priv fn viewport_fit(&self): ViewportFit {
+        if let Option.Some(extra) = self.extra {
+            return (*extra).viewport_fit
+        }
+        ViewportFit.Default
+    }
+
     priv fn same_extra_measure(&self, other: &Element<M>): bool {
-        let sizing = self.ratio() == other.ratio() && self.is_sticky() == other.is_sticky()
+        let sizing =
+            self.ratio() == other.ratio()
+            && self.is_sticky() == other.is_sticky()
+            && self.viewport_fit() == other.viewport_fit()
         sizing && self.is_adaptive() == other.is_adaptive()
     }
 }

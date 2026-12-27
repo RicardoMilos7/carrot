@@ -294,8 +294,50 @@ rectangle to paint_rgb565_rows. Radish replays only the requested scanlines,
 in order, and calls the sink with the left edge, row index, and borrowed RGB565
 words (device byte order is the adapter's choice). Scratch pixel storage is
 four bytes per frame column plus two bytes per dirty column rather than four
-bytes per frame pixel. The tradeoff is scanning the draw commands for each
-requested row; this is not a promise of broad MCU or no-OS support.
+bytes per frame pixel (`rgb565_memory_comparison` reports both byte counts).
+The tradeoff is scanning the draw commands for each requested row; this is not
+a promise of broad MCU or no-OS support.
+
+`ViewportInsets` separates logical `safe_area` insets (notches, system bars)
+from `obscured` insets (software keyboard/IME) independently of window size and
+scale. `Tree.set_viewport_insets` and `Driver.set_viewport_insets` update both
+layers and keep focused fields clear of obscured regions. Elements default to
+the usable viewport; opt in with `.edge_to_edge()` on a root container so
+full-bleed artwork never shifts while interactive layers opt into
+`.safe_area()` or `.usable_area()`.
+
+`ScopedAction<A>` and `Tree.resolve_action` (and `Driver.resolve_action`) walk
+from the focused control through enclosing panes to the active modal boundary
+(or app scope `0` when no modal is open). `ScopedAction.Blocked` stops bubbling
+so a less specific context cannot reinterpret a chord; menus can query the same
+resolver for command enablement.
+
+`Popover.show_with_context` carries an explicit `ViewContext<T>` across a
+portaled popover that escapes an ancestor's scroll clip while inheriting
+scoped actions through its anchor. Removing the anchor hides the portal,
+removes it from accessibility and hit testing, and clears portal focus without
+stealing focus onto unrelated controls.
+
+`DocumentScene` coordinates `Clean`, `Dirty`, `Saving`, and `Conflict` states
+across multiple windows sharing one opened document identity, protecting
+external edits until resolved explicitly and integrating with `CloseGuard`.
+
+`RichClipboard` + `RichClipboardAdapter` (`MemoryRichClipboard`,
+`DesktopRichClipboard`) bound plain and inert sanitized HTML payloads to
+256 KiB with caller-ordered flavor preference and plain-text fallback.
+
+`LocalWorker` pairs `WorkerRequests<String>` with a nonblocking, line-framed
+local subprocess transport and explicit app-owned start/restart lifecycle.
+
+`SharePayload`, `ShareProvider`, `execute_share`, and `PlatformShareProvider`
+provide an explicit user-click share action for text, public HTTP(S) URLs, and
+app-owned or temporary exported files (cleaned up on drop after settlement),
+with no silent clipboard fallback or implicit network transfer.
+
+`NativeChildView<H>` (`sync_from_tree`, `Win32ChildViewHost`) attaches an
+externally owned native child view with explicit clipping, scale, z-order,
+focus handoff, and non-destructive detach without altering the default backend
+or renderer.
 
 The optional FontPicker transaction accepts an app-supplied catalog of
 FontChoice IDs, families, and weights. font_choices supplies bounded

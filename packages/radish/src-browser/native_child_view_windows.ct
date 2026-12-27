@@ -1,0 +1,27 @@
+//! Browser builds expose `Win32ChildViewHost` as unsupported.
+
+priv use native_child_view.{ChildViewError, ChildViewHost, ChildViewPlacement}
+
+struct Win32ChildViewHost {}
+
+Win32ChildViewHost {
+    fn new(_parent_hwnd: usize): Result<Win32ChildViewHost, ChildViewError> {
+        Result.Err(ChildViewError.Unsupported)
+    }
+}
+
+Win32ChildViewHost : ChildViewHost {
+    fn attach_child(&mut self, _token: u64): Result<(), ChildViewError> {
+        Result.Err(ChildViewError.Unsupported)
+    }
+
+    fn place_child(&mut self, _token: u64, _placement: ChildViewPlacement): Result<(), ChildViewError> {
+        Result.Err(ChildViewError.Unsupported)
+    }
+
+    fn focus_child(&mut self, _token: u64, _focused: bool): Result<(), ChildViewError> {
+        Result.Err(ChildViewError.Unsupported)
+    }
+
+    fn detach_child(&mut self, _token: u64) {}
+}

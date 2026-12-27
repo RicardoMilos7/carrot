@@ -654,3 +654,82 @@ test "contextual portals keep lexical theme and locale and stop inheriting after
         },
     )?
 }
+
+test "contextual portal escapes scroll clip with inherited theme, z-order, unmount cleanup, and focus restoration" {
+    let outer = ViewContext<(String, u32)>.new(("Default".to_string(), 0x111111ff), 1)
+    let row_ctx = outer.providing(("Action".to_string(), 0x22cc55ff))
+    let build = |show_row: bool|: Element<i32> {
+        let mut items = List<Element<i32>>.new()
+        items.push(button("Surviving row").on_press(1).key("survivor").height(24.0))
+        if show_row {
+            items.push(button("Anchor row").on_press(2).key("clip-anchor").height(24.0))
+        }
+        let scroller = scroll(tree.column_of(items)).key("list-scroll").height(56.0).width(160.0)
+        let portal = Popover
+            .new("clip-anchor")
+            .side(Side.Below)
+            .show_with_context(
+                &row_ctx,
+                |values: &(String, u32)| {
+                    button(values.0.as_str())
+                        .on_press(3)
+                        .key("portal-btn")
+                        .width(120.0)
+                        .height(40.0)
+                        .styled(Style.new().background(values.1).foreground(0xffffffff))
+                },
+                9,
+            )
+            .key("clip-portal")
+        stack([
+            column([
+                scroller,
+                text<i32>("Below scroll")
+                    .key("below-scroll")
+                    .width(160.0)
+                    .height(60.0)
+                    .styled(Style.new().background(0x112233ff)),
+            ]),
+            portal,
+        ])
+    }
+
+    let mut scene = Tree<i32>.new(200.0, 140.0)
+    scene.rebuild(build(true))
+    let anchor_id = key_id(&scene, "clip-anchor")
+    let portal_btn_idx = scene.find_key("portal-btn").unwrap()
+    let portal_bounds = scene.nodes[portal_btn_idx].bounds
+    // Escapes the 56px scroll clip vertically while inheriting lexical label/style and scoped action.
+    assert(portal_bounds.y + portal_bounds.height > 56.0)?
+    assert_eq(scene.nodes[portal_btn_idx].element.label.as_str(), "Action")?
+    let inherited: ScopedAction<i32> = scene.resolve_action(|id: usize| {
+        if id == anchor_id {
+            ScopedAction.Enabled(42)
+        } else {
+            ScopedAction.Bubble
+        }
+    })
+    assert_eq(inherited, ScopedAction.Enabled(42))?
+
+    // Z-order: painted portal pixels appear above the sibling below the scroll clip.
+    let mut renderer = Renderer.new()
+    renderer.paint(&scene, 200, 140, 1.0)
+    let px = (portal_bounds.x + 12.0) as u32
+    let py = (portal_bounds.y + portal_bounds.height - 6.0) as u32
+    let painted = renderer.image().unwrap().get_pixel(px, py).unwrap()
+    assert(painted.g > painted.b && painted.g > painted.r)?
+
+    // Remove the anchor row: portal unmounts cleanly, accessibility drops it, pixels revert,
+    // and focus clears rather than staying trapped in the unmounted portal or stealing focus.
+    scene.rebuild(build(false))
+    assert_eq(scene.modal_index, 0)?
+    assert(scene.nodes[scene.find_key("clip-portal").unwrap()].popover_hidden())?
+    assert_eq(scene.focus_id, 0)?
+    let access = accessibility(&scene)
+    for node in access.nodes {
+        assert(node.name != "Action")?
+    }
+    renderer.paint(&scene, 200, 140, 1.0)
+    let after = renderer.image().unwrap().get_pixel(px, py).unwrap()
+    assert_eq(after, Rgba.rgb(0x11, 0x22, 0x33))?
+}

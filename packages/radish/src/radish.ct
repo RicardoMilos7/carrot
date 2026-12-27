@@ -118,7 +118,7 @@ use key_projection.{KeyProjection, ProjectionOrder, ProjectionRequest}
 use keymap.{KeyChord, KeyRecorder, KeyStroke, Keymap, KeymapError, KeymapEvent}
 use layered_graph.{LayeredEdge, LayeredLayoutError, LayeredNode, LayeredPosition, layout_layers}
 use layout.GridConstraint
-use layout_spacing.Insets
+use layout_spacing.{Insets, ViewportFit, ViewportInsets}
 use markdown_view.{MarkdownDocument, MarkdownError, MarkdownLayout, MarkdownLink}
 use menu_mark.{MenuMark, MenuMarks}
 use mobile_run.{
@@ -134,6 +134,7 @@ use mobile_run.{
 use motion_inspector.{MotionInspection, MotionPoint, MotionScrub, MotionTrack, inspect_motion}
 use motion_tokens.{MotionRole, MotionTokens}
 use native_child_view.{ChildViewError, ChildViewHost, ChildViewPlacement, ChildViewRect, NativeChildView}
+use native_child_view_windows.Win32ChildViewHost
 use native_gamepad.NativeGamepadEvent
 use native_run.NativeRunner
 use navigation.{ScreenId, ScreenMessage, ScreenStack}
@@ -232,7 +233,7 @@ use reading_magnifier.{
 use reconcile_trace.{DuplicateKey, ReconcileDecision, ReconcileOutcome, ReconcileReason, ReconcileTrace}
 use render.{CaptureError, GpuCaptureError, Renderer, SceneCapture}
 use render_canvas.{Widget, WidgetInfo, WidgetState, canvas, custom, custom_local, picture}
-use render_cpu.{RendererStats, Software, paint_rgb565_rows}
+use render_cpu.{RendererStats, Rgb565MemoryComparison, Software, paint_rgb565_rows, rgb565_memory_comparison}
 use render_effects.{ShadowCache, blurred}
 use render_fonts.TextFace
 use render_gpu.GpuPainter
@@ -242,10 +243,21 @@ use render_style.{Style, Theme}
 use render_text.{BaselinePositioning, TextAtlas, TextPositioning}
 use replay.{FakeReplies, Replay, ReplayCapture, ReplayError, ReplayRun, ReplayStep}
 use retained.{Change, Node, Phase, Tree}
-use rich_clipboard.{ClipboardFlavor, RichClipboard, RichClipboardError}
+use rich_clipboard.{
+    ClipboardFlavor,
+    MemoryRichClipboard,
+    RichClipboard,
+    RichClipboardAdapter,
+    RichClipboardError,
+    decode_cf_html,
+    encode_cf_html,
+}
+use rich_clipboard_desktop.DesktopRichClipboard
 use scenario.{ScenarioStep, ScenarioTarget, test_scenario}
 use scene_2d.{Scene2D, SceneError, SceneQuery, SceneShape, SceneViewport}
 use scoped_actions.ScopedAction
+use share.{ShareFile, SharePayload, ShareProvider, ShareResult, ShareTrigger, execute_share}
+use share_platform.PlatformShareProvider
 use single_instance.{ForwardedLaunch, InstanceError, InstanceRole, PrimaryInstance, single_instance}
 use slider_range.{SliderRange, SliderRangeError}
 use spatial_focus.Direction
@@ -323,4 +335,5 @@ use widgets.{
 }
 use wizard.{Wizard, WizardAdvance, WizardOutcome}
 use worker_requests.{WorkerOutcome, WorkerRequests, WorkerSubmitError, WorkerTicket}
+use worker_transport.{LocalWorker, LocalWorkerConfig, WorkerTransportError}
 use workspace_snapshot.{WorkspacePane, WorkspaceSnapshot, WorkspaceSnapshotError, WorkspaceWindow}

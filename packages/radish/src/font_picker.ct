@@ -31,6 +31,16 @@ enum FontApply : Clone, Eq, Debug {
     Unavailable(FontChoice),
 }
 
+/// A transactional font chooser backed by an app-supplied catalog.
+///
+/// ```
+/// # use radish.{FontApply, FontChoice, FontPicker}
+/// let catalog = [FontChoice.new("sans-400", "Inter", 400), FontChoice.new("mono-500", "JetBrains Mono", 500)].to_list()
+/// let mut picker = FontPicker.new(Option.Some(catalog[0].clone()))
+/// picker.open()
+/// assert(picker.pick(catalog[1].clone()))
+/// assert_eq(picker.apply(catalog.as_slice()), FontApply.Applied(catalog[1].clone()))
+/// ```
 struct FontPicker {
     priv current: Option<FontChoice>,
     priv draft: Option<FontChoice>,
@@ -39,6 +49,16 @@ struct FontPicker {
 FontPicker {
     fn new(current: Option<FontChoice>): FontPicker {
         FontPicker { current, draft: Option.None, active: false }
+    }
+
+    /// Return the currently applied choice, unaffected by an open draft preview.
+    fn current(&self): Option<FontChoice> {
+        self.current.clone()
+    }
+
+    /// True while a transactional pick/preview session is open.
+    fn is_open(&self): bool {
+        self.active
     }
 
     /// Begin a transactional edit; previewing does not commit the choice.

@@ -2179,3 +2179,50 @@ report unless your app has a separate policy for them.
 
 This observes returned errors, not aborting panics. It does not restart
 the app, recover a corrupted frame, or open a crash dialog.
+
+### Scoped actions, document scenes, rich clipboard, share, local workers, and native child views
+
+- **Scoped action resolution:** `Tree.resolve_action` and `Driver.resolve_action`
+  walk from the focused control through enclosing panes up to the active modal
+  (or app scope `0` when no modal is open), returning `ScopedAction.Enabled(a)`,
+  `ScopedAction.Blocked`, or `ScopedAction.Bubble`. Query the same resolver to
+  update `MenuBar` command enablement as focus changes.
+- **Contextual portaled popovers:** `Popover.show_with_context` carries an
+  explicit `ViewContext<T>` into a portal that escapes an ancestor's scroll
+  clip while inheriting scoped actions from its anchor and cleaning up when
+  the anchor disappears.
+- **Document scenes:** `DocumentScene` coordinates `Clean`, `Dirty`, `Saving`,
+  and `Conflict` across multiple windows sharing an opened document, refusing
+  to overwrite external edits until resolved explicitly and pairing with
+  `CloseGuard`.
+- **Bounded rich clipboard:** `RichClipboard` sanitizes HTML to inert
+  formatting tags with a 256 KiB limit and preserves a plain-text fallback;
+  `MemoryRichClipboard` and `DesktopRichClipboard` implement
+  `RichClipboardAdapter`.
+- **Explicit platform share:** `execute_share` requires `ShareTrigger.UserClick`,
+  validates `SharePayload` (`Text`, public HTTP(S) `Url`, or `ShareFile` with
+  automatic cleanup for temporary exports after settlement), and never falls
+  back silently to the clipboard.
+- **Restartable local workers:** `LocalWorker` pairs `WorkerRequests<String>`
+  with a nonblocking line-framed local subprocess transport and explicit
+  app-owned `start()` / `kill()` lifecycle.
+- **Externally owned native child views:** `NativeChildView<H>.sync_from_tree`
+  synchronizes layout bounds, scroll clipping, scale, and focus from a keyed
+  Radish node; `Win32ChildViewHost` provides an opt-in Windows adapter without
+  modifying the default backend or renderer.
+
+```carrot
+use radish.{ClipboardFlavor, DocumentScene, DocumentSceneState, MemoryRichClipboard, RichClipboard, RichClipboardAdapter}
+
+fn main() {
+    let mut scene = DocumentScene.open("/tmp/notes.txt", 1, "hello").unwrap()
+    scene.edit("hello world")
+    assert_eq(scene.state(), DocumentSceneState.Dirty)
+
+    let mut board = MemoryRichClipboard.new(true)
+    let clip = RichClipboard.new("Hi", Option.Some("<b onclick='x()'>Hi</b>")).unwrap()
+    board.write_rich(&clip).unwrap()
+    let read = board.read_rich().unwrap().unwrap()
+    assert_eq(read.choose([ClipboardFlavor.Html]), Option.Some((ClipboardFlavor.Html, "<b>Hi</b>".to_string())))
+}
+```

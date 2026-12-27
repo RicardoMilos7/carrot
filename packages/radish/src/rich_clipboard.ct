@@ -10,6 +10,119 @@ enum ClipboardFlavor : Copy, Clone, Eq, Debug {
 
 error enum RichClipboardError : Copy, Clone, Eq, Debug {
     TooLarge "Clipboard text exceeds the 256 KiB representation limit",
+    Unsupported "This clipboard adapter does not support the requested format",
+    Unavailable "The system clipboard could not be opened",
+}
+
+/// Optional adapter for reading and writing bounded rich clipboard payloads.
+interface RichClipboardAdapter {
+    /// True when this adapter can store and retrieve sanitized HTML alongside plain text.
+    fn supports_html(&self): bool
+    /// Write a bounded payload. Plain-only adapters may write only the plain fallback.
+    fn write_rich(&mut self, clip: &RichClipboard): Result<(), RichClipboardError>
+    /// Read the current clipboard contents without blocking input.
+    fn read_rich(&self): Result<Option<RichClipboard>, RichClipboardError>
+}
+
+/// In-memory rich clipboard adapter for deterministic tests and headless hosts.
+///
+/// ```
+/// # use radish.{ClipboardFlavor, MemoryRichClipboard, RichClipboard, RichClipboardAdapter}
+/// let mut board = MemoryRichClipboard.new(true)
+/// let clip = RichClipboard.new("Hello", Option.Some("<b>Hello</b>")).unwrap()
+/// board.write_rich(&clip).unwrap()
+/// let back = board.read_rich().unwrap().unwrap()
+/// assert_eq(back.choose([ClipboardFlavor.Html]), Option.Some((ClipboardFlavor.Html, "<b>Hello</b>".to_string())))
+/// ```
+struct MemoryRichClipboard {
+    priv html_supported: bool,
+    priv stored: Option<RichClipboard>,
+}
+
+MemoryRichClipboard {
+    fn new(html_supported: bool): MemoryRichClipboard {
+        MemoryRichClipboard { html_supported, stored: Option.None }
+    }
+}
+
+MemoryRichClipboard : RichClipboardAdapter {
+    fn supports_html(&self): bool {
+        self.html_supported
+    }
+
+    fn write_rich(&mut self, clip: &RichClipboard): Result<(), RichClipboardError> {
+        if self.html_supported {
+            self.stored = Option.Some(RichClipboard.new(clip.plain(), clip.html())?)
+        } else {
+            self.stored = Option.Some(RichClipboard.new(clip.plain(), Option.None)?)
+        }
+        Result.Ok(())
+    }
+
+    fn read_rich(&self): Result<Option<RichClipboard>, RichClipboardError> {
+        match self.stored {
+            Option.Some(item) => Result.Ok(Option.Some(RichClipboard.new(item.plain(), item.html())?)),
+            Option.None => Result.Ok(Option.None),
+        }
+    }
+}
+
+/// Encode an inert HTML fragment using the Windows CF_HTML 0.9 header format.
+fn encode_cf_html(fragment: str): String {
+    let prefix = "<html><body><!--StartFragment-->"
+    let suffix = "<!--EndFragment--></body></html>"
+    // Fixed-width 10-digit byte offsets make header length constant (105 bytes).
+    let header_len: usize = 105
+    let start_html = header_len
+    let start_fragment = start_html + prefix.len()
+    let end_fragment = start_fragment + fragment.len()
+    let end_html = end_fragment + suffix.len()
+    format(
+        "Version:0.9\r\nStartHTML:{start_html:010}\r\nEndHTML:{end_html:010}\r\nStartFragment:{start_fragment:010}\r\nEndFragment:{end_fragment:010}\r\n{prefix}{fragment}{suffix}",
+    )
+}
+
+priv fn find_substr(haystack: str, needle: str): Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return Option.None
+    }
+    let hb = haystack.as_bytes()
+    let nb = needle.as_bytes()
+    let limit = hb.len() - nb.len() + 1
+    let mut i: usize = 0
+    while i < limit {
+        let mut matched = true
+        let mut j: usize = 0
+        while j < nb.len() {
+            if hb[i + j] != nb[j] {
+                matched = false
+                break
+            }
+            j += 1
+        }
+        if matched {
+            return Option.Some(i)
+        }
+        i += 1
+    }
+    Option.None
+}
+
+/// Extract the HTML fragment from a Windows CF_HTML payload, or return the raw
+/// HTML when no fragment markers are present.
+fn decode_cf_html(raw: str): Option<String> {
+    if raw.is_empty() || raw.len() > CLIPBOARD_MAX + 512 {
+        return Option.None
+    }
+    let start_marker = "<!--StartFragment-->"
+    let end_marker = "<!--EndFragment-->"
+    if let Option.Some(start) = find_substr(raw, start_marker) {
+        let after = start + start_marker.len()
+        if let Option.Some(rel_end) = find_substr(raw[after..raw.len()], end_marker) {
+            return Option.Some(raw[after..(after + rel_end)].to_string())
+        }
+    }
+    Option.Some(raw.to_string())
 }
 
 /// Explicit plain fallback and optional inert formatting. HTML keeps only
@@ -59,6 +172,19 @@ RichClipboard {
         Result.Ok(RichClipboard { plain: plain.to_string(), rich: sanitized })
     }
 
+    /// The required plain-text fallback representation.
+    fn plain(&self): str {
+        self.plain.as_str()
+    }
+
+    /// The sanitized inert HTML representation, if present.
+    fn html(&self): Option<str> {
+        match self.rich {
+            Option.Some(text) => Option.Some(text.as_str()),
+            Option.None => Option.None,
+        }
+    }
+
     /// The caller orders preferred representations. Unsupported requests never
     /// return HTML when only plain text was requested or invent a format.
     fn choose<const N: usize>(&self, order: [ClipboardFlavor; N]): Option<(ClipboardFlavor, String)> {
@@ -101,4 +227,29 @@ test "clipboard limits each representation before sanitizing" {
     }
     assert(RichClipboard.new(large.as_str()).is_err())?
     assert(RichClipboard.new("safe fallback", Option.Some(large.as_str())).is_err())?
+}
+
+test "memory rich clipboard round-trips HTML and plain fallback and handles plain-only adapters" {
+    let mut rich_board = MemoryRichClipboard.new(true)
+    assert(rich_board.supports_html())?
+    let clip = RichClipboard.new("Hello", Option.Some("<strong onclick='bad()'>Hello</strong>"))?
+    rich_board.write_rich(&clip)?
+    let read_back = rich_board.read_rich()?.unwrap()
+    assert_eq(read_back.plain(), "Hello")?
+    assert_eq(read_back.html(), Option.Some("<strong>Hello</strong>"))?
+
+    let mut plain_board = MemoryRichClipboard.new(false)
+    assert(!plain_board.supports_html())?
+    plain_board.write_rich(&clip)?
+    let plain_back = plain_board.read_rich()?.unwrap()
+    assert_eq(plain_back.plain(), "Hello")?
+    assert(plain_back.html().is_none())?
+    assert(plain_back.choose([ClipboardFlavor.Html]).is_none())?
+    assert_eq(
+        plain_back.choose([ClipboardFlavor.Html, ClipboardFlavor.PlainText]),
+        Option.Some((ClipboardFlavor.PlainText, "Hello".to_string())),
+    )?
+
+    let framed = encode_cf_html("<b>Hi 🥕</b>")
+    assert_eq(decode_cf_html(framed.as_str()), Option.Some("<b>Hi 🥕</b>".to_string()))?
 }

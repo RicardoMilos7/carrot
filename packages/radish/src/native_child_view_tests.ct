@@ -1,0 +1,120 @@
+priv use std.cstring.CString
+priv use std.target.{Os, os}
+
+priv use native_child_view.{ChildViewError, ChildViewHost, ChildViewPlacement, NativeChildView}
+priv use native_child_view_windows.Win32ChildViewHost
+priv use retained.Tree
+priv use tree.{button, column, scroll, spacer}
+
+priv struct TreeChildHost {
+    placements: List<ChildViewPlacement>,
+    focused: bool,
+    detached: bool,
+}
+
+TreeChildHost : ChildViewHost {
+    fn attach_child(&mut self, _token: u64): Result<(), ChildViewError> {
+        Result.Ok(())
+    }
+
+    fn place_child(&mut self, _token: u64, placement: ChildViewPlacement): Result<(), ChildViewError> {
+        self.placements.push(placement)
+        Result.Ok(())
+    }
+
+    fn focus_child(&mut self, _token: u64, focused: bool): Result<(), ChildViewError> {
+        self.focused = focused
+        Result.Ok(())
+    }
+
+    fn detach_child(&mut self, _token: u64) {
+        self.detached = true
+    }
+}
+
+test "native child view syncs layout bounds, scroll clip, and focus from a Radish tree" {
+    let mut tree = Tree<i32>.new(200.0, 80.0)
+    tree.rebuild(
+        scroll(
+            column([
+                button("Host Slot").on_press(1).key("native-slot").width(140.0).height(32.0),
+                spacer<i32>().height(200.0),
+            ]),
+        ).height(80.0),
+    )
+    let slot_id = tree.nodes[tree.find_key("native-slot").unwrap()].id
+    assert(tree.focus(slot_id))?
+
+    let host = TreeChildHost { placements: List<ChildViewPlacement>.new(), focused: false, detached: false }
+    let mut view = NativeChildView<TreeChildHost>.attach(host, 42)?
+    view.sync_from_tree(&tree, "native-slot", 1)?
+    assert(view.is_focused())?
+    let first = view.placement().unwrap()
+    assert_eq((first.clip.width, first.clip.height), (140.0, 32.0))?
+
+    // Scroll the placeholder completely out of view: child view blurs and clips to empty.
+    let _ = tree.scroll_by(0, 0.0, 120.0)
+    view.sync_from_tree(&tree, "native-slot", 1)?
+    assert(!view.is_focused())?
+    assert_eq(view.placement().unwrap().clip.height, 0.0)?
+
+    view.detach()
+}
+
+c {
+    priv fn CreateWindowExA(
+        ex_style: u32,
+        class_name: CPtr<CChar>,
+        window_name: CPtr<CChar>,
+        style: u32,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        parent: usize,
+        menu: usize,
+        instance: usize,
+        param: usize,
+    ): usize
+    priv fn DestroyWindow(hwnd: CPtr<()>): i32
+    priv fn GetParent(hwnd: usize): usize
+    priv fn IsWindow(hwnd: usize): i32
+}
+
+priv const WS_OVERLAPPEDWINDOW: u32 = 0x00cf0000
+priv const WS_CHILD: u32 = 0x40000000
+
+test "Win32 native EDIT control proof attaches, places from Radish layout, and detaches without destroying child" {
+    if os != Os.Windows {
+        assert_eq(Win32ChildViewHost.new(1).err(), Option.Some(ChildViewError.Unsupported))?
+        return Result.Ok(())
+    }
+    let static_cls = CString.from("STATIC")
+    let edit_cls = CString.from("EDIT")
+    let empty = CString.from("")
+    let sample = CString.from("Native edit proof")
+    let parent = unsafe {
+        CreateWindowExA(0, static_cls.as_ptr(), empty.as_ptr(), WS_OVERLAPPEDWINDOW, 0, 0, 320, 200, 0, 0, 0, 0)
+    }
+    if parent == 0 {
+        skip("Win32 window station unavailable")
+        return Result.Ok(())
+    }
+    let edit = unsafe {
+        CreateWindowExA(0, edit_cls.as_ptr(), sample.as_ptr(), WS_CHILD, 0, 0, 100, 24, parent, 0, 0, 0)
+    }
+    assert(edit != 0)?
+
+    let mut tree = Tree<i32>.new(320.0, 200.0)
+    tree.rebuild(column([spacer<i32>().key("edit-host").width(220.0).height(36.0)]))
+    let host = Win32ChildViewHost.new(parent)?
+    let mut embedded = NativeChildView<Win32ChildViewHost>.attach(host, edit as u64)?
+    embedded.sync_from_tree(&tree, "edit-host", 0)?
+    assert_eq(unsafe { GetParent(edit) }, parent)?
+    embedded.detach()
+    // Detach must not destroy the externally owned EDIT control.
+    assert(unsafe { IsWindow(edit) } != 0)?
+
+    let _ = unsafe { DestroyWindow(edit as CPtr<()>) }
+    let _ = unsafe { DestroyWindow(parent as CPtr<()>) }
+}

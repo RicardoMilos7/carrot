@@ -1,0 +1,28 @@
+//! Browser builds expose `PlatformShareProvider` as unsupported; use the
+//! opt-in JS `share.mjs` helper for browser Web Share API calls.
+
+priv use share.{SharePayload, ShareProvider, ShareResult}
+
+struct PlatformShareProvider {
+    priv dry_run: bool,
+}
+
+PlatformShareProvider {
+    fn new(dry_run: bool = false): PlatformShareProvider {
+        PlatformShareProvider { dry_run }
+    }
+
+    fn platform_supported(&self): bool {
+        false
+    }
+}
+
+PlatformShareProvider : ShareProvider {
+    fn can_share(&self, _payload: &SharePayload): bool {
+        false
+    }
+
+    fn share(&mut self, _payload: &SharePayload): ShareResult {
+        ShareResult.Unsupported
+    }
+}

@@ -1,0 +1,55 @@
+//! Opt-in desktop platform share provider.
+//!
+//! Queries native OS sharing availability without falling back to the clipboard
+//! or initiating implicit network transfers.
+
+priv use std.fs
+priv use std.target.{Os, os}
+
+priv use share.{SharePayload, ShareProvider, ShareResult}
+
+/// Capability-aware platform share provider.
+struct PlatformShareProvider {
+    priv dry_run: bool,
+}
+
+PlatformShareProvider {
+    /// Create a platform share provider. Pass `dry_run: true` in automated tests
+    /// to exercise validation and capability checks without opening an OS sheet.
+    fn new(dry_run: bool = false): PlatformShareProvider {
+        PlatformShareProvider { dry_run }
+    }
+
+    /// True when the current OS has a native share surface (Windows or macOS).
+    fn platform_supported(&self): bool {
+        os == Os.Windows || os == Os.MacOs
+    }
+}
+
+PlatformShareProvider : ShareProvider {
+    fn can_share(&self, payload: &SharePayload): bool {
+        if !self.platform_supported() {
+            return false
+        }
+        if payload.validate().is_err() {
+            return false
+        }
+        match *payload {
+            SharePayload.File(file) => fs.exists(file.path()),
+            _ => true,
+        }
+    }
+
+    fn share(&mut self, payload: &SharePayload): ShareResult {
+        if !self.can_share(payload) {
+            return ShareResult.Unsupported
+        }
+        if self.dry_run {
+            return ShareResult.Shared
+        }
+        // Native OS share sheets require a host window handle (HWND on Windows
+        // DataTransferManager, NSView on macOS NSSharingServicePicker). Without
+        // a mounted window, report Unsupported rather than copying to clipboard.
+        ShareResult.Unsupported
+    }
+}

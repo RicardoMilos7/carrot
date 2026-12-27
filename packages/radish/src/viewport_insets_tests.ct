@@ -1,0 +1,111 @@
+priv use app.App
+priv use driver.Driver
+priv use editor_widget.text_input
+priv use layout_spacing.{Insets, ViewportInsets}
+priv use render_style.Style
+priv use tree.{Align, Element, Rect, column, scroll, spacer, stack, text}
+
+priv struct SafeFormModel {
+    name: String,
+    email: String,
+    notes: String,
+}
+
+priv enum SafeFormMsg : Clone {
+    Name(String),
+    Email(String),
+    Notes(String),
+}
+
+SafeFormModel : App<SafeFormMsg> {
+    fn view(&self): Element<SafeFormMsg> {
+        let artwork = spacer<SafeFormMsg>().key("artwork").styled(Style.new().background(0x1e293bff)).edge_to_edge()
+        let form = scroll(
+            column([
+                text<SafeFormMsg>("Account").key("heading").height(40.0),
+                text_input<SafeFormMsg>(self.name.as_str())
+                    .on_input(|s: String| SafeFormMsg.Name(s))
+                    .key("name")
+                    .height(48.0),
+                spacer<SafeFormMsg>().height(120.0),
+                text_input<SafeFormMsg>(self.email.as_str())
+                    .on_input(|s: String| SafeFormMsg.Email(s))
+                    .key("email")
+                    .height(48.0),
+                spacer<SafeFormMsg>().height(140.0),
+                text_input<SafeFormMsg>(self.notes.as_str())
+                    .on_input(|s: String| SafeFormMsg.Notes(s))
+                    .key("notes")
+                    .height(48.0),
+            ]).spacing(12.0),
+        )
+            .key("form_scroll")
+            .usable_area()
+        stack([artwork, form]).edge_to_edge().align_children(Align.Stretch)
+    }
+
+    fn update(&mut self, msg: SafeFormMsg) {
+        match msg {
+            SafeFormMsg.Name(s) => self.name = s,
+            SafeFormMsg.Email(s) => self.email = s,
+            SafeFormMsg.Notes(s) => self.notes = s,
+        }
+    }
+}
+
+priv fn key_bounds(driver: &Driver<SafeFormModel, SafeFormMsg>, key: str): Rect {
+    let idx = driver.program.tree.find_key(key).unwrap()
+    driver.program.tree.nodes[idx].bounds
+}
+
+test "portrait, landscape, notch, and IME insets keep focused field visible without shifting edge-to-edge artwork" {
+    let model = SafeFormModel {
+        name: String.from("Ada"),
+        email: String.from("ada@example.com"),
+        notes: String.from("Bottom field"),
+    }
+    let mut driver = Driver<SafeFormModel, SafeFormMsg>.new(model, 390.0, 844.0)
+
+    // Portrait with notch (top 47, bottom home indicator 34) and no keyboard.
+    let portrait_notch = ViewportInsets.zero().with_safe_area(Insets.new(47.0, 0.0, 34.0, 0.0))
+    driver.set_viewport_insets(portrait_notch)
+    let art_p = key_bounds(&driver, "artwork")
+    let scroller_p = key_bounds(&driver, "form_scroll")
+    assert_eq((art_p.x, art_p.y, art_p.width, art_p.height), (0.0, 0.0, 390.0, 844.0))?
+    assert_eq((scroller_p.x, scroller_p.y, scroller_p.width, scroller_p.height), (0.0, 47.0, 390.0, 763.0))?
+
+    // Focus the bottom field ("notes"), then raise a 336pt IME keyboard.
+    assert(driver.click("notes"))?
+    driver.set_viewport_insets(portrait_notch.with_keyboard_bottom(336.0))
+    assert_eq(driver.viewport_insets().safe_area.bottom, 34.0)?
+    assert_eq(driver.viewport_insets().obscured.bottom, 336.0)?
+
+    // Edge-to-edge artwork stays anchored at (0, 0, 390, 844); focused field stays visible above IME.
+    let art_ime = key_bounds(&driver, "artwork")
+    let scroller_ime = key_bounds(&driver, "form_scroll")
+    let notes_ime = key_bounds(&driver, "notes")
+    assert_eq((art_ime.x, art_ime.y, art_ime.width, art_ime.height), (0.0, 0.0, 390.0, 844.0))?
+    assert_eq(scroller_ime.height, 844.0 - 47.0 - 336.0)?
+    assert(notes_ime.y >= scroller_ime.y)?
+    assert(notes_ime.y + notes_ime.height <= scroller_ime.y + scroller_ime.height + 0.5)?
+
+    // Rotate to landscape with side notch (left 47, right 47, bottom 21) and smaller landscape IME (190).
+    driver.resize(844.0, 390.0, 2.0)
+    driver.set_viewport_insets(
+        ViewportInsets.zero().with_safe_area(Insets.new(0.0, 47.0, 21.0, 47.0)).with_keyboard_bottom(190.0),
+    )
+    let art_land = key_bounds(&driver, "artwork")
+    let scroller_land = key_bounds(&driver, "form_scroll")
+    let notes_land = key_bounds(&driver, "notes")
+    assert_eq((art_land.x, art_land.y, art_land.width, art_land.height), (0.0, 0.0, 844.0, 390.0))?
+    assert_eq((scroller_land.x, scroller_land.y, scroller_land.width, scroller_land.height), (47.0, 0.0, 750.0, 200.0))?
+    assert(notes_land.y >= scroller_land.y)?
+    assert(notes_land.y + notes_land.height <= scroller_land.y + scroller_land.height + 0.5)?
+
+    // Dismiss IME: safe_area remains intact and artwork never shifts.
+    driver.set_viewport_insets(ViewportInsets.zero().with_safe_area(Insets.new(0.0, 47.0, 21.0, 47.0)))
+    let scroller_clear = key_bounds(&driver, "form_scroll")
+    assert_eq(scroller_clear.height, 369.0)?
+    let art_clear = key_bounds(&driver, "artwork")
+    assert_eq((art_clear.x, art_clear.y, art_clear.width, art_clear.height), (0.0, 0.0, 844.0, 390.0))?
+}
