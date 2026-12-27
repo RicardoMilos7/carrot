@@ -1,5 +1,6 @@
 use std.fs
 use std.process
+use std.target.{Arch, arch}
 use std.time.Instant
 
 // Driver checks, batch (issue #1446): profiles, bench.
@@ -132,6 +133,51 @@ fn check_profiles(_args: &List<String>): i32 {
         out34(&custom).trim().as_str() == "-2147483648",
         format("the custom profile printed {:?}", out34(&custom)).as_str(),
     )
+
+    // Build, but never execute, code for a stronger deployment ISA than this host.
+    // Reusing the package/cache when clearing the inherited features checks the
+    // public build command, not just LLVM's attribute builder in isolation.
+    {
+        let flags: str = if arch == Arch.Aarch64 { "+sha2" } else { "+sha" }
+        let manifest = format(
+            "\n[profile.tuned]\ninherits = \"dev\"\ntarget-features = \"{}\"\n[profile.portable]\ninherits = \"tuned\"\ntarget-features = \"\"\n",
+            flags,
+        )
+        let package = prof_package(work_path.as_str(), "isa_profile", overflow_main, manifest.as_str())
+        let needle = format("\"target-features\"=\"{}\"", flags)
+        for profile in ["tuned", "portable", "tuned"] {
+            let artifact = format("{}/isa_{}", work_path, profile)
+            let built = run34(&List<String>.from([
+                    "build".to_string(),
+                    package.clone(),
+                    "--offline".to_string(),
+                    "--profile".to_string(),
+                    profile.to_string(),
+                    "--emit".to_string(),
+                    "llvm-ir".to_string(),
+                    "-o".to_string(),
+                    artifact.clone(),
+                ]))
+            prof_expect_ok(&mut checker, &built, "emitting ISA profile IR")
+            if built.code == Option.Some(0) {
+                let ir = read_text(format("{}.ll", artifact).as_str())
+                checker.check(
+                    ir.contains(needle.as_str()) == (profile == "tuned"),
+                    "wrong ISA contract on LLVM definitions",
+                )
+            }
+        }
+        let wrong_arch = run34(&List<String>.from([
+                "build".to_string(),
+                package,
+                "--offline".to_string(),
+                "--profile".to_string(),
+                "tuned".to_string(),
+                "--target".to_string(),
+                "wasm32-browser".to_string(),
+            ]))
+        prof_expect_failure(&mut checker, &wrong_arch, 2, "not compatible with Wasm32", "x86/arm-only feature on Wasm")
+    }
 
     let units_main: str = embed("programs/prof_units.txt")
     let split = prof_package(work_path.as_str(), "split", units_main, "\n[profile.release]\ncodegen-units = 3\n")
