@@ -14,7 +14,7 @@ pub(super) fn x86_deployment(cpu: CpuBaseline) -> u32 {
     (u32::from(cpu.guarantees_x86("avx2")) * WIDE)
         | (u32::from(cpu.guarantees_x86("sha") && cpu.guarantees_x86("sse4.1")) * SHA)
         | (u32::from(cpu.guarantees_x86("pclmul") && cpu.guarantees_x86("sse4.1")) * CRC)
-        | (u32::from(cpu.guarantees_x86("sse4.2")) * CRCC)
+        | (u32::from(cpu.guarantees_x86("crc32")) * CRCC)
 }
 
 /// Android's x86-64 ABI explicitly requires SSE4.1/SSE4.2 (including CRC32C).

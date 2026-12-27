@@ -31,6 +31,7 @@ const FEATURES: &[(&str, &[Arch])] = &[
     ("avx2", &[Arch::X86_64]),
     ("avx512f", &[Arch::X86_64]),
     ("crc", &[Arch::Aarch64]),
+    ("crc32", &[Arch::X86_64]),
     ("neon", &[Arch::Aarch64]),
     ("pclmul", &[Arch::X86_64]),
     ("sha", &[Arch::X86_64]),
@@ -126,6 +127,7 @@ impl CpuBaseline {
         match feature {
             "sse4.1" => v2 || explicit("sse4.1") || explicit("sse4.2"),
             "sse4.2" => v2 || explicit("sse4.2"),
+            "crc32" => v2 || explicit("sse4.2") || explicit("crc32"),
             "avx2" => v3 || explicit("avx2"),
             _ => explicit(feature),
         }

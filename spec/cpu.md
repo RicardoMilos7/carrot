@@ -184,7 +184,7 @@ package's portable code hashes the rest, and all of it when the kernel took none
   caller during initialization takes its portable path without spinning. The caller's mask can disable a lane,
   never enable one missing from the shared mask.
 - x86-64 intersects CPUID with instructions promised on *every* deployment CPU. CRC32C may use the x86-64-v2
-  (or later) baseline. The SHA kernel needs SHA plus SSSE3/SSE4.1; the IEEE CRC kernel needs PCLMULQDQ plus
+  (or later) baseline, `+sse4.2`, or just the narrower `+crc32` instruction promise. The SHA kernel needs SHA plus SSSE3/SSE4.1; the IEEE CRC kernel needs PCLMULQDQ plus
   SSE4.1. Neither SHA nor PCLMULQDQ is implied by x86-64-v3/v4. The [Android x86-64 ABI](https://developer.android.com/ndk/guides/abis#86-64) guarantees SSE4.1 and SSE4.2.
   On Windows the [processor-feature flags](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-isprocessorfeaturepresent) and on Intel macOS the OS `hw.optional` queries may certify SSE4.1,
   SSE4.2 and AVX2, but not SHA/PCLMUL. Other x86 systems without a process-wide guarantee default to the portable

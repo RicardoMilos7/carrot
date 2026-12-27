@@ -64,6 +64,9 @@ fn generic_cpu_does_not_assume_all_x86_cores_report_the_same_flags() {
     let sha_only = generic.with_features("sha").unwrap();
     assert!(!possible(linux, sha_only, SHA));
     assert!(possible(win, sha_only, SHA)); // OS must separately certify the shuffle instructions.
+    let crc_only = generic.with_features("+crc32").unwrap();
+    assert!(possible(linux, crc_only, CRCC));
+    assert!(!crc_only.guarantees_x86("sse4.2") && !possible(linux, crc_only, CRC));
     let v2 = CpuBaseline::parse("x86-64-v2").unwrap();
     assert!(possible(linux, v2, CRCC));
     assert!(!possible(linux, v2, SHA) && !possible(linux, v2, WIDE));

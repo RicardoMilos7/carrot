@@ -86,7 +86,7 @@ the selected target, not the host. Native build scripts retain a generic host ba
 
 `target-features` is an additional whole-program deployment promise, for example
 `target-features = "+sse4.1,+pclmul,+sha"` for a known x86-64 fleet. The supported names are
-`aes,avx2,avx512f,pclmul,sha,sse4.1,sse4.2` on x86-64, `aes,crc,neon,sha2` on ARM64,
+`aes,avx2,avx512f,crc32,pclmul,sha,sse4.1,sse4.2` on x86-64, `aes,crc,neon,sha2` on ARM64,
 and `simd128` on Wasm. A leading `+` is optional per name; duplicates, unknown features and
 options for a different destination are errors. A profile inherits the field independently
 from `target-cpu`; setting it to `""` clears the additions. Neither field samples the host.

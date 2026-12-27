@@ -136,7 +136,8 @@ impl Kernel {
         match (self, arch) {
             (Self::Sha256, Arch::X86_64) => "+sha,+sse4.1",
             (Self::Crc32, Arch::X86_64) => "+pclmul,+sse4.1",
-            (Self::Crc32c, Arch::X86_64) => "+sse4.2,+crc32",
+            // The integer CRC32 instruction needs no vector string-comparison operation.
+            (Self::Crc32c, Arch::X86_64) => "+crc32",
             (Self::Sha256, _) => "+sha2",
             (Self::Crc32 | Self::Crc32c, _) => "+crc",
         }
