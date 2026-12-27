@@ -153,3 +153,14 @@ measures user+system CPU across the entire process (all renderer workers) **only
 running**; `fastdir_shade` still measures elapsed time. The ordinary fixtures have no Linux dependency.
 Here the scheduler reported nine workers even when the process tree was pinned to one logical CPU;
 that limits what a single-core diagnostic can say about an ordinary multicore run.
+
+| Process affinity | Full renderer | Elapsed paired change | All-worker render CPU paired change | Faster CPU pairs |
+| --- | --- | ---: | ---: | ---: |
+| 1 logical CPU | f32 | −15.3% | −15.2% | 16/24 |
+| 1 logical CPU | f64 control | +15.4% | +15.4% | 10/24 |
+| Default (9 logical CPUs) | f32 | −5.7% | +12.3% | 6/12 |
+| Default (9 logical CPUs) | f64 control | +0.7% | +11.2% | 6/12 |
+
+The default-affinity repeat used the same binaries on CPUs 0–8 with other builds active. Neither
+precision showed a reliable default-affinity gain. The nine-worker real renderer varied more than
+the isolated vectorizable rows; do not extrapolate the row speedup to full multicore rendering.
