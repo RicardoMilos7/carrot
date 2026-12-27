@@ -54,7 +54,7 @@ priv fn insertion_sort<T, F: FnMut(&T, &T): Ordering>(
     hi: usize,
     f: &mut F,
 ) {
-    unsafe { insertion_sort_ptr(list.ptr, lo, hi, f) }
+    unsafe { insertion_sort_ptr(list.ptr, lo, hi, &mut *f) }
 }
 
 /// Stable insertion sort on the initialized range `[lo, hi)`.
@@ -62,11 +62,13 @@ priv unsafe fn insertion_sort_ptr<T, F: FnMut(&T, &T): Ordering>(
     ptr: CPtr<T>,
     lo: usize,
     hi: usize,
-    f: &mut F,
+    f: F,
 ) {
     if hi - lo <= 1 {
         return
     }
+    // lint: allow(unused_mut): FnMut is called through this lent view.
+    let mut f = f
     unsafe {
         let mut i = lo + 1
         while i < hi {
@@ -132,7 +134,7 @@ priv unsafe fn merge_sort_rec<T, F: FnMut(&T, &T): Ordering>(
 ) {
     unsafe {
         if hi - lo <= INSERTION_THRESHOLD {
-            insertion_sort_ptr(ptr, lo, hi, f)
+            insertion_sort_ptr(ptr, lo, hi, &mut *f)
             return
         }
         let mid = lo + (hi - lo) / 2
@@ -146,7 +148,7 @@ priv unsafe fn merge_sort_rec<T, F: FnMut(&T, &T): Ordering>(
 /// `n / 2` elements. Runs of at most `INSERTION_THRESHOLD` elements are insertion sorted.
 priv unsafe fn sort_raw<T, F: FnMut(&T, &T): Ordering>(ptr: CPtr<T>, n: usize, f: &mut F) {
     if n <= INSERTION_THRESHOLD {
-        unsafe { insertion_sort_ptr(ptr, 0, n, f) }
+        unsafe { insertion_sort_ptr(ptr, 0, n, &mut *f) }
         return
     }
     let scratch = List<T>.with_capacity(n / 2)
@@ -173,8 +175,10 @@ priv unsafe fn sift_down<T, F: FnMut(&T, &T): Ordering>(
     lo: usize,
     root: usize,
     len: usize,
-    f: &mut F,
+    f: F,
 ) {
+    // lint: allow(unused_mut): FnMut is called through this lent view.
+    let mut f = f
     unsafe {
         let mut root = root
         // A non-leaf root has a left child; testing before multiplying also
@@ -209,47 +213,62 @@ priv unsafe fn heapsort<T, F: FnMut(&T, &T): Ordering>(
         let mut i = len / 2
         while i > 0 {
             i = i - 1
-            sift_down(ptr, lo, i, len, f)
+            sift_down(ptr, lo, i, len, &mut *f)
         }
         let mut end = len
         while end > 1 {
             end = end - 1
             swap_at(ptr, lo, lo + end)
-            sift_down(ptr, lo, 0, end, f)
+            sift_down(ptr, lo, 0, end, &mut *f)
         }
     }
 }
 
-priv unsafe fn median_of_three<T, F: FnMut(&T, &T): Ordering>(
+// Select a pivot by index instead of shuffling three full records. The
+// partition scans below are explicitly bounded and need no sorted sentinels.
+priv unsafe fn median_index<T, F: FnMut(&T, &T): Ordering>(
     ptr: CPtr<T>,
     a: usize,
     b: usize,
     c: usize,
-    f: &mut F,
-) {
+    f: F,
+): usize {
+    // lint: allow(unused_mut): FnMut is called through this lent view.
+    let mut f = f
     unsafe {
-        if f(&*(ptr + b), &*(ptr + a)).is_lt() {
-            swap_at(ptr, a, b)
-        }
-        if f(&*(ptr + c), &*(ptr + b)).is_lt() {
-            swap_at(ptr, b, c)
-            if f(&*(ptr + b), &*(ptr + a)).is_lt() {
-                swap_at(ptr, a, b)
+        if f(&*(ptr + a), &*(ptr + b)).is_lt() {
+            if f(&*(ptr + b), &*(ptr + c)).is_lt() {
+                b
+            } else if f(&*(ptr + a), &*(ptr + c)).is_lt() {
+                c
+            } else {
+                a
             }
+        } else if f(&*(ptr + a), &*(ptr + c)).is_lt() {
+            a
+        } else if f(&*(ptr + b), &*(ptr + c)).is_lt() {
+            c
+        } else {
+            b
         }
     }
 }
 
+// CL12: the caller lends, rather than transfers or clones, its comparator. The
+// leaf owns no capture record. Code identity is constant for the entire scan,
+// while FnMut updates the same environment seen by every other partition.
 priv unsafe fn partition<T, F: FnMut(&T, &T): Ordering>(
     ptr: CPtr<T>,
     lo: usize,
     hi: usize,
-    f: &mut F,
+    f: F,
 ): usize {
+    // lint: allow(unused_mut): FnMut is called through this lent view.
+    let mut f = f
     unsafe {
         let mid = lo + (hi - lo) / 2
-        median_of_three(ptr, lo, mid, hi - 1, f)
-        swap_at(ptr, lo, mid)
+        let pivot = median_index(ptr, lo, mid, hi - 1, &mut f)
+        swap_at(ptr, lo, pivot)
         let mut i = lo
         let mut j = hi
         loop {
@@ -288,7 +307,7 @@ priv unsafe fn introsort_rec<T, F: FnMut(&T, &T): Ordering>(
                 return
             }
             depth_limit = depth_limit - 1
-            let p = partition(ptr, lo, hi, f)
+            let p = partition(ptr, lo, hi, &mut *f)
             if p - lo < hi - (p + 1) {
                 introsort_rec(ptr, lo, p, depth_limit, f)
                 lo = p + 1
@@ -297,7 +316,7 @@ priv unsafe fn introsort_rec<T, F: FnMut(&T, &T): Ordering>(
                 hi = p
             }
         }
-        insertion_sort_ptr(ptr, lo, hi, f)
+        insertion_sort_ptr(ptr, lo, hi, &mut *f)
     }
 }
 
