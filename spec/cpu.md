@@ -179,12 +179,18 @@ package's portable code hashes the rest, and all of it when the kernel took none
 
 - A program contains a kernel only when it uses that hash. Wasm and the compile-time interpreter always use the portable
   code.
-- The first call of each kernel probes the CPU and keeps the answer in the kernel's atomic mask. Calls that race with it
-  probe again and store the same answer.
-- x86-64 reads CPUID on the current core, on every system. This is less strict than CPU5's rule for AVX2 and rests on
-  a judgement: these instructions need no operating-system state beyond the SSE registers that every x86-64 program
-  uses, and we know of no processor whose cores differ in them. On a machine where they did differ, a kernel could stop
-  the program with an illegal instruction.
+- The first eligible native text, JSON or hash call publishes a **single shared mask per linked image**;
+  subsequent calls use an atomic load. Short or disabled calls do not initialize it. A concurrent or reentrant
+  caller during initialization takes its portable path without spinning. The caller's mask can disable a lane,
+  never enable one missing from the shared mask.
+- x86-64 intersects CPUID with instructions promised on *every* deployment CPU. CRC32C may use the x86-64-v2
+  (or later) baseline. The SHA kernel needs SHA plus SSSE3/SSE4.1; the IEEE CRC kernel needs PCLMULQDQ plus
+  SSE4.1. Neither SHA nor PCLMULQDQ is implied by x86-64-v3/v4. On Windows the OS flags may certify SSE4.1
+  and SSE4.2, but not SHA/PCLMUL. Other x86 systems without a process-wide guarantee default to the portable
+  hash path. To retain acceleration in a known homogeneous fleet, set the exact [profile features](profiles.md#bp3-settings)
+  (for example `target-features = "+sse4.2,+pclmul,+sha"`); do **not** make this promise for generic distributions.
+  Unlike the old single-core CPUID cache, this remains safe if a thread moves to another core. An ineligible x86
+  kernel is not emitted. Text scanning still uses its x86-64 SSE2 baseline.
 - arm64 asks the operating system: HWCAP on Linux and Android, `IsProcessorFeaturePresent` on Windows. Apple's arm64
   processors all have both instructions.
 - Each kernel has its own LLVM feature attribute and is not inlined, so the rest of the program keeps the profile's

@@ -1,5 +1,4 @@
 use super::*;
-use crate::CpuBaseline;
 use inkwell::{
     OptimizationLevel,
     context::Context,
@@ -26,7 +25,7 @@ fn every_destination_verifies_and_guards_the_instructions() {
             )
             .unwrap();
         for kernel in KERNELS {
-            let text = ir(target, kernel);
+            let text = ir(target, CpuBaseline::GENERIC, kernel);
             let bytes = MemoryBuffer::create_from_memory_range_copy(text.as_bytes(), "hash");
             let module = cx.create_module_from_ir(bytes).unwrap_or_else(|e| panic!("{target:?} {kernel:?}: {e}"));
             module.set_triple(&triple);
@@ -34,7 +33,7 @@ fn every_destination_verifies_and_guards_the_instructions() {
             module.verify().unwrap();
             let object = machine.write_to_memory_buffer(&module, FileType::Object).unwrap();
             assert!(!object.as_slice().is_empty(), "{target:?} {kernel:?}");
-            if target.is_wasm() {
+            if !cpurt::possible(target, CpuBaseline::GENERIC, kernel.lane()) {
                 assert!(!text.contains("target-features"));
             } else {
                 // Only the kernel may use the extra instructions, and only a mask that names it reaches it.
@@ -91,7 +90,7 @@ fn native_kernels_match_the_portable_hashes_at_every_length_and_offset() {
     let cx = Context::create();
     let data: Vec<u8> = (0..1200u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
     for kernel in KERNELS {
-        let text = ir(Target::host(), kernel);
+        let text = ir(Target::host(), CpuBaseline::GENERIC, kernel);
         let bytes = MemoryBuffer::create_from_memory_range_copy(text.as_bytes(), "hash");
         let engine =
             cx.create_module_from_ir(bytes).unwrap().create_jit_execution_engine(OptimizationLevel::Default).unwrap();

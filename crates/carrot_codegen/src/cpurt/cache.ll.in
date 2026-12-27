@@ -1,0 +1,26 @@
+; 0 = uninitialized, 1 = another caller is probing, bit 5 = published.
+; The mask is shared by the independent text, JSON, SHA and CRC entry points, including
+; across codegen units. A racing or reentrant caller stays scalar without spinning.
+@carrot.cpu.mask.v2 = weak_odr hidden global i32 0@MASK_COMDAT@, align 4
+
+define weak_odr hidden i32 @carrot.cpu.available.v2() nounwind @FN_COMDAT@ {
+entry:
+  %mask = load atomic i32, ptr @carrot.cpu.mask.v2 acquire, align 4
+  %cold = icmp eq i32 %mask, 0
+  br i1 %cold, label %elect, label %have
+elect:
+  %state = cmpxchg ptr @carrot.cpu.mask.v2, i32 0, i32 1 acq_rel acquire
+  %win = extractvalue {i32, i1} %state, 1
+  br i1 %win, label %detect, label %scalar
+detect:
+  %seen = call i32 @carrot.cpu.probe()
+  %publish = or i32 %seen, 32
+  store atomic i32 %publish, ptr @carrot.cpu.mask.v2 release, align 4
+  ret i32 %seen
+have:
+  %ready = icmp uge i32 %mask, 32
+  %safe = select i1 %ready, i32 %mask, i32 0
+  ret i32 %safe
+scalar:
+  ret i32 0
+}

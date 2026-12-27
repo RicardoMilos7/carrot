@@ -140,7 +140,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                     Builtin::Crc32Blocks => crate::hashrt::Kernel::Crc32,
                     _ => crate::hashrt::Kernel::Crc32c,
                 };
-                let f = crate::hashrt::get(self.module, kernel)?;
+                let f = crate::hashrt::get(self.module, self.target_cpu, kernel)?;
                 let call = self
                     .builder
                     .build_call(f, &[slot.into(), ptr.into(), len.into(), allow.into()], "hash.bytes")

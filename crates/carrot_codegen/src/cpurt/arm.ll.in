@@ -1,0 +1,11 @@
+@DECLARE@
+define internal i32 @carrot.cpu.probe() {
+  @PROBE@
+  %shaok = and i1 %neon, %sha
+  %n = select i1 %neon, i32 1, i32 0
+  %s = select i1 %shaok, i32 4, i32 0
+  %c2 = select i1 %crc, i32 24, i32 0
+  %ns = or i32 %n, %s
+  %all = or i32 %ns, %c2
+  ret i32 %all
+}

@@ -1,0 +1,6 @@
+%a = call i32 @IsProcessorFeaturePresent(i32 19)
+  %neon = icmp ne i32 %a, 0
+  %b = call i32 @IsProcessorFeaturePresent(i32 30)
+  %sha = icmp ne i32 %b, 0
+  %c = call i32 @IsProcessorFeaturePresent(i32 31)
+  %crc = icmp ne i32 %c, 0
