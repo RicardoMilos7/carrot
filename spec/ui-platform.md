@@ -153,6 +153,13 @@ the current palette without changing its colors. A headless pane has no
 system sample and keeps its effective theme until another is supplied.
 Editing the renderer directly does not change this policy.
 
+`system_text_antialiasing(host)` samples the desktop's text smoothing for the display that holds the window. On
+Windows it is `Lcd` when font smoothing is on and its type is ClearType, in the stripe order of the setting, reversed
+on a display rotated by half a turn; a quarter turn, a failed query and every other system give `Grayscale`.
+`Runner.follow_system_text_antialiasing(follow)` and `WindowSet.follow_system_text_antialiasing(key, follow)` are off
+by default. While on, the renderer takes the sample at once and again on focus, move, resize and theme events, and
+repaints only when it changed. A headless pane has no sample and keeps its own setting.
+
 ## Asynchronous file filters (#1597)
 
 `choose_file_filtered(host, request, kind, filters, location)` takes a

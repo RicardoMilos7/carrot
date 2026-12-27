@@ -1013,10 +1013,13 @@ priv struct Quad : C, Copy {
 priv struct AtlasRun : C, Copy {
     start: usize,
     slot: usize,
+    // 0xRRGGBB01 for LCD coverage in that colour, 0 for an ordinary run.
+    lcd: u32,
+    pad: u32,
 }
 
 priv const QUAD_LAYOUT: () = if Quad.size() == 64
-    && AtlasRun.size() == 2 * usize.size()
+    && AtlasRun.size() == 2 * usize.size() + 8
     && Region.size() == 16 {} else {
     panic("unexpected GPU command layout")
 }
@@ -1188,6 +1191,12 @@ QuadBatch {
         if width <= 0.0 || height <= 0.0 || rgba & 255 == 0 {
             return
         }
+        // A fill joins the run before it, unless that run blends LCD coverage.
+        let n = self.runs.len()
+        if n != 0 && self.runs[n - 1].lcd != 0 {
+            let slot = self.runs[n - 1].slot
+            self.start_run(slot, 0)
+        }
         self.items.push(Quad {
             bounds: [x, y, width, height],
             uv: [0.0, 0.0, 0.0, 0.0],
@@ -1210,22 +1219,56 @@ QuadBatch {
         if width <= 0.0 || height <= 0.0 || tint & 255 == 0 {
             return
         }
+        self.sampled([x, y, width, height], [u0, v0, u1, v1], tint, 0)
+    }
+
+    /// Draw text from an atlas that holds LCD coverage: each of a texel's red, green and blue is how
+    /// much of the tint's own red, green and blue covers the target, times the tint's alpha. The
+    /// atlas's alpha is ignored, and so are its alpha encoding and `set_blend`.
+    ///
+    /// The target must be opaque where this draws. Its alpha is kept, since three coverages do not
+    /// make one. A new colour starts a new draw, so keep text of one colour together. UV edges and
+    /// the filter are those of `image`; coverage only lines up with the screen's subpixels when a
+    /// texel covers exactly one pixel.
+    ///
+    /// ```
+    /// use gpu.QuadBatch
+    /// let mut batch = QuadBatch.new()
+    /// batch.lcd_mask(0.0, 0.0, 8.0, 12.0, 0.0, 0.0, 0.5, 0.75, 0x202020ff)
+    /// batch.lcd_mask(8.0, 0.0, 8.0, 12.0, 0.5, 0.0, 1.0, 0.75, 0x202020ff)
+    /// assert_eq(batch.draw_count(), 1)
+    /// ```
+    fn lcd_mask(&mut self, x: f32, y: f32, width: f32, height: f32, u0: f32, v0: f32, u1: f32, v1: f32, tint: u32) {
+        if width <= 0.0 || height <= 0.0 || tint & 255 == 0 {
+            return
+        }
+        self.sampled([x, y, width, height], [u0, v0, u1, v1], tint, (tint & 0xffffff00) | 1)
+    }
+
+    priv fn sampled(&mut self, bounds: [f32; 4], uv: [f32; 4], tint: u32, lcd: u32) {
         // Leading fills join the first image, later fills stay with the
         // preceding run. Never sort or merge across a different atlas.
+        let slot = self.selected
+        if self.runs.is_empty() && (lcd == 0 || !self.items.is_empty()) {
+            self.runs.push(AtlasRun { start: 0, slot: slot, lcd: 0, pad: 0 })
+        }
         let n = self.runs.len()
-        if n == 0 || self.runs[n - 1].slot != self.selected {
-            let start: usize = if n == 0 { 0 } else { self.items.len() }
-            self.runs.push(AtlasRun { start: start, slot: self.selected })
+        if n == 0 || self.runs[n - 1].slot != slot || self.runs[n - 1].lcd != lcd {
+            self.start_run(slot, lcd)
         }
         self.items.push(Quad {
-            bounds: [x, y, width, height],
-            uv: [u0, v0, u1, v1],
+            bounds: bounds,
+            uv: uv,
             clip: self.clip_bounds,
             radius: 0.0,
             tint: tint,
             textured: 1,
             padding: 0,
         })
+    }
+
+    priv fn start_run(&mut self, slot: usize, lcd: u32) {
+        self.runs.push(AtlasRun { start: self.items.len(), slot: slot, lcd: lcd, pad: 0 })
     }
 }
 
@@ -1240,7 +1283,7 @@ Device {
         clear: bool,
         operation: str,
     ): Result<(), GpuError> {
-        if batch.runs.len() > 1 || (!batch.runs.is_empty() && batch.runs[0].slot != 0) {
+        if batch.runs.iter().any(|run: AtlasRun| run.slot != 0) {
             return Result.Err(invalid(operation, "multiple atlas slots require Device.draw_batches"))
         }
         if WEBGPU {
@@ -1250,7 +1293,9 @@ Device {
         }
         let status = unsafe {
             let ptr: CPtr<CVoid> = if batch.len() == 0 { CPtr.null() } else { &batch.items[0] as CPtr<CVoid> }
-            if batch.blend == 0 {
+            // One ordinary run needs no run table.
+            let single = batch.runs.len() < 2 && (batch.runs.is_empty() || batch.runs[0].lcd == 0)
+            if batch.blend == 0 && single {
                 ffi.cgp_draw_filtered(
                     self.handle.ptr,
                     target.handle.ptr,
@@ -1264,13 +1309,14 @@ Device {
             } else {
                 // Match the single-atlas path without allocating an atlas table.
                 let atlases = [atlas.handle.ptr]
+                let runs: CPtr<CVoid> = if single { CPtr.null() } else { &batch.runs[0] as CPtr<CVoid> }
                 ffi.cgp_paint_regions_blended(
                     self.handle.ptr,
                     target.handle.ptr,
                     &atlases[0] as CPtr<CPtr<CVoid>>,
                     1,
-                    CPtr.null(),
-                    0,
+                    runs,
+                    if single { 0 } else { batch.runs.len() },
                     ptr,
                     batch.len(),
                     background,
@@ -1484,12 +1530,16 @@ Device {
             let mut at = start
             let mut separate = false
             while at < end {
-                let slot: usize = if batch.runs.is_empty() { 0 } else { batch.runs[run].slot }
+                let (slot, lcd) = if batch.runs.is_empty() {
+                    (0 as usize, 0 as u32)
+                } else {
+                    (batch.runs[run].slot, batch.runs[run].lcd)
+                }
                 let stop = if run + 1 < batch.runs.len() { end.min(batch.runs[run + 1].start) } else { end }
                 if separate {
                     request.push_str(",")
                 }
-                request.push_str(format("[{},{},{}]", at - start, stop - at, atlases[slot]).as_str())
+                request.push_str(format("[{},{},{},{}]", at - start, stop - at, atlases[slot], lcd).as_str())
                 separate = true
                 at = stop
                 if run + 1 < batch.runs.len() && at == batch.runs[run + 1].start {

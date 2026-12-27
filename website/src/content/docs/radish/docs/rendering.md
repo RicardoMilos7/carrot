@@ -164,7 +164,7 @@ origin. It can soften thin edges. Layout, selection and caret positions do not
 move. The default atlas keeps one vertical variant; opt-in filtering caches
 at most four per horizontal phase and adds a trailing row only off the pixel
 grid. Native color tiles keep their RGB and follow the same byte budget. This
-is a coverage filter, not outline rasterization or RGB LCD rendering. Request
+is a coverage filter, not outline rasterization. Request
 a new frame after changing a live renderer's policy.
 
 The repository probe checks exact original-mask placement for embedded/native
@@ -180,6 +180,45 @@ CARROT_UI_REQUIRE_GPU=1 CARROT_UI_TEST_BACKEND=gl carrot run --release packages/
 
 Run from the repository root with local HarfBuzz/FreeType. A software GPU pass
 checks pixel correctness, not physical-GPU or native-window performance.
+
+## Use LCD text
+
+Text is antialiased in grayscale by default. On an LCD whose pixels are made of
+red, green and blue stripes, `TextAntialiasing.Lcd` smooths each stripe on its
+own, as ClearType does, which makes small text sharper and closer to its true
+weight. It is opt-in, because on any other display it only adds colored edges.
+Let a window follow the system setting, which on Windows is the ClearType switch
+and the display's stripe order:
+
+```carrot
+use radish.{App, Runner}
+
+fn launch<A: App<M>, M: Clone>(runner: &mut Runner<A, M>): Result<()> {
+    runner.follow_system_text_antialiasing()
+    runner.run()
+}
+```
+
+The window checks again when it gains focus, moves to another display or is
+resized. A display turned on its side gives grayscale. Linux and macOS report no
+setting to Radish, so there it stays grayscale. A `WindowSet` has the same method
+with the window's key. To let your user choose instead, set it yourself:
+
+```carrot
+use radish.{Renderer, SubpixelOrder, TextAntialiasing}
+
+fn main() {
+    let mut renderer = Renderer.new()
+    renderer.set_text_antialiasing(TextAntialiasing.Lcd(SubpixelOrder.Bgr))
+}
+```
+
+Radish uses grayscale by itself where LCD text is not valid: on a frame with a
+translucent background, in the cached pixels of a memoized subtree, in a drawing
+replayed at another size, and for faces without LCD masks (everything but Carrot
+Sans). Software and GPU frames match. Screenshots of an LCD window contain the
+colored edges, so take reference images in grayscale. On the GPU, each change of
+text color is a draw of its own.
 
 ## Keep glyphs across text sizes
 

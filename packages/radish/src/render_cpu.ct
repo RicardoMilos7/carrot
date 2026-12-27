@@ -344,6 +344,18 @@ priv fn tint(a: u8, b: u8): u8 {
     (((a as u32) * (b as u32) + 127) / 255) as u8
 }
 
+// Every channel has a coverage of its own. The target is opaque (DisplayList.paintable).
+priv fn over_lcd(dst: &mut List<u8>, i: usize, color: Rgba, red: u8, green: u8, blue: u8) {
+    dst[i] = mix(dst[i], color.r, tint(red, color.a))
+    dst[i + 1] = mix(dst[i + 1], color.g, tint(green, color.a))
+    dst[i + 2] = mix(dst[i + 2], color.b, tint(blue, color.a))
+}
+
+priv fn mix(below: u8, ink: u8, amount: u8): u8 {
+    let a = amount as u32
+    (((ink as u32) * a + (below as u32) * (255 - a) + 127) / 255) as u8
+}
+
 priv fn blit(
     dst: &mut List<u8>,
     stride: usize,
@@ -366,6 +378,12 @@ priv fn blit(
         while x < area.right {
             let u = ((q.sx + ((x as f64) + 0.5 - q.x) * du) as usize).min(sw - 1)
             let src = (v * sw + u) * 4
+            if q.lcd {
+                over_lcd(dst, i, color, bytes[src], bytes[src + 1], bytes[src + 2])
+                x += 1
+                i += 4
+                continue
+            }
             let a = tint(bytes[src + 3], color.a)
             if a != 0 {
                 let pixel = Rgba.new(
@@ -459,7 +477,7 @@ fn paint_rgb565_rows<F: FnMut(i32, i32, [u16])>(frame: &DisplayList, dirty: Scis
         let span = Scissor.new(region.left, y, region.right, y + 1)
         clear_region(&mut row, stride, Scissor.new(region.left, 0, region.right, 1), background)
         for slot in 0..frame.commands.len() {
-            let q = frame.commands[slot]
+            let q = frame.paintable(slot)
             let area = span.intersect(q.extent())
             if !area.empty() {
                 let color = unpack(q.color)
@@ -486,7 +504,7 @@ fn backdrop_pixels(frame: &DisplayList, area: Scissor): Image {
     let stride = width as usize * 4
     let mut image = Image.filled(width as u32, height as u32, unpack(frame.background)).unwrap()
     for slot in 0..frame.commands.len() {
-        let q = frame.commands[slot]
+        let q = frame.paintable(slot)
         let hit = q.extent().intersect(area)
         if !hit.empty() {
             let mut local = q
@@ -609,7 +627,7 @@ Software {
             }
             let mut i: usize = 0
             while i < frame.len() {
-                let q = frame.commands[i]
+                let q = frame.paintable(i)
                 let bounds = dirty.intersect(q.extent())
                 if !bounds.empty() {
                     let color = unpack(q.color)

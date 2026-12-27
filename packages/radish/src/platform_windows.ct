@@ -21,7 +21,7 @@ priv use platform_events.{
     enable_drop_preview,
     next_routed_signal,
 }
-priv use platform_system.{clipboard_text, set_clipboard_text, system_theme}
+priv use platform_system.{clipboard_text, set_clipboard_text, system_text_antialiasing, system_theme}
 priv use render.Renderer
 priv use render_fonts.TextFace
 priv use render_run.{Presentation, Presenter, RenderMode}
@@ -86,6 +86,7 @@ priv struct Pane<M> {
     output: List<Presenter>,
     presentation: Option<Presentation>,
     follow_system_theme: bool,
+    follow_text: bool,
     wait_for_child: bool,
     preview: DropCue,
     routed: Option<RoutedPane>,
@@ -139,6 +140,18 @@ Pane<M> where M: Clone {
             if let Option.Some(theme) = self.system_theme_snapshot() {
                 self.apply_theme(theme)
             }
+        }
+    }
+
+    priv fn refresh_text(&mut self) {
+        if !self.follow_text {
+            return
+        }
+        let desktop = self.desktop() orelse return
+        let wanted = system_text_antialiasing(desktop)
+        if wanted != self.renderer.text_antialiasing() {
+            self.renderer.set_text_antialiasing(wanted)
+            self.tree.dirty = true
         }
     }
 
@@ -372,6 +385,23 @@ where
         true
     }
 
+    /// Use the text smoothing the system asks for on one window's display, now and after the setting
+    /// or the display changes. Off by default, and false for a missing key. Turning it off keeps the
+    /// current smoothing. A headless window keeps its own.
+    ///
+    /// ```
+    /// use radish.{WindowApp, WindowSet}
+    /// fn sharpen<A: WindowApp<M>, M: Clone>(windows: &mut WindowSet<A, M>, key: usize): bool {
+    ///     windows.follow_system_text_antialiasing(key)
+    /// }
+    /// ```
+    fn follow_system_text_antialiasing(&mut self, key: usize, follow: bool = true): bool {
+        let i = self.index(key) orelse return false
+        self.panes[i].follow_text = follow
+        self.panes[i].refresh_text()
+        true
+    }
+
     priv fn update_system_themes(&mut self, snapshot: Fn(&Pane<M>): Option<Theme>) {
         for i in 0..self.panes.len() {
             if self.panes[i].follow_system_theme {
@@ -496,6 +526,7 @@ where
             output: presenters,
             presentation: Option.None,
             follow_system_theme: true,
+            follow_text: false,
             wait_for_child: false,
             preview: DropCue.new(),
             routed,
@@ -1029,6 +1060,9 @@ where
         }
         if let DesktopAction.Theme = action {
             self.update_system_themes(|pane: &Pane<M>| pane.system_theme_snapshot())
+            for i in 0..self.panes.len() {
+                self.panes[i].refresh_text()
+            }
             return Result.Ok(())
         }
         let i = self.native_index(id) orelse return Result.Ok(())
@@ -1037,6 +1071,7 @@ where
             DesktopAction.Resize | DesktopAction.Moved => {
                 let metrics = self.panes[i].desktop().unwrap().metrics()?
                 self.panes[i].configure(metrics)
+                self.panes[i].refresh_text()
             }
             DesktopAction.Redraw => self.panes[i].surface_changed(),
             DesktopAction.Close => {
@@ -1045,6 +1080,7 @@ where
             DesktopAction.Focused(focused) => {
                 if focused {
                     self.panes[i].tree.follow_desktop_pointer()
+                    self.panes[i].refresh_text()
                     self.panes[i].surface_changed(true)
                 } else {
                     let _ = self.dispatch(key, Input.Blur)?

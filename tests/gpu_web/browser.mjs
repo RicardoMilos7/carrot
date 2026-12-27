@@ -85,7 +85,8 @@ async function profile(automatic, triangle, quad) {
             const y = Math.floor(i / 32);
             const channel = i % 4;
             const primary = x >= 2 && x < 6 && y >= 1 && y < 7 ? 1 : (x < 4 ? 0 : 2);
-            return channel === 3 || channel === primary ? 255 : 0;
+            const lcd = x === 0 && y === 7 && channel === 2;
+            return channel === 3 || channel === primary || lcd ? 255 : 0;
         });
         context.clearRect(0, 0, 8, 8);
         context.drawImage(canvas, 0, 0);

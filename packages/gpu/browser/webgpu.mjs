@@ -750,7 +750,8 @@ export function createWebGpuHost(options = {}) {
         const blend = uint(req.blend, "quad blend", 1);
         const background = uint(req.background, "quad background");
         let done = 0;
-        const runs = req.runs.map(([start, count, atlasId]) => {
+        const runs = req.runs.map(([start, count, atlasId, lcd]) => {
+            uint(lcd, "quad LCD colour");
             if (start !== done || !uint(count, "quad count", bytes.length / 64 - done)) {
                 throw new RangeError("Quad runs must consecutively cover their vertices");
             }
@@ -760,7 +761,7 @@ export function createWebGpuHost(options = {}) {
                 || !["rgba8unorm", "bgra8unorm"].includes(atlas.value.format)) {
                 throw new TypeError("Quad atlas must be a distinct sampleable RGBA or BGRA texture");
             }
-            return {start, count, atlas};
+            return {start, count, atlas, lcd};
         });
         if (done * 64 !== bytes.length) throw new RangeError("Incomplete quad run table");
         const areas = req.areas.map(([x, y, w, h]) => {
@@ -823,16 +824,19 @@ export function createWebGpuHost(options = {}) {
             }
             pass.setVertexBuffer(0, paint.vertices);
             const component = {operation: "add", srcFactor: "one", dstFactor: blend ? "one" : "one-minus-src-alpha"};
-            for (const {start, count, atlas} of runs) {
-                const key = (atlas.straight ? 1 : 0) + blend * 2;
+            // LCD coverage: the blend constant is the text colour, and an opaque target keeps its alpha.
+            const lcdBlend = {color: {operation: "add", srcFactor: "constant", dstFactor: "one-minus-src"},
+                alpha: {operation: "add", srcFactor: "zero", dstFactor: "one"}};
+            for (const {start, count, atlas, lcd} of runs) {
+                const key = lcd ? 4 : (atlas.straight ? 1 : 0) + blend * 2;
                 if (!paint.pipelines.has(key)) {
                     const pipeline = gpu.createRenderPipeline({layout: "auto", vertex: {
                         module: paint.module, entryPoint: "vs", buffers: [{arrayStride: 64, stepMode: "instance",
                             attributes: ["float32x4", "float32x4", "float32x4", "float32", "uint32", "uint32"]
                                 .map((format, shaderLocation) => ({format, shaderLocation,
                                     offset: shaderLocation < 3 ? shaderLocation * 16 : 48 + (shaderLocation - 3) * 4}))}],
-                    }, fragment: {module: paint.module, entryPoint: atlas.straight ? "fs" : "fs_premul",
-                        targets: [{format: "rgba8unorm", blend: {color: component, alpha: component}}]}});
+                    }, fragment: {module: paint.module, entryPoint: lcd ? "fs_lcd" : atlas.straight ? "fs" : "fs_premul",
+                        targets: [{format: "rgba8unorm", blend: lcd ? lcdBlend : {color: component, alpha: component}}]}});
                     paint.pipelines.set(key, pipeline);
                 }
                 const pipeline = paint.pipelines.get(key);
@@ -847,6 +851,10 @@ export function createWebGpuHost(options = {}) {
                 }
                 pass.setPipeline(pipeline);
                 pass.setBindGroup(0, groups.get(groupKey));
+                if (lcd) {
+                    pass.setBlendConstant({r: (lcd >>> 24) / 255, g: ((lcd >>> 16) & 255) / 255,
+                        b: ((lcd >>> 8) & 255) / 255, a: 1});
+                }
                 pass.draw(6, count, 0, start);
             }
         }

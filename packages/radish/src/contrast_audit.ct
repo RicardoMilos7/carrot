@@ -230,6 +230,7 @@ priv fn token(theme: &Theme, color: u32): str {
 
 // A tinted mask holds white pixels only. Anything else is a picture.
 priv fn is_mask(frame: &DisplayList, quad: &Quad): bool {
+    let quad = quad.grayscale()
     let slot = quad.image orelse return false
     let image: &Image = frame.images[slot].get()
     let left = quad.sx as u32
@@ -251,6 +252,7 @@ priv fn is_mask(frame: &DisplayList, quad: &Quad): bool {
 // An image covers only where it has ink: a stroked ring's bounding box holds the control
 // inside it, but its middle is transparent.
 priv fn clear_at(frame: &DisplayList, quad: &Quad, x: f64, y: f64): bool {
+    let quad = quad.grayscale()
     let slot = quad.image orelse return false
     let image: &Image = frame.images[slot].get()
     if quad.width <= 0.0 || quad.height <= 0.0 {

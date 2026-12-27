@@ -83,9 +83,23 @@ struct Quad : Copy, Clone, Eq {
     sy: f64,
     sw: f64,
     sh: f64,
+    /// The source rectangle holds LCD text: how much of the color's red, green and blue covers each
+    /// pixel. A white grayscale mask of the same size lies directly to its right in the image, for
+    /// the places where LCD text is not valid.
+    lcd: bool,
 }
 
 Quad {
+    // The same glyph from its grayscale mask. Any other command is returned as it is.
+    priv fn grayscale(&self): Quad {
+        let mut plain = *self
+        if self.lcd {
+            plain.sx += self.sw
+            plain.lcd = false
+        }
+        plain
+    }
+
     /// Pixel centers that can be affected by this command.
     fn extent(&self): Scissor {
         // The shader expands rounded geometry by half a pixel before evaluating the SDF.
@@ -426,6 +440,7 @@ DisplayList {
             sy: 0.0,
             sw: 0.0,
             sh: 0.0,
+            lcd: false,
         }
         self.record(q)
     }
@@ -560,8 +575,27 @@ DisplayList {
             sy: sy,
             sw: sw,
             sh: sh,
+            lcd: false,
         }
         self.record(q)
+    }
+
+    // Mark the glyphs recorded since `first` as LCD coverage.
+    priv fn mark_lcd(&mut self, first: usize) {
+        for i in first..self.commands.len() {
+            self.commands[i].lcd = true
+        }
+    }
+
+    // The command as a compositor draws it. Three coverages cannot be composited into one alpha, so
+    // text on a frame that is not opaque uses its grayscale masks.
+    priv fn paintable(&self, index: usize): Quad {
+        let q = self.commands[index]
+        if (self.background & 255) == 255 {
+            q
+        } else {
+            q.grayscale()
+        }
     }
 
     /// Paint a shared image or cached layer without cloning its pixels.
@@ -630,6 +664,10 @@ DisplayList {
         sprite.height = s.scale * item.height
         sprite.radius = 0.0
         sprite.clip = s.clip
+        // A resized glyph no longer lines up with the screen's subpixels.
+        if s.scale != 1.0 {
+            sprite = sprite.grayscale()
+        }
         // Test the exact emitted geometry, including half-pixel raster edges.
         // A nonempty item scissor alone does not imply this sprite is visible.
         if !recordable(&sprite) || source >= drawing.images.len() {

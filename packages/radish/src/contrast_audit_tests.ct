@@ -1,4 +1,5 @@
 //! Contrast findings against the colors the renderer really records.
+priv use fonts.SubpixelOrder
 priv use graphics.{Image, Rgba}
 
 priv use app.App
@@ -6,8 +7,10 @@ priv use contrast_audit.{ContrastPart, ContrastReport, ContrastState, ContrastSt
 priv use driver.Driver
 priv use editor_widget.text_input
 priv use render_canvas.canvas
+priv use render_fonts.TextFace
 priv use render_list.DisplayList
 priv use render_style.{Style, Theme}
+priv use render_text.TextAntialiasing
 priv use tree.{Element, Kind, Rect, button, checkbox, column, image, stack, text}
 
 priv struct Page {
@@ -148,4 +151,18 @@ test "an audit restores hover and focus" {
     let _ = d.contrast_audit([])
     assert(d.matches(&before))?
     assert_eq(d.focused_key(), Option.Some("save"))?
+}
+
+test "LCD text is audited like grayscale text" {
+    let mut d = shown(|| column([text<i32>("Label").key("label"), button("Save").on_press(1).key("save")]))
+    d.program.tree.use_text_face(TextFace.Sans)
+    let grey = d.contrast_audit([])
+    d.renderer.set_text_antialiasing(TextAntialiasing.Lcd(SubpixelOrder.Rgb))
+    let lcd = d.contrast_audit([])
+    assert_eq(status(&lcd, "label", ContrastPart.Text, ContrastState.Resting), Option.Some(ContrastStatus.Pass))?
+    assert_eq(lcd.findings.len(), grey.findings.len())?
+    for i in 0..grey.findings.len() {
+        assert_eq(lcd.findings[i].ratio, grey.findings[i].ratio)?
+        assert_eq(lcd.findings[i].backdrop, grey.findings[i].backdrop)?
+    }
 }

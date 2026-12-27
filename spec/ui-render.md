@@ -53,7 +53,14 @@ painted origin by at most half a physical pixel; shaped advances, carets and lay
 `TextAtlas.set_text_positioning` and `Renderer.set_text_positioning` can explicitly select
 `QuarterCoverage` for the previous softer behavior: four quarter-pixel coverage masks,
 only populated when used, carrying the final column into an extra texel. This compatibility
-policy is coverage filtering, not true fractional-origin outline rasterization or RGB LCD AA.
+policy is coverage filtering, not true fractional-origin outline rasterization.
+`TextAtlas.set_text_antialiasing` and `Renderer.set_text_antialiasing` choose `TextAntialiasing.Grayscale` (the
+default) or `Lcd(SubpixelOrder)`. LCD glyphs are recorded with both their per-channel coverage and an ordinary
+grayscale mask (`Quad.lcd`). A compositor uses the coverage when the frame's background is opaque, and blends each
+channel by its own coverage; both backends agree as they do for grayscale. It uses the grayscale mask, with exactly
+the pixels of the grayscale policy, on a frame whose background is not opaque, which includes memoized layers and
+their cached images, and for a replay at another scale. Glyphs without an LCD mask (FONT3) are always grayscale.
+Changing the policy does not change layout.
 Switching policies drops working slots/pages/color tiles; existing frames keep their immutable images.
 For nearest sampling only, a glyph baseline within 1e-9 of an exact physical half-pixel still
 uses the earlier row. This prevents scale roundoff from shifting masks between software

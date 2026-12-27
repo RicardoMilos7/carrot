@@ -2,6 +2,7 @@
 priv use std.cstring.CString
 priv use std.target.{Os, os}
 
+priv use fonts.SubpixelOrder
 priv use images
 priv use window.WindowError
 
@@ -10,12 +11,14 @@ priv use platform.{Desktop, checked, last_error}
 priv use platform_menu.valid_label
 priv use pointer_settings.PointerSettings
 priv use render_style.Theme
+priv use render_text.TextAntialiasing
 priv use retained.Tree
 
 c {
     priv fn carrot_ui_notify(id: u32, title: CPtr<CChar>, message: CPtr<CChar>): i32
     priv fn carrot_ui_notify_action(id: u32, command: u32, title: CPtr<CChar>, message: CPtr<CChar>): i32
     priv fn carrot_ui_preferences(id: u32): i32
+    priv fn carrot_ui_text_stripes(id: u32): i32
     priv fn carrot_ui_pointer_settings(out: CPtr<f64>): i32
     priv fn carrot_ui_set_text(id: u32, text: CPtr<CChar>): i32
     priv fn carrot_ui_text(id: u32): CPtr<CChar>
@@ -79,6 +82,25 @@ priv fn valid_text(value: str): Result<(), WindowError> {
 fn system_theme(host: &Desktop): Theme {
     let flags = unsafe { carrot_ui_preferences(host.id().raw as u32) }
     Theme.preferences(host.dark(), (flags & 1) != 0, (flags & 2) != 0)
+}
+
+/// The text smoothing the system asks for on this window's display. On Windows this is the ClearType
+/// setting: LCD in the display's stripe order, turned with a display that is upside down, and
+/// grayscale when ClearType is off or the display stands on its side. Other systems do not report a
+/// usable setting, and give grayscale.
+///
+/// ```
+/// use radish.{Desktop, Renderer, system_text_antialiasing}
+/// fn follow(renderer: &mut Renderer, host: &Desktop) {
+///     renderer.set_text_antialiasing(system_text_antialiasing(host))
+/// }
+/// ```
+fn system_text_antialiasing(host: &Desktop): TextAntialiasing {
+    match unsafe { carrot_ui_text_stripes(host.id().raw as u32) } {
+        1 => TextAntialiasing.Lcd(SubpixelOrder.Rgb),
+        2 => TextAntialiasing.Lcd(SubpixelOrder.Bgr),
+        _ => TextAntialiasing.Grayscale,
+    }
 }
 
 // Runners call this when a window opens, gains focus or changes scale.

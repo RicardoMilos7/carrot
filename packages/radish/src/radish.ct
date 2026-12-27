@@ -14,6 +14,7 @@ use appdirs.{
     save_atomic,
     storage_dir,
 }
+use fonts.SubpixelOrder
 use window.CursorIcon
 
 use adaptive.adaptive
@@ -211,6 +212,7 @@ use platform_system.{
     set_tray_tooltip,
     show_message,
     show_tray,
+    system_text_antialiasing,
     system_theme,
     tray_item,
     update_tray_item,
@@ -240,7 +242,7 @@ use render_gpu.GpuPainter
 use render_list.{DisplayList, Quad, Scissor}
 use render_run.{Presentation, Presenter, RenderMode, Runner, run}
 use render_style.{Style, Theme}
-use render_text.{BaselinePositioning, TextAtlas, TextPositioning}
+use render_text.{BaselinePositioning, TextAntialiasing, TextAtlas, TextPositioning}
 use replay.{FakeReplies, Replay, ReplayCapture, ReplayError, ReplayRun, ReplayStep}
 use retained.{Change, Node, Phase, Tree}
 use rich_clipboard.{

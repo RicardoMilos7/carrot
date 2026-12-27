@@ -26,7 +26,7 @@ priv use platform_events.{
     enable_drop_preview,
     next_routed_signal,
 }
-priv use platform_system.{clipboard_text, set_clipboard_text, system_theme}
+priv use platform_system.{clipboard_text, set_clipboard_text, system_text_antialiasing, system_theme}
 priv use render.{CaptureError, GpuCaptureError, GpuCaptureStamp, Renderer, SceneCapture}
 priv use render_fonts.{TextFace, system_font_warning}
 priv use render_list.Scissor
@@ -363,6 +363,7 @@ struct Runner<A: App<M>, M: Clone> {
     presentation: Option<Presentation>,
     fallback_reason: Option<String>,
     follow_system_theme: bool,
+    priv follow_text: bool,
     priv services: Option<Fn(DesktopAction): Option<M>>,
     priv preview_handler: Option<Fn(DropPreview): Option<M>>,
     priv preview: DropCue,
@@ -428,6 +429,7 @@ where
             presentation: Option.None,
             fallback_reason: Option.None,
             follow_system_theme,
+            follow_text: false,
             services: Option.None,
             preview_handler: Option.None,
             preview: DropCue.new(),
@@ -540,6 +542,34 @@ where
         self.renderer.theme = theme
         self.program.tree.set_reduced_motion(theme.reduced_motion)
         self.program.tree.dirty = true
+    }
+
+    /// Use the text smoothing the system asks for on the window's display, now and after the setting
+    /// or the display changes: LCD text where ClearType is on, grayscale elsewhere. Off by default.
+    /// Turning it off keeps the current smoothing; see `Renderer.set_text_antialiasing`.
+    ///
+    /// ```
+    /// use radish.{App, Runner}
+    /// fn launch<A: App<M>, M: Clone>(runner: &mut Runner<A, M>): Result<()> {
+    ///     runner.follow_system_text_antialiasing()
+    ///     runner.run()
+    /// }
+    /// ```
+    fn follow_system_text_antialiasing(&mut self, follow: bool = true) {
+        self.follow_text = follow
+        self.refresh_text()
+    }
+
+    // Windows sends no event of its own for ClearType. The settings window takes the focus, so
+    // getting it back is when a change shows.
+    priv fn refresh_text(&mut self) {
+        if self.follow_text {
+            let wanted = system_text_antialiasing(&self.output.host)
+            if wanted != self.renderer.text_antialiasing() {
+                self.renderer.set_text_antialiasing(wanted)
+                self.program.tree.dirty = true
+            }
+        }
     }
 
     /// Apply or clear the tree's matching-size app face and request repaint.
@@ -664,8 +694,10 @@ where
                 self.program.tree.set_desktop_scale(m.scale)
                 self.program.tree.resize(m.logical_width(), m.logical_height())
                 self.program.tree.dirty = true
+                self.refresh_text()
             }
             DesktopAction.Theme => {
+                self.refresh_text()
                 if self.follow_system_theme {
                     self.renderer.theme = system_theme(&self.output.host)
                     self.program.tree.set_reduced_motion(self.renderer.theme.reduced_motion)
@@ -679,6 +711,7 @@ where
                 }
                 if focused {
                     self.program.tree.follow_desktop_pointer()
+                    self.refresh_text()
                 } else {
                     let _ = self.renderer.inspect_input(&mut self.program.tree, &Input.Blur)
                     let _ = self.program.dispatch(Input.Blur)

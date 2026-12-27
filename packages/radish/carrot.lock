@@ -48,14 +48,14 @@ dependencies = ["linux", "macos", "windows"]
 name = "fonts"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:b057e85c2e9dc28165d45736dd7804aa696b15b6e15ce2e394581ff9f9d17c33"
+checksum = "sha256:d283cb5fd8aae05584e4894f5628a99a828a62c52bb57358af536ed72632e113"
 dependencies = ["collections", "unicode"]
 
 [[package]]
 name = "gpu"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:12a86977af4cb4596c215fd62cd90587858b8f87191b851b44031cd8d7633487"
+checksum = "sha256:307e52d6840fa96c07a2aa5733ca9f8ae6fbe8886191eb0cbb9300b175e89a3b"
 dependencies = ["window_handles"]
 
 [[package]]
