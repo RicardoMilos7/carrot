@@ -891,3 +891,51 @@ fn main() {
         assert_eq!(out.stderr, b"err from native app\n");
     }
 }
+
+#[test]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+fn mixed_jit_executes_real_task_switch_os_thread_and_shared_static() {
+    // Do not settle for linking the context switcher: run a yielding task and a native thread.
+    // Both closures call a real Cranelift leaf through the canonical task/atomic runtime.
+    let t = fixture(
+        r#"use std.atomic.AtomicU64
+priv static COUNT: AtomicU64 = AtomicU64.new(10)
+fn token(x: i64): i64 { x ^ 73 }
+test "native scheduling crosses Cranelift and canonical task runtime" {
+    let t = task.spawn(|| {
+        task.yield()
+        let _ = COUNT.fetch_add(1)
+        token(9)
+    })
+    let h = thread.spawn(|| {
+        let _ = COUNT.fetch_add(2)
+        token(8)
+    })
+    assert_eq(t.join(), 64)?
+    assert_eq(h.join(), 65)?
+    assert_eq(COUNT.load(), 13)?
+    println("native task/thread/static parity")
+}
+"#,
+    );
+    for mode in ["--backend=llvm", "--jit"] {
+        let mut cmd = t.driver();
+        cmd.env("CARROT_NO_VERDICT_CACHE", "1").args(["test", mode, "--offline", "--lib", "-v", "-j1", "main.ct"]);
+        if mode == "--jit" {
+            cmd.env("CARROT_CC", t.0.join("no-linker"));
+        }
+        let out = cmd.output().unwrap();
+        let messages = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success()
+                && messages.contains("native task/thread/static parity")
+                && messages.contains("1 passed"),
+            "{mode}: {messages}"
+        );
+        assert_eq!(
+            messages.contains("1 test leaves; LLVM test harness; JIT; dynamic dispatcher"),
+            mode == "--jit",
+            "{mode}: {messages}"
+        );
+    }
+}
