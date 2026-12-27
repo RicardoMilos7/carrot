@@ -75,6 +75,57 @@ fn called_only(closures: &[tir::Closure], body: &tir::Block) -> HashMap<tir::Loc
 }
 
 impl<'ctx, 'a> Codegen<'ctx, 'a> {
+    /// Expose a bounded number of likely comparator bodies to LLVM. An erased FnMut still
+    /// carries its environment and a dynamic target: functions supplied by an archive or a
+    /// different caller must keep working. Large target sets keep the original indirect call.
+    pub(super) fn find_comparator_targets(&mut self, reached: &[bool]) {
+        if !self.optimized
+            || self.library
+            || self.debug.is_some()
+            || self.partition.is_some_and(|(plan, _)| plan.caches_unit_ir())
+        {
+            // The optional pre-lowering disk cache does not fingerprint speculative callees.
+            return;
+        }
+        let program = self.program;
+        for (i, clos) in program.closures.iter().enumerate() {
+            if !reached[i]
+                || clos.kind == FnKind::FnOnce
+                || !matches!(&*clos.sig.ret, Ty::Enum(ty) if ty.name.as_ref() == "std.cmp.Ordering")
+                || !matches!(clos.sig.params.as_slice(), [a @ Ty::Ref { mutable: false, .. }, b] if a == b)
+            {
+                continue;
+            }
+            let candidates = self.comparator_targets.entry(&clos.sig).or_default();
+            if candidates.len() < 3 {
+                candidates.push(i);
+            }
+        }
+        self.comparator_targets.retain(|_, v| v.len() <= 2);
+    }
+
+    /// Unlike unobserved, unit-local closure addresses, addresses used in an identity guard
+    /// must coincide across independently generated units. Only give used definitions this
+    /// linkage: unused internal declarations are removed at the end of unit lowering.
+    pub(super) fn share_comparator_target(&self, index: usize) {
+        let Some((plan, _)) = self.partition else { return };
+        let clos = &self.program.closures[index];
+        if !self.comparator_targets.get(&clos.sig).is_some_and(|v| v.contains(&index)) {
+            return;
+        }
+        let value = self.closure_funcs[index];
+        let name = format!("{}.cmp.{}", plan.prefix, clos.name);
+        let global = value.as_global_value();
+        global.set_name(&name);
+        global.set_visibility(inkwell::GlobalVisibility::Hidden);
+        value.set_linkage(Linkage::LinkOnceODR);
+        if self.windows {
+            let comdat = self.module.get_or_insert_comdat(&name);
+            comdat.set_selection_kind(inkwell::comdat::ComdatSelectionKind::Any);
+            global.set_comdat(comdat);
+        }
+    }
+
     /// The capture record's LLVM type: a pointer for each borrowed capture, the value itself for each moved one.
     pub(super) fn closure_env_ty(&self, clos: &tir::Closure) -> StructType<'ctx> {
         let ptr = self.cx.ptr_type(AddressSpace::default());
@@ -458,6 +509,43 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         };
         let mut values: Vec<BasicMetadataValueEnum<'ctx>> = vec![env.into(), consumed.into()];
         values.extend(args.iter().copied());
+        if let Some(targets) = self.comparator_targets.get(sig.as_ref())
+            && kind != FnKind::FnOnce
+            && let Some(result_ty) = ret
+        {
+            let owner = self.current_fn();
+            let join = self.cx.append_basic_block(owner, "compare.done");
+            let mut incoming = Vec::with_capacity(targets.len() + 1);
+            let actual =
+                self.builder.build_ptr_to_int(code.into_pointer_value(), self.usize_ty, "").map_err(llvm_err)?;
+            for target in targets {
+                let body = self.closure_funcs[*target];
+                let address = body.as_global_value().as_pointer_value().const_to_int(self.usize_ty);
+                let is_target = self
+                    .builder
+                    .build_int_compare(inkwell::IntPredicate::EQ, actual, address, "known.compare")
+                    .map_err(llvm_err)?;
+                let direct = self.cx.append_basic_block(owner, "compare.direct");
+                let next = self.cx.append_basic_block(owner, "compare.other");
+                self.builder.build_conditional_branch(is_target, direct, next).map_err(llvm_err)?;
+                self.builder.position_at_end(direct);
+                let result = self.builder.build_call(body, &values, "").map_err(llvm_err)?;
+                incoming.push((result.try_as_basic_value().basic().expect("comparator returns Ordering"), direct));
+                self.builder.build_unconditional_branch(join).map_err(llvm_err)?;
+                self.builder.position_at_end(next);
+            }
+            let fallback = self.builder.get_insert_block().expect("comparator has its fallback block");
+            let result =
+                self.builder.build_indirect_call(fn_ty, code.into_pointer_value(), &values, "").map_err(llvm_err)?;
+            incoming.push((result.try_as_basic_value().basic().expect("comparator returns Ordering"), fallback));
+            self.builder.build_unconditional_branch(join).map_err(llvm_err)?;
+            self.builder.position_at_end(join);
+            let phi = self.builder.build_phi(result_ty, "ordering").map_err(llvm_err)?;
+            for (v, block) in &incoming {
+                phi.add_incoming(&[(v, *block)]);
+            }
+            return Ok(Some(phi.as_basic_value()));
+        }
         let call = self.builder.build_indirect_call(fn_ty, code.into_pointer_value(), &values, "").map_err(llvm_err)?;
         if ret.is_some() { Ok(call.try_as_basic_value().basic()) } else { Ok(None) }
     }

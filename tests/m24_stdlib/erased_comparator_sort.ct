@@ -1,0 +1,59 @@
+//@ run
+//> ok
+
+// Two different environments share a structural signature. Passing the
+// comparator through a function and branching at run time must retain identity.
+use std.atomic.AtomicUsize
+use std.sync.Shared
+
+struct Record : Copy, Clone {
+    rank: u64,
+    seq: u64,
+    tag: u64,
+    pad: (u64, u64),
+}
+
+fn ranked(xs: &mut List<Record>, f: FnMut(&Record, &Record): Ordering) {
+    xs.sort_unstable_by(f)
+}
+
+fn run(up: bool) {
+    let mask: u64 = black_box(37 as u64)
+    let mut xs = List<Record>.new()
+    for i in 0..1024 {
+        let seq = i as u64
+        xs.push(Record { rank: (seq * 283) % 31, seq: seq, tag: !seq, pad: (seq + 1, seq + 2) })
+    }
+    let calls = Shared.new(AtomicUsize.new(0))
+    let counter = calls.clone()
+    if up {
+        ranked(&mut xs, |a, b| {
+            let _ = counter.get().fetch_add(1)
+            (a.rank ^ mask).cmp(&(b.rank ^ mask))
+        })
+    } else {
+        ranked(&mut xs, |a, b| {
+            let _ = counter.get().fetch_add(1)
+            (b.rank ^ mask).cmp(&(a.rank ^ mask))
+        })
+    }
+    assert(calls.get().load() > xs.len())
+    let mut seen: [bool; 1024] = [false; 1024]
+    for i in 0..xs.len() {
+        let x = &xs[i]
+        assert(x.seq < 1024 && !seen[x.seq as usize])
+        seen[x.seq as usize] = true
+        assert(x.tag == !x.seq && x.pad == (x.seq + 1, x.seq + 2))
+        if i > 0 {
+            let prev = xs[i - 1].rank ^ mask
+            let here = x.rank ^ mask
+            assert(if up { prev <= here } else { prev >= here })
+        }
+    }
+}
+
+fn main() {
+    run(black_box(true))
+    run(black_box(false))
+    println("ok")
+}

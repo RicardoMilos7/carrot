@@ -73,6 +73,10 @@ pub(crate) struct Plan {
 }
 
 impl Plan {
+    pub(crate) fn caches_unit_ir(&self) -> bool {
+        self.ir_keys.is_some()
+    }
+
     /// The actual LLVM optimization tier after hot/cold ownership is settled; part of each IR key.
     pub(crate) fn unit_level(&self, index: usize) -> crate::OptLevel {
         self.levels[index]

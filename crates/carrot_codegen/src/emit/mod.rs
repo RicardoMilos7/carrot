@@ -268,6 +268,9 @@ pub(crate) struct Codegen<'ctx, 'a> {
     /// The closure that a capture borrows, by the capturing closure and its local for the capture, when it is one of
     /// the `local_closures` of the function that made both.
     captured_closures: HashMap<(usize, tir::LocalId), usize>,
+    /// Small reachable target sets for comparison callbacks (#2147). An actual code-pointer
+    /// identity test, never a type assumption, guards each direct call.
+    comparator_targets: HashMap<&'a tir::FnSig, Vec<usize>>,
     /// The cleanup and return block of each distinct set of locals in scope at a `return` with no live
     /// temporaries, keyed by the locals in declaration order. Every `return` with that same scope snapshot drops
     /// the same locals in the same order, so it stores its value and branches to the shared block instead of
@@ -443,6 +446,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             local_closures: None,
             closure_index: None,
             captured_closures: HashMap::new(),
+            comparator_targets: HashMap::new(),
             return_cleanup: HashMap::new(),
             return_slot: None,
             return_env: None,

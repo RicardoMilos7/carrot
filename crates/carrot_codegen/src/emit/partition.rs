@@ -50,6 +50,7 @@ impl Codegen<'_, '_> {
                 }
                 closures_done[i] = true;
                 progress = true;
+                self.share_comparator_target(i);
                 self.define_closure_drop(i)?;
                 self.closure_body(self.closure_funcs[i], i, clos)?;
             }

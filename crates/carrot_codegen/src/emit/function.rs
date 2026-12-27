@@ -80,6 +80,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             Some((plan, _)) => plan.reach.clone(),
             None => self.reachable(),
         };
+        self.find_comparator_targets(&reach.closures);
         self.task_safepoint = reach.task_safepoint.map(|i| (self.functions[i], program.functions[i].span.file));
         if self.partition.is_none() {
             self.define_closure_drops(&reach.closures)?;
