@@ -170,7 +170,7 @@ dependencies = ["crypto"]
 name = "radish"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:46622f1cd6b7346dd2105db6a4470667df82ed9f777f6708b1ad13605cbd77a1"
+checksum = "sha256:28a37cece8cb5ca8bbe5218577ce59dfda62cb1c31ea5665e9e0cf9968028812"
 dependencies = ["appdirs", "audio", "collections", "datetime", "filelock", "fonts", "gpu", "graphics", "html", "images", "javascript", "json", "markdown", "semver", "subprocess", "tempfile", "toml", "unicode", "url", "window", "windows"]
 
 [[package]]

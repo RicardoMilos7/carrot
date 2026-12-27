@@ -2804,50 +2804,58 @@ priv fn stripe_order(smoothing: bool, cleartype: bool, rgb: bool, orientation: u
 }
 
 priv unsafe fn setting(action: u32): Option<u32> {
-    let mut value: u32 = 0
-    if SystemParametersInfoW(action, 0, (&mut value) as CPtr<u32> as CPtr<CVoid>, 0) != 0 {
-        Option.Some(value)
+    if os == Os.Windows {
+        let mut value: u32 = 0
+        if SystemParametersInfoW(action, 0, (&mut value) as CPtr<u32> as CPtr<CVoid>, 0) != 0 {
+            Option.Some(value)
+        } else {
+            Option.None
+        }
     } else {
         Option.None
     }
 }
 
 priv unsafe fn window_orientation(window: CPtr<CVoid>): Option<u32> {
-    // The nearest monitor, also for a window that is off every screen.
-    let monitor = MonitorFromWindow(window, 2)
-    let mut info = MonitorInfoExW {
-        cb_size: MonitorInfoExW.size() as u32,
-        monitor: [0; 4],
-        work: [0; 4],
-        flags: 0,
-        device: [0; 32],
+    if os == Os.Windows {
+        // The nearest monitor, also for a window that is off every screen.
+        let monitor = MonitorFromWindow(window, 2)
+        let mut info = MonitorInfoExW {
+            cb_size: MonitorInfoExW.size() as u32,
+            monitor: [0; 4],
+            work: [0; 4],
+            flags: 0,
+            device: [0; 32],
+        }
+        if monitor.is_null() || GetMonitorInfoW(monitor, (&mut info) as CPtr<MonitorInfoExW>) == 0 {
+            return Option.None
+        }
+        let mut mode = DevModeW {
+            device: [0; 32],
+            spec_version: 0,
+            driver_version: 0,
+            size: DevModeW.size() as u16,
+            driver_extra: 0,
+            fields: 0,
+            position: [0; 2],
+            orientation: 0,
+            fixed_output: 0,
+            rest: [0; 32],
+        }
+        // The current mode, which includes the rotation.
+        if EnumDisplaySettingsW((&info.device[0]) as CPtr<u16>, u32.MAX, (&mut mode) as CPtr<DevModeW>) == 0 {
+            return Option.None
+        }
+        Option.Some(mode.orientation)
+    } else {
+        Option.None
     }
-    if monitor.is_null() || GetMonitorInfoW(monitor, (&mut info) as CPtr<MonitorInfoExW>) == 0 {
-        return Option.None
-    }
-    let mut mode = DevModeW {
-        device: [0; 32],
-        spec_version: 0,
-        driver_version: 0,
-        size: DevModeW.size() as u16,
-        driver_extra: 0,
-        fields: 0,
-        position: [0; 2],
-        orientation: 0,
-        fixed_output: 0,
-        rest: [0; 32],
-    }
-    // The current mode, which includes the rotation.
-    if EnumDisplaySettingsW((&info.device[0]) as CPtr<u16>, u32.MAX, (&mut mode) as CPtr<DevModeW>) == 0 {
-        return Option.None
-    }
-    Option.Some(mode.orientation)
 }
 
 c fn carrot_ui_text_stripes(id: u32): i32 {
     unsafe {
         let h = lookup(id)
-        if h.is_null() || os != Os.Windows || !(*h).live {
+        if h.is_null() || !(*h).live {
             return 0
         }
         let smoothing = setting(0x4a) orelse return 0
