@@ -9,6 +9,9 @@ c {
     fn fileno(file: CPtr<u8>): i32
     fn fclose(file: CPtr<u8>): i32
     fn dup2(from: i32, to: i32): i32
+    // The names the C runtime of Windows has for the two above.
+    fn _fileno(file: CPtr<u8>): i32
+    fn _dup2(from: i32, to: i32): i32
 }
 
 const ROOT: str = "target/stdbench-io"
@@ -16,6 +19,15 @@ const INPUT: str = "target/stdbench-io/stdin.txt"
 
 // 64 bytes per line: 63 characters and a newline. 1,638,400 lines = 100 MiB.
 const LINE_64: str = "the quick brown fox jumps over the lazy dog 0123456789 abcdefgh\n"
+
+/// Makes the open C file `file` the process's standard input, and says whether it could.
+fn redirect_stdin(file: CPtr<u8>): bool {
+    if target.os == target.Os.Windows {
+        unsafe { _dup2(_fileno(file), 0) == 0 }
+    } else {
+        unsafe { dup2(fileno(file), 0) == 0 }
+    }
+}
 
 /// Makes the 100 MiB input file the process's standard input, writing the file first when it is missing.
 fn stdin_from_file() {
@@ -33,7 +45,7 @@ fn stdin_from_file() {
     let path = CString.from(INPUT)
     let mode = CString.from("rb")
     let file = unsafe { fopen(path.as_ptr(), mode.as_ptr()) }
-    if unsafe { file.is_null() || dup2(fileno(file), 0) < 0 } {
+    if unsafe { file.is_null() || !redirect_stdin(file) } {
         panic("cannot redirect standard input")
     }
     let _ = unsafe { fclose(file) }

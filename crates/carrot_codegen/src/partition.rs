@@ -718,7 +718,7 @@ fn lower<'ctx>(
     let exported: std::collections::HashSet<String> =
         program.functions.made().filter(|(_, f)| f.exported).map(|(_, f)| f.name.clone()).collect();
     let carrot: std::collections::HashSet<String> = program.functions.made().map(|(i, f)| plan.symbol(i, f)).collect();
-    crate::legalize::legalize_large_aggregates(&module, &exported, &carrot);
+    crate::legalize::legalize_large_aggregates(&module, &exported, &carrot, !plan.unit_level(index).optimized());
     crate::add_unwind_tables(&module, false);
     crate::add_codegen_attributes(&module, plan.unit_level(index), opts.target_cpu);
     module

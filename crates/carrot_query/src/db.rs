@@ -163,7 +163,7 @@ struct LayoutPackage {
     library: Library,
     /// The native libraries its manifest links on this target.
     link_libs: Vec<String>,
-    /// The hash of its content, when it came from the bundle of the official packages (`spec/ctlib.md`, CL17).
+    /// The hash of its content, for a library ([`Db::keep_contents`]).
     content: Option<String>,
     /// Whether the package is only there because the bundle of the official packages has it: nothing of the program
     /// uses it, and a tool does not show it.
@@ -343,6 +343,7 @@ impl Db {
         db.layout.entry_module = workspace.entry_module;
         if db.on_libraries() {
             db.add_bundle();
+            db.keep_contents();
             db.load_library_syntax();
         }
         if !db.options.no_cache
@@ -420,13 +421,8 @@ impl Db {
         if chain.keys.len() < bundle.layers.len() || !chain.keys.iter().zip(keys).all(|(a, b)| a == b) {
             return;
         }
-        let mut libraries = Vec::with_capacity(missing.len());
-        for layer in &missing {
-            let Some(library) = library::open_package(&layer.name, &layer.key) else {
-                return;
-            };
-            libraries.push(library);
-        }
+        let libraries = carrot_jobs::read_each(&missing, |layer| library::open_package(&layer.name, &layer.key));
+        let Some(libraries) = libraries.into_iter().collect::<Option<Vec<_>>>() else { return };
         for (offset, owned) in libraries.into_iter().enumerate() {
             let library = owned.library();
             let mut modules = Vec::with_capacity(library.module_count());
@@ -441,6 +437,15 @@ impl Db {
             planned.packages[first + offset].modules = modules;
         }
         self.layout = planned;
+    }
+
+    /// Keeps the hash of each library's content, which covers all of its text and which several steps of a check ask
+    /// for. An edited package is no longer a library ([`Db::set_file`]), so a kept hash is always the right one.
+    fn keep_contents(&mut self) {
+        let chain = self.library_chain();
+        for (index, content) in chain.order.into_iter().zip(chain.contents) {
+            self.layout.packages[index].content = Some(content);
+        }
     }
 
     /// Gives the files of every stored library their syntax trees, so nothing of it is parsed (`spec/ctlib.md`, CL7).
@@ -528,6 +533,7 @@ impl Db {
         for package in &mut self.layout.packages {
             if package.modules.iter().any(|m| m.file.0 as usize == slot) {
                 package.library = Library::No;
+                package.content = None;
             }
         }
         true

@@ -135,9 +135,10 @@ impl Manifest {
         Some(manifest)
     }
 
-    /// Whether the archive is right for a program whose earlier libraries are `before`, which define `functions`.
-    fn fits(&self, before: &[Layer], functions: &HashSet<String>) -> bool {
-        self.needs.iter().all(|name| functions.contains(name))
+    /// Whether the archive is right for a program whose earlier libraries are `before`, of which `defined` are the
+    /// functions of the ones the library depends on.
+    fn fits(&self, before: &[Layer], defined: &[&HashSet<String>]) -> bool {
+        self.needs.iter().all(|name| defined.iter().any(|functions| functions.contains(name)))
             && self.embedded.iter().all(|(path, hash)| library::content_hash(path).as_ref() == Some(hash))
             && self.copied.iter().all(|(name, hash)| before.iter().any(|l| l.package == *name && l.content == *hash))
     }
@@ -343,42 +344,55 @@ impl Libraries<'_> {
             }
         };
 
+        // The key of `std` stands for the target and everything else every library is checked under.
+        let flags = format!(
+            "{} {} {checking} {} {}",
+            layers.first().map_or("", |layer| layer.key.as_str()),
+            opts.opt_level.spelling(),
+            opts.debug_assertions,
+            opts.overflow_checks
+        );
+        let fingerprint = build::compiler_fingerprint();
+        let cpu = opts.target_cpu.spelling();
+        // The program does not link the archive of a library the bundle of the official packages gave it, which
+        // nothing it uses depends on (CL17); the run that makes the bundle makes every archive.
+        let extra = |layer: &Layer| layer.extra && !library::make_bundle();
+        // The library itself, and what it can see of the ones before it: an edit inside a private body of one of
+        // those leaves this archive as it is (CL16).
+        let key_of = |index: usize| {
+            let (layer, before) = (&layers[index], &layers[..index]);
+            hash_parts(
+                [fingerprint.as_str(), &flags, &layer.package, &layer.content]
+                    .into_iter()
+                    .chain(before.iter().flat_map(|l| [l.package.as_str(), &l.interface]))
+                    .chain((opts.target_cpu != carrot_codegen::CpuBaseline::Generic).then_some(cpu))
+                    .chain(carrot_codegen::direct_archives_requested().then_some("direct-archive-v2")),
+            )
+        };
+        // A lookup reads and verifies the whole archive, so they run together. None depends on another.
+        let wanted: Vec<usize> = (0..count.min(layers.len())).filter(|&index| !extra(&layers[index])).collect();
+        let found = carrot_jobs::read_each(&wanted, |&index| {
+            let key = key_of(index);
+            let stem = library::file_stem(&layers[index].package, &key);
+            let found = lookup(&stem);
+            (key, stem, found)
+        });
+        let mut found = found.into_iter();
+
         for index in 0..count.min(layers.len()) {
-            // The program does not link the archive of a library the bundle of the official packages gave it, which
-            // nothing it uses depends on (CL17); the run that makes the bundle makes every archive.
-            if layers[index].extra && !library::make_bundle() {
+            if extra(&layers[index]) {
                 defined.push(HashSet::new());
                 entries.push(LayerPlan::Extra);
                 through = index + 1;
                 continue;
             }
             // An archive takes only from the libraries it depends on, so it is the same in every chain (CL14).
-            let functions: HashSet<String> =
-                layers[index].deps.iter().flat_map(|&dep| defined[dep].iter().cloned()).collect();
+            let usable: Vec<&HashSet<String>> = layers[index].deps.iter().map(|&dep| &defined[dep]).collect();
             let (layer, before) = (&layers[index], &layers[..index]);
-            // The key of `std` stands for the target and everything else every library is checked under.
-            let flags = format!(
-                "{} {} {checking} {} {}",
-                layers[0].key,
-                opts.opt_level.spelling(),
-                opts.debug_assertions,
-                opts.overflow_checks
-            );
-            let fingerprint = build::compiler_fingerprint();
-            let cpu = opts.target_cpu.spelling();
-            // The library itself, and what it can see of the ones before it: an edit inside a private body of one of
-            // those leaves this archive as it is (CL16).
-            let key = hash_parts(
-                [fingerprint.as_str(), &flags, &layer.package, &layer.content]
-                    .into_iter()
-                    .chain(before.iter().flat_map(|l| [l.package.as_str(), &l.interface]))
-                    .chain((opts.target_cpu != carrot_codegen::CpuBaseline::Generic).then_some(cpu))
-                    .chain(carrot_codegen::direct_archives_requested().then_some("direct-archive-v2")),
-            );
-            let stem = library::file_stem(&layer.package, &key);
-            let stale = match lookup(&stem) {
+            let (key, stem, found) = found.next().expect("every library to link was looked up");
+            let stale = match found {
                 Lookup::Refused => break,
-                Lookup::Found(stored) if stored.manifest.fits(before, &functions) => {
+                Lookup::Found(stored) if stored.manifest.fits(before, &usable) => {
                     let defs: HashSet<String> = stored.manifest.defines.iter().cloned().collect();
                     predicted_functions.extend(defs.iter().cloned());
                     defined.push(defs);
@@ -417,7 +431,7 @@ impl Libraries<'_> {
                 let key = hash_parts([key.as_str(), &layer.key].into_iter().chain(hashes));
                 let stem = library::file_stem(&layer.package, &key);
                 if let Lookup::Found(stored) = lookup(&stem)
-                    && stored.manifest.fits(before, &functions)
+                    && stored.manifest.fits(before, &usable)
                 {
                     let defs: HashSet<String> = stored.manifest.defines.iter().cloned().collect();
                     predicted_functions.extend(defs.iter().cloned());
@@ -480,7 +494,7 @@ impl Libraries<'_> {
                 overflow_checks: opts.overflow_checks,
                 jobs: opts.jobs,
                 library_code: LibraryCode::Build { checking, layer: before.len() },
-                library_functions: functions,
+                library_functions: usable.iter().flat_map(|functions| functions.iter().cloned()).collect(),
                 local_prefix: format!("carrot.lib.{namespace}"),
                 object_cache,
                 ..Default::default()
@@ -838,10 +852,10 @@ mod tests {
 
         let defined: HashSet<String> = ["std.vec.grow".to_string()].into();
         let before = [layer("std", "s"), layer("geometry", "abc")];
-        assert!(manifest.fits(&before, &defined));
-        assert!(!manifest.fits(&before, &HashSet::new()), "a function it uses is gone");
-        assert!(!manifest.fits(&[layer("geometry", "other")], &defined), "a body it holds a copy of changed");
-        assert!(!with_input.fits(&before, &defined), "a file it embeds changed");
+        assert!(manifest.fits(&before, &[&defined]));
+        assert!(!manifest.fits(&before, &[&HashSet::new()]), "a function it uses is gone");
+        assert!(!manifest.fits(&[layer("geometry", "other")], &[&defined]), "a body it holds a copy of changed");
+        assert!(!with_input.fits(&before, &[&defined]), "a file it embeds changed");
     }
 
     #[test]

@@ -199,8 +199,7 @@ impl<'ctx> Codegen<'ctx, '_> {
         &self.compiled
     }
 
-    /// The functions the archive being built defines for a program. One whose signature `legalize.rs` rewrites cannot
-    /// be called through a declaration, so a program compiles its own copy.
+    /// The functions the archive being built defines for a program.
     pub(crate) fn compiled_library_functions(&self) -> Vec<String> {
         (self.program.functions.made())
             .filter(|&(i, _)| {
@@ -208,7 +207,6 @@ impl<'ctx> Codegen<'ctx, '_> {
                 self.is_own_library_function(i)
                     && value.get_linkage() == Linkage::External
                     && value.count_basic_blocks() > 0
-                    && !crate::legalize::rewrites_signature(self.module, value.get_type())
             })
             .map(|(_, f)| f.name.clone())
             .collect()
@@ -312,164 +310,12 @@ pub fn library_defines(program: &carrot_tir::Program, opts: &crate::Options) -> 
         imported: &imported,
     };
     let reach = selection.reachable();
-    let mut layout = LayoutCache::default();
-    let indirect_params = crate::target_triple()
-        .is_ok_and(|triple| super::carrot_abi::passes_large_params_indirectly(&triple.as_str().to_string_lossy()));
     program
         .functions
         .made()
-        .filter(|&(i, f)| {
-            !f.exported
-                && selection.is_own_library_function(i)
-                && reach.functions[i]
-                && !layout.signature_is_large(program, f, indirect_params)
-        })
+        .filter(|&(i, f)| !f.exported && selection.is_own_library_function(i) && reach.functions[i])
         .map(|(_, f)| f.name.clone())
         .collect()
-}
-
-/// Pure-TIR approximation of LLVM's type layout and leaf count, matching `emit/types.rs` and `legalize.rs`.
-#[derive(Default)]
-struct LayoutCache {
-    enums: std::collections::HashMap<usize, (u64, u64, u64)>,
-}
-
-impl LayoutCache {
-    /// Whether `legalize.rs` rewrites the signature of `f`. With `indirect_params` a large parameter is already a
-    /// pointer in the emitted signature (`carrot_abi.rs`), so only the result can be large.
-    fn signature_is_large(
-        &mut self,
-        program: &carrot_tir::Program,
-        f: &carrot_tir::Function,
-        indirect_params: bool,
-    ) -> bool {
-        if self
-            .ty_layout(program, &f.ret)
-            .is_some_and(|(_, _, leaves)| leaves >= crate::legalize::LARGE_AGGREGATE_LEAVES)
-        {
-            return true;
-        }
-        if indirect_params {
-            return false;
-        }
-        f.params.iter().any(|p| {
-            let local = &f.locals[p.0];
-            !local.by_ref
-                && self
-                    .ty_layout(program, &local.ty)
-                    .is_some_and(|(_, _, leaves)| leaves >= crate::legalize::LARGE_AGGREGATE_LEAVES)
-        })
-    }
-
-    /// `(abi_size, abi_align, leaf_count)` for `ty`, or `None` for value-less types (matching `Codegen::llvm_ty`).
-    fn ty_layout(&mut self, program: &carrot_tir::Program, ty: &carrot_tir::Ty) -> Option<(u64, u64, u64)> {
-        use carrot_tir::{FloatTy, IntTy, Ty};
-        let ptr_size = 8u64;
-        Some(match ty {
-            Ty::Unit
-            | Ty::Never
-            | Ty::Error
-            | Ty::Param(_)
-            | Ty::Const(_)
-            | Ty::ConstStr(_)
-            | Ty::Projection { .. }
-            | Ty::TryFromError { .. }
-            | Ty::FieldOf { .. } => return None,
-            Ty::Bool => (1, 1, 1),
-            Ty::Char => (4, 4, 1),
-            Ty::Int(i) => match i {
-                IntTy::I8 | IntTy::U8 => (1, 1, 1),
-                IntTy::I16 | IntTy::U16 => (2, 2, 1),
-                IntTy::I32 | IntTy::U32 => (4, 4, 1),
-                IntTy::I64 | IntTy::U64 => (8, 8, 1),
-                IntTy::I128 | IntTy::U128 => (16, 16, 1),
-                IntTy::Isize | IntTy::Usize => (ptr_size, ptr_size, 1),
-            },
-            Ty::Float(FloatTy::F32) => (4, 4, 1),
-            Ty::Float(FloatTy::F64) => (8, 8, 1),
-            Ty::Str | Ty::Slice(_) | Ty::Any(_) => (ptr_size * 2, ptr_size, 2),
-            Ty::String | Ty::Fn { .. } => (ptr_size * 3, ptr_size, 3),
-            Ty::CPtr(_) | Ty::Ref { .. } => (ptr_size, ptr_size, 1),
-            Ty::Heap(_, alloc) => match alloc.allocator_ty() {
-                None => (ptr_size, ptr_size, 1),
-                Some(a) => {
-                    let (asize, aalign, aleaves) = self.storage_layout(program, a);
-                    Self::struct_layout(&[(ptr_size, ptr_size, 1), (asize, aalign, aleaves)])
-                }
-            },
-            Ty::Array(elem, n) => {
-                let (esize, ealign, eleaves) = self.ty_layout(program, elem)?;
-                (esize.saturating_mul(*n), ealign, eleaves.saturating_mul(*n))
-            }
-            Ty::Tuple(elems) => {
-                let fields: Vec<_> = elems.iter().map(|t| self.storage_layout(program, t)).collect();
-                Self::struct_layout(&fields)
-            }
-            Ty::Struct(a) => {
-                let fields: Vec<_> =
-                    program.structs[a.id].fields.iter().map(|f| self.storage_layout(program, &f.ty)).collect();
-                let sizes: Vec<_> = fields.iter().map(|&(n, a, _)| (n, a)).collect();
-                let order = carrot_tir::record_layout::field_order(&program.structs[a.id], &sizes);
-                Self::struct_layout(&order.iter().map(|&i| fields[i]).collect::<Vec<_>>())
-            }
-            Ty::Enum(a) => self.enum_layout(program, a.id),
-        })
-    }
-
-    fn storage_layout(&mut self, program: &carrot_tir::Program, ty: &carrot_tir::Ty) -> (u64, u64, u64) {
-        self.ty_layout(program, ty).unwrap_or((0, 1, 0))
-    }
-
-    fn struct_layout(fields: &[(u64, u64, u64)]) -> (u64, u64, u64) {
-        let mut offset = 0u64;
-        let mut max_align = 1u64;
-        let mut leaves = 0u64;
-        for &(size, align, f_leaves) in fields {
-            let align = align.max(1);
-            max_align = max_align.max(align);
-            offset = offset.div_ceil(align).saturating_mul(align);
-            offset = offset.saturating_add(size);
-            leaves = leaves.saturating_add(f_leaves);
-        }
-        let size = offset.div_ceil(max_align).saturating_mul(max_align);
-        (size, max_align, leaves)
-    }
-
-    fn enum_layout(&mut self, program: &carrot_tir::Program, enum_id: usize) -> (u64, u64, u64) {
-        if let Some(&cached) = self.enums.get(&enum_id) {
-            return cached;
-        }
-        let variants = &program.enums[enum_id].variants;
-        let layout = if let Some(niche) = carrot_tir::record_layout::enum_niche(program, enum_id, 8, &mut |ty| {
-            let (size, align, _) = self.storage_layout(program, ty);
-            (size, align)
-        }) {
-            let fields: Vec<_> =
-                variants[niche.payload].fields.iter().map(|f| self.storage_layout(program, &f.ty)).collect();
-            Self::struct_layout(&fields)
-        } else {
-            let mut size = 0u64;
-            let mut align = 1u64;
-            for v in variants {
-                if v.fields.is_empty() {
-                    continue;
-                }
-                let fields: Vec<_> = v.fields.iter().map(|f| self.storage_layout(program, &f.ty)).collect();
-                let (vsize, valign, _) = Self::struct_layout(&fields);
-                size = size.max(vsize);
-                align = align.max(valign);
-            }
-            if size == 0 {
-                (4, 4, 1)
-            } else {
-                let align = align.min(16);
-                let count = size.div_ceil(align);
-                Self::struct_layout(&[(4, 4, 1), (count.saturating_mul(align), align, count)])
-            }
-        };
-        self.enums.insert(enum_id, layout);
-        layout
-    }
 }
 
 #[cfg(test)]
@@ -547,31 +393,6 @@ mod tests {
             consts: 0,
         });
         program
-    }
-
-    #[test]
-    fn a_large_parameter_passed_indirectly_leaves_the_signature_alone() {
-        let array = tir::Ty::Array(Box::new(tir::Ty::Int(tir::IntTy::I64)), crate::legalize::LARGE_AGGREGATE_LEAVES);
-        let program = program(vec![function("main", &[])], vec![None]);
-        let large = |f: &tir::Function, indirect| LayoutCache::default().signature_is_large(&program, f, indirect);
-        let mut takes = function("takes", &[]);
-        takes.params = vec![tir::LocalId(0)];
-        let local = tir::Local {
-            name: "values".into(),
-            ty: array.clone(),
-            mutable: false,
-            by_ref: false,
-            ref_param: false,
-            kind: tir::LocalKind::OwnParam,
-            span: span(),
-        };
-        let body = tir::Block { stmts: Vec::new(), tail: None, close: span() };
-        takes.code = tir::Code::new(vec![local], body).into();
-        assert!(large(&takes, false));
-        assert!(!large(&takes, true));
-        let mut returns = function("returns", &[]);
-        returns.ret = array;
-        assert!(large(&returns, true), "a large result is still returned through a pointer the pass adds");
     }
 
     fn flags(program: &tir::Program, import: bool) -> (Vec<bool>, Vec<bool>) {

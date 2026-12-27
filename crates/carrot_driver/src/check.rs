@@ -13,7 +13,7 @@
 use crate::workspace::{self, Scope};
 use crate::{
     CheckStats, CompileOptions, DiagnosticOptions, EntryMode, FrontEnd, SourceOverrides, check_summary_json,
-    flag_without_value, front_end, jobs_or_default, option_value, parse_diagnostic_option, parse_jobs, print_warnings,
+    flag_without_value, jobs_or_default, option_value, parse_diagnostic_option, parse_jobs, print_warnings,
     report_errors,
 };
 use carrot_diag::{Diagnostic, DiagnosticFormat, Diagnostics, FileId, Json, SourceMap, Span};
@@ -23,6 +23,7 @@ use carrot_tir::{Function, MOVED_DEREF, Program};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -288,7 +289,7 @@ pub(crate) fn run(argv: &[String]) -> ExitCode {
                 } else {
                     "--bin"
                 };
-                check_target_list(&args.target, &args.target, flag_word, &args, &options, started)
+                check_target_list(&args.target, &args.target, flag_word, &args, &options, started, false)
             } else if args.lib_only
                 && !crate::library::standalone_source(&args.target)
                 && !has_library_target(&args.target)
@@ -313,9 +314,13 @@ pub(crate) fn run(argv: &[String]) -> ExitCode {
                     "--bin"
                 };
                 let mut failed = false;
+                let dirs: Vec<&Path> = members.iter().map(|member| member.dir.as_path()).collect();
+                if let Err(code) = crate::sync_members(&dirs, &options) {
+                    return code;
+                }
                 for member in &members {
-                    let code =
-                        check_target_list(&member.dir, Path::new(&member.name), flag_word, &args, &options, started);
+                    let label = Path::new(&member.name);
+                    let code = check_target_list(&member.dir, label, flag_word, &args, &options, started, true);
                     if code != ExitCode::SUCCESS {
                         failed = true;
                     }
@@ -351,7 +356,8 @@ struct CheckTarget {
 }
 
 /// Checks the targets the selection flags name, in order, continuing past a failure: each target's own
-/// diagnostics are printed by its check, and a closing line names the targets that failed (BT11).
+/// diagnostics are printed by its check, and a closing line names the targets that failed (BT11). With `synced`, the
+/// dependencies of `target` are resolved already; otherwise they are resolved here, once for all of its targets.
 fn check_target_list(
     target: &Path,
     label: &Path,
@@ -359,6 +365,7 @@ fn check_target_list(
     args: &CheckArgs,
     options: &CompileOptions,
     started: Instant,
+    synced: bool,
 ) -> ExitCode {
     let mut targets: Vec<CheckTarget> = Vec::new();
     let mut failed: Vec<String> = Vec::new();
@@ -430,13 +437,22 @@ fn check_target_list(
     // A target that could not be staged failed already, and is not among `targets`.
     let total = targets.len() + failed.len();
     let many = total > 1;
+    if !synced
+        && targets.iter().any(|check| check.dir == target)
+        && let Err(code) = crate::sync_members(&[target], options)
+    {
+        return code;
+    }
     for check in &targets {
         if many && human && !args.diagnostics.quiet {
             eprintln!("checking {} ({})", check.label, label.display());
         }
         let mut one = options.clone();
         one.mode = check.mode;
-        let code = check_one_bin(&check.dir, Path::new(&check.label), args, &one, started, check.bin.as_deref());
+        let bin = check.bin.as_deref();
+        // An example, a test, or a bench is a package of its own, with its own lockfile.
+        let synced = check.dir == target;
+        let code = check_one_bin(&check.dir, Path::new(&check.label), args, &one, started, bin, synced);
         if code != ExitCode::SUCCESS {
             failed.push(check.label.clone());
         }
@@ -456,7 +472,7 @@ fn check_target_list(
 
 /// Checks one package or file and prints its report. `label` names it in the closing line.
 fn check_one(target: &Path, label: &Path, args: &CheckArgs, options: &CompileOptions, started: Instant) -> ExitCode {
-    check_one_bin(target, label, args, options, started, None)
+    check_one_bin(target, label, args, options, started, None, false)
 }
 
 /// The options `target` is checked with: a library has no `main`, so it is checked as `--tests` does (CK5).
@@ -473,6 +489,7 @@ fn check_one_bin(
     options: &CompileOptions,
     started: Instant,
     bin: Option<&str>,
+    synced: bool,
 ) -> ExitCode {
     let options = &for_target(target, options, bin);
     // Resolve the CLI profile/target first. Keep lockfile resolution and its diagnostics in this
@@ -493,17 +510,20 @@ fn check_one_bin(
         && args.diagnostics.error_limit.is_none()
         && args.diagnostics.format == DiagnosticFormat::Human;
     let opened = if supports_resident {
-        if let Err(code) = crate::sync_dependencies(target, options.locked, options.offline, options.diagnostics.quiet)
+        if !synced
+            && let Err(code) =
+                crate::sync_dependencies(target, options.locked, options.offline, options.diagnostics.quiet)
         {
             return code;
         }
         if let Some(code) = crate::daemon::try_check(target, label, options) {
             return code;
         }
-        crate::open_front_end_impl(target, options, &SourceOverrides::new(), bin, true)
+        crate::open_front_end_impl(target, options, &SourceOverrides::new(), bin, true, None)
             .and_then(|opened| opened.check(options))
     } else {
-        crate::front_end_bin(target, options, &SourceOverrides::new(), bin)
+        crate::open_front_end_impl(target, options, &SourceOverrides::new(), bin, synced, None)
+            .and_then(|opened| opened.check(options))
     };
     let mut front = match opened {
         Ok(front) => front,
@@ -611,26 +631,28 @@ fn check_members(
              with `-p` (this check selects several)",
         );
     }
+    // Every member has the lockfile and the graph of the workspace, so they are resolved once (CK14).
+    let dirs: Vec<&Path> = entries.iter().map(|member| member.dir.as_path()).collect();
+    if let Err(code) = crate::sync_members(&dirs, options) {
+        return code;
+    }
     let mut merged = Merged::default();
     let mut failed: Vec<&str> = Vec::new();
     let mut unloaded = false;
     let mut reached = false;
     let mut files: BTreeSet<PathBuf> = BTreeSet::new();
-    for member in &entries {
+    for (member, report) in entries.iter().zip(check_each(&dirs, options)) {
         // A member that cannot be loaded has printed its error already.
-        let Ok(mut front) = front_end(&member.dir, &for_target(&member.dir, options, None), &SourceOverrides::new())
-        else {
+        let Some(report) = report else {
             unloaded = true;
             continue;
         };
-        front.diags.apply_origin_maps(&mut front.sources);
         reached = true;
-        files.extend(source_files(&front).map(Path::to_path_buf));
-        if front.diags.has_errors() {
+        files.extend(report.files);
+        if report.diags.has_errors() {
             failed.push(&member.name);
         }
-        merged.add(&front.diags, &front.sources);
-        crate::forget_on_exit(front);
+        merged.add(&report.diags, &report.sources);
     }
     let Merged { diags, sources, .. } = merged;
     // A run where no member reached the checks stops like a single check that could not load its package: its errors
@@ -649,6 +671,67 @@ fn check_members(
         eprint!("{}", check_summary_json(&diags, shown, args.diagnostics.error_limit, stats));
     }
     if unloaded { ExitCode::from(1) } else { ExitCode::SUCCESS }
+}
+
+/// What the check of one member says, without the program it checked.
+struct MemberReport {
+    diags: Diagnostics,
+    sources: SourceMap,
+    files: Vec<PathBuf>,
+}
+
+/// The memory a member's check is expected to need beside the others': its own program and the state of its
+/// libraries, which a program reads into tables of its own.
+const MEMBER_MEMORY: u64 = 640 << 20;
+
+/// Checks the packages in `dirs`, whose dependencies are resolved, several at once, and gives each one's report in
+/// the same order; `None` for one that could not be loaded. Packages are opened one at a time and in order, so
+/// whatever a load prints comes out as if they were checked one after another. `--verbose` and `--timings` describe
+/// one check at a time, so they check that way.
+fn check_each(dirs: &[&Path], options: &CompileOptions) -> Vec<Option<MemberReport>> {
+    let threads = carrot_codegen::resolve_jobs(options.jobs);
+    let jobs = if options.verbose || crate::timings::is_active() {
+        1
+    } else {
+        carrot_jobs::memory::workers_now(threads.min(dirs.len()), MEMBER_MEMORY)
+    };
+    // The members share the threads: those of one check wait for each other where they read what a library stored.
+    let options = &CompileOptions { jobs: (threads / jobs).max(1), ..options.clone() };
+    let reports: Vec<Mutex<Option<MemberReport>>> = dirs.iter().map(|_| Mutex::new(None)).collect();
+    // The next package to open. Its lock is held while the package is loaded, so the others wait their turn.
+    let next = Mutex::new(0usize);
+    let work = || {
+        loop {
+            let _slot = carrot_jobs::heavy_worker();
+            let mut turn = carrot_jobs::waiting(|| next.lock()).unwrap_or_else(PoisonError::into_inner);
+            let index = *turn;
+            let Some(dir) = dirs.get(index) else { return };
+            *turn += 1;
+            let options = for_target(dir, options, None);
+            let opened = crate::open_front_end_impl(dir, &options, &SourceOverrides::new(), None, true, Some(turn));
+            let Ok(mut front) = opened.and_then(|opened| opened.check(&options)) else { continue };
+            front.diags.apply_origin_maps(&mut front.sources);
+            let files = source_files(&front).map(Path::to_path_buf).collect();
+            // The program goes now: keeping one for each member would need the memory of all of them.
+            let FrontEnd { diags, sources, .. } = front;
+            *reports[index].lock().unwrap_or_else(PoisonError::into_inner) =
+                Some(MemberReport { diags, sources, files });
+        }
+    };
+    if jobs == 1 {
+        work();
+    } else {
+        std::thread::scope(|scope| {
+            for _ in 0..jobs {
+                std::thread::Builder::new()
+                    .name("member".into())
+                    .stack_size(crate::COMPILER_STACK)
+                    .spawn_scoped(scope, work)
+                    .expect("cannot start a thread");
+            }
+        });
+    }
+    reports.into_iter().map(|report| report.into_inner().unwrap_or_else(PoisonError::into_inner)).collect()
 }
 
 /// The diagnostics of several front ends in one [`SourceMap`]: a file two members read (by its path) is added once,

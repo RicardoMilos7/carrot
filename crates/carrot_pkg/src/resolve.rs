@@ -18,7 +18,7 @@ use crate::sha256::Sha256;
 use crate::solver;
 use crate::source::{Replacement, SourceConfig};
 use carrot_query::lockfile::{self, GitRef, GitSource, LockedPackage, Lockfile};
-use carrot_query::package::{self, DepSource, Dependency, source_path_text};
+use carrot_query::package::{self, DepSource, Dependency, Manifest, source_path_text};
 use carrot_query::semver::{Version, VersionReq};
 use carrot_query::workspace;
 use std::collections::{BTreeMap, HashMap};
@@ -90,6 +90,15 @@ pub fn plan_sync(dir: &Path, root_manifest: Option<&str>, mode: Mode) -> Result<
         Synced::Wrote
     };
     Ok(SyncPlan { dir: lock_dir, existing, wanted: resolution.lock, status })
+}
+
+/// Whether the package in `dir` resolves its dependencies as every other member of its workspace does, so one
+/// resolution at the workspace's root stands for it: the lockfile and the graph are the workspace's (WS14), and only
+/// the entry package's own `[patch]` table can change what a member reads from them (PKG57). `false` for a package
+/// outside a workspace and for one whose manifest cannot be read.
+pub fn resolves_as_workspace(dir: &Path) -> bool {
+    let in_workspace = workspace::root_of(dir).is_ok_and(|root| root.is_some());
+    in_workspace && package::manifest_patches(&dir.join("carrot.toml")).is_ok_and(|patches| patches.is_empty())
 }
 
 /// Gives the generated package in `dir`, which stands for a part of the package in `project` (a doc test, or an
@@ -360,6 +369,7 @@ pub fn resolve_with(
     }
     let entry = workspace::lock_dir(&dir)?;
     let source_config = SourceConfig::load(&entry)?;
+    let (read, official) = read_ahead(&roots, existing);
     let mut walker = Walker {
         existing,
         locked: mode.locked,
@@ -371,7 +381,8 @@ pub fn resolve_with(
         dirs: HashMap::new(),
         packages: BTreeMap::new(),
         git: HashMap::new(),
-        official: HashMap::new(),
+        read,
+        official,
         requirements: BTreeMap::new(),
         visiting: Vec::new(),
         edited: root_manifest.map(|text| (dir.clone(), text.to_string())),
@@ -396,6 +407,38 @@ pub fn resolve_with(
         }
     }
     Ok(Resolution { lock: Lockfile { packages: walker.packages.into_values().collect() }, has_pinned, warnings })
+}
+
+/// What the walk reads of a package: its manifest and the official packages its sources import without declaring them.
+type ReadPackage = (Manifest, Vec<String>);
+
+/// Reads the packages the walk is nearly certain to visit, several at once: the `roots`, and the official packages
+/// `existing` records. One that cannot be read is left out, and the walk reports it if it gets there.
+fn read_ahead(
+    roots: &[PathBuf],
+    existing: Option<&Lockfile>,
+) -> (HashMap<PathBuf, ReadPackage>, HashMap<String, (PathBuf, String)>) {
+    let locked = existing.map(|lock| lock.packages.as_slice()).unwrap_or_default();
+    let names: Vec<&str> = locked.iter().filter(|p| p.official).map(|p| p.name.as_str()).collect();
+    let sums = carrot_jobs::read_each(&names, |name| official_package(name).ok());
+    let official: HashMap<String, (PathBuf, String)> =
+        names.iter().zip(sums).filter_map(|(name, package)| Some((name.to_string(), package?))).collect();
+    let dirs: Vec<&PathBuf> = roots.iter().chain(official.values().map(|(dir, _)| dir)).collect();
+    let packages = carrot_jobs::read_each(&dirs, |dir| {
+        let manifest = package::parse_manifest(&dir.join("carrot.toml")).ok()?;
+        let implicit = package::lock_official_deps(dir, &manifest);
+        Some((manifest, implicit))
+    });
+    let packages = dirs.into_iter().zip(packages).filter_map(|(dir, read)| Some((dir.clone(), read?))).collect();
+    (packages, official)
+}
+
+/// The directory and checksum of the official package `name` (PKG15-PKG17).
+fn official_package(name: &str) -> Result<(PathBuf, String), String> {
+    let dir = package::official_dir(name)?;
+    let dir = dir.canonicalize().map_err(|e| format!("cannot open {}: {e}", source_path_text(&dir)))?;
+    let sum = crate::official_sums::checksum(&dir)?;
+    Ok((dir, sum))
 }
 
 /// Registers `[patch]` entries defined in `base` (PKG57), refusing two different sources for one package.
@@ -444,6 +487,8 @@ struct Walker<'a> {
     /// Each repository, reference, and optional subdirectory resolved so far: the commit, its package directory, and
     /// the checksum of its checkout files.
     git: HashMap<GitKey, GitResolved>,
+    /// The packages [`read_ahead`] read.
+    read: HashMap<PathBuf, ReadPackage>,
     /// Each official package resolved so far: its directory and the checksum of its files.
     official: HashMap<String, (PathBuf, String)>,
     /// Version requirements placed on each resolved package name by its dependents (PKG38-PKG41).
@@ -484,9 +529,16 @@ impl Walker<'_> {
         }
         let manifest_path = dir.join("carrot.toml");
         let edited = self.edited.as_ref().filter(|(edited_dir, _)| edited_dir == dir).map(|(_, text)| text.as_str());
-        let manifest = match edited.or(manifest_text) {
-            Some(text) => package::parse_manifest_text(text, &manifest_path)?,
-            None => package::parse_manifest(&manifest_path)?,
+        let (manifest, implicit) = match (edited.or(manifest_text), self.read.remove(dir)) {
+            (None, Some(read)) => read,
+            (text, _) => {
+                let manifest = match text {
+                    Some(text) => package::parse_manifest_text(text, &manifest_path)?,
+                    None => package::parse_manifest(&manifest_path)?,
+                };
+                let implicit = package::lock_official_deps(dir, &manifest);
+                (manifest, implicit)
+            }
         };
         if let Some(previous) = self.names.get(&manifest.name) {
             return Err(format!(
@@ -507,7 +559,7 @@ impl Walker<'_> {
         if is_root {
             declared.extend(manifest.dev_deps.iter().cloned());
         }
-        declared.extend(package::lock_official_deps(dir, &manifest).into_iter().map(|name| Dependency {
+        declared.extend(implicit.into_iter().map(|name| Dependency {
             name,
             source: DepSource::Official,
             version: None,
@@ -653,14 +705,12 @@ impl Walker<'_> {
         Ok(())
     }
 
-    /// The directory and checksum of the official package `name` (PKG15-PKG17).
+    /// [`official_package`], remembered for the rest of the walk.
     fn official_dependency(&mut self, name: &str) -> Result<(PathBuf, String), String> {
         if let Some(found) = self.official.get(name) {
             return Ok(found.clone());
         }
-        let dir = package::official_dir(name)?;
-        let dir = dir.canonicalize().map_err(|e| format!("cannot open {}: {e}", source_path_text(&dir)))?;
-        let result = (dir.clone(), checksum(&dir)?);
+        let result = official_package(name)?;
         self.official.insert(name.to_string(), result.clone());
         Ok(result)
     }
@@ -863,12 +913,28 @@ impl CheckoutFiles {
 }
 
 fn checksum_files(dir: &Path, policy: CheckoutFiles) -> Result<String, String> {
-    let mut files: Vec<(String, PathBuf)> = Vec::new();
+    hash_files(&source_files(dir, policy)?)
+}
+
+/// A file of a package's source: its path from the package's directory, where it is, and its metadata if it has any.
+pub(crate) struct SourceFile {
+    pub(crate) relative: String,
+    path: PathBuf,
+    pub(crate) metadata: Option<std::fs::Metadata>,
+}
+
+/// The files [`checksum`] hashes, in its order.
+pub(crate) fn source_files(dir: &Path, policy: CheckoutFiles) -> Result<Vec<SourceFile>, String> {
+    let mut files = Vec::new();
     collect_files(dir, "", policy, &mut files)?;
-    files.sort();
+    files.sort_by(|a, b| a.relative.cmp(&b.relative));
+    Ok(files)
+}
+
+pub(crate) fn hash_files(files: &[SourceFile]) -> Result<String, String> {
     let mut hasher = Sha256::new();
-    for (relative, path) in files {
-        let bytes = std::fs::read(&path).map_err(|e| format!("cannot read {}: {e}", source_path_text(&path)))?;
+    for SourceFile { relative, path, .. } in files {
+        let bytes = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", source_path_text(path)))?;
         hasher.update(relative.as_bytes());
         hasher.update(&[0]);
         hasher.update(bytes.len().to_string().as_bytes());
@@ -878,12 +944,7 @@ fn checksum_files(dir: &Path, policy: CheckoutFiles) -> Result<String, String> {
     Ok(format!("sha256:{}", hasher.finish_hex()))
 }
 
-fn collect_files(
-    dir: &Path,
-    prefix: &str,
-    policy: CheckoutFiles,
-    files: &mut Vec<(String, PathBuf)>,
-) -> Result<(), String> {
+fn collect_files(dir: &Path, prefix: &str, policy: CheckoutFiles, files: &mut Vec<SourceFile>) -> Result<(), String> {
     if carrot_query::package::foreign_cache::cache_owner(dir).is_some_and(|owner| owner.join("carrot.toml").is_file()) {
         return Ok(());
     }
@@ -897,10 +958,15 @@ fn collect_files(
         let name = name.to_string_lossy().into_owned();
         let relative = if prefix.is_empty() { name } else { format!("{prefix}/{name}") };
         let path = entry.path();
-        if path.is_dir() {
+        // The entry's own metadata is of a link, not of what it names.
+        let metadata = match entry.metadata() {
+            Ok(metadata) if !metadata.file_type().is_symlink() => Some(metadata),
+            _ => std::fs::metadata(&path).ok(),
+        };
+        if metadata.as_ref().is_some_and(std::fs::Metadata::is_dir) {
             collect_files(&path, &relative, policy, files)?;
         } else {
-            files.push((relative, path));
+            files.push(SourceFile { relative, path, metadata });
         }
     }
     Ok(())

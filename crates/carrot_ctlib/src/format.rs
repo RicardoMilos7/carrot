@@ -492,9 +492,8 @@ impl LibraryFile {
     /// The bytes of one section, verified.
     pub fn section(&mut self, tag: [u8; 4]) -> Option<Vec<u8>> {
         let entry = *self.table.find(tag)?;
-        self.file.seek(std::io::SeekFrom::Start(u64::from(entry.offset))).ok()?;
         let mut bytes = vec![0u8; entry.len as usize];
-        self.file.read_exact(&mut bytes).ok()?;
+        read_at(&self.file, &mut bytes, u64::from(entry.offset)).ok()?;
         (hash64(&bytes) == entry.checksum).then_some(bytes)
     }
 
@@ -515,6 +514,41 @@ impl LibraryFile {
     }
 }
 
+/// Fills `bytes` from `offset` of `file`. A checked state is a hundred megabytes and more, and most of the time to read
+/// one goes to the memory it is read into, so several threads read the parts of a large section.
+fn read_at(file: &std::fs::File, bytes: &mut [u8], offset: u64) -> io::Result<()> {
+    const PART: usize = 16 << 20;
+    const MAX_PARTS: usize = 6;
+    fn read_part(file: &std::fs::File, mut bytes: &mut [u8], mut offset: u64) -> io::Result<()> {
+        while !bytes.is_empty() {
+            #[cfg(unix)]
+            let read = std::os::unix::fs::FileExt::read_at(file, bytes, offset);
+            #[cfg(windows)]
+            let read = std::os::windows::fs::FileExt::seek_read(file, bytes, offset);
+            match read {
+                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                Ok(n) => {
+                    bytes = &mut bytes[n..];
+                    offset += n as u64;
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+    let part = PART.max(bytes.len().div_ceil(MAX_PARTS));
+    if bytes.len() <= part {
+        return read_part(file, bytes, offset);
+    }
+    std::thread::scope(|scope| {
+        let parts = bytes.chunks_mut(part).enumerate();
+        let readers: Vec<_> =
+            parts.map(|(i, bytes)| scope.spawn(move || read_part(file, bytes, offset + (i * part) as u64))).collect();
+        readers.into_iter().try_for_each(|reader| reader.join().expect("a reader does not panic"))
+    })
+}
+
 /// An opened [`Library`] that owns its backing [`carrot_diag::SharedBytes`] buffer, avoiding `Box::leak`.
 #[derive(Clone, Debug)]
 pub struct OwnedLibrary {
@@ -524,7 +558,7 @@ pub struct OwnedLibrary {
 impl OwnedLibrary {
     /// Borrows this library as a [`Library`] view.
     pub fn library(&self) -> Library<'_> {
-        Library::open_prefix(self.data.as_slice(), false).expect("OwnedLibrary was verified on open")
+        Library::open_sections(self.data.as_slice(), false).expect("OwnedLibrary was verified on open")
     }
 
     /// Returns the shared backing bytes.
@@ -585,6 +619,13 @@ impl<'a> Library<'a> {
     /// Opens a library from the start of its file. The package's own sections must be there; a section a compiler
     /// added may lie past the end of `bytes`.
     fn open_prefix(bytes: &'a [u8], verify: bool) -> Result<Library<'a>, Error> {
+        let lib = Library::open_sections(bytes, verify)?;
+        lib.validate()?;
+        Ok(lib)
+    }
+
+    /// [`Library::open_prefix`] without the check of every record, whose cost grows with the library.
+    fn open_sections(bytes: &'a [u8], verify: bool) -> Result<Library<'a>, Error> {
         let table = Table::read(bytes, verify)?;
         let get = |tag: [u8; 4]| -> Result<Option<Section<'a>>, Error> {
             let Some(entry) = table.find(tag) else { return Ok(None) };
@@ -615,7 +656,6 @@ impl<'a> Library<'a> {
                 }
             }
         }
-        lib.validate()?;
         Ok(lib)
     }
 

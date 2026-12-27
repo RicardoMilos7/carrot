@@ -1171,3 +1171,38 @@ fn workspace_bin_and_lib_honor_output_flag() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Issue #2138: the members of a workspace are checked at once, and the report does not depend on how many are. A
+/// dependency is resolved for all of them together, with each member's own `[patch]`.
+#[test]
+fn a_workspace_check_says_the_same_with_one_job_and_with_many() {
+    let root = temp_dir("2138");
+    let home = root.join("home");
+    write_file(&root.join("ws/carrot.toml"), "[workspace]\nmembers = [\"m*\"]\n");
+    for i in 0..8 {
+        let deps = if i == 0 { String::new() } else { "\n[dependencies]\nm0 = { path = \"../m0\" }\n".to_string() };
+        write_file(
+            &root.join(format!("ws/m{i}/carrot.toml")),
+            &format!("[package]\nname = \"m{i}\"\nversion = \"0.1.0\"\n{deps}"),
+        );
+        let body = match i {
+            0 => "fn base(): i32 {\n    1\n}\n".to_string(),
+            // Two members have an error of their own, and the rest right.
+            2 | 5 => format!("use m0\n\nfn wrong{i}(): i32 {{\n    m0.base() + missing{i}\n}}\n"),
+            _ => format!("use m0\n\nfn right{i}(): i32 {{\n    m0.base() + {i}\n}}\n"),
+        };
+        write_file(&root.join(format!("ws/m{i}/src/lib.ct")), &body);
+    }
+    let check = |jobs: &str| {
+        let out = carrot(&["check", "ws", "--workspace", "-j", jobs], &root, &home);
+        assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+        stderr(&out)
+    };
+    let one = check("1");
+    assert_eq!(one.matches("error[E0002]").count(), 2, "{one}");
+    assert!(one.find("missing2").unwrap() < one.find("missing5").unwrap(), "{one}");
+    assert!(one.contains("could not check m2, m5 (2 errors)"), "{one}");
+    for _ in 0..3 {
+        assert_eq!(check("8"), one);
+    }
+}

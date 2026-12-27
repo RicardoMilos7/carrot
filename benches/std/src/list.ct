@@ -74,11 +74,11 @@ bench "resize shrink 1M" {
 }
 
 bench "from array 33 u64" {
-    let value: u64 = black_box(21)
+    let value: u64 = black_box(21 as u64)
     black_box(List<u64>.from([value; 33]))
 }
 
 bench "from array 64 u64" {
-    let value: u64 = black_box(21)
+    let value: u64 = black_box(21 as u64)
     black_box(List<u64>.from([value; 64]))
 }

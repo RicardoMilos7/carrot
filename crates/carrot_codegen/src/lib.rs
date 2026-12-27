@@ -414,6 +414,9 @@ fn target_machine(level: OptLevel, cpu: CpuBaseline) -> Result<TargetMachine, St
     cpu.check(carrot_tir::target::current().arch)?;
     let triple = target_triple()?;
     let target = Target::from_triple(&triple).map_err(|e| e.to_string())?;
+    if level.optimized() && carrot_tir::target::current().arch == carrot_tir::target::Arch::X86_64 {
+        align_inner_loops();
+    }
     let level = match level {
         OptLevel::None => OptimizationLevel::None,
         OptLevel::O1 => OptimizationLevel::Less,
@@ -656,7 +659,7 @@ pub(crate) fn prepare_module(
         .made()
         .map(|(_, f)| if f.exported { f.name.clone() } else { format!("carrot.{}", f.name) })
         .collect();
-    legalize::legalize_large_aggregates(&module, &exported, &carrot);
+    legalize::legalize_large_aggregates(&module, &exported, &carrot, !opts.opt_level.optimized());
     if opts.runtime_metrics {
         perf_metrics::instrument(&module, uses_checking_allocator(program))?;
     }
@@ -1019,6 +1022,23 @@ fn set_coverage_options() {
     });
 }
 
+/// Starts the innermost loops of optimized x86-64 code at a multiple of 32 bytes. Processors fetch and cache decoded
+/// instructions in blocks of 32 or 64 bytes, and LLVM aligns loops to 16, so a short loop crossed one more block or
+/// one fewer depending on the size of whatever the linker put before it: the same machine code ran up to 15% slower
+/// after an unrelated edit. With 64 bytes some loops always get their slower place. Code optimized for size keeps no
+/// padding. The option is process-wide, so it is set once, before the first optimized target machine exists.
+fn align_inner_loops() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        // The value is a power of two: 2^5.
+        let argv = [c"carrot".as_ptr(), c"-x86-experimental-pref-innermost-loop-alignment=5".as_ptr()];
+        // SAFETY: `argv` holds NUL-terminated strings that outlive the call, and the overview is a null pointer.
+        unsafe {
+            inkwell::llvm_sys::support::LLVMParseCommandLineOptions(argv.len() as i32, argv.as_ptr(), std::ptr::null())
+        };
+    });
+}
+
 /// Selects the x86 assembly dialect through LLVM's own command-line option, which the x86 assembly printer reads
 /// when the target machine is created. The option is process-wide, so it is set once, before the machine exists.
 fn set_asm_syntax(syntax: AsmSyntax) -> Result<(), String> {
@@ -1085,6 +1105,64 @@ mod archive_policy_tests {
                         | carrot_tir::target::Os::IosSimulator
                 );
             assert_eq!(archive_policy(target, linux, false, None), portable);
+        }
+    }
+}
+
+#[cfg(test)]
+mod loop_alignment_tests {
+    use super::{OptLevel, add_codegen_attributes, target_machine};
+    use carrot_tir::target::{Arch, current};
+    use inkwell::context::Context;
+    use inkwell::memory_buffer::MemoryBuffer;
+    use inkwell::targets::{FileType, InitializationConfig, Target};
+
+    const LOOP: &str = "define i64 @sum(ptr %p, i64 %n) {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %next, %loop ]
+  %total = phi i64 [ 0, %entry ], [ %sum, %loop ]
+  %at = getelementptr i64, ptr %p, i64 %i
+  %x = load volatile i64, ptr %at
+  %sum = add i64 %total, %x
+  %next = add i64 %i, 1
+  %done = icmp eq i64 %next, %n
+  br i1 %done, label %exit, label %loop
+exit:
+  ret i64 %sum
+}
+";
+
+    /// The bytes to a multiple of which the assembly of [`LOOP`] at `level` aligns the loop.
+    fn alignment(level: OptLevel) -> u32 {
+        let context = Context::create();
+        let text = format!("{LOOP}\0");
+        let buffer = MemoryBuffer::create_from_memory_range_copy(&text.as_bytes()[..LOOP.len()], "loop");
+        let module = context.create_module_from_ir(buffer).unwrap();
+        let cpu = Default::default();
+        add_codegen_attributes(&module, level, cpu);
+        let machine = target_machine(level, cpu).unwrap();
+        let assembly = machine.write_to_memory_buffer(&module, FileType::Assembly).unwrap();
+        let assembly = String::from_utf8_lossy(assembly.as_slice()).into_owned();
+        let body = assembly.split_once("sum:").expect("the function").1;
+        let power = body.lines().filter_map(|line| line.trim().strip_prefix(".p2align")).map(|rest| {
+            rest.trim().split(',').next().and_then(|power| power.trim().parse::<u32>().ok()).expect("a power of two")
+        });
+        1 << power.max().unwrap_or(0)
+    }
+
+    #[test]
+    fn an_inner_loop_starts_a_block_unless_the_code_is_for_size() {
+        if current().arch != Arch::X86_64 {
+            return;
+        }
+        Target::initialize_all(&InitializationConfig::default());
+        for level in [OptLevel::O1, OptLevel::O2, OptLevel::O3] {
+            assert_eq!(alignment(level), 32, "{level:?}");
+        }
+        for level in [OptLevel::None, OptLevel::Os, OptLevel::Oz] {
+            assert!(alignment(level) < 32, "{level:?}");
         }
     }
 }

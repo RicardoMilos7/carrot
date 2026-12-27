@@ -189,6 +189,7 @@ bench binaries and nothing else.
 | A new allocation fails a counter baseline even within timing noise; ordinary IR contains no counting hooks | `carrot_test_driver check_bench`, `bench_runner` unit tests |
 | Baselines: save, compare, regression, missing, versions | `carrot_test_driver check_bench`, unit tests in `bench_runner.rs` |
 | `--profile-time` | `carrot_test_driver check_bench` |
+| The standard library's benches (`benches/std`) build and run on every platform | `carrot_test_driver check_bench` |
 | `carrot fmt` lays out bench items | `tests/fmt/exprs` (golden), `carrot_test_driver check_fmt` |
 
 ### Separate, one-iteration operation probe (#2036)

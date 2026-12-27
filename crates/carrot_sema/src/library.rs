@@ -10,7 +10,7 @@ use carrot_ctlib::codec::{Decoder, Encoder};
 use carrot_ctlib::{LibraryData, LibraryFile, format};
 use carrot_diag::{FileId, SourceMap};
 use carrot_sha256::Sha256;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, SystemTime};
@@ -265,23 +265,57 @@ pub fn open_package(package: &str, key: &str) -> Option<carrot_ctlib::OwnedLibra
     if let Some(library) = packages().read().unwrap_or_else(|e| e.into_inner()).get(&stem).cloned() {
         return Some(library);
     }
-    let mut cache = packages().write().unwrap_or_else(|e| e.into_inner());
-    if let Some(library) = cache.get(&stem).cloned() {
+    // One thread reads a file, and the others wait for that one alone.
+    let reading = lock_key(&format!("package {stem}"));
+    let _reading = reading.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(library) = packages().read().unwrap_or_else(|e| e.into_inner()).get(&stem).cloned() {
         return Some(library);
     }
     let library = open(package, key)?.package()?;
-    cache.insert(stem, library.clone());
+    packages().write().unwrap_or_else(|e| e.into_inner()).insert(stem, library.clone());
     Some(library)
 }
 
-type MemoMap = HashMap<String, (carrot_diag::SharedBytes, Inputs)>;
+/// The checked states read or written in this process.
+#[derive(Default)]
+struct Memo {
+    states: HashMap<String, (carrot_diag::SharedBytes, Inputs)>,
+    /// The states whose file holds them too, oldest first: the ones that may be dropped and read again.
+    stored: VecDeque<String>,
+}
 
-/// The checked states read or written in this process, shared across threads so parallel compilations (such as doc
-/// tests) load and retain each library's `CHCK` section once instead of once per worker thread (issue #2009). A state
-/// that stands for "not a library" is empty.
-fn memo() -> &'static RwLock<MemoMap> {
-    static MEMO: OnceLock<RwLock<MemoMap>> = OnceLock::new();
-    MEMO.get_or_init(|| RwLock::new(HashMap::new()))
+/// How many bytes of stored states a process keeps. The state after a library holds everything before it in the chain,
+/// 150 MB on top of the official packages, and each member of a workspace has a chain of its own (issue #2138).
+const KEPT_STATES: usize = 1 << 30;
+
+impl Memo {
+    fn get(&self, key: &str) -> Option<&(carrot_diag::SharedBytes, Inputs)> {
+        self.states.get(key)
+    }
+
+    /// Keeps `state`, which the file under `key` holds too when `stored`, and drops the oldest stored states while
+    /// there are more than `limit` bytes of them. Whoever still uses a dropped one keeps it alive.
+    fn insert(&mut self, key: &str, state: carrot_diag::SharedBytes, inputs: Inputs, stored: bool, limit: usize) {
+        self.states.insert(key.to_string(), (state, inputs));
+        self.stored.retain(|k| k != key);
+        if !stored {
+            return;
+        }
+        self.stored.push_back(key.to_string());
+        let mut bytes: usize = self.stored.iter().map(|k| self.states[k].0.len()).sum();
+        while bytes > limit && self.stored.len() > 1 {
+            let oldest = self.stored.pop_front().expect("more than one state is stored");
+            bytes -= self.states.remove(&oldest).map_or(0, |(state, _)| state.len());
+        }
+    }
+}
+
+/// The process's [`Memo`], shared across threads so parallel compilations (such as doc tests) load and retain each
+/// library's `CHCK` section once instead of once per worker thread (issue #2009). A state that stands for "not a
+/// library" is empty.
+fn memo() -> &'static RwLock<Memo> {
+    static MEMO: OnceLock<RwLock<Memo>> = OnceLock::new();
+    MEMO.get_or_init(|| RwLock::new(Memo::default()))
 }
 
 /// Whether the library `package` stored under `key` is known not to check as a library: its file holds an empty
@@ -307,20 +341,23 @@ pub(crate) fn load_state(package: &str, key: &str) -> Option<carrot_diag::Shared
     if let Some((state, inputs)) = memo().read().unwrap_or_else(|e| e.into_inner()).get(key) {
         return inputs.current().then(|| state.clone());
     }
-    let mut cache = memo().write().unwrap_or_else(|e| e.into_inner());
-    if let Some((state, inputs)) = cache.get(key) {
+    // One thread reads a state, and the others wait for that one alone.
+    let reading = lock_key(&format!("state {key}"));
+    let _reading = reading.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((state, inputs)) = memo().read().unwrap_or_else(|e| e.into_inner()).get(key) {
         return inputs.current().then(|| state.clone());
     }
     let mut file = open(package, key)?;
     let inputs = Inputs::decode(&file.section(format::INPUTS)?)?;
     let state = carrot_diag::SharedBytes::from_vec(file.section(format::CHECKED)?);
-    cache.insert(key.to_string(), (state, inputs));
-    cache.get(key).filter(|(_, inputs)| inputs.current()).map(|(state, _)| state.clone())
+    let current = inputs.current().then(|| state.clone());
+    memo().write().unwrap_or_else(|e| e.into_inner()).insert(key, state, inputs, true, KEPT_STATES);
+    current
 }
 
 /// Whether this run holds the checked state stored under `key`: it checked the library, or read its state.
 pub(crate) fn in_memory(key: &str) -> bool {
-    memo().read().unwrap_or_else(|e| e.into_inner()).contains_key(key)
+    memo().read().unwrap_or_else(|e| e.into_inner()).get(key).is_some()
 }
 
 /// Whether a run can read the checked state of the library `package` stored under `key` without checking anything:
@@ -330,7 +367,7 @@ pub fn has_state(package: &str, key: &str) -> bool {
     if std_cache::is_disabled() {
         return false;
     }
-    memo().read().unwrap_or_else(|e| e.into_inner()).contains_key(key)
+    memo().read().unwrap_or_else(|e| e.into_inner()).get(key).is_some()
         || open(package, key).is_some_and(|file| file.section_len(format::CHECKED).is_some_and(|len| len > 0))
 }
 
@@ -364,10 +401,10 @@ pub(crate) fn save(
         return state;
     };
     let (data, inputs) = library_data(package, key, content, sources, embedded);
-    memo().write().unwrap_or_else(|e| e.into_inner()).insert(key.to_string(), (state.clone(), inputs));
     let checked = [(format::CHECKED, state.as_slice())];
     let sections = if keep_state { checked.as_slice() } else { &[] };
-    let _ = store(&path, |staged| write_library(&data, sections, staged));
+    let stored = store(&path, |staged| write_library(&data, sections, staged)).is_ok() && keep_state;
+    memo().write().unwrap_or_else(|e| e.into_inner()).insert(key, state.clone(), inputs, stored, KEPT_STATES);
     state
 }
 
@@ -611,6 +648,21 @@ mod tests {
     }
 
     #[test]
+    fn the_memo_drops_the_oldest_stored_states_and_keeps_the_ones_no_file_has() {
+        let mut memo = Memo::default();
+        let state = |byte: u8| carrot_diag::SharedBytes::from_vec(vec![byte; 10]);
+        memo.insert("only here", state(0), Inputs::default(), false, 25);
+        for (i, key) in ["a", "b", "c"].into_iter().enumerate() {
+            memo.insert(key, state(i as u8), Inputs::default(), true, 25);
+        }
+        let held = |memo: &Memo| ["only here", "a", "b", "c"].map(|key| memo.get(key).is_some());
+        assert_eq!(held(&memo), [true, false, true, true]);
+        // One larger than the limit is still kept until the next one comes.
+        memo.insert("a", carrot_diag::SharedBytes::from_vec(vec![1; 99]), Inputs::default(), true, 25);
+        assert_eq!(held(&memo), [true, true, false, false]);
+    }
+
+    #[test]
     fn memo_and_open_package_caches_are_shared_across_threads() {
         let key = format!("issue-2009-memo-{}", std::process::id());
         let bytes = carrot_diag::SharedBytes::from_static(b"shared-state");
@@ -620,7 +672,7 @@ mod tests {
             embedded: Vec::new(),
             link_libs: Vec::new(),
         };
-        memo().write().unwrap_or_else(|e| e.into_inner()).insert(key.clone(), (bytes.clone(), inputs));
+        memo().write().unwrap_or_else(|e| e.into_inner()).insert(&key, bytes.clone(), inputs, false, KEPT_STATES);
         let ptr_from_other = std::thread::spawn({
             let key = key.clone();
             move || {
@@ -630,7 +682,7 @@ mod tests {
         .join()
         .unwrap();
         assert_eq!(ptr_from_other, Some(bytes.as_slice().as_ptr() as usize));
-        memo().write().unwrap_or_else(|e| e.into_inner()).remove(&key);
+        memo().write().unwrap_or_else(|e| e.into_inner()).states.remove(&key);
 
         let lock_a = lock_key(&key);
         let lock_b = std::thread::spawn({
