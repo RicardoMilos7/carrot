@@ -779,7 +779,7 @@ Tree<M> {
     /// let id = tree.nodes[tree.find_key("copy").unwrap()].id
     /// let _ = tree.focus(id)
     /// let action = tree.resolve_action(|node| {
-    ///     if node == id { ScopedAction.Enabled("copy") } else { ScopedAction.Bubble }
+    ///     if node == id { ScopedAction.Enabled(1) } else { ScopedAction.Bubble }
     /// })
     /// assert(action.is_enabled())
     /// ```

@@ -35,7 +35,7 @@ enum FontApply : Clone, Eq, Debug {
 ///
 /// ```
 /// # use radish.{FontApply, FontChoice, FontPicker}
-/// let catalog = [FontChoice.new("sans-400", "Inter", 400), FontChoice.new("mono-500", "JetBrains Mono", 500)]
+/// let catalog = [FontChoice.new("sans-400", "Inter", 400), FontChoice.new("mono-500", "JetBrains Mono", 500)].to_list()
 /// let mut picker = FontPicker.new(Option.Some(catalog[0].clone()))
 /// picker.open()
 /// assert(picker.pick(catalog[1].clone()))
