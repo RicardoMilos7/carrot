@@ -155,6 +155,23 @@ fn exported_functions(program: &carrot_tir::Program, names: &[String]) -> Vec<St
         .collect()
 }
 
+/// CPU instructions are part of both code-cache representations. Using a tuned
+/// member when rebuilding a portable archive is as unsafe as reusing that archive.
+fn archive_code_key(compiler: &str, flags: &str, layer: &Layer, before: &[Layer], cpu: &str, direct: bool) -> String {
+    hash_parts(
+        [compiler, flags, &layer.package, &layer.content]
+            .into_iter()
+            .chain(before.iter().flat_map(|l| [l.package.as_str(), &l.interface]))
+            // Preserve the key for an unmodified generic profile.
+            .chain((cpu != "generic").then_some(cpu))
+            .chain(direct.then_some("direct-archive-v2")),
+    )
+}
+
+fn archive_member_key(compiler: &str, flags: &str, cpu: &str, triple: &str) -> String {
+    hash_parts(["archive-member-v1", compiler, flags, cpu, triple])
+}
+
 /// An archive in the cache.
 struct Stored {
     path: PathBuf,
@@ -361,13 +378,7 @@ impl Libraries<'_> {
         // those leaves this archive as it is (CL16).
         let key_of = |index: usize| {
             let (layer, before) = (&layers[index], &layers[..index]);
-            hash_parts(
-                [fingerprint.as_str(), &flags, &layer.package, &layer.content]
-                    .into_iter()
-                    .chain(before.iter().flat_map(|l| [l.package.as_str(), &l.interface]))
-                    .chain((opts.target_cpu != carrot_codegen::CpuBaseline::GENERIC).then_some(cpu.as_str()))
-                    .chain(carrot_codegen::direct_archives_requested().then_some("direct-archive-v2")),
-            )
+            archive_code_key(&fingerprint, &flags, layer, before, &cpu, carrot_codegen::direct_archives_requested())
         };
         // A lookup reads and verifies the whole archive, so they run together. None depends on another.
         let wanted: Vec<usize> = (0..count.min(layers.len())).filter(|&index| !extra(&layers[index])).collect();
@@ -479,13 +490,8 @@ impl Libraries<'_> {
                 .then(|| {
                     let root = cache_destination("archive-members-v1").ok()?;
                     let package_key = carrot_sha256::hex(layer.package.as_bytes());
-                    let identity = hash_parts([
-                        "archive-member-v1",
-                        fingerprint.as_str(),
-                        flags.as_str(),
-                        cpu,
-                        carrot_tir::target::current().triple(),
-                    ]);
+                    let identity =
+                        archive_member_key(&fingerprint, &flags, &cpu, carrot_tir::target::current().triple());
                     Some(carrot_codegen::ObjectCache::archive_members(root.join(&package_key[..16]), identity))
                 })
                 .flatten();
@@ -809,6 +815,27 @@ mod tests {
             deps: Vec::new(),
             extra: false,
         }
+    }
+
+    #[test]
+    fn cpu_features_invalidate_both_the_archive_and_its_reusable_object_members() {
+        let lib = layer("codec", "same-source");
+        let generic = carrot_codegen::CpuBaseline::GENERIC;
+        let old_archive_key = hash_parts(["cc", "flags", "codec", "same-source", "direct-archive-v2"]);
+        let keys = |cpu: carrot_codegen::CpuBaseline| {
+            let contract = cpu.cache_key();
+            (
+                archive_code_key("cc", "flags", &lib, &[], &contract, true),
+                archive_member_key("cc", "flags", &contract, "x86_64-unknown-linux-gnu"),
+            )
+        };
+        let portable = keys(generic);
+        assert_eq!(portable.0, old_archive_key);
+        let fleet = keys(generic.with_features("+sha,+sse4.1").unwrap());
+        assert_ne!(portable.0, fleet.0, "archive lookup reused a tuned binary");
+        assert_ne!(portable.1, fleet.1, "archive member lookup reused a tuned object");
+        assert_eq!(fleet, keys(generic.with_features("+sse4.1,+sha").unwrap()));
+        assert_ne!(fleet, keys(generic.with_features("+sse4.1").unwrap()));
     }
 
     #[test]
