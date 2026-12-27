@@ -169,6 +169,7 @@ fn show() -> Outcome {
         println!("toolchain {name} {}: {}", record.version, home.toolchain_dir(&name).display());
     }
     println!("settings: {}", home.settings().display());
+    println!("sources: {}", home.sources().display());
     println!("downloads: {}", home.downloads().display());
     println!("receipt: {}", home.receipt().display());
     let receipt = read_receipt(home)?;
@@ -277,6 +278,7 @@ fn uninstall(yes: bool) -> Outcome {
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
         let ours_dir = path.is_dir()
             && (name == "downloads"
+                || name == "sources"
                 || name.starts_with(".staging-")
                 || name.starts_with(".old-")
                 || path.join(RECORD_FILE).is_file());

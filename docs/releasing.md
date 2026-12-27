@@ -101,6 +101,16 @@ Each job runs `target/carrot_test_driver build_release --target <triple> --out d
    with `CARROT_MAKE_BUNDLE=1`, which takes a few minutes and about 4 GB of memory;
 5. writes `carrot-<version>-<target>.tar.gz`, one archive per optional component, and their SHA-256 checksums.
 
+The toolchain manager's `main` channel runs this same build locally from the latest commit of the main branch
+(`carrot toolchain install main`, `spec/toolchain.md` TC16): it checks out that commit, builds the compiler, manager,
+and language server, packages the standard library and official package bundle, components, and checksums, and
+installs the result through the same verified release path as a published release.
+
+The toolchain manager's `main` channel runs this same build locally from the latest commit of the main branch
+(`carrot toolchain install main`, `spec/toolchain.md` TC16): it checks out that commit, builds the compiler, manager,
+and language server, packages the standard library and official package bundle, components, and checksums, and
+installs the result through the same verified release path as a published release.
+
 Bundled archives are read-only and keyed to the exact compiler, target, package and codegen settings. A mismatched
 or unavailable compatible archive is rebuilt in the user cache, not the installed tree (`spec/ctlib.md`, CL17).
 Do not set `CARROT_DIRECT_ARCHIVES` on only one side of the reproducibility comparison: the

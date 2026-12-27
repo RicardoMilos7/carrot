@@ -132,26 +132,34 @@ impl Channel {
     }
 }
 
-/// A toolchain name (TC1): a channel, which follows the channel's latest release, or an exact version, which never
-/// changes. The name is also the toolchain's directory under `<home>/toolchains`.
+/// A toolchain name (TC1): a channel, which follows the channel's latest release, `main`, which is built from the
+/// latest commit of the main branch, or an exact version, which never changes. The name is also the toolchain's
+/// directory under `<home>/toolchains`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ToolchainName {
     Channel(Channel),
+    Main,
     Exact(Version),
 }
 
 impl ToolchainName {
     pub fn parse(text: &str) -> Result<ToolchainName, String> {
         match text {
+            "main" => Ok(ToolchainName::Main),
             "stable" => Ok(ToolchainName::Channel(Channel::Stable)),
             "nightly" => Ok(ToolchainName::Channel(Channel::Nightly)),
             _ => Version::parse(text).map(ToolchainName::Exact).ok_or_else(|| {
                 format!(
-                    "`{text}` is not a toolchain: use `stable`, `nightly`, or an exact version such as `0.4.1` or \
-                     `0.5.0-nightly.20261118`"
+                    "`{text}` is not a toolchain: use `main`, `stable`, `nightly`, or an exact version such as `0.4.1` \
+                     or `0.5.0-nightly.20261118`"
                 )
             }),
         }
+    }
+
+    /// A toolchain `update` can move: a release channel or `main`, not an exact version.
+    pub fn tracks_latest(&self) -> bool {
+        !matches!(self, ToolchainName::Exact(_))
     }
 }
 
@@ -159,6 +167,7 @@ impl fmt::Display for ToolchainName {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ToolchainName::Channel(channel) => f.write_str(channel.name()),
+            ToolchainName::Main => f.write_str("main"),
             ToolchainName::Exact(version) => write!(f, "{version}"),
         }
     }
@@ -224,6 +233,8 @@ mod tests {
 
     #[test]
     fn parses_toolchain_names() {
+        assert_eq!(ToolchainName::parse("main").unwrap(), ToolchainName::Main);
+        assert_eq!(ToolchainName::parse("main").unwrap().to_string(), "main");
         assert_eq!(ToolchainName::parse("stable").unwrap(), ToolchainName::Channel(Channel::Stable));
         assert_eq!(ToolchainName::parse("nightly").unwrap().to_string(), "nightly");
         assert_eq!(ToolchainName::parse("0.4.1").unwrap().to_string(), "0.4.1");

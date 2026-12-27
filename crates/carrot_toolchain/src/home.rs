@@ -77,6 +77,11 @@ impl Home {
         self.toolchains().join("downloads")
     }
 
+    /// The build trees and local release roots of source-built toolchains (`main`).
+    pub fn sources(&self) -> PathBuf {
+        self.toolchains().join("sources")
+    }
+
     /// The default toolchain from the settings, if one is set.
     pub fn default_toolchain(&self) -> Result<Option<ToolchainName>, String> {
         let path = self.settings();
@@ -142,6 +147,8 @@ pub struct Record {
     pub version: Version,
     pub target: String,
     pub components: Vec<String>,
+    /// The main-branch revision a `main` toolchain was built from.
+    pub commit: Option<String>,
 }
 
 impl Record {
@@ -152,27 +159,32 @@ impl Record {
         let mut version = None;
         let mut target = None;
         let mut components = Vec::new();
+        let mut commit = None;
         for entry in entries {
             match (entry.key.as_str(), entry.value) {
                 ("version", Value::Str(text)) => version = Version::parse(&text),
                 ("target", Value::Str(text)) => target = Some(text),
                 ("components", Value::List(list)) => components = list,
+                ("commit", Value::Str(text)) => commit = Some(text),
                 _ => {}
             }
         }
         match (version, target) {
-            (Some(version), Some(target)) => Ok(Record { version, target, components }),
+            (Some(version), Some(target)) => Ok(Record { version, target, components, commit }),
             _ => Err(format!("{}: the record has no version or target", path.display())),
         }
     }
 
     pub fn write(&self, dir: &Path) -> Result<(), String> {
-        let text = format!(
+        let mut text = format!(
             "# Written by `carrot toolchain`: what is installed in this toolchain.\nversion = {}\ntarget = {}\ncomponents = {}\n",
             toml::quote(&self.version.to_string()),
             toml::quote(&self.target),
             toml::quote_list(&self.components)
         );
+        if let Some(commit) = &self.commit {
+            text.push_str(&format!("commit = {}\n", toml::quote(commit)));
+        }
         write_file(&dir.join(RECORD_FILE), &text)
     }
 }
@@ -277,9 +289,18 @@ mod tests {
             version: Version::parse("0.4.1").unwrap(),
             target: "x86_64-unknown-linux-gnu".into(),
             components: vec!["lsp".into()],
+            commit: None,
         };
         record.write(&dir).unwrap();
         assert_eq!(Record::read(&dir).unwrap(), record);
+        let main = Record {
+            version: Version::parse("0.13.1-dev.123456789012").unwrap(),
+            target: "x86_64-unknown-linux-gnu".into(),
+            components: Vec::new(),
+            commit: Some("1234567890123456789012345678901234567890".into()),
+        };
+        main.write(&dir).unwrap();
+        assert_eq!(Record::read(&dir).unwrap(), main);
         fs::remove_dir_all(&dir).unwrap();
     }
 

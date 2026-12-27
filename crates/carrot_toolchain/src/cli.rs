@@ -13,11 +13,12 @@ use crate::{Failure, Outcome, selfcmd};
 pub const USAGE: &str = "\
 Usage: carrot [+<toolchain>] toolchain <command> [arguments]
 
-Manage Carrot toolchains. A toolchain is `stable`, `nightly`, or an exact version such as `0.4.1`.
+Manage Carrot toolchains. A toolchain is `main`, `stable`, `nightly`, or an exact version such as `0.4.1`.
+`main` is built from source at the latest commit of the repository's main branch.
 
 Commands:
   install <toolchain>... [--component <name>]...   install toolchains (the first one becomes the default if none is set)
-  update [<toolchain>...]                          update channel toolchains to their latest release (default: all)
+  update [<toolchain>...]                          update channel toolchains to their latest release or main to the latest commit (default: all)
   list                                             list the installed toolchains
   default [<toolchain>]                            print or set the default toolchain
   remove <toolchain>...                            remove toolchains
@@ -108,13 +109,12 @@ fn install(args: &[String]) -> Outcome {
             Some(record) => {
                 println!("{name} {} is already installed", record.version);
                 for component in components.iter().filter(|c| !record.components.contains(c)) {
-                    ctx.add_component_into(&ctx.home.toolchain_dir(name), &record.version, component)?;
+                    ctx.add_component_for(name, &ctx.home.toolchain_dir(name), &record.version, component)?;
                     println!("installed component {component} in {name}");
                 }
             }
             None => {
-                let version = ctx.resolve(name)?;
-                ctx.install(name, &version, &components)?;
+                let version = ctx.install_named(name, &components)?;
                 println!("installed {name} {version}");
             }
         }
@@ -133,13 +133,8 @@ fn update(args: &[String]) -> Outcome {
     let names = args;
     let ctx = context()?;
     let names: Vec<ToolchainName> = if names.is_empty() {
-        let channels: Vec<ToolchainName> = ctx
-            .home
-            .installed()
-            .into_iter()
-            .map(|(name, _)| name)
-            .filter(|name| matches!(name, ToolchainName::Channel(_)))
-            .collect();
+        let channels: Vec<ToolchainName> =
+            ctx.home.installed().into_iter().map(|(name, _)| name).filter(|name| name.tracks_latest()).collect();
         if channels.is_empty() {
             println!("no channel toolchain is installed; exact versions never change");
             return Ok(0);
@@ -162,6 +157,13 @@ fn update_one(ctx: &Context, name: &ToolchainName) -> Result<(), String> {
     let record = ctx.home.record(name).ok_or_else(|| "not installed".to_string())?;
     if let ToolchainName::Exact(version) = name {
         println!("{name}: {version} is an exact version and never changes");
+        return Ok(());
+    }
+    if matches!(name, ToolchainName::Main) {
+        match crate::sourcebuild::update_main(ctx, &record)? {
+            crate::sourcebuild::MainUpdate::UpToDate(version) => println!("main: {version} is up to date"),
+            crate::sourcebuild::MainUpdate::Updated { from, to } => println!("main: updated {from} -> {to}"),
+        }
         return Ok(());
     }
     let latest = ctx.resolve(name)?;
@@ -202,8 +204,7 @@ fn default(args: &[String]) -> Outcome {
         [name] => {
             let name = ToolchainName::parse(name).map_err(Failure::usage)?;
             if ctx.home.record(&name).is_none() {
-                let version = ctx.resolve(&name)?;
-                ctx.install(&name, &version, &[])?;
+                let version = ctx.install_named(&name, &[])?;
                 println!("installed {name} {version}");
             }
             ctx.home.set_default(Some(&name))?;
@@ -226,6 +227,12 @@ fn remove(args: &[String]) -> Outcome {
         }
         let dir = ctx.home.toolchain_dir(name);
         fs::remove_dir_all(&dir).map_err(|e| io_error("remove", &dir, e))?;
+        if matches!(name, ToolchainName::Main) {
+            let sources = ctx.home.sources();
+            if sources.exists() {
+                fs::remove_dir_all(&sources).map_err(|e| io_error("remove", &sources, e))?;
+            }
+        }
         println!("removed {name}");
         if ctx.home.default_toolchain()?.as_ref() == Some(name) {
             ctx.home.set_default(None)?;
@@ -319,7 +326,7 @@ fn component(toolchain: Option<&str>, args: &[String]) -> Outcome {
                 if record.components.contains(name) {
                     println!("{name} is already installed in {toolchain}");
                 } else {
-                    ctx.add_component_into(&dir, &record.version, name)?;
+                    ctx.add_component_for(&toolchain, &dir, &record.version, name)?;
                     println!("installed {name} in {toolchain}");
                 }
             }
