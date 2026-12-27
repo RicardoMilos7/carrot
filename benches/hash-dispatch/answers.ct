@@ -1,0 +1,16 @@
+// Companion to hash.ct. Compare stdout to answers.csv before interpreting a timing;
+// the checked-in full digests do not share the optimized or portable Carrot code.
+use checksum.{crc32, crc32c}
+use crypto
+
+fn main() {
+    let mut data = List<u8>.new()
+    for i in 0..(1048576 as usize) {
+        data.push((i * 7 + i / 5) as u8)
+    }
+    let sizes: [usize; 11] = [0, 1, 16, 63, 64, 65, 255, 256, 257, 4096, 1048576]
+    for size in sizes {
+        let part = data[0..size]
+        println("{size},{crypto.sha256(part).to_hex()},{crc32(part)},{crc32c(part)}")
+    }
+}

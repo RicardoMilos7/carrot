@@ -8,7 +8,10 @@ instruction is safe on every later host.
 
 `compiled_with` reports SSE2 for x86-64 and NEON for AArch64: target
 baselines, not interchangeable with OS observations. `info().has` queries
-a snapshot without repeating detection. `features()` and `has()` share a
+a snapshot without repeating detection. This public system-information API describes the architecture's portable minimum
+and observations; it is not a query for every optional instruction enabled by a custom profile. In particular, a
+CPU feature observed now is not proof that a cached specialized function is safe after hotplug or migration. The
+standard-library dispatchers below use a stricter, shared execution mask. `features()` and `has()` share a
 process-wide capability mask that is discovered once without probing cache
 topology. `info()` snapshots the current host state independently. Concurrent
 callers cannot see an incomplete mask, and `features()` returns an independent
