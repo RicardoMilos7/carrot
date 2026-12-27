@@ -78,6 +78,8 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
     /// Expose a bounded number of likely comparator bodies to LLVM. An erased FnMut still
     /// carries its environment and a dynamic target: functions supplied by an archive or a
     /// different caller must keep working. Large target sets keep the original indirect call.
+    /// Ignore large bodies: duplicating them into calling units burns compile time and the
+    /// inliner is unlikely to remove those calls.
     pub(super) fn find_comparator_targets(&mut self, reached: &[bool]) {
         if !self.speed_versions
             || self.library
@@ -93,6 +95,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                 || clos.kind == FnKind::FnOnce
                 || !matches!(&*clos.sig.ret, Ty::Enum(ty) if ty.name.as_ref() == "std.cmp.Ordering")
                 || !matches!(clos.sig.params.as_slice(), [a @ Ty::Ref { mutable: false, .. }, b] if a == b)
+                || crate::partition::expressions(&clos.func.body, 64) > 64
             {
                 continue;
             }
