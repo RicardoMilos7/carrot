@@ -33,15 +33,26 @@ pub struct Encoder {
     /// With a table, an `Rc<str>` is its number in it. Then a value refers to nothing written before it, and can be
     /// read on its own ([`Encoder::lazy`]).
     table: Option<StrTable>,
-    /// The context of the parts this encoder may write back as their old bytes: what was seeded from
-    /// [`Encoder::with_table_of`], when later parts can refer to the strings and files it already numbered.
+    /// The context of the parts this encoder may write back as their old bytes ([`Encoder::with_table_of`]): what it
+    /// writes numbers the strings and files as that context does.
     reuse: Option<Context>,
+    /// The entries of the tables, apart from the rest of the value ([`Encoder::table`]).
+    entries: Vec<u8>,
+    /// Entries that did not change are written as a reference to the earlier layer that holds them, and not as their
+    /// bytes ([`Encoder::on_top_of`]).
+    refer: bool,
+    /// How many parts that are read alone are being written: a table is never inside one, so a part that is copied or
+    /// referred to names no layer.
+    depth: u32,
 }
 
 /// The strings of everything written with one table, by number.
 #[derive(Default)]
 struct StrTable {
+    /// How many strings the table it goes on with has: the first numbers are theirs.
+    first: usize,
     numbers: std::collections::HashMap<std::rc::Rc<str>, u32>,
+    /// The strings it adds to those.
     strs: Vec<std::rc::Rc<str>>,
 }
 
@@ -51,11 +62,29 @@ impl StrTable {
         if let Some(&n) = self.numbers.get(text) {
             return n;
         }
-        let n = self.strs.len() as u32;
+        let n = (self.first + self.strs.len()) as u32;
         let text: std::rc::Rc<str> = std::rc::Rc::from(text);
         self.numbers.insert(text.clone(), n);
         self.strs.push(text);
         n
+    }
+}
+
+/// What an encoder with a table wrote.
+pub struct Encoded {
+    /// The entries of the tables: all that a value written on top of this one refers to ([`Encoder::on_top_of`]).
+    pub entries: Vec<u8>,
+    /// The rest: the value, which says where the entries of its tables are.
+    pub head: Vec<u8>,
+}
+
+impl Encoded {
+    /// Both parts in one buffer, which [`Decoder::with_table`] reads.
+    pub fn joined(self) -> Vec<u8> {
+        let mut bytes = (self.entries.len() as u64).to_le_bytes().to_vec();
+        bytes.extend_from_slice(&self.entries);
+        bytes.extend_from_slice(&self.head);
+        bytes
     }
 }
 
@@ -96,6 +125,9 @@ impl Encoder {
             by_content: false,
             table: None,
             reuse: None,
+            entries: Vec::new(),
+            refer: false,
+            depth: 0,
         }
     }
 
@@ -112,13 +144,24 @@ impl Encoder {
         Encoder { table: Some(StrTable::default()), ..Encoder::new(file) }
     }
 
-    /// The table of strings, followed by what was written.
-    pub fn finish_table(mut self) -> Vec<u8> {
+    /// The table of strings and what was written.
+    pub fn finish(mut self) -> Encoded {
         let table = self.table.take().unwrap_or_default();
-        let mut whole = Encoder::new(self.file);
-        whole.list(table.strs.len(), |e, i| e.buf.extend_from_slice(table.strs[i].as_bytes()));
-        whole.buf.extend_from_slice(&self.buf);
-        whole.buf
+        let value = std::mem::take(&mut self.buf);
+        let read = self.reuse.as_ref().map(|context| EncodedParts::new(context.strs(), context.clone()));
+        self.table(
+            table.first + table.strs.len(),
+            read.as_ref(),
+            |i| i >= table.first,
+            |e, i| e.buf.extend_from_slice(table.strs[i - table.first].as_bytes()),
+        );
+        self.buf.extend_from_slice(&value);
+        Encoded { entries: self.entries, head: self.buf }
+    }
+
+    /// [`Encoder::finish`] as one buffer.
+    pub fn finish_table(self) -> Vec<u8> {
+        self.finish().joined()
     }
 
     /// Writes a part that is read without what comes before it: what it shares with other parts is written again.
@@ -128,33 +171,121 @@ impl Encoder {
         self.end_apart(outer)
     }
 
-    /// An encoder that goes on with the table `context` reads, so parts written with that table can be written again
-    /// as the bytes they are.
-    pub fn with_table_of(file: FileId, context: &Context) -> Encoder {
-        let mut table = StrTable::default();
-        if let Some(read) = &context.table {
-            for i in 0..read.strs.len() {
-                // Every string is written, also one that does not decode, so the numbers stay what they were.
-                table.number(&String::from_utf8_lossy(&read.strs.get(i)));
+    /// An encoder that goes on with the table `context` reads and numbers files as `files` does, so parts written with
+    /// that table can be written again as the bytes they are. When a file `context` knows has another number in
+    /// `files`, nothing can be, and it is an encoder with a table of its own.
+    pub fn with_table_of(file: FileId, context: &Context, files: std::collections::HashMap<u32, u32>) -> Encoder {
+        let same = |(i, file): (usize, &FileId)| files.get(&file.0) == Some(&(i as u32));
+        let mut e = Encoder::with_table(file);
+        if let Some(read) = &context.table
+            && context.file == file
+            && context.base == 0
+            && context.files.iter().enumerate().all(same)
+        {
+            // Every string keeps its number, also one that does not decode.
+            let mut table = StrTable { first: read.strs.len(), ..Default::default() };
+            table.numbers.reserve(table.first);
+            for i in 0..table.first {
+                let text = String::from_utf8_lossy(read.strs.bytes(i));
+                table.numbers.entry(std::rc::Rc::from(&*text)).or_insert(i as u32);
             }
+            e.table = Some(table);
+            e.reuse = Some(context.clone());
         }
-        let reuse = context.table.as_ref().map(|_| context.clone());
-        Encoder { table: Some(table), reuse, ..Encoder::new(file) }
+        e.files = Some(files);
+        e
     }
 
-    /// Whether a part written with `source` can be copied into this encoder as it is: its strings keep their numbers
-    /// in this encoder's table, its spans keep their file and base, and every file it names keeps its index.
+    /// [`Encoder::with_table_of`] for a value stored as a layer on top of the ones `context` reads: an entry of a table
+    /// that did not change is written as a reference to the layer that holds it. `None` when nothing can be referred to.
+    pub fn on_top_of(file: FileId, context: &Context, files: std::collections::HashMap<u32, u32>) -> Option<Encoder> {
+        let e = Encoder::with_table_of(file, context, files);
+        e.reuse.is_some().then_some(Encoder { refer: true, ..e })
+    }
+
+    /// Whether a part written with `source` can be written by this encoder as the bytes it is: its strings and files
+    /// have the same numbers here ([`Encoder::with_table_of`]), and its spans the same file and base.
     pub fn can_copy(&self, source: &Context) -> bool {
-        let Some(seed) = &self.reuse else { return false };
-        let (Some(a), Some(b)) = (&seed.table, &source.table) else { return false };
-        if !std::rc::Rc::ptr_eq(a, b) || self.file != source.file || self.base != source.base {
-            return false;
+        let table = |context: &Context| context.table.clone();
+        match (self.reuse.as_ref().and_then(table), table(source)) {
+            (Some(a), Some(b)) => std::rc::Rc::ptr_eq(&a, &b) && self.file == source.file && self.base == source.base,
+            _ => false,
         }
-        match &self.files {
-            Some(files) => {
-                source.files.iter().enumerate().all(|(i, file)| files.get(&file.0).copied() == Some(i as u32))
+    }
+
+    /// Writes the `len` entries of a table that is read entry by entry. `write` writes entry `i`; `source` is the table
+    /// it was read from, whose entry `i` it still is unless `made(i)`. An entry nobody made is not written again: its
+    /// bytes are taken from `source`, and so are those of an entry that was made and is the same.
+    ///
+    /// The entries that are new here go to [`Encoded::entries`]: where each one ends, and then their bytes. The value
+    /// has how many they are, where both are, and the runs that make up the table: how many entries each has, and
+    /// either zero, for the next ones of those, or the number of an earlier layer (counted from one), where the ends
+    /// and the bytes are in its entries, and the number of the run's first entry there.
+    pub fn table(
+        &mut self,
+        len: usize,
+        source: Option<&EncodedParts>,
+        made: impl Fn(usize) -> bool,
+        mut write: impl FnMut(&mut Encoder, usize),
+    ) {
+        assert!(self.depth == 0, "a table is not part of an entry of another");
+        let source = source.filter(|source| self.can_copy(&source.context)).map(|source| &source.parts);
+        let mut ends: Vec<u8> = Vec::new();
+        let mut bytes: Vec<u8> = Vec::new();
+        let mut runs: Vec<(usize, Option<Run>)> = Vec::new();
+        let mut from = 0;
+        for i in 0..len {
+            let old = source.filter(|parts| i < parts.len()).map(|parts| {
+                while parts.runs[from].end <= i {
+                    from += 1;
+                }
+                (parts, &parts.runs[from])
+            });
+            let part = match old {
+                Some(_) if !made(i) => None,
+                _ => {
+                    let outer = self.begin_apart();
+                    write(self, i);
+                    Some(self.end_apart(outer))
+                }
+            };
+            if let Some((parts, run)) = old
+                && part.as_ref().is_none_or(|part| part.as_slice() == parts.in_run(run, i))
+            {
+                if self.refer {
+                    let place = Run { first: run.first + (i - run.start), ..*run };
+                    match runs.last_mut() {
+                        Some((count, Some(last))) if last.goes_on(*count, &place) => *count += 1,
+                        _ => runs.push((1, Some(place))),
+                    }
+                    continue;
+                }
+                bytes.extend_from_slice(parts.in_run(run, i));
+            } else {
+                bytes.extend_from_slice(part.as_deref().unwrap_or_default());
             }
-            None => source.files.is_empty(),
+            ends.extend_from_slice(&u32::try_from(bytes.len()).expect("a table is under 4 GiB").to_le_bytes());
+            match runs.last_mut() {
+                Some((count, None)) => *count += 1,
+                _ => runs.push((1, None)),
+            }
+        }
+        let ends_at = self.entries.len();
+        for number in [ends.len() / 4, ends_at, ends_at + ends.len(), runs.len()] {
+            self.uint(number as u128);
+        }
+        self.entries.extend_from_slice(&ends);
+        self.entries.extend_from_slice(&bytes);
+        for (count, run) in runs {
+            self.uint(count as u128);
+            match run {
+                None => self.uint(0),
+                Some(run) => {
+                    for number in [run.layer + 1, run.ends_at, run.bytes_at, run.first] {
+                        self.uint(number as u128);
+                    }
+                }
+            }
         }
     }
 
@@ -172,6 +303,7 @@ impl Encoder {
 
     /// Starts a part, as [`Encoder::apart`] does; [`Encoder::end_apart`] takes what this gives.
     pub fn begin_apart(&mut self) -> Outer {
+        self.depth += 1;
         Outer {
             buf: std::mem::take(&mut self.buf),
             shared: std::mem::take(&mut self.shared),
@@ -181,6 +313,7 @@ impl Encoder {
 
     /// Finishes the part [`Encoder::begin_apart`] started, and gives its bytes.
     pub fn end_apart(&mut self, outer: Outer) -> Vec<u8> {
+        self.depth -= 1;
         self.shared = outer.shared;
         self.shared_strs = outer.shared_strs;
         std::mem::replace(&mut self.buf, outer.buf)
@@ -265,6 +398,8 @@ pub struct Decoder<'a> {
 
 /// What every part of a value read with a table shares.
 struct Table {
+    /// The entries of the tables: those of the layers before it, which its tables refer to, and its own last.
+    layers: std::rc::Rc<[SharedBytes]>,
     strs: Parts,
     made: std::cell::RefCell<Vec<Option<std::rc::Rc<str>>>>,
     made_arc: std::cell::RefCell<Vec<Option<std::sync::Arc<str>>>>,
@@ -277,31 +412,98 @@ struct Table {
 pub type Leaked =
     std::sync::Arc<std::sync::Mutex<std::collections::HashMap<usize, std::sync::Arc<dyn std::any::Any + Send + Sync>>>>;
 
-/// A list written by [`Encoder::list`]: each part is found by its index.
+/// The parts of a list written by [`Encoder::list`] or of a table written by [`Encoder::table`], each found by its
+/// index.
 #[derive(Clone)]
 pub struct Parts {
-    ends: SharedBytes,
-    bytes: SharedBytes,
+    layers: std::rc::Rc<[SharedBytes]>,
+    runs: std::rc::Rc<[Run]>,
+}
+
+/// Parts that follow each other in one list of one layer.
+#[derive(Clone, Copy, Debug)]
+struct Run {
+    /// The parts it is: `start..end`.
+    start: usize,
+    end: usize,
+    layer: usize,
+    /// Where the ends of the list's parts are in the layer, and where the parts themselves start.
+    ends_at: usize,
+    bytes_at: usize,
+    /// The number of its first part in that list.
+    first: usize,
+}
+
+impl Run {
+    /// Whether `next` is the part after the `count` parts from this one on.
+    fn goes_on(&self, count: usize, next: &Run) -> bool {
+        (self.layer, self.ends_at, self.bytes_at, self.first + count)
+            == (next.layer, next.ends_at, next.bytes_at, next.first)
+    }
 }
 
 impl Parts {
     pub fn len(&self) -> usize {
-        self.ends.len() / 4
+        self.runs.last().map_or(0, |run| run.end)
     }
 
     pub fn is_empty(&self) -> bool {
-        self.ends.is_empty()
+        self.runs.is_empty()
     }
 
-    fn end(&self, index: usize) -> usize {
-        let at = 4 * index;
-        u32::from_le_bytes(self.ends[at..at + 4].try_into().expect("four bytes")) as usize
+    /// Where part `index` of `run` is in the run's layer.
+    fn range(&self, run: &Run, index: usize) -> std::ops::Range<usize> {
+        let ends = &self.layers[run.layer][run.ends_at..];
+        let end = |at: usize| u32::from_le_bytes(ends[4 * at..4 * at + 4].try_into().expect("four bytes")) as usize;
+        let at = run.first + index - run.start;
+        let start = if at == 0 { 0 } else { end(at - 1) };
+        run.bytes_at + start..run.bytes_at + end(at)
+    }
+
+    fn in_run(&self, run: &Run, index: usize) -> &[u8] {
+        &self.layers[run.layer][self.range(run, index)]
+    }
+
+    fn run_of(&self, index: usize) -> &Run {
+        &self.runs[self.runs.partition_point(|run| run.end <= index)]
+    }
+
+    /// The bytes of part `index`, borrowed.
+    pub fn bytes(&self, index: usize) -> &[u8] {
+        self.in_run(self.run_of(index), index)
     }
 
     /// The bytes of part `index`.
     pub fn get(&self, index: usize) -> SharedBytes {
-        let start = if index == 0 { 0 } else { self.end(index - 1) };
-        self.bytes.slice(start..self.end(index))
+        let run = self.run_of(index);
+        self.layers[run.layer].slice(self.range(run, index))
+    }
+
+    /// The bytes of every part, in order.
+    fn iter(&self) -> impl Iterator<Item = &[u8]> {
+        self.runs.iter().flat_map(|run| (run.start..run.end).map(|i| self.in_run(run, i)))
+    }
+
+    /// Checks that every part is inside its layer, so reading one cannot fail.
+    fn checked(self) -> DResult<Parts> {
+        for run in self.runs.iter() {
+            let layer = self.layers.get(run.layer).ok_or(Error::Malformed("a table refers to a layer it has not"))?;
+            let ends = (run.first.checked_add(run.end - run.start))
+                .and_then(|count| count.checked_mul(4)?.checked_add(run.ends_at));
+            if ends.is_none_or(|end| end > layer.len()) || run.bytes_at > layer.len() {
+                return Err(Error::Malformed("a list ends early"));
+            }
+            let room = layer.len() - run.bytes_at;
+            let mut last = 0;
+            for i in run.start..run.end {
+                let part = self.range(run, i);
+                if part.start > part.end || part.start - run.bytes_at < last || part.end - run.bytes_at > room {
+                    return Err(Error::Malformed("the parts of a list are out of order"));
+                }
+                last = part.end - run.bytes_at;
+            }
+        }
+        Ok(self)
     }
 }
 
@@ -320,27 +522,18 @@ pub struct Context {
 pub struct EncodedParts {
     parts: Parts,
     context: Context,
+    /// For the entries of a [`carrot_tir::LazyMap`], the table of the numbers they are found by.
+    hashes: Option<Parts>,
 }
 
 impl EncodedParts {
     pub fn new(parts: Parts, context: Context) -> Self {
-        EncodedParts { parts, context }
+        EncodedParts { parts, context, hashes: None }
     }
 
-    pub fn len(&self) -> usize {
-        self.parts.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.parts.is_empty()
-    }
-
-    pub fn get(&self, index: usize) -> Option<SharedBytes> {
-        (index < self.parts.len()).then(|| self.parts.get(index))
-    }
-
-    pub fn context(&self) -> &Context {
-        &self.context
+    /// The encoded entries `origin` holds, when it is what a table was read from.
+    pub fn of(origin: Option<&std::rc::Rc<dyn std::any::Any>>) -> Option<&EncodedParts> {
+        origin.and_then(|origin| origin.downcast_ref())
     }
 }
 
@@ -366,6 +559,11 @@ impl EncodedValue {
 }
 
 impl Context {
+    /// The strings of the table, when there is one.
+    fn strs(&self) -> Parts {
+        self.table.as_ref().expect("a context an encoder goes on with has a table").strs.clone()
+    }
+
     /// The context of a part written by [`Encoder::anchored`], whose anchor is now at `lo` in `file`.
     pub fn anchored(&self, file: FileId, lo: u32) -> Context {
         Context { file, base: lo, ..self.clone() }
@@ -449,20 +647,48 @@ impl<'a> Decoder<'a> {
         }
     }
 
-    /// A decoder of what [`Encoder::finish_table`] gave. `leaked` is the same for every read of the same bytes with
-    /// the same `files`.
+    /// A decoder of what [`Encoder::finish_table`] gave.
     pub fn with_table(
         data: &'a SharedBytes,
         file: FileId,
         files: std::rc::Rc<[FileId]>,
         leaked: Leaked,
     ) -> DResult<Decoder<'a>> {
-        let mut d = Decoder::new_lazy(data.as_slice(), data.clone(), file);
+        let (len, rest) = data.as_slice().split_first_chunk::<8>().ok_or(Error::Truncated)?;
+        let len = usize::try_from(u64::from_le_bytes(*len)).ok().filter(|&len| len <= rest.len());
+        let head = 8 + len.ok_or(Error::Truncated)?;
+        let lazy = data.slice(head..data.len());
+        Decoder::of_layers(&[data.slice(8..head)], &data.as_slice()[head..], lazy, file, files, leaked)
+    }
+
+    /// A decoder of the value [`Encoder::finish`] gave as `head`. `layers` are the entries it gave with that, and
+    /// before them those of the values the encoder wrote it on top of ([`Encoder::on_top_of`]). `leaked` is the same for
+    /// every read of the same bytes with the same `files`.
+    pub fn with_layers(
+        layers: &[SharedBytes],
+        head: &'a SharedBytes,
+        file: FileId,
+        files: std::rc::Rc<[FileId]>,
+        leaked: Leaked,
+    ) -> DResult<Decoder<'a>> {
+        Decoder::of_layers(layers, head.as_slice(), head.clone(), file, files, leaked)
+    }
+
+    fn of_layers(
+        layers: &[SharedBytes],
+        data: &'a [u8],
+        lazy: SharedBytes,
+        file: FileId,
+        files: std::rc::Rc<[FileId]>,
+        leaked: Leaked,
+    ) -> DResult<Decoder<'a>> {
+        let mut d = Decoder::new_lazy(data, lazy, file);
         d.files = files;
-        let strs = d.parts()?;
+        let layers: std::rc::Rc<[SharedBytes]> = layers.into();
+        let strs = d.table_in(&layers)?;
         let made = std::cell::RefCell::new(vec![None; strs.len()]);
         let made_arc = std::cell::RefCell::new(vec![None; strs.len()]);
-        d.table = Some(std::rc::Rc::new(Table { strs, made, made_arc, leaked }));
+        d.table = Some(std::rc::Rc::new(Table { layers, strs, made, made_arc, leaked }));
         Ok(d)
     }
 
@@ -471,25 +697,66 @@ impl<'a> Decoder<'a> {
         Context { file: self.file, base: self.base, files: self.files.clone(), table: self.table.clone() }
     }
 
-    /// A list written by [`Encoder::list`], with its parts left encoded. Only a lazy decoder reads one.
-    pub fn parts(&mut self) -> DResult<Parts> {
+    /// Steps over a list written by [`Encoder::list`]: how many parts it has, and where their ends and the parts are.
+    fn list(&mut self) -> DResult<(usize, usize, usize)> {
         let len = self.count()?;
         let size = len.checked_mul(4).filter(|&size| size <= self.data.len() - self.pos);
-        let size = size.ok_or(Error::Malformed("a list ends early"))?;
-        let ends = &self.data[self.pos..self.pos + size];
-        self.pos += size;
+        let ends_at = self.pos;
+        self.pos += size.ok_or(Error::Malformed("a list ends early"))?;
         let bytes = self.bytes()?;
-        let lazy = |bytes: &[u8]| self.lazy_slice(bytes).ok_or(Error::Malformed("a list needs bytes that stay"));
-        let parts = Parts { ends: lazy(ends)?, bytes: lazy(bytes)? };
-        let mut last = 0;
-        for i in 0..parts.len() {
-            let end = parts.end(i);
-            if end < last || end > parts.bytes.len() {
-                return Err(Error::Malformed("the parts of a list are out of order"));
-            }
-            last = end;
+        Ok((len, ends_at, self.pos - bytes.len()))
+    }
+
+    /// A list written by [`Encoder::list`], with its parts left encoded. Only a lazy decoder reads one.
+    pub fn parts(&mut self) -> DResult<Parts> {
+        let (end, ends_at, bytes_at) = self.list()?;
+        let bytes = self.lazy_slice(self.data).ok_or(Error::Malformed("a list needs bytes that stay"))?;
+        let run = Run { start: 0, end, layer: 0, ends_at, bytes_at, first: 0 };
+        let parts = Parts { layers: [bytes].into(), runs: (end > 0).then_some(run).into_iter().collect() };
+        let parts = parts.checked()?;
+        if parts.runs.last().is_some_and(|run| parts.range(run, end - 1).end > self.pos) {
+            return Err(Error::Malformed("the parts of a list are out of order"));
         }
         Ok(parts)
+    }
+
+    /// A table written by [`Encoder::table`], with its entries left encoded.
+    pub fn table(&mut self) -> DResult<Parts> {
+        let table = self.table.clone().ok_or(Error::Malformed("a table is not part of a state"))?;
+        self.table_in(&table.layers)
+    }
+
+    /// [`Decoder::table`], of a value whose own entries are the last of `layers`.
+    fn table_in(&mut self, layers: &std::rc::Rc<[SharedBytes]>) -> DResult<Parts> {
+        let own = layers.len().checked_sub(1).ok_or(Error::Truncated)?;
+        let (own_len, ends_at, bytes_at) = (usize::decode(self)?, usize::decode(self)?, usize::decode(self)?);
+        let run_count = self.count()?;
+        let mut runs: Vec<Run> = Vec::with_capacity(run_count);
+        let (mut start, mut taken) = (0usize, 0usize);
+        for _ in 0..run_count {
+            let count = usize::decode(self)?;
+            let end = start.checked_add(count).filter(|&end| end > start);
+            let end = end.ok_or(Error::Malformed("a run of a table has no entries"))?;
+            runs.push(match usize::decode(self)? {
+                0 => {
+                    let first = taken;
+                    taken = taken.saturating_add(count);
+                    Run { start, end, layer: own, ends_at, bytes_at, first }
+                }
+                layer => {
+                    if layer > own {
+                        return Err(Error::Malformed("a table refers to a layer that is not before it"));
+                    }
+                    let (ends_at, bytes_at) = (usize::decode(self)?, usize::decode(self)?);
+                    Run { start, end, layer: layer - 1, ends_at, bytes_at, first: usize::decode(self)? }
+                }
+            });
+            start = end;
+        }
+        if taken != own_len {
+            return Err(Error::Malformed("a table leaves out entries of its own"));
+        }
+        Parts { layers: layers.clone(), runs: runs.into() }.checked()
     }
 
     /// A list written by [`Encoder::list`], every part of it read now.
@@ -560,9 +827,9 @@ impl<'a> Decoder<'a> {
         }
     }
 
-    /// The current byte offset inside the decoder's input slice.
-    pub fn pos(&self) -> usize {
-        self.pos
+    /// What a lazy decoder has not read yet.
+    pub fn rest(&self) -> Option<SharedBytes> {
+        self.lazy_slice(&self.data[self.pos..])
     }
 
     /// Decodes one `T` that must fill `data` exactly, leaving function bodies encoded until they are read.
@@ -930,21 +1197,14 @@ impl<T: Encode + ?Sized> Encode for &T {
     }
 }
 
-/// The entries of a table that is read entry by entry.
+/// The entries of a table that is read entry by entry. With a table of strings, the ones that did not change are the
+/// bytes they were read from ([`Encoder::table`]).
 impl<T: Encode> Encode for carrot_tir::LazyVec<'_, T> {
     fn encode(&self, e: &mut Encoder) {
-        let origin = self.origin().and_then(|origin| origin.downcast_ref::<EncodedParts>());
-        let copy = origin.filter(|source| e.can_copy(source.context()));
-        e.list(self.len(), |e, i| {
-            if !self.is_made(i)
-                && let Some(source) = copy
-                && let Some(bytes) = source.get(i)
-            {
-                e.buf.extend_from_slice(&bytes);
-            } else {
-                self[i].encode(e);
-            }
-        });
+        if e.table.is_none() {
+            return e.list(self.len(), |e, i| self[i].encode(e));
+        }
+        e.table(self.len(), EncodedParts::of(self.origin()), |i| self.is_made(i), |e, i| self[i].encode(e));
     }
 }
 
@@ -958,33 +1218,56 @@ impl<T: Decode> Decode for carrot_tir::LazyVec<'_, T> {
             let mut inner = Decoder::new(bytes, d.file);
             inner.base = d.base;
             inner.files = d.files.clone();
-            inner.table = d.table.clone();
             return (0..len).map(|_| inner.apart(T::decode)).collect::<DResult<Vec<T>>>().map(Into::into);
         }
-        let parts = d.parts()?;
-        let context = d.context();
-        let origin = std::rc::Rc::new(EncodedParts::new(parts.clone(), context.clone()));
-        let read = context;
-        Ok(carrot_tir::LazyVec::new(parts.len(), std::rc::Rc::new(move |i| read.read(&parts.get(i), T::decode)))
-            .with_origin(origin))
+        let parts = if d.table.is_some() { d.table()? } else { d.parts()? };
+        Ok(lazy_entries(EncodedParts::new(parts, d.context())))
     }
 }
 
+/// The table whose encoded entries are `encoded`, each decoded when it is first read.
+fn lazy_entries<T: Decode>(encoded: EncodedParts) -> carrot_tir::LazyVec<'static, T> {
+    let EncodedParts { parts, context, .. } = encoded.clone();
+    carrot_tir::LazyVec::new(parts.len(), std::rc::Rc::new(move |i| context.read(&parts.get(i), T::decode)))
+        .with_origin(std::rc::Rc::new(encoded))
+}
+
+/// The entries, and then the number each is found by. An entry keeps its number and its place, so with a table of
+/// strings the numbers are a table too, whose first entries never change.
 impl<K: Encode + std::hash::Hash + Eq, V: Encode> Encode for carrot_tir::LazyMap<K, V> {
     fn encode(&self, e: &mut Encoder) {
         let (hashes, entries) = self.parts();
         entries.encode(e);
-        for hash in hashes {
-            e.buf.extend_from_slice(&hash.to_le_bytes());
+        if e.table.is_none() {
+            for hash in hashes {
+                e.buf.extend_from_slice(&hash.to_le_bytes());
+            }
+            return;
         }
+        let source = EncodedParts::of(entries.origin())
+            .and_then(|read| Some(EncodedParts::new(read.hashes.clone()?, read.context.clone())));
+        let write = |e: &mut Encoder, i: usize| e.buf.extend_from_slice(&hashes[i].to_le_bytes());
+        e.table(hashes.len(), source.as_ref(), |i| entries.is_made(i), write);
     }
 }
 
 impl<K: Decode + std::hash::Hash + Eq, V: Decode> Decode for carrot_tir::LazyMap<K, V> {
     fn decode(d: &mut Decoder) -> DResult<Self> {
-        let entries = carrot_tir::LazyVec::<(K, V)>::decode(d)?;
-        let hashes = (0..entries.len()).map(|_| d.fixed().map(u64::from_le_bytes)).collect::<DResult<Vec<u64>>>()?;
-        Ok(carrot_tir::LazyMap::new(hashes.into_iter(), entries))
+        if d.table.is_none() {
+            let entries = carrot_tir::LazyVec::<(K, V)>::decode(d)?;
+            let hashes =
+                (0..entries.len()).map(|_| d.fixed().map(u64::from_le_bytes)).collect::<DResult<Vec<u64>>>()?;
+            return Ok(carrot_tir::LazyMap::new(hashes.into_iter(), entries));
+        }
+        let (entries, numbers) = (d.table()?, d.table()?);
+        let number = |bytes: &[u8]| bytes.try_into().map(u64::from_le_bytes);
+        let hashes = numbers.iter().map(number).collect::<Result<Vec<u64>, _>>();
+        let hashes = hashes.map_err(|_| Error::Malformed("a map's number is not eight bytes"))?;
+        if hashes.len() != entries.len() {
+            return Err(Error::Malformed("a map has another count of numbers than of entries"));
+        }
+        let encoded = EncodedParts { hashes: Some(numbers), ..EncodedParts::new(entries, d.context()) };
+        Ok(carrot_tir::LazyMap::new(hashes.into_iter(), lazy_entries(encoded)))
     }
 }
 
@@ -1620,6 +1903,106 @@ mod tests {
         drop((first, second, d2, context, leaked));
         assert!(weak.upgrade().is_none(), "Leaked table must drop when all handles drop");
         assert!(val_weak.upgrade().is_none(), "decoded value must drop when Leaked table drops");
+    }
+
+    /// The entries and the head of one layer.
+    type Layer = (SharedBytes, SharedBytes);
+    type Words = carrot_tir::LazyVec<'static, (u32, String)>;
+
+    /// The value of the last of `layers`: its entries and those below it, and its head.
+    fn read_words(layers: &[Layer]) -> DResult<(Words, Context)> {
+        let entries: Vec<SharedBytes> = layers.iter().map(|(entries, _)| entries.clone()).collect();
+        let head = layers.last().map_or(SharedBytes::from_static(&[]), |(_, head)| head.clone());
+        let mut d = Decoder::with_layers(&entries, &head, FileId(0), Default::default(), Default::default())?;
+        let words = Decode::decode(&mut d)?;
+        if d.at_end() { Ok((words, d.context())) } else { Err(Error::Malformed("trailing bytes")) }
+    }
+
+    fn layer(e: Encoder) -> Layer {
+        let Encoded { entries, head } = e.finish();
+        (SharedBytes::from_vec(entries), SharedBytes::from_vec(head))
+    }
+
+    fn list_of(words: &Words) -> Vec<(u32, String)> {
+        words.iter().cloned().collect()
+    }
+
+    /// Three layers of one table (CL12): `Vec` 0 is whole, and each other is what changed since the one before it.
+    fn word_layers() -> (Vec<Layer>, Vec<Vec<(u32, String)>>) {
+        let first: Vec<(u32, String)> =
+            (0..200).map(|i| (i, format!("a word of the first layer, number {i}"))).collect();
+        let mut e = Encoder::with_table(FileId(0));
+        Words::from(first.clone()).encode(&mut e);
+        let mut layers = vec![layer(e)];
+        let mut lists = vec![first];
+        for round in 1..3u32 {
+            let (mut words, context) = read_words(&layers).unwrap();
+            // One entry is changed, one is made and stays as it was, and two are new, one with a known string.
+            words[50 * round as usize].1 = format!("changed by round {round}");
+            let same = words[7].clone();
+            words.set(7, same);
+            words.push((round, format!("added by round {round}")));
+            words.push((round, "a word of the first layer, number 3".to_string()));
+            let mut e = Encoder::on_top_of(FileId(0), &context, Default::default()).unwrap();
+            words.encode(&mut e);
+            layers.push(layer(e));
+            lists.push(list_of(&words));
+        }
+        (layers, lists)
+    }
+
+    #[test]
+    fn a_layer_holds_what_changed_and_reads_back_whole() {
+        let (layers, lists) = word_layers();
+        let sizes: Vec<usize> = layers.iter().map(|(entries, head)| entries.len() + head.len()).collect();
+        assert!(sizes[1] < sizes[0] / 10 && sizes[2] < sizes[1] + 40, "a layer has what is new in it: {sizes:?}");
+        for (i, list) in lists.iter().enumerate() {
+            assert_eq!(list_of(&read_words(&layers[..=i]).unwrap().0), *list, "layer {i}");
+        }
+        // An entry of the first layer is read there, however many layers there are.
+        let (words, context) = read_words(&layers).unwrap();
+        let parts = &EncodedParts::of(words.origin()).unwrap().parts;
+        let inside = |layer: &Layer, part: &[u8]| layer.0.as_ptr_range().contains(&part.as_ptr());
+        assert!(inside(&layers[0], parts.bytes(7)) && inside(&layers[1], parts.bytes(50)), "the unchanged entries");
+        assert!(inside(&layers[2], parts.bytes(100)) && inside(&layers[2], parts.bytes(202)), "the last layer's own");
+        // Written whole, it is a value that needs no other.
+        let mut e = Encoder::with_table_of(FileId(0), &context, Default::default());
+        words.encode(&mut e);
+        let whole = [layer(e)];
+        assert_eq!(words.made().count(), 0, "writing it whole made an entry");
+        assert_eq!(list_of(&read_words(&whole).unwrap().0), lists[2]);
+    }
+
+    #[test]
+    fn a_layer_without_the_ones_below_it_is_an_error() {
+        let (layers, _) = word_layers();
+        assert!(read_words(&layers[1..]).is_err(), "the first layer is missing");
+        assert!(read_words(&layers[2..]).is_err(), "both layers are missing");
+        assert!(read_words(&[layers[0].clone(), layers[2].clone()]).is_err(), "the middle layer is missing");
+        assert!(read_words(&[]).is_err());
+        let below = [layers[0].clone(), layers[1].clone()];
+        let on_them = |last: Layer| read_words(&[&below[..], &[last]].concat());
+        let (entries, head) = layers[2].clone();
+        for cut in 0..head.len() {
+            assert!(on_them((entries.clone(), head.slice(0..cut))).is_err(), "a head cut at {cut}");
+        }
+        for cut in 0..entries.len() {
+            assert!(on_them((entries.slice(0..cut), head.clone())).is_err(), "entries cut at {cut}");
+        }
+        // Any other bytes are an error or a value, never a panic. The checksum of a file is what tells them apart.
+        let changed = |bytes: &SharedBytes, at: usize, flip: u8| {
+            let mut bytes = bytes.to_vec();
+            bytes[at] ^= flip;
+            SharedBytes::from_vec(bytes)
+        };
+        for flip in [1u8, 0x80] {
+            for at in 0..head.len() {
+                let _ = on_them((entries.clone(), changed(&head, at, flip)));
+            }
+            for at in 0..entries.len() {
+                let _ = on_them((changed(&entries, at, flip), head.clone()));
+            }
+        }
     }
 
     #[test]

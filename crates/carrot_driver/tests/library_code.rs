@@ -127,6 +127,15 @@ impl TempDir {
         found
     }
 
+    /// The stored libraries of `package`.
+    fn stored(&self, package: &str) -> Vec<PathBuf> {
+        let entries = fs::read_dir(self.0.join("home/cache/std/libraries")).expect("read the cache");
+        entries
+            .map(|e| e.expect("read the cache").path())
+            .filter(|p| file_name(p).starts_with(&format!("{package}-")) && p.extension().is_some_and(|e| e == "ctlib"))
+            .collect()
+    }
+
     fn write(&self, path: &str, text: &str) {
         let path = self.0.join(path);
         fs::create_dir_all(path.parent().expect("a parent")).expect("create the directory");
@@ -135,8 +144,12 @@ impl TempDir {
 
     /// Builds the package `app`, and gives the log of the phases and what the program prints.
     fn build_app(&self, inline: bool) -> (String, String) {
-        let exe = self.0.join(if cfg!(windows) { "app.exe" } else { "app.out" });
-        let out = self.carrot(&["build", "-v", "app", "-o", exe.to_str().expect("a UTF-8 path")], inline);
+        self.build("app", inline)
+    }
+
+    fn build(&self, package: &str, inline: bool) -> (String, String) {
+        let exe = self.0.join(format!("{package}{}", if cfg!(windows) { ".exe" } else { ".out" }));
+        let out = self.carrot(&["build", "-v", package, "-o", exe.to_str().expect("a UTF-8 path")], inline);
         let log = text(&out.stderr);
         assert!(out.status.success(), "{log}");
         (log, run(&exe))
@@ -645,6 +658,110 @@ fn an_optimized_archive_compiles_identical_instances_once() {
 
 fn file_name(path: &Path) -> String {
     path.file_name().expect("a file name").to_string_lossy().to_string()
+}
+
+/// The entries a stored library's round added to the state before it, when the file holds them undamaged.
+fn entries(path: &Path) -> Option<Vec<u8>> {
+    carrot_ctlib::LibraryFile::open(path)?.section(carrot_ctlib::format::ENTRIES)
+}
+
+/// The state after a library is what its round added to the states before it, which other files hold (CL12). When one of
+/// those is gone, damaged, or another one, the libraries from there on are checked again.
+#[test]
+fn a_lost_or_damaged_layer_is_checked_again() {
+    let dir = workspace("layers");
+    assert_eq!(dir.build_app(false).1, "25 2\n");
+    let [base] = dir.stored("base").try_into().expect("one `base`");
+    let whole = fs::read(&base).expect("read the library");
+    let kept = entries(&base).expect("`base` has a state");
+    let at = whole.windows(kept.len()).position(|part| part == kept).expect("the entries are in the file");
+    let mut changed = whole.clone();
+    changed[at + kept.len() / 2] ^= 1;
+    // A file that is right on its own, and not the one `middle` is on top of: the checksums of the section and of the
+    // section table are those of the changed entries.
+    let mut other = changed.clone();
+    let section = other.windows(4).position(|tag| tag == b"ENTR").expect("the section's record");
+    let sum = carrot_ctlib::format::hash64(&other[at..at + kept.len()]);
+    other[section + 16..section + 24].copy_from_slice(&sum.to_le_bytes());
+    let sections = u32::from_le_bytes(other[12..16].try_into().expect("four bytes")) as usize;
+    let sum = carrot_ctlib::format::hash64(&other[48..48 + 24 * sections]);
+    other[24..32].copy_from_slice(&sum.to_le_bytes());
+    // What `middle` says of the layers it is on top of.
+    let [middle] = dir.stored("middle").try_into().expect("one `middle`");
+    let below = |path: &Path| carrot_ctlib::LibraryFile::open(path)?.section(carrot_ctlib::format::BASE);
+    let on = below(&middle);
+    assert!(on.is_some());
+    let forged = 4;
+    let cases = [None, Some(changed), Some(whole[..at + 1].to_vec()), Some(whole[..20].to_vec()), Some(other)];
+    for (i, case) in cases.into_iter().enumerate() {
+        match case {
+            Some(bytes) => {
+                fs::write(&base, bytes).expect("damage the library");
+                assert!(entries(&base).as_ref() != Some(&kept), "case {i} changes nothing");
+            }
+            None => fs::remove_file(&base).expect("remove the library"),
+        }
+        // Another text of the program, so that it is checked on top of the libraries.
+        dir.write("app/src/main.ct", &APP.replace("(1, 2)", &format!("({i}, 3)")));
+        let (log, printed) = dir.build_app(false);
+        assert_eq!(printed, format!("25 {}\n", i.max(3)), "case {i}: {log}");
+        if i == forged {
+            assert!(below(&middle) != on, "`middle` is not checked again on top of the other `base`: {log}");
+        } else {
+            assert!(entries(&base).as_ref() == Some(&kept), "case {i}: `base` is not stored again: {log}");
+            assert!(below(&middle) == on, "case {i}: `middle` is on top of another `base`: {log}");
+        }
+        // The code of the libraries did not change, so none is compiled again.
+        assert!(made(&log).is_empty(), "case {i}: {log}");
+    }
+}
+
+/// Programs whose chains start alike and go on differently share the layers of the start, and each has its own after it.
+#[test]
+fn programs_with_different_chains_share_the_layers_they_have_in_common() {
+    let dir = workspace("chains");
+    let manifest = |name: &str, deps: &[&str]| {
+        let deps: String = deps.iter().map(|dep| format!("{dep} = {{ path = \"../{dep}\" }}\n")).collect();
+        format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n\n[dependencies]\n{deps}")
+    };
+    dir.write("other/carrot.toml", &manifest("other", &["base"]));
+    dir.write(
+        "other/src/other.ct",
+        "use base.{scaled, largest}\n\nfn shifted(n: i64): i64 {\n    largest(scaled(n) + 100, 7)\n}\n",
+    );
+    dir.write("second/carrot.toml", &manifest("second", &["base", "other"]));
+    let second =
+        "use base.largest\nuse other.shifted\n\nfn main() {\n    println(\"{shifted(5)} {largest(1, 2)}\")\n}\n";
+    dir.write("second/src/main.ct", second);
+    dir.write("third/carrot.toml", &manifest("third", &["middle", "other"]));
+    let third = "use middle.summed\nuse other.shifted\n\nfn main() {\n    println(\"{summed(5)} {shifted(5)}\")\n}\n";
+    dir.write("third/src/main.ct", third);
+
+    assert_eq!(dir.build("app", false).1, "25 2\n");
+    let before = ["std", "base", "middle"].map(|package| dir.stored(package));
+    let texts = before.each_ref().map(|files| fs::read(&files[0]).expect("read the library"));
+    assert_eq!(dir.build("second", false).1, "111 2\n");
+    assert_eq!(dir.build("third", false).1, "25 111\n");
+    // Neither program checked again what the first had checked: its files are the ones it wrote.
+    assert_eq!(["std", "base", "middle"].map(|package| dir.stored(package)), before);
+    assert_eq!(before.each_ref().map(|files| fs::read(&files[0]).expect("read the library")), texts);
+    // `other` comes after `base` in one chain and after `middle` in the other. Neither holds what is before it.
+    let others = dir.stored("other");
+    assert_eq!(others.len(), 2, "{others:?}");
+    let std = entries(&before[0][0]).expect("the state of `std`").len();
+    for other in &others {
+        let own = entries(other).expect("the state of `other`").len();
+        assert!(own < std / 20, "{own} bytes on top of the {std} of `std`");
+    }
+    // Every chain reads back.
+    dir.write("app/src/main.ct", &APP.replace("(1, 2)", "(4, 2)"));
+    dir.write("second/src/main.ct", &second.replace("(1, 2)", "(4, 2)"));
+    dir.write("third/src/main.ct", &third.replace("summed(5)", "summed(4)"));
+    for (package, printed) in [("app", "25 4\n"), ("second", "111 4\n"), ("third", "16 111\n")] {
+        let (log, got) = dir.build(package, false);
+        assert_eq!(got, printed, "{log}");
+        assert!(made(&log).is_empty(), "{log}");
+    }
 }
 
 #[test]

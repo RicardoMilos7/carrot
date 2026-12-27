@@ -378,6 +378,8 @@ impl Libraries<'_> {
             (key, stem, found)
         });
         let mut found = found.into_iter();
+        // Each library's program holds the constants of the ones before it, which are evaluated once.
+        let mut constants = carrot_interp::Evaluated::default();
 
         for index in 0..count.min(layers.len()) {
             if extra(&layers[index]) {
@@ -413,7 +415,7 @@ impl Libraries<'_> {
                 }
                 break;
             }
-            let program = match self.checked.program(before.len(), self.parsed, sources) {
+            let program = match self.checked.program(before.len(), self.parsed, sources, &mut constants) {
                 Ok(program) => program,
                 Err(message) => {
                     store_refused(&stem);

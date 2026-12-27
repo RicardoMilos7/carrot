@@ -9,7 +9,8 @@
 //! its own, and its number follows those of the files' declarations.
 //!
 //! The big tables (functions, signatures, checked bodies, the methods of each type) are lists of parts that can each be
-//! read alone, so a program reads the entries it uses.
+//! read alone, so a program reads the entries it uses. The state after another round names the entries that round left
+//! as they were by their place in the bytes of an earlier state, its *layers*, and holds only the others ([`save_on`]).
 
 use crate::EntryMode;
 use crate::aliases::GenericAlias;
@@ -29,7 +30,7 @@ use crate::session::{
     AdtSrc, AdtSrcEntry, DefaultConst, DeferredMethod, ExtensionSrc, FnHeader, FnItem, FrozenBody, ImplTemplate,
     MethodTemplate, NamedSrc, PendingAssoc, Sema, Start, Templates,
 };
-use carrot_ctlib::codec::{Context, DResult, Decode, Decoder, Encode, EncodedParts, Encoder, Leaked, Parts};
+use carrot_ctlib::codec::{Context, DResult, Decode, Decoder, Encode, Encoded, EncodedParts, Encoder, Leaked, Parts};
 use carrot_ctlib::format::Error;
 use carrot_diag::{FileId, SourceMap};
 use carrot_syntax::ast;
@@ -416,6 +417,8 @@ pub(crate) struct Out {
     e: Encoder,
     /// By kind and address: the number of the declaration.
     numbers: HashMap<(usize, usize), DeclNum>,
+    /// By kind: how many declarations in no file the state it goes on with has, and the ones after them.
+    first_made: [usize; KINDS],
     made: [Vec<Vec<u8>>; KINDS],
 }
 
@@ -447,7 +450,7 @@ impl<'t, T: Declaration + Encode + Decode + Send + Sync + 'static> Snap<'t> for 
         let n = match out.numbers.get(&key) {
             Some(&n) => n,
             None => {
-                let item = out.made[T::KIND].len();
+                let item = out.first_made[T::KIND] + out.made[T::KIND].len();
                 let n = DeclNum::Made(item);
                 out.numbers.insert(key, n);
                 let decl = out.e.apart(|e| (**self).encode(e));
@@ -501,25 +504,21 @@ impl<'t, T: Declaration + Encode + Decode + Send + Sync + 'static> Snap<'t> for 
 /// A table whose entries are read one by one.
 impl<'t, T: Snap<'t> + 't> Snap<'t> for LazyVec<'t, T> {
     fn put(&self, out: &mut Out) {
-        let origin = self.origin().and_then(|origin| origin.downcast_ref::<EncodedParts>());
-        let copy = origin.filter(|source| out.e.can_copy(source.context()));
-        let parts: Vec<Vec<u8>> = (0..self.len())
-            .map(|i| {
-                if !self.is_made(i)
-                    && let Some(source) = copy
-                    && let Some(bytes) = source.get(i)
-                {
-                    return bytes.to_vec();
-                }
-                let outer = out.e.begin_apart();
+        let mut table = std::mem::replace(&mut out.e, Encoder::new(NO_FILE));
+        table.table(
+            self.len(),
+            EncodedParts::of(self.origin()),
+            |i| self.is_made(i),
+            |e, i| {
+                std::mem::swap(e, &mut out.e);
                 self[i].put(out);
-                out.e.end_apart(outer)
-            })
-            .collect();
-        out.e.list(parts.len(), |e, i| e.buf.extend_from_slice(&parts[i]));
+                std::mem::swap(e, &mut out.e);
+            },
+        );
+        out.e = table;
     }
     fn get(input: &mut In<'_, '_, 't>) -> DResult<Self> {
-        let parts = input.d.parts()?;
+        let parts = input.d.table()?;
         let len = parts.len();
         let (context, decls) = (input.d.context(), input.decls.clone());
         let origin = Rc::new(EncodedParts::new(parts.clone(), context.clone()));
@@ -714,9 +713,35 @@ snap_struct!(ExternSrc { decl: ref, module, extern_id });
 /// A file that is not the library's is written by its id; the library's files by their position among its modules.
 const NO_FILE: FileId = FileId(u32::MAX);
 
-/// Writes the state a library round left in `sema`. Its modules are `sema.module_asts`; a run that reads the bytes
-/// back passes the same modules, parsed from the same text (the cache key makes sure of it).
-pub(crate) fn save(sema: &Sema) -> Vec<u8> {
+/// Writes the state a library round left in `sema`, whole. Its modules are `sema.module_asts`; a run that reads the
+/// bytes back passes the same modules, parsed from the same text (the cache key makes sure of it).
+pub(crate) fn save(sema: &Sema) -> Encoded {
+    let files = file_numbers(sema);
+    let e = match &sema.snapshot_source {
+        Some(source) => Encoder::with_table_of(NO_FILE, &source.context, files),
+        None => {
+            let mut e = Encoder::with_table(NO_FILE);
+            e.files = Some(files);
+            e
+        }
+    };
+    write(sema, e)
+}
+
+/// Writes the state a library round left in `sema` as a layer on top of the state `sema` was read from ([`load`]): what
+/// the round added or changed, and where the rest is in the layers of that state. `None` when `sema` was not read from
+/// one that it goes on with.
+pub(crate) fn save_on(sema: &Sema) -> Option<Encoded> {
+    let e = Encoder::on_top_of(NO_FILE, &sema.snapshot_source.as_ref()?.context, file_numbers(sema))?;
+    Some(write(sema, e))
+}
+
+/// The number each file of the library's modules is written as.
+fn file_numbers(sema: &Sema) -> HashMap<u32, u32> {
+    sema.globals.modules.iter().enumerate().map(|(i, m)| (m.file.0, i as u32)).collect()
+}
+
+fn write(sema: &Sema, e: Encoder) -> Encoded {
     let Sema {
         globals,
         tpl,
@@ -827,25 +852,15 @@ pub(crate) fn save(sema: &Sema) -> Vec<u8> {
             number!(FnDecl StructDecl EnumDecl InterfaceDecl ImplBlock ConstDecl TypeAliasDecl AnnotationDecl ExternFnDecl);
         }
     }
-    let source = snapshot_source.as_ref();
-    let mut e = match source {
-        Some(source) => Encoder::with_table_of(NO_FILE, &source.context),
-        None => Encoder::with_table(NO_FILE),
-    };
-    e.files = Some(globals.modules.iter().enumerate().map(|(i, m)| (m.file.0, i as u32)).collect());
     // The declarations the compiler made keep their place, and their numbering starts after them.
-    let mut made: [Vec<Vec<u8>>; KINDS] = Default::default();
-    if let Some(source) = source.filter(|source| e.can_copy(&source.context)) {
-        for (kind, decls) in made.iter_mut().enumerate() {
-            for i in 0..source.made[kind].len() {
-                decls.push(source.made[kind].get(i).to_vec());
-            }
-        }
+    let source = snapshot_source.as_ref().filter(|source| e.can_copy(&source.context));
+    let first_made = std::array::from_fn(|kind| source.map_or(0, |source| source.made[kind].len()));
+    if let Some(source) = source {
         for (&(kind, ptr), &item) in source.made_ptrs.borrow().iter() {
             numbers.insert((kind, ptr), DeclNum::Made(item));
         }
     }
-    let mut out = Out { e, numbers, made };
+    let mut out = Out { e, numbers, first_made, made: Default::default() };
     globals.encode(&mut out.e);
     tpl.put(&mut out);
     src.put(&mut out);
@@ -923,27 +938,34 @@ pub(crate) fn save(sema: &Sema) -> Vec<u8> {
     // The declarations made by the compiler come before everything that may name them.
     let Out { mut e, made, .. } = out;
     let state = std::mem::take(&mut e.buf);
-    for decls in &made {
-        e.list(decls.len(), |e, i| e.buf.extend_from_slice(&decls[i]));
+    for (kind, decls) in made.iter().enumerate() {
+        let first = first_made[kind];
+        let read = source.map(|source| EncodedParts::new(source.made[kind].clone(), source.context.clone()));
+        let write = |e: &mut Encoder, i: usize| e.buf.extend_from_slice(&decls[i - first]);
+        e.table(first + decls.len(), read.as_ref(), |i| i >= first, write);
     }
     e.buf.extend_from_slice(&state);
-    e.finish_table()
+    e.finish()
 }
 
-/// Reads back what [`save`] wrote, for the library whose modules are `module_asts` (their files are `files`, in the
-/// order of the modules). `None` if the bytes are damaged.
+/// Reads back what [`save`] or [`save_on`] wrote, for the library whose modules are `module_asts` (their files are
+/// `files`, in the order of the modules). `layers` are its entries, and before them those of the states it was written on
+/// top of. Only `head` is read here; it says where an entry is when something reads that. `None` if the bytes are
+/// damaged.
 pub(crate) fn load<'t>(
-    bytes: &carrot_diag::SharedBytes,
+    layers: &[carrot_diag::SharedBytes],
+    head: &carrot_diag::SharedBytes,
     module_asts: Vec<&'t ast::File>,
     files: Vec<FileId>,
     mode: EntryMode,
     traces: bool,
     sources: &'t SourceMap,
 ) -> Option<Sema<'t>> {
-    let mut d = Decoder::with_table(bytes, NO_FILE, files.clone().into(), leaked(bytes, files)).ok()?;
+    let leaked = leaked(layers.iter().chain([head]), files.clone());
+    let mut d = Decoder::with_layers(layers, head, NO_FILE, files.into(), leaked).ok()?;
     let mut made = Vec::with_capacity(KINDS);
     for _ in 0..KINDS {
-        made.push(d.parts().ok()?);
+        made.push(d.table().ok()?);
     }
     let decls = Rc::new(Named {
         asts: module_asts.clone(),
@@ -956,37 +978,40 @@ pub(crate) fn load<'t>(
     d.at_end().then_some(sema)
 }
 
-/// What the reads of `bytes` with these `files` share while any reader is alive, across threads so parallel
-/// compilations decode each library's snapshot entries once and release them once every reader drops (issue #2010).
+/// What the reads of a state in the buffers `state` with these `files` share while any reader is alive, across threads
+/// so parallel compilations decode each library's snapshot entries once and release them once every reader drops (issue
+/// #2010).
 ///
-/// Tracks `Weak` handles for both `Arc`-backed buffers and the [`Leaked`] table so dropped snapshots are reclaimed
-/// immediately and address reuse cannot collide with a stale entry.
-fn leaked(bytes: &carrot_diag::SharedBytes, files: Vec<FileId>) -> Leaked {
+/// The key is every buffer, because a value is kept under the address of its bytes, which may be in any of them. Tracks
+/// `Weak` handles for the `Arc`-backed buffers and the [`Leaked`] table so dropped snapshots are reclaimed immediately and
+/// address reuse cannot collide with a stale entry.
+fn leaked<'b>(state: impl Iterator<Item = &'b carrot_diag::SharedBytes>, files: Vec<FileId>) -> Leaked {
     use carrot_diag::SharedBytes;
     use std::sync::{Arc, Mutex, OnceLock, Weak};
     type WeakLeaked = Weak<Mutex<HashMap<usize, Arc<dyn std::any::Any + Send + Sync>>>>;
-    type Entry = (Option<Weak<Vec<u8>>>, WeakLeaked);
-    type Reads = HashMap<(usize, usize, Vec<FileId>), Entry>;
+    type Entry = (Vec<Weak<Vec<u8>>>, WeakLeaked);
+    type Reads = HashMap<(Vec<(usize, usize)>, Vec<FileId>), Entry>;
     static READS: OnceLock<Mutex<Reads>> = OnceLock::new();
     let reads = READS.get_or_init(|| Mutex::new(HashMap::new()));
     let mut map = reads.lock().unwrap_or_else(|e| e.into_inner());
-    let (key, weak) = match bytes {
-        SharedBytes::Static(s) => ((s.as_ptr() as usize, 0, files), None),
-        SharedBytes::Arc { buf, start, .. } => {
-            ((Arc::as_ptr(buf) as *const u8 as usize, *start, files), Some(Arc::downgrade(buf)))
-        }
-    };
-    if let Some((prev_weak, existing)) = map.get(&key) {
-        let buf_alive = prev_weak.as_ref().is_none_or(|w| w.upgrade().is_some());
-        if buf_alive && let Some(shared) = existing.upgrade() {
-            return shared;
-        }
+    let (mut places, mut buffers) = (Vec::new(), Vec::new());
+    for bytes in state {
+        places.push(match bytes {
+            SharedBytes::Static(s) => (s.as_ptr() as usize, 0),
+            SharedBytes::Arc { buf, start, .. } => {
+                buffers.push(Arc::downgrade(buf));
+                (Arc::as_ptr(buf) as *const u8 as usize, *start)
+            }
+        });
     }
-    map.retain(|_, (prev_weak, existing)| {
-        prev_weak.as_ref().is_none_or(|w| w.upgrade().is_some()) && existing.upgrade().is_some()
-    });
+    let alive = |(buffers, shared): &Entry| buffers.iter().all(|b| b.strong_count() > 0).then(|| shared.upgrade())?;
+    let key = (places, files);
+    if let Some(shared) = map.get(&key).and_then(alive) {
+        return shared;
+    }
+    map.retain(|_, entry| alive(entry).is_some());
     let fresh = Leaked::default();
-    map.insert(key, (weak, Arc::downgrade(&fresh)));
+    map.insert(key, (buffers, Arc::downgrade(&fresh)));
     fresh
 }
 

@@ -25,11 +25,11 @@ std.ctlib (in the compiler)      std's sources and syntax trees
 ## The container
 
 **CL1. Layout.** A library is one byte buffer: a 48-byte header (the magic `CTLIB\0\r\n`, the format version, the
-section count, the file length, and a checksum of everything after the header), a table of 16-byte section entries
-(tag, offset, length), and the sections, each starting at a multiple of 8. Every number is little-endian and every
-record is a run of `u32`s, so a reader answers a question by reading the few words it needs, without deserializing
-the file: the buffer may be a file read into memory, a memory map, or bytes compiled into the executable. A reader
-ignores a section it does not know; changing a record's layout changes the version.
+section count, the file length, and a checksum of everything after the header), a table of 24-byte section entries (tag,
+offset, length, and the section's checksum), and the sections, each starting at a multiple of 8. Every number is
+little-endian and every record is a run of `u32`s, so a reader answers a question by reading the few words it needs,
+without deserializing the file: the buffer may be a file read into memory, a memory map, or bytes compiled into the
+executable. A reader ignores a section it does not know; changing a record's layout changes the version.
 
 | Section | Contents |
 | --- | --- |
@@ -40,7 +40,9 @@ ignores a section it does not know; changing a record's layout changes the versi
 | `SRCS` | the modules' source texts |
 | `SYNT` | optional: per module, its encoded syntax tree (CL7), or none |
 | `INPT` | optional: what the package was built from and what it links (CL12) |
-| `CHCK` | optional: the checked state after the package (CL12) |
+| `CHCK` | optional: the checked state after the package, without the entries of its tables; empty when the package does not check as a library (CL12) |
+| `ENTR` | with a state: the table entries the package's round added or changed (CL12) |
+| `BASE` | with a state that is on top of others: the libraries whose `ENTR` sections it refers to (CL12) |
 
 **CL2. Deterministic.** Writing the same package twice gives the same bytes: strings are interned in first-use order,
 symbols are sorted, and nothing records a time or a path outside the package.
@@ -127,36 +129,54 @@ body that does not fit the program's type) depends on which of its methods were 
 repeated from source in one round, with every method, and that run's diagnostics are the answer.
 
 **CL12. The checked state.** The state a library's round leaves is the `CHCK` section of its file, and later runs start
-from it (`crates/carrot_sema/src/snapshot.rs`). It is cumulative: the file of the last library of a chain is the only
-one a run reads. Plain data is written with the codec (CL7), each type's fields listed once with the macros
-`codec_struct!`, `codec_enum!`, and `codec_tuple_struct!` (`carrot_ctlib::tir_codec` for the typed tree); a value an
-`Rc` shares is written once and shared again when read. A declaration of a syntax tree is named by its module, its
-item, and its number inside that item; one the compiler made itself (a derived impl) is written in full in a table of
-its own and named by its place in that table.
+from it (`crates/carrot_sema/src/snapshot.rs`). Plain data is written with the codec (CL7), each type's fields listed
+once with the macros `codec_struct!`, `codec_enum!`, and `codec_tuple_struct!` (`carrot_ctlib::tir_codec` for the typed
+tree); a value an `Rc` shares is written once and shared again when read. A declaration of a syntax tree is named by its
+module, its item, and its number inside that item; one the compiler made itself (a derived impl) is written in full in a
+table of its own and named by its place in that table.
 
 What is read is what is used. The tables a program looks into by id (functions, signatures, types, interfaces, generic
 declarations, constants, frozen bodies, methods per type) are lists whose entries are decoded when first read
 (`carrot_tir::LazyVec`), and the ones it looks into by key are sorted by the key's hash and searched without decoding the
 others (`carrot_tir::LazyMap`). The bytes stay for the run.
 
-Saving a state after another library round writes an entry that was never decoded back as the bytes it was read from,
-so the later state copies the earlier libraries' untouched tables instead of decoding and encoding them again. The new
-string table starts with the old one's (strings are only appended), copied parts keep their file indices, and the table
-of declarations the compiler made keeps the earlier entries in place; the bytes of a copied part are checked again when
-it is read.
+*Layers.* The state after a library covers every library before it, and its file holds only what its own round added:
+the state is the last of a stack of layers, one per library file. The entries of a layer's tables are a section of their
+own, `ENTR`. A table in the state (`CHCK`) is a list of *runs*: so many entries from here on, in this layer or in an
+earlier one, and where they are in the `ENTR` section of that one. A run names the layer that wrote the entries, never
+one that refers to them in turn, so an entry is read in one step however long the chain is. The state after a further
+library:
+
+- refers to an entry that its round did not decode, and to one it decoded that is written as the same bytes; every other
+  entry is in its own `ENTR`;
+- goes on with the string table, whose strings are entries too, and with the table of declarations the compiler made.
+  Both only grow, so a number in an earlier layer keeps its meaning. A file is numbered by its module's place in the
+  chain, which stays too;
+- has everything that is not in a table in full. Only the last layer's is read: of the ones below, a run reads `ENTR`
+  alone.
+
+`BASE` lists the layers below, the first one first: the package, the key, and the length and checksum of `ENTR`. A layer
+that is missing, damaged, or not that one is a cache miss (CL3): the run starts from the last library whose state it can
+read, checks the ones after it again, and stores them again. A layer is found by its key, so chains that start with the
+same libraries share its file, and a process keeps its bytes once. A file whose state is on top of nothing has no
+`BASE`: that of `std`, and that of the last library of a bundle, which is written whole (CL17).
 
 A constant of `std` or of an official package is known to evaluate, so a run that generates no code
 (`carrot check`, a language server) evaluates one only when an evaluation reads it (`spec/query.md`, QL3).
 
 A file is written to a temporary name and renamed into place, and a missing, damaged, or mismatched one is made again
 (CL3). A round that has another library after it continues from the state it just wrote, so the next save finds the
-earlier libraries' tables encoded and copies them. `CARROT_SNAPSHOT_ROUNDTRIP=1` also continues from the last state
-written, so a run of the conformance suite with it and an empty cache checks every program against states that were
-read back.
+earlier libraries' entries where they are and refers to them. `CARROT_SNAPSHOT_ROUNDTRIP=1` also continues from the last
+state written, so a run of the conformance suite with it and an empty cache checks every program against states that
+were read back.
 Tests: `crates/carrot_sema/src/round_tests.rs` checks that rounds check what one round checks, that a program with errors
 gets the errors of one round, that a state read back gives the program the state that wrote it, also under other file
 ids, that a state written from copied untouched parts reads back to the same program as one written in full, also under
-other file ids, and that a damaged one is refused.
+other file ids, that so does a state on top of another, which holds only what its round added, and that a damaged one, or
+one without the layers below it, is refused. The tests of `crates/carrot_ctlib/src/codec.rs` read a table of three layers,
+each truncation of the last, and each single-byte change of it. `crates/carrot_driver/tests/library_code.rs` builds with a
+layer that is missing, damaged, or another one (`a_lost_or_damaged_layer_is_checked_again`) and programs whose chains
+part (`programs_with_different_chains_share_the_layers_they_have_in_common`).
 
 **CL13. Which packages, in which order, under which key.** `std`, the official packages, and the program's
 dependencies (path, git, registry, and workspace packages) are libraries. The package being built is not, nor is one
@@ -183,7 +203,8 @@ one for every package and program of the user. Runs at the same time may write t
 library notes in its modification time, at most once every ten minutes, that it was used. When one is stored, the files
 of the same package and kind beyond the 4 used last are removed, unless they were used in the last hour: a build that
 is running may be about to link those. Every rebuilt compiler has keys of its own, so without this the cache of someone
-who works on the compiler grows by a full set of libraries with each build.
+who works on the compiler grows by a full set of libraries with each build. Reading a state notes the use of every file it
+has a layer in, so the layers of a chain in use stay together; a state that lost one is made again (CL12).
 
 ## Compiling a library once
 
@@ -208,6 +229,10 @@ archive of `std` also has the generated runtime and the task runtime. The object
 - An exported `c fn` of a library package is not defined by its archive: the program that uses that package defines
   its plain C symbol itself, so the archive stays declaration-only for it and the linked objects never define it twice.
 - A library's statics are the program's, whose static initializer sets them; the archives declare them.
+- The program an archive is made from has the values of the constants of every library before it. A build that makes
+  several archives evaluates each constant once: the program of a library takes the values the one before it had, and
+  the functions that evaluating them ran, which its `.code` file accounts for as before (CL16;
+  `crates/carrot_interp/src/library.rs`, `crates/carrot_query/tests/library_constants.rs`).
 - A type's runtime identity in an `any` is a hash of the type, not its index in the program.
 
 The `.code` file begins with the full SHA-256 of the archive bytes. A missing, truncated, or mismatching
@@ -289,12 +314,13 @@ the compiler, the files a first development build, release build, and test run w
 that uses every official package: the *bundle*. A fresh installation checks and compiles none of them, whichever
 official packages a program uses. The compiler looks there before the cache.
 
-The bundle is one chain (CL13): `std`, then every official package. Only its last library keeps the checked state
-(CL12), which is cumulative; the others keep their package and what it was built from, so the release does not carry
-one state per package. Each library's archive is made too (CL14). Beside them, `official-<key>.bundle`, named by the
-first key of the chain, lists the libraries in order: each package's name, key, content, root module,
-dependencies, and native libraries. `CARROT_MAKE_BUNDLE=1` makes it: the release script builds a program that uses
-every official package with it, in each of the three ways (`docs/releasing.md`).
+The bundle is one chain (CL13): `std`, then every official package. Only its last library keeps a checked state (CL12),
+written whole and not on top of the others; those keep their package and what it was built from. A program's own chain
+is on top of that one state, and reads one file for all of the official packages. Each library's archive is made too
+(CL14). Beside them, `official-<key>.bundle`, named by the first key of the chain, lists the libraries in order: each
+package's name, key, content, root module, dependencies, and native libraries. `CARROT_MAKE_BUNDLE=1` makes it: the
+release script builds a program that uses every official package with it, in each of the three ways
+(`docs/releasing.md`).
 
 A program that uses official packages is checked against the whole bundle when it fits: every official package the
 program uses is in it, and adding the others to the program's packages gives the chain the bundle's keys. The packages

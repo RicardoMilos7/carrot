@@ -1311,13 +1311,15 @@ impl Libraries {
     }
 
     /// The program of the library `layer` alone, its place in the chain, ready for code generation (`spec/ctlib.md`,
-    /// CL14). `parsed` and `sources` are what [`Db::into_parts`] returned. On failure, the errors the library reports
-    /// without a program.
+    /// CL14). `parsed` and `sources` are what [`Db::into_parts`] returned, and `constants` the values of the constants
+    /// of the libraries before it, which the call replaces by this library's and theirs. On failure, the errors the
+    /// library reports without a program.
     pub fn program(
         &self,
         layer: usize,
         parsed: &[(FileId, ast::File)],
         sources: &SourceMap,
+        constants: &mut carrot_interp::Evaluated,
     ) -> Result<Program, String> {
         let packages = sema_packages(&self.layout, |file| &parsed[file.0 as usize].1);
         let mut diags = Diagnostics::default();
@@ -1334,7 +1336,7 @@ impl Libraries {
         carrot_check::check(&mut program, &mut diags);
         if !diags.has_errors() {
             let options = carrot_interp::Options { every_const: true, ..const_options(&self.options) };
-            carrot_interp::evaluate(&mut program, options, &mut diags);
+            carrot_interp::evaluate_library(&mut program, options, &mut diags, constants);
         }
         // A warning belongs to the program that reaches the body, which only reports it if it checks the body itself.
         if diags.is_empty() { Ok(program) } else { Err(diags.render(sources)) }

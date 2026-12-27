@@ -1,5 +1,8 @@
 # Checked-library cache writes
 
+These measurements are from before a snapshot was split into layers (`spec/ctlib.md`, CL12). A file now holds only
+what its package added, so the snapshot of a package on top of others is smaller than in the tables below.
+
 The compiler uses checked snapshots of official packages and dependencies to avoid
 checking them again. A snapshot can be tens of MiB when it includes a large
 dependency chain. The old cache path cloned the snapshot into `LibraryData` and

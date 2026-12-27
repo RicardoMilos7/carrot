@@ -52,7 +52,8 @@ the official packages are such packages, and so is `std`, which has no root modu
 2. compiles it into its code archive, also in the library cache (CL14), where the programs that use the package find
    both;
 3. writes the `.ctlib`: the stored one, with the checked state, or one without that state when none was stored (the
-   cache is off, or a package before it in the chain does not check as a library).
+   cache is off, or a package before it in the chain does not check as a library). The state is what the package adds to
+   the libraries before it, which it names (CL12), so only a compiler that has those can read it.
 
 When no archive of its code could be kept, a note says so and the build succeeds: each program compiles what it uses of
 the package. `carrot build --tests` writes the program of its tests instead, as for any package. `carrot run` fails with

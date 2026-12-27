@@ -328,7 +328,7 @@ pub(crate) struct Globals {
     /// closure and an owning one are both `Fn(i64): i64`), and code generation names a function or type by its
     /// name, so the later one gets a suffix.
     pub(crate) instance_name_counts: tir::LazyMap<String, usize>,
-    pub(crate) modules: Vec<ModuleInfo>,
+    pub(crate) modules: tir::LazyVec<'static, ModuleInfo>,
     pub(crate) prelude: tir::Lazy<Prelude>,
     pub(crate) packages: Vec<PackageInfo>,
     /// `(package, module path joined with '.')` to the module index.

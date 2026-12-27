@@ -396,16 +396,16 @@ fn library_rounds<'a>(
     cache: &mut CheckCache,
 ) -> Option<(Sema<'a>, usize)> {
     let keys = &chain.keys[..layers];
-    let load = |count: usize, bytes: &carrot_diag::SharedBytes| {
+    let load = |count: usize, state: &library::State| {
         let modules = packages[..count].iter().flat_map(|p| &p.modules);
         let asts: Vec<&ast::File> = modules.clone().map(|m| m.ast).collect();
         let files: Vec<FileId> = modules.map(|m| m.file).collect();
-        let mut sema = snapshot::load(bytes, asts, files, EntryMode::Build, traces, sources)?;
+        let mut sema = snapshot::load(&state.layers(), state.head(), asts, files, EntryMode::Build, traces, sources)?;
         sema.library_keys = keys[..count].to_vec();
         sema.library_consts = sema.const_decls.len();
         Some(sema)
     };
-    let mut done: Option<(Sema<'a>, carrot_diag::SharedBytes)> = None;
+    let mut done: Option<(Sema<'a>, library::State)> = None;
     let mut count = keys.len();
     // The run that makes the bundle of the official packages checks again every package whose state it does not hold:
     // making a library's archive needs the state after it, and the bundle's files keep only the last (CL17).
@@ -425,7 +425,7 @@ fn library_rounds<'a>(
     }
     while count > 0 && done.is_none() {
         done = library::load_state(&packages[count - 1].name, &keys[count - 1])
-            .and_then(|bytes| Some((load(count, &bytes)?, bytes)));
+            .and_then(|state| Some((load(count, &state)?, state)));
         if done.is_none() {
             count -= 1;
         }
@@ -439,38 +439,35 @@ fn library_rounds<'a>(
             break;
         }
         // Another thread may have checked and saved this layer while we waited for its lock (issue #2010).
-        if let Some(bytes) = library::load_state(&package.name, key)
-            && let Some(sema) = load(count + 1, &bytes)
+        if let Some(state) = library::load_state(&package.name, key)
+            && let Some(sema) = load(count + 1, &state)
         {
             count += 1;
-            done = Some((sema, bytes));
+            done = Some((sema, state));
             continue;
         }
-        let (before, bytes) = match done.take() {
-            Some((sema, bytes)) => (sema, Some(bytes)),
+        let (before, below) = match done.take() {
+            Some((sema, state)) => (sema, Some(state)),
             None => (Sema::empty(EntryMode::Build, traces, sources), None),
         };
         match check_library(before, packages, count, memory, cache) {
             Some(mut sema) => {
                 let embedded = sema.globals.embedded.borrow().clone();
-                // A bundle of the official packages keeps one state, after the last of them (CL17).
-                let keep_state = !library::make_bundle()
-                    || package.library != library::Library::Bundled
-                    || count == 0
-                    || count + 1 == library::bundled_prefix(packages, keys.len());
-                let state = library::save(
-                    package,
-                    key,
-                    &chain.contents[count],
-                    sources,
-                    &embedded,
-                    snapshot::save(&sema),
-                    keep_state,
-                );
+                // A bundle of the official packages keeps one state, whole, after the last of them (CL17).
+                let bundled = library::make_bundle() && package.library == library::Library::Bundled;
+                let last = count + 1 == library::bundled_prefix(packages, keys.len());
+                let keep_state = !bundled || count == 0 || last;
+                let added =
+                    below.filter(|_| !(bundled && last)).and_then(|below| Some((snapshot::save_on(&sema)?, below)));
+                let round = match added {
+                    Some((added, below)) => library::Round::Added(added, below),
+                    None => library::Round::Whole(snapshot::save(&sema)),
+                };
+                let state = library::save(package, key, &chain.contents[count], sources, &embedded, round, keep_state);
                 count += 1;
                 if round_trip || count < keys.len() {
                     // Continue from the bytes, not from the state that wrote them: what a later run does, and what
-                    // lets the next save copy the entries this round did not read.
+                    // lets the next save leave out the entries its round did not change.
                     sema = load(count, &state).expect("a library's state reads back");
                 }
                 sema.library_keys = keys[..count].to_vec();
@@ -480,9 +477,9 @@ fn library_rounds<'a>(
             }
             None if cache.cancelled() => return None,
             None => {
-                library::save(package, key, &chain.contents[count], sources, &[], Vec::new(), true);
+                library::save(package, key, &chain.contents[count], sources, &[], library::Round::Refused, true);
                 // The state before it was used up by the attempt; read it again.
-                done = bytes.and_then(|bytes| Some((load(count, &bytes)?, bytes)));
+                done = below.and_then(|state| Some((load(count, &state)?, state)));
                 break;
             }
         }

@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-const MAGIC: &[u8; 8] = b"ctincr\0\x09";
+const MAGIC: &[u8; 8] = b"ctincr\0\x0a";
 
 /// How many builds in a row continue one table of strings. What an edit removes stays in the table, so after this many
 /// the bodies are checked again and the table starts anew.
@@ -24,12 +24,10 @@ const GENERATIONS: u32 = 256;
 
 /// What an earlier process kept.
 pub(crate) struct Kept {
-    /// The backing `.ctincr` payload buffer, freed when `Kept` (and any lazy syntax/cache references) are dropped.
-    payload: SharedBytes,
     /// The encoded tree of each file whose text is the one it was made from.
     syntax: HashMap<String, (Arc<str>, SharedBytes)>,
-    /// The byte offset in `payload` where the bodies begin, when they are of the same files under the same options.
-    bodies_pos: Option<usize>,
+    /// The bodies, encoded, when they are of the same files under the same options.
+    bodies: Option<SharedBytes>,
     context: Context,
     generation: u32,
 }
@@ -45,9 +43,8 @@ impl Kept {
         edits: &[Edit],
         sources: &SourceMap,
     ) -> bool {
-        let Some(pos) = self.bodies_pos.take() else { return false };
-        let tail = &self.payload.as_slice()[pos..];
-        let mut d = self.context.decoder(tail, self.payload.slice(pos..self.payload.len()));
+        let Some(kept) = self.bodies.take() else { return false };
+        let mut d = self.context.decoder(kept.as_slice(), kept.clone());
         let read = bodies
             .read(&mut d, edits, sources)
             .and_then(|()| memory.read(&mut d, edits, sources))
@@ -109,9 +106,8 @@ fn read(payload: SharedBytes, db: &mut Db) -> DResult<Option<Kept>> {
         }
     }
     let context = d.context();
-    let bodies_pos = (same_program && generation < GENERATIONS).then_some(d.pos());
-    drop(d);
-    Ok(Some(Kept { payload, syntax, bodies_pos, context, generation }))
+    let bodies = if same_program && generation < GENERATIONS { d.rest() } else { None };
+    Ok(Some(Kept { syntax, bodies, context, generation }))
 }
 
 /// Writes what the next process needs of `db`, whose analysis made `program`. `kept` is the file this one started from.
@@ -120,7 +116,7 @@ pub(crate) fn save(path: &Path, db: &Db, program: &Program, kept: Option<&Kept>)
     // Bodies that are written back as they were need the table they were written with.
     let continued = kept.filter(|kept| kept.generation < GENERATIONS);
     let mut e = match continued {
-        Some(kept) => Encoder::with_table_of(FileId(0), &kept.context),
+        Some(kept) => Encoder::with_table_of(FileId(0), &kept.context, Default::default()),
         None => Encoder::with_table(FileId(0)),
     };
     continued.map_or(0, |kept| kept.generation + 1).encode(&mut e);
