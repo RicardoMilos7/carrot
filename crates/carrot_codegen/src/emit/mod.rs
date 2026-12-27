@@ -135,6 +135,8 @@ pub(crate) struct Codegen<'ctx, 'a> {
     debug_assertions: bool,
     /// Whether the profile optimizes; the debug metadata records it (`spec/profiles.md`).
     optimized: bool,
+    /// Speed-oriented profile (O2/O3), where emitting guarded copies is acceptable.
+    speed_versions: bool,
     pub(crate) target_cpu: crate::CpuBaseline,
     /// Panic on integer overflow, unless a package's override turns it off (`spec/profiles.md`).
     overflow_checks: bool,
@@ -304,6 +306,7 @@ pub(super) enum SafepointMode {
 pub(crate) struct ProfileFlags {
     pub(crate) debug_assertions: bool,
     pub(crate) optimized: bool,
+    pub(crate) speed_versions: bool,
     pub(crate) overflow_checks: bool,
     pub(crate) packages: Vec<crate::PackageFlags>,
     /// A library rather than a program (`spec/library.md`).
@@ -379,6 +382,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             sources,
             debug_assertions: flags.debug_assertions,
             optimized: flags.optimized,
+            speed_versions: flags.speed_versions,
             target_cpu: crate::CpuBaseline::GENERIC,
             overflow_checks: flags.overflow_checks,
             package_flags: flags.packages,

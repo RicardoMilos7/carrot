@@ -79,7 +79,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
     /// carries its environment and a dynamic target: functions supplied by an archive or a
     /// different caller must keep working. Large target sets keep the original indirect call.
     pub(super) fn find_comparator_targets(&mut self, reached: &[bool]) {
-        if !self.optimized
+        if !self.speed_versions
             || self.library
             || self.debug.is_some()
             || self.partition.is_some_and(|(plan, _)| plan.caches_unit_ir())

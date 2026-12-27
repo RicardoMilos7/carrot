@@ -790,6 +790,7 @@ fn new_codegen<'ctx, 'a>(
         emit::ProfileFlags {
             debug_assertions: opts.debug_assertions,
             optimized: opts.opt_level.optimized(),
+            speed_versions: matches!(opts.opt_level, OptLevel::O2 | OptLevel::O3),
             overflow_checks: opts.overflow_checks,
             packages: opts.package_flags.clone(),
             library: opts.library,

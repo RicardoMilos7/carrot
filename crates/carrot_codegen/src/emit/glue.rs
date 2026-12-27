@@ -966,6 +966,7 @@ mod tests {
         let flags = ProfileFlags {
             debug_assertions: true,
             optimized: false,
+            speed_versions: false,
             overflow_checks: true,
             packages: Vec::new(),
             library: false,

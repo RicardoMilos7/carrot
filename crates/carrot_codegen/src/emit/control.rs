@@ -362,7 +362,8 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         body: &'a tir::Block,
         label: Option<&str>,
     ) -> GenResult<()> {
-        let narrowable = self.optimized
+        let narrowable = self.speed_versions
+            && self.debug.is_none()
             && self.triple.starts_with("x86_64-")
             && matches!(ity, tir::IntTy::U64 | tir::IntTy::Usize)
             && self.int_ty(ity).get_bit_width() == 64

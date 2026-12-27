@@ -37,7 +37,14 @@ priv fn floor_log2(n: usize): usize {
 // move values without invoking Clone, assignment destructors, or a comparator.
 priv unsafe fn swap_at<T>(ptr: CPtr<T>, a: usize, b: usize) {
     if a != b {
-        unsafe { __swap(&mut *(ptr + a), &mut *(ptr + b)) }
+        unsafe {
+            // The generic borrow checker cannot prove these offsets disjoint.
+            // Read each element exactly once, then initialize both holes before
+            // any user callback can observe them. This is safe even for Drop T.
+            let left = __read(ptr + a)
+            __write(ptr + a, __read(ptr + b))
+            __write(ptr + b, left)
+        }
     }
 }
 
@@ -57,7 +64,7 @@ priv unsafe fn insertion_sort_ptr<T, F: FnMut(&T, &T): Ordering>(
     hi: usize,
     f: &mut F,
 ) {
-    if hi <= lo + 1 {
+    if hi - lo <= 1 {
         return
     }
     unsafe {
