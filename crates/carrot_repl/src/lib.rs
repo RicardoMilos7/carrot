@@ -197,7 +197,7 @@ impl<'a, 'n> Repl<'a, 'n> {
         // A session's package layout is fixed when its database opens, so a `use json` that the layout lacks reopens
         // it with the text as it now stands; the official package then joins the build as it does from a file
         // (`spec/packages.md`, PKG15).
-        let wanted = carrot_query::package::official_uses(&text);
+        let wanted = carrot_query::package::implicit_uses(&text);
         if wanted.iter().any(|name| !self.official.contains(name))
             && let Ok(db) = Db::from_files(&[(SESSION_FILE, &text)], self.options.clone())
         {

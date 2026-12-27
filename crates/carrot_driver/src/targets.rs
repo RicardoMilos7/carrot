@@ -138,7 +138,12 @@ pub(crate) fn stage_wrapper(
 
     // Write wrapper `carrot.toml`.
     let wrapper_name = format!("__carrot_{}_{}", target.kind.dir_name(), sanitize_ident(&target.name));
-    let mut toml = format!("[package]\nname = \"{wrapper_name}\"\nversion = \"0.1.0\"\n");
+    let mut toml = format!("[package]\nname = \"{wrapper_name}\"\n");
+    // Code in examples, integration tests, and benches belongs to the declaring package, not the
+    // staging wrapper. Preserve its resolved (possibly inherited or absent) version for CTFE.
+    if let Some(version) = manifest.as_ref().and_then(|m| m.version.as_deref()) {
+        toml.push_str(&format!("version = {}\n", carrot_query::lockfile::quote(version)));
+    }
 
     let abs_pkg = pkg_dir.canonicalize().unwrap_or_else(|_| pkg_dir.to_path_buf());
     let has_lib = pkg_dir.join("src").join("lib.ct").is_file();

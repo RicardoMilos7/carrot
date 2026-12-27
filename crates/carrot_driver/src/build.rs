@@ -502,8 +502,9 @@ pub(crate) fn merge_generated(package: &mut PackageFiles, out_src: &Path) -> Res
     if !out_src.is_dir() {
         return Ok(());
     }
-    let generated = package::discover_modules_under(out_src)
+    let mut generated = package::discover_modules_under(out_src)
         .map_err(|message| Failure::new(Code::BUILD_OUTPUT, format!("package `{}`: {message}", package.name)))?;
+    package.prepare_generated_metadata(&mut generated);
     for module in &generated {
         if package.modules.iter().any(|existing| existing.path == module.path) {
             let name = module.path.join(".");

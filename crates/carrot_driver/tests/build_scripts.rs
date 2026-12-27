@@ -637,3 +637,37 @@ fn compiler_minimum_is_checked_offline_before_build_scripts_or_sources() {
     write(&nested_toml, &format!("{nested_manifest}carrot-version = \"0.0.1\"\n"));
     succeed(&carrot(app, &["check", "--offline", "."]), "checking a compatible compiler floor");
 }
+
+#[test]
+fn generated_source_can_import_or_supply_package_metadata() {
+    let temp = TempDir::new("pkg-version");
+    let app = temp.path().join("app");
+    let run = temp.path().join("run");
+    let script = generating_script(
+        "generating release",
+        "release.ct",
+        "use package_info\nconst RELEASE: str = package_info.version orelse \"dev\"\n",
+    );
+    package(&app, "app", &manifest("app"), Some(&script), "use release\nfn main() { println(release.RELEASE) }\n");
+    for _ in 0..2 {
+        // --emit-deps forces frontend execution even when the executable cache is fresh, so the
+        // second pass exercises merging cached build-script output, not merely running a binary.
+        let deps = run.join("inputs.txt");
+        let out = carrot(&run, &["build", path_text(&app), "--emit-deps", path_text(&deps)]);
+        succeed(&out, "the only metadata import is in generated output");
+        let exe = run.join("app").with_extension(std::env::consts::EXE_EXTENSION);
+        let program = Command::new(exe).output().unwrap();
+        succeed(&program, "the program with generated metadata");
+        assert_eq!(stdout(&program).trim(), "0.1.0");
+    }
+    // A user-supplied generated module takes priority over the implicit one: two copies would
+    // be an ambiguous or duplicate module. Real source-vs-generated conflicts still error.
+    write(&app.join("src/main.ct"), "use package_info\nfn main() { println(package_info.custom()) }\n");
+    write(
+        &app.join("build.ct"),
+        &generating_script("generating custom info", "package_info.ct", "fn custom(): str { \"custom\" }\n"),
+    );
+    let out = carrot(&run, &["run", path_text(&app)]);
+    succeed(&out, "explicit generated package_info wins");
+    assert_eq!(stdout(&out).trim(), "custom");
+}

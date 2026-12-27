@@ -616,8 +616,16 @@ pub(crate) fn try_fast_hit_bin(
             if dir_bd_digest(&path) != hash {
                 return None;
             }
+        } else if let Some(rest) = line.strip_prefix("inherited-version ") {
+            let (hash, rel) = rest.split_once(' ')?;
+            // Resolve through the member, not the former root path, so changed workspace membership
+            // and invalid inheritance also miss the cache (PKG65). Never read this for plain builds.
+            let manifest = carrot_query::package::parse_manifest(&resolve_rel(&package_dir, rel)).ok()?;
+            if carrot_sha256::hex(manifest.version?.as_bytes()) != hash {
+                return None;
+            }
         } else if line.starts_with("virtual ") {
-            // Virtual in-memory modules (like the generated `features` module) depend solely on `features` + `manifest`.
+            // Generated features and manifest facts are covered by features, manifest and inherited-version.
         } else if let Some(rest) = line.strip_prefix("rust-lib ") {
             let (hash, lib) = rest.split_once(' ')?;
             if digest(Path::new(lib)) != hash {
@@ -739,6 +747,19 @@ fn fingerprint_body(
         if let Some(dir) = &package.dir {
             let manifest = dir.join("carrot.toml");
             lines.push(format!("manifest {} {}", digest(&manifest), relative(package_dir, &manifest)));
+            // A direct or absent version is covered by the member manifest above. For an
+            // inherited const only, capture its effective value, not the entire workspace file:
+            // unrelated changes to another member or workspace field must not invalidate it.
+            if package.uses_manifest_version()
+                && carrot_query::workspace::inherits_version(dir).unwrap_or(true)
+                && let Some(version) = &package.version
+            {
+                lines.push(format!(
+                    "inherited-version {} {}",
+                    carrot_sha256::hex(version.as_bytes()),
+                    relative(package_dir, &manifest)
+                ));
+            }
             let src_dir = dir.join("src");
             if src_dir.is_dir() {
                 lines.push(format!("dir {} {}", dir_bd_digest(&src_dir), relative(package_dir, &src_dir)));

@@ -574,3 +574,59 @@ fn issue_1783_doc_tests_reuse_pinned_dependencies() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Resolve a real compile-time expression in each declaring package, including after a warm
+/// build changes only the workspace manifest. No source embedding or runtime filesystem access.
+#[test]
+fn issue_2148_package_local_manifest_constants() {
+    let root = temp_dir("2148");
+    let home = root.join("home");
+    let app = root.join("app");
+    let lib = root.join("helper");
+    let workspace = |version| {
+        format!("[workspace]\nmembers = [\"app\", \"helper\"]\n[workspace.package]\nversion = \"{version}\"\n")
+    };
+    write_file(&root.join("carrot.toml"), &workspace("1.2.3"));
+    write_file(
+        &app.join("carrot.toml"),
+        "[package]\nname = \"app\"\nversion.workspace = true\n[dependencies]\nhelper = { path = \"../helper\" }\n",
+    );
+    write_file(&lib.join("carrot.toml"), "[package]\nname = \"helper\"\nversion = \"4.5.6\"\n");
+    write_file(
+        &lib.join("src/lib.ct"),
+        "use package_info\nconst RELEASE: str = package_info.version orelse \"dev\"\nfn own(): str { RELEASE }\n",
+    );
+    write_file(
+        &app.join("src/main.ct"),
+        "use package_info\nuse helper\nconst RELEASE: str = package_info.version orelse \"dev\"\nfn main() { println(RELEASE); println(helper.own()) }\n",
+    );
+    let standalone = "use package_info\nconst VERSION: str = package_info.version orelse \"no-version\"\nfn main() { println(VERSION) }\n";
+    write_file(&app.join("examples/version.ct"), standalone);
+    let run = |cwd: &Path, args: &[&str], text: &str| {
+        let out = carrot(args, cwd, &home, &[]);
+        assert!(out.status.success(), "{args:?} in {cwd:?}: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n").trim(), text);
+    };
+    run(&app, &["run"], "1.2.3\n4.5.6");
+    run(&app, &["run"], "1.2.3\n4.5.6");
+    // Only the inheriting app, not the explicit-version path library, has an extra input.
+    let fingerprint = root.join("target/carrot/debug/bin/app.fingerprint");
+    let inputs = std::fs::read_to_string(&fingerprint).unwrap();
+    let inherited: Vec<_> = inputs.lines().filter(|line| line.starts_with("inherited-version ")).collect();
+    assert_eq!(inherited.len(), 1, "{inherited:?}");
+    assert!(inherited[0].ends_with(" carrot.toml"), "{inherited:?}");
+    write_file(&root.join("carrot.toml"), &format!("{}license = \"MIT\"\n", workspace("1.2.3")));
+    run(&app, &["run"], "1.2.3\n4.5.6");
+    assert_eq!(std::fs::read_to_string(fingerprint).unwrap(), inputs, "unrelated workspace fields have no effect");
+    write_file(&root.join("carrot.toml"), &workspace("2.0.0"));
+    run(&app, &["run"], "2.0.0\n4.5.6");
+    run(&app, &["run", "--example", "version"], "2.0.0");
+
+    let unversioned = root.join("standalone");
+    write_file(&unversioned.join("carrot.toml"), "[package]\nname = \"unversioned\"\n");
+    write_file(&unversioned.join("src/main.ct"), standalone);
+    run(&unversioned, &["run"], "no-version");
+    write_file(&app.join("script.ct"), standalone);
+    run(&app, &["run", "script.ct"], "no-version");
+    std::fs::remove_dir_all(&root).unwrap();
+}

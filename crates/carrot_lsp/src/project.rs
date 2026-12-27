@@ -235,9 +235,28 @@ impl Package {
         let request = if root.is_dir() { features } else { &default_features };
         // Read before the graph is: a lockfile replaced in between then differs from these pins, and its change
         // notification loads the package again.
-        let entry_inputs = ForeignProbe::entry_inputs(root);
+        let mut entry_inputs = ForeignProbe::entry_inputs(root);
         let lock = read_lock(root)?;
         let mut workspace = package::load_for_tests_with_texts_and_features(root, texts, request)?;
+        // Some clients do not send watched-file notifications. The normal bounded disk probe
+        // tracks member manifests; add a root only if it supplies an imported constant (PKG65).
+        for p in &workspace.packages {
+            if p.uses_manifest_version()
+                && let Some(dir) = &p.dir
+                && workspace::inherits_version(dir)?
+                && let Some(root) = workspace::root_of(dir)?
+            {
+                let path = root.join(workspace::MANIFEST);
+                if !entry_inputs.iter().any(|(existing, _)| existing == &path) {
+                    let stamp = FileStamp::read(&path);
+                    // A concurrent edit between initial graph discovery and this stamp also forces
+                    // a refresh. At the next poll an existing root cannot match a missing stamp.
+                    let same =
+                        package::parse_manifest(&dir.join(workspace::MANIFEST)).is_ok_and(|m| m.version == p.version);
+                    entry_inputs.push((path, if same { stamp } else { None }));
+                }
+            }
+        }
         package::rust_cache::attach(&mut workspace);
         let mut overrides: HashMap<PathBuf, String> = HashMap::new();
         for p in &workspace.packages {
@@ -370,7 +389,7 @@ impl Package {
             return false;
         }
         let Some(text) = self.db.file_text(path) else { return false };
-        let wanted = package::official_uses(text);
+        let wanted = package::implicit_uses(text);
         if wanted.is_empty() {
             return false;
         }
