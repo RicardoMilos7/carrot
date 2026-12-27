@@ -117,3 +117,72 @@ define i32 @probe_calls() {{
         assert_eq!(calls.call(), 1);
     }
 }
+
+#[test]
+fn platform_contracts_enable_only_the_lanes_the_os_can_certify() {
+    let dst = |s| Target::parse(s).unwrap();
+    let generic = CpuBaseline::GENERIC;
+    let android = dst("x86_64-linux-android");
+    assert!(possible(android, generic, CRCC));
+    assert!(!possible(android, generic, CRC) && !possible(android, generic, SHA));
+    assert!(!possible(android, generic, WIDE));
+    assert!(!ir(android, generic).contains("xgetbv"));
+    assert!(possible(android, generic.with_features("+sha").unwrap(), SHA));
+
+    let mac = dst("x86_64-apple-darwin");
+    let code = ir(mac, generic);
+    assert!(possible(mac, generic, WIDE) && possible(mac, generic, CRCC));
+    assert!(code.contains("hw.optional.avx2_0") && code.contains("hw.optional.sse4_2"));
+    assert!(!possible(mac, generic, SHA) && !possible(mac, generic, CRC));
+    assert!(!code.contains("hw.optional.sse4_1"));
+    assert!(ir(mac, generic.with_features("+pclmul").unwrap()).contains("hw.optional.sse4_1"));
+
+    let ios = ir(dst("aarch64-apple-ios"), generic);
+    assert!(ios.contains("hw.optional.armv8_crc32"));
+    assert!(!ios.contains("cpuid"));
+}
+
+#[test]
+fn unavailable_or_truncated_apple_selectors_do_not_certify_an_instruction() {
+    LlvmTarget::initialize_native(&InitializationConfig::default()).unwrap();
+    let cx = Context::create();
+    let helper = include_str!("apple-query.ll.in").replace("declare i32 @sysctlbyname(ptr, ptr, ptr, ptr, i64)", "");
+    let text = format!(
+        "{helper}
+@rc = internal global i32 0
+@width = internal global i64 0
+@answer = internal global i32 0
+define i32 @sysctlbyname(ptr %key, ptr %out, ptr %len, ptr %in, i64 %n) {{
+  %v = load i32, ptr @answer
+  store i32 %v, ptr %out
+  %size = load i64, ptr @width
+  store i64 %size, ptr %len
+  %r = load i32, ptr @rc
+  ret i32 %r
+}}
+define i32 @query(i32 %err, i64 %n, i32 %answer) {{
+  store i32 %err, ptr @rc
+  store i64 %n, ptr @width
+  store i32 %answer, ptr @answer
+  %res = call i1 @carrot.cpu.apple(ptr null)
+  %v = zext i1 %res to i32
+  ret i32 %v
+}}
+"
+    );
+    let text = text.replace("@sysctlbyname(", "@mock_selector(");
+    let bytes = MemoryBuffer::create_from_memory_range_copy(text.as_bytes(), "apple-selector");
+    let module = cx.create_module_from_ir(bytes).unwrap();
+    module.verify().unwrap();
+    let engine = module.create_jit_execution_engine(OptimizationLevel::Default).unwrap();
+    type Query = unsafe extern "C" fn(i32, u64, i32) -> u32;
+    // SAFETY: this mock accepts exactly the three by-value integers in the IR.
+    let query = unsafe { engine.get_function::<Query>("query") }.unwrap();
+    for rc in [0, -1, 1] {
+        for size in [0, 1, 4, 8] {
+            for value in [-1, 0, 1, 2] {
+                assert_eq!(unsafe { query.call(rc, size, value) }, u32::from(rc == 0 && size == 4 && value > 0));
+            }
+        }
+    }
+}

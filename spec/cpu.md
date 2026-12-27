@@ -158,7 +158,7 @@ instructions. See the [paired validation and parsing workloads](../benches/ascii
 Both guards share one atomic feature mask across the code units in a linked program. An independently
 loaded dynamic library may probe once for its own linked image. A concurrent or reentrant caller during
 initialization uses the scalar path without waiting. x86-64 always permits its architectural SSE2 baseline. AVX2 is only a
-candidate with an explicit x86-64-v3/v4 or `+avx2` deployment promise, or Windows' system-wide processor-feature flag.
+candidate with an explicit x86-64-v3/v4 or `+avx2` deployment promise, or the system-wide Windows/macOS processor-feature indication.
 It additionally requires CPUID XSAVE, OSXSAVE, AVX, XCR0 XMM/YMM state and AVX2. A CPUID sample from one core
 is **not** enough to certify an entire heterogeneous Linux machine; a generic Linux build therefore stays
 with SSE2 regardless of the build machine. ARM64 uses the system's Advanced SIMD indication (Linux/Android
@@ -185,13 +185,15 @@ package's portable code hashes the rest, and all of it when the kernel took none
   never enable one missing from the shared mask.
 - x86-64 intersects CPUID with instructions promised on *every* deployment CPU. CRC32C may use the x86-64-v2
   (or later) baseline. The SHA kernel needs SHA plus SSSE3/SSE4.1; the IEEE CRC kernel needs PCLMULQDQ plus
-  SSE4.1. Neither SHA nor PCLMULQDQ is implied by x86-64-v3/v4. On Windows the OS flags may certify SSE4.1
-  and SSE4.2, but not SHA/PCLMUL. Other x86 systems without a process-wide guarantee default to the portable
+  SSE4.1. Neither SHA nor PCLMULQDQ is implied by x86-64-v3/v4. The [Android x86-64 ABI](https://developer.android.com/ndk/guides/abis#86-64) guarantees SSE4.1 and SSE4.2.
+  On Windows the [processor-feature flags](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-isprocessorfeaturepresent) and on Intel macOS the OS `hw.optional` queries may certify SSE4.1,
+  SSE4.2 and AVX2, but not SHA/PCLMUL. Other x86 systems without a process-wide guarantee default to the portable
   hash path. To retain acceleration in a known homogeneous fleet, set the exact [profile features](profiles.md#bp3-settings)
   (for example `target-features = "+sse4.2,+pclmul,+sha"`); do **not** make this promise for generic distributions.
   Unlike the old single-core CPUID cache, this remains safe if a thread moves to another core. An ineligible x86
   kernel is not emitted. Text scanning still uses its x86-64 SSE2 baseline.
-- arm64 asks the operating system: HWCAP on Linux and Android, `IsProcessorFeaturePresent` on Windows. Apple Silicon macOS permits both. The conservative iOS ABI path enables SHA-2 but does not assume CRC32.
+- arm64 asks the operating system: HWCAP on Linux and Android, `IsProcessorFeaturePresent` on Windows. Apple Silicon macOS permits both. iOS permits SHA-2, and checks the [system CRC selector](https://developer.apple.com/documentation/kernel/1387446-sysctlbyname/determining_instruction_set_characteristics);
+  missing selectors, sysctl errors, and malformed results keep CRC on the portable path.
 - Each kernel has its own LLVM feature attribute and is not inlined, so the rest of the program keeps the profile's
   baseline.
 
