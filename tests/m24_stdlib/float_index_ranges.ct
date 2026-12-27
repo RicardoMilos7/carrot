@@ -72,6 +72,13 @@ fn exits(start: u64, drops: &Shared<AtomicUsize>, early: bool): usize {
     total
 }
 fn main() {
+    // Strict operations, including signed zero and subnormal input: this change
+    // must not turn square roots into approximate reciprocals or flush to zero.
+    let sqrt32 = |bits: u32| f32.from_bits(black_box(bits)).sqrt().to_bits()
+    assert_eq(sqrt32(0x80000000), 0x80000000)
+    assert_eq(sqrt32(0x7f800000), 0x7f800000)
+    assert_eq(sqrt32(0x00000002), 0x1a800000)
+    assert(f32.from_bits(sqrt32(0xbf800000)).is_nan())
     let starts: [u64; 2] = [1, 4294967296]
     for lo in starts {
         let drops = Shared.new(AtomicUsize.new(0))

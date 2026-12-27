@@ -41,6 +41,8 @@ float arithmetic/`sqrtps`. It still emits the wide-range path and evaluates both
 No reciprocal-square-root estimate, reassociation or change to floating-point semantics is needed.
 In the small exported row-loop probe, the emitted f32 body grew from 585 to 840 bytes; the f64
 control remained 373 bytes. Code-size and debug profiles keep the original single path.
+Build the standalone `row_codegen.ct` probe with `--release --emit=asm,llvm-ir-opt` and inspect
+the `row32`, `row64`, `scalar32` and `scalar64` symbols to reproduce the comparison.
 
 Windows x64 COFF archive/assembly emission also produced `cvtdq2ps` and `sqrtps`. Apple Silicon
 Mach-O archive emission kept the ordinary AArch64 `fsqrt` and did not add an x86-specific variant.
