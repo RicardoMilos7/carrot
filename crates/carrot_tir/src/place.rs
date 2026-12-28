@@ -2,7 +2,7 @@
 
 use crate::ops::LocalId;
 use crate::query::TypeDefs;
-use crate::tree::{Block, Expr, ExprKind, MOVED_DEREF, Stmt};
+use crate::tree::{Block, Expr, ExprKind, Local, LocalKind, MOVED_DEREF, Stmt};
 use crate::ty::Ty;
 
 /// The local at the root of a place expression, looking through every field, index, and dereference.
@@ -24,6 +24,24 @@ pub fn through_view(e: &Expr) -> bool {
         ExprKind::DerefRef(_) | ExprKind::PtrDeref(_) => true,
         ExprKind::Index(base, _) => through_view(base) || matches!(base.ty, Ty::Slice(_)),
         ExprKind::Field(base, _) => through_view(base),
+        _ => false,
+    }
+}
+
+/// Whether nothing can write the storage of `e`, a place of the function with these `locals`, while a call runs: a
+/// binding that is never assigned again and holds its own value, or a part of one. A by-value argument read from such a
+/// place needs no copy of its own; any other place may change through a raw pointer before the callee
+/// reads its parameter (`spec/reference-parameters.md`, BP14).
+pub fn is_fixed_place(e: &Expr, locals: &[Local]) -> bool {
+    match &e.kind {
+        ExprKind::Local(id) => {
+            let local = &locals[id.0];
+            let aliases = matches!(local.kind, LocalKind::View | LocalKind::BorrowedParam)
+                || local.by_ref && local.kind != LocalKind::OwnParam;
+            !local.mutable && !aliases
+        }
+        ExprKind::Field(base, _) => is_fixed_place(base, locals),
+        ExprKind::Index(base, _) => matches!(base.ty, Ty::Array(..)) && is_fixed_place(base, locals),
         _ => false,
     }
 }

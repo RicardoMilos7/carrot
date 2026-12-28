@@ -6,6 +6,7 @@
 //! `c-header` is written by the C-header export (`export.rs`).
 
 use std::ffi::OsStr;
+use std::fs::{File, OpenOptions};
 use std::path::Path;
 
 use carrot_diag::Code;
@@ -137,6 +138,14 @@ pub(crate) fn dir_is_any_library(dir: &Path) -> bool {
     dir_is_library(dir) || carrot_query::package::is_source_library(dir)
 }
 
+/// Waits until no other build uses the staged library `name` in `bin`, and keeps the others out until the returned
+/// file is dropped (`spec/library.md`, LB3). The lock is on a file beside the library, which stays.
+pub(crate) fn staging_lock(bin: &Path, name: &str) -> std::io::Result<File> {
+    let file = OpenOptions::new().create(true).truncate(false).write(true).open(bin.join(format!(".{name}.lock")))?;
+    file.lock()?;
+    Ok(file)
+}
+
 /// The file name of `kind`'s artifact for the package `stem`, on the host the compiler builds for (`spec/library.md`,
 /// LB3): `NAME.lib` and `NAME.dll` on Windows, `libNAME.dylib` on macOS, `libNAME.so` elsewhere, and `libNAME.a` for a
 /// static library on Unix.
@@ -174,6 +183,21 @@ mod tests {
             Ok(lib) => lib,
             Err(failure) => panic!("the table is refused: {}", failure.message),
         }
+    }
+
+    /// Issue #2159: two builds of one library take turns with its staged file; two libraries do not wait for each other.
+    #[test]
+    fn builds_of_one_library_take_turns() {
+        let dir = std::env::temp_dir().join(format!("carrot-staging-lock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = staging_lock(&dir, "one.dll").unwrap();
+        let _other = staging_lock(&dir, "two.dll").unwrap();
+        let second = File::open(dir.join(".one.dll.lock")).unwrap();
+        assert!(matches!(second.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
+        drop(first);
+        second.lock().unwrap();
+        drop((second, _other));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

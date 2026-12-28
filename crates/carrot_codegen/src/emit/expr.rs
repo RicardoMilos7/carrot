@@ -1,5 +1,6 @@
 //! Expressions.
 
+use super::place::is_lvalue;
 use super::{Codegen, GenResult, Mode, llvm_err, undef};
 use carrot_tir::{self as tir, FloatTy, LocalKind, Ty, UnOp};
 use inkwell::AddressSpace;
@@ -158,11 +159,9 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         a: &'a tir::Expr,
     ) -> GenResult<Option<BasicValueEnum<'ctx>>> {
         let Some(p) = callee.params.get(i) else { return Ok(None) };
-        if callee.locals[p.0].by_ref || callee.locals[p.0].ref_param {
-            let ptr = match self.place_ptr(a)? {
-                Some(ptr) => ptr,
-                None => self.cx.ptr_type(AddressSpace::default()).get_undef(),
-            };
+        let local = &callee.locals[p.0];
+        if local.by_ref || local.ref_param {
+            let ptr = self.arg_address(a, local.by_ref && local.kind == LocalKind::OwnParam)?;
             return Ok(Some(ptr.into()));
         }
         let m = if callee.locals[p.0].kind == LocalKind::OwnParam { Mode::Move } else { Mode::Use };
@@ -171,6 +170,26 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             return Ok(None);
         }
         Ok(Some(self.need(v, &callee.locals[p.0].ty)))
+    }
+
+    /// The address an argument passed by address gives its callee. A parameter that borrows gets the place itself. A
+    /// `by_value` one owns a copy (BP1), so it gets the address of a copy, unless nothing can write the place.
+    pub(super) fn arg_address(&mut self, a: &'a tir::Expr, by_value: bool) -> GenResult<PointerValue<'ctx>> {
+        let Some(ptr) = self.place_ptr(a)? else {
+            return Ok(self.cx.ptr_type(AddressSpace::default()).get_undef());
+        };
+        if by_value && is_lvalue(a) && !carrot_tir::place::is_fixed_place(a, self.locals) {
+            return self.copy_of(ptr, &a.ty);
+        }
+        Ok(ptr)
+    }
+
+    /// The address of a new copy of the `Copy` value at `ptr`.
+    pub(super) fn copy_of(&mut self, ptr: PointerValue<'ctx>, ty: &Ty) -> GenResult<PointerValue<'ctx>> {
+        let Some(t) = self.llvm_ty(ty) else { return Ok(ptr) };
+        let slot = self.alloca(t, "arg.copy")?;
+        self.copy_bits(slot, ptr, ty)?;
+        Ok(slot)
     }
 
     /// Makes an evaluated argument a temporary of the statement, so that leaving the function drops it, and returns

@@ -139,6 +139,16 @@ The 16-region bound and owned bridge snapshot keep OS hit tests free of applicat
 callbacks or borrowed frame data. Named `Client` regions preserve interactive input inside a
 larger `Drag` rectangle. Unsupported icon/hit capabilities are not silently emulated; Wayland icon support depends on its toplevel icon protocol.
 
+`RunOptions.corners` and `outline` ask for the corners and the outline that the system draws, before the first show;
+`Desktop.set_corners` and `set_outline` change one and keep the other, and `NativeRunner.request_frame` sets both. Only
+Windows 11 supports them (`spec/window.md`, WIN20). Elsewhere the options are ignored and the calls return
+`UnsupportedPlatform`. `DesktopFeature.WindowFrame` reports it.
+
+While the user drags a window's edge, `Runner`, `WindowSet` and `NativeRunner` lay out and present the window at each
+size the system reports (WIN19), in software and on the GPU. Timers, messages and other windows wait until the drag ends,
+which itself draws nothing more; neither does a move that keeps the size and the scale. Tests: the resize drags in
+`packages/radish/src/desktop_service_tests.ct`.
+
 The pure-Carrot transport tests in `packages/window/src/native_transport_tests.ct` and the headless backend
 test API cover lifetime contracts, not actual platform window manager policies.
 
@@ -653,6 +663,12 @@ and an active assistive client are different states. A matching symbol set is
 not introspection of a runtime's exact version or origin and is not evidence
 of screen-reader behavior.
 
+`NativeAccess` is that native transport for a program with its own
+`NativeEventLoop`: it opens on a hidden window, `update` publishes a tree while
+something listens, and `next` returns the requests for `access_action`. Without a
+provider, or on a window it cannot serve, its status is `Unavailable` and its
+calls do nothing. Tests: `native_access.ct`.
+
 `tests/check_accesskit_provider.py` runs the offline provider integrity
 fixtures and, on supported Linux architectures, a staged controlled-mock
 loader/adapter name/action/retirement smoke. Existing native package checks
@@ -758,7 +774,7 @@ messages through one `events(key, map)` subscription.
 `NativeRunner.desktop_capabilities()` returns a `DesktopCapabilities` snapshot
 for one window. `status(feature)` answers each `DesktopFeature` (clipboard,
 image clipboard, input method, file dialogs, file drop, tray, message box,
-touch, pen, gamepad, system theme, hit regions and GPU) with a
+touch, pen, gamepad, system theme, hit regions, window frame and GPU) with a
 `FeatureStatus`: `Supported`, `Unavailable(reason)` or `Unknown(reason)`. The
 `CapabilityReason` is one of `Provider` (this backend does not implement it),
 `Policy` (the app switched it off), `NotMounted` (the window is closed or has

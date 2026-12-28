@@ -306,6 +306,95 @@ mod tests {
         }
     }
 
+    /// A thread that ends frees its alternate signal stack, after it put back the one it had before (issue #2157). The
+    /// calls are mocked, so every CI host checks both layouts of `stack_t`.
+    #[test]
+    fn a_unix_thread_restores_and_frees_its_signal_stack() {
+        use inkwell::OptimizationLevel;
+        use inkwell::targets::{InitializationConfig, Target};
+        use std::sync::Mutex;
+
+        #[derive(Default, Debug, PartialEq)]
+        struct Calls {
+            allocated: usize,
+            freed: Vec<usize>,
+            // The base and the size of each stack that was set.
+            set: Vec<(usize, u64)>,
+            size_at: usize,
+            refused: bool,
+        }
+        static CALLS: Mutex<Calls> =
+            Mutex::new(Calls { allocated: 0, freed: Vec::new(), set: Vec::new(), size_at: 0, refused: false });
+
+        const STACK: usize = 0x1000;
+        extern "C" fn malloc(_size: u64) -> usize {
+            CALLS.lock().unwrap().allocated += 1;
+            STACK
+        }
+        extern "C" fn free(at: usize) {
+            CALLS.lock().unwrap().freed.push(at);
+        }
+        extern "C" fn sigaltstack(new: *const u8, old: *mut u8) -> i32 {
+            let mut calls = CALLS.lock().unwrap();
+            if calls.refused {
+                return -1;
+            }
+            let size_at = calls.size_at;
+            // SAFETY: the tested IR passes a complete 24-byte `stack_t`, and one or none to fill in.
+            unsafe {
+                calls.set.push((new.cast::<usize>().read(), new.add(size_at).cast::<u64>().read()));
+                if !old.is_null() {
+                    old.write_bytes(0, 24);
+                }
+            }
+            0
+        }
+        extern "C" fn body(_env: usize, _run: bool) {
+            assert!(CALLS.lock().unwrap().freed.iter().all(|at| *at != STACK), "the stack was freed too early");
+        }
+
+        Target::initialize_native(&InitializationConfig::default()).unwrap();
+        let text = UNIX_IR.replace("\r\n", "\n");
+        let (_, main) = text.split_once("define ptr @carrot_rt_thread_main(").unwrap();
+        let (main, _) = main.split_once("\n}\n").unwrap();
+        // `ss_size` is after the flags on Linux and before them on Darwin.
+        for size_at in [16, 8] {
+            let ir = format!(
+                "declare ptr @malloc(i64)\ndeclare void @free(ptr)\ndeclare i32 @sigaltstack(ptr, ptr)\n\
+                 define ptr @carrot_rt_thread_main({main}\n}}\n"
+            )
+            .replace("@SS_SIZE@", &size_at.to_string())
+            .replace("@malloc(", "@model_malloc(")
+            .replace("@free(", "@model_free(")
+            .replace("@sigaltstack(", "@model_sigaltstack(");
+            let cx = Context::create();
+            let bytes = MemoryBuffer::create_from_memory_range_copy(ir.as_bytes(), "thread-main");
+            let module = cx.create_module_from_ir(bytes).unwrap();
+            module.verify().unwrap();
+            let engine = module.create_jit_execution_engine(OptimizationLevel::Default).unwrap();
+            for (name, at) in [
+                ("model_malloc", malloc as *const () as usize),
+                ("model_free", free as *const () as usize),
+                ("model_sigaltstack", sigaltstack as *const () as usize),
+            ] {
+                engine.add_global_mapping(&module.get_function(name).unwrap(), at);
+            }
+            type Main = unsafe extern "C" fn(*const usize) -> usize;
+            // SAFETY: the isolated module has this exact entry ABI and reads two pointers from its argument.
+            let main = unsafe { engine.get_function::<Main>("carrot_rt_thread_main") }.unwrap();
+            for refused in [false, true] {
+                *CALLS.lock().unwrap() = Calls { size_at, refused, ..Calls::default() };
+                let argument = [body as *const () as usize, 0];
+                unsafe { main.call(argument.as_ptr()) };
+                let calls = CALLS.lock().unwrap();
+                assert_eq!(calls.allocated, 1);
+                assert_eq!(calls.freed, [argument.as_ptr() as usize, STACK], "refused: {refused}");
+                let set: &[(usize, u64)] = if refused { &[] } else { &[(STACK, 65536), (0, 65536)] };
+                assert_eq!(calls.set, set);
+            }
+        }
+    }
+
     /// The Windows stack-overflow filter runs on what is left of the overflowing stack. A task runs on a fiber on a
     /// worker thread, neither of which is the main thread that reserves a guarantee in `runtime.rs`, so each must
     /// reserve its own or `panic: stack overflow` is sometimes never written

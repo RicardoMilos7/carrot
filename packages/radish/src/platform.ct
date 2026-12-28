@@ -3,8 +3,7 @@
 priv use std.cstring.CString
 priv use std.io.IoError
 
-priv use window.{RawWindowHandle, WindowError, WindowId}
-priv use window.CursorIcon
+priv use window.{CursorIcon, RawWindowHandle, WindowCorners, WindowError, WindowId}
 
 priv use app_preferences.save_atomic
 priv use platform_control.{
@@ -28,6 +27,8 @@ c {
         resizable: i32,
         space: u32,
         decorated: i32,
+        corners: i32,
+        outline: i32,
     ): u32
     priv fn carrot_ui_close(id: u32)
     priv fn carrot_ui_error(): CPtr<CChar>
@@ -44,6 +45,7 @@ c {
     priv fn carrot_ui_window_geometry(id: u32, fields: CPtr<i32>): i32
     priv fn carrot_ui_window_icon(id: u32, size: i32, rgba: CPtr<u8>, length: usize): i32
     priv fn carrot_ui_window_hit_regions(id: u32, regions: CPtr<i32>, count: usize): i32
+    priv fn carrot_ui_window_frame(id: u32, corners: i32, outline: i32): i32
 }
 
 fn last_error(): String {
@@ -55,6 +57,25 @@ fn checked(ok: i32): Result<(), WindowError> {
         return Result.Err(WindowError.BackendError(last_error()))
     }
     Result.Ok(())
+}
+
+// What the native frame call takes for "leave this as it is".
+priv const FRAME_KEEP: i32 = -2
+
+priv fn corners_code(corners: WindowCorners): i32 {
+    match corners {
+        WindowCorners.System => 0,
+        WindowCorners.Square => 1,
+        WindowCorners.Round => 2,
+        WindowCorners.RoundSmall => 3,
+    }
+}
+
+priv fn outline_code(outline: Option<u32>): i32 {
+    match outline {
+        Option.Some(color) => (color >> 8) as i32,
+        Option.None => -1,
+    }
 }
 
 priv fn control_result(result: i32): Result<(), WindowError> {
@@ -162,6 +183,11 @@ DesktopMetrics {
     fn logical_height(&self): f64 {
         (self.height as f64) / self.scale
     }
+
+    // Whether a frame drawn for `other` still fits: only the place on the desktop may differ.
+    priv fn same_surface(&self, other: DesktopMetrics): bool {
+        self.width == other.width && self.height == other.height && self.scale == other.scale
+    }
 }
 
 /// Non-owning surface descriptor for the GPU package.
@@ -237,9 +263,11 @@ Desktop {
         placement: Option<WindowPlacement>,
         physical: bool = false,
         decorated: bool = true,
+        corners: WindowCorners = WindowCorners.System,
+        outline: Option<u32> = Option.None,
     ): Result<Desktop, WindowError> {
         let space: u32 = if placement.is_some() { 0 } else if physical { 2 } else { 1 }
-        let host = Desktop.create(title, width, height, 0, resizable, space, decorated)?
+        let host = Desktop.create(title, width, height, 0, resizable, space, decorated, corners, outline)?
         if let Option.Some(saved) = placement {
             let flag: i32 = if saved.state.maximized { 1 } else { 0 }
             checked(unsafe { carrot_ui_restore(host.number(), saved.state.x, saved.state.y, flag) })?
@@ -258,6 +286,8 @@ Desktop {
         resizable: bool,
         space: u32,
         decorated: bool = true,
+        corners: WindowCorners = WindowCorners.System,
+        outline: Option<u32> = Option.None,
     ): Result<
         Desktop,
         WindowError,
@@ -275,6 +305,8 @@ Desktop {
                 if resizable { 1 } else { 0 },
                 space,
                 if decorated { 1 } else { 0 },
+                corners_code(corners),
+                outline_code(outline),
             )
         }
         if raw == 0 {
@@ -465,6 +497,44 @@ Desktop {
         }
         let result = unsafe { carrot_ui_window_hit_regions(self.number(), (&fields[0]) as CPtr<i32>, regions.len()) }
         control_result(result)
+    }
+
+    /// Change the corners the system gives this window, and keep its outline. The system rounds the window itself, so
+    /// its shadow follows the corners and the application still draws a rectangle. A maximized or fullscreen window
+    /// has square corners until it is restored.
+    ///
+    /// Only Windows 11 can do this. Elsewhere it returns `UnsupportedPlatform` and changes nothing.
+    ///
+    /// ```
+    /// use radish.{Desktop, WindowCorners}
+    /// fn soften(host: &Desktop): bool {
+    ///     host.set_corners(WindowCorners.Round).is_ok()
+    /// }
+    /// ```
+    fn set_corners(&self, corners: WindowCorners): Result<(), WindowError> {
+        self.set_frame(corners_code(corners), FRAME_KEEP)
+    }
+
+    /// Change the colour of the thin outline the system draws around this window, for instance when the theme
+    /// changes, and keep its corners. The colour is `0xRRGGBBAA` as in a `Theme`; its alpha is ignored. `None` is the system's own outline.
+    ///
+    /// Only Windows 11 can do this. Elsewhere it returns `UnsupportedPlatform` and changes nothing.
+    ///
+    /// ```
+    /// use radish.{Desktop, Theme}
+    /// fn follow(host: &Desktop, theme: &Theme): bool {
+    ///     host.set_outline(Option.Some(theme.border)).is_ok()
+    /// }
+    /// ```
+    fn set_outline(&self, outline: Option<u32>): Result<(), WindowError> {
+        self.set_frame(FRAME_KEEP, outline_code(outline))
+    }
+
+    priv fn set_frame(&self, corners: i32, outline: i32): Result<(), WindowError> {
+        if self.number() == 0 {
+            return Result.Err(WindowError.InvalidHandle)
+        }
+        control_result(unsafe { carrot_ui_window_frame(self.number(), corners, outline) })
     }
 
     /// Whether the system has requested a dark theme.

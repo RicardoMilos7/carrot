@@ -5,6 +5,7 @@
 use crate::memory::Memory;
 use crate::value::{Place, Root, Step, Value};
 use carrot_diag::Span;
+use carrot_tir::place::is_fixed_place;
 use carrot_tir::{
     self as tir, BindMode, Block, Builtin, Expr, ExprKind as K, FuncId, Local, LocalKind, Method, Pat, Program, Stmt,
     Ty, TypeDefs,
@@ -1275,7 +1276,11 @@ impl<'p, 'c> Interp<'p, 'c> {
             } else {
                 Slot::Val(Value::Borrow(Box::new(self.eval(arg, Mode::Use)?.deref())))
             }
-        } else if local.by_ref && Self::is_place(arg) {
+        } else if local.by_ref
+            && Self::is_place(arg)
+            // A by-value argument is a copy, unless nothing can write the place while the call runs.
+            && (local.kind != LocalKind::OwnParam || is_fixed_place(arg, self.frame().locals))
+        {
             Slot::Alias(self.eval_place(arg)?)
         } else {
             if local.by_ref {

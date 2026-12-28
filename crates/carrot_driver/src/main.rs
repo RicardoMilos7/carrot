@@ -2863,7 +2863,11 @@ fn compile_under_policy(
                 eprintln!("error: cannot create {}: {e}", bin.display());
                 return Err(ExitCode::from(2));
             }
-            let staged = bin.join(library::file_name(library.kind, &loaded.stem));
+            let name = library::file_name(library.kind, &loaded.stem);
+            let staged = bin.join(&name);
+            // The staged file keeps its name, which the linker records in a shared library, so two builds of one
+            // library take turns with it until each has its copy. A file system without locks builds as before.
+            let _turn = library::staging_lock(&bin, &name).ok();
             write_library(&program, &sources, &loaded, &staged, options, &rust_libs, library.kind)?;
             if staged != output
                 && let Err(e) = std::fs::copy(&staged, &output)

@@ -363,6 +363,44 @@ interactive content under a stationary pointer. Check system title bar, resizing
 icon, DPI and focus on the actual
 desktops you ship. The headless fixture only verifies the bridge contract.
 
+### Round corners, an outline and a shadow
+
+On Windows 11 the system can round a window without decorations, draw a thin
+outline around it and give it a shadow. Ask for them when you open the window, so
+they are there from its first frame:
+
+```carrot no-run
+use radish.{App, RunOptions, Theme, WindowCorners}
+
+fn open_frameless<A: App<M>, M: Clone>(model: A): Result<()> {
+    let mut runner = RunOptions<A, M>
+        .new("Notes")
+        .decorations(false)
+        .corners(WindowCorners.Round)
+        .outline(Theme.light().border)
+        .open(model)?
+    // Later, for instance when the theme changes.
+    if runner.desktop().set_outline(Option.Some(Theme.dark().border)).is_err() {
+        println("Draw the outline in the view instead")
+    }
+    runner.run()
+}
+```
+
+`WindowCorners` is `System`, `Square`, `Round` or `RoundSmall`. Your view stays a
+rectangle, so keep text and controls a few pixels away from its corners. While
+the window is maximized or fullscreen, the system leaves out the corners and the
+outline.
+
+| System | Corners, outline and shadow |
+| --- | --- |
+| Windows 11 | Supported |
+| Windows 10, macOS, X11, Wayland | Not supported: the window opens as usual, and `set_corners` and `set_outline` return `UnsupportedPlatform` |
+
+With a `NativeRunner`, use `request_frame`, and ask first with
+`DesktopFeature.WindowFrame`. `packages/radish/examples/frameless_window.ct`
+follows the theme and draws its own outline where the system has none.
+
 ## Load named images and vector icons
 
 Keep a typed asset manifest in the app rather than passing filenames to views.
@@ -2058,6 +2096,41 @@ still needs to be checked on the target desktop.
 When testing, click **Increment**, then focus it with Tab and activate it with
 the keyboard. Resize and close the window. Repeat the check with `gpu` and use
 a real supported adapter before reporting hardware GPU presentation.
+
+### Publish a tree from your own window loop
+
+A program that drives its own `window.NativeEventLoop`, such as a game with a
+Radish menu, can still tell a screen reader about that menu. Open a
+`NativeAccess` while the window is hidden, and serve it on every turn of the
+loop:
+
+```carrot
+use radish.{App, NativeAccess, Program, access_action}
+use window.{NativeEventLoop, WindowConfig, WindowId}
+
+fn open_game(events: &mut NativeEventLoop): Result<(WindowId, NativeAccess)> {
+    let id = events.create_window(WindowConfig.new("Game", 1280.0, 720.0).with_visible(false))?
+    let access = NativeAccess.open(&*events, id, "Game")
+    events.set_visible(id, true)?
+    Result.Ok((id, access))
+}
+
+fn serve<A: App<M>, M: Clone>(access: &NativeAccess, program: &mut Program<A, M>, scale: f64) {
+    while let Option.Some((node, action)) = access.next() {
+        if let Option.Some(message) = access_action(&mut program.tree, node, action) {
+            program.send(message)
+        }
+    }
+    if program.frame() || access.pending() {
+        let _ = access.update(&program.tree, scale)
+    }
+}
+```
+
+`update` costs almost nothing while nobody listens. Call
+`access.window(focused, metrics)` when the focus or the bounds change, and drop
+the adapter before you close the window. Without AccessKit its status is
+`Unavailable` and every call does nothing.
 
 ### Route a drained window event batch
 

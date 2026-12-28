@@ -4,8 +4,11 @@ priv use std.cstring.CString
 priv use std.env
 
 priv use images
+priv use window.{NativeEventLoop, PhysicalSize, WindowConfig, WindowCorners}
 
 priv use app.{App, Program}
+priv use native_run.NativeRunner
+priv use paragraph.paragraph
 priv use platform.Desktop
 priv use platform_control.{WindowHitRegion, WindowHitRole}
 priv use platform_events.{DesktopAction, DropPreview, next_event}
@@ -28,7 +31,8 @@ priv use platform_system.{
 priv use platform_windows.{WindowApp, WindowSet}
 priv use render_run.{RenderMode, Runner}
 priv use render_style.Theme
-priv use tree.{Element, text}
+priv use startup_options.RunOptions
+priv use tree.{Element, column, text}
 
 c {
     priv fn carrot_ui_headless_theme(id: u32, dark: i32): i32
@@ -43,6 +47,8 @@ c {
     priv fn carrot_ui_headless_tray(id: u32, command: u32): i32
     priv fn carrot_ui_headless_message(id: u32, text: CPtr<CPtr<CChar>>): i32
     priv fn carrot_ui_headless_role(id: u32, x: f64, y: f64): i32
+    priv fn carrot_ui_headless_sizes(id: u32, sizes: CPtr<i32>, count: usize): i32
+    priv fn carrot_ui_headless_frame(id: u32, out: CPtr<i32>): i64
     priv fn carrot_ui_free(data: CPtr<u8>)
 }
 
@@ -311,4 +317,172 @@ test "custom frame regions reach the window in order and an empty slice clears t
     assert_eq(unsafe { carrot_ui_headless_role(id, 100.0, 50.0) }, 0)?
     host.set_hit_regions(regions[0..0]).unwrap()
     assert_eq(unsafe { carrot_ui_headless_role(id, 2.0, 2.0) }, 0)?
+}
+
+// The next poll follows the user's drag of the window's edge through these client sizes, two numbers each.
+priv fn resize_drag(host: u32, sizes: [i32]) {
+    assert_eq(unsafe { carrot_ui_headless_sizes(host, (&sizes[0]) as CPtr<i32>, sizes.len() / 2) }, 1)
+}
+// How many frames the window was given, and the last one's width, height, corners, and outline. The window takes a
+// frame only when it has its own size, so each counted one fitted.
+priv fn frames(host: u32): (i64, [i32; 4]) {
+    let mut out: [i32; 4] = [0; 4]
+    let count = unsafe { carrot_ui_headless_frame(host, (&mut out[0]) as CPtr<i32>) }
+    (count, out)
+}
+
+priv const PROSE: str = "A line of prose that has to wrap when the window becomes narrow, and to unwrap again after."
+
+priv struct Prose {}
+Prose : App<i32> {
+    fn view(&self): Element<i32> {
+        column([paragraph<i32>(PROSE)])
+    }
+}
+priv struct ProseWindows {}
+ProseWindows : WindowApp<i32> {
+    fn view(&self, _key: usize): Element<i32> {
+        column([paragraph<i32>(PROSE)])
+    }
+}
+
+#[
+    only_if(env: "CARROT_UI_TEST_DESKTOP"),
+    pass_env("CARROT_WINDOW_BACKEND"),
+    pass_env("LD_LIBRARY_PATH"),
+    pass_env("XDG_CACHE_HOME"),
+]
+test "a window lays out and presents every size of a resize drag, and nothing more when it ends" {
+    if !headless() {
+        return Result.Ok(())
+    }
+    let mut runner = RunOptions<Prose, i32>
+        .new("Prose")
+        .logical_size(600, 200)
+        .render_mode(RenderMode.Software)
+        .open(Prose {})
+        .unwrap()
+    assert(runner.step(0).unwrap())?
+    let id = runner.desktop().id().raw as u32
+    let (first, extent) = frames(id)
+    assert_eq((extent[0], extent[1]), (600, 200))?
+    let wide = runner.program.tree.nodes[1].bounds
+
+    // One size at a time: the retained geometry is that of the size, without another step.
+    resize_drag(id, [150, 180][0..2])
+    assert(runner.step(0).unwrap())?
+    let narrow = runner.program.tree.nodes[1].bounds
+    assert_eq((runner.program.tree.width, runner.program.tree.height), (150.0, 180.0))?
+    assert(narrow.width <= 150.0 && narrow.height > wide.height)?
+    assert_eq((runner.metrics.width, runner.metrics.height), (150, 180))?
+    assert_eq(frames(id).0, first + 1)?
+
+    // A burst inside one poll: every size gets its own frame, also the smaller one between two larger ones.
+    let recorded = runner.stats.frames
+    resize_drag(id, [400, 220, 90, 70, 620, 240][0..6])
+    assert(runner.step(0).unwrap())?
+    let (count, last) = frames(id)
+    assert_eq(count, first + 4)?
+    assert_eq((last[0], last[1]), (620, 240))?
+    assert_eq(runner.stats.frames, recorded + 3)?
+    assert_eq(runner.program.tree.nodes[1].bounds.height, wide.height)?
+
+    // Letting go and staying idle draw nothing.
+    for _ in 0..3 {
+        assert(runner.step(0).unwrap())?
+    }
+    assert_eq(frames(id).0, count)?
+    // Nor does a size that did not change.
+    resize_drag(id, [620, 240][0..2])
+    assert(runner.step(0).unwrap())?
+    assert(frames(id).0 <= count + 1)?
+}
+
+#[
+    only_if(env: "CARROT_UI_TEST_DESKTOP"),
+    pass_env("CARROT_WINDOW_BACKEND"),
+    pass_env("LD_LIBRARY_PATH"),
+    pass_env("XDG_CACHE_HOME"),
+]
+test "a resize drag draws only its own window of a WindowSet" {
+    if !headless() {
+        return Result.Ok(())
+    }
+    let mut group = WindowSet<ProseWindows, i32>.new(ProseWindows {})
+    group.open(1, "Left", 500, 160, 0, RenderMode.Software).unwrap()
+    group.open(2, "Right", 500, 160, 0, RenderMode.Software).unwrap()
+    assert(group.step(0).unwrap())?
+    let left = group.presenter(1).unwrap().desktop().id().raw as u32
+    let right = group.presenter(2).unwrap().desktop().id().raw as u32
+    let before = (frames(left).0, frames(right).0)
+    let wide = group.tree(2).unwrap().nodes[1].bounds.height
+    resize_drag(right, [300, 150, 120, 200][0..4])
+    assert(group.step(0).unwrap())?
+    assert_eq((frames(left).0, frames(right).0), (before.0, before.1 + 2))?
+    let tree = group.tree(2).unwrap()
+    assert_eq((tree.width, tree.height), (120.0, 200.0))?
+    assert(tree.nodes[1].bounds.height > wide)?
+    assert_eq(group.tree(1).unwrap().width, 500.0)?
+    assert(group.step(0).unwrap())?
+    assert_eq(frames(right).0, before.1 + 2)?
+}
+
+test "a native runner lays out and presents every size of a resize drag" {
+    let program = Program<Prose, i32>.new(Prose {}, 600.0, 200.0)
+    let mut runner = NativeRunner<Prose, i32>
+        .open_on(
+            program,
+            WindowConfig.new("Prose", 600.0, 200.0),
+            NativeEventLoop.open_headless().unwrap(),
+            RenderMode.Software,
+        )
+        .unwrap()
+    assert(runner.step().unwrap())?
+    let wide = runner.program.tree.nodes[1].bounds.height
+    let first = runner.host.headless_frames(runner.window).unwrap().0
+    let sizes = [PhysicalSize.new(400, 220), PhysicalSize.new(90, 70), PhysicalSize.new(150, 180)]
+    runner.host.headless_resize_drag(runner.window, sizes[0..3]).unwrap()
+    assert(runner.step().unwrap())?
+    assert_eq(runner.host.headless_frames(runner.window), Option.Some((first + 3, sizes[2])))?
+    assert_eq((runner.program.tree.width, runner.program.tree.height), (150.0, 180.0))?
+    assert(runner.program.tree.nodes[1].bounds.height > wide)?
+    assert(runner.step().unwrap())?
+    assert_eq(runner.host.headless_frames(runner.window).unwrap().0, first + 3)?
+    runner.request_frame(WindowCorners.Square, Option.Some(0x112233ff)).unwrap()
+    assert_eq(
+        runner.host.headless_frame_style(runner.window),
+        Option.Some((WindowCorners.Square, Option.Some((17, 34, 51)))),
+    )?
+}
+
+#[
+    only_if(env: "CARROT_UI_TEST_DESKTOP"),
+    pass_env("CARROT_WINDOW_BACKEND"),
+    pass_env("LD_LIBRARY_PATH"),
+    pass_env("XDG_CACHE_HOME"),
+]
+test "corners and an outline are there from the start, and each changes alone" {
+    if !headless() {
+        return Result.Ok(())
+    }
+    let runner = RunOptions<Prose, i32>
+        .new("Frame")
+        .decorations(false)
+        .corners(WindowCorners.Round)
+        .outline(0x0a141eff)
+        .render_mode(RenderMode.Software)
+        .open(Prose {})
+        .unwrap()
+    let host = runner.desktop()
+    let id = host.id().raw as u32
+    let style = || (frames(id).1[2], frames(id).1[3])
+    assert_eq(style(), (2, 0x0a141e))?
+    host.set_outline(Option.Some(0xffeeddcc)).unwrap()
+    assert_eq(style(), (2, 0xffeedd))?
+    host.set_corners(WindowCorners.RoundSmall).unwrap()
+    assert_eq(style(), (3, 0xffeedd))?
+    host.set_outline(Option.None).unwrap()
+    assert_eq(style(), (3, -1))?
+    let plain = Desktop.open("Plain", 64, 40).unwrap()
+    assert_eq((frames(plain.id().raw as u32).1[2], frames(plain.id().raw as u32).1[3]), (0, -1))?
 }

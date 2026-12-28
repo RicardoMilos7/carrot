@@ -66,6 +66,7 @@ const CW_CAP_DRAG: u32 = 262144
 const CW_CAP_THEME: u32 = 524288
 const CW_CAP_HIT_REGIONS: u32 = 1048576
 const CW_CAP_PEN: u32 = 2097152
+const CW_CAP_FRAME: u32 = 4194304
 
 const CW_SUBMITTED: i32 = 1
 const CW_DEFERRED: i32 = 2
@@ -123,6 +124,30 @@ const CW_MESSAGE_WARNING: i32 = 1
 const CW_MESSAGE_ERROR: i32 = 2
 const CW_MESSAGE_BYTES: usize = 65536
 
+const CW_CORNERS_ROUND_SMALL: i32 = 3
+const CW_OUTLINE_DEFAULT: i32 = -1
+const CW_OUTLINE_MAX: i32 = 0xffffff
+
+/// Who draws a window while the system runs its own resize loop inside a poll. The hook gets the context and the
+/// window's token, and returns 1 when it drew the window at its new size.
+struct CwLive : C, Copy {
+    hook: CPtr<CVoid>,
+    context: CPtr<CVoid>,
+}
+
+/// Ask the hook for a frame. It is not called from inside itself.
+priv unsafe fn cw_live_draw(live: CPtr<CwLive>, window: u64): bool {
+    let hook = (*live).hook
+    if hook.is_null() {
+        return false
+    }
+    (*live).hook = CPtr.null()
+    let draw = hook as c fn(CPtr<CVoid>, u64): i32
+    let drawn = draw((*live).context, window) != 0
+    (*live).hook = hook
+    drawn
+}
+
 struct CwConfig : C, Copy {
     token: u64,
     title: CPtr<CChar>,
@@ -135,6 +160,8 @@ struct CwConfig : C, Copy {
     x: i32,
     y: i32,
     flags: u32,
+    corners: i32,
+    outline: i32,
 }
 
 struct CwMetrics : C, Copy {

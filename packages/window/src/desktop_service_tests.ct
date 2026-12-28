@@ -1,6 +1,6 @@
 priv use events.{DragDropEvent, WindowEvent}
 priv use native.{NativeEventLoop, NativeImage, NativeMessageStyle}
-priv use types.{PhysicalPosition, PhysicalSize, WindowConfig, WindowError, WindowId}
+priv use types.{PhysicalPosition, PhysicalSize, WindowConfig, WindowCorners, WindowError, WindowId}
 
 priv fn opened(): (NativeEventLoop, WindowId) {
     let mut host = NativeEventLoop.open_headless().unwrap()
@@ -198,4 +198,48 @@ test "a retired window refuses every desktop service" {
     assert(failed)?
     assert(host.headless_tray_command(id, 1).is_err())?
     assert_eq(host.headless_hit_role(id, 0.0, 0.0), Option.None)?
+}
+
+test "a resize drag draws every size inside one poll and reports only what was not drawn" {
+    let (opened_host, id) = opened()
+    let mut host = opened_host
+    let sizes = [PhysicalSize.new(300, 200), PhysicalSize.new(260, 180), PhysicalSize.new(400, 250)]
+    host.headless_resize_drag(id, sizes[0..3]).unwrap()
+    let mut seen = List<PhysicalSize>.new()
+    let record = unsafe { (&mut seen) as CPtr<List<PhysicalSize>> }
+    // The callback presents on the loop that is polling.
+    let raw = unsafe { (&host) as CPtr<NativeEventLoop> }
+    let events = host
+        .poll_events_live(|window| {
+            let size = unsafe { (*raw).metrics(window).unwrap().size }
+            let mut pixels = List<u8>.new()
+            pixels.resize((size.width * size.height * 4) as usize, 255)
+            let _ = unsafe { (*raw).try_present_rgba(window, size, pixels.as_slice()).unwrap() }
+            unsafe { (*record).push(size) }
+            true
+        })
+        .unwrap()
+    assert_eq(seen, sizes[0..3].to_list())?
+    assert(events.is_empty())?
+    assert_eq(host.headless_frames(id), Option.Some((3, PhysicalSize.new(400, 250))))?
+
+    // Without a drawing callback the drag ends in one ordinary event with the last size.
+    host.headless_resize_drag(id, sizes[0..3]).unwrap()
+    let after = host.poll_events().unwrap()
+    assert_eq(after.len(), 1)?
+    assert_eq(after[0].event, WindowEvent.Resized(PhysicalSize.new(400, 250)))?
+    assert_eq(host.headless_frames(id).unwrap().0, 3)?
+}
+
+test "corners and an outline are set at creation and changed on the open window" {
+    let mut host = NativeEventLoop.open_headless().unwrap()
+    let config = WindowConfig.new("Frame", 320.0, 240.0).with_decorations(false)
+    let plain = host.create_window(config.clone()).unwrap()
+    assert_eq(host.headless_frame_style(plain), Option.Some((WindowCorners.System, Option.None)))?
+    let id = host.create_window(config.with_corners(WindowCorners.RoundSmall).with_outline(1, 2, 3)).unwrap()
+    assert_eq(host.headless_frame_style(id), Option.Some((WindowCorners.RoundSmall, Option.Some((1, 2, 3)))))?
+    host.set_frame(id, WindowCorners.Square, Option.Some((255, 128, 0))).unwrap()
+    assert_eq(host.headless_frame_style(id), Option.Some((WindowCorners.Square, Option.Some((255, 128, 0)))))?
+    host.set_frame(id, WindowCorners.System, Option.None).unwrap()
+    assert_eq(host.headless_frame_style(id), Option.Some((WindowCorners.System, Option.None)))?
 }

@@ -73,3 +73,91 @@ test "an owned parameter is rebound to change it" {
     assert_eq(bumped(x), 2)?
     assert_eq(x, 1)?
 }
+
+struct Link : C, Copy {
+    first: CPtr<i32>,
+    n: i32,
+}
+
+struct Pair : Copy, Eq, Debug {
+    a: i32,
+    b: i32,
+}
+
+Pair {
+    unsafe fn sum_after(self, at: CPtr<Pair>): i32 {
+        *at = Pair { a: 100, b: 100 }
+        self.a + self.b
+    }
+}
+
+interface Reader {
+    fn read_after(&self, at: CPtr<i32>, n: i32): i32
+}
+
+struct Writer {
+    value: i32,
+}
+
+Writer: Reader {
+    fn read_after(&self, at: CPtr<i32>, n: i32): i32 {
+        unsafe { *at = self.value }
+        n
+    }
+}
+
+unsafe fn unlink(link: CPtr<Link>, first: CPtr<i32>, n: i32): bool {
+    (*link).first = CPtr.null()
+    (*link).n = 9
+    !first.is_null() && n == 1
+}
+
+unsafe fn written_first(at: CPtr<i32>, n: i32): i32 {
+    *at = 9
+    n
+}
+
+unsafe fn array_after(at: CPtr<[i32; 3]>, values: [i32; 3]): i32 {
+    (*at)[1] = 9
+    values[1]
+}
+
+test "a Copy argument read through a raw pointer is a copy" {
+    let mut x = 5
+    unsafe {
+        let mut link = Link { first: (&mut x) as CPtr<i32>, n: 1 }
+        let p = (&mut link) as CPtr<Link>
+        assert(unlink(p, (*p).first, (*p).n))?
+        assert((*p).first.is_null())?
+        assert_eq((*p).n, 9)?
+    }
+}
+
+test "a Copy argument read from a local that a raw pointer reaches is a copy" {
+    let mut n = 1
+    let mut values = [1, 2, 3]
+    unsafe {
+        let p = (&mut n) as CPtr<i32>
+        assert_eq(written_first(p, n), 1)?
+        let q = (&mut values) as CPtr<[i32; 3]>
+        assert_eq(array_after(q, values), 2)?
+        let first = (&mut values[0]) as CPtr<i32>
+        assert_eq(written_first(first, values[0]), 1)?
+    }
+    assert_eq(n, 9)?
+    assert_eq(values[0] + values[1] + values[2], 21)?
+}
+
+test "a by-value receiver and an argument of a dynamic call are copies" {
+    let mut pair = Pair { a: 1, b: 2 }
+    let mut n = 1
+    unsafe {
+        let p = (&mut pair) as CPtr<Pair>
+        assert_eq((*p).sum_after(p), 3)?
+        let q = (&mut n) as CPtr<i32>
+        let reader: any Reader = Writer { value: 9 }
+        assert_eq(reader.read_after(q, *q), 1)?
+    }
+    assert_eq(pair, Pair { a: 100, b: 100 })?
+    assert_eq(n, 9)?
+}

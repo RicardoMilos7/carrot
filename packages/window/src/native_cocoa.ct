@@ -33,12 +33,14 @@ priv use native_common.{
     CwDrag,
     CwEvent,
     CwImage,
+    CwLive,
     CwMetrics,
     CwTray,
     cw_drag_end,
     cw_drag_over,
     cw_fail_str,
     cw_free_ptr,
+    cw_live_draw,
     cw_memchr,
     cw_memcpy,
     cw_strlen,
@@ -194,11 +196,6 @@ priv c fn cw_cocoa_resize(self_obj: CPtr<CVoid>, command: CPtr<CVoid>, notificat
         }
         let bounds = cw_cocoa_rect((*host).view, "bounds")
         let backing = cw_cocoa_convert_rect((*host).view, "convertRectToBacking:", bounds)
-        let mut event = cw_cocoa_zero_event()
-        event.kind = CW_RESIZED
-        event.a = cw_cocoa_base_extent(backing.size.width)
-        event.b = cw_cocoa_base_extent(backing.size.height)
-        cw_cocoa_queue(host, event)
         if !(*host).metal.is_null() {
             let scale = cw_cocoa_double((*host).window, "backingScaleFactor")
             let send = (*cw_cocoa_rt()).send
@@ -215,7 +212,21 @@ priv c fn cw_cocoa_resize(self_obj: CPtr<CVoid>, command: CPtr<CVoid>, notificat
                 backing.size,
             )
         }
+        // AppKit follows a drag of the window's edge in a loop of its own, inside `sendEvent:`, and reports each size
+        // once per display update. The hook is set only while the application polls.
+        if (*host).live != 0 && cw_live_draw((&mut (*(*host).lp).live) as CPtr<CwLive>, (*host).token) {
+            return
+        }
+        let mut event = cw_cocoa_zero_event()
+        event.kind = CW_RESIZED
+        event.a = cw_cocoa_base_extent(backing.size.width)
+        event.b = cw_cocoa_base_extent(backing.size.height)
+        cw_cocoa_queue(host, event)
     }
+}
+
+priv fn cocoa_live(loop_ptr: CPtr<CVoid>, live: CwLive) {
+    unsafe { (*(loop_ptr as CPtr<CwCocoaLoop>)).live = live }
 }
 
 priv c fn cw_cocoa_move(self_obj: CPtr<CVoid>, command: CPtr<CVoid>, notification: CPtr<CVoid>) {
@@ -829,9 +840,18 @@ priv c fn cw_cocoa_draw(self_obj: CPtr<CVoid>, command: CPtr<CVoid>, dirty: CwCo
             return
         }
         let bounds = cw_cocoa_rect(self_obj, "bounds")
-        let image_size = CwCocoaSize {
-            width: (*host).pixel_width as f64,
-            height: (*host).pixel_height as f64,
+        // A frame made for another size keeps its pixels and its place at the top left; it is never stretched. An extent
+        // counts a pixel that the bounds only touch, so a frame of the current size still fills them exactly.
+        let backing = cw_cocoa_convert_rect(self_obj, "convertRectToBacking:", bounds)
+        let scale = if (*host).scale > 0.0 { (*host).scale } else { 1.0 }
+        let image_size = if (*host).pixel_width == cw_cocoa_base_extent(backing.size.width)
+            && (*host).pixel_height == cw_cocoa_base_extent(backing.size.height) {
+            bounds.size
+        } else {
+            CwCocoaSize {
+                width: (*host).pixel_width as f64 / scale,
+                height: (*host).pixel_height as f64 / scale,
+            }
         }
         let set_size = send as c fn(CPtr<CVoid>, CPtr<CVoid>, CwCocoaSize)
         set_size(image, cw_cocoa_sel("setSize:"), image_size)
@@ -848,7 +868,7 @@ priv c fn cw_cocoa_draw(self_obj: CPtr<CVoid>, command: CPtr<CVoid>, dirty: CwCo
         let drawn = draw(
             image,
             cw_cocoa_sel("drawInRect:fromRect:operation:fraction:respectFlipped:hints:"),
-            bounds,
+            CwCocoaRect { origin: bounds.origin, size: image_size },
             cw_cocoa_zero_rect(),
             1,
             1.0,
@@ -2648,6 +2668,8 @@ priv fn cocoa_metal(
                 cw_cocoa_void(pool, "drain")
                 return cw_fail_str("Could not allocate CAMetalLayer")
             }
+            // Between a resize and the next drawable the layer shows the last one, in place and not stretched.
+            cw_cocoa_object((*host).metal, "setContentsGravity:", cw_cocoa_string_str("topLeft"))
             cw_cocoa_bool((*host).view, "setWantsLayer:", 1)
             cw_cocoa_object((*host).view, "setLayer:", (*host).metal)
         }

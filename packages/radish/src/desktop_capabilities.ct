@@ -24,6 +24,8 @@ enum DesktopFeature : Copy, Clone, Eq, Debug {
     SystemTheme,
     /// Custom regions that move or resize a frameless window.
     HitRegions,
+    /// Corners and an outline that the system draws around the window: Windows 11.
+    WindowFrame,
     /// Drawing on the GPU in this window.
     Gpu,
 }
@@ -184,6 +186,7 @@ DesktopCapabilities {
             DesktopFeature.Gamepad,
             DesktopFeature.SystemTheme,
             DesktopFeature.HitRegions,
+            DesktopFeature.WindowFrame,
             DesktopFeature.Gpu,
         ])
     }
@@ -212,6 +215,7 @@ DesktopCapabilities {
             DesktopFeature.Gamepad => 16384,
             DesktopFeature.SystemTheme => 524288,
             DesktopFeature.HitRegions => 1048576,
+            DesktopFeature.WindowFrame => 4194304,
             DesktopFeature.Gpu => return self.gpu_status(),
         }
         if let Option.Some(provider) = self.provider {

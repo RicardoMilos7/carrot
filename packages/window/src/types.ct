@@ -173,6 +173,22 @@ enum BackendKind : Copy, Clone, Eq, Debug {
     Headless,
 }
 
+/// The corners the system gives a window. Rounded corners come with a shadow, and a window that is maximized or fills
+/// its screen has square ones. Only Windows 11 can change them: see `NativeEventLoop.set_frame`.
+///
+/// ```
+/// use window.{WindowConfig, WindowCorners}
+/// let config = WindowConfig.new("Custom", 640.0, 480.0).with_decorations(false).with_corners(WindowCorners.Round)
+/// assert_eq(config.corners, WindowCorners.Round)
+/// ```
+enum WindowCorners : Copy, Clone, Eq, Debug {
+    /// What the system chooses: rounded with decorations on Windows 11, and square without.
+    System,
+    Square,
+    Round,
+    RoundSmall,
+}
+
 /// Configuration for creating a new window.
 struct WindowConfig : Clone, Debug {
     title: String,
@@ -188,6 +204,9 @@ struct WindowConfig : Clone, Debug {
     maximized: bool,
     always_on_top: bool,
     scale_factor: f64,
+    corners: WindowCorners,
+    /// The colour of the outline: red, green, and blue. `None` is the system's own outline.
+    outline: Option<(u8, u8, u8)>,
 }
 
 WindowConfig {
@@ -206,6 +225,8 @@ WindowConfig {
             maximized: false,
             always_on_top: false,
             scale_factor: 1.0,
+            corners: WindowCorners.System,
+            outline: Option.None,
         }
     }
 
@@ -260,6 +281,20 @@ WindowConfig {
     fn with_maximized(self, maximized: bool): WindowConfig {
         let mut cfg = self
         cfg.maximized = maximized
+        cfg
+    }
+
+    /// Ask for these corners. A system that cannot change them opens the window as usual.
+    fn with_corners(self, corners: WindowCorners): WindowConfig {
+        let mut cfg = self
+        cfg.corners = corners
+        cfg
+    }
+
+    /// Ask for an outline of this colour. A system that cannot change it opens the window as usual.
+    fn with_outline(self, red: u8, green: u8, blue: u8): WindowConfig {
+        let mut cfg = self
+        cfg.outline = Option.Some((red, green, blue))
         cfg
     }
 

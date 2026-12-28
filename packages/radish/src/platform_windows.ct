@@ -19,7 +19,7 @@ priv use platform_events.{
     DropPreview,
     RoutedSignal,
     enable_drop_preview,
-    next_routed_signal,
+    next_live_signal,
 }
 priv use platform_system.{clipboard_text, set_clipboard_text, system_text_antialiasing, system_theme}
 priv use render.Renderer
@@ -115,6 +115,30 @@ Pane<M> where M: Clone {
     priv fn configure(&mut self, metrics: DesktopMetrics) {
         self.surface_changed()
         self.apply_metrics(metrics)
+    }
+
+    // A move, or the end of a drag that was drawn as it went, needs no other frame.
+    priv fn reconfigure(&mut self, metrics: DesktopMetrics) {
+        let shown = self.output.first().is_some_and(|output| output.presented())
+        if metrics.same_surface(self.metrics) && shown {
+            self.metrics = metrics
+        } else {
+            self.configure(metrics)
+        }
+    }
+
+    // Lay out and present at the present size, inside the system's own resize loop. A failed frame waits for the next
+    // step.
+    priv fn draw_live(&mut self): bool {
+        let metrics = match self.desktop() {
+            Option.Some(host) => match host.metrics() {
+                Result.Ok(m) if m.width > 0 && m.height > 0 => m,
+                _ => return false,
+            }
+            Option.None => return false,
+        }
+        self.configure(metrics)
+        self.present().is_ok() && self.output.first().is_some_and(|output| output.presented())
     }
 
     priv fn apply_metrics(&mut self, metrics: DesktopMetrics) {
@@ -1070,7 +1094,7 @@ where
         match action {
             DesktopAction.Resize | DesktopAction.Moved => {
                 let metrics = self.panes[i].desktop().unwrap().metrics()?
-                self.panes[i].configure(metrics)
+                self.panes[i].reconfigure(metrics)
                 self.panes[i].refresh_text()
             }
             DesktopAction.Redraw => self.panes[i].surface_changed(),
@@ -1146,8 +1170,15 @@ where
             return Result.Ok(false)
         }
         let mut wait = delay as i32
+        let raw = unsafe { self as CPtr<WindowSet<A, M>> }
+        let mut live: FnMut(WindowId): bool = |id: WindowId| unsafe {
+            match (*raw).native_index(id) {
+                Option.Some(index) => (*raw).panes[index].draw_live(),
+                Option.None => false,
+            }
+        }
         for i in 0..128 {
-            let event = next_routed_signal(wait, self.preview_handler.is_some())
+            let event = next_live_signal(wait, self.preview_handler.is_some(), &mut live)
             // An already-destroyed host must not receive a due timer.
             if let Option.Some(RoutedSignal.Destroyed(id)) = event {
                 self.handle_signal(id, DesktopSignal.Destroyed)?

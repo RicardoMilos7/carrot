@@ -5,7 +5,7 @@ priv use std.mem
 priv use std.time.Instant
 
 priv use gpu.{AdapterInfo, Backend, Device, FrameStatus, Surface, Texture}
-priv use window.{CursorIcon, WindowError}
+priv use window.{CursorIcon, WindowError, WindowId}
 
 priv use app.{App, Program}
 priv use assets.Assets
@@ -24,7 +24,7 @@ priv use platform_events.{
     DropPreview,
     RoutedSignal,
     enable_drop_preview,
-    next_routed_signal,
+    next_live_signal,
 }
 priv use platform_system.{clipboard_text, set_clipboard_text, system_text_antialiasing, system_theme}
 priv use render.{CaptureError, GpuCaptureError, GpuCaptureStamp, Renderer, SceneCapture}
@@ -688,12 +688,13 @@ where
                 self.program.tree.dirty = true
             }
             DesktopAction.Resize | DesktopAction.Moved => {
-                self.output.surface_changed()
                 let m = self.output.host.metrics()?
+                // A move, or the end of a drag that was drawn as it went, needs no other frame.
+                if !m.same_surface(self.metrics) || !self.output.presented() {
+                    self.output.surface_changed()
+                    self.apply_metrics(m)
+                }
                 self.metrics = m
-                self.program.tree.set_desktop_scale(m.scale)
-                self.program.tree.resize(m.logical_width(), m.logical_height())
-                self.program.tree.dirty = true
                 self.refresh_text()
             }
             DesktopAction.Theme => {
@@ -759,6 +760,31 @@ where
         Result.Ok(())
     }
 
+    priv fn apply_metrics(&mut self, m: DesktopMetrics) {
+        self.metrics = m
+        self.program.tree.set_desktop_scale(m.scale)
+        self.program.tree.resize(m.logical_width(), m.logical_height())
+        self.program.tree.dirty = true
+    }
+
+    // Lay out and present the window at its present size, inside the system's own resize loop. Timers, messages, and a
+    // failed frame wait for the next step.
+    priv fn draw_live(&mut self, id: WindowId): bool {
+        if self.closed || id != self.output.host.id() {
+            return false
+        }
+        let start = Instant.now()
+        let m = match self.output.host.metrics() {
+            Result.Ok(m) if m.width > 0 && m.height > 0 => m,
+            _ => return false,
+        }
+        self.output.surface_changed()
+        self.apply_metrics(m)
+        let rebuild = self.program.view_dirty
+        let _ = self.program.frame()
+        self.show(true, start, rebuild).is_ok() && self.output.presented()
+    }
+
     priv fn draw(&mut self): Result<Presentation> {
         self.renderer.inspect_frame(&self.stats)
         self.gpu_capture = Option.None
@@ -784,8 +810,10 @@ where
         let delay = self.output.next_delay_ms(self.program.next_delay_ms(max_wait_ms.min(1000)))
         let mut wait = delay as i32
         let mut count: usize = 0
+        let raw = unsafe { self as CPtr<Runner<A, M>> }
+        let mut live: FnMut(WindowId): bool = |id: WindowId| unsafe { (*raw).draw_live(id) }
         while count < 128 {
-            let pending = next_routed_signal(wait, self.preview_handler.is_some())
+            let pending = next_live_signal(wait, self.preview_handler.is_some(), &mut live)
             // Native destruction has already happened. Never advance a due
             // timer or apply its save result before retiring this window.
             if let Option.Some(RoutedSignal.Destroyed(id)) = pending {
@@ -839,15 +867,18 @@ where
             return Result.Ok(false)
         }
         if let Option.Some(metrics) = self.output.refresh_metrics()? {
-            self.metrics = metrics
-            self.program.tree.set_desktop_scale(metrics.scale)
-            self.program.tree.resize(metrics.logical_width(), metrics.logical_height())
+            self.apply_metrics(metrics)
             changed = true
         }
         self.output.show_cursor(self.program.tree.cursor())
         if self.program.take_raise_request() {
             self.output.host.bring_forward()
         }
+        self.show(changed, start, rebuild)?
+        Result.Ok(true)
+    }
+
+    priv fn show(&mut self, changed: bool, start: Instant, rebuild: bool): Result<()> {
         let m = self.metrics
         if changed {
             let _ = update_accessibility(&self.output.host, &self.program.tree, m.scale)
@@ -864,7 +895,7 @@ where
                 })
             }
         }
-        Result.Ok(true)
+        Result.Ok(())
     }
 
     /// Observe one returned frame error without changing normal shutdown.

@@ -36,7 +36,8 @@ fn main(): Result<()> {
   `NSCursor` selectors), Wayland (`evdev` scancodes and `wp_cursor_shape_device_v1` names), X11 (`XK_*` keysyms and
   Xcursor names), and `Headless` for CI and UI test harnesses.
 - **Desktop services:** text and image clipboard, file choosers, message boxes, a tray icon with a menu, the drag position
-  before a drop, light and dark theme changes, and hit regions for a custom frame (`NativeEventLoop`).
+  before a drop, light and dark theme changes, hit regions for a custom frame, corners and an outline drawn by the system
+  (Windows 11 only), and frames while the user resizes a window (`NativeEventLoop`).
 - **Raw handles:** `RawWindowHandle` and `RawDisplayHandle` for Vulkan, Metal, DX12, OpenGL, and WebGPU surfaces.
 
 ## Real native windows (#1639, opt-in migration)

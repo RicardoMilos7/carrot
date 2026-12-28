@@ -15,7 +15,7 @@ use appdirs.{
     storage_dir,
 }
 use fonts.SubpixelOrder
-use window.CursorIcon
+use window.{CursorIcon, WindowCorners}
 
 use adaptive.adaptive
 use animation.{Animation, AnimationSet, Easing, Motion, Timeline, lerp, mix_rect, mix_rgba}
@@ -134,6 +134,7 @@ use mobile_run.{
 }
 use motion_inspector.{MotionInspection, MotionPoint, MotionScrub, MotionTrack, inspect_motion}
 use motion_tokens.{MotionRole, MotionTokens}
+use native_access.NativeAccess
 use native_child_view.{ChildViewError, ChildViewHost, ChildViewPlacement, ChildViewRect, NativeChildView}
 use native_child_view_windows.Win32ChildViewHost
 use native_gamepad.NativeGamepadEvent

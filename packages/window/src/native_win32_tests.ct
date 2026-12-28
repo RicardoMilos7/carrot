@@ -1,21 +1,27 @@
 //! Pure Carrot ports of the checked behavior in the former Win32 C fixtures
-//! (`win32_desktop.c`, `win32_rumble.c`, `win32_work_area.c`). No window,
-//! clipboard, device, or desktop is opened.
+//! (`win32_desktop.c`, `win32_rumble.c`, `win32_work_area.c`), and checks of
+//! the resize loop and the window frame on hidden windows. No window is shown,
+//! and no clipboard or device is opened.
 
 priv use std.cstring.CString
 priv use std.target.{Os, os}
 priv use std.time.Instant
 
 priv use native_common.{
+    CW_CAP_FRAME,
     CW_IMAGE_RGBA,
+    CW_OUTLINE_DEFAULT,
     CW_PEN,
     CW_PEN_ERASER,
     CW_PEN_PRESSURE,
     CW_PEN_TILT,
+    CW_RESIZED,
     CW_TOUCH,
     CW_WORK_AREA_ERROR,
+    CwConfig,
     CwEvent,
     CwImage,
+    CwLive,
     cw_free_ptr,
     cw_zalloc,
 }
@@ -25,17 +31,30 @@ priv use native_win32.{
     CW_WIN32_TOUCH_END,
     CW_WIN32_TOUCH_MOVE,
     CW_WIN32_TOUCH_START,
+    CreateBitmap,
     CwWin32Loop,
     CwWin32Rumble,
     CwWin32Window,
+    DeleteObject,
     GetCurrentThreadId,
     POINTER_PEN_INFO,
     PostMessageW,
+    SWP_NOACTIVATE,
+    SWP_NOMOVE,
+    SWP_NOZORDER,
+    SetWindowPos,
+    WM_ENTERSIZEMOVE,
+    WM_EXITSIZEMOVE,
     WM_NULL,
+    cw_win32_blit,
+    cw_win32_client,
     cw_win32_dib_decode,
     cw_win32_emulated,
+    cw_win32_enter_dpi,
+    cw_win32_leave_dpi,
     cw_win32_monitor_work_area,
     cw_win32_pen_detail,
+    cw_win32_proc,
     cw_win32_rumble_dispose,
     cw_win32_rumble_running,
     cw_win32_rumble_start,
@@ -44,7 +63,13 @@ priv use native_win32.{
     cw_win32_touch_sample,
     cw_win32_tray_tip,
     cw_win32_wait_limit,
+    win32_capabilities,
+    win32_close,
+    win32_create,
+    win32_live,
+    win32_open,
     win32_poll,
+    win32_set_frame,
     win32_wait,
 }
 
@@ -288,6 +313,163 @@ test "native win32 wait sleeps until a message or the timeout and samples a conn
             assert_eq(cw_win32_wait_limit(lp, 250), 16)?
             cw_free_ptr(event as CPtr<u8>)
             cw_free_ptr(lp as CPtr<u8>)
+        }
+    }
+}
+
+c {
+    priv fn CreateCompatibleDC(dc: CPtr<u8>): CPtr<u8>
+    priv fn DeleteDC(dc: CPtr<u8>): i32
+    priv fn SelectObject(dc: CPtr<u8>, object: CPtr<u8>): CPtr<u8>
+    priv fn GetPixel(dc: CPtr<u8>, x: i32, y: i32): u32
+}
+
+test "native win32 paints a frame of another size in place and never stretches it" {
+    if os == Os.Windows {
+        unsafe {
+            // Two by two pixels, as BGR: red, green, blue, and gray.
+            let mut frame: [u8; 16] = [0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 0, 90, 90, 90, 0]
+            let window = cw_zalloc(1, CwWin32Window.size()) as CPtr<CwWin32Window>
+            (*window).frame = (&mut frame[0]) as CPtr<u8>
+            (*window).frame_width = 2
+            (*window).frame_height = 2
+            let dc = CreateCompatibleDC(CPtr.null())
+            let bitmap = CreateBitmap(6, 4, 1, 32, CPtr.null())
+            let previous = SelectObject(dc, bitmap)
+            // The window is larger than the frame: what the frame does not reach has its last pixel's colour.
+            assert_eq(cw_win32_blit(window, dc, 6, 4), 1)?
+            assert_eq(GetPixel(dc, 0, 0), 0x0000ff)?
+            assert_eq(GetPixel(dc, 1, 0), 0x00ff00)?
+            assert_eq(GetPixel(dc, 0, 1), 0xff0000)?
+            for (x, y) in [(1, 1), (2, 0), (5, 0), (0, 2), (1, 3), (5, 3)] {
+                assert_eq(GetPixel(dc, x, y), 0x5a5a5a)?
+            }
+            // The window is smaller than the frame: the frame is cropped.
+            assert_eq(cw_win32_blit(window, dc, 1, 1), 1)?
+            assert_eq(GetPixel(dc, 0, 0), 0x0000ff)?
+            let _ = SelectObject(dc, previous)
+            let _ = DeleteObject(bitmap)
+            let _ = DeleteDC(dc)
+            cw_free_ptr(window as CPtr<u8>)
+        }
+    }
+}
+
+priv fn hidden_window(corners: i32 = 0, outline: i32 = CW_OUTLINE_DEFAULT): (CPtr<CVoid>, CPtr<CwWin32Window>) {
+    unsafe {
+        let host = win32_open()
+        let title = CString.from("Carrot hidden test window")
+        let mut config = CwConfig {
+            token: 7,
+            title: title.as_ptr(),
+            width: 400,
+            height: 300,
+            min_width: 0,
+            min_height: 0,
+            max_width: 0,
+            max_height: 0,
+            x: 0,
+            y: 0,
+            flags: 2,
+            corners,
+            outline,
+        }
+        let window = win32_create(host, (&mut config) as CPtr<CwConfig>) as CPtr<CwWin32Window>
+        assert(!window.is_null())
+        (host, window)
+    }
+}
+
+priv struct LiveSizes : C, Copy {
+    window: CPtr<CwWin32Window>,
+    sizes: [(i32, i32); 8],
+    count: usize,
+    refuse: i32,
+}
+
+priv c fn record_live(context: CPtr<CVoid>, token: u64): i32 {
+    unsafe {
+        let seen = context as CPtr<LiveSizes>
+        assert_eq(token, 7)
+        (*seen).sizes[(*seen).count] = cw_win32_client((*seen).window).unwrap()
+        (*seen).count += 1
+        1 - (*seen).refuse
+    }
+}
+
+priv fn drained(host: CPtr<CVoid>): List<(i32, i32, i32)> {
+    let mut out: List<(i32, i32, i32)> = .new()
+    unsafe {
+        let event: CPtr<CwEvent> = cw_zalloc(1, CwEvent.size()) as CPtr<CwEvent>
+        while win32_poll(host, event) == 1 {
+            out.push(((*event).kind, (*event).a, (*event).b))
+        }
+        cw_free_ptr(event as CPtr<u8>)
+    }
+    out
+}
+
+test "native win32 draws inside the resize loop, at most once per frame and always at the last size" {
+    if os == Os.Windows {
+        unsafe {
+            let (host, window) = hidden_window()
+            // The sizes here are the pixels the window procedure sees.
+            let context = cw_win32_enter_dpi(host as CPtr<CwWin32Loop>)
+            let _ = drained(host)
+            let seen = cw_zalloc(1, LiveSizes.size()) as CPtr<LiveSizes>
+            (*seen).window = window
+            win32_live(host, CwLive { hook: record_live as CPtr<CVoid>, context: seen as CPtr<CVoid> })
+            let hwnd = (*window).hwnd
+            let flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE
+
+            // Outside the loop a new size is an event, as before.
+            let _ = SetWindowPos(hwnd, CPtr.null(), 0, 0, 420, 310, flags)
+            assert_eq((*seen).count, 0)?
+            assert(drained(host).iter().any(|event| event.0 == CW_RESIZED))?
+
+            // A burst: the first size is drawn at once, and the ones that follow within a frame wait for the last.
+            let _ = cw_win32_proc(hwnd, WM_ENTERSIZEMOVE, 0, 0)
+            let start = Instant.now()
+            for step in 1..=6 {
+                let _ = SetWindowPos(hwnd, CPtr.null(), 0, 0, 420 + step * 10, 310 + step * 10, flags)
+            }
+            let spent = start.elapsed().as_millis() as usize
+            let _ = cw_win32_proc(hwnd, WM_EXITSIZEMOVE, 0, 0)
+            let last = cw_win32_client(window).unwrap()
+            let count = (*seen).count
+            assert(count >= 2 && count <= 2 + spent / 16)?
+            assert_eq((*seen).sizes[count - 1], last)?
+            assert_eq((*seen).sizes[0], (last.0 - 50, last.1 - 50))?
+            // The application is not told about sizes it has drawn.
+            assert(!drained(host).iter().any(|event| event.0 == CW_RESIZED))?
+
+            // A size that was not drawn stays an event.
+            (*seen).count = 0
+            (*seen).refuse = 1
+            let _ = cw_win32_proc(hwnd, WM_ENTERSIZEMOVE, 0, 0)
+            let _ = SetWindowPos(hwnd, CPtr.null(), 0, 0, 400, 300, flags)
+            let _ = cw_win32_proc(hwnd, WM_EXITSIZEMOVE, 0, 0)
+            let now = cw_win32_client(window).unwrap()
+            assert(drained(host).contains(&(CW_RESIZED, now.0, now.1)))?
+
+            cw_free_ptr(seen as CPtr<u8>)
+            cw_win32_leave_dpi(host as CPtr<CwWin32Loop>, context)
+            win32_close(host)
+        }
+    }
+}
+
+test "native win32 sets the frame before the first show, or reports that the system cannot" {
+    if os == Os.Windows {
+        unsafe {
+            let supported = win32_capabilities() & CW_CAP_FRAME != 0
+            // The window opens either way.
+            let (host, window) = hidden_window(2, 0x336699)
+            assert_eq((*window).frame_state, if supported { 1 } else { 0 })?
+            assert_eq(win32_set_frame(window as CPtr<CVoid>, 3, 0xffffff), if supported { 1 } else { -1 })?
+            assert_eq(win32_set_frame(window as CPtr<CVoid>, 0, CW_OUTLINE_DEFAULT), if supported { 1 } else { -1 })?
+            assert_eq((*window).frame_state, 0)?
+            win32_close(host)
         }
     }
 }

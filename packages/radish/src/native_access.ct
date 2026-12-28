@@ -1,11 +1,12 @@
-//! Optional AccessKit owner for the opt-in NativeRunner.
+//! The accessibility adapter of a native window: NativeRunner's, and that of a program with its own loop.
 priv use std.cstring.CString
 
-priv use window.{NativeEventLoop, NativeMetrics, RawWindowHandle, WindowError, WindowId}
+priv use window.{NativeEventLoop, NativeMetrics, RawWindowHandle, WindowConfig, WindowError, WindowId}
 
 priv use platform_access.AccessAction
 priv use platform_bridge.{AccessProjection, AccessStatus, project_accessibility}
 priv use retained.Tree
+priv use tree.button
 
 c {
     priv fn carrot_ui_native_access_open(backend: i32, first: u64, second: u64, title: CPtr<CChar>): u64
@@ -16,9 +17,37 @@ c {
     priv fn carrot_ui_native_access_next(id: u64, target: CPtr<u64>, number: CPtr<f64>, text: CPtr<CPtr<CChar>>): i32
 }
 
-// Must close before the live native handles it borrows. Never pass this owner
-// to worker threads; AccessKit's handlers return to the main loop via C mail.
-priv struct NativeAccess {
+/// Publishes a Radish tree to assistive technology for a window that the program drives itself with a
+/// `window.NativeEventLoop`. A `Runner` and a `NativeRunner` do this on their own.
+///
+/// Open it while the window is still hidden, because Windows accepts an adapter only before the first show. Drop it, or
+/// call `close`, before the window closes. Keep it on the main thread.
+///
+/// ```
+/// use radish.{App, Input, NativeAccess, Program, access_action}
+/// use window.{NativeEventLoop, WindowId}
+/// // Once per turn of the program's own loop, after its events.
+/// fn publish<A: App<M>, M: Clone>(
+///     access: &NativeAccess,
+///     program: &mut Program<A, M>,
+///     events: &NativeEventLoop,
+///     id: WindowId,
+///     focused: bool,
+/// ): Result<()> {
+///     while let Option.Some((node, action)) = access.next() {
+///         if let Option.Some(message) = access_action(&mut program.tree, node, action) {
+///             program.send(message)
+///         }
+///     }
+///     let metrics = events.metrics(id)?
+///     access.window(focused, metrics)
+///     if program.frame() || access.pending() {
+///         let _ = access.update(&program.tree, metrics.scale)
+///     }
+///     Result.Ok(())
+/// }
+/// ```
+struct NativeAccess {
     priv token: u64,
     priv appkit: bool,
     priv thread_affine: CPtr<u8>,
@@ -31,8 +60,20 @@ NativeAccess : Drop {
 }
 
 NativeAccess {
-    // Win32 must attach before showing the window. An unusable provider is
-    // reported as Unavailable and does not prevent native presentation.
+    /// Attach to a window, which is called `title` to assistive technology. Without AccessKit, or for a window it cannot
+    /// serve (a headless one, or one already shown on Windows), `status` is `Unavailable` and every other call does
+    /// nothing: the program needs no second path.
+    ///
+    /// ```
+    /// use radish.{AccessStatus, NativeAccess}
+    /// use window.{NativeEventLoop, WindowConfig}
+    /// let mut events = NativeEventLoop.open_headless().unwrap()
+    /// let id = events.create_window(WindowConfig.new("Game", 640.0, 360.0).with_visible(false)).unwrap()
+    /// let access = NativeAccess.open(&events, id, "Game")
+    /// events.set_visible(id, true).unwrap()
+    /// assert_eq(access.status(), AccessStatus.Unavailable)
+    /// assert(access.next().is_none())
+    /// ```
     fn open(host: &NativeEventLoop, id: WindowId, title: str): NativeAccess {
         let (backend, first, second) = match host.raw_window_handle(id) {
             Result.Ok(RawWindowHandle.Win32 { hwnd, hinstance }) => (1, hwnd, hinstance),
@@ -50,6 +91,7 @@ NativeAccess {
         NativeAccess { token, appkit: backend == 2, thread_affine: unsafe { 0 as CPtr<u8> } }
     }
 
+    /// Detach. Do this, or drop the adapter, before the window closes. Later calls do nothing.
     fn close(&mut self) {
         if self.token != 0 {
             unsafe { carrot_ui_native_access_close(self.token) }
@@ -57,6 +99,7 @@ NativeAccess {
         }
     }
 
+    /// Whether an adapter is attached, and whether anything is listening to it.
     fn status(&self): AccessStatus {
         match unsafe { carrot_ui_native_access_status(self.token) } {
             1 => AccessStatus.Idle,
@@ -65,12 +108,13 @@ NativeAccess {
         }
     }
 
-    // Poll on every step, not just paint. Deferred activation can arrive
-    // while no model, animation, GPU frame or visible window needs work.
+    /// Whether a listener waits for a tree, for instance because it has just started. Ask on every turn of the loop, not
+    /// only when something is painted, and answer with `update`.
     fn pending(&self): bool {
         unsafe { carrot_ui_native_access_pending(self.token) != 0 }
     }
 
+    /// Report the focus and the bounds of the window, after they change.
     fn window(&self, focused: bool, m: NativeMetrics) {
         unsafe {
             carrot_ui_native_access_window(
@@ -84,6 +128,8 @@ NativeAccess {
         }
     }
 
+    /// Publish the tree, laid out for a window of this scale, and say whether it was. Call it after each frame that
+    /// changed the tree: while nobody listens it returns at once and reads nothing.
     fn update<M>(&self, tree: &Tree<M>, scale: f64): bool {
         if self.status() != AccessStatus.Active {
             return false
@@ -94,7 +140,17 @@ NativeAccess {
         project_accessibility(AccessProjection.Native(self.token), tree, units)
     }
 
-    fn next_action(&self): Result<Option<(usize, AccessAction)>, WindowError> {
+    /// The next request from assistive technology: the ID of a node, and what to do with it. Pass both to
+    /// `access_action`. Requests are kept until they are read; when too many wait, the newest are lost.
+    fn next(&self): Option<(usize, AccessAction)> {
+        match self.next_action() {
+            Result.Ok(action) => action,
+            // The error is reported once, ahead of the requests that were kept.
+            Result.Err(_) => self.next_action() orelse Option.None,
+        }
+    }
+
+    priv fn next_action(&self): Result<Option<(usize, AccessAction)>, WindowError> {
         let mut target: u64 = 0
         let mut number: f64 = 0.0
         let (code, value) = unsafe {
@@ -151,4 +207,19 @@ test "native AccessKit decode preserves stable IDs and owned Unicode text" {
     )?
     assert_eq(decode_native_access(0, 2, String.new(), 0.0), Option.None)?
     assert_eq(decode_native_access(large, 99, String.new(), 0.0), Option.None)?
+}
+
+test "a window that no adapter can serve needs no second path" {
+    let mut events = NativeEventLoop.open_headless().unwrap()
+    let id = events.create_window(WindowConfig.new("Game", 320.0, 200.0).with_visible(false)).unwrap()
+    let mut access = NativeAccess.open(&events, id, "Game")
+    let mut scene = Tree<i32>.new(320.0, 200.0)
+    scene.rebuild(button("Resume").on_press(1))
+    assert_eq(access.status(), AccessStatus.Unavailable)?
+    access.window(true, events.metrics(id).unwrap())
+    assert(!access.update(&scene, 1.0))?
+    assert(!access.pending())?
+    assert_eq(access.next(), Option.None)?
+    access.close()
+    assert_eq(access.next(), Option.None)?
 }

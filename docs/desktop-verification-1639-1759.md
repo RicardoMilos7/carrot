@@ -669,8 +669,35 @@ The hit regions come from #1775. Double-click the strip: the window does what
 the system's own title bars do. On Windows, also drag the strip to a screen edge
 and check that the window snaps. Check Windows, macOS, X11, and Wayland; none has
 been run on a desktop yet. If a backend rejects the map, the example says so and
-restores standard decorations. This checkpoint does not implement transparent,
-blurred, or rounded OS windows.
+restores standard decorations. This checkpoint does not implement transparent
+or blurred OS windows.
+
+### #2156: Corners, outline and shadow
+
+The same example asks for round corners and an outline in the theme's border
+colour. On Windows 11:
+
+- [x] The window opens with round corners, the outline and a shadow (125 %).
+- [x] Maximized, it is square and has no outline; restored, both are back.
+- [x] The outline changes colour on the open window.
+- [ ] Switch the system between light and dark: the outline follows.
+- [ ] Snap the window to a half of the screen, and move it to a monitor with
+  another scale. Repeat at 100, 150 and 200 %.
+- [ ] Drag the strip and each edge and corner as above.
+
+On Windows 10, macOS, X11 and Wayland the window opens as before and the example
+draws the outline itself.
+
+### #2155: Drawing during a resize
+
+Run `carrot run packages/radish/examples/paragraph_layout.ct` and drag an edge
+slowly, then quickly, and hold it still before letting go.
+
+- [x] Windows 11, software and GPU: the text wraps again at each size, and the
+  last size is drawn. This was driven by the window messages of a drag.
+- [ ] Windows and macOS, by hand: nothing stretches, and nothing jumps when the
+  button is released.
+- [ ] macOS, software and GPU: the same, on a display with another scale too.
 
 ### #1659: Client menu check and radio state
 

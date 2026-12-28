@@ -34,7 +34,8 @@ to drop it at exit, and GL5 says statics are never dropped.
 An **immutable** `static` may also hold the scalar atomics of `std` (issue #2056): `AtomicBool`, `AtomicI32`, `AtomicU32`,
 `AtomicI64`, `AtomicU64`, `AtomicIsize`, and `AtomicUsize`, alone or in a tuple, an array, or a struct with no `Drop`
 implementation, next to plain fields. The value each starts with is computed at compile time, as any static's is, and the
-cell that holds it is made before `main` runs and lasts as long as the process. A leak check does not report it. Making an
+cell that holds it is part of the program's or the library's own data: it is there before `main` runs, nothing allocates or
+frees it, and unloading a shared library takes it away with the rest of the library. A leak check does not report it. Making an
 atomic is the only operation on one that compile-time code may do; a `load` or a `store` there is E0224. These stay E0221:
 an atomic in a `const`, which is copied into each use; in a `static mut`, where an assignment could replace the cell while
 another task uses it; and in an enum, `Option` included. So do `AtomicPtr<T>`, `Mutex<T>`, and `RwLock<T>`, which own
@@ -106,7 +107,8 @@ E0161 (GL4), E0220 and E0224 (GL1, GL7), E0221 (GL2), and E0251 (GL7).
 - `m20_const/static_mut`: a `static mut` counter written in `unsafe` blocks and read back (GL4).
 - `m20_const/static_atomic`: atomics in a static, alone and in a struct, tuple, and array, shared by tasks (GL2, GL3);
   `static_atomic_invalid`: the places an atomic may not be (GL2); `static_atomic_impure`: E0224 for reading one at compile
-  time (GL2); `static_atomic_move`: E0101 (GL3); `s2_tasks/unit/src/static_atomic`: the leak check of a test passes (GL5).
+  time (GL2); `static_atomic_move`: E0101 (GL3); `s2_tasks/unit/src/static_atomic`: the leak check of a test passes (GL5);
+  `crates/carrot_driver/tests/shared_library.rs`: a shared library keeps the cell in its own data (GL2).
 - `m20_const/static_view`: `&NAME` of an immutable static returned from a function (GL3).
 - `s2_tasks/unit/src/static_in_task`: two tasks read a static (GL3, GL6).
 - `m20_const/static_in_block`: E0302 (GL1).
