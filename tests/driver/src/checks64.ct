@@ -488,7 +488,13 @@ fn main_build_left64(path: str): bool {
     match fs.read_dir(path) {
         Result.Ok(names) => {
             for name in names.iter() {
-                if name.starts_with(".dist-") || name.starts_with(".src-") || name.starts_with(".extract-") {
+                if name.starts_with(".dist-")
+                    || name.starts_with(".src-")
+                    || name.starts_with(".extract-")
+                    || name.as_str() == "src"
+                    || name.as_str() == "target"
+                    || name.as_str() == "home"
+                    || name.as_str() == "archives" {
                     return true
                 }
             }
@@ -1640,9 +1646,12 @@ fn check_toolchain(_args: &List<String>): i32 {
         "install main did not keep the local release root".to_string(),
     )
     checker.check(
-        read_text(format("{}/toolchains/sources/main/src/Cargo.toml", main_home).as_str()).contains("0.13.1")
-            && read_text(format("{}/toolchains/main/.installed.toml", main_home).as_str()).contains(main_rev1.as_str()),
-        "install main did not unpack the source or record the commit".to_string(),
+        read_text(format("{}/toolchains/main/.installed.toml", main_home).as_str()).contains(main_rev1.as_str()),
+        "install main did not record the commit".to_string(),
+    )
+    checker.check(
+        !main_build_left64(format("{}/toolchains/sources/main", main_home).as_str()),
+        "install main left a build directory behind".to_string(),
     )
     expect64(
         &mut checker,
@@ -1757,9 +1766,13 @@ fn check_toolchain(_args: &List<String>): i32 {
         &empty_needles,
     )
     checker.check(
-        read_text(format("{}/toolchains/sources/main/src/Cargo.toml", main_home).as_str()).contains("0.13.2")
+        read_text(format("{}/toolchains/main/.installed.toml", main_home).as_str()).contains(main_rev2.as_str())
             && is_file(format("{}/toolchains/main/carrot-lsp{}", main_home, exe).as_str()),
-        "update main did not replace the source or keep the lsp component".to_string(),
+        "update main did not record the new commit or keep the lsp component".to_string(),
+    )
+    checker.check(
+        !main_build_left64(format("{}/toolchains/sources/main", main_home).as_str()),
+        "update main left a build directory behind".to_string(),
     )
     expect64(
         &mut checker,
@@ -1810,6 +1823,39 @@ fn check_toolchain(_args: &List<String>): i32 {
     checker.check(
         !main_build_left64(format("{}/toolchains/sources/main", main_home).as_str()),
         "a failed main update left a build directory behind".to_string(),
+    )
+    checker.check(
+        is_file(
+            format(
+                "{}/toolchains/sources/main/dist/v{}/carrot-{}-{}.tar.gz",
+                main_home,
+                main_version2,
+                main_version2,
+                host,
+            ).as_str(),
+        ),
+        "a failed main update did not keep the old local release root".to_string(),
+    )
+    let main_fail_home = format("{}/home-main-fail", work)
+    expect64(
+        &mut checker,
+        "a failed main install",
+        &run_tc(
+            &manager,
+            &List<String>.from(["toolchain".to_string(), "install".to_string(), "main".to_string()]),
+            &work,
+            &main_fail_home,
+            &default_dist,
+            &main_fail_env,
+        ),
+        1,
+        &Option.Some(String.new()),
+        &List<String>.from(["error: the main builder".to_string(), "failed".to_string()]),
+    )
+    checker.check(
+        !is_dir(format("{}/toolchains/main", main_fail_home).as_str())
+            && !is_dir(format("{}/toolchains/sources", main_fail_home).as_str()),
+        "a failed main install left its build directories behind".to_string(),
     )
     expect64(
         &mut checker,

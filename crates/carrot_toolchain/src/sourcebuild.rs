@@ -26,6 +26,7 @@ pub fn install_main(ctx: &Context, components: &[String]) -> Result<Version, Str
 pub fn update_main(ctx: &Context, record: &crate::home::Record) -> Result<MainUpdate, String> {
     let revision = ctx.source.main_revision()?;
     if record.commit.as_deref() == Some(revision.as_str()) {
+        clear_build_dirs(ctx, &ctx.home.sources().join("main"));
         return Ok(MainUpdate::UpToDate(record.version.clone()));
     }
     let version = install_revision(ctx, &revision, &record.components)?;
@@ -94,13 +95,36 @@ fn install_revision(ctx: &Context, revision: &str, components: &[String]) -> Res
         Ok(version)
     })();
 
-    let _ = fs::remove_file(&archive);
-    let _ = fs::remove_dir_all(&extract);
-    if result.is_err() {
-        let _ = fs::remove_dir_all(&new_src);
-        let _ = fs::remove_dir_all(&out_root);
-    }
+    clear_build_dirs(ctx, &main_state);
     result
+}
+
+/// Removes the build state of a `main` install or update: the unpacked source, the Cargo target directory, the
+/// compiler home used to build the test driver, downloaded archives, and staging directories. The local release root
+/// `dist/` is kept for the installed toolchain's components (and, after a failed update, the old one is left as it
+/// was). When no release root remains, the empty `sources/` tree is removed too.
+fn clear_build_dirs(ctx: &Context, main_state: &Path) {
+    for name in ["src", "target", "home", "archives"] {
+        let _ = fs::remove_dir_all(main_state.join(name));
+    }
+    if let Ok(entries) = fs::read_dir(main_state) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with(".extract-") || name.starts_with(".src-") || name.starts_with(".dist-") {
+                let path = entry.path();
+                if path.is_dir() {
+                    let _ = fs::remove_dir_all(path);
+                } else {
+                    let _ = fs::remove_file(path);
+                }
+            }
+        }
+    }
+    if !main_state.join("dist").exists() {
+        let _ = fs::remove_dir(main_state);
+        let _ = fs::remove_dir(ctx.home.sources());
+    }
 }
 
 /// The directory of the extracted source tree that holds `Cargo.toml`.

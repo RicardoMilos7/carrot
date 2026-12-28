@@ -29,7 +29,7 @@ manager's own architecture and operating system. On any other host the manager r
 <home>/toolchains/<name>/            one toolchain: the unpacked release archive (with the compiled `std`, spec/ctlib.md CL17), plus
 <home>/toolchains/<name>/.installed.toml      its version, target, components, and for `main` the commit built (and the mark that the manager made it)
 <home>/toolchains/<name>/.components/<c>.files   the files each component added
-<home>/toolchains/sources/main/      the `main` channel's build tree (TC16): `src/`, `target/`, `archives/`, and the local release root `dist/`
+<home>/toolchains/sources/main/      the `main` channel's local release root `dist/`; its build directories exist only during an install or update (TC16)
 <home>/toolchains/settings.toml      the default toolchain
 <home>/toolchains/downloads/         partial downloads, kept for resuming
 <home>/toolchains/receipt            what was created outside <home>/toolchains (TC14)
@@ -153,19 +153,23 @@ packages (`spec/ctlib.md`, CL17), the optional components, and the archive layou
 - **Version and record.** A `main` build reports the workspace version of the source with the `-dev.<commit>`
   prerelease on the first 12 characters of the commit, on the `dev` channel, with the commit in `--version`. Its
   record stores the full commit; `list` and `show` show that version.
-- **The build.** `install main` and `update main` unpack the source into `<home>/toolchains/sources/main/src`
-  (keeping `target/` between updates) and build with the release pipeline (`carrot_test_driver build_release`,
+- **The build.** `install main` and `update main` download the source archive, unpack it under a temporary build
+  directory in `<home>/toolchains/sources/main`, and build with the release pipeline (`carrot_test_driver build_release`,
   `docs/releasing.md`): the release compiler, manager, and language server, smoke tests of build/run/test, the
   compiled `std` and official package bundle in `lib/carrot`, the official packages, and all four component archives
   with checksums into a local release root. That root is `dist/`, laid out as a release root, so installing the
-  toolchain checksums and verifies the archive, and `component add` later reads the component archives from it.
-  `build_release` needs what any release build needs: the pinned Rust toolchain, LLVM 23, a C compiler driver, and
-  Python 3 for the pinned wgpu-native library. `CARROT_STATIC_LLVM`, `RUSTFLAGS`, and `SOURCE_DATE_EPOCH` apply as
-  for a release build; without `SOURCE_DATE_EPOCH` the timestamp is fixed at 1980-01-01.
+  toolchain checksums and verifies the archive, and `component add` later reads the component archives from it. After
+  a successful or failed install or update, the source archive, unpacked source (`src/`), Cargo build directory
+  (`target/`), build home (`home/`), `archives/`, and staging directories are removed; only `dist/` remains (and
+  after a failed update the previous `dist/` stays). `build_release` needs what any release build needs: the pinned
+  Rust toolchain, LLVM 23, a C compiler driver, and Python 3 for the pinned wgpu-native library. `CARROT_STATIC_LLVM`,
+  `RUSTFLAGS`, and `SOURCE_DATE_EPOCH` apply as for a release build; without `SOURCE_DATE_EPOCH` the timestamp is
+  fixed at 1980-01-01.
 - **Updates.** `update main` resolves the latest commit and compares it with the record: the same commit prints
-  `main: <version> is up to date` without building; a different commit builds and replaces the toolchain, keeping
-  its components, and prints `main: updated <old version> -> <new version>`. A failed fetch, build, or verification
-  leaves the installed toolchain and its local release root as they were, and removes its build directories.
+  `main: <version> is up to date` without building (and removes any leftover build state); a different commit builds
+  and replaces the toolchain, keeping its components, and prints `main: updated <old version> -> <new version>`. A
+  failed fetch, build, or verification leaves the installed toolchain and its local release root as they were, and
+  removes its build directories; a failed first install leaves no `sources/` tree.
   `install main` when already installed reports it as installed, like any other toolchain. `carrot +main ...`,
   `CARROT_TOOLCHAIN=main`, and `carrot-toolchain.toml` with `channel = "main"` select and first-use install it like
   any toolchain.
