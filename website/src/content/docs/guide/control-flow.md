@@ -140,7 +140,9 @@ fn main() {
 ## let else
 
 `let ... else` binds a pattern, and if it does not match, runs the `else` block, which must leave the function or the loop
-(with `return`, `break`, or `continue`):
+(with `return`, `break`, or `continue`). If the pattern fails, Carrot drops the temporary value when you leave
+the `else` block. For example, matching `Result.Ok(value)` against a call that returns `Result.Err` also frees
+the error payload.
 
 ```carrot
 fn double_if_present(value: Option<i32>): i32 {
