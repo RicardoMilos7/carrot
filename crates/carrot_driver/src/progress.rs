@@ -60,6 +60,13 @@ impl Status {
         status
     }
 
+    /// Prints the `Compiling <name>` line for a dependency whose code is being compiled now.
+    pub(crate) fn compiling(&self, package: &str) {
+        if self.is_unit() {
+            self.emit("Compiling", package);
+        }
+    }
+
     /// Prints the final `Finished` line once and retires the unit.
     pub(crate) fn finish(&self) {
         let Some(unit) = self.unit.lock().unwrap_or_else(|e| e.into_inner()).take() else {

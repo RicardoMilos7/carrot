@@ -170,7 +170,8 @@ BT2 holds.
 human, and take two flags for what they print besides their results (issue #799):
 
 - **Default progress.** Without `-q` or `-v`, `build`, `run`, and `check` print Cargo's basic status lines to standard
-  error: `Compiling <target>` as a build starts (`Checking <target>` for `check`), then
+  error: `Compiling <target>` as a build starts (`Checking <target>` for `check`), a `Compiling <dependency>` line for
+  each dependency library whose code is compiled now (such as `std` or a path dependency without a cached archive), then
   `` Finished `<profile>` profile [<flags>] target(s) in <seconds>s `` when it succeeds, with `unoptimized` or
   `optimized` and ` + debuginfo` when debug information is emitted. `run` also prints `` Running `<program>` ``
   before starting the program. The lines are colourised only when diagnostics are. Non-human diagnostic formats, `-q`,
@@ -472,6 +473,6 @@ one pool and reads the trace, and by the unit tests of `crates/carrot_jobs`, whi
 `carrot_test_driver check_verbosity` checks BT8 with the fixture packages under `tests/verbosity/`: the quiet output of a
 warning-only package and of a failing one (golden text under `tests/verbosity/golden/`), in every format; the phases
 and the codegen units of `-v` with `-j 1` and `-j 8`; the cached-executable line; and the usage errors.
-`crates/carrot_driver/tests/build_progress.rs` checks the default `Compiling`/`Checking`, `Finished`, and `Running`
-lines of `build`, `run`, and `check`, their suppression by `-q`, `-v`, and non-human formats, and the failed-build
-output.
+`crates/carrot_driver/tests/build_progress.rs` checks the default `Compiling`/`Checking`, dependency, `Finished`, and
+`Running` lines of `build`, `run`, and `check`, their suppression by `-q`, `-v`, and non-human formats, and the
+failed-build output.

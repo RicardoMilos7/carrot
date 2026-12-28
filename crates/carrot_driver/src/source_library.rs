@@ -88,7 +88,14 @@ pub(crate) fn build(
     {
         let checking = carrot_codegen::uses_checking_allocator(&program);
         let code = library_code::Libraries { checked: &libraries, parsed: &parsed };
-        let archives = code.archives(precompiled.layers.len(), checking, &sources, &opts, options.verbose);
+        let archives = code.archives(
+            precompiled.layers.len(),
+            checking,
+            &sources,
+            &opts,
+            options.verbose,
+            options.status.as_deref(),
+        );
         if !archives.is_some_and(|a| a.layers.iter().any(|layer| layer.package == name)) && !options.diagnostics.quiet {
             eprintln!("note: no compiled code was kept for `{name}`: each program that uses it compiles what it needs");
         }

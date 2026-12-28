@@ -330,7 +330,14 @@ fn link_again(
         jobs: options.jobs,
         ..Default::default()
     };
-    let archives = libraries.archives(record.interfaces.len(), false, sources, &opts, options.verbose)?;
+    let archives = libraries.archives(
+        record.interfaces.len(),
+        false,
+        sources,
+        &opts,
+        options.verbose,
+        options.status.as_deref(),
+    )?;
     if !record.links_with(&archives) {
         if options.verbose {
             eprintln!("phase cache: the dependencies no longer fit the program's objects");

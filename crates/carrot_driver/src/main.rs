@@ -3400,6 +3400,7 @@ fn emit_program_with_sidecar(
                 &object,
                 &mut opts,
                 options.verbose,
+                options.status.as_deref(),
             )
             .map_err(fail)?
     } else {
@@ -3410,7 +3411,14 @@ fn emit_program_with_sidecar(
             && let Some(precompiled) = program.precompiled.as_ref()
         {
             let checking = carrot_codegen::uses_checking_allocator(program);
-            let _ = libraries.archives(precompiled.layers.len(), checking, sources, &opts, options.verbose);
+            let _ = libraries.archives(
+                precompiled.layers.len(),
+                checking,
+                sources,
+                &opts,
+                options.verbose,
+                options.status.as_deref(),
+            );
         }
         // A large program is split into codegen units compiled on several threads, one object each (issue #334).
         let started = std::time::Instant::now();

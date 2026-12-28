@@ -54,9 +54,10 @@ $ carrot build .
 ```
 
 `carrot check` prints `Checking` instead of `Compiling`, and `carrot run` prints ``Running `<program>` `` before the
-program starts. `-q` keeps only errors, `-v` replaces the status lines with each phase and codegen unit and its time,
-and non-human diagnostic formats emit no status lines so their output stays machine-readable. See
-`spec/build-tool.md` (BT8).
+program starts. When a dependency library's code has to be compiled too (for example `std` or a path dependency with no
+cached archive), it gets its own `Compiling <name>` line. `-q` keeps only errors, `-v` replaces the status lines with
+each phase and codegen unit and its time, and non-human diagnostic formats emit no status lines so their output stays
+machine-readable. See `spec/build-tool.md` (BT8).
 
 Development, release, and test builds for the same target reuse the checked libraries when the dependencies and
 features are unchanged. Switching to `--release` still compiles optimized library code, but does not check the

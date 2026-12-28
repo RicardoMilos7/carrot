@@ -1,6 +1,7 @@
 //! The archives of the libraries' compiled code (`spec/ctlib.md`, CL14, CL16): one per library of a program, found in
 //! the cache, or made once by compiling every function of the library.
 
+use crate::progress::Status;
 use crate::{TempDir, archive, build, format_ms, platform};
 use carrot_codegen::LibraryCode;
 use carrot_diag::{FileId, SourceMap};
@@ -570,8 +571,10 @@ impl Libraries<'_> {
         sources: &SourceMap,
         opts: &carrot_codegen::Options,
         verbose: bool,
+        status: Option<&Status>,
     ) -> Option<Archives> {
         let plan = self.plan_archives(count, checking, sources, opts, verbose);
+        announce_pending(&plan, status);
         let built = self.compile_pending(&plan, sources, opts.jobs, verbose);
         Self::assemble_archives(plan, built)
     }
@@ -668,6 +671,7 @@ impl Libraries<'_> {
         object: &std::path::Path,
         opts: &mut carrot_codegen::Options,
         verbose: bool,
+        status: Option<&Status>,
     ) -> Result<(Option<Archives>, carrot_codegen::Emitted, std::time::Duration), String> {
         let plan = self.plan_archives(count, checking, sources, opts, verbose);
         let has_archives = plan.entries.iter().any(|e| !matches!(e, LayerPlan::Extra));
@@ -675,6 +679,7 @@ impl Libraries<'_> {
         if !can_link {
             // Still build the archives if `make_bundle` is set (CL17), then compile the program inline.
             if library::make_bundle() {
+                announce_pending(&plan, status);
                 let _ = self.compile_pending(&plan, sources, opts.jobs, verbose);
             }
             let started = std::time::Instant::now();
@@ -691,6 +696,7 @@ impl Libraries<'_> {
             let emitted = carrot_codegen::emit_object_timed(program, sources, stem, object, opts)?;
             return Ok((archives, emitted, started.elapsed()));
         }
+        announce_pending(&plan, status);
 
         let prog_idx = plan.pending.len();
         let mut jobs: Vec<carrot_codegen::CompileJob<'_>> = plan
@@ -787,6 +793,14 @@ impl Libraries<'_> {
         let started = std::time::Instant::now();
         let emitted = carrot_codegen::emit_object_timed(program, sources, stem, object, opts)?;
         Ok((archives, emitted, started.elapsed()))
+    }
+}
+
+/// Prints `Compiling <package>` for each library whose archive this build will make.
+fn announce_pending(plan: &ArchivePlan, status: Option<&Status>) {
+    let Some(status) = status else { return };
+    for pending in &plan.pending {
+        status.compiling(&plan.layers[pending.layer_index].package);
     }
 }
 

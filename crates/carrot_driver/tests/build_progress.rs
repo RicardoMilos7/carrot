@@ -73,25 +73,50 @@ fn assert_ok(out: &Output, label: &str) -> String {
 
 const HELLO: &str = "fn main() {\n    println(\"hello\")\n}\n";
 
+fn assert_basic_build_stderr(stderr: &str, entry: &str) {
+    let lines: Vec<&str> = stderr.lines().collect();
+    assert!(lines.len() >= 2, "expected Compiling and Finished:\n{stderr}");
+    assert!(lines[0].starts_with(&format!("   Compiling {entry} v0.1.0 (")), "{stderr}");
+    assert!(
+        lines[1..lines.len() - 1].iter().all(|line| line.starts_with("   Compiling ")),
+        "only dependency Compiling lines may sit between the entry and Finished:\n{stderr}"
+    );
+    assert!(lines[lines.len() - 1].starts_with("    Finished `dev` profile [unoptimized] target(s) in "), "{stderr}");
+}
+
 #[test]
 fn build_prints_compiling_and_finished() {
     let dir = TempDir::new("build");
     let pkg = package(&dir.0, "hello", HELLO);
 
     let stderr = assert_ok(&carrot(&dir.0, &["build", pkg.to_str().unwrap(), "--color", "never"]), "carrot build");
-    let lines: Vec<&str> = stderr.lines().collect();
-    assert_eq!(lines.len(), 2, "expected only Compiling and Finished:\n{stderr}");
-    assert!(lines[0].starts_with("   Compiling hello v0.1.0 ("), "{stderr}");
-    assert!(lines[1].starts_with("    Finished `dev` profile [unoptimized] target(s) in "), "{stderr}");
+    assert_basic_build_stderr(&stderr, "hello");
     assert!(!stderr.contains('\x1b'), "plain output contained color codes:\n{stderr}");
 
     // A cached build prints the same basic lines quickly.
     let cached =
         assert_ok(&carrot(&dir.0, &["build", pkg.to_str().unwrap(), "--color", "never"]), "cached carrot build");
-    let cached_lines: Vec<&str> = cached.lines().collect();
-    assert_eq!(cached_lines.len(), 2, "expected only Compiling and Finished:\n{cached}");
-    assert!(cached_lines[0].starts_with("   Compiling hello v0.1.0 ("), "{cached}");
-    assert!(cached_lines[1].starts_with("    Finished `dev` profile [unoptimized] target(s) in "), "{cached}");
+    assert_basic_build_stderr(&cached, "hello");
+}
+
+#[test]
+fn path_dependencies_are_named_when_their_code_is_compiled() {
+    let dir = TempDir::new("dependency");
+    let helper = dir.0.join("helper");
+    write(&helper.join("carrot.toml"), "[package]\nname = \"helper\"\nversion = \"0.3.0\"\n");
+    write(&helper.join("src/lib.ct"), "fn own(): str { \"from helper\" }\n");
+    let app = dir.0.join("app");
+    write(
+        &app.join("carrot.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nhelper = { path = \"../helper\" }\n",
+    );
+    write(&app.join("src/main.ct"), "use helper\nfn main() { println(helper.own()) }\n");
+
+    let out = carrot(&dir.0, &["run", app.to_str().unwrap(), "--color", "never"]);
+    let stderr = assert_ok(&out, "carrot run with a path dependency");
+    assert_eq!(text(&out.stdout), "from helper\n");
+    assert!(stderr.contains("   Compiling helper\n"), "dependency was not named:\n{stderr}");
+    assert_basic_build_stderr(stderr.split("     Running `").next().unwrap_or(&stderr), "app");
 }
 
 #[test]
@@ -103,10 +128,11 @@ fn run_prints_compiling_finished_running_and_keeps_program_stdout() {
     let stderr = assert_ok(&out, "carrot run");
     assert_eq!(text(&out.stdout), "hello\n");
     let lines: Vec<&str> = stderr.lines().collect();
-    assert_eq!(lines.len(), 3, "expected Compiling, Finished, and Running:\n{stderr}");
+    assert!(lines.len() >= 3, "expected Compiling, Finished, and Running:\n{stderr}");
     assert!(lines[0].starts_with("   Compiling hello v0.1.0 ("), "{stderr}");
-    assert!(lines[1].starts_with("    Finished `dev` profile [unoptimized] target(s) in "), "{stderr}");
-    assert!(lines[2].starts_with("     Running `"), "{stderr}");
+    assert!(lines.iter().any(|line| line.starts_with("   Compiling ")), "{stderr}");
+    assert!(lines[lines.len() - 2].starts_with("    Finished `dev` profile [unoptimized] target(s) in "), "{stderr}");
+    assert!(lines[lines.len() - 1].starts_with("     Running `"), "{stderr}");
 }
 
 #[test]
