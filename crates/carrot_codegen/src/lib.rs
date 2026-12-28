@@ -320,7 +320,7 @@ impl Options {
             && program.precompiled.is_some()
             && self.package_flags.is_empty()
             && !self.forced_units
-            && !(self.debug || self.instrument || self.library)
+            && !(self.debug || self.instrument)
             // The linker optimizes the whole program, so it gets what the program reaches and not whole libraries.
             && !self.bitcode
             && !(self.profile_alloc || self.profile_cpu)

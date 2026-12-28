@@ -232,6 +232,14 @@ able to find the shared library at runtime. Use
 `carrot bindgen --export . --out include/carrot_demo.h` if you want to emit
 just the header. Header generation does not build the artifact.
 
+For faster rebuilds after a change to an export, shared libraries reuse compiled dependencies
+and unchanged codegen units. A build with `-g` keeps its own unit cache and still runs the linker.
+Static archives stay self-contained.
+
+On Apple platforms, Carrot libraries write directly to standard output, including text without a
+trailing newline. Repeated loads therefore need no exit hooks for flushing. Static atomic cells
+belong to the library image and are released when the image unloads on all platforms.
+
 ## Load an existing shared library
 
 Use runtime lookup when the library or symbol is optional, not to fix a
@@ -437,6 +445,14 @@ them. Compile with clang and name the file by its path:
 ```sh
 clang --target=wasm32-unknown-unknown -ffreestanding -O2 -c twice.c -o twice.o
 carrot run app.ct --target wasm32-browser --link-lib ./twice.o
+```
+
+Carrot and C share one stack. Linking a C object or archive raises the default from 64 KiB to 1 MiB.
+WebGPU programs also default to 1 MiB. If a C function needs more room for local arrays or deep calls,
+set the stack size in bytes. For example, this reserves 2 MiB:
+
+```sh
+carrot run app.ct --target wasm32-browser --link-lib ./twice.o --wasm-stack-size 2097152
 ```
 
 In a package, put the path in the manifest:

@@ -162,6 +162,7 @@ pub(crate) struct Args {
     /// `--intel` or `--att`: the dialect of `--emit asm`.
     pub(crate) asm_syntax: carrot_codegen::AsmSyntax,
     pub(crate) link_libs: Vec<String>,
+    pub(crate) wasm_stack_size: Option<u32>,
     pub(crate) program_args: Vec<String>,
     pub(crate) diagnostics: DiagnosticOptions,
     /// The step budget of each compile-time evaluation (`spec/const-eval.md`, CE8). `None` keeps the default.
@@ -412,6 +413,15 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
                 flag_without_value(a, inline)?;
                 args.asm_syntax = carrot_codegen::AsmSyntax::Att;
             }
+            "--wasm-stack-size" if matches!(args.command.as_str(), "build" | "run") => {
+                let value = option_value(&mut it, inline, a, "a byte count")?;
+                let Some(size) = value.parse::<u32>().ok().filter(|n| *n > 0 && n.is_multiple_of(16)) else {
+                    return Err(format!(
+                        "`--wasm-stack-size` needs a positive 32-bit multiple of 16 bytes, got `{value}`"
+                    ));
+                };
+                args.wasm_stack_size = Some(size);
+            }
             "--link-lib" => args.link_libs.push(option_value(&mut it, inline, a, "a name")?),
             "--sanitize" => {
                 args.sanitize = sanitize::parse(&option_value(&mut it, inline, a, "a list of sanitizers")?)?
@@ -659,6 +669,9 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
     }
     if args.pgo_generate && args.pgo_use.is_some() {
         return Err("`--pgo-generate` and `--pgo-use` are different builds; choose one".to_string());
+    }
+    if args.wasm_stack_size.is_some() && !args.cross.is_some_and(|target| target.is_browser()) {
+        return Err("`--wasm-stack-size` requires `--target wasm32-browser`".to_string());
     }
     if let Some(target) = args.cross {
         if args.command != "build" && !(target.is_wasm() && matches!(args.command.as_str(), "run" | "test")) {
@@ -1261,6 +1274,7 @@ fn driver_main() -> ExitCode {
         Err(code) => return code,
     };
     args.profile = profile;
+    args.profile.wasm_stack_size = args.wasm_stack_size;
     let emit = (!args.emit.is_empty()).then(|| emit::Emit {
         kinds: args.emit.clone(),
         asm_syntax: args.asm_syntax,
@@ -2850,10 +2864,11 @@ fn compile_under_policy(
             write_artifact(&emit.path(&output, emit::EmitKind::Tir), &text)?;
         }
     }
+    let libraries = library_code::Libraries { checked: &libraries, parsed: &parsed };
     match &library {
         Some(library) if script_library => {
             // Independent mobile ABIs can build the same script concurrently, with distinct outputs.
-            write_library(&program, &sources, &loaded, &output, options, &rust_libs, library.kind)?;
+            write_library(&program, &sources, &loaded, &output, options, &rust_libs, library.kind, None)?;
         }
         Some(library) => {
             // A program is cached in the target directory and copied to where it was asked for; a library is written
@@ -2868,7 +2883,7 @@ fn compile_under_policy(
             // The staged file keeps its name, which the linker records in a shared library, so two builds of one
             // library take turns with it until each has its copy. A file system without locks builds as before.
             let _turn = library::staging_lock(&bin, &name).ok();
-            write_library(&program, &sources, &loaded, &staged, options, &rust_libs, library.kind)?;
+            write_library(&program, &sources, &loaded, &staged, options, &rust_libs, library.kind, Some(&libraries))?;
             if staged != output
                 && let Err(e) = std::fs::copy(&staged, &output)
             {
@@ -2876,22 +2891,19 @@ fn compile_under_policy(
                 return Err(ExitCode::from(2));
             }
         }
-        None => {
-            let libraries = library_code::Libraries { checked: &libraries, parsed: &parsed };
-            write_executable(
-                &program,
-                &sources,
-                &loaded,
-                &files,
-                &output,
-                options,
-                &rust_libs,
-                &recorded_warnings,
-                &libraries,
-                automatic_cranelift,
-                test_policy,
-            )?
-        }
+        None => write_executable(
+            &program,
+            &sources,
+            &loaded,
+            &files,
+            &output,
+            options,
+            &rust_libs,
+            &recorded_warnings,
+            &libraries,
+            automatic_cranelift,
+            test_policy,
+        )?,
     }
     if let Some(header) = library.as_ref().and_then(|library| library.c_header.as_deref()) {
         write_c_header(target, header, options)?;
@@ -3014,7 +3026,8 @@ fn write_executable(
         options,
         automatic || test_policy.is_some(),
     ) else {
-        return emit(output, None, None);
+        let objects = artifact::unlinked_objects(loaded, options, false);
+        return emit(output, objects, None);
     };
     let blocked = |error| antivirus_error(&plan.exe, error);
     if plan.is_fresh().map_err(blocked)? {
@@ -3066,6 +3079,7 @@ pub(crate) enum Product {
 /// Writes a static or shared library of the checked `program` to `output` (`spec/library.md`, LB3 and LB9). It is the
 /// same code a program is, without an entry point: the objects are archived or linked as a shared library. A library
 /// is not stored in the target cache (LB11), so every build writes it again.
+#[allow(clippy::too_many_arguments)]
 fn write_library(
     program: &carrot_tir::Program,
     sources: &SourceMap,
@@ -3074,8 +3088,12 @@ fn write_library(
     options: &CompileOptions,
     rust_libs: &[String],
     kind: library::Kind,
+    libraries: Option<&library_code::Libraries<'_>>,
 ) -> Result<(), ExitCode> {
     refuse_program_options(options)?;
+    // A static archive must remain self-contained. A shared library has a final link like a program.
+    let libraries = libraries.filter(|_| kind == library::Kind::Shared);
+    let objects = libraries.and_then(|_| artifact::unlinked_objects(loaded, options, true));
     emit_program_cached(
         program,
         sources,
@@ -3084,9 +3102,9 @@ fn write_library(
         options,
         rust_libs,
         loaded,
-        None,
+        objects,
         Product::Library(kind),
-        None,
+        libraries,
         None,
     )
 }
@@ -3353,7 +3371,7 @@ fn emit_program_with_sidecar(
         && opts.can_link_library_code(program)
         && let Some(precompiled) = program.precompiled.as_ref()
     {
-        let checking = carrot_codegen::uses_checking_allocator(program);
+        let checking = !opts.library && carrot_codegen::uses_checking_allocator(program);
         libraries
             .archives_and_program(
                 precompiled.layers.len(),
@@ -3389,7 +3407,9 @@ fn emit_program_with_sidecar(
             let own = relink::own_functions(program, &emitted);
             write_version_script(&dir.path, archives, &own, &emitted.library_needs).map_err(fail)?
         }
-        _ => None,
+        // Hide every archive implementation symbol from the shared library's C ABI.
+        Some(archives) => write_version_script(&dir.path, archives, &[], &[]).map_err(fail)?,
+        None => None,
     };
     let objects = emitted.objects;
     if options.verbose {
@@ -3832,6 +3852,7 @@ struct LinkOptions {
     version_script: Option<PathBuf>,
     /// Bundle the official WebGPU host into this browser program's generated loader.
     browser_webgpu: bool,
+    wasm_stack_size: Option<u32>,
     /// Target-local npm adapters verified against the foreign dependency index.
     foreign_browser: Vec<PathBuf>,
     /// The subsystem and resources of a Windows program whose manifest has a table for them.
@@ -3853,6 +3874,7 @@ impl LinkOptions {
             drop_unused: false,
             version_script: None,
             browser_webgpu: false,
+            wasm_stack_size: options.profile.wasm_stack_size,
             foreign_browser: Vec::new(),
             windows_exe: None,
         }
@@ -3860,14 +3882,14 @@ impl LinkOptions {
 }
 
 /// Writes the version script of a program that links `archives` into `dir` ([`library_code::Archives::version_script`]).
-/// Only Linux programs export their symbols.
+/// Linux programs export their reachable symbols. Shared libraries hide the archive implementations on ELF.
 fn write_version_script(
     dir: &Path,
     archives: &library_code::Archives,
     defines: &[String],
     needs: &[String],
 ) -> Result<Option<PathBuf>, String> {
-    if !platform::linux() {
+    if !platform::linux() && carrot_tir::target::current().os != carrot_tir::target::Os::Android {
         return Ok(None);
     }
     let path = dir.join("program.version");
@@ -4356,6 +4378,9 @@ fn unix_link_args(
     }
     if opts.shared {
         args.push("-shared".into());
+        if opts.drop_unused && platform::darwin() {
+            args.push("-Wl,-unexported_symbol,_carrot.*".into());
+        }
     }
     // A compiler driver for Windows links with `link.exe` or `lld-link`, which do it by default.
     if opts.drop_unused && !platform::windows() {

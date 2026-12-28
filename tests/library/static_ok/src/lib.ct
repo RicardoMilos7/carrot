@@ -2,10 +2,12 @@
 // so it has no C symbol, and `helper` is local to the artifact. `carrot_test_driver check_library` copies this package, builds
 // it as a static or a shared library (it sets `kind`), and calls the exports from `tests/library/c/`.
 
-static BASE: i32 = 40
+use std.atomic.AtomicU64
+
+static BASE: AtomicU64 = AtomicU64.new(40)
 
 c fn greet_base(): i32 {
-    BASE + helper()
+    (BASE.load() as i32) + helper()
 }
 
 c fn greet_print(n: i32) {

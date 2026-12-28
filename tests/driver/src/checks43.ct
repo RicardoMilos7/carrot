@@ -907,6 +907,26 @@ fn check_target(_args: &List<String>): i32 {
             tg_objects_of(fresh.as_str(), "debug", "bin").is_empty(),
             "a debug build wrote objects to the cache",
         )
+        let debug_objects = tg_objects_of(fresh.as_str(), "debug", "bin-debug")
+        checker.check(debug_objects.len() >= 2, "missing separate debug unit objects (TG11)")
+        write_text(format("{}/src/main.ct", fresh).as_str(), tg_many_functions("two", "").as_str())
+        let rebuilt = units_build(
+            &fresh,
+            &List<String>.from([".".to_string(), "-g".to_string(), "-o".to_string(), "dbg-out".to_string()]),
+        )
+        let changed = tg_objects_of(fresh.as_str(), "debug", "bin-debug")
+        let mut reused = false
+        for obj in changed.iter() {
+            for old in debug_objects.iter() {
+                if old.name == obj.name && old.modified == obj.modified && old.bytes == obj.bytes {
+                    reused = true
+                }
+            }
+        }
+        checker.check(
+            rebuilt.code == Option.Some(0) && reused && !tg_objects_equal(&debug_objects, &changed),
+            "an edit must rebuild the changed debug unit and reuse untouched units",
+        )
     }
 
     {

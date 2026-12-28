@@ -10,6 +10,7 @@ use inkwell::{AddressSpace, IntPredicate};
 
 impl<'ctx, 'a> Codegen<'ctx, 'a> {
     pub(super) fn block(&mut self, b: &'a tir::Block, tail_mode: Mode) -> GenResult<Option<BasicValueEnum<'ctx>>> {
+        let scrutinee = b.binds_scrutinee(self.locals);
         self.scopes.push(Vec::new());
         for s in &b.stmts {
             self.temps.push(Vec::new());
@@ -100,8 +101,16 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                 }
             }
             let depth = self.temps.len() - 1;
-            self.free_temps_from(depth)?;
-            self.temps.pop();
+            if scrutinee {
+                // Keep the initializer frame below the tail. On early exits leave() must
+                // drop the hidden local before the owners it borrowed from.
+                for temp in &mut self.temps[depth] {
+                    temp.scope -= 1;
+                }
+            } else {
+                self.free_temps_from(depth)?;
+                self.temps.pop();
+            }
             // A local the move checker proved this statement moves out whole stops being readable here: the
             // debug location ends after the statement (DBG4).
             for id in self.debug_kills_in(stmt_span) {
@@ -119,6 +128,10 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         self.temps.pop();
         let index = self.scopes.len() - 1;
         self.drop_scope(index)?;
+        if scrutinee {
+            self.free_temps_from(self.temps.len() - 1)?;
+            self.temps.pop();
+        }
         // The block's locals are out of scope on every path that leaves it through here, so their debug
         // locations end too — moved, dropped, or plain out of scope (DBG4). Early exits keep their locations:
         // a kill on one exit path's layout would hide the local on another's.

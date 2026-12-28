@@ -137,6 +137,10 @@ fn main() {
 }
 ```
 
+When you match a view into a temporary, such as `make_list().first()`, the list stays alive while
+guards and the selected arm run. This applies to `match`, `if let`, and `while let`. Each loop iteration
+drops its temporary before the next one starts, even on `continue`.
+
 ## let else
 
 `let ... else` binds a pattern, and if it does not match, runs the `else` block, which must leave the function or the loop

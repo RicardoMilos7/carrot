@@ -75,10 +75,10 @@ fn link_arguments(objects: &[PathBuf], output: &Path, libs: &[String], opts: &Li
     args.push(output.into());
     args.extend(objects.iter().map(OsString::from));
     args.extend(libs.iter().map(OsString::from));
-    // UI render and event stacks are deeper than the linker's 64 KiB default.
-    // Keep freestanding programs without the GPU package on their existing memory budget.
-    if opts.browser_webgpu {
-        args.extend(["-z".into(), "stack-size=1048576".into()]);
+    // C stack frames and WebGPU render paths can exceed wasm-ld's 64 KiB default (WB10).
+    let default_stack = (opts.browser_webgpu || !libs.is_empty()).then_some(1024 * 1024);
+    if let Some(bytes) = opts.wasm_stack_size.or(default_stack) {
+        args.extend(["-z".into(), format!("stack-size={bytes}").into()]);
     }
     if opts.strip {
         args.push("--strip-all".into());
@@ -321,6 +321,23 @@ mod tests {
     fn node_never_interprets_the_module_path_as_a_flag() {
         let cmd = command(Path::new("node"), Path::new("/out dir/-app.wasm"));
         assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["--", "/out dir/-app.mjs", "/out dir/-app.wasm"]);
+    }
+
+    #[test]
+    fn browser_stack_defaults_and_overrides() {
+        for (gpu, libs, size, expected) in [
+            (false, vec![], None, None),
+            (false, vec!["lib.a".to_string()], None, Some("stack-size=1048576")),
+            (true, vec![], None, Some("stack-size=1048576")),
+            (true, vec![], Some(2097152), Some("stack-size=2097152")),
+            (false, vec![], Some(131072), Some("stack-size=131072")),
+        ] {
+            let opts = LinkOptions { browser_webgpu: gpu, wasm_stack_size: size, ..Default::default() };
+            let args = link_arguments(&[], Path::new("app.wasm"), &libs, &opts);
+            let stacks: Vec<_> =
+                args.iter().filter_map(|s| s.to_str()).filter(|s| s.starts_with("stack-size=")).collect();
+            assert_eq!(stacks, expected.as_slice());
+        }
     }
 
     #[test]

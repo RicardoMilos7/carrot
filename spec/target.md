@@ -155,11 +155,12 @@ See `spec/ctlib.md` for target eligibility, public C symbol ownership, cache ide
 sits on top of either; it does not change them.
 
 **TG11. Where.** A cacheable build (TG2) keeps the objects of its units in `<package>/target/carrot/<profile>/objects/<kind>/`
-(`kind` is `bin` or `test`, as in TG1), one file per unit named `<key>.o` (`<key>.obj` with MSVC), where `<key>` is
-the 64-hex-digit hash of TG12. A build that is not cacheable never reads or writes it. So `-g`, `--emit`, `--pgo-use`,
-bench, fuzz, one-file targets, and every build that always uses one unit for its own reasons (`--lto`, `--sanitize`,
-`--pgo-generate`) do not use it.
-Tests: `carrot_test_driver check_target` (the layout; a debug build writes no objects).
+(`kind` is `bin`, `test`, or `shared`), one file per unit named `<key>.o` (`<key>.obj` with MSVC), where `<key>` is
+the 64-hex-digit hash of TG12. Builds with debug information use separate `bin-debug`, `test-debug`, and
+`shared-debug` directories so alternating builds keep both sets. Shared libraries and debug builds always
+relink (TG2, LB11), even on a complete object hit. Explicit emissions, PGO, bench, fuzz, one-file targets,
+LTO and sanitizer builds do not use these extra caches.
+Tests: `carrot_test_driver check_target` (separate debug objects and reuse), `check_library` (shared objects).
 
 **TG12. The key.** The key hashes, in order: the format (`carrot-object-v1`), the compiler's identity (TG3's
 `compiler` line), the optimization level, the target triple, and the unit's module as LLVM bitcode, taken after the

@@ -45,6 +45,43 @@ pub(crate) fn cached_kind(
     }
 }
 
+/// TG11 also applies when the final link must run to refresh a library or debug sidecars.
+pub(crate) fn unlinked_objects(
+    loaded: &Workspace,
+    options: &CompileOptions,
+    shared: bool,
+) -> Option<carrot_codegen::ObjectCache> {
+    let debug = options.debug || options.profile.debug;
+    if !(shared || debug)
+        || carrot_tir::target::is_cross()
+        || options.lto
+        || options.pgo_generate
+        || options.sanitize.instruments()
+        || options.sanitize.needs_runtime()
+        || options.profile_cpu
+        || options.profile_alloc
+    {
+        return None;
+    }
+    let package = loaded.packages.get(loaded.entry_package)?.dir.as_deref()?.canonicalize().ok()?;
+    let kind = cached_kind(
+        options.mode,
+        false,
+        options.emit.is_some() || options.emit_ir.is_some(),
+        options.pgo_use.is_some(),
+        true,
+    )?;
+    let kind = if shared { "shared" } else { kind };
+    let mut dir =
+        carrot_query::workspace::target_dir(&package).join("carrot").join(&options.profile.dir).join("objects");
+    if debug {
+        dir.push(format!("{kind}-debug"));
+    } else {
+        dir.push(kind);
+    }
+    Some(carrot_codegen::ObjectCache::new(dir, compiler_fingerprint()))
+}
+
 /// The same checked package can be linked by two different backend policies.
 /// Explicit LLVM must never reuse an automatic Cranelift executable, or vice versa.
 fn backend_settings(options: &CompileOptions, automatic: bool) -> String {

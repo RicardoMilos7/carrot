@@ -535,9 +535,8 @@ pub(crate) fn define_main<'ctx>(
 }
 
 /// Defines a library's initializer (`spec/library.md`, LB6): a global constructor, which runs when the object is loaded
-/// (before the host calls any export) and does what `main` does for a program's statics and output. It registers the
-/// standard-output flush at exit, then runs the static initializer. It does not record arguments or install the stack
-/// guard: the process is the host's.
+/// before the host calls any export. Apple libraries write directly. Others register a flush at exit before static
+/// initialization. The host owns the process arguments and stack guard.
 pub(crate) fn define_library_init<'ctx>(
     cx: &'ctx Context,
     module: &Module<'ctx>,
@@ -549,7 +548,11 @@ pub(crate) fn define_library_init<'ctx>(
     let f = module.add_function("carrot.library_init", void_ty.fn_type(&[], false), Some(Linkage::Internal));
     let b = cx.create_builder();
     b.position_at_end(cx.append_basic_block(f, "entry"));
-    if let Some(flush) = module.get_function("carrot_rt_flush_locked") {
+    if let Some(direct) = module.get_global("carrot_rt_out_direct") {
+        // Darwin retains atexit slots after dlclose. LLVM lowers global_dtors to __cxa_atexit
+        // there too. Select direct writes before any initializer, including for an archived runtime.
+        b.build_store(direct.as_pointer_value(), cx.bool_type().const_all_ones()).map_err(llvm_err)?;
+    } else if let Some(flush) = module.get_function("carrot_rt_flush_locked") {
         let atexit = libc(module, "atexit", i32_ty.fn_type(&[ptr_ty.into()], false));
         b.build_call(atexit, &[flush.as_global_value().as_pointer_value().into()], "").map_err(llvm_err)?;
     }
@@ -2376,6 +2379,15 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         self.b.position_at_end(check);
         let old = self.b.build_load(usize_ty, len_global, "old_len").map_err(llvm_err)?.into_int_value();
         let is_large = self.b.build_int_compare(IntPredicate::UGE, len_v, capacity, "").map_err(llvm_err)?;
+        let is_large = if self.darwin {
+            let mode = self.module.add_global(self.cx.bool_type(), None, "carrot_rt_out_direct");
+            mode.set_initializer(&self.cx.bool_type().const_zero());
+            mode.set_linkage(Linkage::Internal);
+            let direct = self.b.build_load(self.cx.bool_type(), mode.as_pointer_value(), "direct").map_err(llvm_err)?;
+            self.b.build_or(is_large, direct.into_int_value(), "").map_err(llvm_err)?
+        } else {
+            is_large
+        };
         self.b.build_conditional_branch(is_large, large, small).map_err(llvm_err)?;
 
         self.b.position_at_end(small);
@@ -11808,6 +11820,29 @@ mod tests {
         }
         for unsupported in ["RtlCaptureStackBackTrace", "carrot_rt_frame_info", "backtrace", "write", "sigaction"] {
             assert!(module.get_function(unsupported).is_none(), "unexpected {unsupported}");
+        }
+    }
+
+    #[test]
+    fn apple_libraries_write_without_exit_hooks() {
+        use inkwell::values::AnyValue;
+
+        for triple in ["aarch64-apple-darwin", "x86_64-apple-darwin", "arm64-apple-ios15.0"] {
+            let cx = Context::create();
+            let module = cx.create_module("library");
+            module.set_triple(&inkwell::targets::TargetTriple::create(triple));
+            let size = cx.i64_type();
+            let ptr = cx.ptr_type(AddressSpace::default());
+            let string = cx.struct_type(&[ptr.into(), size.into(), size.into()], false);
+            generate(&cx, &module, size, string, false, true, !triple.starts_with("x86"), false, false).unwrap();
+            define_library_init(&cx, &module, None).unwrap();
+            module.verify().unwrap();
+            let ir = module.print_to_string().to_string();
+            assert!(!ir.contains("llvm.global_dtors"));
+            let write = module.get_function("carrot_rt_out_write").unwrap().print_to_string().to_string();
+            assert!(write.contains("@carrot_rt_out_direct"), "{write}");
+            let init = module.get_function("carrot.library_init").unwrap().print_to_string().to_string();
+            assert!(init.contains("store i1 true, ptr @carrot_rt_out_direct") && !init.contains("atexit"), "{init}");
         }
     }
 
