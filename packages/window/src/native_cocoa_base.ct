@@ -9,6 +9,7 @@ priv use native_common.{
     CwDrag,
     CwEvent,
     CwHitMap,
+    CwLive,
     CwTray,
     cw_dlopen,
     cw_dlsym,
@@ -122,6 +123,7 @@ struct CwCocoaLoop : C, Copy {
     capacity: usize,
     failed: i32,
     closing: i32,
+    live: CwLive,
     cursor_hidden: i32,
     cursor_owner: u64,
 }

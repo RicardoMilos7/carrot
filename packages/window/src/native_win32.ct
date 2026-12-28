@@ -3,6 +3,7 @@
 // lint: allow-file(non_snake_case, non_pascal_case, non_screaming_case)
 
 priv use std.cstring.CString
+priv use std.time.Instant
 
 priv use native_common.{
     CW_BUTTON,
@@ -11,6 +12,7 @@ priv use native_common.{
     CW_CAP_DIALOGS,
     CW_CAP_DRAG,
     CW_CAP_DROP,
+    CW_CAP_FRAME,
     CW_CAP_GAMEPAD,
     CW_CAP_HANDLES,
     CW_CAP_HIT_REGIONS,
@@ -59,6 +61,7 @@ priv use native_common.{
     CW_MESSAGE_WARNING,
     CW_MOTION,
     CW_MOVED,
+    CW_OUTLINE_DEFAULT,
     CW_PEN,
     CW_PEN_ERASER,
     CW_PEN_PRESSURE,
@@ -86,6 +89,7 @@ priv use native_common.{
     CwEvent,
     CwHitMap,
     CwImage,
+    CwLive,
     CwMetrics,
     CwTray,
     CwTrayItem,
@@ -97,6 +101,7 @@ priv use native_common.{
     cw_free_ptr,
     cw_hits_role,
     cw_hits_set,
+    cw_live_draw,
     cw_memchr,
     cw_memcmp,
     cw_memcpy,
@@ -135,6 +140,14 @@ const CW_WIN32_DIALOG_PATH_UNITS: usize = 32767
 const CW_WIN32_DIALOG_PATHS: usize = 256
 const CW_WIN32_DIALOG_BYTES: usize = 1048576
 const CW_WIN32_DIALOG_TIMER: usize = 1
+const CW_WIN32_LIVE_TIMER: usize = 2
+const CW_WIN32_LIVE_FRAME_MS: u64 = 16
+const CW_WIN32_FRAME_BUILD: u32 = 22000
+const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33
+const DWMWA_BORDER_COLOR: u32 = 34
+const DWMWCP_DONOTROUND: u32 = 1
+const DWMWA_COLOR_NONE: u32 = 0xfffffffe
+const DWMWA_COLOR_DEFAULT: u32 = 0xffffffff
 const CW_WIN32_TRAY_MESSAGE: u32 = 32769
 const CW_WIN32_TOUCH_START: i32 = 0
 const CW_WIN32_TOUCH_MOVE: i32 = 1
@@ -813,6 +826,16 @@ struct CwWin32Window : C, Copy {
     target: CPtr<CwWin32Target>,
     tray: CPtr<CwWin32Tray>,
     icon: CPtr<u8>,
+    corners: i32,
+    outline: i32,
+    // The corners and outline the system has now: 0 is its own, 1 the application's, 2 none for a full screen.
+    frame_state: i32,
+    // The system's modal resize loop: whether it runs, when the last frame inside it began, whether that frame was
+    // drawn, and whether a newer size still waits for its turn.
+    sizing: i32,
+    live_at: u64,
+    live_drawn: i32,
+    live_pending: i32,
 }
 
 struct CwWin32Loop : C, Copy {
@@ -844,6 +867,8 @@ struct CwWin32Loop : C, Copy {
     drop_memory: usize,
     dialogs: CPtr<CwWin32Dialog>,
     overflowed: i32,
+    live: CwLive,
+    set_attribute: CPtr<CVoid>,
     ole: i32,
     ole_tried: i32,
 }
@@ -953,6 +978,7 @@ c {
     fn TrackMouseEvent(event: CPtr<TRACKMOUSEEVENT>): i32
     fn BeginPaint(hwnd: CPtr<u8>, paint: CPtr<PAINTSTRUCT>): CPtr<u8>
     fn EndPaint(hwnd: CPtr<u8>, paint: CPtr<PAINTSTRUCT>): i32
+    fn CreateSolidBrush(color: u32): CPtr<u8>
     fn FillRect(hdc: CPtr<u8>, rect: CPtr<RECT>, brush: CPtr<u8>): i32
     fn GetSysColorBrush(index: i32): CPtr<u8>
     fn GetDC(hwnd: CPtr<u8>): CPtr<u8>
@@ -1829,6 +1855,151 @@ priv unsafe fn cw_win32_cancel_buttons(window: CPtr<CwWin32Window>) {
     }
 }
 
+/// Draw the window now, inside the system's resize loop. Frames begin at least 16 ms apart; a size that comes sooner
+/// waits for the timer. False leaves the size to the application as an ordinary event.
+priv unsafe fn cw_win32_live_size(window: CPtr<CwWin32Window>, due: bool): bool {
+    let lp = (*window).lp
+    if (*window).sizing == 0 || (*window).ready == 0 || (*window).destroying != 0 || (*lp).live.hook.is_null() {
+        return false
+    }
+    let now = Instant.now().since_start().as_millis()
+    if !due && now - (*window).live_at < CW_WIN32_LIVE_FRAME_MS {
+        (*window).live_pending = 1
+        return SetTimer((*window).hwnd, CW_WIN32_LIVE_TIMER, CW_WIN32_LIVE_FRAME_MS as u32, CPtr.null()) != 0
+    }
+    (*window).live_pending = 0
+    (*window).live_at = now
+    let drawn = cw_live_draw((&mut (*lp).live) as CPtr<CwLive>, (*window).token)
+    (*window).live_drawn = if drawn { 1 } else { 0 }
+    drawn
+}
+
+priv unsafe fn cw_win32_queue_size(window: CPtr<CwWin32Window>) {
+    if let Option.Some((width, height)) = cw_win32_client(window) {
+        let mut event = cw_win32_zero_event()
+        event.kind = CW_RESIZED
+        event.a = width
+        event.b = height
+        cw_win32_queue(window, event)
+    }
+}
+
+/// Draw a size that is still waiting, or hand it to the application.
+priv unsafe fn cw_win32_live_flush(window: CPtr<CwWin32Window>) {
+    let _ = KillTimer((*window).hwnd, CW_WIN32_LIVE_TIMER)
+    if (*window).live_pending != 0 {
+        (*window).live_pending = 0
+        if !cw_win32_live_size(window, true) {
+            cw_win32_queue_size(window)
+        }
+    }
+}
+
+/// Rounded corners and outlines came with Windows 11 (build 22000).
+priv fn cw_win32_has_frame(): bool {
+    unsafe {
+        let mut name: [u16; 16] = [0; 16]
+        let _ = cw_win32_ascii_wide("ntdll.dll", (&mut name[0]) as CPtr<u16>, 16)
+        let ntdll = GetModuleHandleW((&mut name[0]) as CPtr<u16>)
+        if ntdll.is_null() {
+            return false
+        }
+        let query = cw_win32_symbol(ntdll, "RtlGetVersion")
+        if query.is_null() {
+            return false
+        }
+        // RTL_OSVERSIONINFOW: its size, major, minor, build, platform, and 128 units of text.
+        let mut info: [u32; 69] = [0; 69]
+        info[0] = 276
+        let version = query as c fn(CPtr<u32>): i32
+        version((&mut info[0]) as CPtr<u32>) >= 0 && info[3] >= CW_WIN32_FRAME_BUILD
+    }
+}
+
+priv unsafe fn cw_win32_set_attribute(window: CPtr<CwWin32Window>, attribute: u32, value: u32): bool {
+    let lp = (*window).lp
+    if (*lp).set_attribute.is_null() {
+        let mut name: [u16; 16] = [0; 16]
+        let _ = cw_win32_ascii_wide("dwmapi.dll", (&mut name[0]) as CPtr<u16>, 16)
+        // Only from the system directory. It stays loaded, as in every program with a window.
+        let library = LoadLibraryExW((&mut name[0]) as CPtr<u16>, CPtr.null(), 0x800)
+        if library.is_null() {
+            return false
+        }
+        (*lp).set_attribute = cw_win32_symbol(library, "DwmSetWindowAttribute")
+        if (*lp).set_attribute.is_null() {
+            return false
+        }
+    }
+    let mut wanted = value
+    let set = (*lp).set_attribute as c fn(CPtr<u8>, u32, CPtr<u32>, u32): i32
+    set((*window).hwnd, attribute, (&mut wanted) as CPtr<u32>, 4) >= 0
+}
+
+/// Give the system the corners and outline it should draw now. A window that fills its screen has neither.
+priv unsafe fn cw_win32_apply_frame(window: CPtr<CwWin32Window>): bool {
+    let custom = (*window).corners != 0 || (*window).outline != CW_OUTLINE_DEFAULT
+    let full = (*window).fullscreen != 0 || IsZoomed((*window).hwnd) != 0
+    (*window).frame_state = if !custom { 0 } else if full { 2 } else { 1 }
+    let mut corners: u32 = match (*window).corners {
+        1 => DWMWCP_DONOTROUND,
+        2 => 2,
+        3 => 3,
+        _ => 0,
+    }
+    let mut color = DWMWA_COLOR_DEFAULT
+    if (*window).outline != CW_OUTLINE_DEFAULT {
+        // A COLORREF is 0x00BBGGRR.
+        let rgb = (*window).outline as u32
+        color = ((rgb & 0xff) << 16) | (rgb & 0xff00) | (rgb >> 16)
+    }
+    if custom && full {
+        corners = DWMWCP_DONOTROUND
+        color = DWMWA_COLOR_NONE
+    }
+    cw_win32_set_attribute(window, DWMWA_WINDOW_CORNER_PREFERENCE, corners)
+        && cw_win32_set_attribute(window, DWMWA_BORDER_COLOR, color)
+}
+
+priv unsafe fn cw_win32_refresh_custom_frame(window: CPtr<CwWin32Window>) {
+    if (*window).frame_state != 0 && IsIconic((*window).hwnd) == 0 {
+        let full = (*window).fullscreen != 0 || IsZoomed((*window).hwnd) != 0
+        if full != ((*window).frame_state == 2) {
+            let _ = cw_win32_apply_frame(window)
+        }
+    }
+}
+
+priv fn win32_set_frame(window_ptr: CPtr<CVoid>, corners: i32, outline: i32): i32 {
+    unsafe {
+        let window = window_ptr as CPtr<CwWin32Window>
+        if !cw_win32_has_frame() {
+            return -1
+        }
+        (*window).corners = corners
+        (*window).outline = outline
+        if cw_win32_apply_frame(window) {
+            1
+        } else {
+            -1
+        }
+    }
+}
+
+priv fn win32_live(loop_ptr: CPtr<CVoid>, live: CwLive) {
+    unsafe { (*(loop_ptr as CPtr<CwWin32Loop>)).live = live }
+}
+
+/// Fill the client area from `left` and `top` to the right and bottom edges.
+priv unsafe fn cw_win32_fill(dc: CPtr<u8>, left: i32, top: i32, right: i32, bottom: i32, brush: CPtr<u8>) {
+    if left < right && top < bottom {
+        let mut rect = RECT { left, top, right, bottom }
+        let _ = FillRect(dc, (&mut rect) as CPtr<RECT>, brush)
+    }
+}
+
+// A frame made for another size is never stretched: it keeps its place at the top left, and the part of the window it
+// does not reach gets the colour of its last pixel until the next frame.
 priv unsafe fn cw_win32_blit(window: CPtr<CwWin32Window>, dc: CPtr<u8>, width: i32, height: i32): i32 {
     if width <= 0 || height <= 0 {
         return 1
@@ -1854,8 +2025,8 @@ priv unsafe fn cw_win32_blit(window: CPtr<CwWin32Window>, dc: CPtr<u8>, width: i
         dc,
         0,
         0,
-        width,
-        height,
+        (*window).frame_width,
+        (*window).frame_height,
         0,
         0,
         (*window).frame_width,
@@ -1865,6 +2036,17 @@ priv unsafe fn cw_win32_blit(window: CPtr<CwWin32Window>, dc: CPtr<u8>, width: i
         DIB_RGB_COLORS,
         SRCCOPY,
     )
+    let (across, down) = ((*window).frame_width, (*window).frame_height)
+    if width > across || height > down {
+        let last = (*window).frame + ((across as usize) * (down as usize) - 1) * 4
+        let color = (*last as u32) << 16 | (*(last + 1) as u32) << 8 | *(last + 2) as u32
+        let brush = CreateSolidBrush(color)
+        if !brush.is_null() {
+            cw_win32_fill(dc, across, 0, width, height, brush)
+            cw_win32_fill(dc, 0, down, across.min(width), height, brush)
+            let _ = DeleteObject(brush)
+        }
+    }
     if lines != 0 && lines != GDI_ERROR_I32 {
         1
     } else {
@@ -5465,13 +5647,17 @@ priv c fn cw_win32_proc(hwnd: CPtr<u8>, message_in: u32, wparam_in: usize, lpara
                     have = true
                 }
             }
-            if have {
+            cw_win32_refresh_custom_frame(window)
+            if have && !(width > 0 && height > 0 && cw_win32_live_size(window, false)) {
                 let mut event = cw_win32_zero_event()
                 event.kind = CW_RESIZED
                 event.a = width
                 event.b = height
                 cw_win32_queue(window, event)
             }
+            return 0
+        } else if message == WM_TIMER && wparam == CW_WIN32_LIVE_TIMER {
+            cw_win32_live_flush(window)
             return 0
         } else if message == WM_MOVE {
             let _ = cw_win32_update_clip(window)
@@ -5577,9 +5763,13 @@ priv c fn cw_win32_proc(hwnd: CPtr<u8>, message_in: u32, wparam_in: usize, lpara
             }
         } else if message == WM_ENTERSIZEMOVE {
             (*window).cursor_suspend |= CW_WIN32_SIZING_CURSOR
+            (*window).sizing = 1
+            (*window).live_drawn = 0
             let _ = cw_win32_unclip(window)
         } else if message == WM_EXITSIZEMOVE {
             (*window).cursor_suspend &= CW_WIN32_SIZING_CURSOR ^ 4294967295
+            cw_win32_live_flush(window)
+            (*window).sizing = 0
             let _ = cw_win32_update_clip(window)
         } else if message == WM_ENTERMENULOOP {
             (*window).cursor_suspend |= CW_WIN32_MENU_CURSOR
@@ -5640,9 +5830,12 @@ priv c fn cw_win32_proc(hwnd: CPtr<u8>, message_in: u32, wparam_in: usize, lpara
                 }
             }
             let _ = EndPaint(hwnd, (&mut paint) as CPtr<PAINTSTRUCT>)
-            let mut event = cw_win32_zero_event()
-            event.kind = CW_REDRAW
-            cw_win32_queue(window, event)
+            // A window drawn inside the resize loop already has its frame.
+            if (*window).sizing == 0 || (*window).live_drawn == 0 {
+                let mut event = cw_win32_zero_event()
+                event.kind = CW_REDRAW
+                cw_win32_queue(window, event)
+            }
             return 0
         } else if message == WM_ERASEBKGND {
             return 1
@@ -5781,7 +5974,8 @@ priv fn win32_capabilities(): u32 {
     let b = CW_CAP_KEYBOARD | CW_CAP_TEXT | CW_CAP_DROP | CW_CAP_CLIPBOARD | CW_CAP_PREEDIT
     let c = CW_CAP_DIALOGS | CW_CAP_CURSOR | CW_CAP_MANAGE | CW_CAP_TOUCH | CW_CAP_GAMEPAD
     let d = CW_CAP_TRAY | CW_CAP_IMAGE | CW_CAP_MESSAGE | CW_CAP_DRAG | CW_CAP_THEME
-    a | b | c | d | CW_CAP_HIT_REGIONS | CW_CAP_PEN
+    let e = if cw_win32_has_frame() { CW_CAP_FRAME } else { 0 }
+    a | b | c | d | e | CW_CAP_HIT_REGIONS | CW_CAP_PEN
 }
 
 priv fn win32_open(): CPtr<CVoid> {
@@ -5842,7 +6036,8 @@ priv fn win32_close(loop_ptr: CPtr<CVoid>) {
             i += 1
         }
         while !(*lp).windows.is_null() {
-            if cw_win32_dispose(lp, (*lp).windows) == 0 {
+            let window = (*lp).windows
+            if cw_win32_dispose(lp, window) == 0 {
                 return
             }
         }
@@ -5954,6 +6149,11 @@ priv fn win32_create(loop_ptr: CPtr<CVoid>, config: CPtr<CwConfig>): CPtr<CVoid>
             let _ = cw_win32_dispose(lp, window)
             cw_win32_leave_dpi(lp, previous)
             return CPtr.null()
+        }
+        (*window).outline = CW_OUTLINE_DEFAULT
+        if (*config).corners != 0 || (*config).outline != CW_OUTLINE_DEFAULT {
+            // Older systems refuse this, which the capabilities report; the window opens all the same.
+            let _ = win32_set_frame(window as CPtr<CVoid>, (*config).corners, (*config).outline)
         }
         (*window).ready = 1
         cw_win32_start_drops(window)

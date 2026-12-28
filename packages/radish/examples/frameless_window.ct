@@ -1,4 +1,5 @@
-//! An opaque custom frame with a dedicated drag strip and accessible window controls.
+//! An opaque custom frame with a dedicated drag strip and accessible window controls. Windows 11 rounds it, outlines it,
+//! and gives it a shadow; elsewhere the application draws the outline itself.
 use std.env
 
 use radish.{
@@ -7,6 +8,7 @@ use radish.{
     Element,
     RenderMode,
     RunOptions,
+    WindowCorners,
     WindowGeometry,
     WindowHitRegion,
     WindowHitRole,
@@ -23,12 +25,14 @@ enum Message : Clone {
 
 struct Demo {
     requested: bool,
+    // The outline to draw where the system does not: its colour, or nothing.
+    outline: Option<u32>,
 }
 
 Demo : App<Message> {
     fn view(&self): Element<Message> {
-        column([
-            text<Message>("Drag strip").height(20.0),
+        let content = column([
+            text<Message>("Drag strip").height(20.0).padding_x(14.0),
             column([
                 row([
                     text<Message>("Radish / Custom frame").grow(),
@@ -38,6 +42,10 @@ Demo : App<Message> {
                 text<Message>("Drag across the strip, or resize using a frame edge."),
             ]).padding(14.0).spacing(12.0),
         ])
+        match self.outline {
+            Option.Some(color) => content.border(1.0, color),
+            Option.None => content,
+        }
     }
 
     fn update_effect(&mut self, message: Message): Effect<Message> {
@@ -92,12 +100,23 @@ fn main(): Result<()> {
         .new("Radish custom frame")
         .logical_size(600, 220)
         .decorations(false)
+        .corners(WindowCorners.Round)
         .render_mode(RenderMode.Software)
-        .open(Demo { requested: false })?
+        .open(Demo { requested: false, outline: Option.None })?
     runner.desktop().set_minimum_size(380, 140)?
     let mut reported: Option<(i32, i32, i32, bool, bool)> = Option.None
     let mut custom = true
+    let mut outlined: Option<u32> = Option.None
     loop {
+        // The outline follows the theme, also while the window is open.
+        let line = runner.theme().border
+        if outlined != Option.Some(line) {
+            outlined = Option.Some(line)
+            if runner.desktop().set_outline(outlined).is_err() {
+                runner.program.model.outline = outlined
+                runner.program.view_dirty = true
+            }
+        }
         let geometry = runner.desktop().geometry()?
         let logical = runner.program.tree.height
         let hit_height = (18.0 * geometry.height as f64 / logical.max(1.0)).floor() as i32

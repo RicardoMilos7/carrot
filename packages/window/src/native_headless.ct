@@ -8,6 +8,7 @@ priv use native_common.{
     CW_CAP_DIALOGS,
     CW_CAP_DRAG,
     CW_CAP_DROP,
+    CW_CAP_FRAME,
     CW_CAP_HIDPI,
     CW_CAP_HIT_REGIONS,
     CW_CAP_IMAGE,
@@ -34,6 +35,7 @@ priv use native_common.{
     CW_HIT_CLIENT,
     CW_IMAGE_RGBA,
     CW_INITIAL_FULLSCREEN,
+    CW_RESIZED,
     CW_SUBMITTED,
     CW_THEME,
     CwConfig,
@@ -41,6 +43,7 @@ priv use native_common.{
     CwEvent,
     CwHitMap,
     CwImage,
+    CwLive,
     CwMetrics,
     CwTray,
     cw_alloc,
@@ -51,6 +54,7 @@ priv use native_common.{
     cw_free_ptr,
     cw_hits_role,
     cw_hits_set,
+    cw_live_draw,
     cw_memcpy,
     cw_memset,
     cw_strlen,
@@ -59,6 +63,7 @@ priv use native_common.{
 }
 
 const CWH_EVENT_CAPACITY: usize = 64
+const CWH_SIZE_LIMIT: usize = 64
 const CWH_CLIPBOARD_MAX: usize = 1048576
 
 struct CwhWindow : C, Copy {
@@ -85,6 +90,11 @@ struct CwhWindow : C, Copy {
     hits: CwHitMap,
     drag: CwDrag,
     dark: i32,
+    corners: i32,
+    outline: i32,
+    frame_width: i32,
+    frame_height: i32,
+    frames: usize,
 }
 
 struct CwhLoop : C, Copy {
@@ -101,6 +111,11 @@ struct CwhLoop : C, Copy {
     message_title: CPtr<CChar>,
     message_text: CPtr<CChar>,
     message_style: i32,
+    live: CwLive,
+    // The client sizes of a resize the user is still making, and the window they are for.
+    sizes: [[i32; 2]; 64],
+    size_count: usize,
+    size_window: u64,
 }
 
 priv unsafe fn cwh_copy_title(title: CPtr<CChar>): CPtr<CChar> {
@@ -157,7 +172,7 @@ priv fn headless_capabilities(): u32 {
     caps = caps | CW_CAP_KEYBOARD | CW_CAP_TEXT | CW_CAP_PREEDIT | CW_CAP_HIDPI
     caps = caps | CW_CAP_CLIPBOARD | CW_CAP_DIALOGS | CW_CAP_DROP | CW_CAP_CURSOR | CW_CAP_MANAGE
     caps = caps | CW_CAP_TRAY | CW_CAP_IMAGE | CW_CAP_MESSAGE | CW_CAP_DRAG
-    caps | CW_CAP_THEME | CW_CAP_HIT_REGIONS
+    caps | CW_CAP_THEME | CW_CAP_HIT_REGIONS | CW_CAP_FRAME
 }
 
 priv fn headless_open(): CPtr<CVoid> {
@@ -233,6 +248,8 @@ priv fn headless_create(ctx: CPtr<CVoid>, config: CPtr<CwConfig>): CPtr<CVoid> {
         (*w).parent = 0
         (*w).scale = 1.0
         (*w).dark = (*lp).dark
+        (*w).corners = (*config).corners
+        (*w).outline = (*config).outline
         (*w).next = (*lp).windows
         (*lp).windows = w
         w as CPtr<CVoid>
@@ -366,7 +383,82 @@ priv fn headless_present(
             || length != (width as usize) * (height as usize) * 4 {
             return cw_fail_str("Headless software frame does not match the window extent")
         }
+        (*w).frame_width = width
+        (*w).frame_height = height
+        (*w).frames += 1
         CW_SUBMITTED
+    }
+}
+
+// What a desktop does while the user drags a window's edge: every size reaches the live hook, and only a size it did
+// not draw is left to the application as an event.
+priv unsafe fn cwh_resize_loop(lp: CPtr<CwhLoop>) {
+    let count = (*lp).size_count
+    (*lp).size_count = 0
+    for i in 0..count {
+        let w = cwh_token(lp, (*lp).size_window)
+        if w.is_null() {
+            return
+        }
+        let size = (*lp).sizes[i]
+        if headless_size(lp as CPtr<CVoid>, w as CPtr<CVoid>, size[0], size[1]) == 0 {
+            return
+        }
+        let drawn = cw_live_draw((&mut (*lp).live) as CPtr<CwLive>, (*w).token)
+        if !drawn && i + 1 == count {
+            let mut event: CwEvent = cw_zero_event()
+            event.window = (*w).token
+            event.kind = CW_RESIZED
+            event.a = (*w).width
+            event.b = (*w).height
+            let _ = cwh_push_event(lp, (&mut event) as CPtr<CwEvent>)
+        }
+    }
+}
+
+priv fn headless_live(ctx: CPtr<CVoid>, live: CwLive) {
+    unsafe { (*(ctx as CPtr<CwhLoop>)).live = live }
+}
+
+priv fn headless_drag_sizes(ctx: CPtr<CVoid>, window: u64, sizes: CPtr<i32>, count: usize): i32 {
+    unsafe {
+        let lp = ctx as CPtr<CwhLoop>
+        if sizes.is_null() || count == 0 || count > CWH_SIZE_LIMIT {
+            return cw_fail_str("Expected 1 to 64 headless window sizes")
+        }
+        for i in 0..count {
+            (*lp).sizes[i] = [*(sizes + i * 2), *(sizes + i * 2 + 1)]
+        }
+        (*lp).size_window = window
+        (*lp).size_count = count
+        1
+    }
+}
+
+/// The extent of the last software frame and the number of frames submitted.
+priv fn headless_frame(window: CPtr<CVoid>, extent: CPtr<i32>): usize {
+    unsafe {
+        let w = window as CPtr<CwhWindow>
+        *extent = (*w).frame_width
+        *(extent + 1) = (*w).frame_height
+        (*w).frames
+    }
+}
+
+priv fn headless_set_frame(window: CPtr<CVoid>, corners: i32, outline: i32): i32 {
+    unsafe {
+        let w = window as CPtr<CwhWindow>
+        (*w).corners = corners
+        (*w).outline = outline
+        1
+    }
+}
+
+priv fn headless_get_frame(window: CPtr<CVoid>, out: CPtr<i32>) {
+    unsafe {
+        let w = window as CPtr<CwhWindow>
+        *out = (*w).corners
+        *(out + 1) = (*w).outline
     }
 }
 
@@ -392,6 +484,7 @@ priv fn headless_poll(ctx: CPtr<CVoid>, out: CPtr<CwEvent>): i32 {
             }
             w = (*w).next
         }
+        cwh_resize_loop(lp)
         if (*lp).event_count == 0 {
             return 0
         }

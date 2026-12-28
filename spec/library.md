@@ -124,7 +124,8 @@ file (`-o`, `--emit-ir`, `--emit-deps`), a `source` library is skipped with the 
 
 **LB11. What a library does not change.** `[lib]` is not part of the dependency graph: `carrot.lock` does not record
 it, and `--locked` does not check it (PKG8). A library's artifact is not stored in the target cache (`spec/target.md`):
-each `carrot build` writes it again. The table of a dependency is ignored: a package's build reads only the `[lib]` of
+each `carrot build` writes it again. Two builds of one library at a time take turns writing and copying it, by a lock on
+`target/carrot/<profile>/bin/.<name>.lock`, so each copies a whole file. The table of a dependency is ignored: a package's build reads only the `[lib]` of
 the package it builds.
 
 ## Diagnostics
@@ -153,6 +154,9 @@ executable's is, with the tool's output.
 - LB9: `--lto` and `--sanitize` on a library exit with status 2.
 - LB10: a workspace build writes the artifacts of its library members the `.ctlib` of the `source` member included.
 - LB11: `--locked` accepts a changed `[lib]` table.
+
+`crates/carrot_driver/tests/shared_library.rs` covers LB11's turns: several builds of one shared library at once all
+succeed and write it.
 
 `crates/carrot_driver/tests/source_library.rs` covers LB2: an error in a private function stops the build, a program
 reuses the archive the build made, the file without the cache, and a copy of `std`.

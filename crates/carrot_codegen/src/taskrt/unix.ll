@@ -53,19 +53,37 @@ define internal void @carrot_rt_task_die(ptr %msg, i64 %len) noreturn {
 ; ---- threads ----------------------------------------------------------------------------------------------------
 
 define ptr @carrot_rt_thread_main(ptr %arg) {
-  ; An alternate signal stack, so a stack overflow on this thread still reaches the handler.
+  ; An alternate signal stack, so a stack overflow on this thread still reaches the handler. The one the thread had
+  ; before (none, or a sanitizer's) is put back before this one is freed: every thread frees what it allocated.
   %alt = call ptr @malloc(i64 65536)
+  %old = alloca [24 x i8], align 8
   %st = alloca [24 x i8], align 8
   store [24 x i8] zeroinitializer, ptr %st
   store ptr %alt, ptr %st
   %size_at = getelementptr i8, ptr %st, i64 @SS_SIZE@
   store i64 65536, ptr %size_at
-  %r = call i32 @sigaltstack(ptr %st, ptr null)
+  %r = call i32 @sigaltstack(ptr %st, ptr %old)
+  %installed = icmp eq i32 %r, 0
   %code = load ptr, ptr %arg
   %envp = getelementptr i8, ptr %arg, i64 8
   %env = load ptr, ptr %envp
   call void @free(ptr %arg)
   call void %code(ptr %env, i1 true)
+  br i1 %installed, label %restore, label %release
+restore:
+  ; A disabled stack reports size 0, but Darwin refuses a size below the minimum even when the flags disable it.
+  %old_size_at = getelementptr i8, ptr %old, i64 @SS_SIZE@
+  %old_size = load i64, ptr %old_size_at
+  %no_size = icmp eq i64 %old_size, 0
+  %back_size = select i1 %no_size, i64 65536, i64 %old_size
+  store i64 %back_size, ptr %old_size_at
+  %back = call i32 @sigaltstack(ptr %old, ptr null)
+  %restored = icmp eq i32 %back, 0
+  br i1 %restored, label %release, label %done
+release:
+  call void @free(ptr %alt)
+  br label %done
+done:
   ret ptr null
 }
 

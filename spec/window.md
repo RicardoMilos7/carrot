@@ -352,11 +352,33 @@ double click on a move region follows the system's title bar setting. Regions ma
 lie outside the window after a resize. The resize cursor is not set for the
 application on X11 and Wayland.
 
-The `headless_` methods of `NativeEventLoop` stand in for the desktop in tests:
-they change the theme, replay a drag, choose a tray command, read the last
-message box, and look up a hit region. They fail on a real desktop.
+**WIN19 (Frames during a resize).** Windows and macOS follow the drag of a
+window's edge in a loop of their own, inside one poll. `poll_events_live` calls
+its callback there for each new size, so the window can be laid out and presented
+before the user lets go. On Windows calls begin at least 16 ms apart; sizes that
+arrive sooner are combined, and the last one is always drawn. A size the callback
+drew is not reported as an event too, so nothing is drawn again at the end. The
+callback is not called from inside itself, and must not poll, or open or close a
+window. X11 and Wayland report every size as an ordinary event. A software frame
+is never scaled: if the window has another size than its last frame, the frame
+stays at the upper left and its last pixel's colour fills the rest.
 
-WIN11 to WIN16 are tested by `packages/window/src/desktop_service_tests.ct`, by
+**WIN20 (Corners and outline).** `WindowConfig.with_corners` and `with_outline`
+apply before the window is first shown, and `set_frame` changes both on an open
+window. The system draws them, and the shadow that comes with rounded corners;
+the client area stays a rectangle, and hit regions are unaffected. A maximized or
+fullscreen window has neither, and both return when it is restored. Windows 11
+(build 22000) supports this and sets capability bit 4194304. On Windows 10, macOS,
+X11, and Wayland the configuration is ignored, and `set_frame` returns
+`UnsupportedPlatform` and changes nothing. `WindowCorners.System` without an
+outline, the default, leaves the window as the system draws it.
+
+The `headless_` methods of `NativeEventLoop` stand in for the desktop in tests:
+they change the theme, replay a file drag or a resize drag, choose a tray command,
+read the last message box and the last frame's size, and look up a hit region or
+the corners and outline. They fail on a real desktop.
+
+WIN11 to WIN16, WIN19 and WIN20 are tested by `packages/window/src/desktop_service_tests.ct`, by
 `packages/radish/src/desktop_service_tests.ct` with
 `CARROT_WINDOW_BACKEND=headless CARROT_UI_TEST_DESKTOP=1`, and by the pure-Carrot
 transport tests that `python3 tests/check_native_window.py` runs for the host. The

@@ -3,6 +3,7 @@ priv use std.sync.Shared
 
 priv use fonts.FontError
 priv use images.{ColorType, Image}
+priv use window.WindowCorners
 
 priv use app.{App, Effect, Program}
 priv use assets.Assets
@@ -124,6 +125,8 @@ struct RunOptions<A, M> {
     priv placement: Option<WindowPlacement>,
     priv resizable_window: bool,
     priv decorated_window: bool,
+    priv window_corners: WindowCorners,
+    priv window_outline: Option<u32>,
     priv window_icon: Option<Shared<Image>>,
     priv mode: RenderMode,
     priv palette: Option<Theme>,
@@ -156,6 +159,8 @@ where
             placement: Option.None,
             resizable_window: true,
             decorated_window: true,
+            window_corners: WindowCorners.System,
+            window_outline: Option.None,
             window_icon: Option.None,
             mode: RenderMode.Auto,
             palette: Option.None,
@@ -205,6 +210,33 @@ where
     fn decorations(self, enabled: bool): RunOptions<A, M> {
         let mut out = self
         out.decorated_window = enabled
+        out
+    }
+
+    /// Request the corners the system gives the window, from its first frame. Rounded corners bring the system's shadow.
+    /// Windows 11 does this; other systems open the window with the corners it would have anyway. See
+    /// `Desktop.set_corners` to change them later and `DesktopFeature.WindowFrame` to ask first.
+    ///
+    /// ```
+    /// # use radish.{App, RunOptions, WindowCorners}
+    /// fn frameless<A: App<M>, M: Clone>(): RunOptions<A, M> {
+    ///     RunOptions<A, M>.new("Notes")
+    ///         .decorations(false)
+    ///         .corners(WindowCorners.Round)
+    ///         .outline(0x46465aff)
+    /// }
+    /// ```
+    fn corners(self, corners: WindowCorners): RunOptions<A, M> {
+        let mut out = self
+        out.window_corners = corners
+        out
+    }
+
+    /// Request the colour of the outline the system draws around the window, where `corners` is supported. The colour is
+    /// `0xRRGGBBAA` as in a `Theme`; its alpha is ignored. See `Desktop.set_outline` to change it when the theme changes.
+    fn outline(self, color: u32): RunOptions<A, M> {
+        let mut out = self
+        out.window_outline = Option.Some(color)
         out
     }
 
@@ -372,6 +404,8 @@ where
             self.placement,
             physical,
             self.decorated_window,
+            self.window_corners,
+            self.window_outline,
         )?
         if let Option.Some(source) = self.window_icon {
             let icon = source.get()

@@ -170,7 +170,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         let root = self.place_path(place);
         let crossing = !is_tracked_place(&self.defs(), place);
         // Only the static initializer stores a value with a destructor in a static: an atomic (`spec/globals.md`,
-        // GL2). Nothing was there before it, and its cell lasts as long as the process.
+        // GL2). Nothing was there before it.
         let first_store = matches!(place.kind, tir::ExprKind::Static(_)) && self.needs_drop(&place.ty);
         if !first_store && self.needs_drop(&place.ty) {
             match (&root, crossing) {
@@ -184,33 +184,44 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             self.set_initialized(*id, path);
         }
         if first_store {
-            self.untrack_atomics(ptr, &place.ty)?;
+            self.own_atomic_cells(ptr, &place.ty)?;
         }
         Ok(())
     }
 
-    /// Takes the cells of the atomics in the static at `ptr` off the list the leak check of a test build reads.
-    fn untrack_atomics(&mut self, ptr: PointerValue<'ctx>, ty: &Ty) -> GenResult<()> {
-        let (Some(untrack), Some(t), true) = (self.rt.untrack, self.llvm_ty(ty), self.needs_drop(ty)) else {
-            return Ok(());
-        };
+    /// Moves the cells of the atomics in the static at `ptr` from the heap into globals of the program. A static is
+    /// never dropped (GL5), so a heap cell would be lost each time a shared library is unloaded; a global goes with
+    /// the library's own data. This runs in the static initializer, before any other code can see the cells.
+    fn own_atomic_cells(&mut self, ptr: PointerValue<'ctx>, ty: &Ty) -> GenResult<()> {
+        let (Some(t), true) = (self.llvm_ty(ty), self.needs_drop(ty)) else { return Ok(()) };
         match ty {
             Ty::Struct(a) if self.program.structs[a.id].is_atomic_scalar() => {
                 let at = self.c_field_ptr(t, ptr, ty, 0)?;
+                let Ty::CPtr(value_ty) = self.program.structs[a.id].fields[0].ty.clone() else {
+                    return Err("an atomic does not hold a pointer to its cell".into());
+                };
+                let Some(value_ty) = self.llvm_ty(&value_ty) else { return Ok(()) };
                 let cell = self.builder.build_load(self.ptr_ty(), at, "cell").map_err(llvm_err)?;
-                self.builder.build_call(untrack, &[cell.into()], "").map_err(llvm_err)?;
+                let start = self.builder.build_load(value_ty, cell.into_pointer_value(), "start").map_err(llvm_err)?;
+                let owned = self.module.add_global(value_ty, None, "carrot.static_cell");
+                owned.set_initializer(&value_ty.const_zero());
+                owned.set_linkage(Linkage::Internal);
+                owned.set_alignment(8);
+                self.builder.build_store(owned.as_pointer_value(), start).map_err(llvm_err)?;
+                self.builder.build_store(at, owned.as_pointer_value()).map_err(llvm_err)?;
+                self.builder.build_call(self.rt.free, &[cell.into()], "").map_err(llvm_err)?;
             }
             Ty::Struct(a) => {
                 let fields: Vec<Ty> = self.program.structs[a.id].fields.iter().map(|f| f.ty.clone()).collect();
                 for (i, field) in fields.iter().enumerate() {
                     let at = self.c_field_ptr(t, ptr, ty, i)?;
-                    self.untrack_atomics(at, field)?;
+                    self.own_atomic_cells(at, field)?;
                 }
             }
             Ty::Tuple(fields) => {
                 for (i, field) in fields.iter().enumerate() {
                     let at = self.c_field_ptr(t, ptr, ty, i)?;
-                    self.untrack_atomics(at, field)?;
+                    self.own_atomic_cells(at, field)?;
                 }
             }
             Ty::Array(element, len) => {
@@ -218,7 +229,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                     let index = [self.usize_ty.const_zero(), self.usize_ty.const_int(i, false)];
                     // SAFETY (LLVM): `i` is below the array's length.
                     let at = unsafe { self.builder.build_in_bounds_gep(t, ptr, &index, "").map_err(llvm_err)? };
-                    self.untrack_atomics(at, element)?;
+                    self.own_atomic_cells(at, element)?;
                 }
             }
             _ => {}
@@ -274,6 +285,13 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         if let Some(p) = callee.params.first() {
             let local = &callee.locals[p.0];
             evaluated[0] = if local.by_ref || local.ref_param {
+                // A by-value receiver is a copy of the place, as any by-value argument is.
+                let ptr = match ptr {
+                    Some(ptr) if local.by_ref && local.kind == LocalKind::OwnParam => {
+                        Some(self.copy_of(ptr, &place.ty)?)
+                    }
+                    ptr => ptr,
+                };
                 Some(ptr.unwrap_or_else(|| self.cx.ptr_type(AddressSpace::default()).get_undef()).into())
             } else {
                 // The operator interfaces borrow `self` (OP8); a by-value receiver reads the place's value.

@@ -172,7 +172,7 @@ dependencies = ["json"]
 name = "window"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:94ab8f0d2edb39917005f61b5d2609fab43c98b3da8e919e77ad0b8ddfb650e4"
+checksum = "sha256:a7a1c32de96c672d89512b9afac966708354bd344331618115c46ee1929dae9e"
 dependencies = ["window_handles"]
 
 [[package]]

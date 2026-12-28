@@ -101,7 +101,8 @@ The third row is why an impl whose parameter is a `Copy` value (`fn plus(self, o
 borrows it, and why an instance of generic code that borrows (`a.plus(b)` with `b: &T`) may reach such an impl: the
 instance reads the value through the reference, and the template, checked against the bound, is where the written form is
 judged. A by-value parameter is still owned for the origin rule (BP7): a view of it cannot be returned (E0122), whatever
-it maps to. The signature records how the parameter was written (a reference or a value) so a call site is checked as
+it maps to. It is a copy even though it is passed by address: a write to the place the argument was read from, which only
+a raw pointer can make while the call runs, does not change the parameter. The signature records how the parameter was written (a reference or a value) so a call site is checked as
 written (BP3): a `&T` parameter takes `&place` or a `&T` value (passed as `*value`), a `&mut T` parameter takes
 `&mut place` or a `&mut T` value, and a by-value parameter takes a plain argument.
 
@@ -115,7 +116,7 @@ value whatever it points to, because `&CPtr<...>` would be the address of the po
 
 | Rules | Tests |
 | --- | --- |
-| BP1 owned parameters, BP2 borrowed parameters | `unit/src/owned_params.ct`, `unit/src/borrowed_params.ct`; `reference_bodies` (E0005: writing through `&T`, assigning a parameter binding) |
+| BP1 owned parameters, BP2 borrowed parameters | `unit/src/owned_params.ct` (a `Copy` argument stays a copy when the callee writes its place through a raw pointer), `unit/src/borrowed_params.ct`; `reference_bodies` (E0005: writing through `&T`, assigning a parameter binding) |
 | BP3 call sites | `unit/src/call_sites.ct`; `call_site_errors` (E0003 and E0001 with their suggestions, each applied and the result checked); `exclusive_args` (E0113, E0110); `unit/src/generics_and_closures.ct` (a temporary borrowed through a function value and a closure); `unit/src/any_views.ct` and `any_view_errors` (a borrowed place viewed as an `any`) |
 | BP4 receivers | `unit/src/receivers.ct` (`self`, `&self`, `&mut self`, extension and interface methods, reborrowed receivers) |
 | BP7 returned references | `unit/src/returned_refs.ct`; `owned_view` (E0122) |

@@ -172,10 +172,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             let Some(p) = params.get(i) else { continue };
             let a = &args[i];
             if p.by_ref {
-                let ptr = match self.place_ptr(a)? {
-                    Some(ptr) => ptr,
-                    None => ptr_ty.get_undef(),
-                };
+                let ptr = self.arg_address(a, p.written == tir::ParamSurface::Value)?;
                 evaluated[i] = Some((ptr_ty.into(), ptr.into()));
                 continue;
             }

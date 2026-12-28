@@ -14,6 +14,7 @@ priv use window.{
     NativePresent,
     TargetedEvent,
     WindowConfig,
+    WindowCorners,
     WindowError,
     WindowEvent,
     WindowId,
@@ -221,8 +222,18 @@ where
         backend: BackendKind,
         mode: RenderMode = RenderMode.Auto,
     ): Result<NativeRunner<A, M>> {
+        NativeRunner<A, M>.open_on(program, config, NativeEventLoop.open(backend)?, mode)
+    }
+
+    priv fn open_on(
+        program: Program<A, M>,
+        config: WindowConfig,
+        host: NativeEventLoop,
+        mode: RenderMode,
+    ): Result<NativeRunner<A, M>> {
         let (hidden, title, visible) = native_startup(config)
-        let mut host = NativeEventLoop.open(backend)?
+        let mut host = host
+        let backend = host.backend()
         let mut app = program
         let id = host.create_window(hidden)?
         let mut access = NativeAccess.open(&host, id, title.as_str())
@@ -392,6 +403,30 @@ where
             return Result.Err(WindowError.Closed)
         }
         Result.Ok(self.host.set_fullscreen(self.window, mode)?)
+    }
+
+    /// Change the corners and the outline the system draws around this window. The colour is `0xRRGGBBAA` as in a
+    /// `Theme`, without its alpha; `None` is the system's own outline. To have them from the first frame, open with
+    /// `WindowConfig.with_corners` and `with_outline`. Without `DesktopFeature.WindowFrame` this is an error.
+    ///
+    /// ```
+    /// use radish.{App, NativeRunner, WindowCorners}
+    /// fn frame<A: App<M>, M: Clone>(runner: &mut NativeRunner<A, M>): Result<()> {
+    ///     let line = runner.theme().border
+    ///     runner.request_frame(WindowCorners.Round, Option.Some(line))
+    /// }
+    /// ```
+    fn request_frame(&mut self, corners: WindowCorners, outline: Option<u32>): Result<()> {
+        if self.closed {
+            return Result.Err(WindowError.Closed)
+        }
+        let line: Option<(u8, u8, u8)> = match outline {
+            Option.Some(color) => Option.Some(
+                ((color >> 24) as u8, (color >> 16 & 255) as u8, (color >> 8 & 255) as u8),
+            ),
+            Option.None => Option.None,
+        }
+        Result.Ok(self.host.set_frame(self.window, corners, line)?)
     }
 
     /// Repaint the committed native-runner scene in software without
@@ -698,11 +733,21 @@ where
 
     priv fn update_metrics(&mut self): Result<()> {
         let metrics = self.host.metrics(self.window)?
+        self.observe_metrics(metrics)
+        self.apply_metrics()
+        Result.Ok(())
+    }
+
+    priv fn observe_metrics(&mut self, metrics: NativeMetrics) {
         self.metrics = metrics
         if !metrics.visible {
             self.suspend_gamepad()
         }
         self.access.window(self.focused, metrics)
+    }
+
+    priv fn apply_metrics(&mut self) {
+        let metrics = self.metrics
         self.program.tree.set_desktop_scale(metrics.scale)
         self.program.tree.resize(
             (metrics.size.width as f64) / metrics.scale,
@@ -710,7 +755,69 @@ where
         )
         self.dirty = true
         self.pacing.reset()
-        Result.Ok(())
+    }
+
+    // Lay out and present the window at its present size, inside the system's own resize loop. Timers, messages, and a
+    // failed frame wait for the next step.
+    priv fn draw_live(&mut self, id: WindowId): bool {
+        if self.closed || id != self.window || !self.started_presenting {
+            return false
+        }
+        if self.update_metrics().is_err()
+            || !self.metrics.visible
+            || self.metrics.size.width == 0
+            || self.metrics.size.height == 0 {
+            return false
+        }
+        let start = Instant.now()
+        if self.program.view_dirty {
+            self.pending_rebuilds = self.pending_rebuilds.saturating_add(1)
+        }
+        let _ = self.program.frame()
+        let _ = self.access.update(&self.program.tree, self.metrics.scale)
+        self.update_editing()
+        let now = self.started.elapsed().as_millis()
+        let shown = self.show(now, start) orelse false
+        // A failed or deferred frame is drawn, or its error returned, by the next step.
+        self.dirty = !shown
+        shown
+    }
+
+    priv fn show(&mut self, now: u64, start: Instant): Result<bool> {
+        self.dirty = false
+        let shown = self.present(now)?
+        if shown {
+            self.stats.record(FrameSample {
+                elapsed: start.elapsed(),
+                rebuilt: self.pending_rebuilds,
+                damaged_area: self.renderer.stats.damaged_area(self.metrics.scale),
+            })
+            self.pending_rebuilds = 0
+        }
+        Result.Ok(shown)
+    }
+
+    // Tell the input method where the text is.
+    priv fn update_editing(&mut self) {
+        if (self.capabilities & NATIVE_PREEDIT) == 0 {
+            return
+        }
+        let scale = self.metrics.scale
+        let result = if let Option.Some(rect) = self.program.tree.ime_rect() {
+            self.host.set_editing(
+                self.window,
+                true,
+                rect.x * scale,
+                rect.y * scale,
+                rect.width * scale,
+                rect.height * scale,
+            )
+        } else {
+            self.host.set_editing(self.window, false, 0.0, 0.0, 0.0, 0.0)
+        }
+        if let Result.Err(err) = result {
+            self.desktop_error = Option.Some(format("{}", err))
+        }
     }
 
     priv fn handle(&mut self, event: &WindowEvent): Result<()> {
@@ -720,7 +827,15 @@ where
         if let Option.Some(action) = self.adapter.translate(event) {
             match action {
                 DesktopAction.Close | DesktopAction.Quit => return self.request_close(),
-                DesktopAction.Resize | DesktopAction.Moved => { self.update_metrics()? }
+                DesktopAction.Resize | DesktopAction.Moved => {
+                    let last = self.metrics
+                    let metrics = self.host.metrics(self.window)?
+                    self.observe_metrics(metrics)
+                    // A move, or the end of a drag that was drawn as it went, needs no other frame.
+                    if metrics.size != last.size || metrics.scale != last.scale || metrics.visible != last.visible {
+                        self.apply_metrics()
+                    }
+                }
                 DesktopAction.Redraw => {
                     self.started_presenting = true
                     self.update_metrics()?
@@ -926,7 +1041,8 @@ where
         if self.closed {
             return Result.Ok(false)
         }
-        let events = self.host.poll_events()?
+        let raw = unsafe { self as CPtr<NativeRunner<A, M>> }
+        let events = self.host.poll_events_live(|id| unsafe { (*raw).draw_live(id) })?
         if native_batch_destroyed(events.as_slice(), self.window) {
             self.finish(true)?
             return Result.Ok(false)
@@ -990,24 +1106,7 @@ where
         }
         if changed {
             self.dirty = true
-            if (self.capabilities & NATIVE_PREEDIT) != 0 {
-                let scale = self.metrics.scale
-                let result = if let Option.Some(rect) = self.program.tree.ime_rect() {
-                    self.host.set_editing(
-                        self.window,
-                        true,
-                        rect.x * scale,
-                        rect.y * scale,
-                        rect.width * scale,
-                        rect.height * scale,
-                    )
-                } else {
-                    self.host.set_editing(self.window, false, 0.0, 0.0, 0.0, 0.0)
-                }
-                if let Result.Err(err) = result {
-                    self.desktop_error = Option.Some(format("{}", err))
-                }
-            }
+            self.update_editing()
         }
         if self.started_presenting
             && self.metrics.visible
@@ -1015,15 +1114,7 @@ where
             && self.pacing.ready(now)
             && self.metrics.size.width > 0
             && self.metrics.size.height > 0 {
-            self.dirty = false
-            if self.present(now)? {
-                self.stats.record(FrameSample {
-                    elapsed: start.elapsed(),
-                    rebuilt: self.pending_rebuilds,
-                    damaged_area: self.renderer.stats.damaged_area(self.metrics.scale),
-                })
-                self.pending_rebuilds = 0
-            }
+            let _ = self.show(now, start)?
         }
         Result.Ok(true)
     }

@@ -144,7 +144,7 @@ dependencies = ["db", "images", "radish", "sqlite"]
 name = "radish"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:28a37cece8cb5ca8bbe5218577ce59dfda62cb1c31ea5665e9e0cf9968028812"
+checksum = "sha256:f89dbfaa70ea3541831881d58226526adb7ecd547bcb3bfd94469cb416696749"
 dependencies = ["appdirs", "audio", "collections", "datetime", "filelock", "fonts", "gpu", "graphics", "html", "images", "javascript", "json", "markdown", "semver", "subprocess", "tempfile", "toml", "unicode", "url", "window", "windows"]
 
 [[package]]
@@ -207,7 +207,7 @@ dependencies = ["json"]
 name = "window"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:94ab8f0d2edb39917005f61b5d2609fab43c98b3da8e919e77ad0b8ddfb650e4"
+checksum = "sha256:a7a1c32de96c672d89512b9afac966708354bd344331618115c46ee1929dae9e"
 dependencies = ["window_handles"]
 
 [[package]]

@@ -30,6 +30,7 @@ priv use platform_access.AccessAction
 
 c {
     priv fn carrot_ui_next(wait_ms: i32, fields: CPtr<f64>): u32
+    priv fn carrot_ui_live(hook: CPtr<CVoid>, context: CPtr<CVoid>)
     priv fn carrot_ui_event_text(): CPtr<CChar>
     priv fn carrot_ui_event_drop_path(index: usize): CPtr<CChar>
     priv fn carrot_ui_event_dialog_path(index: usize): CPtr<CChar>
@@ -881,6 +882,30 @@ priv fn next_routed_signal(wait_ms: i32, with_preview: bool): Option<RoutedSigna
         }
         wait = 0
     }
+}
+
+priv c fn runner_live_draw(context: CPtr<CVoid>, window: u32): i32 {
+    unsafe {
+        let draw = context as CPtr<FnMut(WindowId): bool>
+        if (*draw)(WindowId.new(window as u64)) {
+            1
+        } else {
+            0
+        }
+    }
+}
+
+// Windows and macOS follow the drag of a window's edge inside a poll, which returns when the user lets go. `draw` lays
+// out and presents the window at each size meanwhile, and says whether it did; a size it presented is not an event.
+priv fn next_live_signal(
+    wait_ms: i32,
+    with_preview: bool,
+    draw: &mut FnMut(WindowId): bool,
+): Option<RoutedSignal> {
+    unsafe { carrot_ui_live(runner_live_draw as CPtr<CVoid>, draw as CPtr<FnMut(WindowId): bool> as CPtr<CVoid>) }
+    let signal = next_routed_signal(wait_ms, with_preview)
+    unsafe { carrot_ui_live(CPtr.null(), CPtr.null()) }
+    signal
 }
 
 /// Wait for lifecycle-aware input for at most `wait_ms` milliseconds. Do not

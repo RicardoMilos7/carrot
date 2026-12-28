@@ -152,6 +152,8 @@ c {
     priv fn carrot_window_geometry(token: u64, window: u64, fields: CPtr<i32>): i32
     priv fn carrot_window_set_icon(token: u64, window: u64, size: i32, rgba: CPtr<u8>, length: usize): i32
     priv fn carrot_window_hit_regions(token: u64, window: u64, regions: CPtr<i32>, count: usize): i32
+    priv fn carrot_window_frame(token: u64, window: u64, corners: i32, outline: i32): i32
+    priv fn carrot_window_live(token: u64, hook: CPtr<CVoid>, context: CPtr<CVoid>)
     priv fn carrot_window_wait(token: u64, timeout_ms: i32): i32
     priv fn carrot_window_image_get(
         token: u64,
@@ -230,6 +232,8 @@ c {
         message: CPtr<CPtr<CChar>>,
     ): i32
     priv fn carrot_window_headless_role(token: u64, window: u64, x: f64, y: f64): i32
+    priv fn carrot_window_headless_sizes(token: u64, window: u64, sizes: CPtr<i32>, count: usize): i32
+    priv fn carrot_window_headless_frame(token: u64, window: u64, out: CPtr<i32>): i64
 }
 
 const DROP_MAX_PATHS: usize = 256
@@ -441,6 +445,8 @@ struct Host {
     fullscreen: bool,
     decorated: bool,
     resizable: bool,
+    corners: i32,
+    outline: i32,
     metal_leased: bool,
     retired: bool,
     hwnd: CPtr<CVoid>,
@@ -736,6 +742,9 @@ static mut HOSTS: usize = 0
 static mut NEXT_HOST_ID: u32 = 1
 static mut CW_LOOP_TOKEN: u64 = 0
 static mut CW_BACKEND_KIND: i32 = -1
+// Who draws a window while the system resizes it inside a poll, and the context for that call. Zero between polls.
+static mut LIVE_HOOK: usize = 0
+static mut LIVE_CONTEXT: usize = 0
 static mut LOCK_SET: usize = 0
 static mut PENDING_DIALOGS: usize = 0
 static mut CURRENT_DROP_BATCH: usize = 0
@@ -4743,6 +4752,8 @@ c fn carrot_ui_open_styled(
     resizable: i32,
     _space: u32,
     decorated: i32,
+    corners: i32,
+    outline: i32,
 ): u32 {
     unsafe {
         if title.is_null() {
@@ -4765,8 +4776,8 @@ c fn carrot_ui_open_styled(
         }
         let _ = queue_init()
         let flags = (if resizable != 0 { 2 } else { 0 }) | (if decorated != 0 { 4 } else { 0 })
-        let cfg: [i32; 9] = [width, height, 0, 0, 0, 0, 0, 0, flags]
-        let cw_id = carrot_window_create(cw_token(), title, (&cfg[0]) as CPtr<i32>, 9)
+        let cfg: [i32; 11] = [width, height, 0, 0, 0, 0, 0, 0, flags, corners, outline]
+        let cw_id = carrot_window_create(cw_token(), title, (&cfg[0]) as CPtr<i32>, 11)
         if cw_id == 0 {
             let _ = cw_propagate_error()
             maybe_close_loop()
@@ -4803,6 +4814,8 @@ c fn carrot_ui_open_styled(
         (*h).scale = 1.0
         (*h).resizable = resizable != 0
         (*h).decorated = decorated != 0
+        (*h).corners = corners
+        (*h).outline = outline
         (*h).title = title_copy
         let handles: [u64; 4] = [0; 4]
         if cw_kind() != 0 && carrot_window_handles(cw_token(), cw_id, (&handles[0]) as CPtr<u64>) != 0 {
@@ -5182,6 +5195,58 @@ c fn carrot_ui_window_hit_regions(id: u32, regions: CPtr<i32>, count: usize): i3
             return cw_propagate_error()
         }
         1
+    }
+}
+
+/// Change the corners, the outline, or both. -2 keeps the current value.
+c fn carrot_ui_window_frame(id: u32, corners: i32, outline: i32): i32 {
+    unsafe {
+        let h = find_host(id)
+        if h.is_null() || (*h).retired || (*h).cw_id == 0 {
+            let _ = fail("Window closed or unknown")
+            return UI_WINDOW_INVALID
+        }
+        let shape = if corners == -2 { (*h).corners } else { corners }
+        let line = if outline == -2 { (*h).outline } else { outline }
+        let r = carrot_window_frame(cw_token(), (*h).cw_id, shape, line)
+        if r == -1 {
+            let _ = fail("Window corners and outlines are not supported on this system")
+            return UI_WINDOW_UNSUPPORTED
+        }
+        if r == 0 {
+            return cw_propagate_error()
+        }
+        (*h).corners = shape
+        (*h).outline = line
+        1
+    }
+}
+
+// The window transport names its own window; the hook gets the window's Radish ID.
+priv c fn bridge_live_draw(_context: CPtr<CVoid>, window: u64): i32 {
+    unsafe {
+        let h = find_by_cw(window)
+        if h.is_null() || (*h).retired || LIVE_HOOK == 0 {
+            return 0
+        }
+        let draw = LIVE_HOOK as CPtr<CVoid> as c fn(CPtr<CVoid>, u32): i32
+        draw(LIVE_CONTEXT as CPtr<CVoid>, (*h).id)
+    }
+}
+
+/// Choose who draws a window that the user resizes inside the next poll (`c fn(context, id): i32`, 1 when drawn). A
+/// null hook ends it, before `context` goes away.
+c fn carrot_ui_live(hook: CPtr<CVoid>, context: CPtr<CVoid>) {
+    unsafe {
+        LIVE_HOOK = hook as usize
+        LIVE_CONTEXT = context as usize
+        if CW_LOOP_TOKEN != 0 {
+            carrot_window_live(
+                cw_token(),
+                if hook.is_null() { CPtr.null() } else { bridge_live_draw as CPtr<CVoid> },
+                CPtr.null(),
+            )
+        }
     }
 }
 
@@ -5631,6 +5696,28 @@ c fn carrot_ui_headless_role(id: u32, x: f64, y: f64): i32 {
             -1
         } else {
             carrot_window_headless_role(cw_token(), (*h).cw_id, x, y)
+        }
+    }
+}
+
+c fn carrot_ui_headless_sizes(id: u32, sizes: CPtr<i32>, count: usize): i32 {
+    unsafe {
+        let h = lookup(id)
+        if h.is_null() {
+            0
+        } else {
+            carrot_window_headless_sizes(cw_token(), (*h).cw_id, sizes, count)
+        }
+    }
+}
+
+c fn carrot_ui_headless_frame(id: u32, out: CPtr<i32>): i64 {
+    unsafe {
+        let h = lookup(id)
+        if h.is_null() {
+            -1
+        } else {
+            carrot_window_headless_frame(cw_token(), (*h).cw_id, out)
         }
     }
 }

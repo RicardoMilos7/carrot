@@ -18,6 +18,7 @@ priv use native_cocoa.{
     cocoa_handles,
     cocoa_image_get,
     cocoa_image_set,
+    cocoa_live,
     cocoa_manage,
     cocoa_message,
     cocoa_metal,
@@ -35,6 +36,7 @@ priv use native_cocoa.{
 }
 priv use native_common.{
     CW_CLOSE,
+    CW_CORNERS_ROUND_SMALL,
     CW_IMAGE_PIXEL_BYTES,
     CW_IMAGE_PNG,
     CW_IMAGE_PNG_BYTES,
@@ -48,6 +50,8 @@ priv use native_common.{
     CW_MESSAGE_BYTES,
     CW_MESSAGE_ERROR,
     CW_MESSAGE_INFO,
+    CW_OUTLINE_DEFAULT,
+    CW_OUTLINE_MAX,
     CW_PEN,
     CW_RUMBLE_MAX_MS,
     CW_TRAY_COMMAND,
@@ -65,6 +69,7 @@ priv use native_common.{
     CwConfig,
     CwEvent,
     CwImage,
+    CwLive,
     CwMetrics,
     CwTray,
     CwTrayItem,
@@ -100,10 +105,14 @@ priv use native_headless.{
     headless_destroy,
     headless_dialog,
     headless_drag,
+    headless_drag_sizes,
     headless_edit,
+    headless_frame,
     headless_geometry,
+    headless_get_frame,
     headless_image_get,
     headless_image_set,
+    headless_live,
     headless_manage,
     headless_message,
     headless_message_style,
@@ -116,6 +125,7 @@ priv use native_headless.{
     headless_present,
     headless_push_event,
     headless_role,
+    headless_set_frame,
     headless_set_hit_regions,
     headless_set_icon,
     headless_set_theme,
@@ -170,6 +180,7 @@ priv use native_win32.{
     win32_handles,
     win32_image_get,
     win32_image_set,
+    win32_live,
     win32_manage,
     win32_message,
     win32_metrics,
@@ -177,6 +188,7 @@ priv use native_win32.{
     win32_open,
     win32_poll,
     win32_present,
+    win32_set_frame,
     win32_set_hit_regions,
     win32_set_icon,
     win32_size,
@@ -1163,7 +1175,7 @@ c fn carrot_window_create(token: u64, title: CPtr<CChar>, values: CPtr<i32>, cou
         }
         if title.is_null()
             || values.is_null()
-            || count != 9
+            || (count != 9 && count != 11)
             || !cw_extent(*values, *(values + 1))
             || ((*(values + 8) as u32) & !(63 | CW_INITIAL_FULLSCREEN)) != 0 {
             let _ = cw_fail_str("Invalid native window configuration")
@@ -1235,6 +1247,12 @@ c fn carrot_window_create(token: u64, title: CPtr<CChar>, values: CPtr<i32>, cou
             x: *(values + 6),
             y: *(values + 7),
             flags: flags,
+            corners: if count >= 11 { *(values + 9) } else { 0 },
+            outline: if count >= 11 { *(values + 10) } else { CW_OUTLINE_DEFAULT },
+        }
+        if !cw_frame_valid(config.corners, config.outline) {
+            cw_free_ptr(w as CPtr<u8>)
+            return 0
         }
         (*w).state = api_create((*lp).kind, (*lp).state, (&mut config) as CPtr<CwConfig>)
         if (*w).state.is_null() {
@@ -1805,6 +1823,85 @@ c fn carrot_window_set_icon(token: u64, window: u64, size: i32, rgba: CPtr<u8>, 
             }
         }
         -1
+    }
+}
+
+priv unsafe fn cw_frame_valid(corners: i32, outline: i32): bool {
+    if corners < 0 || corners > CW_CORNERS_ROUND_SMALL || outline < CW_OUTLINE_DEFAULT || outline > CW_OUTLINE_MAX {
+        let _ = cw_fail_str("Expected corners from 0 to 3 and an outline of 0xRRGGBB, or -1 for the system's")
+        return false
+    }
+    true
+}
+
+/// Set the corners (0 the system's, 1 square, 2 round, 3 slightly round) and the outline colour of a window. -1 when
+/// this system draws neither.
+c fn carrot_window_frame(token: u64, window: u64, corners: i32, outline: i32): i32 {
+    unsafe {
+        let lp = cw_loop(token)
+        let w = cw_live_window(lp, window)
+        if w.is_null() || !cw_frame_valid(corners, outline) {
+            return 0
+        }
+        if (*lp).kind == 0 {
+            return headless_set_frame((*w).state, corners, outline)
+        }
+        if os == Os.Windows {
+            if (*lp).kind == 1 {
+                return win32_set_frame((*w).state, corners, outline)
+            }
+        }
+        -1
+    }
+}
+
+/// Choose who draws a window while the user resizes it inside a poll (`c fn(context, window): i32`, 1 when drawn). The
+/// caller clears the hook, with a null one, before `context` goes away.
+c fn carrot_window_live(token: u64, hook: CPtr<CVoid>, context: CPtr<CVoid>) {
+    unsafe {
+        let lp = cw_loop(token)
+        if lp.is_null() {
+            return
+        }
+        let live = CwLive { hook, context }
+        if (*lp).kind == 0 {
+            headless_live((*lp).state, live)
+        }
+        if os == Os.Windows {
+            if (*lp).kind == 1 {
+                win32_live((*lp).state, live)
+            }
+        } else if os == Os.MacOs {
+            if (*lp).kind == 2 {
+                cocoa_live((*lp).state, live)
+            }
+        }
+    }
+}
+
+c fn carrot_window_headless_sizes(token: u64, window: u64, sizes: CPtr<i32>, count: usize): i32 {
+    unsafe {
+        let lp = cw_headless_loop_obj(token)
+        if lp.is_null() || cw_live_window(lp, window).is_null() {
+            return 0
+        }
+        headless_drag_sizes((*lp).state, window, sizes, count)
+    }
+}
+
+/// Write the extent of the last frame, the corners, and the outline to `out`, and return the number of frames.
+c fn carrot_window_headless_frame(token: u64, window: u64, out: CPtr<i32>): i64 {
+    unsafe {
+        let lp = cw_headless_loop_obj(token)
+        if lp.is_null() || out.is_null() {
+            return -1
+        }
+        let w = cw_live_window(lp, window)
+        if w.is_null() {
+            return -1
+        }
+        headless_get_frame((*w).state, out + 2)
+        headless_frame((*w).state, out) as i64
     }
 }
 
