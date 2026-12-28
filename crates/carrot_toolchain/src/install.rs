@@ -133,7 +133,12 @@ impl Context {
             for component in components {
                 self.add_component_from(source, &root, version, component)?;
             }
-            self.place(&root, &self.home.toolchain_dir(name))
+            let dest = self.home.toolchain_dir(name);
+            self.place(&root, &dest)?;
+            // A stable release newer than the proxy also brings a newer manager (TC15): keep the recorded proxies
+            // in step with the release so commands such as `carrot toolchain install main` come from it too.
+            crate::selfcmd::sync_proxies_from_release(self, version, &dest)?;
+            Ok(())
         })();
         let _ = fs::remove_dir_all(&staging);
         let _ = fs::remove_file(&file);
