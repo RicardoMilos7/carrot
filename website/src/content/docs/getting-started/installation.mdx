@@ -88,6 +88,11 @@ when the branch has not moved it prints the installed version and builds nothing
 or make it the default with `carrot toolchain default main`. `carrot toolchain remove main` removes the toolchain and
 its build tree.
 
+`carrot --version` reports the compiler of the selected toolchain; `carrot toolchain self show` reports the toolchain
+manager's own version. Updating to a stable release also updates the installed `carrot` and `carrot-lsp` proxies, and
+`carrot toolchain self update` updates them on their own, so a newer command such as `carrot toolchain install main`
+is available without reinstalling.
+
 ## Build from source
 
 Building needs three things: the Rust toolchain, LLVM 23 with its development files, and a C compiler driver.

@@ -128,6 +128,39 @@ fn record(args: &[String]) -> Outcome {
     Ok(0)
 }
 
+/// The proxies the installer recorded in `home`'s receipt.
+fn recorded_proxies(home: &crate::home::Home) -> Result<Vec<PathBuf>, String> {
+    Ok(read_receipt(home)?
+        .into_iter()
+        .filter_map(|entry| if let ReceiptEntry::Proxy(path) = entry { Some(path) } else { None })
+        .collect())
+}
+
+/// Replaces the recorded proxies with the `carrot-toolchain` of a release inside `release_root` when `version` is a
+/// stable release newer than this manager (TC15). A release without a manager, a prerelease, or an installation with
+/// no recorded proxies leaves everything as it was. Returns whether the proxies were replaced.
+pub fn sync_proxies_from_release(ctx: &Context, version: &Version, release_root: &Path) -> Result<bool, String> {
+    let Some(own) = Version::parse(own_version()) else {
+        return Ok(false);
+    };
+    if !version.is_stable() || *version <= own {
+        return Ok(false);
+    }
+    let manager = release_root.join(format!("carrot-toolchain{EXE}"));
+    if !manager.is_file() {
+        return Ok(false);
+    }
+    let proxies = recorded_proxies(&ctx.home)?;
+    if proxies.is_empty() {
+        return Ok(false);
+    }
+    for proxy in &proxies {
+        install_proxy(&manager, proxy).map_err(|failure| failure.message)?;
+    }
+    println!("updated carrot toolchain {own} -> {version}");
+    Ok(true)
+}
+
 /// Copies `source` to `dest` through a temporary file. On Windows the running executable cannot be overwritten, so
 /// the old file is renamed to `<dest>.old` first; the next run of the proxy deletes it.
 fn install_proxy(source: &Path, dest: &Path) -> Result<(), Failure> {
@@ -188,10 +221,7 @@ fn show() -> Outcome {
 
 fn update() -> Outcome {
     let ctx = context()?;
-    let proxies: Vec<PathBuf> = read_receipt(&ctx.home)?
-        .into_iter()
-        .filter_map(|entry| if let ReceiptEntry::Proxy(path) = entry { Some(path) } else { None })
-        .collect();
+    let proxies = recorded_proxies(&ctx.home)?;
     if proxies.is_empty() {
         return Err(Failure::from(format!(
             "{} records no proxy to update; install carrot with install.sh or install.ps1 first",

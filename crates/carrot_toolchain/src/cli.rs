@@ -112,6 +112,7 @@ fn install(args: &[String]) -> Outcome {
                     ctx.add_component_for(name, &ctx.home.toolchain_dir(name), &record.version, component)?;
                     println!("installed component {component} in {name}");
                 }
+                crate::selfcmd::sync_proxies_from_release(&ctx, &record.version, &ctx.home.toolchain_dir(name))?;
             }
             None => {
                 let version = ctx.install_named(name, &components)?;
@@ -169,6 +170,7 @@ fn update_one(ctx: &Context, name: &ToolchainName) -> Result<(), String> {
     let latest = ctx.resolve(name)?;
     if latest == record.version {
         println!("{name}: {latest} is up to date");
+        crate::selfcmd::sync_proxies_from_release(ctx, &record.version, &ctx.home.toolchain_dir(name))?;
         return Ok(());
     }
     ctx.install(name, &latest, &record.components)?;

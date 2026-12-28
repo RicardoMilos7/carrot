@@ -138,7 +138,10 @@ would remove and exits with status 1, removing nothing. On Windows the running p
 verifies that release's compiler archive, takes its `carrot-toolchain`, and replaces every recorded proxy through a
 temporary file (on Windows the running executable is renamed to `<name>.old` first and deleted by the next run).
 Otherwise it prints `carrot toolchain V is up to date (the latest stable release is W)`. Without a recorded proxy it is
-an error.
+an error. Installing or updating a stable release newer than the manager also replaces the recorded proxies with
+that release's `carrot-toolchain` and prints `updated carrot toolchain V -> W`, so the installed proxy stays in step
+with the compiler it manages (`carrot toolchain install stable`, `carrot toolchain update`, and an exact stable
+release all apply this; a release without a manager, a prerelease, or no recorded proxies changes no proxy).
 
 **TC16. The `main` channel.** `main` is the latest commit of the repository's main branch, built from source on the
 host and installed like a release so it works like one, including the compiled `std` and the bundle of all official

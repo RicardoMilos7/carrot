@@ -2620,6 +2620,45 @@ fn check_toolchain(_args: &List<String>): i32 {
         !staging_left64(format("{}/toolchains", inst_home).as_str()),
         "self update left a staging directory behind".to_string(),
     )
+    let sync_home = format("{}/home-sync", work)
+    let sync_bin = format("{}/sync-bin", work)
+    let _ = fs.create_dir_all(sync_bin.as_str())
+    let sync_proxy = format("{}/carrot{}", sync_bin, exe)
+    let sync_lsp = format("{}/carrot-lsp{}", sync_bin, exe)
+    write_text(sync_proxy.as_str(), "old proxy\n")
+    write_text(sync_lsp.as_str(), "old proxy\n")
+    write_text(
+        format("{}/toolchains/receipt", sync_home).as_str(),
+        format("proxy\t{}\nproxy\t{}\n", sync_proxy, sync_lsp).as_str(),
+    )
+    expect64(
+        &mut checker,
+        "installing a newer stable release updates the proxies",
+        &run_tc(
+            &manager,
+            &List<String>.from(["toolchain".to_string(), "install".to_string(), "stable".to_string()]),
+            &work,
+            &sync_home,
+            &default_dist,
+            &no_extra,
+        ),
+        0,
+        &Option.Some(
+            format(
+                "updated carrot toolchain {} -> 99.0.0\ninstalled stable 99.0.0\ndefault toolchain: stable\n",
+                own_version,
+            ),
+        ),
+        &empty_needles,
+    )
+    checker.check(
+        bytes_eq64(&read_bytes(sync_proxy.as_str()), &fake_bytes),
+        "installing a newer stable release did not replace the carrot proxy".to_string(),
+    )
+    checker.check(
+        bytes_eq64(&read_bytes(sync_lsp.as_str()), &fake_bytes),
+        "installing a newer stable release did not replace the carrot-lsp proxy".to_string(),
+    )
 
     expect64(
         &mut checker,
