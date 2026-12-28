@@ -1,0 +1,68 @@
+use droplog
+
+struct Owner {
+    id: i32,
+    text: String,
+}
+
+Owner : Drop {
+    fn drop(&mut self) {
+        droplog.record(self.id)
+    }
+}
+
+Owner {
+    fn look(&self): Option<&Owner> {
+        Option.Some(self)
+    }
+}
+
+fn make(id: i32): Owner {
+    Owner { id, text: format("use {}", id) }
+}
+
+fn guarded() {
+    match make(6).look() {
+        Option.Some(x) if x.text.as_str() == "skip" => droplog.record(999),
+        Option.Some(x) => {
+            droplog.record(100 + x.id)
+            return
+        }
+        Option.None => droplog.record(999),
+    }
+}
+
+test "a view keeps its temporary owner alive through guards, arms and loop exits" {
+    if let Option.Some(x) = make(1).look() {
+        droplog.record(100 + x.id)
+    }
+    if let Option.Some(x) = make(2).look() {
+        droplog.record(100 + x.id)
+    } else {
+        droplog.record(999)
+    }
+    match make(3).look() {
+        Option.Some(x) => droplog.record(100 + x.id),
+        Option.None => droplog.record(999),
+    }
+    let mut i = 4
+    while let Option.Some(x) = make(i).look() {
+        droplog.record(100 + x.id)
+        if i == 4 {
+            i += 1
+            continue
+        }
+        break
+    }
+    guarded()
+    assert_eq(droplog.text().as_str(), "101 1 102 2 103 3 104 4 105 5 106 6")?
+}
+
+// This case also runs in the interpreter, which cannot use the static drop log.
+test "first borrows a string from a temporary list" {
+    if let Option.Some(text) = List<String>.from(["hello".to_string()]).first() {
+        assert_eq(text.as_str(), "hello")?
+    } else {
+        assert(false)?
+    }
+}

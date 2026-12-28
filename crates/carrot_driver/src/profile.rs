@@ -60,6 +60,8 @@ pub(crate) struct Profile {
     pub(crate) cold_units: bool,
     /// Split code generation into this many units instead of choosing by the program's size.
     pub(crate) codegen_units: Option<usize>,
+    /// CLI override for the browser link, included in the artifact key (WB10).
+    pub(crate) wasm_stack_size: Option<u32>,
     /// Emit source-level debug information (`-g`) for this profile.
     pub(crate) debug: bool,
     /// Keep `debug_assert*` and the error trace frames.
@@ -119,6 +121,9 @@ impl Profile {
         }
         if let Some(units) = self.codegen_units {
             key.push_str(&format!(";profile-codegen-units={units}"));
+        }
+        if let Some(bytes) = self.wasm_stack_size {
+            key.push_str(&format!(";wasm-stack-size={bytes}"));
         }
         key
     }
@@ -260,6 +265,7 @@ fn builtin(name: &str) -> Option<Profile> {
         target_cpu: Default::default(),
         cold_units: false,
         codegen_units: None,
+        wasm_stack_size: None,
         debug,
         debug_assertions,
         overflow_checks,

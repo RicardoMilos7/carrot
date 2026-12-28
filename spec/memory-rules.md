@@ -107,7 +107,9 @@ use of the binding and of every view made from it (RF2). Writing to, moving, or 
 A field of a struct or a tuple is a part of its own; a payload borrows its whole enum, and an element borrows the field
 that owns its collection.
 A temporary scrutinee is moved into a compiler-made local of the same statement, so its untouched parts still drop
-once and a failed guard restores the parts an earlier arm bound.
+once and a failed guard restores the parts an earlier arm bound. In `match`, `if let`, and `while let`, temporary
+owners borrowed by the scrutinee live through guard evaluation and the selected arm. They drop when the match
+finishes, including on early exits and before the next iteration.
 When a `let ... else` pattern fails, no part moves into a binding. The whole temporary drops when control
 leaves the `else` block (DR6, `tests/m05_ownership/unit/src/drop_let_else.ct`).
 An or-pattern whose alternatives bind the same name (`spec/grammar.md`, rule 7.3) binds it once: only the alternative

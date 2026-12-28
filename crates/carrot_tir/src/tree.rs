@@ -230,6 +230,13 @@ pub struct Block {
 }
 
 impl Block {
+    /// Lowering wraps a match in a single hidden let and a tail expression. The initializer
+    /// and tail still form one statement for temporary lifetimes (MV8).
+    pub fn binds_scrutinee(&self, locals: &[Local]) -> bool {
+        matches!(&self.stmts[..], [Stmt::Let(Pat::Binding(id, _), _, None)]
+            if locals[id.0].kind == LocalKind::Scrutinee)
+    }
+
     /// A block with no source of its own, for compiler-generated bodies.
     pub fn synthetic(stmts: Vec<Stmt>, tail: Option<Box<Expr>>, close: Span) -> Block {
         Block { stmts, tail, close }

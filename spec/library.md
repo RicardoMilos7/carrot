@@ -95,7 +95,9 @@ are the only non-export global symbols allowed.
 **LB6. Initialization and the host process.** A library's static initializer (`spec/globals.md`, GL1) runs when the
 artifact is loaded, before any exported function runs: a static library's initializer is a global constructor of its
 object, and a shared library's runs when the loader maps it (`.init_array` on Unix, the CRT initializer section on
-Windows). The standard output buffer is flushed when the process exits, as a program's is. `env.args()` of a library
+Windows). The standard output buffer is flushed at process exit. On Apple targets libraries instead write
+directly to standard output so there is no exit hook to retain after unload. Static atomic cells reside in the image and are
+reclaimed with it (GL5). `env.args()` of a library
 returns no arguments, since the process's arguments belong to the host. A library installs no signal handler, so a
 stack overflow or fault in it is the host's, and a panic ends the host process as a panic ends a program. Test
 blocks, benches, and fuzz targets are not part of a library artifact (they are not roots of its code).
@@ -124,7 +126,8 @@ file (`-o`, `--emit-ir`, `--emit-deps`), a `source` library is skipped with the 
 
 **LB11. What a library does not change.** `[lib]` is not part of the dependency graph: `carrot.lock` does not record
 it, and `--locked` does not check it (PKG8). A library's artifact is not stored in the target cache (`spec/target.md`):
-each `carrot build` writes it again. Two builds of one library at a time take turns writing and copying it, by a lock on
+each `carrot build` writes it again. A shared library can reuse dependency archives (CL14) and its own
+codegen unit objects (TG11). Debug information still requires lowering dependencies with the library. Two builds of one library at a time take turns writing and copying it, by a lock on
 `target/carrot/<profile>/bin/.<name>.lock`, so each copies a whole file. The table of a dependency is ignored: a package's build reads only the `[lib]` of
 the package it builds.
 
@@ -144,9 +147,9 @@ executable's is, with the tool's output.
   library kind, and a `c-header` on a `source` library are E0265 with the line number (LB1, LB4).
 - LB5: the exports are the non-`priv` `c fn` items (`nm` reports them on Unix and macOS; the priv function is
   absent), and a C program that calls an exported function links and runs.
-- LB6: a C program calls an exported function whose result comes from a `static` (the initializer ran before the
-  call), and an exported function that prints through `println` shows the output after the C program returns (the
-  flush at exit).
+- LB6: a C program reads a static atomic through an export and checks the output of another export.
+  The shared library IR shows the atomic cell moved into image storage and the original allocation freed.
+  On macOS the initializer registers no exit hook. The runtime unit test checks direct writes for Apple targets.
 - LB7: the C program links the static library with `-lm` and the shared library by its name, and runs with the shared
   library found through `LD_LIBRARY_PATH`.
 - LB8: the `c-header` file matches `carrot bindgen --export`'s output for the same package, and the C program compiles

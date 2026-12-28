@@ -547,6 +547,10 @@ fn offline() -> Arg {
     flag("offline", "Fetch no git package: read it from the git cache or vendor/ (spec/packages.md)")
 }
 
+fn wasm_stack_size() -> Arg {
+    option("wasm-stack-size", "bytes", "Set the wasm32-browser stack size in bytes (positive multiple of 16)")
+}
+
 fn link_lib() -> Arg {
     option("link-lib", "name", "Link against a native library; may repeat").action(ArgAction::Append)
 }
@@ -639,6 +643,7 @@ fn build() -> Command {
                     "Compile the package's `test` blocks and their dispatcher instead of `main`, without running them",
                 ),
                 link_lib(),
+                wasm_stack_size(),
                 sanitize(),
                 compile_jobs(),
                 const_steps(),
@@ -702,6 +707,7 @@ fn run() -> Command {
                 all_features(),
                 offline(),
                 link_lib(),
+                wasm_stack_size(),
                 wasm_execution_target(),
                 sanitize(),
                 flag("profile-alloc", "Profile heap allocations and print a report at exit (implies -g)"),

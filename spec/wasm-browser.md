@@ -172,8 +172,11 @@ through memory. `usize` and `CPtr` have 32 bits, so a record's layout can differ
 from a 64-bit build of the same source. Function pointers are indexes of the
 module's own table.
 
-Memory is shared: C sees the program's linear memory, stack included. The
-rules of `unsafe` C calls hold as on a native target. In particular, a buffer
+Memory is shared: C sees the program's linear memory, stack included. The stack defaults to 1 MiB
+when linking an object or archive or using the official WebGPU host, and 64 KiB otherwise.
+`carrot build` and `carrot run` accept `--wasm-stack-size <bytes>` only for `wasm32-browser`.
+The override is a positive 32-bit byte count divisible by 16 and takes precedence over either default.
+The rules of `unsafe` C calls hold as on a native target. In particular, a buffer
 passed to C must live for the call, C must not keep it unless both sides
 agree, and memory that C allocated is released by the C function made for it.
 A wrapper with an opaque handle, a `Drop`, and buffers owned by the caller is

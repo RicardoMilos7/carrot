@@ -1003,12 +1003,14 @@ impl<'p, 'c> Interp<'p, 'c> {
 
     pub(crate) fn block(&mut self, b: &'p Block, mode: Mode) -> R<Value> {
         let mark = self.frame().scope.len();
+        let temps = self.frame().temps.len();
         let result = self.block_inner(b, mode);
         match result {
             // A panic aborts: no drops run (DR10).
             Err(Unwind::Fault(f)) => Err(Unwind::Fault(f)),
             other => {
                 self.end_scope(mark, body_span(b))?;
+                self.end_temps(temps, body_span(b))?;
                 other
             }
         }
@@ -1018,7 +1020,10 @@ impl<'p, 'c> Interp<'p, 'c> {
         for s in &b.stmts {
             let temps = self.frame().temps.len();
             self.stmt(s)?;
-            self.end_temps(temps, stmt_span(s))?;
+            // The hidden scrutinee borrows these until block cleanup, even on break/return.
+            if !b.binds_scrutinee(self.frame().locals) {
+                self.end_temps(temps, stmt_span(s))?;
+            }
         }
         match &b.tail {
             Some(t) => {

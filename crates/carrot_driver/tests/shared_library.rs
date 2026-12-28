@@ -93,6 +93,30 @@ fn a_static_atomic_lives_in_the_library() {
     assert_eq!(String::from_utf8_lossy(&out.stdout), "41 42;41 42;41 42;");
 }
 
+/// A changed export links the same dependency archive, including its access to static storage.
+#[test]
+fn shared_library_reuses_dependency_code_after_an_edit() {
+    let dir = TempDir::new("archives");
+    std::fs::create_dir_all(dir.0.join("dep/src")).unwrap();
+    dir.write("dep/carrot.toml", "[package]\nname = \"dep\"\nversion = \"0.1.0\"\n");
+    dir.write("dep/src/lib.ct", &COUNTER.replace("c fn bump", "fn bump"));
+    dir.write(
+        "counter/carrot.toml",
+        "[package]\nname = \"counter\"\nversion = \"0.1.0\"\n[lib]\nkind = \"shared\"\n[dependencies]\ndep = { path = \"../dep\" }\n",
+    );
+    let library = dir.0.join("counter.out").display().to_string().replace('\\', "/");
+    dir.write("host.ct", &HOST.replace("PATH", &library));
+    for (add, expected) in [(0, "41 42;41 42;41 42;"), (1, "42 43;42 43;42 43;")] {
+        dir.write("counter/src/lib.ct", &format!("priv use dep\nc fn bump(): i32 {{ dep.bump() + {add} }}\n"));
+        let out = dir.carrot(&["build", "-v", "counter", "-o", "counter.out"]);
+        assert!(out.status.success(), "{}", log(&out));
+        assert_eq!(log(&out).contains("phase library code `dep`:"), add == 0, "{}", log(&out));
+        let out = dir.carrot(&["run", "host.ct"]);
+        assert!(out.status.success(), "{}", log(&out));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+    }
+}
+
 /// Issue #2159: each build stages the library in the target directory under the same name.
 #[test]
 fn builds_of_one_library_at_once_all_write_it() {

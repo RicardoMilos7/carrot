@@ -304,6 +304,13 @@ def c_object(clang, source, output, cwd, env, *flags):
 
 def c_libraries(carrot, node, clang, ar, engine, browser, profile, cwd, env):
     """Links freestanding C objects and an archive, and runs them under Node and in the browser (issue #2117)."""
+    if node is not None:
+        for size, flags in ((100000, ()), (1200000, ("--wasm-stack-size", "2097152"))):
+            c_object(clang, C_ABI / "deep.c", cwd / "deep.o", cwd, env, f"-DFRAME_SIZE={size}")
+            result = run([carrot, "run", "--offline", *profile, *TARGET, C_ABI / "deep.ct",
+                          "--link-lib", "./deep.o", *flags], cwd=cwd, env=env)
+            checksum = sum(i % 256 for i in range(size))
+            compare(f"C stack frame of {size} bytes", result, (0, f"{checksum}\n".encode(), b""))
     for name in ("twice", "abi", "bodies", "solver", "unused"):
         c_object(clang, C_ABI / f"{name}.c", cwd / f"{name}.o", cwd, env)
     success(run([ar, "rc", "libbodies.a", "bodies.o", "solver.o", "unused.o"], cwd=cwd, env=env))
@@ -340,6 +347,9 @@ def c_libraries(carrot, node, clang, ar, engine, browser, profile, cwd, env):
 
 def c_library_refusals(carrot, clang, ar, cwd, env):
     """Every C object the browser module cannot run is refused, and the message says what to change."""
+    for target, size in ((TARGET, "0"), (TARGET, "65537"), (TARGET, "4294967296"), ((), "65536")):
+        result = run([carrot, "build", *target, "--wasm-stack-size", size, C_ABI / "deep.ct"], cwd=cwd, env=env)
+        require(result.returncode != 0 and b"--wasm-stack-size" in result.stderr, describe(result))
     scalar = C_ABI / "scalar.ct"
     twice = "int twice(int x) { return x * 2; }\n"
     for name, language, flags, code, diagnostics in (

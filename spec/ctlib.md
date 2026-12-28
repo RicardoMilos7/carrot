@@ -251,7 +251,7 @@ before it (CL16).
 A build that cannot make or store an archive compiles that library's functions itself, and `-v` says why.
 `CARROT_NO_LIBRARY_CODE=1` always does that, and so does every build that needs the whole module
 (`Options::can_link_library_code`): `-g`, `--lto`, PGO, `--sanitize`, profiling, `--emit`, `CARROT_CODEGEN_UNITS`,
-per-package flags, a `carrot fuzz` build, a package that builds a library (`spec/library.md`), and a program that
+per-package flags, a `carrot fuzz` build, a package that builds a static library (`spec/library.md`), and a program that
 exports `carrot_before_panic`, which the runtime would have to call.
 
 *Optimized builds* have optimized archives. A call into one would stop the inliner, so the program also compiles a copy

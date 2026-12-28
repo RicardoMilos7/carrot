@@ -1,0 +1,7 @@
+c fn deep(): i32
+
+fn main() {
+    // SAFETY: deep takes no arguments and retains no pointers.
+    let checksum = unsafe { deep() }
+    println("{checksum}")
+}

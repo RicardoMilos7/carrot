@@ -73,7 +73,8 @@ read or write outside one is E0161, as calling an unsafe function is.
 ## GL5. Nothing is dropped
 
 A static is never dropped, one that holds atomics included. The program exits without running destructors for statics, and GL2 guarantees that there
-is no other one to run.
+is no other one to run. During initialization the native compiler moves each static atomic's cell into image
+storage and frees the initial heap cell. Unloading a shared library releases that storage with the image (LB6).
 
 ## GL6. Tasks and threads
 

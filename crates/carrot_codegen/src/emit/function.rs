@@ -236,7 +236,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         let exported: std::collections::HashSet<&str> =
             self.program.functions.made().filter(|(_, f)| f.exported).map(|(_, f)| f.name.as_str()).collect();
         for function in self.module.get_functions() {
-            if function.count_basic_blocks() == 0 {
+            if function.count_basic_blocks() == 0 || function.get_linkage() == Linkage::AvailableExternally {
                 continue;
             }
             let name = function.get_name().to_string_lossy();
@@ -249,6 +249,10 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             }
         }
         for global in self.module.get_globals() {
+            // Archive code references the hidden statics and supplies the runtime definitions.
+            if self.library_code == LibraryCode::Link && global.get_visibility() == inkwell::GlobalVisibility::Hidden {
+                continue;
+            }
             if global.get_initializer().is_some() && global.get_linkage() != Linkage::Appending {
                 global.set_linkage(Linkage::Internal);
             }

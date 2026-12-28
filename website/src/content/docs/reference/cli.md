@@ -17,6 +17,10 @@ order.
 
 ## Building and running
 
+For `--target wasm32-browser`, `build` and `run` accept `--wasm-stack-size <bytes>`. Supply a positive
+32-bit byte count divisible by 16. The default is 1 MiB for programs linking C objects or archives or
+using WebGPU, and 64 KiB otherwise.
+
 On Windows, if antivirus software blocks or removes an executable during a cache check or publication
 (Windows error 225 or 226), Carrot stops with exit code 2 and reports the affected path. Check Windows
 Security’s Protection history for the detection details.
@@ -492,6 +496,12 @@ For a release profile, `cold-units = true` in its `[profile.<name>]` table opts 
 placing one-shot initialization and functions that only panic in a separate O1 unit.
 Multi-unit O2/O3 executable builds are eligible; other builds stay uniform.
 Use `carrot build --profile <name> -v` to see the level used by each unit.
+
+Package builds reuse unchanged codegen unit objects under `target/carrot/<profile>/objects/`.
+A shared library also links cached dependency archives when the build settings allow it.
+With `-g`, Carrot keeps separate objects with debug information and relinks on every build
+so the debugger files match the output. Debug builds compile dependency code with source
+locations instead of using the ordinary archives.
 
 A large release program is split into codegen units that compile in parallel. `codegen-units = 1` in a
 `[profile.<name>]` table keeps it whole, which gives the optimizer the most to work with and takes longer to build.

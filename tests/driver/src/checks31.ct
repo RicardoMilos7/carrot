@@ -491,10 +491,43 @@ fn check_library(_args: &List<String>): i32 {
         let shared_dir = format("{}/shared", work_path)
         copy_fixture31(fixtures.as_str(), "static_ok", shared_dir.as_str())
         write_text(format("{}/carrot.toml", shared_dir).as_str(), lib_manifest31("shared", "").as_str())
-        let result = build31(&shared_dir, &no_extra, "build")
+        let ir_path = format("{}/shared.ll", shared_dir)
+        let result = build31(&shared_dir, &List<String>.from(["--emit-ir".to_string(), ir_path.clone()]), "build")
         checker.check(
             result.code == Option.Some(0),
             format("`carrot build` of a shared library exited {}: {}", code31(result.code), output31(&result)).as_str(),
+        )
+        if result.code == Option.Some(0) {
+            let ir = read_text(ir_path.as_str())
+            checker.check(
+                ir.contains("store ptr @carrot.static_cell") && ir.contains("call void @carrot_rt_free(ptr %cell)"),
+                "the shared library must move its static atomic into the image and free the heap cell (GL5)",
+            )
+            if platform_name().as_str() == "macos" {
+                // The runtime also has a process entry helper. Only the image initializer runs on load.
+                let mut in_init = false
+                let mut found = false
+                let mut registers = false
+                for line in text_lines(ir.as_str()).iter() {
+                    if line.starts_with("define ") && line.contains("@carrot.library_init(") {
+                        in_init = true
+                        found = true
+                    }
+                    if line.starts_with("}}") {
+                        in_init = false
+                    }
+                    if in_init && line.contains("atexit") {
+                        registers = true
+                    }
+                }
+                checker.check(found && !registers, "the macOS library initializer must not register an exit hook (LB6)")
+            }
+        }
+        let normal = build31(&shared_dir, &no_extra, "build")
+        let objects = format("{}/target/carrot/debug/objects/shared", shared_dir)
+        checker.check(
+            normal.code == Option.Some(0) && fs.read_dir(objects.as_str()).is_ok(),
+            "shared libraries cache their codegen units (TG11)",
         )
         let library = find_artifact31(shared_dir.as_str(), artifact_name31("shared").as_str())
         checker.check(
