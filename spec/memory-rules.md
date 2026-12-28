@@ -108,6 +108,8 @@ A field of a struct or a tuple is a part of its own; a payload borrows its whole
 that owns its collection.
 A temporary scrutinee is moved into a compiler-made local of the same statement, so its untouched parts still drop
 once and a failed guard restores the parts an earlier arm bound.
+When a `let ... else` pattern fails, no part moves into a binding. The whole temporary drops when control
+leaves the `else` block (DR6, `tests/m05_ownership/unit/src/drop_let_else.ct`).
 An or-pattern whose alternatives bind the same name (`spec/grammar.md`, rule 7.3) binds it once: only the alternative
 that matched moves its payload, and if a guard fails the moved parts are restored before the next arm is tried.
 A `..` in a pattern (`spec/rest-patterns.md`, RP2) binds nothing, so the parts it stands for stay in the scrutinee

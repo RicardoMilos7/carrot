@@ -60,8 +60,17 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                         let else_bb = self.new_block("let.else");
                         self.builder.build_conditional_branch(ok, bind_bb, else_bb).map_err(llvm_err)?;
                         self.builder.position_at_end(else_bb);
-                        // The checker proved the block diverges.
+                        // No binding moved anything. Keep the whole temporary live for early-exit
+                        // cleanup (DR6), only while emitting the diverging branch.
+                        self.temps.push(Vec::new());
+                        if temporary
+                            && !borrowed_place
+                            && let Some(slot) = place
+                        {
+                            self.add_temp_slot(slot, &init.ty);
+                        }
                         self.block(else_block, Mode::Use)?;
+                        self.temps.pop();
                         self.builder.build_unreachable().map_err(llvm_err)?;
                         self.builder.position_at_end(bind_bb);
                     }

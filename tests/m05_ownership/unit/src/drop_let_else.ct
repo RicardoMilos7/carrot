@@ -1,0 +1,53 @@
+use droplog
+
+struct Payload {
+    id: i32,
+    text: String,
+}
+
+Payload : Drop {
+    fn drop(&mut self) {
+        droplog.record(self.id)
+    }
+}
+
+fn make(id: i32): Result<Payload, Payload> {
+    let value = Payload { id, text: format("payload {}", id) }
+    if id == 3 {
+        Result.Ok(value)
+    } else {
+        Result.Err(value)
+    }
+}
+
+fn read(id: i32): bool {
+    let Result.Ok(value) = make(id) else {
+        return false
+    }
+    value.text.as_str() == "payload 3"
+}
+
+test "let else drops the failed temporary once on return and continue" {
+    assert(!read(1))?
+    for i in 2..4 {
+        let Result.Ok(value) = make(i) else {
+            continue
+        }
+        assert_eq(value.id, 3)?
+    }
+    assert_eq(droplog.text().as_str(), "1 2 3")?
+}
+
+fn named(id: i32): bool {
+    let result = make(id)
+    let Result.Ok(value) = result else {
+        return false
+    }
+    value.id == 3
+}
+
+test "let else moves from a local only on success" {
+    assert(!named(2))?
+    assert(named(3))?
+    assert_eq(droplog.text().as_str(), "2 3")?
+}
