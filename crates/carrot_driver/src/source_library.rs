@@ -33,8 +33,9 @@ pub(crate) fn build(
         timings::clear_pending();
         (timings::session_elapsed(), std::time::Instant::now())
     });
-    // What the check finds is kept as a library, not in the memo of the packages checked as the entry.
-    let options = &CompileOptions { mode: EntryMode::Library, incremental: false, ..options.clone() };
+    let base = CompileOptions { mode: EntryMode::Library, incremental: false, ..options.clone() };
+    let unit_options = crate::progress::with_progress(&base, "Compiling", target);
+    let options = &unit_options;
     let opened = open_front_end_impl(target, options, &SourceOverrides::new(), None, false, None)?;
     let FrontEnd {
         loaded,
@@ -113,6 +114,7 @@ pub(crate) fn build(
             generic_instances: timings::GenericInstancesSummary::default(),
         });
     }
+    crate::progress::finish(options);
     forget_on_exit((loaded, files, parsed, sources, program, diags));
     Ok(())
 }

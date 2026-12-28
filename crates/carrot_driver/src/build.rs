@@ -295,6 +295,7 @@ fn run_script(
         sanitize: Default::default(),
         fuzz_target: None,
         verbose: false,
+        status: None,
     };
     // The script runs on this machine, so it is compiled for it, whatever `--target` names for the package
     // (`spec/cross-compilation.md`, XC10).

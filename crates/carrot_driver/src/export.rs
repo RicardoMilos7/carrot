@@ -49,6 +49,7 @@ pub(crate) fn run(target: &Path, out: &Path, guard: Option<&str>, diagnostics: &
         sanitize: Default::default(),
         fuzz_target: None,
         verbose: false,
+        status: None,
     };
     let front = match front_end(target, &options, &SourceOverrides::new()) {
         Ok(front) => front,

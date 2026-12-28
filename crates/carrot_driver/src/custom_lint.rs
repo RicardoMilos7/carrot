@@ -172,6 +172,7 @@ pub(crate) fn run_script(
         sanitize: Default::default(),
         fuzz_target: None,
         verbose: false,
+        status: None,
     };
     // The script runs on this machine, whatever platform `--target` lints the package for (`spec/lint.md`, LN55).
     let linting_for = carrot_tir::target::explicit();

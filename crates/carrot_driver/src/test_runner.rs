@@ -367,6 +367,7 @@ pub(crate) fn run(args: &Args) -> ExitCode {
         sanitize: args.sanitize,
         fuzz_target: None,
         verbose: false,
+        status: None,
     };
     let policy = crate::dev_backend::TestPolicy::select(args, &options);
     let compile = |target: &Path, output: &Path| {
@@ -908,6 +909,7 @@ fn run_interpreted(args: &Args) -> ExitCode {
         sanitize: Default::default(),
         fuzz_target: None,
         verbose: false,
+        status: None,
     };
     let compile_options = CompileOptions { link_libs: args.link_libs.as_slice(), ..options };
     let interp_options = carrot_interp::Options {

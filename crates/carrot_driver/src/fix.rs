@@ -314,6 +314,7 @@ pub(crate) fn run(argv: &[String]) -> ExitCode {
         sanitize: Default::default(),
         fuzz_target: None,
         verbose: false,
+        status: None,
     };
     let result = match fix_loop(&args.target, &options, &[], SourceOverrides::new()) {
         Ok(r) => r,

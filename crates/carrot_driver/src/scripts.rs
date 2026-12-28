@@ -70,6 +70,7 @@ fn run_cached(target: &Path, text: &str, args: &Args, options: &CompileOptions, 
     };
     let exe = cache.join(binary_name());
     if executable_ready(&exe) {
+        crate::progress::running(options.status.as_deref(), &exe.display().to_string());
         return run_exe(&exe, args);
     }
     // Build into a staging directory and publish it with one rename, so a crash mid-build never leaves a
@@ -198,7 +199,10 @@ fn build_and_run(
     automatic_cranelift: bool,
 ) -> ExitCode {
     match compile_bin_with_policy(target, dir, Some(exe), options, None, automatic_cranelift, false) {
-        Ok(_) => run_exe(exe, args),
+        Ok(_) => {
+            crate::progress::running(options.status.as_deref(), &exe.display().to_string());
+            run_exe(exe, args)
+        }
         Err(code) => code,
     }
 }

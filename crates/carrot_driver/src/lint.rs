@@ -161,6 +161,7 @@ pub(crate) fn run(argv: &[String]) -> ExitCode {
         sanitize: Default::default(),
         fuzz_target: None,
         verbose: false,
+        status: None,
     };
     if args.fix { fix(&args, &options) } else { check(&args, &options) }
 }
