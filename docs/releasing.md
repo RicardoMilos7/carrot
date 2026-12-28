@@ -98,7 +98,8 @@ Each job runs `target/carrot_test_driver build_release --target <triple> --out d
    change which backend handles optimized Carrot program builds;
 4. compiles `std` and then every official package with the compiler it packages, for development builds, release
    builds, and tests, so a fresh installation does not (`spec/ctlib.md`, CL17): a program that uses them all is built
-   with `CARROT_MAKE_BUNDLE=1`, which takes a few minutes and about 4 GB of memory;
+   with `CARROT_MAKE_BUNDLE=1`, which takes a few minutes and about 4 GB of memory and streams a `compiling package`
+   line naming each package as it goes;
 5. writes `carrot-<version>-<target>.tar.gz`, one archive per optional component, and their SHA-256 checksums.
 
 The toolchain manager's `main` channel runs this same build locally from the latest commit of the main branch

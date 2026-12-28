@@ -991,7 +991,13 @@ fn a_packaged_compiler_uses_the_official_packages_it_came_with() {
         ];
         let (log, printed) = carrot(release, "uses_all.ct", &variables);
         assert_eq!(printed, "all\n");
+        let mut previous = 0;
         for package in ["mark", "shout", "tally"] {
+            let progress = format!("compiling package `{package}`");
+            let at = log.find(progress.as_str()).unwrap_or_else(|| panic!("{package} has no progress line: {log}"));
+            assert!(at >= previous, "progress is out of order at {package}: {log}");
+            previous = at;
+            assert!(log.contains(&format!("compiled package `{package}`")), "{package} finished silently: {log}");
             assert!(log.contains(&format!("phase library code `{package}`:")), "{package} was not compiled: {log}");
         }
     }
@@ -1011,9 +1017,11 @@ fn a_packaged_compiler_uses_the_official_packages_it_came_with() {
     let (log, printed) = carrot("two", "uses_mark.ct", &[]);
     assert_eq!(printed, "33\n");
     assert!(!log.contains("phase library code"), "{log}");
+    assert!(!log.contains("compiling package"), "{log}");
     let (log, printed) = carrot("two", "uses_both.ct", &[]);
     assert_eq!(printed, "34 40 7\n");
     assert!(!log.contains("phase library code"), "{log}");
+    assert!(!log.contains("compiling package"), "{log}");
     assert!(!dir.0.join("two/home/cache/std/libraries").exists(), "the cache was written");
     // An edited package is not the bundled one: it is checked and compiled again.
     dir.write("two/packages/mark/src/mark.ct", "fn bang(): i32 {\n    32\n}\n");
