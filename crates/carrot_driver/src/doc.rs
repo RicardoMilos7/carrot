@@ -227,6 +227,7 @@ fn document(target: &Path, args: &DocArgs) -> ExitCode {
         emit_ir: None,
         emit: None,
         check_only: false,
+        entry_append: None,
         incremental: false,
         link_libs: &[],
         // Check tests without requiring a main or changing assertions in the documented functions.

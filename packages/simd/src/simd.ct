@@ -462,6 +462,16 @@ Simd<T, N> {
 }
 
 Simd<i8, N> {
+    /// Counts the set bits in each lane, including the full bit representation of signed lanes.
+    /// ```
+    /// # use simd
+    /// let v = simd.i8x4.splat(1)
+    /// assert_eq(v.count_ones().to_array(), [1, 1, 1, 1])
+    /// ```
+    fn count_ones(&self): Simd<i8, N> {
+        Simd { data: __simd_count_ones(self.data) }
+    }
+
     /// Reduces lanes; integer arithmetic wraps and float folds keep lane order.
     ///
     /// ```
@@ -552,6 +562,16 @@ Simd<i8, N> {
 }
 
 Simd<i16, N> {
+    /// Counts the set bits in each lane, including the full bit representation of signed lanes.
+    /// ```
+    /// # use simd
+    /// let v = simd.i16x4.splat(1)
+    /// assert_eq(v.count_ones().to_array(), [1, 1, 1, 1])
+    /// ```
+    fn count_ones(&self): Simd<i16, N> {
+        Simd { data: __simd_count_ones(self.data) }
+    }
+
     /// Reduces lanes; integer arithmetic wraps and float folds keep lane order.
     ///
     /// ```
@@ -642,6 +662,16 @@ Simd<i16, N> {
 }
 
 Simd<i32, N> {
+    /// Counts the set bits in each lane, including the full bit representation of signed lanes.
+    /// ```
+    /// # use simd
+    /// let v = simd.i32x4.splat(1)
+    /// assert_eq(v.count_ones().to_array(), [1, 1, 1, 1])
+    /// ```
+    fn count_ones(&self): Simd<i32, N> {
+        Simd { data: __simd_count_ones(self.data) }
+    }
+
     /// Reduces lanes; integer arithmetic wraps and float folds keep lane order.
     ///
     /// ```
@@ -732,6 +762,16 @@ Simd<i32, N> {
 }
 
 Simd<i64, N> {
+    /// Counts the set bits in each lane, including the full bit representation of signed lanes.
+    /// ```
+    /// # use simd
+    /// let v = simd.i64x4.splat(1)
+    /// assert_eq(v.count_ones().to_array(), [1, 1, 1, 1])
+    /// ```
+    fn count_ones(&self): Simd<i64, N> {
+        Simd { data: __simd_count_ones(self.data) }
+    }
+
     /// Reduces lanes; integer arithmetic wraps and float folds keep lane order.
     ///
     /// ```
@@ -822,6 +862,16 @@ Simd<i64, N> {
 }
 
 Simd<u8, N> {
+    /// Counts the set bits in each lane, including the full bit representation of signed lanes.
+    /// ```
+    /// # use simd
+    /// let v = simd.u8x4.splat(1)
+    /// assert_eq(v.count_ones().to_array(), [1, 1, 1, 1])
+    /// ```
+    fn count_ones(&self): Simd<u8, N> {
+        Simd { data: __simd_count_ones(self.data) }
+    }
+
     /// Reduces lanes; integer arithmetic wraps and float folds keep lane order.
     ///
     /// ```
@@ -912,6 +962,16 @@ Simd<u8, N> {
 }
 
 Simd<u16, N> {
+    /// Counts the set bits in each lane, including the full bit representation of signed lanes.
+    /// ```
+    /// # use simd
+    /// let v = simd.u16x4.splat(1)
+    /// assert_eq(v.count_ones().to_array(), [1, 1, 1, 1])
+    /// ```
+    fn count_ones(&self): Simd<u16, N> {
+        Simd { data: __simd_count_ones(self.data) }
+    }
+
     /// Reduces lanes; integer arithmetic wraps and float folds keep lane order.
     ///
     /// ```
@@ -1002,6 +1062,16 @@ Simd<u16, N> {
 }
 
 Simd<u32, N> {
+    /// Counts the set bits in each lane, including the full bit representation of signed lanes.
+    /// ```
+    /// # use simd
+    /// let v = simd.u32x4.splat(1)
+    /// assert_eq(v.count_ones().to_array(), [1, 1, 1, 1])
+    /// ```
+    fn count_ones(&self): Simd<u32, N> {
+        Simd { data: __simd_count_ones(self.data) }
+    }
+
     /// Reduces lanes; integer arithmetic wraps and float folds keep lane order.
     ///
     /// ```
@@ -1092,6 +1162,16 @@ Simd<u32, N> {
 }
 
 Simd<u64, N> {
+    /// Counts the set bits in each lane, including the full bit representation of signed lanes.
+    /// ```
+    /// # use simd
+    /// let v = simd.u64x4.splat(1)
+    /// assert_eq(v.count_ones().to_array(), [1, 1, 1, 1])
+    /// ```
+    fn count_ones(&self): Simd<u64, N> {
+        Simd { data: __simd_count_ones(self.data) }
+    }
+
     /// Reduces lanes; integer arithmetic wraps and float folds keep lane order.
     ///
     /// ```

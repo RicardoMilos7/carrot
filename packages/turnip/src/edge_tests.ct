@@ -135,6 +135,13 @@ test "every extractor rejection has its status and body" {
     }
 }
 
+test "invalid multipart boundaries fail cleanly without retaining MIME diagnostics" {
+    for malformed in ["multipart/form-data", "multipart/form-data; boundary=\"\"", "multipart/form-data; boundary=X;"] {
+        let response = answer("POST", "/multipart", malformed, "x".as_bytes())
+        assert_eq(response.status, 415 as u16)?
+    }
+}
+
 test "a rejection says what was wrong and where" {
     let cases = [
         ("POST", "/json", "application/json", "{{\"name\":\"a\",\"count\":-1}}", "invalid_body", "count"),

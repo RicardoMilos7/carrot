@@ -26,7 +26,8 @@ follows light and dark, has search, and can send requests.
 
 - Paths: `:id` becomes `{id}`.
 - Parameters and bodies: your handler's types, with validation rules as schema keywords.
-- Responses: the return type, and Problem Details for errors.
+- Pagination: `PageQuery` exposes optional `page` and `per_page`; `CursorQuery` exposes `after` and `per_page`. The document uses the actual configured size default and maximum.
+- Responses: the return type, and Problem Details for errors. `Page<T>` and `CursorPage<T>` describe the serialized item type, pagination fields, and the navigation `Link` header.
 - Schemas: reflection over your types, with serialization renames and enums as the serializer writes them.
 - Summary and description: the method's doc comment.
 - Security: `ApiInfo.secured_by(SecurityScheme.bearer("auth"))` and the access annotations.

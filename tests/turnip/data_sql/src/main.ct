@@ -369,3 +369,13 @@ test "real requests waiting on a silent peer or exhausted pool return 503 and dr
     assert_eq(pool.get().status().idle, 1)?
     assert(begin.elapsed() < Duration.from_secs(10))?
 }
+
+// The real SQLite connector belongs to this integration fixture, not the framework package.
+test "a query takes an array, a list, or a slice of values" {
+    let pool = Pool.new(sqlite.Options.new("params.db"), PoolConfig.new())
+    let database = Db.new<sqlite.Options>(db.Dialect.Sqlite, pool)
+    database.execute("CREATE TABLE t (n INTEGER)", List<db.Value>.new())?
+    database.execute("INSERT INTO t VALUES (?), (?)", [db.Value.from(1), db.Value.from(2)])?
+    let values = [db.Value.from(1)].to_list()
+    assert_eq(database.query("SELECT n FROM t WHERE n > ?", values.as_slice())?.len(), 1)?
+}

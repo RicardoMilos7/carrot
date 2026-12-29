@@ -1,6 +1,7 @@
 //! Locale-aware formatting of numbers, percentages, permille values, compact numbers, and currencies.
 
 use data.{CurrencyPattern, LocaleData, NumberSymbols, NumberingSystem, PercentPattern, currency_info}
+priv use compact.{compact_family, compact_pattern}
 use errors.I18nError
 use locale.Locale
 
@@ -27,6 +28,7 @@ enum CurrencyDisplay : Copy, Clone, Eq, Debug {
 /// Locale-aware number, percent, compact, and currency formatter.
 struct NumberFormat : Clone, Debug {
     symbols: NumberSymbols,
+    priv compact_data: u8,
     min_int_digits: usize,
     min_frac_digits: usize,
     max_frac_digits: usize,
@@ -235,13 +237,16 @@ NumberFormat {
     /// ```
     fn for_locale(locale: &Locale): NumberFormat {
         let data = LocaleData.for_locale(locale)
-        NumberFormat.with_symbols(data.numbers)
+        let mut formatter = NumberFormat.with_symbols(data.numbers)
+        formatter.compact_data = compact_family(locale)
+        formatter
     }
 
     /// Creates a number formatter using custom `NumberSymbols` (for trimmed or custom locales).
     fn with_symbols(symbols: NumberSymbols): NumberFormat {
         NumberFormat {
             symbols,
+            compact_data: 0,
             min_int_digits: 1,
             min_frac_digits: 0,
             max_frac_digits: 3,
@@ -425,28 +430,74 @@ NumberFormat {
         format_percent_placement(neg, self.show_plus, unsigned.as_str(), self.symbols.permille.as_str(), &self.symbols)
     }
 
-    /// Formats a number in compact notation (`1200.0 -> "1.2K"`, `3400000.0 -> "3.4M"`).
+    /// CLDR 45 short compact notation, using the locale's scales and rounded plural form.
+    /// Styles constructed via `with_symbols` have no locale and use English scale names.
+    ///
+    /// ```
+    /// use i18n.{Locale, NumberFormat}
+    /// assert_eq(NumberFormat.for_locale(&Locale.parse("ja").unwrap()).format_compact(12000.0).as_str(), "1.2万")
+    /// ```
     fn format_compact(&self, value: f64): String {
-        if value.is_nan() || value.is_infinite() {
+        if !value.is_finite() || value.abs() < 1000.0 {
             return self.format_f64(value)
         }
-        let abs_v = if value < 0.0 { 0.0 - value } else { value }
-        let (scaled, suffix) = if abs_v >= 1_000_000_000_000.0 {
-            (value / 1_000_000_000_000.0, "T")
-        } else if abs_v >= 1_000_000_000.0 {
-            (value / 1_000_000_000.0, "B")
-        } else if abs_v >= 1_000_000.0 {
-            (value / 1_000_000.0, "M")
-        } else if abs_v >= 1_000.0 {
-            (value / 1_000.0, "K")
-        } else {
-            return self.format_f64(value)
+        let powers = [
+            1.0,
+            10.0,
+            100.0,
+            1000.0,
+            10000.0,
+            100000.0,
+            1000000.0,
+            10000000.0,
+            100000000.0,
+            1000000000.0,
+            10000000000.0,
+            100000000000.0,
+            1000000000000.0,
+            10000000000000.0,
+            100000000000000.0,
+        ]
+        let mut magnitude: usize = 3
+        while magnitude + 1 < powers.len() && value.abs() >= powers[magnitude + 1] {
+            magnitude += 1
         }
-        let max_frac: usize = if scaled.abs() >= 100.0 { 0 } else { 1 }
-        let compact_fmt = (*self).clone().max_fraction_digits(max_frac).min_fraction_digits(0).use_grouping(false)
-        let mut out = compact_fmt.format_f64(scaled)
-        out.push_str(suffix)
-        out
+        loop {
+            let (power, _) = compact_pattern(self.compact_data, magnitude, false)
+            if power == 0 {
+                return self.format_f64(value)
+            }
+            let scaled = value / powers[power]
+            let decimals: usize = if scaled.abs() >= 100.0 { 0 } else { 1 }
+            let (negative, integer, fraction) = format_decimal_raw(scaled, decimals, self.rounding_mode)
+            if magnitude + 1 < powers.len() && integer.len() > magnitude - power + 1 {
+                // A rounded carry may enter a different scale (e.g. 999.5K -> 1M).
+                magnitude += 1
+                continue
+            }
+            let digits = pad_int_digits(integer.as_str(), self.min_int_digits)
+            let tail = trim_trailing_zeros(fraction.as_str(), 0)
+            // Among the supported CLDR 45 short patterns only Arabic thousands
+            // distinguish a plural suffix: few means 3..10 integer thousands here.
+            let few =
+                tail.is_empty()
+                && integer.len() < 3
+                && {
+                    let whole = u64.parse(integer.as_str()).unwrap_or(0)
+                    whole >= 3 && whole <= 10
+                }
+            let (_, suffix) = compact_pattern(self.compact_data, magnitude, few)
+            let mut out = apply_sign_and_symbols(
+                negative,
+                self.show_plus,
+                digits.as_str(),
+                tail.as_str(),
+                &self.symbols,
+                false,
+            )
+            out.push_str(suffix)
+            return out
+        }
     }
 
     /// Formats a currency amount using the currency's ISO 4217 minor units and standard symbol.

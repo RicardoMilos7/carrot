@@ -41,6 +41,19 @@ impl Drop for TempDir {
     }
 }
 
+// A simple counter needs no thread-local variables in its image. A thread-local allocator cache
+// forces a Darwin loader to retain state and can leave process/thread callbacks after the library
+// is closed. Check the actual linked Mach-O, not only pre-archive LLVM IR.
+fn assert_unloadable_counter(path: &std::path::Path) {
+    if cfg!(target_os = "macos") {
+        let bytes = std::fs::read(path).unwrap();
+        assert_eq!(&bytes[..4], &[0xcf, 0xfa, 0xed, 0xfe], "expected 64-bit Mach-O");
+        const MH_HAS_TLV_DESCRIPTORS: u32 = 0x0080_0000;
+        let flags = u32::from_le_bytes(bytes[24..28].try_into().unwrap());
+        assert_eq!(flags & MH_HAS_TLV_DESCRIPTORS, 0, "counter retained the executable's TLS heap cache");
+    }
+}
+
 fn log(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).replace("\r\n", "\n")
 }
@@ -51,7 +64,9 @@ use std.atomic.AtomicI32
 static COUNT: AtomicI32 = AtomicI32.new(40)
 
 c fn bump(): i32 {
-    COUNT.fetch_add(1) + 1
+    let mut scratch = List<i32>.new()
+    scratch.push(COUNT.fetch_add(1) + 1)
+    scratch[0]
 }
 ";
 
@@ -87,6 +102,7 @@ fn a_static_atomic_lives_in_the_library() {
     assert!(ir.contains("store ptr @carrot.static_cell, ptr @"), "{ir}");
 
     let library = dir.0.join("counter.lib-under-test");
+    assert_unloadable_counter(&library);
     dir.write("host.ct", &HOST.replace("PATH", &library.display().to_string().replace('\\', "/")));
     let out = dir.carrot(&["run", "host.ct"]);
     assert!(out.status.success(), "{}", log(&out));
@@ -104,6 +120,14 @@ fn shared_library_reuses_dependency_code_after_an_edit() {
         "counter/carrot.toml",
         "[package]\nname = \"counter\"\nversion = \"0.1.0\"\n[lib]\nkind = \"shared\"\n[dependencies]\ndep = { path = \"../dep\" }\n",
     );
+    // Populate the ordinary executable archive first. It must not be used by the shared image.
+    dir.write(
+        "prime.ct",
+        "fn main() {\n    let mut values = List<i32>.new()\n    values.push(42)\n    println(\"{}\", values[0])\n}\n",
+    );
+    let prime = dir.carrot(&["run", "prime.ct", "--backend", "llvm"]);
+    assert!(prime.status.success(), "{}", log(&prime));
+    assert_eq!(String::from_utf8_lossy(&prime.stdout), "42\n");
     let library = dir.0.join("counter.out").display().to_string().replace('\\', "/");
     dir.write("host.ct", &HOST.replace("PATH", &library));
     for (add, expected) in [(0, "41 42;41 42;41 42;"), (1, "42 43;42 43;42 43;")] {
@@ -111,6 +135,7 @@ fn shared_library_reuses_dependency_code_after_an_edit() {
         let out = dir.carrot(&["build", "-v", "counter", "-o", "counter.out"]);
         assert!(out.status.success(), "{}", log(&out));
         assert_eq!(log(&out).contains("phase library code `dep`:"), add == 0, "{}", log(&out));
+        assert_unloadable_counter(&dir.0.join("counter.out"));
         let out = dir.carrot(&["run", "host.ct"]);
         assert!(out.status.success(), "{}", log(&out));
         assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
@@ -133,6 +158,7 @@ fn builds_of_one_library_at_once_all_write_it() {
     for (build, name) in builds.into_iter().zip(&names) {
         let out = build.wait_with_output().expect("wait for carrot");
         assert!(out.status.success(), "{name}: {}", log(&out));
+        assert_unloadable_counter(&dir.0.join(name));
         let library = dir.0.join(name).display().to_string().replace('\\', "/");
         dir.write("host.ct", &HOST.replace("PATH", &library));
         let out = dir.carrot(&["run", "host.ct"]);

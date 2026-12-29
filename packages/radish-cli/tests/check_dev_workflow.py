@@ -160,6 +160,7 @@ else:
             assert site.read("app.mjs") == b"export const version=2;"
             assert b"__radish/revision" not in site.read("index.html")
             assert "packages/radish/browser/host.mjs" in site.namelist()
+            assert "packages/radish/browser/announcements.mjs" in site.namelist()
             assert "secret.txt" not in site.namelist()
         initial = archive.read_bytes()
         second = subprocess.run(cmd, cwd=root, env=env, capture_output=True, text=True)

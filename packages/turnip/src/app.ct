@@ -603,6 +603,11 @@ App {
         let layers = app.router.__layers()
         let defs = mem.replace(&mut app.router, Router.new()).__finish(&mut resolver)
         let mut defs = defs
+        for def in defs.iter_mut() {
+            for param in def.meta.params.iter_mut() {
+                paging.__configure(param, config.get())
+            }
+        }
         // Before the health routes, which the document leaves out.
         if let Option.Some(info) = app.api {
             add_openapi_routes(&mut defs, &info)

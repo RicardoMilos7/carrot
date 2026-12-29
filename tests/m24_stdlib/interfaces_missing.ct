@@ -15,8 +15,17 @@ struct CopyText: Copy {
     value: String //~ E0130
 }
 
+struct DebugShared: Debug {
+    value: Shared<i32> //~ E0130
+}
+
+// Array/slice Debug is structural, not an unconditional implementation.
 struct DebugArray: Debug {
-    value: [i32; 3] //~ E0130
+    value: [Shared<i32>; 3] //~ E0130
+}
+
+struct DebugSlice: Debug {
+    value: [Shared<i32>] //~ E0130
 }
 
 struct HashDeque: Hash {

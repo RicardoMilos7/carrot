@@ -96,7 +96,9 @@ are the only non-export global symbols allowed.
 artifact is loaded, before any exported function runs: a static library's initializer is a global constructor of its
 object, and a shared library's runs when the loader maps it (`.init_array` on Unix, the CRT initializer section on
 Windows). The standard output buffer is flushed at process exit. On Apple targets libraries instead write
-directly to standard output so there is no exit hook to retain after unload. Static atomic cells reside in the image and are
+directly to standard output so there is no output exit hook to retain after unload. Shared libraries and their
+precompiled dependency archives use the plain allocator, never an executable's thread-local block cache and its
+thread/process callbacks. They can be closed without retaining that allocator state. Static atomic cells reside in the image and are
 reclaimed with it (GL5). `env.args()` of a library
 returns no arguments, since the process's arguments belong to the host. A library installs no signal handler, so a
 stack overflow or fault in it is the host's, and a panic ends the host process as a panic ends a program. Test

@@ -9,6 +9,7 @@ use std.fs
 use std.rw.Cursor
 
 use archive.{ZipArchive, ZipWriter}
+priv use datetime
 use xml
 
 priv const REL_NS: str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
@@ -619,16 +620,89 @@ priv fn is_custom_date_format(code: str): bool {
     has_date_token
 }
 
+// ST_Xstring escapes UTF-16 code units, not Unicode scalar values. Decode
+// once so an escaped underscore never starts a second interpretation.
+priv fn escaped_unit(bytes: [u8], i: usize): Option<u32> {
+    if i + 7 > bytes.len() || bytes[i] != 95 || bytes[i + 1] != 120 || bytes[i + 6] != 95 {
+        return Option.None
+    }
+    let mut unit: u32 = 0
+    for j in i + 2..i + 6 {
+        let c = bytes[j]
+        let n = if c >= 48 && c <= 57 {
+            c - 48
+        } else if c >= 65 && c <= 70 {
+            c - 65 + 10
+        } else if c >= 97 && c <= 102 {
+            c - 97 + 10
+        } else {
+            return Option.None
+        }
+        unit = unit * 16 + n as u32
+    }
+    Option.Some(unit)
+}
+
+priv fn decode_xstring(text: str): String {
+    let bytes = text.as_bytes()
+    let mut out = String.new()
+    let mut i: usize = 0
+    let mut copied: usize = 0
+    while i < bytes.len() {
+        let mut end = i + 7
+        if let Option.Some(unit) = escaped_unit(bytes, i) {
+            let scalar = if unit >= 0xd800 && unit <= 0xdbff {
+                let low = escaped_unit(bytes, end) orelse 0
+                if low >= 0xdc00 && low <= 0xdfff {
+                    end += 7
+                    0x10000 + (unit - 0xd800) * 1024 + (low - 0xdc00)
+                } else {
+                    unit
+                }
+            } else {
+                unit
+            }
+            if let Option.Some(ch) = scalar.to_char() {
+                out.push_str(text[copied..i])
+                out.push(ch)
+                i = end
+                copied = i
+                continue
+            }
+        }
+        i += 1
+    }
+    out.push_str(text[copied..text.len()])
+    out
+}
+
+priv fn a1_name(row: usize, col: usize): String {
+    // Excel columns end at XFD (at most three letters).
+    let mut n = col
+    let mut reversed = List<char>.new()
+    while n > 0 {
+        n -= 1
+        reversed.push((65 + (n % 26) as u32).to_char().unwrap())
+        n /= 26
+    }
+    let mut out = String.new()
+    for i in 0..reversed.len() {
+        out.push(reversed[reversed.len() - 1 - i])
+    }
+    out.push_str(format("{row}").as_str())
+    out
+}
+
 priv fn extract_ooxml_text(elem: &xml.Element): String {
     let mut out = String.new()
     for child in elem.elements().iter() {
         let lname = child.local_name()
         if lname.as_str() == "t" {
-            out.push_str(child.text().as_str())
+            out.push_str(decode_xstring(child.text().as_str()).as_str())
         } else if lname.as_str() == "r" {
             for sub in child.elements().iter() {
                 if sub.local_name().as_str() == "t" {
-                    out.push_str(sub.text().as_str())
+                    out.push_str(decode_xstring(sub.text().as_str()).as_str())
                 }
             }
         }
@@ -753,12 +827,36 @@ priv fn find_rel(rels: [RelEntry], id: str): Option<RelEntry> {
     Option.None
 }
 
+// Keep t="d" compatible with ordinary date-formatted numeric cells.
+// The Excel serial is a fractional day; a date-only conversion would
+// silently discard all of the authored time of day.
+priv fn iso_serial(text: str, date1904: bool): Option<f64> {
+    let fraction_per_ns = 1.0 / 86400000000000.0
+    if text.contains(":") && !text.contains("T") && !text.contains(" ") {
+        let clock = datetime.parse_iso_time(text).ok()?
+        return Option.Some(clock.nanos_since_midnight() as f64 * fraction_per_ns)
+    }
+    let (day, fraction) = if text.contains("T") || text.contains(" ") {
+        let dt = match datetime.parse_iso_datetime(text) {
+            Result.Ok(civil) => civil,
+            Result.Err(_) => datetime.parse_iso_offset_datetime(text).ok()?.to_utc().datetime,
+        }
+        (dt.date, dt.time.nanos_since_midnight() as f64 * fraction_per_ns)
+    } else {
+        (datetime.parse_iso_date(text).ok()?, 0.0)
+    }
+    let days = day.to_unix_days()
+    let base: i64 = if date1904 { 24107 } else if days < -25508 { 25568 } else { 25569 }
+    Option.Some((days + base) as f64 + fraction)
+}
+
 priv fn parse_sheet_cells(
     doc: &xml.Document,
     shared_strings: [String],
     xf_is_date: [bool],
     limits: XlsxLimits,
     total_cells: &mut usize,
+    date1904: bool = false,
 ): Result<List<Cell>, XlsxError> {
     let mut cells = List<Cell>.new()
     for section in doc.root.elements().iter() {
@@ -767,9 +865,16 @@ priv fn parse_sheet_cells(
             for row_el in section.elements().iter() {
                 if row_el.local_name().as_str() == "row" {
                     let row_num_attr: usize = match row_el.attr("r") {
-                        Option.Some(rs) => usize.parse(rs.as_str()) orelse (r_idx + 1),
+                        Option.Some(rs) => match usize.parse(rs.as_str()) {
+                            Result.Ok(n) => n,
+                            Result.Err(_) => return Result.Err(XlsxError.InvalidCellRef(rs)),
+                        }
                         Option.None => r_idx + 1,
                     }
+                    if row_num_attr <= r_idx || row_num_attr > 1048576 {
+                        return Result.Err(XlsxError.InvalidCellRef(format("invalid or unordered row {row_num_attr}")))
+                    }
+                    r_idx = row_num_attr
                     let mut col_fallback: usize = 0
                     for c_el in row_el.elements().iter() {
                         if c_el.local_name().as_str() == "c" {
@@ -783,16 +888,22 @@ priv fn parse_sheet_cells(
                                     ),
                                 )
                             }
-                            col_fallback = col_fallback + 1
-                            let (row_num, col_num, reference) = match c_el.attr("r") {
+                            let col_num = match c_el.attr("r") {
                                 Option.Some(ref_s) => {
                                     let (rn, cn) = parse_cell_ref(ref_s.as_str())?
-                                    (rn, cn, ref_s)
+                                    if rn != row_num_attr || cn <= col_fallback {
+                                        return Result.Err(XlsxError.InvalidCellRef(ref_s))
+                                    }
+                                    cn
                                 }
-                                Option.None => {
-                                    (row_num_attr, col_fallback, format("R{row_num_attr}C{col_fallback}"))
-                                }
+                                Option.None => col_fallback + 1,
                             }
+                            if col_num > 16384 {
+                                return Result.Err(XlsxError.InvalidCellRef("column past XFD".to_string()))
+                            }
+                            col_fallback = col_num
+                            let row_num = row_num_attr
+                            let reference = a1_name(row_num, col_num)
                             let cell_type = c_el.attr("t") orelse String.new()
                             let style_idx: Option<usize> = match c_el.attr("s") {
                                 Option.Some(ss) => usize.parse(ss.as_str()).ok(),
@@ -848,7 +959,7 @@ priv fn parse_sheet_cells(
                                 }
                             } else if cell_type.as_str() == "str" {
                                 match v_text {
-                                    Option.Some(t) => CellValue.Text(t),
+                                    Option.Some(t) => CellValue.Text(decode_xstring(t.as_str())),
                                     Option.None => CellValue.Empty,
                                 }
                             } else if cell_type.as_str() == "b" {
@@ -868,6 +979,21 @@ priv fn parse_sheet_cells(
                                                 ),
                                             )
                                         }
+                                    }
+                                    Option.None => CellValue.Empty,
+                                }
+                            } else if cell_type.as_str() == "d" {
+                                match v_text {
+                                    Option.Some(value) => {
+                                        let n = match iso_serial(value.trim(), date1904) {
+                                            Option.Some(v) => v,
+                                            Option.None => return Result.Err(
+                                                XlsxError.InvalidValue(
+                                                    format("invalid ISO date or time at {reference}"),
+                                                ),
+                                            ),
+                                        }
+                                        CellValue.DateSerial(n)
                                     }
                                     Option.None => CellValue.Empty,
                                 }
@@ -921,7 +1047,6 @@ priv fn parse_sheet_cells(
                         }
                     }
                 }
-                r_idx = r_idx + 1
             }
         }
     }
@@ -1049,6 +1174,7 @@ Workbook {
                 xf_is_date.as_slice(),
                 limits,
                 &mut total_cells,
+                date1904,
             )?
             sheets.push(Sheet { info: info.clone(), cells: cells })
         }
@@ -1291,4 +1417,65 @@ test "Enforces decompression, cell, shared-string, XML depth limits, and externa
     let mut lim_depth = XlsxLimits.default()
     lim_depth.max_xml_depth = 2
     assert(Workbook.from_bytes(bytes.as_slice(), lim_depth).is_err())?
+}
+
+test "XlsxWriter escaped shared strings and sparse omitted references survive lookup" {
+    let sparse: [u8] = embed("fixtures/sparse.xlsx")
+    let wb = Workbook.from_bytes(sparse)?
+    let sheet = wb.sheet(wb.sheet_names()[0].as_str()).unwrap()
+    assert_eq(sheet.cell("E7").unwrap().value.as_number(), Option.Some(5.0))?
+    assert_eq(sheet.cell("F7").unwrap().value.as_number(), Option.Some(6.0))?
+    assert_eq(sheet.cell("A8").unwrap().value.as_number(), Option.Some(7.0))?
+    assert_eq(a1_name(1048576, 16384), "XFD1048576".to_string())?
+    let input: [u8] = embed("fixtures/strings.xlsx")
+    let book = Workbook.from_bytes(input)?
+    let s = book.sheet(book.sheet_names()[0].as_str()).unwrap()
+    assert_eq(s.cell("A2").unwrap().value.as_text(), Option.Some("literal _x0008_"))?
+    let doc = xml.parse("<is><r><t>α_x000D_</t></r><r><t>_xD83D__xDC30_</t></r></is>")?
+    assert_eq(extract_ooxml_text(&doc.root).as_str(), "α\r🐰")?
+    assert_eq(decode_xstring("_x00G0__xD800__xDDDD__x00Z0_").as_str(), "_x00G0_𐇝_x00Z0_")?
+    assert_eq(decode_xstring("_xD83D_!_xDE00_").as_str(), "_xD83D_!_xDE00_")?
+}
+
+test "misordered mismatched and out-of-range worksheet coordinates are explicit errors" {
+    for content in [
+        r#"<row r="2"/><row r="1"/>"#,
+        r#"<row r="NaN"/>"#,
+        r#"<row><c r="B1"/><c r="A1"/></row>"#,
+        r#"<row><c r="A2"/></row>"#,
+        r#"<row><c r="XFD1"/><c/></row>"#,
+        r#"<row r="1048576"/><row/>"#,
+    ] {
+        let doc = xml.parse(format("<worksheet><sheetData>{content}</sheetData></worksheet>").as_str())?
+        let mut count: usize = 0
+        assert(
+            parse_sheet_cells(
+                &doc,
+                List<String>.new().as_slice(),
+                List<bool>.new().as_slice(),
+                XlsxLimits.default(),
+                &mut count,
+            ).is_err(),
+        )?
+    }
+}
+
+test "XLSX ISO dates preserve clock fractions in either Excel epoch" {
+    let b: [u8] = embed("fixtures/iso.xlsx")
+    let w = Workbook.from_bytes(b)?
+    let sheet = w.sheet(w.sheet_names()[0].as_str()).unwrap()
+    let n = sheet.cell("B2").unwrap().value.as_date_serial().unwrap()
+    assert((n - (46023.0 + 605.0 / 1440.0)).abs() < 0.000000001)?
+    for epoch in [true, false] {
+        let base = if epoch { 44561.0 } else { 46023.0 }
+        assert_eq(iso_serial("2026-01-01", epoch), Option.Some(base))?
+        let time = iso_serial("10:05:12.345", epoch).unwrap()
+        assert((time * 86400.0 - 36312.345).abs() < 0.000001)?
+        assert((iso_serial("2026-01-01T10:05:12.345", epoch).unwrap() - base - time).abs() < 0.000000001)?
+        assert_eq(iso_serial("2026-01-01T01:00:00+01:00", epoch), Option.Some(base))?
+    }
+    assert_eq(iso_serial("1900-02-28", false), Option.Some(59.0))?
+    assert_eq(iso_serial("1900-03-01", false), Option.Some(61.0))?
+    assert(iso_serial("2026-02-31T12:00", false).is_none())?
+    assert(iso_serial("25:10:00", true).is_none())?
 }

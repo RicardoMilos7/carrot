@@ -121,7 +121,7 @@ def check():
                 asm = Path(str(dest)+'.s').read_text(encoding='utf-8')
                 for pattern in [r'mul <4 x i32>', r'icmp slt <4 x i32>', r'select <4 x i1>',
                                 r'llvm.vector.reduce.add.v4i32', r'llvm.sqrt.v4f32',
-                                r'llvm.fma.v4f32', r'<64 x i8>', r'llvm.uadd.sat.v64i8', r'shufflevector']:
+                                r'llvm.fma.v4f32', r'<64 x i8>', r'llvm.uadd.sat.v64i8', r'llvm.ctpop.v64i8', r'shufflevector']:
                     assert re.search(pattern, ir), (triple, pattern)
                 pattern = r'\b(?:pmuludq|pmulld|paddusb|sqrtps)\b' if arch == 'x86_64' else r'\b(?:mul|fsqrt|uqadd)(?:\.[0-9a-z]+)?\s+v\d+(?:\.|,)'
                 assert re.search(pattern, asm), (triple, 'missing vector machine instructions')

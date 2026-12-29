@@ -55,7 +55,7 @@ fn decode_ico_entries(data: [u8], limits: Limits): Result<List<IcoEntry>, ImageE
         let hotspot_y = if kind == 2 { read_u16_le(data, dir + 6) } else { 0 }
         let size = read_u32_le(data, dir + 8) as usize
         let offset = read_u32_le(data, dir + 12) as usize
-        if offset + size > data.len() || size < 8 {
+        if offset > data.len() || size > data.len() - offset || size < 8 {
             return Result.Err(ImageError.UnexpectedEof(String.from("truncated ICO/CUR entry payload")))
         }
         let payload = data[offset..offset + size]
@@ -74,24 +74,48 @@ fn decode_ico_entries(data: [u8], limits: Limits): Result<List<IcoEntry>, ImageE
             let w = ew as usize
             let h = eh as usize
             if bpp_bits == 32 {
-                let mut out = List<u8>.with_capacity(w * h * 4)
-                let mut y: usize = 0
-                while y < h {
+                // In a 32-bit Windows DIB with no non-zero high bytes, those
+                // bytes are reserved: opacity comes from the bottom-up AND mask.
+                // One non-zero alpha anywhere switches the *entire* image to ARGB.
+                if dib_size < 40 || dib_size > payload.len() || read_u32_le(payload, 16) != 0 {
+                    return Result.Err(ImageError.Unsupported("unsupported ICO DIB header or compression".to_string()))
+                }
+                if read_u32_le(payload, 4) != ew || read_u32_le(payload, 8) != eh * 2 || read_u16_le(payload, 12) != 1 {
+                    return Result.Err(
+                        ImageError.InvalidData("ICO DIB dimensions or planes disagree with directory".to_string()),
+                    )
+                }
+                let xor_size = w * h * 4
+                if xor_size > payload.len() - dib_size {
+                    return Result.Err(ImageError.UnexpectedEof("truncated ICO XOR bitmap".to_string()))
+                }
+                let mut argb = false
+                for n in 0..w * h {
+                    if payload[dib_size + n * 4 + 3] != 0 {
+                        argb = true
+                        break
+                    }
+                }
+                let mask_start = dib_size + xor_size
+                let mask_stride = (w + 31) / 32 * 4
+                if (!argb || mask_start != payload.len()) && mask_stride * h > payload.len() - mask_start {
+                    return Result.Err(ImageError.UnexpectedEof("truncated ICO AND mask".to_string()))
+                }
+                let mut out = List<u8>.with_capacity(xor_size)
+                for y in 0..h {
                     let sy = h - 1 - y
-                    let row = dib_size + sy * w * 4
-                    let mut x: usize = 0
-                    while x < w {
-                        let p = row + x * 4
-                        if p + 4 > payload.len() {
-                            return Result.Err(ImageError.UnexpectedEof(String.from("truncated ICO 32-bit DIB")))
-                        }
+                    for x in 0..w {
+                        let p = dib_size + (sy * w + x) * 4
                         out.push(payload[p + 2])
                         out.push(payload[p + 1])
                         out.push(payload[p])
-                        out.push(payload[p + 3])
-                        x = x + 1
+                        if argb {
+                            out.push(payload[p + 3])
+                        } else {
+                            let mask = payload[mask_start + sy * mask_stride + x / 8]
+                            out.push(if (mask & (128 as u8 >> ((x % 8) as u8))) == 0 { 255 } else { 0 })
+                        }
                     }
-                    y = y + 1
                 }
                 entries.push(
                     IcoEntry {
@@ -142,4 +166,85 @@ fn encode_ico(img: &Image): Result<List<u8>, ImageError> {
         i = i + 1
     }
     Result.Ok(out)
+}
+
+/// Encode a 1–256 pixel-per-side Windows cursor with an explicit, zero-based
+/// hotspot. The DIB and its DWORD-aligned monochrome mask are both bottom-up.
+///
+/// ```carrot
+/// use images.{Image, Rgba, encode_cur}
+/// let cursor = Image.filled(16, 16, Rgba.white()).unwrap()
+/// let bytes = encode_cur(&cursor, 3, 5).unwrap()
+/// assert_eq(bytes[2], 2)
+/// ```
+fn encode_cur(img: &Image, hotspot_x: u16, hotspot_y: u16): Result<List<u8>, ImageError> {
+    if img.width == 0 || img.width > 256 || img.height == 0 || img.height > 256 {
+        return Result.Err(ImageError.InvalidParameter("CUR dimensions must be in 1..=256".to_string()))
+    }
+    if (hotspot_x as u32) >= img.width || (hotspot_y as u32) >= img.height {
+        return Result.Err(ImageError.InvalidParameter("CUR hotspot must be inside the image".to_string()))
+    }
+    let rgba = img.to_rgba8()
+    let w = img.width as usize
+    let h = img.height as usize
+    let mask_stride = (w + 31) / 32 * 4
+    let payload = 40 + h * (w * 4 + mask_stride)
+    let mut out = List<u8>.with_capacity(22 + payload)
+    push_u16_le(&mut out, 0)
+    push_u16_le(&mut out, 2)
+    push_u16_le(&mut out, 1)
+    out.push((w % 256) as u8)
+    out.push((h % 256) as u8)
+    out.push(0)
+    out.push(0)
+    push_u16_le(&mut out, hotspot_x)
+    push_u16_le(&mut out, hotspot_y)
+    push_u32_le(&mut out, payload as u32)
+    push_u32_le(&mut out, 22)
+    push_u32_le(&mut out, 40)
+    push_u32_le(&mut out, img.width)
+    push_u32_le(&mut out, img.height * 2)
+    push_u16_le(&mut out, 1)
+    push_u16_le(&mut out, 32)
+    for _ in 0..6 {
+        push_u32_le(&mut out, 0)
+    }
+    for y in 0..h {
+        for x in 0..w {
+            let at = ((h - 1 - y) * w + x) * 4
+            out.push(rgba.data[at + 2])
+            out.push(rgba.data[at + 1])
+            out.push(rgba.data[at])
+            out.push(rgba.data[at + 3])
+        }
+    }
+    for y in 0..h {
+        for b in 0..mask_stride {
+            let mut mask: u8 = 0
+            for bit in 0..8 {
+                let x = b * 8 + bit as usize
+                if x < w && rgba.data[((h - 1 - y) * w + x) * 4 + 3] == 0 {
+                    mask = mask | (128 as u8 >> (bit as u8))
+                }
+            }
+            out.push(mask)
+        }
+    }
+    Result.Ok(out)
+}
+
+test "ICO all-zero reserved bytes select AND mask; ARGB selects true alpha for every pixel" {
+    let mut icon = base64_decode(
+        "AAABAAEAAgEAAAEAIAA0AAAAFgAAACgAAAACAAAAAgAAAAEAIAAAAAAADAAAAAAAAAAAAAAAAAAAAAAAAAAAAP8AAAAAAEAAAAA=",
+    ).unwrap()
+    let img = decode_ico(icon.as_slice(), Limits.default()).unwrap()
+    assert_eq(img.get_pixel(0, 0).unwrap(), color.Rgba.rgb(255, 0, 0))?
+    assert_eq(img.get_pixel(1, 0).unwrap(), color.Rgba.transparent())?
+    icon[22 + 40 + 7] = 128
+    let img = decode_ico(icon.as_slice(), Limits.default()).unwrap()
+    assert_eq(img.get_pixel(0, 0).unwrap().a, 0)?
+    assert_eq(img.get_pixel(1, 0).unwrap().a, 128)?
+    icon[22 + 40 + 7] = 0
+    icon[14] = 48
+    assert(decode_ico(icon.as_slice(), Limits.default()).is_err())?
 }

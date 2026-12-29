@@ -4,6 +4,10 @@
 //! `_FillValue`, `scale_factor`, and `add_offset` metadata, and explicit capability diagnostics
 //! when given NetCDF-4/HDF5 inputs.
 
+priv use std.fs
+priv use std.io.IoError
+priv use std.rw.SeekFrom
+
 /// Errors returned while opening or reading a NetCDF dataset.
 ///
 /// ```
@@ -12,6 +16,8 @@
 /// assert(netcdf.Dataset.from_bytes(bad[0..4]).is_err())
 /// ```
 error enum NetCdfError : Copy, Clone, Eq, Debug {
+    NoFilesystem "this target has no seekable filesystem; use Dataset.from_bytes",
+    Io "unable to open, seek, or read the NetCDF file",
     InvalidMagic "input does not start with a valid NetCDF header",
     UnsupportedFormat "NetCDF-4/HDF5 files require an optional native libnetcdf provider (only NetCDF-3 classic and 64-bit offset are supported natively)",
     Truncated "unexpected end of NetCDF data",
@@ -201,7 +207,7 @@ ScaleInfo {
     fn unpack(&self, raw: f64): Option<f64> {
         match self.fill_value {
             Option.Some(fv) => {
-                if raw == fv {
+                if raw == fv || (raw.is_nan() && fv.is_nan()) {
                     return Option.None
                 }
             }
@@ -314,7 +320,8 @@ VariableInfo {
 struct Dataset : Clone, Debug {
     priv version: FormatVersion,
     priv numrecs: usize,
-    priv record_stride: usize,
+    priv max_elements: usize,
+    priv record_stride: u64,
     priv dimensions: List<Dimension>,
     priv global_attributes: List<Attribute>,
     priv variables: List<VariableInfo>,
@@ -323,7 +330,7 @@ struct Dataset : Clone, Debug {
 
 priv fn read_u32_be(buf: [u8], pos: &mut usize): Result<u32, NetCdfError> {
     let p = *pos
-    if p + 4 > buf.len() {
+    if p > buf.len() || buf.len() - p < 4 {
         return Result.Err(NetCdfError.Truncated)
     }
     let v = ((buf[p] as u32) << 24) | ((buf[p + 1] as u32) << 16) | ((buf[p + 2] as u32) << 8) | (buf[p + 3] as u32)
@@ -338,7 +345,7 @@ priv fn read_u64_be(buf: [u8], pos: &mut usize): Result<u64, NetCdfError> {
 }
 
 priv fn read_i16_be_at(buf: [u8], offset: usize): Result<i16, NetCdfError> {
-    if offset + 2 > buf.len() {
+    if offset > buf.len() || buf.len() - offset < 2 {
         return Result.Err(NetCdfError.Truncated)
     }
     let raw = ((buf[offset] as u16) << 8) | (buf[offset + 1] as u16)
@@ -346,7 +353,7 @@ priv fn read_i16_be_at(buf: [u8], offset: usize): Result<i16, NetCdfError> {
 }
 
 priv fn read_i32_be_at(buf: [u8], offset: usize): Result<i32, NetCdfError> {
-    if offset + 4 > buf.len() {
+    if offset > buf.len() || buf.len() - offset < 4 {
         return Result.Err(NetCdfError.Truncated)
     }
     let raw =
@@ -363,7 +370,7 @@ priv fn read_f32_be_at(buf: [u8], offset: usize): Result<f32, NetCdfError> {
 }
 
 priv fn read_f64_be_at(buf: [u8], offset: usize): Result<f64, NetCdfError> {
-    if offset + 8 > buf.len() {
+    if offset > buf.len() || buf.len() - offset < 8 {
         return Result.Err(NetCdfError.Truncated)
     }
     let hi =
@@ -391,8 +398,8 @@ priv fn pad4(n: usize): usize {
 priv fn read_nc_string(buf: [u8], pos: &mut usize): Result<String, NetCdfError> {
     let len = read_u32_be(buf, pos)? as usize
     let p = *pos
-    let padded = len + pad4(len)
-    if p + padded > buf.len() {
+    let padded = len.checked_add(pad4(len)).ok_or(NetCdfError.LimitExceeded)?
+    if p > buf.len() || padded > buf.len() - p {
         return Result.Err(NetCdfError.Truncated)
     }
     let mut s = String.new()
@@ -439,6 +446,10 @@ priv fn read_att_list(buf: [u8], pos: &mut usize, max_attrs: usize): Result<List
     if count > max_attrs {
         return Result.Err(NetCdfError.LimitExceeded)
     }
+    // Even an empty attribute name and value require three 32-bit fields.
+    if count > (buf.len() - *pos) / 12 {
+        return Result.Err(NetCdfError.Truncated)
+    }
     let mut out = List<Attribute>.with_capacity(count)
     let mut i: usize = 0
     while i < count {
@@ -446,10 +457,10 @@ priv fn read_att_list(buf: [u8], pos: &mut usize, max_attrs: usize): Result<List
         let ty_code = read_u32_be(buf, pos)?
         let ty = parse_data_type(ty_code)?
         let nelems = read_u32_be(buf, pos)? as usize
-        let raw_bytes = nelems * ty.byte_size()
-        let padded = raw_bytes + pad4(raw_bytes)
+        let raw_bytes = nelems.checked_mul(ty.byte_size()).ok_or(NetCdfError.LimitExceeded)?
+        let padded = raw_bytes.checked_add(pad4(raw_bytes)).ok_or(NetCdfError.LimitExceeded)?
         let start = *pos
-        if start + padded > buf.len() {
+        if start > buf.len() || padded > buf.len() - start {
             return Result.Err(NetCdfError.Truncated)
         }
         let val = match ty {
@@ -529,6 +540,55 @@ Dataset {
     /// assert_eq(netcdf.Dataset.from_bytes(hdf5[0..8]).unwrap_err(), netcdf.NetCdfError.UnsupportedFormat)
     /// ```
     fn from_bytes(bytes: [u8], limits: NetCdfLimits = NetCdfLimits.default()): Result<Dataset, NetCdfError> {
+        let mut dataset = Dataset.parse_header(bytes, limits)?
+        dataset.data.extend_from_slice(bytes)
+        Result.Ok(dataset)
+    }
+
+    /// Opens a seekable NetCDF-3 file without materializing its data region.
+    /// The header (default cap 16 MiB) and requested samples are bounded independently.
+    ///
+    /// ```
+    /// use netcdf
+    /// assert(netcdf.Dataset.open("no-such-example.nc").is_err())
+    /// ```
+    fn open(path: str, limits: NetCdfLimits = NetCdfLimits.default(), max_header_bytes: usize = 16777216): Result<
+        FileDataset,
+        NetCdfError,
+    > {
+        if std.target.os == std.target.Os.Browser {
+            Result.Err(NetCdfError.NoFilesystem)
+        } else {
+            let mut file = fs.File.open(path).map_err(map_io)?
+            let length = file.seek(SeekFrom.End(0)).map_err(map_io)?
+            file.seek(SeekFrom.Start(0)).map_err(map_io)?
+            let capacity = if length < max_header_bytes as u64 { length as usize } else { max_header_bytes }
+            if capacity < 8 && length >= 8 {
+                return Result.Err(NetCdfError.LimitExceeded)
+            }
+            let mut target: usize = if capacity < 4096 { capacity } else { 4096 }
+            let mut raw = List<u8>.new()
+            loop {
+                let more = target - raw.len()
+                file.read_exact(&mut raw, more).map_err(map_io)?
+                match Dataset.parse_header(raw.as_slice(), limits) {
+                    Result.Ok(header) => return Result.Ok(FileDataset { header, file, length }),
+                    Result.Err(NetCdfError.Truncated) => {
+                        if target == capacity {
+                            if (capacity as u64) < length {
+                                return Result.Err(NetCdfError.LimitExceeded)
+                            }
+                            return Result.Err(NetCdfError.Truncated)
+                        }
+                        target = if target > capacity / 2 { capacity } else { target * 2 }
+                    }
+                    Result.Err(reason) => return Result.Err(reason),
+                }
+            }
+        }
+    }
+
+    priv fn parse_header(bytes: [u8], limits: NetCdfLimits): Result<Dataset, NetCdfError> {
         if bytes.len() >= 8
             && bytes[0] == 0x89
             && bytes[1] == 0x48
@@ -588,7 +648,9 @@ Dataset {
         let var_tag = read_u32_be(bytes, &mut pos)?
         let var_count = read_u32_be(bytes, &mut pos)? as usize
         let mut variables = List<VariableInfo>.new()
-        let mut record_stride: usize = 0
+        let mut record_stride: u64 = 0
+        let mut record_count: usize = 0
+        let mut sole_record: usize = 0
         if var_tag == 11 {
             if var_count > limits.max_variables {
                 return Result.Err(NetCdfError.LimitExceeded)
@@ -597,6 +659,12 @@ Dataset {
             while i < var_count {
                 let name = read_nc_string(bytes, &mut pos)?
                 let ndims = read_u32_be(bytes, &mut pos)? as usize
+                if ndims > limits.max_dimensions {
+                    return Result.Err(NetCdfError.LimitExceeded)
+                }
+                if ndims > (bytes.len() - pos) / 4 {
+                    return Result.Err(NetCdfError.Truncated)
+                }
                 let mut dim_ids = List<usize>.with_capacity(ndims)
                 let mut shape = List<usize>.with_capacity(ndims)
                 let mut d: usize = 0
@@ -618,7 +686,9 @@ Dataset {
                 }
                 let is_record = ndims > 0 && dimensions[dim_ids[0]].is_unlimited
                 if is_record {
-                    record_stride = record_stride + vsize
+                    record_stride = record_stride.checked_add(vsize as u64).ok_or(NetCdfError.LimitExceeded)?
+                    record_count += 1
+                    sole_record = i
                 }
                 variables.push(VariableInfo {
                     name: name,
@@ -636,19 +706,26 @@ Dataset {
             return Result.Err(NetCdfError.InvalidHeader)
         }
 
-        let mut owned = List<u8>.with_capacity(bytes.len())
-        for b in bytes {
-            owned.push(b)
+        // CDF-1 and CDF-2 do not pad the last dimension of a sole
+        // record variable between records, even though its vsize is rounded.
+        if record_count == 1 {
+            let var = &variables[sole_record]
+            let mut size = var.data_type.byte_size() as u64
+            for d in 1..var.shape.len() {
+                size = size.checked_mul(var.shape[d] as u64).ok_or(NetCdfError.LimitExceeded)?
+            }
+            record_stride = size
         }
 
         Result.Ok(Dataset {
             version: version,
             numrecs: numrecs,
+            max_elements: limits.max_elements,
             record_stride: record_stride,
             dimensions: dimensions,
             global_attributes: global_attributes,
             variables: variables,
-            data: owned,
+            data: List<u8>.new(),
         })
     }
 
@@ -725,55 +802,22 @@ Dataset {
         Option.None
     }
 
-    priv fn element_offset(&self, var: &VariableInfo, coords: [usize]): usize {
-        let elem_size = var.data_type.byte_size()
-        let base = var.begin_offset as usize
-        if var.shape.len() == 0 {
-            return base
-        }
+    priv fn element_offset(&self, var: &VariableInfo, coords: [usize]): Result<u64, NetCdfError> {
+        let mut base = var.begin_offset
+        let mut d: usize = 0
         if var.is_record {
-            let rec = coords[0]
-            let mut inner_idx: usize = 0
-            let mut d: usize = 1
-            while d < var.shape.len() {
-                inner_idx = inner_idx * var.shape[d] + coords[d]
-                d = d + 1
-            }
-            return base + rec * self.record_stride + inner_idx * elem_size
+            let pos = (coords[0] as u64).checked_mul(self.record_stride).ok_or(NetCdfError.LimitExceeded)?
+            base = base.checked_add(pos).ok_or(NetCdfError.LimitExceeded)?
+            d = 1
         }
-        let mut flat: usize = 0
-        let mut d: usize = 0
+        let mut flat: u64 = 0
         while d < var.shape.len() {
-            flat = flat * var.shape[d] + coords[d]
-            d = d + 1
+            flat = flat.checked_mul(var.shape[d] as u64).ok_or(NetCdfError.LimitExceeded)?
+            flat = flat.checked_add(coords[d] as u64).ok_or(NetCdfError.LimitExceeded)?
+            d += 1
         }
-        base + flat * elem_size
-    }
-
-    priv fn validate_hyperslab(
-        &self,
-        var: &VariableInfo,
-        start: [usize],
-        count: [usize],
-        max_elements: usize,
-    ): Result<usize, NetCdfError> {
-        let rank = var.shape.len()
-        if start.len() != rank || count.len() != rank {
-            return Result.Err(NetCdfError.InvalidHyperslab)
-        }
-        let mut total: usize = 1
-        let mut d: usize = 0
-        while d < rank {
-            if start[d] + count[d] > var.shape[d] {
-                return Result.Err(NetCdfError.InvalidHyperslab)
-            }
-            total = total * count[d]
-            if total > max_elements {
-                return Result.Err(NetCdfError.LimitExceeded)
-            }
-            d = d + 1
-        }
-        Result.Ok(total)
+        let relative = flat.checked_mul(var.data_type.byte_size() as u64).ok_or(NetCdfError.LimitExceeded)?
+        base.checked_add(relative).ok_or(NetCdfError.LimitExceeded)
     }
 
     /// Reads a multidimensional hyperslab of a numeric variable as `f64` values (raw, without unpacking).
@@ -793,54 +837,16 @@ Dataset {
             Option.Some(v) => v,
             Option.None => return Result.Err(NetCdfError.UnknownVariable),
         }
-        let total = self.validate_hyperslab(&var, start, count, max_elements)?
-        let mut out = List<f64>.with_capacity(total)
-        if total == 0 {
-            return Result.Ok(out)
-        }
-        let rank = var.shape.len()
-        let mut cur = List<usize>.with_capacity(rank)
-        let mut d: usize = 0
-        while d < rank {
-            cur.push(start[d])
-            d = d + 1
-        }
-
-        let buf = self.data.as_slice()
-        let mut idx: usize = 0
-        while idx < total {
-            let off = self.element_offset(&var, cur.as_slice())
-            let val = match var.data_type {
-                DataType.Byte => {
-                    if off >= buf.len() {
-                        return Result.Err(NetCdfError.Truncated)
-                    }
-                    (buf[off] as i8) as f64
-                }
-                DataType.Short => read_i16_be_at(buf, off)? as f64,
-                DataType.Int => read_i32_be_at(buf, off)? as f64,
-                DataType.Float => read_f32_be_at(buf, off)? as f64,
-                DataType.Double => read_f64_be_at(buf, off)?,
-                DataType.Char => return Result.Err(NetCdfError.TypeMismatch),
+        let limit = if self.max_elements < max_elements { self.max_elements } else { max_elements }
+        let mut cursor = SlabCursor.new(&var, start, count, limit)?
+        let mut out = List<f64>.with_capacity(cursor.remaining)
+        while cursor.remaining > 0 {
+            let off = self.element_offset(&var, cursor.cur.as_slice())?
+            if off > self.data.len() as u64 {
+                return Result.Err(NetCdfError.Truncated)
             }
-            out.push(val)
-
-            // Advance multi-index in row-major order.
-            if rank > 0 {
-                let mut axis = rank - 1
-                while true {
-                    cur[axis] = cur[axis] + 1
-                    if cur[axis] < start[axis] + count[axis] {
-                        break
-                    }
-                    cur[axis] = start[axis]
-                    if axis == 0 {
-                        break
-                    }
-                    axis = axis - 1
-                }
-            }
-            idx = idx + 1
+            decode_run(&mut out, var.data_type, self.data.as_slice(), off as usize, cursor.run)?
+            cursor.advance(start, count)
         }
         Result.Ok(out)
     }
@@ -867,6 +873,267 @@ Dataset {
         let mut out = List<Option<f64>>.with_capacity(raw.len())
         for v in raw.iter() {
             out.push(scale.unpack(v))
+        }
+        Result.Ok(out)
+    }
+}
+
+/// Native seekable NetCDF reader. It owns the open file and parsed metadata, never its entire payload.
+/// Use the same raw/unpacked hyperslab methods as on an in-memory `Dataset`.
+///
+/// ```
+/// use netcdf
+/// assert(netcdf.Dataset.open("missing-netcdf-example.nc").is_err())
+/// ```
+struct FileDataset {
+    priv header: Dataset,
+    priv file: fs.File,
+    priv length: u64,
+}
+
+priv fn map_io(reason: IoError): NetCdfError {
+    match reason {
+        IoError.UnexpectedEof => NetCdfError.Truncated,
+        _ => NetCdfError.Io,
+    }
+}
+
+// Both backends traverse the same validated row-major runs. A record variable
+// may have other variables interleaved between its rows, never within a row.
+priv struct SlabCursor {
+    cur: List<usize>,
+    remaining: usize,
+    run: usize,
+    axis: usize,
+}
+
+SlabCursor {
+    priv fn new(var: &VariableInfo, start: [usize], count: [usize], max_elements: usize): Result<
+        SlabCursor,
+        NetCdfError,
+    > {
+        let rank = var.shape.len()
+        if start.len() != rank || count.len() != rank {
+            return Result.Err(NetCdfError.InvalidHyperslab)
+        }
+        let mut cur = List<usize>.with_capacity(rank)
+        let mut empty = false
+        for d in 0..rank {
+            if start[d] > var.shape[d] || count[d] > var.shape[d] - start[d] {
+                return Result.Err(NetCdfError.InvalidHyperslab)
+            }
+            if count[d] == 0 {
+                empty = true
+            }
+            cur.push(start[d])
+        }
+        let mut total: usize = if empty { 0 } else { 1 }
+        for n in count {
+            total = total.checked_mul(n).ok_or(NetCdfError.LimitExceeded)?
+        }
+        if total > max_elements {
+            return Result.Err(NetCdfError.LimitExceeded)
+        }
+        if total > 0 && var.data_type == DataType.Char {
+            return Result.Err(NetCdfError.TypeMismatch)
+        }
+        let mut axis = rank
+        let mut run: usize = 1
+        // Collapse complete trailing dimensions. Only cross record boundaries
+        // when there is no record dimension (interleaved record strides differ).
+        let first: usize = if var.is_record { 1 } else { 0 }
+        if !empty {
+            while axis > first {
+                axis -= 1
+                run *= count[axis]
+                if count[axis] != var.shape[axis] {
+                    break
+                }
+            }
+        }
+        Result.Ok(SlabCursor { cur, remaining: total, run, axis })
+    }
+
+    priv fn advance(&mut self, start: [usize], count: [usize]) {
+        self.remaining -= self.run
+        if self.remaining == 0 {
+            return
+        }
+        let mut d = self.axis
+        while d > 0 {
+            d -= 1
+            self.cur[d] += 1
+            if self.cur[d] < start[d] + count[d] {
+                break
+            }
+            self.cur[d] = start[d]
+        }
+    }
+}
+
+priv fn decode_run(out: &mut List<f64>, kind: DataType, buf: [u8], offset: usize, n: usize): Result<(), NetCdfError> {
+    let width = kind.byte_size()
+    if offset > buf.len() || n > (buf.len() - offset) / width {
+        return Result.Err(NetCdfError.Truncated)
+    }
+    for i in 0..n {
+        let off = offset + i * width
+        let sample = match kind {
+            DataType.Byte => (buf[off] as i8) as f64,
+            DataType.Short => read_i16_be_at(buf, off)? as f64,
+            DataType.Int => read_i32_be_at(buf, off)? as f64,
+            DataType.Float => read_f32_be_at(buf, off)? as f64,
+            DataType.Double => read_f64_be_at(buf, off)?,
+            DataType.Char => return Result.Err(NetCdfError.TypeMismatch),
+        }
+        out.push(sample)
+    }
+    Result.Ok(())
+}
+
+FileDataset {
+    /// The file's NetCDF-3 format version.
+    ///
+    /// ```
+    /// use netcdf
+    /// if let Result.Ok(ds) = netcdf.Dataset.open("grid.nc") {
+    ///     let format = ds.version()
+    /// }
+    /// ```
+    fn version(&self): FormatVersion {
+        self.header.version()
+    }
+
+    /// Dimensions in declared order, including the unlimited dimension.
+    ///
+    /// ```
+    /// use netcdf
+    /// if let Result.Ok(ds) = netcdf.Dataset.open("grid.nc") {
+    ///     for dim in ds.dimensions() { println("{}: {}", dim.name, dim.len) }
+    /// }
+    /// ```
+    fn dimensions(&self): [Dimension] {
+        self.header.dimensions()
+    }
+
+    /// All global attributes of the file.
+    ///
+    /// ```
+    /// use netcdf
+    /// if let Result.Ok(ds) = netcdf.Dataset.open("grid.nc") {
+    ///     for attr in ds.global_attributes() { println("{}", attr.name) }
+    /// }
+    /// ```
+    fn global_attributes(&self): [Attribute] {
+        self.header.global_attributes()
+    }
+
+    /// The file's variable declarations.
+    ///
+    /// ```
+    /// use netcdf
+    /// if let Result.Ok(ds) = netcdf.Dataset.open("grid.nc") {
+    ///     for var in ds.variables() { println("{}", var.name) }
+    /// }
+    /// ```
+    fn variables(&self): [VariableInfo] {
+        self.header.variables()
+    }
+
+    /// Looks up a variable by its declared name.
+    ///
+    /// ```
+    /// use netcdf
+    /// if let Result.Ok(ds) = netcdf.Dataset.open("grid.nc") {
+    ///     let sensor = ds.variable("sensor")
+    /// }
+    /// ```
+    fn variable(&self, name: str): Option<VariableInfo> {
+        self.header.variable(name)
+    }
+
+    /// Looks up a global attribute by name.
+    ///
+    /// ```
+    /// use netcdf
+    /// if let Result.Ok(ds) = netcdf.Dataset.open("grid.nc") {
+    ///     let title = ds.global_attribute("title")
+    /// }
+    /// ```
+    fn global_attribute(&self, name: str): Option<AttrValue> {
+        self.header.global_attribute(name)
+    }
+
+    /// Seeks to just the requested rows and widens their numeric elements to `f64`.
+    /// Even contiguous slabs use a bounded 64 KiB decoding buffer.
+    ///
+    /// ```
+    /// use netcdf
+    /// if let Result.Ok(mut ds) = netcdf.Dataset.open("grid.nc") {
+    ///     let first = ds.read_f64_hyperslab("sensor", [0 as usize][0..1], [1 as usize][0..1])
+    /// }
+    /// ```
+    fn read_f64_hyperslab(
+        &mut self,
+        var_name: str,
+        start: [usize],
+        count: [usize],
+        max_elements: usize = 16777216,
+    ): Result<List<f64>, NetCdfError> {
+        if std.target.os == std.target.Os.Browser {
+            Result.Err(NetCdfError.NoFilesystem)
+        } else {
+            let var = self.header.variable(var_name).ok_or(NetCdfError.UnknownVariable)?
+            let limit = if self.header.max_elements < max_elements { self.header.max_elements } else { max_elements }
+            let mut cursor = SlabCursor.new(&var, start, count, limit)?
+            let mut out = List<f64>.with_capacity(cursor.remaining)
+            let mut buffer = List<u8>.new()
+            let width = var.data_type.byte_size()
+            let mut position: Option<u64> = Option.None
+            while cursor.remaining > 0 {
+                let off = self.header.element_offset(&var, cursor.cur.as_slice())?
+                if off > self.length || (cursor.run as u64) > (self.length - off) / (width as u64) {
+                    return Result.Err(NetCdfError.Truncated)
+                }
+                if position != Option.Some(off) {
+                    self.file.seek(SeekFrom.Start(off)).map_err(map_io)?
+                }
+                let mut left = cursor.run
+                while left > 0 {
+                    let n = if left > 65536 / width { 65536 / width } else { left }
+                    buffer.clear()
+                    self.file.read_exact(&mut buffer, n * width).map_err(map_io)?
+                    decode_run(&mut out, var.data_type, buffer.as_slice(), 0, n)?
+                    left -= n
+                }
+                position = Option.Some(off + (cursor.run as u64) * (width as u64))
+                cursor.advance(start, count)
+            }
+            Result.Ok(out)
+        }
+    }
+
+    /// Reads the requested samples only, applying fill masking and scale/offset metadata.
+    ///
+    /// ```
+    /// use netcdf
+    /// if let Result.Ok(mut ds) = netcdf.Dataset.open("grid.nc") {
+    ///     let masked = ds.read_unpacked_hyperslab("sensor", [0 as usize][0..1], [1 as usize][0..1])
+    /// }
+    /// ```
+    fn read_unpacked_hyperslab(
+        &mut self,
+        var_name: str,
+        start: [usize],
+        count: [usize],
+        max_elements: usize = 16777216,
+    ): Result<List<Option<f64>>, NetCdfError> {
+        let var = self.header.variable(var_name).ok_or(NetCdfError.UnknownVariable)?
+        let scale = var.scale_info()
+        let raw = self.read_f64_hyperslab(var_name, start, count, max_elements)?
+        let mut out = List<Option<f64>>.with_capacity(raw.len())
+        for sample in raw.iter() {
+            out.push(scale.unpack(sample))
         }
         Result.Ok(out)
     }
@@ -1022,4 +1289,157 @@ test "netcdf reports explicit capability error for hdf5 and rejects invalid hype
         ds.read_f64_hyperslab("temp", bad_start[0..2], bad_count[0..2]).unwrap_err(),
         NetCdfError.InvalidHyperslab,
     )?
+}
+
+test "Unidata CDF-1 and CDF-2 lone record byte stride is not padded" {
+    let v1: [u8] = embed("fixtures/record-byte-cdf1.nc")
+    let v2: [u8] = embed("fixtures/record-byte-cdf2.nc")
+    for bytes in [v1, v2] {
+        let dataset = Dataset.from_bytes(bytes)?
+        let values = dataset.read_f64_hyperslab("sensor", [0 as usize][0..1], [4 as usize][0..1])?
+        assert_eq(values, List.from([11.0, 22.0, 33.0, 44.0]))?
+    }
+}
+
+test "declared float and double NaN fill values mask only matching raw NaNs" {
+    let bytes: [u8] = embed("fixtures/nan-float.nc")
+    let ds = Dataset.from_bytes(bytes)?
+    let start = [0 as usize]
+    let count = [3 as usize]
+    let raw = ds.read_f64_hyperslab("sensor", start[0..1], count[0..1])?
+    assert(raw[1].is_nan())?
+    let masked = ds.read_unpacked_hyperslab("sensor", start[0..1], count[0..1])?
+    assert_eq(masked, List.from([Option.Some(3.0), Option.None, Option.Some(-1.0)]))?
+    let nan = f64.from_bits(0x7ff8000000000035)
+    let mut scale = ScaleInfo { fill_value: Option.Some(nan), scale_factor: Option.None, add_offset: Option.None }
+    assert(scale.unpack(f64.from_bits(0xfff8000000000001)).is_none())?
+    scale.fill_value = Option.None
+    assert(scale.unpack(nan).unwrap().is_nan())?
+}
+
+test "seekable and memory readers agree for every rectangular subsection of a packed grid" {
+    if std.target.os != std.target.Os.Browser {
+        let path = "netcdf-test-seek-grid.nc"
+        let bytes = make_sample_grid_nc()
+        fs.write(path, bytes.as_slice())?
+        {
+            let memory = Dataset.from_bytes(bytes.as_slice())?
+            let mut disk = Dataset.open(path)?
+            assert_eq(disk.version(), memory.version())?
+            assert_eq(disk.dimensions()[1], memory.dimensions()[1])?
+            assert_eq(disk.variables()[0].name, memory.variables()[0].name)?
+            assert_eq(disk.global_attribute("title").unwrap().as_text(), Option.Some("grid-demo"))?
+            for y in 0..3 {
+                for x in 0..4 {
+                    for h in 0..3 - y {
+                        for w in 0..4 - x {
+                            let start = [y as usize, x as usize]
+                            let count = [h as usize, w as usize]
+                            assert_eq(
+                                disk.read_f64_hyperslab("temp", start[0..2], count[0..2])?,
+                                memory.read_f64_hyperslab("temp", start[0..2], count[0..2])?,
+                            )?
+                            assert_eq(
+                                disk.read_unpacked_hyperslab("temp", start[0..2], count[0..2])?,
+                                memory.read_unpacked_hyperslab("temp", start[0..2], count[0..2])?,
+                            )?
+                        }
+                    }
+                }
+            }
+            let start = [usize.MAX, 0 as usize]
+            let count = [1 as usize, 1]
+            assert_eq(
+                disk.read_f64_hyperslab("temp", start[0..2], count[0..2]).unwrap_err(),
+                NetCdfError.InvalidHyperslab,
+            )?
+        }
+        fs.remove_file(path)?
+    }
+}
+
+test "seekable NetCDF bounds header, respects sample limits, and rejects truncated payload" {
+    if std.target.os != std.target.Os.Browser {
+        let path = "netcdf-test-seek-bounds.nc"
+        let bytes: [u8] = embed("fixtures/record-byte-cdf2.nc")
+        fs.write(path, bytes[0..bytes.len() - 1])?
+        let mut limits = NetCdfLimits.default()
+        limits.max_elements = 2
+        {
+            let capped = Dataset.open(path, limits, 64)
+            match capped {
+                Result.Err(why) => assert_eq(why, NetCdfError.LimitExceeded)?,
+                Result.Ok(_) => assert(false)?,
+            }
+            let mut disk = Dataset.open(path, limits)?
+            assert_eq(
+                disk.read_f64_hyperslab("sensor", [1 as usize][0..1], [2 as usize][0..1])?,
+                List.from([22.0, 33.0]),
+            )?
+            assert_eq(
+                disk.read_f64_hyperslab("sensor", [0 as usize][0..1], [3 as usize][0..1]).unwrap_err(),
+                NetCdfError.LimitExceeded,
+            )?
+            assert_eq(
+                disk.read_f64_hyperslab("sensor", [3 as usize][0..1], [1 as usize][0..1]).unwrap_err(),
+                NetCdfError.Truncated,
+            )?
+        }
+        fs.remove_file(path)?
+    }
+}
+
+test "seekable interleaved record strides from an independent NetCDF C writer" {
+    if std.target.os != std.target.Os.Browser {
+        let path = "netcdf-test-seek-records.nc"
+        let bytes: [u8] = embed("fixtures/mixed-records.nc")
+        fs.write(path, bytes)?
+        {
+            let mut disk = Dataset.open(path)?
+            let memory = Dataset.from_bytes(bytes)?
+            let start = [1 as usize, 1]
+            let count = [3 as usize, 2]
+            let vals = disk.read_f64_hyperslab("sensor", start[0..2], count[0..2])?
+            assert_eq(vals, List.from([4.0, 5.0, 7.0, 8.0, 10.0, 11.0]))?
+            assert_eq(vals, memory.read_f64_hyperslab("sensor", start[0..2], count[0..2])?)?
+            assert_eq(
+                disk.read_f64_hyperslab("flags", [0 as usize][0..1], [4 as usize][0..1])?,
+                List.from([9.0, 8.0, 7.0, 6.0]),
+            )?
+        }
+        fs.remove_file(path)?
+    }
+}
+
+test "seekable progressive header growth obeys explicit byte cap" {
+    if std.target.os != std.target.Os.Browser {
+        let path = "netcdf-test-seek-long-header.nc"
+        let original: [u8] = embed("fixtures/record-byte-cdf2.nc")
+        let mut bytes = List<u8>.new()
+        bytes.extend_from_slice(original[0..28])
+        push_u32_be(&mut bytes, 12)
+        push_u32_be(&mut bytes, 1)
+        push_nc_str(&mut bytes, "history")
+        push_u32_be(&mut bytes, 2)
+        push_u32_be(&mut bytes, 9000)
+        for _ in 0..9000 {
+            bytes.push(120)
+        }
+        bytes.extend_from_slice(original[36..80])
+        let data_offset = (bytes.len() + 8) as u32
+        push_u32_be(&mut bytes, 0)
+        push_u32_be(&mut bytes, data_offset)
+        bytes.extend_from_slice(original[88..92])
+        fs.write(path, bytes.as_slice())?
+        {
+            match Dataset.open(path, max_header_bytes: 8192) {
+                Result.Err(why) => assert_eq(why, NetCdfError.LimitExceeded)?,
+                Result.Ok(_) => assert(false)?,
+            }
+            let mut disk = Dataset.open(path, max_header_bytes: data_offset as usize)?
+            assert_eq(disk.global_attribute("history").unwrap().as_text().unwrap().len(), 9000 as usize)?
+            assert_eq(disk.read_f64_hyperslab("sensor", [2 as usize][0..1], [1 as usize][0..1])?[0], 33.0)?
+        }
+        fs.remove_file(path)?
+    }
 }

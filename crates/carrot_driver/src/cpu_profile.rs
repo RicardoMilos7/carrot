@@ -1107,6 +1107,7 @@ pub(crate) fn run(rest: &[String]) -> ExitCode {
         emit_ir: None,
         emit: static_mode.then_some(&emit),
         check_only: false,
+        entry_append: None,
         incremental: !static_mode,
         link_libs: &[],
         mode,

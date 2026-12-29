@@ -1,0 +1,1 @@
+<< /Type /FontDescriptor /FontName /CarrotPDFSans-Regular /Flags 32 /FontBBox [-1021 -300 1681 1070] /ItalicAngle 0 /Ascent 928 /Descent -236 /CapHeight 729 /StemV 80 /FontFile2 12 0 R >>

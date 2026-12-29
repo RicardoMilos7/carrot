@@ -15,7 +15,7 @@
 - **Positioned selectable UTF-8 text**:
   - Built-in PDF standard font families (`PdfFont.Helvetica`, `HelveticaBold`, `Courier`, `TimesRoman`).
   - Printable ASCII, Latin-1, and WinAnsi punctuation (`€`, `–`, `—`, smart quotes, `•`, `…`, `™`) encoded with `/WinAnsiEncoding` and an explicit `/ToUnicode` CMap.
-  - Non-WinAnsi BMP Unicode characters (Greek, Cyrillic, symbols, CJK, etc.) encoded with deterministic Type0 `/Identity-H` font mappings and a sorted `/ToUnicode` CMap so text extractors recover the exact UTF-8 string.
+  - Runs containing non-WinAnsi characters use one embedded Carrot PDF Sans (DejaVu Sans 2.37 subset) fallback regardless of the requested Base-14 family. Latin, Greek, Cyrillic and selected math and symbol glyphs have actual outlines, advances, CID-to-glyph and ToUnicode maps. Uncovered glyphs (including CJK), controls and non-BMP text return `PdfError.UnsupportedGlyph` before the page changes; this is not a complex-script shaping engine. See `LICENSE-DEJAVU.txt` and `generate_font.py` for licensing and regeneration.
   - Control characters and unsupported non-BMP codepoints are rejected before mutating the page.
 
 ## Example
@@ -44,3 +44,7 @@ doc.add_page(page).unwrap()
 let pdf = doc.render().unwrap()
 assert(pdf.as_str().starts_with("%PDF-1.4\n"))
 ```
+
+## Typed errors
+
+Public operations return `PdfError`, which implements `Error`. In a `fn main(): Result<()>`, propagate a failure directly with `?`. Code that previously returned `Result<T, String>` can migrate its error type or explicitly use `.map_err(|e| e.to_string())` at that boundary.

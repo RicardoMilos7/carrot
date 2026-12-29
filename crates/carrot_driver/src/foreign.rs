@@ -13,6 +13,7 @@ use carrot_lsp::json::Json;
 use carrot_query::package::foreign::{Dependency, Kind, OptionValue};
 
 // Each provider owns just its resolver and generator, while the driver owns the durable lock and index.
+pub(crate) mod bundle;
 mod crates;
 pub(crate) mod edit;
 mod file_uri;

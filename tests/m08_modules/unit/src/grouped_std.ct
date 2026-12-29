@@ -1,0 +1,8 @@
+use std.{encoding, env, fs}
+
+test "grouped std imports resolve modules in expressions" {
+    assert_eq(encoding.hex_encode("abc".as_bytes()).as_str(), "616263")?
+    assert(env.args().len() >= 1)?
+    let cwd = env.current_dir().unwrap()
+    assert(fs.exists(cwd.as_str()))?
+}

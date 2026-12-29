@@ -1,4 +1,5 @@
 priv use datetime.Time
+priv use i18n.NumberingSystem
 
 priv use app.App
 priv use driver.Driver
@@ -6,6 +7,7 @@ priv use events.{Input, Key, Modifiers}
 priv use platform_access.{AccessAction, Role, access_action, check_accessibility}
 priv use time_picker.{TimeEvent, TimePicker, TimePickerError}
 priv use tree.Element
+priv use ui_locale.{UiLocale, UiText}
 
 priv struct Schedule {
     reminder: TimePicker,
@@ -214,4 +216,42 @@ test "time picker accessibility supports editing, staging a named adjustment and
     assert(d.program.frame())?
     assert(access_action(&mut d.program.tree, apply, AccessAction.Activate).is_none())?
     assert(!d.semantics().get(value).unwrap().can_edit)?
+}
+
+test "Spanish time picker exposes translated actions, validation and bound-aware numeric text" {
+    let mut locale = UiLocale.english()
+    assert(locale.set(UiText.TimeRangeHint, r"Desde {min} hasta {max}."))?
+    assert(!locale.set(UiText.TimeRangeHint, r"Desde {min}."))?
+    assert(locale.set(UiText.TimeInvalid, "Escribe la hora como HH:MM."))?
+    assert(locale.set(UiText.TimeOutside, "Hora fuera del intervalo."))?
+    assert(locale.set(UiText.TimeApply, "Aplicar"))?
+    assert(locale.set(UiText.TimeApplyName, r"Aplicar {title}"))?
+    assert(locale.set(UiText.TimePlusMinuteName, r"Sumar un minuto a {title}"))?
+    let picker = TimePicker
+        .new_localized("Inicio", clock(8, 59), locale, NumberingSystem.Arab, clock(8, 0), clock(17, 0))
+        .unwrap()
+    let mut d = Driver<Schedule, TimeEvent>.new(Schedule { reminder: picker, changes: List<Time>.new() }, 320.0, 144.0)
+    assert(check_accessibility(&d.program.tree).is_ok())?
+    let field = d.find_role(Role.TextInput, "Inicio").unwrap()
+    let step = d.find_role(Role.Button, "Sumar un minuto a Inicio").unwrap()
+    let apply = d.find_role(Role.Button, "Aplicar Inicio").unwrap()
+    assert(d.find_role(Role.Button, "Apply Inicio").is_none())?
+    assert_eq(d.semantics().get(field).unwrap().value.as_str(), "٠٨:٥٩")?
+    assert(d.semantics().get(field).unwrap().description.as_str().contains("Desde ٠٨:٠٠ hasta ١٧:٠٠."))?
+    for (input, message) in [("٢٢:٠٠", "Hora fuera del intervalo."), ("١٤:", "Escribe la hora como HH:MM.")] {
+        let edit = access_action(&mut d.program.tree, field, AccessAction.SetText(input.to_string())).unwrap()
+        d.program.send(edit)
+        assert(d.program.frame())?
+        assert(d.semantics().get(field).unwrap().description.as_str().contains(message))?
+        assert(access_action(&mut d.program.tree, step, AccessAction.Activate).is_none())?
+    }
+    let edit = access_action(&mut d.program.tree, field, AccessAction.SetText("١٤:٢٠".to_string())).unwrap()
+    d.program.send(edit)
+    assert(d.program.frame())?
+    let adjust = access_action(&mut d.program.tree, step, AccessAction.Activate).unwrap()
+    d.program.send(adjust)
+    let accept = access_action(&mut d.program.tree, apply, AccessAction.Activate).unwrap()
+    d.program.send(accept)
+    assert_eq(d.program.model.reminder.value(), clock(14, 21))?
+    assert_eq(d.program.model.reminder.draft(), "١٤:٢١")?
 }

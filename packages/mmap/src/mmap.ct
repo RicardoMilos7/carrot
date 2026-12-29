@@ -6,7 +6,7 @@ use std.marker.{Send, Sync}
 use std.ops.{Index, IndexMut}
 use std.target.{Os, os}
 
-use sys.{file_error, last_os_error, os_error, os_handle}
+use sys.{file_error, last_os_error, mapping_granularity, os_error, os_handle}
 
 c {
     // POSIX.
@@ -44,6 +44,19 @@ priv const PAGE_READWRITE: u32 = 4
 priv const FILE_MAP_WRITE: u32 = 2
 priv const FILE_MAP_READ: u32 = 4
 
+// Keep the OS-aligned mapping separate from the logical slice. Only base/span
+// are valid for flush and unmap; the caller must never see the alignment prefix.
+priv struct Region {
+    base: CPtr<u8>,
+    ptr: CPtr<u8>,
+    span: usize,
+    len: usize,
+}
+
+priv fn whole_region(ptr: CPtr<u8>, len: usize): Region {
+    unsafe { Region { base: ptr, ptr, span: len, len } }
+}
+
 /// A read-only memory map of a whole file (MM1). `as_slice` gives the bytes as a `[u8]` view that borrows the map,
 /// so no view outlives it (MM3); dropping the map unmaps it. The map's length is the file's length when it was
 /// mapped. An empty file gives an empty map, which maps nothing.
@@ -78,8 +91,7 @@ priv const FILE_MAP_READ: u32 = 4
 /// println("{}", view.len())
 /// ```
 struct Mmap {
-    priv ptr: CPtr<u8>,
-    priv len: usize,
+    priv region: Region,
 }
 
 unsafe Mmap : Send {}
@@ -90,28 +102,41 @@ Mmap {
     /// Maps the file at `path` for reading. The file is opened, mapped, and closed again: the map keeps the bytes
     /// reachable without a descriptor.
     fn open(path: str): Result<Mmap, IoError> {
-        let (ptr, len) = map_path(path, false)?
-        Result.Ok(unsafe { Mmap { ptr: ptr, len: len } })
+        Result.Ok(Mmap { region: map_path(path, false, 0, Option.None)? })
+    }
+
+    /// Map only `len` bytes starting at a byte `offset`, without exposing alignment padding.
+    /// Empty ranges at or before EOF are valid. A range past EOF returns InvalidInput.
+    ///
+    /// ```carrot
+    /// use mmap.Mmap
+    /// fs.write("bank.bin", "aBCd".as_bytes()).unwrap()
+    /// let bank = Mmap.open_range("bank.bin", 1, 2).unwrap()
+    /// assert_eq(bank[0], 66)
+    /// assert_eq(bank.len(), 2)
+    /// ```
+    fn open_range(path: str, offset: u64, len: usize): Result<Mmap, IoError> {
+        Result.Ok(Mmap { region: map_path(path, false, offset, Option.Some(len))? })
     }
 
     /// The number of bytes mapped.
     fn len(&self): usize {
-        self.len
+        self.region.len
     }
 
     /// Whether the map holds no bytes.
     fn is_empty(&self): bool {
-        self.len == 0
+        self.region.len == 0
     }
 
     /// The mapped bytes. The view borrows the map.
     fn as_slice(&self): [u8] {
-        unsafe { __slice_raw(self.ptr, self.len) }
+        unsafe { __slice_raw(self.region.ptr, self.region.len) }
     }
 
     /// A copy of the mapped bytes.
     fn to_list(&self): List<u8> {
-        let mut out = List<u8>.with_capacity(self.len)
+        let mut out = List<u8>.with_capacity(self.region.len)
         for b in self.as_slice() {
             out.push(b)
         }
@@ -121,16 +146,16 @@ Mmap {
 
 Mmap : Index<u8> {
     fn index(&self, i: usize): &u8 {
-        if i >= self.len {
+        if i >= self.region.len {
             panic("Mmap index out of bounds")
         }
-        unsafe { &*(self.ptr + i) }
+        unsafe { &*(self.region.ptr + i) }
     }
 }
 
 Mmap : Drop {
     fn drop(&mut self) {
-        unsafe { unmap(self.ptr, self.len) }
+        unsafe { unmap(self.region.base, self.region.span) }
     }
 }
 
@@ -160,8 +185,7 @@ Mmap : Drop {
 /// println("{}", view[0])
 /// ```
 struct MmapMut {
-    priv ptr: CPtr<u8>,
-    priv len: usize,
+    priv region: Region,
 }
 
 unsafe MmapMut : Send {}
@@ -171,8 +195,23 @@ unsafe MmapMut : Sync {}
 MmapMut {
     /// Maps the existing file at `path` for reading and writing. Writes to the map change the file.
     fn open(path: str): Result<MmapMut, IoError> {
-        let (ptr, len) = map_path(path, true)?
-        Result.Ok(unsafe { MmapMut { ptr: ptr, len: len } })
+        Result.Ok(MmapMut { region: map_path(path, true, 0, Option.None)? })
+    }
+
+    /// A shared, writable mapping of a byte range of an existing file. Never extends the file.
+    /// Indexing, filling and flushing have the same semantics as on a whole-file map.
+    ///
+    /// ```carrot
+    /// use mmap.MmapMut
+    /// fs.write("bank.bin", "aBCd".as_bytes()).unwrap()
+    /// let mut bank = MmapMut.open_range("bank.bin", 1, 2).unwrap()
+    /// bank.fill(90)
+    /// bank.flush().unwrap()
+    /// drop(bank)
+    /// assert_eq(io.read_to_string("bank.bin").unwrap().as_str(), "aZZd")
+    /// ```
+    fn open_range(path: str, offset: u64, len: usize): Result<MmapMut, IoError> {
+        Result.Ok(MmapMut { region: map_path(path, true, offset, Option.Some(len))? })
     }
 
     /// `len` bytes of zeroed memory that no file backs.
@@ -187,32 +226,32 @@ MmapMut {
     /// ```
     fn anonymous(len: usize): Result<MmapMut, IoError> {
         if len == 0 {
-            return Result.Ok(unsafe { MmapMut { ptr: CPtr.null(), len: 0 } })
+            return Result.Ok(unsafe { MmapMut { region: whole_region(CPtr.null(), 0) } })
         }
         match map_anonymous(len) {
-            Result.Ok(ptr) => Result.Ok(unsafe { MmapMut { ptr: ptr, len: len } }),
+            Result.Ok(ptr) => unsafe { Result.Ok(MmapMut { region: whole_region(ptr, len) }) }
             Result.Err(e) => Result.Err(e),
         }
     }
 
     /// The number of bytes mapped.
     fn len(&self): usize {
-        self.len
+        self.region.len
     }
 
     /// Whether the map holds no bytes.
     fn is_empty(&self): bool {
-        self.len == 0
+        self.region.len == 0
     }
 
     /// The mapped bytes. The view borrows the map.
     fn as_slice(&self): [u8] {
-        unsafe { __slice_raw(self.ptr, self.len) }
+        unsafe { __slice_raw(self.region.ptr, self.region.len) }
     }
 
     /// A copy of the mapped bytes.
     fn to_list(&self): List<u8> {
-        let mut out = List<u8>.with_capacity(self.len)
+        let mut out = List<u8>.with_capacity(self.region.len)
         for b in self.as_slice() {
             out.push(b)
         }
@@ -221,12 +260,12 @@ MmapMut {
 
     /// Copies `data` into the map at `offset`. A range past the end panics.
     fn write_at(&mut self, offset: usize, data: [u8]) {
-        if offset > self.len || data.len() > self.len - offset {
+        if offset > self.region.len || data.len() > self.region.len - offset {
             panic("MmapMut.write_at out of bounds")
         }
         let mut i: usize = 0
         for b in data {
-            unsafe { *(self.ptr + offset + i) = b }
+            unsafe { *(self.region.ptr + offset + i) = b }
             i = i + 1
         }
     }
@@ -234,8 +273,8 @@ MmapMut {
     /// Sets every byte to `value`.
     fn fill(&mut self, value: u8) {
         let mut i: usize = 0
-        while i < self.len {
-            unsafe { *(self.ptr + i) = value }
+        while i < self.region.len {
+            unsafe { *(self.region.ptr + i) = value }
             i = i + 1
         }
     }
@@ -243,17 +282,17 @@ MmapMut {
     /// Writes the changed pages back to the file and waits for it (`msync(MS_SYNC)`, `FlushViewOfFile`). An
     /// anonymous map has nothing to write and succeeds.
     fn flush(&self): Result<(), IoError> {
-        if self.len == 0 {
+        if self.region.len == 0 {
             return Result.Ok(())
         }
         if os == Os.Windows {
-            if unsafe { FlushViewOfFile(self.ptr, self.len) } == 0 {
+            if unsafe { FlushViewOfFile(self.region.base, self.region.span) } == 0 {
                 return Result.Err(os_error("memory map", last_os_error(), true))
             }
             return Result.Ok(())
         }
         let flag = if os == Os.MacOs { MACOS_MS_SYNC } else { LINUX_MS_SYNC }
-        if unsafe { msync(self.ptr, self.len, flag) } != 0 {
+        if unsafe { msync(self.region.base, self.region.span, flag) } != 0 {
             return Result.Err(os_error("memory map", last_os_error(), true))
         }
         Result.Ok(())
@@ -262,52 +301,74 @@ MmapMut {
 
 MmapMut : Index<u8> {
     fn index(&self, i: usize): &u8 {
-        if i >= self.len {
+        if i >= self.region.len {
             panic("MmapMut index out of bounds")
         }
-        unsafe { &*(self.ptr + i) }
+        unsafe { &*(self.region.ptr + i) }
     }
 }
 
 MmapMut : IndexMut<u8> {
     fn index_mut(&mut self, i: usize): &mut u8 {
-        if i >= self.len {
+        if i >= self.region.len {
             panic("MmapMut index out of bounds")
         }
-        unsafe { &mut *(self.ptr + i) }
+        unsafe { &mut *(self.region.ptr + i) }
     }
 }
 
 MmapMut : Drop {
     fn drop(&mut self) {
-        unsafe { unmap(self.ptr, self.len) }
+        unsafe { unmap(self.region.base, self.region.span) }
     }
 }
 
-/// Opens `path`, maps all of it, and closes it again. Returns the address and the length; an empty file is a null
-/// address and a length of 0.
-priv fn map_path(path: str, writable: bool): Result<(CPtr<u8>, usize), IoError> {
+/// Opens `path` and closes it after mapping. The region owns the aligned OS span and a checked logical window.
+priv fn map_path(path: str, writable: bool, offset: u64, requested: Option<usize>): Result<Region, IoError> {
     let fd = match __file_open(path, true, writable, false, false, false, false) {
         Result.Ok(fd) => fd,
         Result.Err(_) => return Result.Err(file_error(path, writable)),
     }
-    let mapped = map_fd(fd, path, writable)
+    let mapped = map_fd(fd, path, writable, offset, requested)
     let _ = __file_close(fd)
     mapped
 }
 
-priv fn map_fd(fd: i32, path: str, writable: bool): Result<(CPtr<u8>, usize), IoError> {
+priv fn map_fd(fd: i32, path: str, writable: bool, offset: u64, requested: Option<usize>): Result<Region, IoError> {
     let size = match __file_seek(fd, 0, 2) {
         Result.Ok(end) => end,
         Result.Err(_) => return Result.Err(file_error(path, false)),
     }
-    if size == 0 {
-        return Result.Ok((unsafe { CPtr<u8>.null() }, 0))
+    let end = size as u64
+    let invalid = ||: IoError {
+        if writable {
+            IoError.Write { path: path.to_string(), kind: IoErrorKind.InvalidInput, os_code: Option.None }
+        } else {
+            IoError.Read { path: path.to_string(), kind: IoErrorKind.InvalidInput, os_code: Option.None }
+        }
     }
-    if size as u64 > (usize.MAX as u64) {
-        return Result.Err(IoError.Read { path: path.to_string(), kind: IoErrorKind.InvalidInput, os_code: Option.None })
+    if offset > end {
+        return Result.Err(invalid())
     }
-    let len = size as usize
+    let remaining = end - offset
+    let len = match requested {
+        Option.Some(n) if (n as u64) <= remaining => n,
+        Option.None if remaining <= (usize.MAX as u64) => remaining as usize,
+        _ => return Result.Err(invalid()),
+    }
+    if len == 0 {
+        return Result.Ok(unsafe { whole_region(CPtr.null(), 0) })
+    }
+    let granularity = if offset == 0 { 1 as usize } else { mapping_granularity() }
+    if granularity == 0 {
+        return Result.Err(os_error(path, last_os_error(), writable))
+    }
+    let delta = (offset % (granularity as u64)) as usize
+    let aligned = offset - (delta as u64)
+    if len > usize.MAX - delta || aligned > (i64.MAX as u64) {
+        return Result.Err(invalid())
+    }
+    let span = len + delta
     if os == Os.Windows {
         let handle = os_handle(fd)
         let protect = if writable { PAGE_READWRITE } else { PAGE_READONLY }
@@ -316,20 +377,20 @@ priv fn map_fd(fd: i32, path: str, writable: bool): Result<(CPtr<u8>, usize), Io
         if unsafe { mapping.is_null() } {
             return Result.Err(os_error(path, last_os_error(), writable))
         }
-        let view = unsafe { MapViewOfFile(mapping, access, 0, 0, len) }
+        let view = unsafe { MapViewOfFile(mapping, access, (aligned >> 32) as u32, aligned as u32, span) }
         let code = last_os_error()
         let _ = unsafe { CloseHandle(mapping as isize) }
         if unsafe { view.is_null() } {
             return Result.Err(os_error(path, code, writable))
         }
-        return unsafe { Result.Ok((view, len)) }
+        return unsafe { Result.Ok(Region { base: view, ptr: view + delta, span, len }) }
     }
     let prot = if writable { PROT_READ | PROT_WRITE } else { PROT_READ }
-    let ptr = unsafe { mmap(CPtr.null(), len, prot, MAP_SHARED, fd, 0) }
+    let ptr = unsafe { mmap(CPtr.null(), span, prot, MAP_SHARED, fd, aligned as i64) }
     if unsafe { ptr as isize } == -1 {
         return Result.Err(os_error(path, last_os_error(), writable))
     }
-    unsafe { Result.Ok((ptr, len)) }
+    unsafe { Result.Ok(Region { base: ptr, ptr: ptr + delta, span, len }) }
 }
 
 priv fn map_anonymous(len: usize): Result<CPtr<u8>, IoError> {

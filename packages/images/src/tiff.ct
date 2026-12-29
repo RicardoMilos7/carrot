@@ -1,3 +1,4 @@
+priv use ops.{flip_horizontal, flip_vertical, rotate180, rotate270, rotate90}
 use color.ColorType
 use errors.ImageError
 use image.{Image, Limits}
@@ -53,9 +54,12 @@ priv fn read_ifd_values(
     } else {
         return Result.Ok(List<u32>.new())
     }
+    if count > data.len() / elem_size {
+        return Result.Err(ImageError.UnexpectedEof("truncated TIFF tag array".to_string()))
+    }
     let total_bytes = count * elem_size
     let start: usize = if total_bytes <= 4 { val_off_pos } else { read_u32(data, val_off_pos, le) as usize }
-    if start + total_bytes > data.len() {
+    if start > data.len() || total_bytes > data.len() - start {
         return Result.Err(ImageError.UnexpectedEof(String.from("truncated TIFF tag values")))
     }
     let mut out = List<u32>.with_capacity(count)
@@ -113,8 +117,73 @@ priv fn decode_packbits(src: [u8], max_out: usize): Result<List<u8>, ImageError>
     Result.Ok(out)
 }
 
-/// Decode a baseline TIFF image (little-endian `II` or big-endian `MM`; uncompressed, PackBits, or Deflate) with `limits`.
+// TIFF stores all strips of one plane before the next, even when the last
+// strip of each plane has fewer rows. Rebuild interleaved pixels before the
+// horizontal predictor so its stride always means one display pixel.
+priv fn store_strip(
+    raw: &mut List<u8>,
+    bytes: [u8],
+    needed: usize,
+    separate: bool,
+    plane: usize,
+    spp: usize,
+    first_pixel: usize,
+): Result<(), ImageError> {
+    if bytes.len() != needed {
+        return Result.Err(ImageError.InvalidData("TIFF strip length disagrees with row bounds".to_string()))
+    }
+    if separate {
+        for k in 0..needed {
+            raw[(first_pixel + k) * spp + plane] = bytes[k]
+        }
+    } else {
+        for value in bytes {
+            raw.push(value)
+        }
+    }
+    Result.Ok(())
+}
+
+/// Decode a TIFF into display orientation (tag 274), swapping dimensions for
+/// quarter turns. To retain stored row order and read the tag, use `decode_tiff_raw`.
+///
+/// ```carrot
+/// use images.{Image, Limits, Rgba, decode_tiff, encode_tiff}
+/// let image = Image.filled(3, 2, Rgba.white()).unwrap()
+/// let file = encode_tiff(&image).unwrap()
+/// assert_eq(decode_tiff(file.as_slice(), Limits.default()).unwrap(), image)
+/// ```
 fn decode_tiff(data: [u8], limits: Limits): Result<Image, ImageError> {
+    let (img, orientation) = decode_tiff_raw(data, limits)?
+    let w = img.width as usize
+    let h = img.height as usize
+    if orientation >= 5 {
+        limits.check(img.height, img.width, img.color_type.bytes_per_pixel())?
+    }
+    let display = match orientation {
+        1 => img,
+        2 => flip_horizontal(&img),
+        3 => rotate180(&img),
+        4 => flip_vertical(&img),
+        5 => convert.moved(&img, h, w, 0, w as isize, 1),
+        6 => rotate90(&img),
+        7 => convert.moved(&img, h, w, w * h - 1, -(w as isize), -1),
+        _ => rotate270(&img),
+    }
+    Result.Ok(display)
+}
+
+/// Decode baseline TIFF to storage-order pixels plus the orientation tag
+/// (1–8, default 1). Samples are still normalized to the ordinary Image model.
+///
+/// ```carrot
+/// use images.{Image, Limits, Rgba, decode_tiff_raw, encode_tiff}
+/// let file = encode_tiff(&Image.filled(3, 2, Rgba.white()).unwrap()).unwrap()
+/// let (stored, orientation) = decode_tiff_raw(file.as_slice(), Limits.default()).unwrap()
+/// assert_eq(stored.width, 3)
+/// assert_eq(orientation, 1)
+/// ```
+fn decode_tiff_raw(data: [u8], limits: Limits): Result<(Image, u16), ImageError> {
     if data.len() < 8 {
         return Result.Err(ImageError.UnexpectedEof(String.from("TIFF too short")))
     }
@@ -130,11 +199,11 @@ fn decode_tiff(data: [u8], limits: Limits): Result<Image, ImageError> {
         return Result.Err(ImageError.InvalidData(String.from("invalid TIFF magic (expected 42)")))
     }
     let ifd_offset = read_u32(data, 4, le) as usize
-    if ifd_offset + 2 > data.len() {
+    if ifd_offset > data.len() - 2 {
         return Result.Err(ImageError.UnexpectedEof(String.from("truncated TIFF IFD")))
     }
     let num_entries = read_u16(data, ifd_offset, le) as usize
-    if ifd_offset + 2 + num_entries * 12 > data.len() {
+    if num_entries > (data.len() - ifd_offset - 2) / 12 {
         return Result.Err(ImageError.UnexpectedEof(String.from("truncated TIFF IFD entries")))
     }
 
@@ -148,6 +217,10 @@ fn decode_tiff(data: [u8], limits: Limits): Result<Image, ImageError> {
     let mut strip_byte_counts = List<u32>.new()
     let mut color_map = List<u32>.new()
     let mut predictor: u32 = 1
+    let mut orientation: u16 = 1
+    let mut extra: Option<u32> = Option.None
+    let mut planar: u32 = 1
+    let mut rows_per_strip: u32 = u32.MAX
 
     let mut i: usize = 0
     while i < num_entries {
@@ -161,19 +234,37 @@ fn decode_tiff(data: [u8], limits: Limits): Result<Image, ImageError> {
         } else if tag == 257 && vals.len() > 0 {
             height = vals[0]
         } else if tag == 258 && vals.len() > 0 {
-            bits_per_sample = vals[0]
+            for ix in 0..vals.len() {
+                if vals[ix] != 8 {
+                    bits_per_sample = vals[ix]
+                }
+            }
         } else if tag == 259 && vals.len() > 0 {
             compression = vals[0]
         } else if tag == 262 && vals.len() > 0 {
             photometric = vals[0]
         } else if tag == 273 {
             strip_offsets = vals
+        } else if tag == 274 {
+            if typ != 3 || vals.len() != 1 || vals[0] < 1 || vals[0] > 8 {
+                return Result.Err(ImageError.InvalidData("TIFF Orientation must be one SHORT in 1..=8".to_string()))
+            }
+            orientation = vals[0] as u16
         } else if tag == 277 && vals.len() > 0 {
             samples_per_pixel = vals[0]
+        } else if tag == 278 && vals.len() == 1 {
+            rows_per_strip = vals[0]
+        } else if tag == 284 && vals.len() == 1 {
+            planar = vals[0]
         } else if tag == 279 {
             strip_byte_counts = vals
         } else if tag == 317 && vals.len() > 0 {
             predictor = vals[0]
+        } else if tag == 338 {
+            if typ != 3 || vals.len() != 1 || extra.is_some() {
+                return Result.Err(ImageError.Unsupported("expected one TIFF ExtraSamples entry".to_string()))
+            }
+            extra = Option.Some(vals[0])
         } else if tag == 320 {
             color_map = vals
         }
@@ -203,45 +294,60 @@ fn decode_tiff(data: [u8], limits: Limits): Result<Image, ImageError> {
 
     limits.check(width, height, out_ct.bytes_per_pixel())?
 
-    let expected_raw = (width as usize) * (height as usize) * (samples_per_pixel as usize)
+    if planar != 1 && planar != 2 || predictor != 1 && predictor != 2 || rows_per_strip == 0 {
+        return Result.Err(ImageError.Unsupported("unsupported TIFF strip layout or predictor".to_string()))
+    }
+    let spp = samples_per_pixel as usize
+    if (photometric == 3 && spp != 1) || (photometric != 3 && spp != out_ct.channels()) {
+        return Result.Err(ImageError.Unsupported("unsupported TIFF photometric/sample count combination".to_string()))
+    }
+    if let Option.Some(mode) = extra {
+        if !out_ct.has_alpha() || (mode != 1 && mode != 2) {
+            return Result.Err(ImageError.Unsupported("unsupported TIFF extra channel interpretation".to_string()))
+        }
+    }
+    let w = width as usize
+    let h = height as usize
+    let rows = rows_per_strip as usize
+    let strips_per_plane = 1 + (h - 1) / rows
+    let planes: usize = if planar == 2 { spp } else { 1 }
+    let stride: usize = if planar == 2 { w } else { w * spp }
+    let expected_raw = w * h * spp
+    if strip_offsets.len() != strips_per_plane * planes
+        || (!strip_byte_counts.is_empty() && strip_byte_counts.len() != strip_offsets.len()) {
+        return Result.Err(ImageError.InvalidData("TIFF strip table length does not match image geometry".to_string()))
+    }
     let mut raw = List<u8>.with_capacity(expected_raw)
-
-    let mut si: usize = 0
-    while si < strip_offsets.len() {
+    if planar == 2 {
+        raw.resize(expected_raw, 0)
+    }
+    for si in 0..strip_offsets.len() {
+        let first = (si % strips_per_plane) * rows
+        let needed = rows.min(h - first) * stride
+        let plane = si / strips_per_plane
         let off = strip_offsets[si] as usize
-        let cnt = if si < strip_byte_counts.len() { strip_byte_counts[si] as usize } else { expected_raw - raw.len() }
-        if off + cnt > data.len() {
-            return Result.Err(ImageError.UnexpectedEof(String.from("truncated TIFF strip")))
+        let cnt = if !strip_byte_counts.is_empty() {
+            strip_byte_counts[si] as usize
+        } else if compression == 1 {
+            needed
+        } else {
+            return Result.Err(ImageError.InvalidData("compressed TIFF needs strip byte counts".to_string()))
+        }
+        if off > data.len() || cnt > data.len() - off {
+            return Result.Err(ImageError.UnexpectedEof("truncated TIFF strip".to_string()))
         }
         let strip = data[off..off + cnt]
         if compression == 1 {
-            let mut k: usize = 0
-            while k < strip.len() {
-                raw.push(strip[k])
-                k = k + 1
-            }
+            store_strip(&mut raw, strip, needed, planar == 2, plane, spp, first * w)?
         } else if compression == 32773 {
-            let dec = decode_packbits(strip, expected_raw - raw.len() + 1024)?
-            let mut k: usize = 0
-            while k < dec.len() {
-                raw.push(dec[k])
-                k = k + 1
-            }
+            let dec = decode_packbits(strip, needed)?
+            store_strip(&mut raw, dec.as_slice(), needed, planar == 2, plane, spp, first * w)?
         } else if compression == 8 || compression == 32946 {
-            let dec = zlib_decompress(strip, expected_raw - raw.len() + 1024)?
-            let mut k: usize = 0
-            while k < dec.len() {
-                raw.push(dec[k])
-                k = k + 1
-            }
+            let dec = zlib_decompress(strip, needed)?
+            store_strip(&mut raw, dec.as_slice(), needed, planar == 2, plane, spp, first * w)?
         } else {
             return Result.Err(ImageError.Unsupported(format("unsupported TIFF compression {}", compression)))
         }
-        si = si + 1
-    }
-
-    if raw.len() < expected_raw {
-        return Result.Err(ImageError.UnexpectedEof(String.from("TIFF strips shorter than image size")))
     }
 
     if predictor == 2 {
@@ -276,25 +382,28 @@ fn decode_tiff(data: [u8], limits: Limits): Result<Image, ImageError> {
             out.push((color_map[2 * n + idx] >> 8) as u8)
             p = p + 1
         }
-        return Result.Ok(Image { width: width, height: height, color_type: ColorType.Rgb8, data: out })
+        return Result.Ok((Image { width: width, height: height, color_type: ColorType.Rgb8, data: out }, orientation))
     }
 
-    if photometric == 0 {
-        // WhiteIsZero: invert grayscale sample
-        let mut p: usize = 0
-        while p < expected_raw {
-            raw[p] = 255 - raw[p]
-            p = p + (samples_per_pixel as usize)
+    let associated = extra == Option.Some(1 as u32)
+    if associated || photometric == 0 {
+        for pixel in 0..w * h {
+            let at = pixel * spp
+            let a = if associated { raw[at + spp - 1] as u32 } else { 255 }
+            if associated {
+                for c in 0..spp - 1 {
+                    // Division rounds down to match conventional 8-bit TIFF
+                    // readers. No straight foreground can be recovered at A=0.
+                    raw[at + c] = if a == 0 { 0 } else { ((raw[at + c] as u32 * 255 / a).min(255)) as u8 }
+                }
+            }
+            if photometric == 0 && a != 0 {
+                raw[at] = 255 - raw[at]
+            }
         }
     }
 
-    let mut trimmed = List<u8>.with_capacity(expected_raw)
-    let mut k: usize = 0
-    while k < expected_raw {
-        trimmed.push(raw[k])
-        k = k + 1
-    }
-    Result.Ok(Image { width: width, height: height, color_type: out_ct, data: trimmed })
+    Result.Ok((Image { width: width, height: height, color_type: out_ct, data: raw }, orientation))
 }
 
 priv fn write_ifd_entry(out: &mut List<u8>, tag: u16, typ: u16, count: u32, val_or_off: u32) {
@@ -390,11 +499,11 @@ fn extract_tiff_icc_bytes(data: [u8], max_bytes: usize): Result<Option<List<u8>>
         return Result.Err(ImageError.InvalidData(String.from("invalid TIFF magic (expected 42)")))
     }
     let ifd_offset = read_u32(data, 4, le) as usize
-    if ifd_offset + 2 > data.len() {
+    if ifd_offset > data.len() - 2 {
         return Result.Err(ImageError.UnexpectedEof(String.from("truncated TIFF IFD")))
     }
     let num_entries = read_u16(data, ifd_offset, le) as usize
-    if ifd_offset + 2 + num_entries * 12 > data.len() {
+    if num_entries > (data.len() - ifd_offset - 2) / 12 {
         return Result.Err(ImageError.UnexpectedEof(String.from("truncated TIFF IFD entries")))
     }
     let mut i: usize = 0
@@ -511,4 +620,140 @@ fn encode_tiff_with_icc(img: &Image, icc_bytes: [u8]): Result<List<u8>, ImageErr
         }
     }
     Result.Ok(out)
+}
+
+test "TIFF planar strips interleave exactly including partial final strips" {
+    // Independently constructed 2x3 RGB: big-endian Deflate with horizontal predictor
+    // and little-endian PackBits, 2 rows per strip in each of 3 planes. Pillow verified.
+    {
+        let file = base64_decode(
+            "TU0AKgAAAAgADAEAAAQAAAABAAAAAgEBAAQAAAABAAAAAwECAAMAAAADAAAAngEDAAMAAAABAAgAAAEGAAMAAAABAAIAAAERAAQAAAAGAAAApAESAAMAAAABAAEAAAEVAAMAAAABAAMAAAEWAAQAAAABAAAAAgEXAAQAAAAGAAAAvAEcAAMAAAABAAIAAAE9AAMAAAABAAIAAAAAAAAACAAIAAgAAADUAAAA4AAAAOoAAAD2AAABAAAAAQwAAAAMAAAACgAAAAwAAAAKAAAADAAAAAp4nGNkZmcGAAAiAA94nONlBgAAHwAReJxjYuZgBgAAKAAReJzjYwYAACEAEnicY2bmZAYAAC4AE3ic42cGAAAjABM=",
+        ).unwrap()
+        let img = decode_tiff(file.as_slice(), Limits.default()).unwrap()
+        assert_eq(img.width, 2)?
+        assert_eq(img.height, 3)?
+        for i in 0..18 as usize {
+            assert_eq(img.data[i], (i + 1) as u8)?
+        }
+        assert(decode_tiff(file.as_slice()[0..file.len() - 1], Limits.default()).is_err())?
+    }
+    {
+        let file = base64_decode(
+            "SUkqAAgAAAAMAAABBAABAAAAAgAAAAEBBAABAAAAAwAAAAIBAwADAAAAngAAAAMBAwABAAAABYAAAAYBAwABAAAAAgAAABEBBAAGAAAApAAAABIBAwABAAAAAQAAABUBAwABAAAAAwAAABYBBAABAAAAAgAAABcBBAAGAAAAvAAAABwBAwABAAAAAgAAAD0BAwABAAAAAQAAAAAAAAAIAAgACADUAAAA2QAAANwAAADhAAAA5AAAAOkAAAAFAAAAAwAAAAUAAAADAAAABQAAAAMAAAADAQQHCgENEAMCBQgLAQ4RAwMGCQwBDxI=",
+        ).unwrap()
+        let img = decode_tiff(file.as_slice(), Limits.default()).unwrap()
+        assert_eq(img.width, 2)?
+        assert_eq(img.height, 3)?
+        for i in 0..18 as usize {
+            assert_eq(img.data[i], (i + 1) as u8)?
+        }
+        assert(decode_tiff(file.as_slice()[0..file.len() - 1], Limits.default()).is_err())?
+    }
+}
+
+test "TIFF associated alpha is straightened after planar assembly; unassociated stays exact" {
+    {
+        let file = base64_decode(
+            "SUkqAAgAAAANAAABBAABAAAABAAAAAEBBAABAAAAAQAAAAIBAwAEAAAAqgAAAAMBAwABAAAAAQAAAAYBAwABAAAAAgAAABEBBAABAAAAsgAAABIBAwABAAAAAQAAABUBAwABAAAABAAAABYBBAABAAAAAgAAABcBBAABAAAAEAAAABwBAwABAAAAAQAAAD0BAwABAAAAAQAAAFIBAwABAAAAAQAAAAAAAAAIAAgACAAIAGQyGYAUHij/AAAAAA8MCBA=",
+        ).unwrap()
+        let img = decode_tiff(file.as_slice(), Limits.default()).unwrap()
+        let expected: [u8; 16] = [199, 99, 49, 128, 20, 30, 40, 255, 0, 0, 0, 0, 239, 191, 127, 16]
+        assert_eq(img.data, expected[0..16].to_list())?
+        assert_eq(png.decode_png(png.encode_png(&img).unwrap().as_slice(), Limits.default()).unwrap(), img)?
+    }
+    {
+        let file = base64_decode(
+            "SUkqAAgAAAANAAABBAABAAAABAAAAAEBBAABAAAAAQAAAAIBAwAEAAAAqgAAAAMBAwABAAAAAQAAAAYBAwABAAAAAgAAABEBBAAEAAAAsgAAABIBAwABAAAAAQAAABUBAwABAAAABAAAABYBBAABAAAAAgAAABcBBAAEAAAAwgAAABwBAwABAAAAAgAAAD0BAwABAAAAAQAAAFIBAwABAAAAAQAAAAAAAAAIAAgACAAIANIAAADWAAAA2gAAAN4AAAAEAAAABAAAAAQAAAAEAAAAZBQADzIeAAwZKAAIgP8AEA==",
+        ).unwrap()
+        let img = decode_tiff(file.as_slice(), Limits.default()).unwrap()
+        let expected: [u8; 16] = [199, 99, 49, 128, 20, 30, 40, 255, 0, 0, 0, 0, 239, 191, 127, 16]
+        assert_eq(img.data, expected[0..16].to_list())?
+        assert_eq(png.decode_png(png.encode_png(&img).unwrap().as_slice(), Limits.default()).unwrap(), img)?
+    }
+    {
+        let file = base64_decode(
+            "SUkqAAgAAAANAAABBAABAAAABAAAAAEBBAABAAAAAQAAAAIBAwAEAAAAqgAAAAMBAwABAAAAAQAAAAYBAwABAAAAAgAAABEBBAABAAAAsgAAABIBAwABAAAAAQAAABUBAwABAAAABAAAABYBBAABAAAAAgAAABcBBAABAAAAEAAAABwBAwABAAAAAQAAAD0BAwABAAAAAQAAAFIBAwABAAAAAgAAAAAAAAAIAAgACAAIAGQyGYAUHij/AAAAAA8MCBA=",
+        ).unwrap()
+        let img = decode_tiff(file.as_slice(), Limits.default()).unwrap()
+        let expected: [u8; 16] = [100, 50, 25, 128, 20, 30, 40, 255, 0, 0, 0, 0, 15, 12, 8, 16]
+        assert_eq(img.data, expected[0..16].to_list())?
+        assert_eq(png.decode_png(png.encode_png(&img).unwrap().as_slice(), Limits.default()).unwrap(), img)?
+    }
+    let unspecified = base64_decode(
+        "SUkqAAgAAAANAAABBAABAAAAAQAAAAEBBAABAAAAAQAAAAIBAwAEAAAAqgAAAAMBAwABAAAAAQAAAAYBAwABAAAAAgAAABEBBAABAAAAsgAAABIBAwABAAAAAQAAABUBAwABAAAABAAAABYBBAABAAAAAgAAABcBBAABAAAABAAAABwBAwABAAAAAQAAAD0BAwABAAAAAQAAAFIBAwABAAAAAAAAAAAAAAAIAAgACAAIAAAAAAA=",
+    ).unwrap()
+    assert(decode_tiff(unspecified.as_slice(), Limits.default()).is_err())?
+}
+
+test "TIFF decodes all eight orientations and exposes raw storage rows" {
+    // Asymmetric 3x2 grayscale TIFF, expected display-order bytes from Pillow.
+    let mut file = base64_decode(
+        "SUkqAAgAAAAMAAABBAABAAAAAwAAAAEBBAABAAAAAgAAAAIBAwABAAAACAAAAAMBAwABAAAAAQAAAAYBAwABAAAAAQAAABEBBAABAAAAngAAABIBAwABAAAAAQAAABUBAwABAAAAAQAAABYBBAABAAAAAgAAABcBBAABAAAABgAAABwBAwABAAAAAQAAAD0BAwABAAAAAQAAAAAAAAABAgMEBQY=",
+    ).unwrap()
+    let expected: [u8; 48] = [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        3,
+        2,
+        1,
+        6,
+        5,
+        4,
+        6,
+        5,
+        4,
+        3,
+        2,
+        1,
+        4,
+        5,
+        6,
+        1,
+        2,
+        3,
+        1,
+        4,
+        2,
+        5,
+        3,
+        6,
+        4,
+        1,
+        5,
+        2,
+        6,
+        3,
+        6,
+        3,
+        5,
+        2,
+        4,
+        1,
+        3,
+        6,
+        2,
+        5,
+        1,
+        4,
+    ]
+    for i in 0..8 as usize {
+        file[90] = (1 + i) as u8
+        let (stored, tag) = decode_tiff_raw(file.as_slice(), Limits.default()).unwrap()
+        assert_eq(tag, (1 + i) as u16)?
+        assert_eq(stored.width, 3)?
+        assert_eq(stored.data, expected[0..6].to_list())?
+        let display = images.decode(file.as_slice()).unwrap()
+        assert_eq(display.width, if i < 4 { 3 as u32 } else { 2 as u32 })?
+        assert_eq(display.height, if i < 4 { 2 as u32 } else { 3 as u32 })?
+        assert_eq(display.data, expected[i * 6..i * 6 + 6].to_list())?
+    }
+    let strict = Limits { max_width: 3, max_height: 2, max_decoded_bytes: 6 }
+    assert(decode_tiff_raw(file.as_slice(), strict).is_ok())?
+    assert(decode_tiff(file.as_slice(), strict).is_err())?
+    file[90] = 9
+    assert(decode_tiff(file.as_slice(), Limits.default()).is_err())?
 }

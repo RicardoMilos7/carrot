@@ -3,11 +3,27 @@
 priv const MAX_BYTES: usize = 1024 * 1024
 priv const MAX_CUES: usize = 4096
 
+/// Parse failure with a one-based source line where applicable. These
+/// variants implement `Error`, so callers can use ordinary `?` propagation.
+///
+/// ```
+/// use webvtt
+/// assert(webvtt.parse_webvtt("missing header").is_err())
+/// ```
+error enum WebVttError : Clone, Eq, Debug {
+    InvalidInput(String) "{0}",
+    Limit(String) "{0}",
+    Syntax { line: usize, reason: String } "line {line}: {reason}",
+    UnsupportedBlock { line: usize } "line {line}: unsupported WebVTT block",
+}
+
 struct Cue : Clone, Eq, Debug {
     id: Option<String>,
     start_ms: u64,
     end_ms: u64,
     text: String,
+    /// Original cue settings after the end timestamp, with outer spacing removed.
+    settings: String,
 }
 
 struct CaptionTrack {
@@ -85,7 +101,7 @@ priv fn timestamp(value: str): Option<u64> {
     Option.Some((hours * 3600 + minutes * 60 + sec) * 1000 + ms)
 }
 
-priv fn timing(line: str): Option<(u64, u64)> {
+priv fn timing(line: str): Option<(u64, u64, String)> {
     let arrow = line.find('-')?
     if line.get(arrow, arrow + 3)? != "-->" {
         return Option.None
@@ -99,88 +115,119 @@ priv fn timing(line: str): Option<(u64, u64)> {
         return Option.None
     }
     let start = timestamp(line.get(0, arrow)?.trim())?
-    let end = timestamp(line.get(arrow + 3, line.len())?.trim())?
+    let tail = line.get(arrow + 3, line.len())?.trim()
+    let bytes = tail.as_bytes()
+    let mut i: usize = 0
+    while i < bytes.len() && bytes[i] != 32 && bytes[i] != 9 {
+        i += 1
+    }
+    let end = timestamp(tail.get(0, i)?)?
+    let settings = tail.get(i, tail.len())?.trim().to_string()
     if end <= start {
         return Option.None
     }
-    Option.Some((start, end))
+    Option.Some((start, end, settings))
 }
 
-priv fn line_text(line: str): str {
-    if line.ends_with("\r") {
-        line.get(0, line.len() - 1).unwrap()
-    } else {
-        line
+/// Parse WebVTT timings, cue IDs, optional raw settings and NOTE blocks.
+/// Unknown or malformed individual settings are retained but never interpreted.
+/// STYLE and REGION blocks are not supported.
+///
+/// ```
+/// use webvtt
+/// let track = webvtt.parse_webvtt("WEBVTT\n\n00:00.000 --> 00:01.000 align:end\nHi").unwrap()
+/// assert_eq(track.cues()[0].settings.as_str(), "align:end")
+/// ```
+fn parse_webvtt(source: str): Result<CaptionTrack, WebVttError> {
+    if source.len() > MAX_BYTES {
+        return Result.Err(WebVttError.Limit("WebVTT source is oversized".to_string()))
     }
-}
-
-/// Parse basic WebVTT with optional cue IDs and NOTE blocks. STYLE, REGION and
-/// placement settings aren't interpreted in this subset and are rejected.
-fn parse_webvtt(source: str): Result<CaptionTrack, String> {
-    if source.len() > MAX_BYTES || source.contains("\0") {
-        return Result.Err("WebVTT source is oversized or contains a NUL".to_string())
+    if source.contains("\0") {
+        return Result.Err(WebVttError.InvalidInput("WebVTT source contains a NUL".to_string()))
     }
-    let mut lines = List<String>.new()
-    for line in source.split("\n") {
-        lines.push(line_text(line).to_string())
+    // Split CR, LF and CRLF, without touching the byte-exact authored copy.
+    let bytes = source.as_bytes()
+    let mut lines = List<str>.new()
+    let mut start: usize = 0
+    let mut next: usize = 0
+    while next < bytes.len() {
+        let c = bytes[next]
+        if c == 10 || c == 13 {
+            lines.push(source[start..next])
+            if c == 13 && next + 1 < bytes.len() && bytes[next + 1] == 10 {
+                next += 1
+            }
+            start = next + 1
+        }
+        next += 1
     }
-    let mut header = lines[0].as_str()
+    lines.push(source[start..source.len()])
+    let mut header = lines[0]
     if header.starts_with("\u{feff}") {
         header = header.get(3, header.len()).unwrap()
     }
     if (header != "WEBVTT" && !header.starts_with("WEBVTT ") && !header.starts_with("WEBVTT\t"))
         || header.contains("-->") {
-        return Result.Err("expected a WEBVTT header".to_string())
+        return Result.Err(WebVttError.Syntax { line: 1, reason: "expected a WEBVTT header".to_string() })
     }
-    if lines.len() > 1 && !lines[1].as_str().trim().is_empty() {
-        return Result.Err("expected a blank line after the WEBVTT header".to_string())
+    if lines.len() > 1 && !lines[1].is_empty() {
+        return Result.Err(
+            WebVttError.Syntax { line: 2, reason: "expected a blank line after the WEBVTT header".to_string() },
+        )
     }
     let mut i: usize = 1
     let mut cues = List<Cue>.new()
     let mut previous: u64 = 0
     while i < lines.len() {
-        if lines[i].as_str().trim().is_empty() {
+        if lines[i].is_empty() {
             i += 1
             continue
         }
-        let line = lines[i].as_str()
+        let line = lines[i]
         if line == "NOTE" || line.starts_with("NOTE ") || line.starts_with("NOTE\t") {
-            while i < lines.len() && !lines[i].as_str().trim().is_empty() {
+            while i < lines.len() && !lines[i].is_empty() {
                 i += 1
             }
             continue
         }
         if line == "STYLE" || line == "REGION" {
-            return Result.Err(format("line {}: unsupported WebVTT block", i + 1))
+            return Result.Err(WebVttError.UnsupportedBlock { line: i + 1 })
         }
         let mut id: Option<String> = Option.None
         if !line.contains("-->") {
             id = Option.Some(line.to_string())
             i += 1
         }
-        if i >= lines.len() || cues.len() == MAX_CUES {
-            return Result.Err("expected cue timestamps or exceeded cue limit".to_string())
+        if i >= lines.len() {
+            return Result.Err(WebVttError.Syntax { line: i + 1, reason: "expected cue timestamps".to_string() })
         }
-        let (start_ms, end_ms) = timing(lines[i].as_str()).ok_or_else(
-            || format("line {}: invalid timing or unsupported cue settings", i + 1),
+        if cues.len() == MAX_CUES {
+            return Result.Err(WebVttError.Limit("exceeded cue limit".to_string()))
+        }
+        let (start_ms, end_ms, settings) = timing(lines[i]).ok_or_else(
+            || WebVttError.Syntax { line: i + 1, reason: "invalid cue timing".to_string() },
         )?
         if start_ms < previous {
-            return Result.Err(format("line {}: cue starts before the previous cue", i + 1))
+            return Result.Err(
+                WebVttError.Syntax { line: i + 1, reason: "cue starts before the previous cue".to_string() },
+            )
         }
         previous = start_ms
         i += 1
         let mut text = String.new()
-        while i < lines.len() && !lines[i].as_str().trim().is_empty() {
-            if lines[i].as_str().contains("-->") {
-                return Result.Err(format("line {}: expected a blank line between cues", i + 1))
+        while i < lines.len() && !lines[i].is_empty() {
+            if lines[i].contains("-->") {
+                return Result.Err(
+                    WebVttError.Syntax { line: i + 1, reason: "expected a blank line between cues".to_string() },
+                )
             }
             if !text.is_empty() {
                 text.push_str("\n")
             }
-            text.push_str(lines[i].as_str())
+            text.push_str(lines[i])
             i += 1
         }
-        cues.push(Cue { id, start_ms, end_ms, text })
+        cues.push(Cue { id, start_ms, end_ms, text, settings })
     }
     Result.Ok(CaptionTrack { authored: source.to_string(), cues })
 }
@@ -194,5 +241,37 @@ test "WebVTT round trips authored text and seeks overlapping cues at exact bound
     assert_eq(track.seek(1500)[0], 1)?
     assert(track.seek(2000).is_empty())?
     assert(parse_webvtt("WEBVTT\n\n00:01.000 --> 00:00.500\nreversed").is_err())?
-    assert(parse_webvtt("WEBVTT\n\n00:00.000 --> 00:01.000 align:start\nunsupported").is_err())?
+    assert(parse_webvtt("WEBVTT\n\n00:00.000 --> 00:01.000bad align:start\ninvalid").is_err())?
+}
+
+test "timings accept raw cue settings; CR LF and CRLF preserve whitespace-only payload" {
+    let settings = "line:10%,start position:20%,line-right size:30% align:start vertical:rl"
+    for eol in ["\r", "\n", "\r\n"] {
+        let s = format(
+            "WEBVTT{eol}{eol}label{eol}00:01.000 --> 00:03.500 {settings}{eol}Trailhead{eol}  {eol}Grove{eol}",
+        )
+        let track = parse_webvtt(s.as_str()).unwrap()
+        assert_eq(track.to_webvtt(), s.as_str())?
+        assert_eq(track.cues()[0].text.as_str(), "Trailhead\n  \nGrove")?
+        assert_eq(track.cues()[0].settings.as_str(), settings)?
+        assert_eq(track.seek(3500).len(), 0)?
+        assert_eq(track.seek(1000).len(), 1)?
+    }
+    let s = "WEBVTT\n\n00:00.000 --> 00:01.000\talign:garbage unknown:value\nHi"
+    assert_eq(parse_webvtt(s).unwrap().cues()[0].settings.as_str(), "align:garbage unknown:value")?
+}
+
+priv fn propagate_caption_failure(): Result<()> {
+    let _ = parse_webvtt("WEBVTT\n\nSTYLE")?
+    Result.Ok(())
+}
+
+test "WebVTT errors carry the source line and propagate as Error" {
+    assert(propagate_caption_failure().is_err())?
+    assert(
+        match parse_webvtt("WEBVTT\n\nSTYLE") {
+            Result.Err(WebVttError.UnsupportedBlock { line }) => line == 3,
+            _ => false,
+        },
+    )?
 }

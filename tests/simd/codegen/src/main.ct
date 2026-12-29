@@ -13,4 +13,5 @@ fn main() {
     black_box(mask.select(&a, &b))
     let wide = simd.u8x64.splat(black_box(3 as u8))
     let _sum = black_box(wide.saturating_add(&wide).reduce_sum())
+    let _bits = black_box(wide.count_ones())
 }

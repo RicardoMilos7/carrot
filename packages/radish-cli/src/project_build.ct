@@ -140,7 +140,7 @@ fn build_project(config: &ProjectConfig, requested: str, release: bool, check: b
         return build_mobile(config, platform, entry.as_str(), artifact.as_str(), target.as_str(), release, check)
     }
     if config.entry.as_str() == "." {
-        invoke_carrot(entry.as_str(), entry.as_str(), artifact.as_str(), target.as_str(), release, check, "")?
+        invoke_carrot("", entry.as_str(), artifact.as_str(), target.as_str(), release, check, "", &config.compile)?
     } else {
         build_app_configured(
             entry.as_str(),
@@ -150,6 +150,7 @@ fn build_project(config: &ProjectConfig, requested: str, release: bool, check: b
             check,
             Option.Some(config),
             "",
+            &config.compile,
         )?
     }
     if check {

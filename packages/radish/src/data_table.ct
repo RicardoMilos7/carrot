@@ -833,6 +833,33 @@ DataTable {
         Result.Ok(output)
     }
 
+    /// Plan a spreadsheet/CSV-writer paste. One final LF or CRLF terminates
+    /// the last record instead of starting another. A second terminator
+    /// represents an intentional empty final row; trailing tabs still
+    /// represent empty cells. The one-MiB limit includes the terminator.
+    ///
+    /// ```
+    /// # use radish.{DataTable, TableCell, TableColumn, TableRow}
+    /// let mut table = DataTable.new(List<TableColumn>.from([TableColumn.new("Crop", 90.0)]), 120.0)
+    /// assert(table.push(TableRow.new("r", [""])))
+    /// let cell = TableCell.new(table.source_id("r").unwrap(), 0)
+    /// let plan = table.plan_paste_tsv_records(cell, "Radish\r\n").unwrap()
+    /// assert_eq(plan.edits[0].value.as_str(), "Radish")
+    /// ```
+    fn plan_paste_tsv_records(&self, anchor: TableCell, input: str): Result<TablePastePlan, TablePasteError> {
+        if input.len() > TABLE_TSV_BYTES {
+            return Result.Err(TablePasteError.TooLarge)
+        }
+        let end = if input.ends_with("\r\n") {
+            input.len() - 2
+        } else if input.ends_with("\n") {
+            input.len() - 1
+        } else {
+            input.len()
+        }
+        self.plan_paste_tsv(anchor, input[0..end])
+    }
+
     /// Plan a rectangular TSV paste from a live displayed anchor, without
     /// touching the clipboard, committed values, selection or editor draft.
     /// Rows use the current filtered/sorted order, including matching

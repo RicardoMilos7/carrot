@@ -363,6 +363,7 @@ pub(crate) fn run(words: &[String]) -> ExitCode {
         emit_ir: None,
         emit: None,
         check_only: false,
+        entry_append: None,
         incremental: true,
         link_libs: &[],
         mode: if args.test.is_some() { crate::EntryMode::Test } else { crate::EntryMode::Build },

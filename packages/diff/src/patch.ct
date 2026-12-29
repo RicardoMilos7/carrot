@@ -57,11 +57,11 @@ struct PatchLine : Clone, Eq, Debug {
 /// }
 /// ```
 struct Hunk : Clone, Eq, Debug {
-    /// 1-based starting line in the old file (0 when `old_count == 0`).
+    /// 1-based starting line in the old file; for an empty range, the number of preceding lines.
     old_start: usize,
     /// Number of old lines covered by this hunk.
     old_count: usize,
-    /// 1-based starting line in the new file (0 when `new_count == 0`).
+    /// 1-based starting line in the new file; for an empty range, the number of preceding lines.
     new_start: usize,
     /// Number of new lines covered by this hunk.
     new_count: usize,
@@ -762,7 +762,9 @@ fn apply_patch_with(input: str, patch: &Patch, opts: &ApplyOptions): Result<Appl
     while h_idx < patch.hunks.len() {
         let hunk = &patch.hunks[h_idx]
         let start_1 = if opts.reverse { hunk.new_start } else { hunk.old_start }
-        let base_0: isize = if start_1 == 0 { 0 } else { (start_1 as isize) - 1 }
+        // An empty unified range identifies a gap *after* line N, including gap zero at BOF.
+        let count = if opts.reverse { hunk.new_count } else { hunk.old_count }
+        let base_0 = (if count == 0 { start_1 } else { start_1.saturating_sub(1) }) as isize
         let expected_hunk_i = base_0 + running_offset
         let expected_hunk: usize = if expected_hunk_i < 0 { 0 } else { expected_hunk_i as usize }
 

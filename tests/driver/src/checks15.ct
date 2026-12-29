@@ -10,6 +10,7 @@ use harness.{
     ProcOut,
     find_carrot,
     is_file,
+    platform_name,
     read_text,
     repo_root,
     report_problems,
@@ -18,6 +19,7 @@ use harness.{
     strip_cr,
     temp_dir,
     text_lines,
+    which,
     write_text,
 }
 use jobs.{check_workers, each_job}
@@ -684,6 +686,21 @@ fn check_images(_args: &List<String>): i32 {
     let official = format("{}/packages", work_path)
     copy_library(packages.as_str(), official.as_str())
     let envs = List<String>.from([format("CARROT_HOME={}/home", work_path), format("CARROT_PACKAGES={}", official)])
+    if platform_name().as_str() == "windows" {
+        let python = which("python")
+        let oracle = run_command(
+            python.as_str(),
+            &List<String>.from([format("{}/tests/images/windows_ico_oracle.py", root)]),
+            work_path.as_str(),
+            &List<String>.new(),
+            "",
+            60,
+        )
+        checker.check(
+            oracle.code == Option.Some(0),
+            format("native Win32 legacy ICO oracle: {}", oracle.stderr).as_str(),
+        )
+    }
     let no_removals = List<String>.new()
     let test_out = run_command_r(
         carrot.as_str(),

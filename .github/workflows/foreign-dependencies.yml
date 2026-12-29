@@ -16,6 +16,7 @@ on:
       - 'packages/kotlin/**'
       - 'tests/check_foreign_dependency_flow.py'
       - 'tests/check_pypi_foreign.py'
+      - 'tests/check_python_frontend_identity.py'
       - 'tests/check_jvm_deps.py'
       - 'tests/foreign/**'
       - 'examples/rust-tnoodle/**'
@@ -89,6 +90,8 @@ jobs:
           node --test packages/javascript/npm/test.mjs
           python3 tests/check_foreign_dependency_flow.py --carrot target/ci/carrot
           python3 tests/foreign/check_immutable.py --carrot target/ci/carrot
+          python3 tests/check_python_frontend_identity.py
+          python3 packages/python/examples/generated-exports/frontend_smoke.py
           python3 tests/check_pypi_foreign.py --carrot target/ci/carrot
           python3 tests/foreign/check_crates.py --carrot "$(pwd)/target/ci/carrot"
           python3 tests/foreign/check_tnoodle.py --locked-example --carrot "$(pwd)/target/ci/carrot"
@@ -211,6 +214,7 @@ jobs:
           suite npm node --test packages/javascript/npm/test.mjs
           suite foreign-cli python tests/check_foreign_dependency_flow.py --carrot "$carrot"
           suite workspace python tests/foreign/check_immutable.py --carrot "$carrot"
+          suite python-identity python tests/check_python_frontend_identity.py
           suite pypi python tests/check_pypi_foreign.py --carrot "$carrot"
           suite crates python tests/foreign/check_crates.py --carrot "$carrot"
           suite tnoodle python tests/foreign/check_tnoodle.py --locked-example --carrot "$carrot"

@@ -1010,7 +1010,7 @@ priv fn numbers_for_tag(tag: str): Option<NumberSymbols> {
         "fr" | "fr-CA" => {
             let mut s = default_number_symbols()
             s.decimal = ",".to_string()
-            s.group = nbsp.clone()
+            s.group = if tag == "fr-CA" { nbsp.clone() } else { ch_str(0x202F) }
             s.currency_pattern = CurrencyPattern.SpaceSymbolAfter
             s.percent_pattern = PercentPattern.SpaceAfter
             Option.Some(s)

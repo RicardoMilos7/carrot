@@ -107,3 +107,26 @@ test "a body over the limit is 413" {
     let app = App.new().set("server.max_body_bytes", "4").post("/", |t: Text| { t.value })
     TestClient.new(app).post("/").text("12345").send().expect_status(413)
 }
+
+test "multipart shares MIME token, case and quoted-pair handling" {
+    let app = App.bare().post("/", |m: Multipart| {
+            let part = m.part("Manifest").unwrap()
+            format("{}:{}", part.file_name.clone().unwrap(), part.text().unwrap())
+        })
+    let c = TestClient.new(app)
+    for (boundary, disposition, expected) in [
+        ("boundary=Proof", "form-data; name=\"Manifest\"; filename=\"file.csv\"", "file.csv:42"),
+        ("BOUNDARY=Proof", "FORM-DATA; NAME=Manifest; FILENAME=file.csv", "file.csv:42"),
+        ("BOUNDARY=\"Proof\"", "form-data; name=Manifest; filename=\"sales; \\\"Q\\\".csv\"", "sales; \"Q\".csv:42"),
+    ] {
+        let body = format("--Proof\r\nContent-Disposition: {}\r\n\r\n42\r\n--Proof--\r\n", disposition)
+        let kind = format("multipart/form-data; {}", boundary)
+        c
+            .post("/")
+            .header("Content-Type", kind.as_str())
+            .bytes(body.as_bytes())
+            .send()
+            .expect_status(200)
+            .expect_text(expected)
+    }
+}

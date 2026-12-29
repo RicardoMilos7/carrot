@@ -232,3 +232,55 @@ fn drop_covers_every_instance_of_a_generic_type() {
     assert_eq!(with("Stack<i32>: Drop { fn drop(&mut self) {} }"), ["E0131"]);
     assert_eq!(with("Stack<T>: Drop where T: Copy { fn drop(&mut self) {} }"), ["E0131"]);
 }
+
+#[test]
+fn borrow_fixes_require_the_matching_pointee() {
+    // All errors are checked explicitly so a wrong edit alongside a useful edit cannot slip through.
+    let source = "
+struct Word { bits: u16 }
+struct Other { bits: u16 }
+fn show(w: &Word) {}
+fn change(w: &mut Word) {}
+fn generic<T>(w: &T, other: T) {}
+fn main() {
+    let mut word = Word { bits: 1 }
+    let mut other = Other { bits: 2 }
+    show(1)
+    show(Other { bits: 3 })
+    change(other)
+    show(word)
+    change(word)
+    generic<Word>(1, Word { bits: 1 })
+}
+";
+    let mut sources = SourceMap::default();
+    let file = sources.add("borrow_fixes.ct".to_string(), source.to_string());
+    let mut diags = Diagnostics::default();
+    let ast = carrot_syntax::parse(file, source, &mut diags);
+    let packages = [Package {
+        name: "test".to_string(),
+        is_root: true,
+        deps: Vec::new(),
+        root_module: None,
+        official: Vec::new(),
+        library: crate::library::Library::No,
+        content: None,
+        link_libs: Vec::new(),
+        modules: vec![Module { file, path: Vec::new(), ast: &ast }],
+    }];
+    check(&packages, 0, 0, crate::EntryMode::Build, false, &sources, &mut diags);
+    let edits = diags
+        .iter()
+        .flat_map(|d| d.suggestions.iter())
+        .filter(|s| s.message.starts_with("borrow the argument"))
+        .flat_map(|s| s.edits.iter())
+        .map(|edit| (edit.span.lo as usize, edit.replacement.as_str()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        edits,
+        [
+            (source.find("show(word)").unwrap() + "show(".len(), "&"),
+            (source.find("change(word)").unwrap() + "change(".len(), "&mut "),
+        ]
+    );
+}

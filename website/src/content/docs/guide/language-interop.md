@@ -73,7 +73,7 @@ removed before regenerating. Python's `carrot_exports.load` binds
 JavaScript's `generate-client.mjs` emits an ES module and TypeScript
 declarations. Combine the generated host file with the runtime client for that
 package (`CarrotModule.cs`, `GeneratedCarrotModule.swift`, or Kotlin
-`Runner.kt`).
+`Runner.kt`). Python keywords use trailing underscores: for a Carrot argument `from`, call `from_="north"`. Existing names keep their spelling (if `from_` also exists, the keyword becomes `from__`). The original names stay on the wire. The bundled frontend can be imported directly from `packages/python/runtime` without modifying its locked package identity; no `-B` or read-only installation is required. `Option<List<String>>` is exposed in `typing.get_type_hints` as `list[str] | None`; `None` and an empty list remain distinct.
 
 Calls can take several named arguments and pass `String`, `bool`, `i32`,
 `f64`, unit, recursive `List<T>`, `Option<T>`, and public structs from the
@@ -103,6 +103,10 @@ Carrot name match, or an inline table to select a package and options.
 [foreign.npm]
 express = { version = "5.1.0", types = "@types/express@5.0.6" }
 ```
+
+An unsupported optional trailing TypeScript parameter (for example a callback-bearing `options?` record) does not hide a callable shorter signature: the generated wrapper omits that argument entirely. Unsupported required arguments and ambiguous overloads still need an explicit adapter.
+
+For throughput, native generated npm bindings also expose `npm_module()?`. Pass a list of up to 256 `javascript.Arguments` rows to its `call_many<T>("exportName", &rows, timeout)` method. One Node process awaits rows in input order, sharing module state for that batch. The returned list contains one typed success or error per input. The deadline and 1 MiB aggregate input/output limits apply to the entire batch. Ordinary calls still launch fresh workers and are never silently combined.
 
 For npm packages without bundled types, Carrot can select a matching-major
 `@types` package automatically. The example pins an exact types package.
@@ -259,3 +263,7 @@ Swift, the synchronous native call runs in the caller's address space;
 use a trusted provider with a bounded lifetime. Generated-client round trips also passed on each listed Linux runtime. Native Windows and macOS
 coverage is not established by the Linux tests, and XCFramework assembly
 still needs Xcode verification.
+
+### Embedded Lua rules
+
+For trusted Lua scripts, open a `lua.State` then call `vm.enable_library(StandardLibrary.Math)?` before using `math.min`. The string, table, UTF-8 and coroutine libraries have separate opt-ins. This does not enable file I/O, OS commands, debug or module loading. Even a VM without libraries is not a CPU or memory sandbox.

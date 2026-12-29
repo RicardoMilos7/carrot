@@ -508,7 +508,9 @@ pub(super) fn prepare(dep: &Dependency, cx: &Context<'_>) -> Result<Prepared, St
         .collect::<Vec<_>>();
     let graph_hash =
         digest(artifacts.iter().flat_map(|a| a.sha256.as_bytes().iter().copied()).collect::<Vec<_>>().as_slice());
-    let site = cache_dir(cx.cache, &Path::new("wheels").join(graph_hash).join("site"))?;
+    let site = cache_dir(cx.cache, &Path::new("wheels").join(&graph_hash).join("site"))?;
+    let bundle = super::bundle::enabled() && cx.build;
+    let mut payload = BTreeMap::new();
     let mut written = BTreeMap::<String, String>::new();
     let mut sampled = BTreeMap::new();
     let mut sample_bytes = 0usize;
@@ -520,6 +522,9 @@ pub(super) fn prepare(dep: &Dependency, cx: &Context<'_>) -> Result<Prepared, St
             total_bytes = total_bytes.saturating_add(data.len());
             if total_bytes > MAX_ARTIFACT_BYTES {
                 return Err("Python wheel graph expands beyond the permitted staging budget".into());
+            }
+            if bundle {
+                payload.insert(format!("site/{f}"), digest(data));
             }
             let lower = f.to_lowercase();
             if let Some(other) = written.insert(lower, id.clone()) {
@@ -568,8 +573,20 @@ pub(super) fn prepare(dep: &Dependency, cx: &Context<'_>) -> Result<Prepared, St
     }
 
     let adapter = site.parent().unwrap().join("adapter.py");
-    let generated = binding::generate(&module, &sampled, &site, &adapter, interpreter, python)?;
+    let generated = binding::generate(
+        &module,
+        &sampled,
+        &site,
+        &adapter,
+        interpreter,
+        python,
+        bundle.then_some((&dep.alias, &graph_hash)),
+    )?;
     atomic_write(&adapter, generated.adapter.as_bytes())?;
+    if let Some(id) = &generated.bundle {
+        payload.insert("adapter.py".into(), digest(generated.adapter.as_bytes()));
+        super::bundle::stage(id, site.parent().unwrap(), &payload)?;
+    }
     let site_index = Json::obj().with("site", runtime_path(&site)?).with("python", python).with("module", module);
     atomic_write(&cx.cache.join("python-site.json"), site_index.to_text().as_bytes())?;
     let inputs = std::iter::once(adapter).chain(artifacts.iter().map(|a| solver.cache.join(&a.sha256))).collect();

@@ -102,3 +102,5 @@ standard library and official packages may guard optional private kernels on the
 validation and JSON string scanning, read
 [CPU5: standard-library text scanning](cpu.md#cpu5-guarded-standard-library-text-scanning).
 User-written `Simd` operations do not perform this dispatch.
+
+Integer vectors of every supported lane type expose `count_ones()`, returning the population count of each lane in the same lane type (signed lanes count their full two's-complement bit representation). LLVM legalizes vector `ctpop` for the configured target; the interpreter counts the masked lane bits.

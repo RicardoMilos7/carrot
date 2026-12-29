@@ -26,11 +26,31 @@ fn main() {
 | JPEG | Yes | Yes | Baseline (SOF0, single- and multi-scan) and progressive (SOF2) decode, 4:4:4/4:2:2/4:2:0, grayscale, restart intervals; baseline encode quality 1–100; clear `Unsupported` error on arithmetic/12-bit |
 | GIF | Yes | Yes | GIF87a/GIF89a, global/local palettes, transparency, interlacing, multi-frame `GifAnimation` |
 | WebP | Yes (VP8L, VP8) | Yes (`encode_webp` lossless, `encode_webp_lossy` lossy) | RIFF/WEBP container, lossless VP8L and lossy VP8 key-frame decode & encode, `VP8X` + `ALPH` transparency; animated WebP is `Unsupported` |
-| BMP | Yes | Yes | 24-bit BGR, 32-bit BGRA, 8-bit paletted, top-down and bottom-up |
-| ICO / CUR | Yes | Yes | Multi-entry directory (`decode_ico_entries`), PNG & 32-bit DIB payloads, CUR hotspots |
+| BMP | Yes | Yes | 24-bit BGR, 32-bit BGRX (opaque BI_RGB) or explicit RGB(A) bit masks, 8-bit palette, either row order. RGBA output declares alpha in a BITMAPV4HEADER |
+| ICO / CUR | Yes | Yes | Multi-entry directory (`decode_ico_entries`), PNG & 32-bit DIB payloads, CUR hotspots. `save("*.cur")` uses hotspot (0,0); `encode_cur(&img, x, y)` sets it explicitly |
 | QOI | Yes | Yes | Full QOI specification (RGB & RGBA) |
-| PNM | Yes | Yes | P1–P6 (PBM, PGM, PPM) and P7 PAM |
-| TIFF | Yes | Yes | Baseline TIFF (`II` and `MM`), uncompressed, PackBits, and Deflate; Gray, RGB, RGBA, Palette |
+| PNM | Yes | Yes | P1–P6 (PBM, PGM, PPM) and P7 PAM; 1–4-channel PAM reads MAXVAL 1–65535 (big-endian for 16-bit, rounded to the nearest 8-bit sample) |
+| TIFF | Yes | Yes | Baseline TIFF (`II` and `MM`), uncompressed, PackBits, and Deflate; chunky or planar strips, horizontal prediction; gray, RGB(A), palette |
+
+The ordinary TIFF decoder returns display-order pixels for all eight TIFF
+orientations. Use `let (stored, tag) = decode_tiff_raw(bytes, limits)?` for the
+original scanline order and its orientation tag. Width and height limits apply
+to the stored image and to the final display orientation when requested.
+
+TIFF alpha is exposed as straight RGBA/gray-alpha. Associated samples
+(`ExtraSamples=1`) are unpremultiplied with floor division, clamped to 255,
+and zeroed for alpha zero; unassociated samples (2) are preserved. Other
+explicit extra-sample kinds are not interpreted as alpha.
+
+For 32-bit Windows ICO/CUR DIBs, one or more nonzero alpha bytes selects
+per-pixel alpha. If every alpha byte is zero, the legacy AND mask supplies
+opacity. Destination-dependent XOR effects are not representable in RGBA.
+PNG-backed icon entries retain their PNG alpha.
+
+`save` respects the requested Netpbm subtype: `.pbm` writes packed P4 (BT.709
+luma <128 is black), `.pgm` P5 (BT.709 luma), `.ppm` P6 (RGB), and `.pam` P7
+with original channels. PBM, PGM and PPM discard alpha without compositing;
+use PAM to retain it. Generic `.pnm` picks P5, P6 or P7 according to channels.
 
 ## Choose PNG export speed
 

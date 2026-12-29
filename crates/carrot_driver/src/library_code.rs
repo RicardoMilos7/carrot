@@ -370,6 +370,9 @@ impl Libraries<'_> {
             opts.debug_assertions,
             opts.overflow_checks
         );
+        // A shared library cannot own an executable's thread-local allocator cache or its process-exit callback.
+        // Include this choice in both the final archive and incremental member identities.
+        let flags = if opts.library { format!("{flags} plain-library-heap") } else { flags };
         let fingerprint = build::compiler_fingerprint();
         let cpu = opts.target_cpu.cache_key();
         // The program does not link the archive of a library the bundle of the official packages gave it, which
@@ -503,6 +506,7 @@ impl Libraries<'_> {
                 overflow_checks: opts.overflow_checks,
                 jobs: opts.jobs,
                 library_code: LibraryCode::Build { checking, layer: before.len() },
+                shared_library_runtime: opts.library,
                 library_functions: usable.iter().flat_map(|functions| functions.iter().cloned()).collect(),
                 local_prefix: format!("carrot.lib.{namespace}"),
                 object_cache,

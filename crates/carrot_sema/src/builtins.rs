@@ -41,6 +41,7 @@ pub(crate) fn builtin(name: &str) -> Option<Builtin> {
         "__stdin_read_until" => Builtin::StdinReadUntil,
         "__stdin_error" => Builtin::StdinError,
         "__read_dir" => Builtin::ReadDir,
+        "__read_dir_bytes" => Builtin::ReadDirBytes,
         "__dir_open" => Builtin::DirOpen,
         "__dir_next" => Builtin::DirNext,
         "__dir_close" => Builtin::DirClose,
@@ -275,6 +276,7 @@ pub(crate) fn builtin_sig(b: Builtin, globals: &Globals) -> Signature {
         Builtin::StdinError => Ty::Int(IntTy::I32),
         Builtin::FileError => Ty::Int(IntTy::I32),
         Builtin::ReadDir => globals.result_ty(globals.list_of(Ty::String), os_code()),
+        Builtin::ReadDirBytes => globals.result_ty(globals.list_of(globals.list_of(Ty::Int(IntTy::U8))), os_code()),
         Builtin::DirOpen => globals.result_ty(Ty::Int(IntTy::U64), os_code()),
         // `Ok(0)` at the end of the listing, or the entry's kind code (`std/src/fs.ct`, issue #1127).
         Builtin::DirNext => globals.result_ty(Ty::Int(IntTy::U64), os_code()),
@@ -411,7 +413,9 @@ pub(crate) fn builtin_sig(b: Builtin, globals: &Globals) -> Signature {
         Builtin::EnvSetBytes => {
             vec![ParamSig::plain(Ty::Str), ParamSig::plain(Ty::Slice(Box::new(Ty::Int(IntTy::U8))))]
         }
-        Builtin::SetCurrentDirBytes => vec![ParamSig::plain(Ty::Slice(Box::new(Ty::Int(IntTy::U8))))],
+        Builtin::SetCurrentDirBytes | Builtin::ReadDirBytes => {
+            vec![ParamSig::plain(Ty::Slice(Box::new(Ty::Int(IntTy::U8))))]
+        }
         Builtin::StringFrom => vec![ParamSig::plain(Ty::Str)],
         Builtin::StringWithCapacity | Builtin::StringTryWithCapacity => vec![ParamSig::plain(Ty::Int(IntTy::Usize))],
         Builtin::CStrToString => vec![ParamSig::plain(Ty::CPtr(Box::new(Ty::Int(IntTy::I8))))],

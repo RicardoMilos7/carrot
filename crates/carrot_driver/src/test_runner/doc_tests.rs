@@ -838,6 +838,7 @@ fn doc_options<'a>(setup: Setup<'a>, jobs: usize) -> CompileOptions<'a> {
         emit_ir: None,
         emit: None,
         check_only: false,
+        entry_append: None,
         incremental: false,
         mode: EntryMode::Build,
         emit_deps: None,

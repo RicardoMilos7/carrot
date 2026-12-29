@@ -104,9 +104,9 @@ interface Debug {
 (E0193 when the needed one is missing).
 
 - **Built in.** Integers, floats, `bool`, `char`, `str`, and `String` implement both. `()` and the compound types
-  — tuples of 2, 3, or 4 elements, `Option<T>`, `Result<T, E>`, `List<T>`, `Heap<T>`, and `&T` — implement
+  — tuples of 2, 3, or 4 elements, `Option<T>`, `Result<T, E>`, `List<T>`, `Heap<T>`, fixed arrays `[T; N]`, borrowed slices `[T]`, and `&T` — implement
   `Debug` when their parts do, and no `Display`. There are no impl blocks for the built-in types; the compiler
-  formats them with the `priv` helpers in `std/src/fmt.ct`.
+  formats the primitive types with the `priv` helpers in `std/src/fmt.ct`. Arrays and slices borrow each element to write list-like output.
 - **With a block.** `Type: Display { fn fmt(&self, f: &mut Formatter) { ... } }` and `Type: Debug { ... }` on any
   struct or enum, generic or not (`Wrapper<T>: Display where T: Display`).
 - **Derived.** `struct T: Debug` writes the `Debug` impl: `Name { field: value, ... }` for a struct, `Variant` /

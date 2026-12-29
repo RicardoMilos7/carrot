@@ -59,7 +59,7 @@ The page then reads `errors.text` and `old.text`. Fields whose names suggest a s
 
 ## Uploads
 
-`Multipart` reads a `multipart/form-data` body. A route that takes it streams the body, and large parts go to
+`Multipart` reads a `multipart/form-data` body. MIME parameter names such as `boundary`, `name`, and `filename` are case-insensitive; values can be tokens or quoted strings (including quoted semicolons). A route that takes it streams the body, and large parts go to
 temporary files.
 
 ```carrot

@@ -1,0 +1,9 @@
+//@ compile-fail
+struct NotDebug {
+    x: i32,
+}
+fn main() {
+    let data = [NotDebug { x: 1 }]
+    println("{data:?}") //~ E0193
+    println("{:?}", data[0..1]) //~ E0193
+}

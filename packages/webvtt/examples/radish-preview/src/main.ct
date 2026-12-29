@@ -16,8 +16,8 @@ struct Preview {
 
 Preview {
     fn new(chapters: str, captions: str): Result<Preview, String> {
-        let chapter_track = parse_webvtt(chapters)?
-        let captions = parse_webvtt(captions)?
+        let chapter_track = parse_webvtt(chapters).map_err(|e| e.to_string())?
+        let captions = parse_webvtt(captions).map_err(|e| e.to_string())?
         if chapter_track.cues().len() > 20 {
             return Result.Err("the preview accepts up to 20 navigation chapters".to_string())
         }

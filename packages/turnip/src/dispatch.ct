@@ -316,8 +316,12 @@ priv fn run(state: &AppState, req: &mut Request, found: Found, normalized: Optio
 // The last step: render an error for the client, negotiate, and log a 5xx.
 priv fn finish(state: &AppState, req: &Request, response: Response): http.ServerResponse {
     let mut response = response.__settle(req)
-    if response.negotiated && response.failure().is_none() {
-        if !accepts_json(req.header("Accept") orelse "") {
+    let negotiated = response.negotiated && response.failure().is_none()
+    let mut prior_vary = List<String>.new()
+    if negotiated {
+        let accept = req.headers().get_all("Accept").join(",")
+        if !accepts_json(accept.as_str()) {
+            prior_vary = response.header_values("Vary")
             response = Response.from_error(
                 Error
                     .new(Status.NOT_ACCEPTABLE, "not_acceptable", "Not Acceptable")
@@ -329,6 +333,14 @@ priv fn finish(state: &AppState, req: &Request, response: Response): http.Server
     response = end_transaction(req, response)
     if response.failure().is_some() {
         response = render_error(state, req, response)
+    }
+    if negotiated {
+        for value in prior_vary.iter() {
+            for field in value.split(",") {
+                response.vary_on(field.trim())
+            }
+        }
+        response.vary_on("Accept")
     }
     response.into_http()
 }

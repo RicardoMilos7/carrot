@@ -8,7 +8,7 @@ Read-only, bounded OOXML `.xlsx` workbook reader built on Carrot's official `arc
 - Parses `xl/workbook.xml` and `xl/_rels/workbook.xml.rels` to expose ordered `SheetInfo` metadata (`name`, `sheet_id`, `rel_id`, `path`) and the workbook's `date1904` epoch flag.
 - Parses `xl/sharedStrings.xml` supporting plain `<si><t>` and rich-text `<si><r><t>` runs while preserving whitespace (`xml:space="preserve"`).
 - Parses `xl/styles.xml` built-in Excel date format IDs (`14`–`22`, `45`–`47`) and custom date format codes, surfacing date cells as `CellValue.DateSerial(f64)` with `excel_serial_to_ymd(serial, date1904)` calendar conversion.
-- Parses sparse worksheet cells (`A1` -> `(row, col)`), supporting shared strings (`s`), inline strings (`inlineStr`), formula strings (`str`), booleans (`b`), errors (`e`), numbers, and dates.
+- Parses sparse worksheet cells (`A1` -> `(row, col)`), supporting shared strings (`s`), inline strings (`inlineStr`), formula strings (`str`), booleans (`b`), errors (`e`), numbers, and ISO dates/times (`t="d"`). ISO dates, date-times, and time-only values surface as the same `DateSerial` used for styled numeric cells. Its fractional day retains time of day at Excel double precision; offsets in date-times are normalized to UTC. Invalid dates and clocks produce a cell-specific `InvalidValue`.
 - Preserves both **cached formula values** and **formula text** (`Cell.formula`) without executing formulas or following external workbook links (`externalLinks` and external relationship targets are never opened or fetched).
 
 ## Example

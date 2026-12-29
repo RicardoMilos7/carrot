@@ -54,10 +54,10 @@ layers pays nothing for them.
 | `BodyLimit.new(n)` | a stricter body limit, 413 |
 | `ConcurrencyLimit.new(n)` | at most `n` requests at once; the next is 503 with `Retry-After` |
 | `Cors.new()` | nothing allowed until you name an origin; refuses `*` with credentials |
-| `Compress.new()` | `br`, `zstd`, or `gzip` for bodies of 860 bytes or more; never streams |
+| `Compress.new()` | negotiates identity, `br`, `zstd`, or `gzip`; normally skips bodies under 860 bytes. If identity is forbidden, small buffered responses may still be encoded. Never compresses a stream; returns 406 when nothing acceptable is available |
 | `Decompress.new(n)` | expands request bodies, at most `n` bytes |
 | `RateLimit.new(rate)` | 429 past the rate, by address, user, or header; memory or Redis |
-| `ETag {}` | `ETag` and 304 on `GET` and `HEAD` |
+| `ETag {}` | derives ETags from buffered `GET` and `HEAD` answers; streams (including SSE) do not receive an automatic ETag. Applications may supply their own representation validator |
 | `TrustedProxies.new(cidrs)` | believe forwarding headers from these addresses |
 | `SessionLayer`, `Csrf`, `Authenticate` | [sessions](/turnip/docs/sessions/) and [sign-in](/turnip/docs/auth/) |
 

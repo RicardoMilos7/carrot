@@ -51,7 +51,7 @@ in [`spec/template.md`](https://github.com/RicardoMilos7/carrot/blob/main/spec/t
 - `require([names])`: the app does not build when a named template is missing.
 
 Every template is read and checked when the app is built. `ViewResponse` adds `with`, `code` (the status),
-`fragment(block)`, and `partial(block)`, which answers only that block to htmx requests.
+`fragment(block)`, and `partial(block)`, which answers only that block to a normal htmx request. A boosted request or a history restore gets the full page. Partial responses vary on `HX-Request`, `HX-Boosted`, and `HX-History-Restore-Request` so caches can distinguish these views.
 
 A page reads `flash`, `errors`, `old`, and `csrf_field` by itself when the app has sessions. See
 [forms and uploads](/turnip/docs/forms/). A member of `old` or `errors` that is not there reads as empty, so a form
@@ -72,7 +72,7 @@ fn main(): Result<()> {
 ```
 
 `StaticFiles.dir(path)` serves a directory and `embedded()` serves files built into the program with `file` or
-`bytes`. Both answer with a strong `ETag`, byte ranges, conditional requests, and `Last-Modified` from a directory.
+`bytes`. Both support byte ranges and conditional requests. The ETag identifies a hash of the representation bytes, not its size or timestamp. Embedded content and disk snapshots up to 64 KiB have a strong ETag. Larger disk files stream from an open descriptor and use a weak ETag: an in-place writer could still change bytes during the transfer. Only a strong ETag can satisfy `If-Range`. Disk responses also include `Last-Modified`.
 A request for a file with a `.br`, `.zst`, or `.gz` sibling can get the compressed form.
 Dotfiles are refused, and no path leaves the directory, links included.
 
@@ -83,7 +83,7 @@ may be cached for ever. `max_age` sets how long other files stay fresh.
 | --- | --- |
 | `hashed_names()` | also caches for ever a file whose name has a content hash, such as `app.3f9a1c2b.js`. Off unless you ask |
 | `cache_bytes(bytes)` | memory for files of up to 64 KiB from a directory (32 MiB; 0 keeps none) |
-| `revalidate_after(every)` | how long a kept file is served before the disk is asked again (1 second) |
+| `revalidate_after(every)` | how long a kept file is served before the bytes are read again, even if size and timestamp are unchanged (1 second; zero rereads on every request) |
 
 For a single-page application, `app.spa(files.fallback_file("index.html"))` answers unknown paths without an
 extension with that file.

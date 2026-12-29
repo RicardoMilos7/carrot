@@ -9,6 +9,7 @@ import re
 import shutil
 import sys
 import tempfile
+import zipfile
 from time import monotonic
 
 from check_radish_project import check_project
@@ -38,6 +39,58 @@ def check_host(engine, browser, root, env):
     copy_browser_packages(folder)
     shutil.copyfile(FIXTURES / "host.mjs", folder / "host.mjs")
     print(in_browser(engine, browser, folder, "host.mjs", "Radish browser host lifecycle passed",
+                     root, env), flush=True)
+
+
+def check_documented_bundle(cli, engine, browser, root, env):
+    """Run the standalone README workflow, then interact inside the shipped index."""
+    folder = root / "clean-bundle"
+    folder.mkdir()
+    def radish(*args):
+        result = run([cli, *args], cwd=folder, env=env)
+        require(result.returncode == 0, describe(result))
+
+    radish("new", "counter")
+    counter = folder / "counter"
+    # The package import must remain live all the way through bundling and
+    # rendering, not merely appear in a successful `check` or lockfile.
+    model = folder / "model"
+    (model / "src").mkdir(parents=True)
+    (model / "carrot.toml").write_text('[package]\nname="trail_model"\nversion="0.1.0"\n', encoding="utf-8")
+    dep_src = model / "src/trail_model.ct"
+    dep_src.write_text('fn caption(): str { "Old" }\n', encoding="utf-8")
+    with (counter / "carrot.toml").open("a", encoding="utf-8") as package:
+        package.write('\n[dependencies]\ntrail_model={path="../model",optional=true}\n'
+                      '[features]\ntrail=["dep:trail_model"]\n')
+    with (counter / "radish.toml").open("a", encoding="utf-8") as config:
+        config.write('features=["trail"]\n')
+    main = counter / "src/main.ct"
+    before = main.read_text(encoding="utf-8")
+    require('button("Count: {self.count}")' in before, "counter scaffold changed")
+    main.write_text('priv use trail_model.caption\n' + before.replace('"Count: {self.count}"',
+                    '"{caption()}: {self.count}"'), encoding="utf-8")
+    radish("check", "--project", "counter")
+    lock = counter / "carrot.lock"
+    initial_lock = lock.read_bytes()
+    require(b'trail_model' in initial_lock, "dependency missing from annotated project lockfile")
+    radish("check", "--project", "counter", "--locked", "--target", "wasm32-browser")
+    require(lock.read_bytes() == initial_lock, "locked check modified the project lock")
+    dep_src.write_text('fn caption(): str { "Count" }\n', encoding="utf-8")
+    # Resynchronize after changing the local dependency, then the release
+    # bundle must reproduce the updated project with the lockfile frozen.
+    radish("check", "--project", "counter")
+    with (counter / "radish.toml").open("a", encoding="utf-8") as config:
+        config.write('locked=true\n')
+    radish("bundle", "--project", "counter", "--target", "wasm32-browser")
+    archive = folder / "counter/target/radish/wasm32-browser/release/bundle/counter-0.1.0-wasm32-browser.zip"
+    with zipfile.ZipFile(archive) as site:
+        site.extractall(folder / "site")
+    # Only serve the extracted bundle; the fixture's iframe loads its real index.html.
+    proof = folder / "browser-check"
+    proof.mkdir()
+    shutil.move(folder / "site", proof / "site")
+    shutil.copyfile(FIXTURES / "bundle.mjs", proof / "bundle.mjs")
+    print(in_browser(engine, browser, proof, "bundle.mjs", "Standalone counter bundle incremented",
                      root, env), flush=True)
 
 
@@ -197,6 +250,7 @@ def main():
             env["CARROT"] = os.fspath(carrot)
             cli_build = run([carrot, "build", "--offline", ROOT / "packages/radish-cli", "-o", cli], cwd=root, env=env)
             require(cli_build.returncode == 0, f"Radish CLI build failed\n{describe(cli_build)}")
+            check_documented_bundle(cli, engine, browser, root, env)
             check_annotated_entry(cli, root, env)
             check_project(cli, root, env)
             if sys.platform == "linux":

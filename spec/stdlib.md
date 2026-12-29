@@ -1253,6 +1253,7 @@ fn [T].get(&self, i: usize): Option<&T>             // checked indexing; `None` 
 fn [T].get(&self, range): Option<[T]>               // checked slicing; `None` when out of bounds or reversed
 fn [T].contains(&self, value: &T): bool              // needs `Eq`
 fn [T].starts_with(&self, prefix: [T]): bool        // needs `Eq`
+fn [T].content_eq(self, other: [T]): bool           // equal lengths and pairwise Eq
 fn [T].ends_with(self, suffix: [T]): bool          // needs `Eq`
 fn [T].split_at(&self, mid: usize): ([T], [T])      // panics when `mid > len`
 fn [T].split_at_mut(&mut self, mid: usize): ([T], [T])
@@ -1690,6 +1691,7 @@ struct Metadata: Clone, Copy, Eq, Debug {
 Metadata { fn is_file(&self): bool    fn is_dir(&self): bool    fn is_symlink(&self): bool }
 
 fn read_dir(path: str): Result<List<String>, IoError>
+fn read_dir_bytes(path: [u8]): Result<List<List<u8>>, IoError>
 fn read_dir_iter(path: str): Result<ReadDir, IoError>
 struct ReadDir                // Iterator<Result<String, IoError>>; dropping it closes the directory
 ReadDir { fn next_batch(&mut self, max: usize): List<Result<String, IoError>> }
@@ -1741,6 +1743,11 @@ in the error. `remove_dir_all` on a path that is not a directory has kind `NotAD
   file whatever the active code page is (issue #2060, `m24_stdlib/dir_unicode_names`). A name with an unpaired
   surrogate has no UTF-8 form: the listing that meets it fails with `InvalidData` and the system's code 1113, as no
   replacement text could name that file and one could name another (`m24_stdlib/dir_unpaired_surrogate_windows`).
+- On POSIX a file name can contain arbitrary bytes; all text-based listings, iterators and walks report
+  `InvalidData` (EILSEQ) before exposing any invalid string. Names are never silently skipped or replaced.
+  `read_dir_bytes` accepts a byte path and returns independent owned byte names. Join the parent, slash, and
+  child name as bytes to list descendants without a text round trip. Embedded NUL in a byte path is
+  `InvalidInput`; Windows byte paths/names use UTF-8, and an unpaired UTF-16 surrogate is still `InvalidData`.
 - `read_dir_iter` is `read_dir` read lazily (issue #1021): the same names in the same order, one per `next`, so a
   caller that stops early does not read the rest. Opening a missing path or a file is an error at once; a failure
   later in the listing is an `Err` item, after which the iterator yields nothing. Dropping the `ReadDir` closes the
@@ -3059,8 +3066,8 @@ table covers, plus `Display` and `Iterable`; `Serialize`/`Deserialize` are in th
 | `Option<T>` | `T: Copy` | `T: Clone` | `T: Eq` | `T: Ord` | `T: Hash` | `Option.None` | `T: Debug` | no | no |
 | `Result<T, E>` | `T, E: Copy` | `T, E: Clone` | `T, E: Eq` | `T, E: Ord` | `T, E: Hash` | no | `T, E: Debug` | no | no |
 | tuples | parts | parts | parts | parts | parts | parts | 2 to 4 parts | no | no |
-| arrays `[T; N]` | `T: Copy` | `T: Clone` | `T: Eq` | `T: Ord` | `T: Hash` | no | no | no | yes |
-| slices `[T]` | yes | yes | no | no | no | no | no | no | yes |
+| arrays `[T; N]` | `T: Copy` | `T: Clone` | `T: Eq` | `T: Ord` | `T: Hash` | no | `T: Debug` | no | yes |
+| slices `[T]` | yes | yes | no | no | no | no | `T: Debug` | no | yes |
 | ranges `Range<T>` | `T: Copy` | `T: Clone` | `T: Eq` | `T: Ord` | `T: Hash` | no | no | no | yes |
 | `Ordering` | yes | yes | yes | yes | yes | no | yes | no | no |
 | dynamic `AnyError` | no | no | no | no | no | no | yes | yes | no |
@@ -3079,7 +3086,7 @@ a default from.
 `Hash` and `Eq` agree wherever both are present: equal values hash alike, including two maps with the same entries in
 different insertion order (a map hashes each entry from the offset basis and XORs the results, and a `List` folds its
 length and then its elements in order). A float has no `Hash` because `0.0 == -0.0` and a `NaN` never equals itself;
-`List` and `Map` have no `Ord`; `String` is not `Copy`; arrays have no `Debug` or `Default`; and slices and references
+`List` and `Map` have no `Ord`; `String` is not `Copy`; arrays have no `Default`; and slices and references
 have no structural `==`.
 
 The cells that are `no` are deliberate: deriving that interface on a struct that holds the type is E0130 at the

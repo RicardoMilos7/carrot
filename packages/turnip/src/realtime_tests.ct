@@ -36,6 +36,22 @@ test "events keep their fields, their lines, and a comment keeps a quiet stream 
     assert(got.next().is_none())?
 }
 
+test "ETag never substitutes an empty buffer for an event stream" {
+    let app = App.bare().layer(layer_etag.ETag {}).get("/events", |last: LastEventId| {
+            let from = last.value orelse "0".to_string()
+            Sse.iter([SseEvent.new("resumed").with_id(from.as_str())].into_iter())
+        })
+    let mut got = TestClient
+        .new(app)
+        .get("/events")
+        .header("Last-Event-ID", "2")
+        .header("If-None-Match", layer_etag.etag_of("".as_bytes()).as_str())
+        .events()
+    assert(got.headers.view("ETag").is_none())?
+    assert_eq(got.next().unwrap().id.as_str(), "2")?
+    assert(got.next().is_none())?
+}
+
 test "a producer learns that the client left" {
     let done = Channel<bool>.bounded(1)
     let app = App.bare().provide(done.clone()).get("/e", |finished: Shared<Channel<bool>>| {

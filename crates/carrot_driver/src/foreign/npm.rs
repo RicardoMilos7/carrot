@@ -106,6 +106,7 @@ pub(super) fn prepare(dep: &Dependency, cx: &Context<'_>) -> Result<Prepared, St
         .with("locked", cx.locked)
         .with("offline", cx.offline)
         .with("build", cx.build)
+        .with("bundle", super::bundle::enabled() && cx.build)
         .with("artifacts", path_text(&artifacts_cache)?)
         .with("output", path_text(cx.cache)?)
         .with("previous", Json::Arr(cx.previous.iter().map(locked_artifact).collect()));
@@ -130,6 +131,21 @@ pub(super) fn prepare(dep: &Dependency, cx: &Context<'_>) -> Result<Prepared, St
     }
     let answer = read_bounded(&answer, 8 * 1024 * 1024)?;
     let response = Json::parse(std::str::from_utf8(&answer).map_err(|_| "npm generated response must be UTF-8")?)?;
+    if super::bundle::enabled() && cx.build {
+        let bundle = response.get("bundle");
+        let stamp = json_text(bundle, "stamp")?;
+        if stamp.len() != 64 || !stamp.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("invalid npm bundle stamp".into());
+        }
+        let mut files = std::collections::BTreeMap::new();
+        for row in json_array(bundle, "files", 65536)? {
+            if files.insert(json_text(row, "path")?.to_owned(), json_text(row, "sha256")?.to_owned()).is_some() {
+                return Err("duplicate npm bundle asset".into());
+            }
+        }
+        let base = cache_dir(cx.cache, Path::new(stamp))?;
+        super::bundle::stage(&format!("npm-{}-{stamp}", dep.alias), &base, &files)?;
+    }
     let mut artifacts = vec![];
     for item in json_array(&response, "artifacts", 512)? {
         artifacts.push(Artifact {

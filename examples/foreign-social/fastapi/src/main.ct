@@ -9,7 +9,7 @@ fn main(): Result<()> {
     assert_eq(text, "Carrot 🌱".to_string())
 
     // The full server runs in Python, so ASGI state stays in that process.
-    println(fastapi.python_import_path())
-    println(uvicorn.python_import_path())
+    println(fastapi.python_runtime_import_path()?)
+    println(uvicorn.python_runtime_import_path()?)
     Result.Ok(())
 }

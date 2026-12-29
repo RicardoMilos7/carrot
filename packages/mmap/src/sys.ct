@@ -7,6 +7,7 @@ use std.target.{Os, os}
 
 use linux.errno.__errno_location
 use macos.errno.__error
+use windows.memory.{GetSystemInfo, SYSTEM_INFO}
 use windows.types.GetLastError
 
 c {
@@ -62,4 +63,38 @@ priv fn os_handle(fd: i32): isize {
         return unsafe { _get_osfhandle(fd) }
     }
     -1
+}
+
+// The Win32 mapping offset follows allocation granularity, not dwPageSize.
+// getpagesize(3) returns the native page size on both Darwin and Linux.
+c {
+    priv fn getpagesize(): i32
+}
+
+priv fn mapping_granularity(): usize {
+    if os == Os.Windows {
+        let mut info = unsafe {
+            SYSTEM_INFO {
+                wProcessorArchitecture: 0,
+                wReserved: 0,
+                dwPageSize: 0,
+                lpMinimumApplicationAddress: CPtr.null(),
+                lpMaximumApplicationAddress: CPtr.null(),
+                dwActiveProcessorMask: 0,
+                dwNumberOfProcessors: 0,
+                dwProcessorType: 0,
+                dwAllocationGranularity: 0,
+                wProcessorLevel: 0,
+                wProcessorRevision: 0,
+            }
+        }
+        unsafe { GetSystemInfo(&mut info as CPtr<SYSTEM_INFO>) }
+        return info.dwAllocationGranularity as usize
+    }
+    let page = unsafe { getpagesize() }
+    if page > 0 {
+        page as usize
+    } else {
+        0
+    }
 }

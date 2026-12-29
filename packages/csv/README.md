@@ -6,21 +6,30 @@ Use it with `use csv`; no `carrot.toml` entry is needed.
 ```carrot
 use csv
 
-struct Person: Serialize, Deserialize {
-    name: String
-    age: u8
-    email: Option<String>
+struct Person : Serialize, Deserialize {
+    name: String,
+    age: u8,
 }
 
-let text = csv.to_string(people)?                     // name,age,email + one line per record
-let people: List<Person> = csv.from_str(text.as_str())?
+fn main(): Result<()> {
+    let people = List.from([Person { name: "Ada".to_string(), age: 31 }])
+    let text = csv.to_string(&people)?
+    let decoded = csv.from_str<Person>(text.as_str())?
+    assert_eq(decoded[0].name.as_str(), "Ada")
+    let mut writer = csv.Writer.new()
+    writer.write(&people[0])?
+    let mut raw = csv.Writer.new()
+    let fields = List.from(["A".to_string()])
+    raw.write_row(&fields)?
+    Result.Ok(())
+}
 ```
 
 ## Surface
 
 ```
-fn to_string<T: Serialize>(records: List<T>): Result<String, DeError>
-fn to_string_with<T: Serialize>(records: List<T>, delimiter: char, has_headers: bool): Result<String, DeError>
+fn to_string<T: Serialize>(records: &List<T>): Result<String, DeError>
+fn to_string_with<T: Serialize>(records: &List<T>, delimiter: char, has_headers: bool): Result<String, DeError>
 fn from_str<T: Deserialize>(text: str): Result<List<T>, DeError>
 fn from_str_with<T: Deserialize>(text: str, delimiter: char, has_headers: bool): Result<List<T>, DeError>
 ```
@@ -35,8 +44,8 @@ The streaming types are public, and they are what the functions above are built 
 Writer.new(): Writer                                                 // commas, a header row, "\n"
 Writer.with_options(delimiter: char, has_headers: bool): Result<Writer, DeError>
 writer.use_crlf()                                                    // end each record with "\r\n"
-writer.write<T: Serialize>(record: T): Result<(), DeError>           // one record
-writer.write_row(fields: List<String>): Result<(), DeError>          // one record of text, no header row
+writer.write<T: Serialize>(record: &T): Result<(), DeError>           // one record
+writer.write_row(fields: &List<String>): Result<(), DeError>          // one record of text, no header row
 writer.take(): String                                                // what was written since the last call
 writer.finish(): String                                              // everything not yet taken
 

@@ -1,13 +1,28 @@
 # Running Radish in a browser
 
-Build a browser example with Carrot; the app's adjacent Wasm and generated
-module are both required. Serve over HTTPS or local loopback for WebGPU.
-Give the canvas a CSS layout size so device pixel ratio changes don't affect
-the layout.
+Start from an empty directory with a matching Carrot SDK and [Radish CLI](../../radish-cli/README.md)
+on PATH. Build a complete static site (no npm install or separate client build):
 
 ```sh
-carrot build --target wasm32-browser packages/radish/browser-examples/counter.ct -o counter.wasm
+radish new counter
+radish bundle --project counter --target wasm32-browser
+unzip counter/target/radish/wasm32-browser/release/bundle/counter-0.1.0-wasm32-browser.zip -d site
+python3 -m http.server 8000 --bind 127.0.0.1 --directory site
 ```
+
+Open `http://127.0.0.1:8000` and click **Count: 0**. It changes to **Count: 1**.
+Deploy the entire extracted directory. Use HTTPS or loopback for WebGPU.
+
+### Embed a guest in your own page
+
+From a Carrot checkout, build the annotated example with the CLI, not a bare
+`carrot build`: the CLI generates the entry point. Keep both generated files.
+
+```sh
+radish app packages/radish/browser-examples/counter.ct counter.wasm --target wasm32-browser
+```
+
+Give the canvas a CSS layout size so device pixel ratio changes don't affect its layout.
 
 ```html
 <canvas id="app" style="width: 100%; height: 18rem" aria-label="Counter"></canvas>
@@ -24,7 +39,7 @@ carrot build --target wasm32-browser packages/radish/browser-examples/counter.ct
 </script>
 ```
 
-Copy `packages/radish/browser/{host,accessibility,input}.mjs` and
+Copy `packages/radish/browser/{host,accessibility,announcements,input}.mjs` and
 `packages/javascript/browser/interop.mjs` together, preserving their relative
 paths. Only these browser modules are needed; the Node/Bun JavaScript adapter
 is not part of this deployment.
@@ -92,3 +107,9 @@ is restricted to inert formatting, with no attributes or resource loading.
 Unsupported and denied operations fail without a plain-text fallback. As
 with other browser capabilities, this adapter does not grant clipboard access
 to a guest on its own.
+
+Generated apps report their next visual or effect deadline to the host. A
+static app parks instead of polling Wasm on every animation frame. Input,
+resize, changes to display scale/visibility, timers, subscriptions and device
+loss wake it; disposing a mount removes its pending callbacks. Older guests
+without a deadline export retain the previous continuous frame loop.
