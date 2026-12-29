@@ -231,6 +231,15 @@ impl Resident {
         } else {
             None
         };
+        let instantiation_depth = if strict_cli {
+            req.get("instantiation_depth")
+                .as_str()
+                .map(|s| s.parse::<usize>())
+                .transpose()
+                .map_err(|_| "invalid instantiation depth")?
+        } else {
+            None
+        };
         let jobs = if strict_cli { req.get("jobs").as_u32().ok_or("missing compile job count")? as usize } else { 1 };
         if strict_cli
             && (req.get("config").as_str() != Some(&config_stamp())
@@ -251,7 +260,9 @@ impl Resident {
         {
             return Err("this package needs the standalone frontend".into());
         }
-        let settings = format!("{profile:?}:{release}:{overflow_checks}:{debug_assertions}:{const_steps:?}:{jobs}");
+        let settings = format!(
+            "{profile:?}:{release}:{overflow_checks}:{debug_assertions}:{const_steps:?}:{instantiation_depth:?}:{jobs}"
+        );
         let identity = shape(&path, mode, &settings, &workspace);
         if let Some(active) = self.sessions.back_mut()
             && active.identity != identity
@@ -273,6 +284,7 @@ impl Resident {
                 overflow_checks,
                 debug_assertions,
                 const_steps,
+                instantiation_depth,
                 jobs,
                 lazy_methods: true,
                 ..Options::default()
@@ -489,6 +501,9 @@ fn cli_request(base: Json, target: &Path, options: &crate::CompileOptions) -> Js
         .with("hyperlinks", render.hyperlinks);
     if let Some(steps) = options.const_steps {
         req = req.with("const_steps", steps.to_string());
+    }
+    if let Some(depth) = options.instantiation_depth {
+        req = req.with("instantiation_depth", depth.to_string());
     }
     req
 }

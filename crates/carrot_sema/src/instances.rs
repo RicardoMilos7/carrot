@@ -1,57 +1,14 @@
 //! Instances of generic types and functions: allocating the struct, enum, or function for one argument list.
 
-use crate::generics::{Bound, Request, nowhere};
-use crate::globals::Globals;
+use crate::generics::{Bound, Request};
+use crate::globals::{Globals, adt_key};
 use crate::impls::MethodScope;
 use crate::resolve::ty_has_error;
 use crate::session::{FnItem, ImplTemplate, Sema};
-use carrot_diag::{Code, Diagnostics, FileId, Span};
+use carrot_diag::{Code, Diagnostics, Span};
 use carrot_syntax::ast;
 use carrot_tir::{self as tir, AdtRef, Ty};
-
-/// Maximum nesting depth of type arguments on a generic instantiation (matches rustc's recursion limit of 128).
-/// Catches runaway recursive generic instantiations after a small fixed number of steps instead of waiting for
-/// the item-count backstop.
-pub(crate) const MAX_TYPE_DEPTH: usize = 128;
-
-/// Minimum observed type-argument nesting depth before a template's instance count is treated as expanding
-/// recursion rather than a wide finite specialization set (issue #1916).
-pub(crate) const EXPANDING_DEPTH_THRESHOLD: usize = 12;
-
-/// Minimum number of distinct type-argument nesting depths observed for a single generic template before the
-/// per-item expanding budget trips (issue #1916). Wide flat specialization sets stay at a few shallow depths.
-pub(crate) const EXPANDING_DEPTH_LEVELS: u32 = 12;
-
-/// Maximum instantiations allowed for a single generic template once it exhibits sustained type-depth growth
-/// (issue #1916).
-pub(crate) const MAX_EXPANDING_INSTANCES_PER_ITEM: usize = 64;
-
-/// Backstop on total functions and types (instances included) to stop exponential branching at shallow depth
-/// (such as `tests/check/err_instance_limit.ct`). Kept well above what a large real program needs (the precompiled
-/// bundle of `std` and official packages plus `tests/driver` exceeds 50,000).
-const MAX_ITEMS: usize = 200_000;
-
-/// Kind of generic template tracked by the per-item monomorphization budget (issue #1916).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum TemplateKind {
-    Adt,
-    Func,
-    Method,
-}
-
-/// Per-template monomorphization statistics used to distinguish expanding recursion from wide finite
-/// specialization sets (issue #1916).
-#[derive(Default)]
-pub(crate) struct TemplateBudget {
-    pub(crate) name: String,
-    pub(crate) count: usize,
-    pub(crate) max_depth: usize,
-    /// Bitmask of observed type-argument nesting depths (`0..=127`).
-    pub(crate) distinct_depths: u128,
-    pub(crate) first_call: Option<Span>,
-    pub(crate) last_call: Option<Span>,
-    pub(crate) last_root_call: Option<Span>,
-}
+use std::hash::{Hash, Hasher};
 
 impl<'t> Sema<'t> {
     /// Makes the struct or enum for a generic type and these arguments, and registers the methods of its impl blocks.
@@ -427,310 +384,471 @@ impl<'t> Sema<'t> {
         );
     }
 
-    fn is_checked_package(&self, package: usize) -> bool {
-        if self.library {
-            package == self.globals.packages.len() - 1
-        } else if let Some(built) = self.built_library {
-            package == built
-        } else {
-            self.globals.packages[package].is_root
-        }
-    }
-
-    fn is_checked_span(&self, span: Span) -> bool {
-        self.globals.modules.iter().find(|m| m.file == span.file).is_some_and(|m| self.is_checked_package(m.package))
-    }
-
-    fn ty_mentions_checked_package(&self, ty: &Ty) -> bool {
-        let mut seen = std::collections::HashSet::new();
-        self.ty_mentions_checked_package_with(ty, &mut seen)
-    }
-
-    fn ty_mentions_checked_package_with(&self, ty: &Ty, seen: &mut std::collections::HashSet<(bool, usize)>) -> bool {
-        match ty {
-            Ty::Struct(r) => {
-                if self.is_checked_package(self.globals.struct_pkg[r.id]) {
-                    return true;
-                }
-                if !seen.insert((false, r.id)) {
-                    return false;
-                }
-                self.globals
-                    .adt_origin
-                    .get(&(false, r.id))
-                    .is_some_and(|(_, args)| args.iter().any(|a| self.ty_mentions_checked_package_with(a, seen)))
-            }
-            Ty::Enum(r) => {
-                if self.is_checked_package(self.globals.enum_pkg[r.id]) {
-                    return true;
-                }
-                if !seen.insert((true, r.id)) {
-                    return false;
-                }
-                self.globals
-                    .adt_origin
-                    .get(&(true, r.id))
-                    .is_some_and(|(_, args)| args.iter().any(|a| self.ty_mentions_checked_package_with(a, seen)))
-            }
-            Ty::Ref { inner, .. } | Ty::Slice(inner) | Ty::Array(inner, _) | Ty::CPtr(inner) | Ty::Heap(inner, _) => {
-                self.ty_mentions_checked_package_with(inner, seen)
-            }
-            Ty::Tuple(ts) => ts.iter().any(|t| self.ty_mentions_checked_package_with(t, seen)),
-            Ty::Fn { sig, .. } => {
-                sig.params.iter().any(|t| self.ty_mentions_checked_package_with(t, seen))
-                    || self.ty_mentions_checked_package_with(&sig.ret, seen)
-            }
-            Ty::Any(a) => a.args.iter().any(|t| self.ty_mentions_checked_package_with(t, seen)),
-            Ty::Projection { self_ty, args, .. } => {
-                self.ty_mentions_checked_package_with(self_ty, seen)
-                    || args.iter().any(|t| self.ty_mentions_checked_package_with(t, seen))
-            }
-            Ty::TryFromError { self_ty: a, source: b } | Ty::FieldOf { base: a, name: b } => {
-                self.ty_mentions_checked_package_with(a, seen) || self.ty_mentions_checked_package_with(b, seen)
-            }
-            _ => false,
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn check_monomorph_budget(
-        &mut self,
-        kind: TemplateKind,
-        template: usize,
-        args: &[Ty],
-        extra: Option<&Ty>,
-        what: &str,
-        name: &str,
-        decl_span: Span,
-        call_span: Option<Span>,
-        diags: &mut Diagnostics,
-    ) -> bool {
-        let mut depth = self.globals.max_type_depth(args);
-        if let Some(ty) = extra {
-            depth = depth.max(self.globals.ty_depth(ty));
-        }
-        if depth > MAX_TYPE_DEPTH {
-            if !std::mem::replace(&mut self.instance_limit_reported, true) {
-                let mut all = args.to_vec();
-                all.extend(extra.cloned());
-                self.globals.report_depth_limit(diags, call_span, what, name, decl_span, &all, depth);
-            }
-            return false;
-        }
-        // Only charge instantiations driven by the checked package(s) to the per-item expanding budget so
-        // precompiled library builds and from-source builds account identically (check_ctlib).
-        let in_checked = self.is_checked_span(decl_span)
-            || call_span.is_some_and(|s| self.is_checked_span(s))
-            || args.iter().chain(extra).any(|t| self.ty_mentions_checked_package(t));
-        if !in_checked {
-            return true;
-        }
-        let is_root = call_span.is_some_and(|s| self.globals.is_root_span(s));
-        let budget = self
-            .template_budgets
-            .entry((kind, template))
-            .or_insert_with(|| TemplateBudget { name: name.to_string(), ..TemplateBudget::default() });
-        budget.count += 1;
-        budget.max_depth = budget.max_depth.max(depth);
-        budget.distinct_depths |= 1u128 << depth.min(127);
-        if budget.first_call.is_none() {
-            budget.first_call = call_span;
-        }
-        if call_span.is_some() {
-            budget.last_call = call_span;
-        }
-        if is_root {
-            budget.last_root_call = call_span;
-        }
-        let distinct_levels = budget.distinct_depths.count_ones();
-        let count = budget.count;
-        let max_depth = budget.max_depth;
-        let first_call = budget.first_call;
-        let last_call = budget.last_root_call.or(budget.last_call);
-        if count >= MAX_EXPANDING_INSTANCES_PER_ITEM
-            && max_depth >= EXPANDING_DEPTH_THRESHOLD
-            && distinct_levels >= EXPANDING_DEPTH_LEVELS
-        {
-            if !std::mem::replace(&mut self.instance_limit_reported, true) {
-                let mut all = args.to_vec();
-                all.extend(extra.cloned());
-                self.globals.report_expanding_budget(
-                    diags,
-                    last_call.or(call_span),
-                    first_call,
-                    what,
-                    name,
-                    decl_span,
-                    &all,
-                    count,
-                    max_depth,
-                    distinct_levels,
-                );
-            }
-            return false;
-        }
-        true
-    }
-
-    fn check_drain_depth(
-        &mut self,
-        args: &[Ty],
-        extra: Option<&Ty>,
-        what: &str,
-        name: &str,
-        decl_span: Span,
-        diags: &mut Diagnostics,
-    ) -> bool {
-        let mut depth = self.globals.max_type_depth(args);
-        if let Some(ty) = extra {
-            depth = depth.max(self.globals.ty_depth(ty));
-        }
-        if depth <= MAX_TYPE_DEPTH {
-            return true;
-        }
-        if !std::mem::replace(&mut self.instance_limit_reported, true) {
-            let mut all = args.to_vec();
-            all.extend(extra.cloned());
-            self.globals.report_depth_limit(diags, None, what, name, decl_span, &all, depth);
-        }
-        false
-    }
-
     /// Allocates what the last pass asked for. Returns whether anything was allocated, which means the pass has to
     /// be repeated.
     ///
-    /// At the instance limit it reports the error once and allocates nothing more. What it already allocated still
-    /// counts as allocated (the result is `true`), so the next pass resolves those instances before any body is
-    /// checked against them; the requests it drops come back as `Error` types, which add no diagnostics of their own.
-    pub(crate) fn drain(&mut self, file: FileId, diags: &mut Diagnostics) -> bool {
+    /// Every request that is not part of a recursion that grows is allocated. The ones that are go through
+    /// [`Chains::width`]: only the longest chains go on while a recursion runs, so one that never ends reaches the
+    /// limit before its branches fill the memory (`spec/monomorphization.md`, MI4). The others wait for a later pass.
+    ///
+    /// Past the limit it reports the error once, as the only diagnostic of `diags`, and allocates nothing more. What it
+    /// already allocated still counts as allocated (the result is `true`), so the next pass resolves those instances
+    /// before any body is checked against them; the requests it drops come back as `Error` types, which add no
+    /// diagnostics of their own.
+    pub(crate) fn drain(&mut self, diags: &mut Diagnostics) -> bool {
+        self.globals.claim_requests(None);
         let requests = std::mem::take(&mut *self.globals.requests.borrow_mut());
-        // Nothing is allocated after a limit was reported. A type that grows with each instance would be asked for
+        let requesters = std::mem::take(&mut *self.globals.requesters.borrow_mut());
+        // Nothing is allocated after the limit was reported. A type that grows with each instance would be asked for
         // again by every pass, and what each pass then costs grows with it.
         if self.instance_limit_reported {
             return false;
         }
         let mut any = false;
-        for r in requests {
-            if self.fn_items.len() + self.globals.structs.len() + self.globals.enums.len() > MAX_ITEMS {
-                if !std::mem::replace(&mut self.instance_limit_reported, true) {
-                    let mut top: Vec<(&str, usize, usize)> =
-                        self.template_budgets.values().map(|b| (b.name.as_str(), b.count, b.max_depth)).collect();
-                    top.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
-                    let d = diags.error(
-                        Code::INSTANTIATION_LIMIT,
-                        nowhere(file),
-                        "too many generic instantiations; a generic type or function may instantiate itself without end",
-                    );
-                    if !top.is_empty() {
-                        let summary: Vec<String> = top
-                            .iter()
-                            .take(4)
-                            .map(|(n, c, depth)| format!("`{n}` ({c} instances, max depth {depth})"))
-                            .collect();
-                        d.note_without_span(format!(
-                            "largest generic instantiation contributors: {}",
-                            summary.join(", ")
-                        ));
-                    }
-                }
+        let mut growing: Vec<(Request, Link)> = Vec::new();
+        for (request, parent) in requests.into_iter().zip(requesters) {
+            if self.is_allocated(&request) {
+                continue;
+            }
+            let link = self.link_for(&request, parent);
+            if link.depth > self.instantiation_depth {
+                self.report_instantiation_depth(&request, link, diags);
                 return any;
             }
-            match r {
-                Request::Adt(template, args, call_span) => {
-                    if !self.globals.adt_instances.contains_key(&(template, args.clone())) {
-                        let (name, decl_span) = {
-                            let g = &self.globals.generic_adts[template];
-                            (g.name.clone(), g.decl_span)
-                        };
-                        if !self.check_monomorph_budget(
-                            TemplateKind::Adt,
-                            template,
-                            &args,
-                            None,
-                            "type",
-                            &name,
-                            decl_span,
-                            call_span,
-                            diags,
-                        ) {
-                            return any;
-                        }
-                        self.allocate_adt(template, args, diags);
-                        any = true;
-                    }
-                }
-                // A body checked before an instance it names exists sees `Error` in its place, and may ask for a
-                // function of that type. That is not an instance of the program: the next round asks again.
-                Request::Func(_, ref args) | Request::Method(_, ref args) if args.iter().any(ty_has_error) => {}
-                Request::Func(template, args) => {
-                    if !self.globals.fn_instances.contains_key(&(template, args.clone())) {
-                        let (name, decl_span) = {
-                            let g = &self.globals.generic_fns[template];
-                            (g.name.clone(), self.globals.fn_spans[g.identity.0])
-                        };
-                        let call_span =
-                            self.globals.call_origins.borrow().get(&(false, template, args.clone())).copied();
-                        if !self.check_monomorph_budget(
-                            TemplateKind::Func,
-                            template,
-                            &args,
-                            None,
-                            "function",
-                            &name,
-                            decl_span,
-                            call_span,
-                            diags,
-                        ) {
-                            return any;
-                        }
-                        self.allocate_fn(template, args);
-                        any = true;
-                    }
-                }
-                Request::Method(template, args) => {
-                    if !self.globals.method_instances.contains_key(&(template, args.clone())) {
-                        let (name, decl_span, self_ty) = {
-                            let t = &self.tpl.methods[template];
-                            (t.name.clone(), t.decl.name.span, t.self_ty.clone())
-                        };
-                        let call_span =
-                            self.globals.call_origins.borrow().get(&(true, template, args.clone())).copied();
-                        if !self.check_monomorph_budget(
-                            TemplateKind::Method,
-                            template,
-                            &args,
-                            self_ty.as_ref(),
-                            "method",
-                            &name,
-                            decl_span,
-                            call_span,
-                            diags,
-                        ) {
-                            return any;
-                        }
-                        self.allocate_method(template, args);
-                        any = true;
-                    }
-                }
-                Request::DeferredMethod(key, name) => {
-                    any |= self.create_deferred_method(key, name, diags);
-                }
-                Request::BuiltinMethodTemplate { iface, method, self_ty, iface_args } => {
-                    let key = (iface, method, self_ty.clone(), iface_args.clone());
-                    if !self.globals.builtin_method_templates.contains_key(&key) {
-                        let (name, decl_span) = {
-                            let decl = &self.tpl.ifaces[iface].methods[method].decl;
-                            (format!("{}.{}", self.globals.interfaces[iface].name, decl.name.name), decl.name.span)
-                        };
-                        if !self.check_drain_depth(&iface_args, Some(&self_ty), "method", &name, decl_span, diags) {
-                            return any;
-                        }
-                        self.allocate_builtin_template(iface, method, self_ty, iface_args, diags);
-                        any = true;
-                    }
-                }
+            if link.depth == 0 {
+                any |= self.allocate(request, link, diags);
+            } else {
+                growing.push((request, link));
             }
         }
-        any
+        let longest = growing.iter().map(|(_, link)| link.length).max().unwrap_or(0);
+        let depth = growing.iter().map(|(_, link)| link.depth).max().unwrap_or(0);
+        let width = self.chains.width(longest, depth, growing.len());
+        if growing.len() > width {
+            growing.sort_by_key(|(_, link)| std::cmp::Reverse(link.length));
+        }
+        let mut allocated = 0;
+        for (request, link) in growing {
+            // What is left out is asked for again: an item that names a missing instance is resolved or checked again.
+            if allocated == width {
+                break;
+            }
+            allocated += usize::from(self.allocate(request, link, diags));
+        }
+        any || allocated > 0
     }
+
+    /// Whether there is nothing to allocate for `request`.
+    fn is_allocated(&self, request: &Request) -> bool {
+        match request {
+            Request::Adt(template, args, _) => self.globals.adt_instances.contains_key(&(*template, args.clone())),
+            // A body checked before an instance it names exists sees `Error` in its place, and may ask for a function
+            // of that type. That is not an instance of the program: the next round asks again.
+            Request::Func(_, args) | Request::Method(_, args) if args.iter().any(ty_has_error) => true,
+            Request::Func(template, args) => self.globals.fn_instances.contains_key(&(*template, args.clone())),
+            Request::Method(template, args) => self.globals.method_instances.contains_key(&(*template, args.clone())),
+            Request::DeferredMethod(key, name) => {
+                self.globals.methods.get(*key, name).is_none_or(|m| m.created().is_some())
+            }
+            Request::BuiltinMethodTemplate { iface, method, self_ty, iface_args } => {
+                let key = (*iface, *method, self_ty.clone(), iface_args.clone());
+                self.globals.builtin_method_templates.contains_key(&key)
+            }
+        }
+    }
+
+    /// Allocates what `request` asks for, at `link` of its chain. Returns whether there was anything to allocate: two
+    /// passes, or two bodies of one, can ask for the same instance.
+    fn allocate(&mut self, request: Request, link: Link, diags: &mut Diagnostics) -> bool {
+        if self.is_allocated(&request) {
+            return false;
+        }
+        let index = self.chains.links.len();
+        let first_fn = self.fn_items.len();
+        self.chains.links.push(link);
+        match request {
+            Request::Adt(template, args, _) => {
+                let key = (template, args.clone());
+                self.allocate_adt(template, args, diags);
+                let made = self.globals.adt_instances[&key];
+                self.chains.adts.insert(made, index);
+                // Its methods are found through the type (`Sema::link_of_fn`).
+                self.chains.links[index].made = Made::Adt(made);
+                self.globals.claim_requests(Some(index));
+                return true;
+            }
+            Request::Func(template, args) => self.allocate_fn(template, args),
+            Request::Method(template, args) => self.allocate_method(template, args),
+            Request::DeferredMethod(key, name) => {
+                self.create_deferred_method(key, name, diags);
+            }
+            Request::BuiltinMethodTemplate { iface, method, self_ty, iface_args } => {
+                self.allocate_builtin_template(iface, method, self_ty, iface_args, diags);
+            }
+        }
+        self.chains.links[index].made = Made::Func(first_fn);
+        for id in first_fn..self.fn_items.len() {
+            self.chains.fns.insert(id, index);
+        }
+        self.globals.claim_requests(Some(index));
+        true
+    }
+
+    /// The link of the instance function `id` belongs to: its own, or that of the type it is a method of. `None` for
+    /// code that is not generic, and for an instance an earlier round made (`spec/ctlib.md`, CL11).
+    pub(crate) fn link_of_fn(&self, id: usize) -> Option<usize> {
+        if let Some(&link) = self.chains.fns.get(&id) {
+            return Some(link);
+        }
+        if self.chains.adts.is_empty() {
+            return None;
+        }
+        self.link_of_adt(adt_key(self.fn_items[id].self_ty.as_ref()?)?)
+    }
+
+    pub(crate) fn link_of_adt(&self, key: (bool, usize)) -> Option<usize> {
+        self.chains.adts.get(&key).copied()
+    }
+
+    /// The link `request` gets when the instance at `parent` asks for it.
+    fn link_for(&self, request: &Request, parent: Option<usize>) -> Link {
+        let (template, args, self_ty) = match request {
+            Request::Adt(template, args, _) => (TemplateKey::Adt(*template), &args[..], None),
+            Request::Func(template, args) => (TemplateKey::Func(*template), &args[..], None),
+            Request::Method(template, args) => {
+                let t = &self.tpl.methods[*template];
+                (TemplateKey::Method(std::ptr::from_ref(t.decl).addr()), &args[..], t.self_ty.clone())
+            }
+            Request::DeferredMethod(key, name) => {
+                let decl = self.globals.methods.get(*key, name).and_then(|m| match m.func {
+                    crate::methods::Func::Deferred(source) => self.deferred_srcs[source].as_ref(),
+                    _ => None,
+                });
+                let template = decl.map_or(0, |d| std::ptr::from_ref(d.decl).addr());
+                (TemplateKey::Method(template), &[][..], decl.map(|d| d.self_ty.clone()))
+            }
+            Request::BuiltinMethodTemplate { iface, method, self_ty, iface_args } => {
+                let decl = &self.tpl.ifaces[*iface].methods[*method].decl;
+                (TemplateKey::Method(std::ptr::from_ref(decl).addr()), &iface_args[..], Some(self_ty.clone()))
+            }
+        };
+        let call = match request {
+            Request::Adt(_, _, call) => *call,
+            Request::Func(template, args) => {
+                self.globals.call_origins.borrow().get(&(false, *template, args.clone())).copied()
+            }
+            Request::Method(template, args) => {
+                self.globals.call_origins.borrow().get(&(true, *template, args.clone())).copied()
+            }
+            _ => None,
+        };
+        let size = self.globals.type_size(args.iter().chain(&self_ty));
+        let mut link = Link {
+            template,
+            parent,
+            length: 1,
+            depth: 0,
+            nesting: size.nesting,
+            values: size.values,
+            call,
+            made: Made::Nothing,
+        };
+        let Some(parent) = parent else { return link };
+        link.length = self.chains.links[parent].length + 1;
+        if let Some(outer) = self.chains.from(parent).find(|outer| outer.template == template) {
+            let grows = size.nesting > outer.nesting || (size.values != 0 && size.values != outer.values);
+            link.depth = outer.depth + usize::from(grows);
+            link.nesting = size.nesting.max(outer.nesting);
+        }
+        link
+    }
+
+    /// Reports `E0181` for `request`, whose `link` is past the limit, in place of everything `diags` holds: what else a
+    /// pass found follows from the instances that are missing.
+    fn report_instantiation_depth(&mut self, request: &Request, link: Link, diags: &mut Diagnostics) {
+        self.instance_limit_reported = true;
+        *diags = Diagnostics::default();
+        let limit = self.instantiation_depth;
+        let globals = &self.globals;
+        let method_name = |self_ty: &Ty, name: &str| format!("{self_ty}.{name}");
+        let (what, name, instance, decl) = match request {
+            Request::Adt(template, args, _) => {
+                let g = &globals.generic_adts[*template];
+                ("type", g.name.clone(), Globals::instance_name(&g.name, args), g.decl_span)
+            }
+            Request::Func(template, args) => {
+                let g = &globals.generic_fns[*template];
+                ("function", g.name.clone(), Globals::instance_name(&g.name, args), globals.fn_spans[g.identity.0])
+            }
+            Request::Method(template, args) => {
+                let t = &self.tpl.methods[*template];
+                let name = t.decl.name.name.clone();
+                ("method", name, Globals::instance_name(&t.name, args), t.decl.name.span)
+            }
+            Request::DeferredMethod(key, name) => {
+                let method = globals.methods.get(*key, name).expect("a deferred method is registered");
+                let ty = match key {
+                    (true, id) => Ty::Enum(globals.enum_refs[*id].clone()),
+                    (false, id) => Ty::Struct(globals.struct_refs[*id].clone()),
+                };
+                ("method", name.clone(), method_name(&ty, name), method.span)
+            }
+            Request::BuiltinMethodTemplate { iface, method, self_ty, .. } => {
+                let name = &self.tpl.ifaces[*iface].methods[*method].decl.name;
+                ("method", name.name.clone(), method_name(self_ty, &name.name), name.span)
+            }
+        };
+        let chain: Vec<&Link> = link.parent.into_iter().flat_map(|parent| self.chains.from(parent)).collect();
+        // The nearest place in the program's own packages: a use there is what its reader can change, or else a
+        // declaration there that takes part.
+        let own_call = std::iter::once(&link)
+            .chain(chain.iter().copied())
+            .find_map(|l| l.call.filter(|&s| globals.is_root_span(s)));
+        let own_decl = || {
+            std::iter::once(decl)
+                .chain(chain.iter().filter_map(|l| self.declaration_of(l)))
+                .find(|&span| globals.is_root_span(span))
+        };
+        let span = own_call.or_else(own_decl).or(link.call).unwrap_or(decl);
+        let d = diags.error(
+            Code::INSTANTIATION_LIMIT,
+            span,
+            format!(
+                "recursion limit reached while instantiating `{name}`: the generic {what} instantiates itself with ever larger arguments, more than {limit} levels deep"
+            ),
+        );
+        d.label(span, format!("instantiates `{name}` past the limit of {limit}"));
+        if decl != span {
+            d.label(decl, format!("generic {what} `{name}` declared here"));
+        }
+        // From the first instance, which code that is not generic asked for, to the last.
+        const FIRST: usize = 4;
+        const LAST: usize = 2;
+        let mut shown: Vec<String> = Vec::new();
+        for (i, l) in chain.iter().rev().enumerate() {
+            if i < FIRST || i + LAST > chain.len() {
+                let name = match l.made {
+                    Made::Func(id) => self.fn_items[id].name.as_str(),
+                    Made::Adt((true, id)) => globals.enums[id].name.as_str(),
+                    Made::Adt((false, id)) => globals.structs[id].name.as_str(),
+                    Made::Nothing => continue,
+                };
+                shown.push(format!("`{}`", shorten(name)));
+            } else if i == FIRST {
+                shown.push(format!("({} more)", chain.len() + 1 - FIRST - LAST));
+            }
+        }
+        shown.push(format!("`{}`", shorten(&instance)));
+        d.help(format!("instantiation chain, each made by the one before: {}", shown.join(" -> ")));
+        d.help(
+            "make the recursion use the same type arguments at every step, for example behind `any Interface`, so that it ends",
+        );
+        d.help(format!(
+            "if it does end, raise the limit: `--instantiation-depth {0}`, or `instantiation-depth = {0}` in `[package]` of `carrot.toml`",
+            limit.saturating_mul(2)
+        ));
+    }
+
+    /// Where the generic of `link` is declared.
+    fn declaration_of(&self, link: &Link) -> Option<Span> {
+        match link.made {
+            Made::Func(id) => Some(self.globals.fn_spans[id]),
+            Made::Adt(key) => {
+                self.globals.adt_origin.get(&key).map(|(template, _)| self.globals.generic_adts[*template].decl_span)
+            }
+            Made::Nothing => None,
+        }
+    }
+}
+
+/// How deep a generic may instantiate itself with ever larger arguments, unless `--instantiation-depth` or the
+/// manifest says otherwise (`spec/monomorphization.md`, MI3). The same as rustc's recursion limit.
+pub const DEFAULT_INSTANTIATION_DEPTH: usize = 128;
+
+/// The declaration an instance is made from. A method is known by its declaration's address, which the instances of its
+/// type share.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TemplateKey {
+    Adt(usize),
+    Func(usize),
+    Method(usize),
+}
+
+/// What was allocated for a link, for diagnostics.
+#[derive(Clone, Copy)]
+enum Made {
+    Nothing,
+    Func(usize),
+    Adt((bool, usize)),
+}
+
+/// One instance of a generic, and the instance whose signature, fields, or body asked for it first.
+pub(crate) struct Link {
+    template: TemplateKey,
+    /// `None` when code that is not generic asked for it.
+    parent: Option<usize>,
+    /// How many instances the chain has up to this one.
+    length: usize,
+    /// How many times the chain instantiated this template with larger arguments than before: what the limit bounds
+    /// (`spec/monomorphization.md`, MI2).
+    depth: usize,
+    /// The deepest type arguments the chain gave this template.
+    nesting: usize,
+    /// The const arguments, see [`TypeSize::values`].
+    values: u64,
+    /// The call or the type that asked for it.
+    call: Option<Span>,
+    made: Made,
+}
+
+/// The instances this round made, each with the one that asked for it (`spec/monomorphization.md`).
+#[derive(Default)]
+pub(crate) struct Chains {
+    links: Vec<Link>,
+    /// The link of each function made for a request; a method made with its type has none.
+    fns: tir::FxHashMap<usize, usize>,
+    adts: tir::FxHashMap<(bool, usize), usize>,
+    /// The longest chain of a growing recursion so far.
+    longest: usize,
+    /// How many passes since it got longer left instances waiting.
+    stalled: usize,
+}
+
+impl Chains {
+    /// How many of the `waiting` instances of growing recursions a pass allocates, when the longest chain of them has
+    /// `longest` instances and the deepest is `depth` deep (MI4). The deeper the recursion, the fewer: at a small depth all of them, as in most programs, and far down
+    /// enough to follow a few branches. While the chains get longer they may be endless. When they have not for a few
+    /// passes, what waits is a finite set, or what a chain needs to go on, and more of it is let through.
+    fn width(&mut self, longest: usize, depth: usize, waiting: usize) -> usize {
+        const AT_DEPTH_1: usize = 256;
+        const LEAST: usize = 2;
+        const PASSES_PER_STEP: usize = 4;
+        if longest > self.longest {
+            self.longest = longest;
+            self.stalled = 0;
+        }
+        let start = (AT_DEPTH_1 / depth.saturating_mul(depth).max(1)).max(LEAST);
+        let width = start << (self.stalled / PASSES_PER_STEP).min(32);
+        if waiting > width {
+            self.stalled += 1;
+        }
+        width
+    }
+
+    /// The links from `start` back to the first of its chain.
+    fn from(&self, start: usize) -> impl Iterator<Item = &Link> {
+        std::iter::successors(Some(&self.links[start]), |link| link.parent.map(|parent| &self.links[parent]))
+    }
+}
+
+/// How large the arguments of an instance are. A generic that instantiates itself without end has arguments that nest
+/// ever deeper, or const arguments that change.
+#[derive(Default)]
+pub(crate) struct TypeSize {
+    /// The nesting depth: 0 for `i32`, 1 for `List<i32>`.
+    pub(crate) nesting: usize,
+    /// A hash of the const arguments, the array lengths, and the `impl` return types in it; 0 when it has none.
+    values: u64,
+}
+
+/// Measures types, each struct, enum, and function type once: a type can hold the same one in many places.
+struct Measure<'g> {
+    globals: &'g Globals,
+    adts: tir::FxHashMap<(bool, usize), usize>,
+    sigs: tir::FxHashMap<usize, usize>,
+    values: u64,
+}
+
+impl Measure<'_> {
+    fn note(&mut self, value: impl std::hash::Hash) {
+        let mut h = std::hash::DefaultHasher::new();
+        (self.values, value).hash(&mut h);
+        self.values = h.finish().max(1);
+    }
+
+    fn deepest<'a>(&mut self, types: impl IntoIterator<Item = &'a Ty>) -> usize {
+        types.into_iter().map(|t| self.nesting(t)).max().unwrap_or(0)
+    }
+
+    fn nesting(&mut self, ty: &Ty) -> usize {
+        match ty {
+            Ty::Ref { inner, .. } | Ty::Slice(inner) | Ty::CPtr(inner) => 1 + self.nesting(inner),
+            Ty::Array(inner, len) => {
+                self.note(len);
+                1 + self.nesting(inner)
+            }
+            Ty::Heap(inner, alloc) => 1 + self.deepest(std::iter::once(&**inner).chain(alloc.allocator_ty())),
+            Ty::Tuple(types) => 1 + self.deepest(types),
+            Ty::Fn { sig, .. } => {
+                let key = std::sync::Arc::as_ptr(sig).addr();
+                if let Some(&known) = self.sigs.get(&key) {
+                    return known;
+                }
+                let nesting = 1 + self.deepest(sig.params.iter().chain([&*sig.ret]));
+                self.sigs.insert(key, nesting);
+                nesting
+            }
+            Ty::Any(any) => 1 + self.deepest(&any.args),
+            Ty::Projection { self_ty, args, .. } => 1 + self.deepest(args.iter().chain([&**self_ty])),
+            Ty::TryFromError { self_ty: a, source: b } | Ty::FieldOf { base: a, name: b } => {
+                1 + self.deepest([&**a, &**b])
+            }
+            Ty::Const(value) => {
+                self.note(value);
+                0
+            }
+            Ty::ConstStr(value) => {
+                self.note(value);
+                0
+            }
+            Ty::Struct(_) | Ty::Enum(_) => {
+                let globals = self.globals;
+                let Some(key) = adt_key(ty) else { return 0 };
+                if let Some(&known) = self.adts.get(&key) {
+                    return known;
+                }
+                let nesting = match globals.adt_origin.get(&key) {
+                    Some((_, args)) => 1 + self.deepest(args),
+                    None => {
+                        // Each instance of a function that returns `impl Interface` has a return type of its own.
+                        if globals.opaque_of(ty).is_some() {
+                            self.note(key.1);
+                        }
+                        0
+                    }
+                };
+                self.adts.insert(key, nesting);
+                nesting
+            }
+            _ => 0,
+        }
+    }
+}
+
+impl Globals {
+    /// How large `types` are together.
+    pub(crate) fn type_size<'a>(&self, types: impl IntoIterator<Item = &'a Ty>) -> TypeSize {
+        let mut measure = Measure { globals: self, adts: Default::default(), sigs: Default::default(), values: 0 };
+        let nesting = measure.deepest(types);
+        TypeSize { nesting, values: measure.values }
+    }
+
+    /// Says that the instance `link` asked for the requests made since the last call; `None` is code that is not
+    /// generic. Everything that resolves or checks one item calls it after the item.
+    pub(crate) fn claim_requests(&self, link: Option<usize>) {
+        self.requesters.borrow_mut().resize(self.requests.borrow().len(), link);
+    }
+}
+
+/// The name of an instance, shortened in the middle: a recursion that grows has names without end.
+fn shorten(name: &str) -> String {
+    const START: usize = 48;
+    const END: usize = 12;
+    let count = name.chars().count();
+    if count <= START + END + 3 {
+        return name.to_string();
+    }
+    let start: String = name.chars().take(START).collect();
+    let end: String = name.chars().skip(count - END).collect();
+    format!("{start}...{end}")
 }

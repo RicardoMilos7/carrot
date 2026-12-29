@@ -488,6 +488,19 @@ fn const_steps() -> Arg {
     option("const-steps", "n", "The step budget of each compile-time evaluation (default: 10000000)")
 }
 
+fn instantiation_depth() -> Arg {
+    option("instantiation-depth", "n", "How deep a generic may instantiate itself (default: carrot.toml, then 128)")
+}
+
+/// The value of `--instantiation-depth` (`spec/monomorphization.md`, MI3).
+pub(crate) fn parse_instantiation_depth(value: &str) -> Result<usize, String> {
+    value
+        .parse()
+        .ok()
+        .filter(|&depth| depth > 0)
+        .ok_or_else(|| format!("`--instantiation-depth` needs a positive number, got `{value}`"))
+}
+
 fn release(help: &'static str) -> Arg {
     flag("release", help)
 }
@@ -647,6 +660,7 @@ fn build() -> Command {
                 sanitize(),
                 compile_jobs(),
                 const_steps(),
+                instantiation_depth(),
             ])
             .args(
                 [
@@ -718,6 +732,7 @@ fn run() -> Command {
                 ),
                 compile_jobs(),
                 const_steps(),
+                instantiation_depth(),
             ])
             .args(watch_options())
             .args(verbosity())
@@ -849,6 +864,7 @@ fn test() -> Command {
                     wasm_execution_target(),
                     jobs("Run at most n tests at once, and compile on at most n threads (default: the number of CPUs)"),
                     const_steps(),
+                    instantiation_depth(),
                 ]
                 .map(|arg| arg.help_heading(COMPILATION)),
             )
@@ -890,6 +906,7 @@ fn fuzz() -> Command {
                     offline(),
                     compile_jobs(),
                     const_steps(),
+                    instantiation_depth(),
                 ]
                 .map(|arg| arg.help_heading(COMPILATION)),
             )
@@ -956,6 +973,7 @@ fn bench() -> Command {
                     offline(),
                     jobs("Compile on at most n threads; benches are measured one at a time"),
                     const_steps(),
+                    instantiation_depth(),
                 ]
                 .map(|arg| arg.help_heading(COMPILATION)),
             )
@@ -1002,6 +1020,7 @@ fn check() -> Command {
                 ),
                 jobs("Parse and check on at most n threads (default: CARROT_JOBS, then the number of CPUs)"),
                 const_steps(),
+                instantiation_depth(),
             ])
             .args(
                 [
@@ -1111,6 +1130,7 @@ fn lint() -> Command {
                 all_features(),
                 jobs("Parse and check on at most n threads (default: CARROT_JOBS, then the number of CPUs)"),
                 const_steps(),
+                instantiation_depth(),
             ])
             .after_help(
                 "Levels also come from the [lint] table of carrot.toml (name = \"allow\" | \"warn\" | \"deny\"); \
@@ -1132,6 +1152,7 @@ fn fix() -> Command {
                 flag("allow-dirty", "Write even when the version-control working tree has uncommitted changes"),
                 jobs("Parse and check on at most n threads (default: CARROT_JOBS, then the number of CPUs)"),
                 const_steps(),
+                instantiation_depth(),
             ])
             .after_help(
                 "Fixes apply round after round until nothing changes, conflicting fixes are skipped and reported,                  and a round that would add errors is undone. The touched files are formatted. The behavior is                  spec/fix.md.",
@@ -1236,6 +1257,7 @@ fn doc() -> Command {
                 flag("deny-warnings", "Exit with status 1 when a doc comment has a broken link"),
                 jobs("Parse and check on at most n threads (default: CARROT_JOBS, then the number of CPUs)"),
                 const_steps(),
+                instantiation_depth(),
             ])
             .after_help("The behavior is spec/doc.md."),
     )
@@ -1664,7 +1686,12 @@ fn repl() -> Command {
         Command::new("repl")
             .about("Start an interactive session")
             .override_usage("carrot repl [OPTIONS]")
-            .args([release("Evaluate the way a release build does"), compile_jobs(), const_steps()])
+            .args([
+                release("Evaluate the way a release build does"),
+                compile_jobs(),
+                const_steps(),
+                instantiation_depth(),
+            ])
             .after_help(
                 "The session is one growing program: inputs are items, statements, or expressions, each checked \
                  by the real front end and evaluated by the interpreter; an expression's value prints with \
@@ -1759,6 +1786,7 @@ fn expand() -> Command {
                 flag("no-format", "Print the expansion as built, without running the formatter over it"),
                 compile_jobs(),
                 const_steps(),
+                instantiation_depth(),
             ])
             .after_help(
                 "The output is Carrot source: `carrot check` accepts it wherever it accepted the input. The behavior \
@@ -1786,6 +1814,7 @@ fn asm() -> Command {
                 flag("no-source", "Leave out the interleaved source lines"),
                 compile_jobs(),
                 const_steps(),
+                instantiation_depth(),
             ])
             .after_help("The behavior is spec/inspect.md."),
     )
@@ -1803,6 +1832,7 @@ fn bloat() -> Command {
                 option("format", "human|json", "A table (default) or one JSON object"),
                 compile_jobs(),
                 const_steps(),
+                instantiation_depth(),
             ])
             .after_help("The behavior is spec/inspect.md."),
     )

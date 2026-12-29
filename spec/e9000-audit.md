@@ -79,7 +79,7 @@ and compile-fail tests, or are implemented; nothing here was assigned to a futur
 | A runtime-reserved C symbol, a generic C declaration, or a conflicting declaration signature | `E0163` | `m08_modules/extern_invalid`, `extern_signature_conflict` |
 | A `repr` other tha `: C` | `E0164` | `m08_modules/repr_other` |
 | Type arguments on a non-generic type | `E0180` | `m07_generics/type_args_on_non_generic` |
-| Generic instantiation recursion limit or instance budget reached (`instances-limit`, #1159) | `E0181` | `m07_generics/recursion_limit`, `check/err_instance_limit` |
+| Generic instantiation recursion limit reached (`instances-limit`, #1159) | `E0181` | `m07_generics/recursion_limit`, `check/err_instance_limit` |
 | A string literal pattern, which the grammar's `Literal` already includes | implemented (no code) | `m04_data/unit/src/string_patterns`, `m04_data/nonexhaustive_string` |
 | An inclusive slice range (`s[a..=b]`), which `spec/stdlib.md` already promises | implemented (no code) | `m09_stdlib/unit/src/slice_inclusive` |
 | Comparing strings, a branch made unreachable when string ordering landed | removed (dead code) | `std/src/text` |

@@ -17,7 +17,7 @@ use crate::follow_on::{self, declared_names};
 use crate::package::{self, Workspace};
 use crate::reparse;
 use crate::stats::{Counters, RevisionStats};
-use carrot_diag::{Diagnostic, Diagnostics, FileId, Severity, SourceMap};
+use carrot_diag::{Code, Diagnostic, Diagnostics, FileId, Severity, SourceMap};
 use carrot_sema::library::{self, Library};
 use carrot_sema::{CheckCache, Edit};
 use carrot_syntax::ast;
@@ -43,6 +43,9 @@ pub struct Options {
     pub debug_assertions: bool,
     /// The step budget of each compile-time evaluation; `None` is the default (`spec/const-eval.md`, CE8).
     pub const_steps: Option<u64>,
+    /// How deep a generic may instantiate itself (`spec/monomorphization.md`, MI3); `None` takes the largest
+    /// `instantiation-depth` of the manifests, or the default.
+    pub instantiation_depth: Option<usize>,
     /// Keep checked bodies between analyses. A language server or an editor wants this; a one-shot batch build
     /// (`carrot build`) turns it off, because it will never ask a second question.
     pub no_cache: bool,
@@ -72,6 +75,7 @@ impl Default for Options {
             overflow_checks: true,
             debug_assertions: true,
             const_steps: None,
+            instantiation_depth: None,
             no_cache: false,
             jobs: 0,
             lazy_methods: false,
@@ -178,6 +182,8 @@ struct Layout {
     entry_module: usize,
     /// The entry package's `[package] version`, empty when it has none.
     version: String,
+    /// The largest `[package] instantiation-depth` of the packages (`spec/monomorphization.md`, MI3).
+    instantiation_depth: Option<usize>,
 }
 
 impl Layout {
@@ -287,6 +293,7 @@ impl Db {
                     .get(workspace.entry_package)
                     .and_then(|p| p.version.clone())
                     .unwrap_or_default(),
+                instantiation_depth: workspace.packages.iter().filter_map(|p| p.instantiation_depth).max(),
             },
             check_cache,
             memory: crate::memory::MemoryCache::default(),
@@ -924,6 +931,7 @@ impl Db {
         }
         let packages = sema_packages(&self.layout, |file| &parsed[file.0 as usize].ast);
         self.check_cache.set_cancel(Some(self.cancel.0.clone()));
+        self.check_cache.set_instantiation_depth(self.options.instantiation_depth.or(self.layout.instantiation_depth));
         carrot_check::set_jobs(if self.options.jobs > 0 { self.options.jobs } else { env_jobs().unwrap_or(0) });
         // A debug build records error trace frames; `--release` records none (`spec/errors.md`, ERR7).
         let on_libraries = self.on_libraries();
@@ -954,7 +962,11 @@ impl Db {
         // The memory checks run even when type checking failed, to report every error in the program.
         let memory_start = std::time::Instant::now();
         let mut memory = Diagnostics::default();
-        self.memory.check(&mut program, self.check_cache.body_keys(), &mut memory, &mut self.last);
+        // A program past the instantiation limit lacks the instances it was not given, and what the checks would report
+        // follows from that (`spec/monomorphization.md`, MI5).
+        if !diags.iter().any(|d| d.code == Code::INSTANTIATION_LIMIT) {
+            self.memory.check(&mut program, self.check_cache.body_keys(), &mut memory, &mut self.last);
+        }
         self.last.timings.memory_checks = memory_start.elapsed();
         self.counters.memory_checked += self.last.memory_checked.len();
         self.counters.memory_reused += self.last.memory_reused;
@@ -1334,6 +1346,7 @@ impl Libraries {
             !self.options.release,
             sources,
             carrot_check::check_bodies,
+            self.options.instantiation_depth.or(self.layout.instantiation_depth),
             &mut diags,
         ) else {
             return Err("the package does not check as a library".to_string());

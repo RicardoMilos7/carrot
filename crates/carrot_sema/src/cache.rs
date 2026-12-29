@@ -512,6 +512,7 @@ pub struct CheckCache {
     generation: u64,
     stats: CheckStats,
     cancel: Option<Arc<AtomicBool>>,
+    instantiation_depth: Option<usize>,
     keys: BodyKeys,
     /// What [`CheckCache::read`] read, until a run asks for it.
     kept: Option<Kept>,
@@ -531,6 +532,7 @@ impl CheckCache {
             generation: 0,
             stats: CheckStats::default(),
             cancel: None,
+            instantiation_depth: None,
             keys: BodyKeys::default(),
             kept: None,
             one_run: false,
@@ -565,6 +567,16 @@ impl CheckCache {
     /// The flag a run polls between bodies; setting it makes [`crate::check_cached`] return `None`.
     pub fn set_cancel(&mut self, cancel: Option<Arc<AtomicBool>>) {
         self.cancel = cancel;
+    }
+
+    /// How deep a run lets a generic instantiate itself (`spec/monomorphization.md`, MI3); `None` is the default. It is
+    /// not part of what a kept body depends on: the limit ends a run, and changes no body.
+    pub fn set_instantiation_depth(&mut self, depth: Option<usize>) {
+        self.instantiation_depth = depth;
+    }
+
+    pub(crate) fn instantiation_depth(&self) -> usize {
+        self.instantiation_depth.unwrap_or(crate::instances::DEFAULT_INSTANTIATION_DEPTH)
     }
 
     /// What the last run checked and reused.
@@ -981,6 +993,7 @@ impl CheckCache {
     pub(crate) fn detached(&self) -> CheckCache {
         let mut cache = CheckCache::disabled();
         cache.set_cancel(self.cancel.clone());
+        cache.set_instantiation_depth(self.instantiation_depth);
         cache
     }
 

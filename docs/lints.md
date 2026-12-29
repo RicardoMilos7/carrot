@@ -12,7 +12,7 @@ what it means, how to fix it, and a checked example. `carrot lint --list` prints
 
 ```
 carrot lint <file.ct | package directory> [-A <lint>]... [-W <lint>]... [-D <lint>]... [--deny-warnings]
-            [--fix [--dry-run]] [--const-steps <n>] [diagnostics]
+            [--fix [--dry-run]] [--const-steps <n>] [--instantiation-depth <n>] [diagnostics]
 carrot lint --list
 carrot lint --explain <lint>
 ```

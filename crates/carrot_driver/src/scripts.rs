@@ -42,6 +42,7 @@ pub(crate) fn run_script(args: &Args, options: &CompileOptions) -> Option<ExitCo
         || options.emit_deps.is_some()
         || options.pgo_use.is_some()
         || options.const_steps.is_some()
+        || options.instantiation_depth.is_some()
         || carrot_tir::target::is_cross()
         || options.diagnostics.format != carrot_diag::DiagnosticFormat::Human
     {

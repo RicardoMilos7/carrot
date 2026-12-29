@@ -274,6 +274,7 @@ impl Sema<'_> {
         let mut walked_allocators = 0usize;
         demand.drain_registries(&mut walked_vtables, &mut walked_allocators);
 
+        self.globals.claim_requests(None);
         while let Some(i) = demand.worklist.pop_front() {
             if cache.cancelled() {
                 return None;
@@ -333,6 +334,7 @@ impl Sema<'_> {
                     note_closures(&mut closure_keys, Some(key), sink_len, closures.borrow().len());
                 }
             }
+            self.globals.claim_requests(self.link_of_fn(i));
             let Value::Function(mut f) = value else { unreachable!("a function produces a function") };
             // A body taken from the cache comes with what there is to know about it, so its code is not read.
             let facts = cache.facts(key).or_else(|| {

@@ -368,6 +368,7 @@ pub(crate) fn run(words: &[String]) -> ExitCode {
         mode: if args.test.is_some() { crate::EntryMode::Test } else { crate::EntryMode::Build },
         diagnostics: &args.diagnostics,
         const_steps: None,
+        instantiation_depth: None,
         emit_deps: None,
         report_clean: false,
         run_build_scripts: true,

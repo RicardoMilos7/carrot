@@ -1044,9 +1044,10 @@ fn main() {
 
 ## E0181: Generic instantiation recursion limit
 
-Instantiating a generic function, method, or type produced type arguments nested deeper than the compiler's recursion
-limit (`128`), or exceeded the instantiation budget (`50000` items). This happens when a generic function calls itself
-with an ever larger type (such as `W<T>`) or a generic type expands without end during monomorphization.
+A generic function, method, or type instantiates itself with ever larger arguments, more levels deep than the limit of
+128. This happens when a generic function calls itself with a type built from its own parameter (such as `W<T>`), or when
+the fields or methods of a generic type do the same. The number of functions, types, and instances in a program is not
+limited, only the depth of such a recursion.
 
 <!-- error-example: E0181 -->
 ```carrot
@@ -1070,7 +1071,8 @@ fn main() {
 
 **How to fix:** break the type-level recursion so each recursive call uses the same concrete type instead of wrapping
 its type parameter further—for example, box the recursive layer behind `any` or an enum so the static type stays
-fixed across calls.
+fixed across calls. If the recursion does end, only deeper than the limit, raise it with `--instantiation-depth <n>` or
+with `instantiation-depth = <n>` in `[package]` of `carrot.toml` (`spec/monomorphization.md`).
 
 ## E0190: Format specifier that is malformed or does not apply
 

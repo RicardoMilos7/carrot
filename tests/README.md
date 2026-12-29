@@ -462,7 +462,7 @@ unassigned, stale, or owned by a milestone that has shipped.
 | E0172 | An invalid snapshot assertion: an inline snapshot `@"..."` anywhere but the second argument of `assert_snapshot`, or an `assert_snapshot` call that is not a value, an optional inline snapshot, and an optional `display:` given a `bool` literal |
 | E0173 | An invalid `fuzz` block: a parameter list other than exactly one `[u8]` parameter, a result type, or two fuzz blocks of one package with the same name |
 | E0180 | Type arguments given to a type that declares no type parameters |
-| E0181 | Generic instantiation recursion limit reached: a generic type or function instantiates itself past the type-nesting limit or the instantiation budget |
+| E0181 | Generic instantiation recursion limit reached: a generic type, function, or method instantiates itself with ever larger arguments, deeper than the limit (128, or `--instantiation-depth`) |
 | E0190 | Format specifier that is malformed or does not apply to the formatted value |
 | E0191 | Placeholder naming an argument the call does not have |
 | E0192 | Argument of a format call that the format string does not use |

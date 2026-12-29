@@ -1480,20 +1480,20 @@ fn check_check(args: &List<String>): i32 {
         }
     }
 
-    // A constant that needs more steps than the budget.
-    {
+    // Programs past the budget or the limit their directive sets, and within the default one.
+    for source_name in ["budget.ct", "instantiation_depth.ct"] {
         let (output, status) = driver61(
             carrot.as_str(),
             "check",
             &List<String>.from(
-                ["--no-color".to_string(), "--diagnostic-format=short".to_string(), "budget.ct".to_string()],
+                ["--no-color".to_string(), "--diagnostic-format=short".to_string(), source_name.to_string()],
             ),
             check_dir.as_str(),
             &no_envs,
         )
         checker.bump()
         if !(status == 0 && output.len() == 0) {
-            checker.problems.push(format("budget.ct: with the default budget, exit {} and output {:?}", status, output))
+            checker.problems.push(format("{}: with no option, exit {} and output {:?}", source_name, status, output))
         }
     }
 
@@ -2496,6 +2496,10 @@ fn check_check(args: &List<String>): i32 {
         (
             List<String>.from(["--const-steps".to_string(), "0".to_string(), "a.ct".to_string()]),
             "positive number of steps",
+        ),
+        (
+            List<String>.from(["--instantiation-depth".to_string(), "0".to_string(), "a.ct".to_string()]),
+            "positive number",
         ),
         (
             List<String>.from(["--diagnostic-format".to_string(), "xml".to_string(), "a.ct".to_string()]),

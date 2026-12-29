@@ -255,6 +255,7 @@ fn matching(
         || options.profile_cpu
         || options.lto
         || options.const_steps.is_some()
+        || options.instantiation_depth.is_some()
         || options.emit_deps.is_some()
         || crate::timings::is_active()
         || std::env::var_os("CARROT_NO_LIBRARY_CODE").is_some()

@@ -493,6 +493,7 @@ pub(crate) fn run(args: &Args) -> ExitCode {
         mode: EntryMode::Test,
         diagnostics: &args.diagnostics,
         const_steps: args.const_steps,
+        instantiation_depth: args.instantiation_depth,
         emit_deps: None,
         report_clean: false,
         run_build_scripts: true,

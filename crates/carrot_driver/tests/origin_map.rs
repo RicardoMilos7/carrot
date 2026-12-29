@@ -148,10 +148,7 @@ fn main() { println("{expand(1, 20)}") }
     let stderr = String::from_utf8_lossy(&out.stderr);
     let normalized = stderr.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(stderr.contains("E0181"), "expected E0181:\n{stderr}");
-    assert!(
-        normalized.contains("monomorphization budget exceeded") || normalized.contains("recursion limit reached"),
-        "expected budget diagnostic:\n{stderr}"
-    );
+    assert!(normalized.contains("recursion limit reached"), "expected budget diagnostic:\n{stderr}");
     assert!(normalized.contains("instantiation chain"), "expected causal instantiation chain:\n{stderr}");
 
     let _ = std::fs::remove_dir_all(&dir);

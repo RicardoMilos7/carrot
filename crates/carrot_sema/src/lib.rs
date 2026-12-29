@@ -143,6 +143,8 @@ impl EntryMode {
     }
 }
 
+pub use instances::DEFAULT_INSTANTIATION_DEPTH;
+
 /// Type-checks a parsed program. `entry_package` and `entry_module` name the module whose `main` is the program's
 /// entry point (the module index is relative to that package). With [`EntryMode::Test`], the `test` items of the
 /// entry package are declared and checked too, and `main` is not required; that is what `carrot test` builds
@@ -472,7 +474,7 @@ fn library_rounds<'a>(
                 }
                 sema.library_keys = keys[..count].to_vec();
                 sema.library_consts = sema.const_decls.len();
-                sema.template_budgets.clear();
+                sema.chains = Default::default();
                 done = Some((sema, state));
             }
             None if cache.cancelled() => return None,
@@ -504,7 +506,7 @@ fn check_library<'a>(
     sema.library = true;
     sema.start = sema.round_start();
     sema.reset_table_flags();
-    sema.template_budgets.clear();
+    sema.chains = Default::default();
     sema.add_packages(packages, index..index + 1);
     let mut library_diags = Diagnostics::default();
     sema.declare_all(&mut library_diags);
@@ -555,7 +557,7 @@ fn program_round<'a>(
     sema.mode = mode;
     sema.start = sema.round_start();
     sema.reset_table_flags();
-    sema.template_budgets.clear();
+    sema.chains = Default::default();
     let libraries = sema.globals.packages.len();
     sema.add_packages(packages, libraries..packages.len());
     sema.entry = sema.first_module_of(entry_package) + entry_module;
@@ -627,10 +629,12 @@ pub fn library_program(
     traces: bool,
     sources: &SourceMap,
     memory: MemoryCheck,
+    instantiation_depth: Option<usize>,
     diags: &mut Diagnostics,
 ) -> Option<Program> {
     let (reordered, _, chain) = libraries_first(packages, sources)?;
     let mut cache = CheckCache::disabled();
+    cache.set_instantiation_depth(instantiation_depth);
     if layer >= chain.keys.len() {
         return None;
     }
@@ -647,7 +651,7 @@ fn library_only(mut sema: Sema, layer: usize, diags: &mut Diagnostics, cache: &m
     sema.library_program = Some(layer);
     sema.start = sema.round_start();
     sema.reset_table_flags();
-    sema.template_budgets.clear();
+    sema.chains = Default::default();
     sema.declare_all(diags);
     let (functions, consts, closures) = sema.settle(diags, cache)?;
     Some(sema.finish(functions, consts, closures, diags))

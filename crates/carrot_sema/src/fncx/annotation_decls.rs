@@ -469,10 +469,7 @@ impl FnCx<'_> {
         if let Some(&f) = globals.fn_instances.get(&(g, targs.clone())) {
             return Some(f);
         }
-        let declared = globals.fn_spans[info.identity.0];
-        if self.check_instantiation_depth(&targs, None, span, "function", name, Some(declared)) {
-            globals.request_at(Request::Func(g, targs), span);
-        }
+        globals.request_at(Request::Func(g, targs), span);
         None
     }
 

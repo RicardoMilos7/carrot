@@ -317,6 +317,26 @@ a member by path or with `-p <member>` alongside `--example`, `--test`, or `--be
 - `carrot bench` discovers and measures benchmark targets under `benches/`; `carrot bench --bench <name>` runs one benchmark target.
 - `carrot build --bin <name>` (and `carrot run --bin <name>`, `carrot check --bin <name>`) acts on one binary target; `--bins` acts on every binary; `--all-targets` on every target a command builds or checks. With `--all-targets` every target is attempted and a closing line names those that failed.
 
+## Deeply recursive generics
+
+A program may have any number of functions, types, and generic instances. Only a generic that instantiates itself with
+ever larger type arguments has a limit, 128 levels, as such a recursion often has no end. It is reported as `E0181`, with
+the chain of instances. When yours does end, raise the limit for one command, or for the package and everything that
+uses it:
+
+```console
+$ carrot build --instantiation-depth 256 .
+```
+
+```toml
+[package]
+name = "deep"
+instantiation-depth = 256
+```
+
+The option comes before the manifest, and among packages the largest value applies. The rules are in
+[`spec/monomorphization.md`](https://github.com/RicardoMilos7/carrot/blob/main/spec/monomorphization.md).
+
 ## Configuration and environment variables
 
 Settings are read with the following precedence (highest to lowest):

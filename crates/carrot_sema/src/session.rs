@@ -245,10 +245,10 @@ pub(crate) struct Sema<'t> {
     pub(crate) traces: bool,
     /// Whether the generic-instance limit was already reported, so the passes after it do not repeat the error.
     pub(crate) instance_limit_reported: bool,
-    /// Per-template instantiation statistics used to distinguish expanding generic recursion from wide finite
-    /// specialization sets (issue #1916).
-    pub(crate) template_budgets:
-        tir::FxHashMap<(crate::instances::TemplateKind, usize), crate::instances::TemplateBudget>,
+    /// The instances this round made and which of them asked for which.
+    pub(crate) chains: crate::instances::Chains,
+    /// How deep a generic may instantiate itself (`spec/monomorphization.md`, MI3).
+    pub(crate) instantiation_depth: usize,
     /// Whether the inherent methods of a concrete `std` or official-package instance are created only when a lookup
     /// names them (`spec/query.md`, QL12).
     pub(crate) lazy_methods: bool,
@@ -599,7 +599,8 @@ impl<'t> Sema<'t> {
             fuzzes: Vec::new(),
             traces,
             instance_limit_reported: false,
-            template_budgets: Default::default(),
+            chains: Default::default(),
+            instantiation_depth: crate::instances::DEFAULT_INSTANTIATION_DEPTH,
             lazy_methods: false,
             deferred_srcs: Default::default(),
             eager_method_names: Default::default(),
@@ -682,11 +683,6 @@ impl<'t> Sema<'t> {
         self.sig_clean.push(false);
         id
     }
-
-    /// The file diagnostics with no better location point at.
-    pub(crate) fn entry_file(&self) -> FileId {
-        self.globals.modules[self.entry].file
-    }
 }
 
 impl<'a> FnItem<'a> {
@@ -715,7 +711,7 @@ impl<'t> Sema<'t> {
         diags: &mut Diagnostics,
         cache: &mut CheckCache,
     ) -> Option<(tir::LazyVec<'static, tir::Function>, Vec<tir::Const>, Vec<tir::Closure>)> {
-        let file = self.entry_file();
+        self.instantiation_depth = cache.instantiation_depth();
         self.declared_files = crate::cache::fp_of_files(&self.globals.embedded.borrow());
         let mut sig_diags;
         let mut body_diags;
@@ -729,7 +725,7 @@ impl<'t> Sema<'t> {
                 self.resolve_all(&mut sig_diags);
                 // A default method with a newly resolved interface argument needs its signature resolved too.
                 let made_defaults = self.resolve_pending_defaults(&mut alloc_diags, &mut sig_diags);
-                if !self.drain(file, &mut alloc_diags) && !made_defaults {
+                if !self.drain(&mut alloc_diags) && !made_defaults {
                     break;
                 }
             }
@@ -760,7 +756,7 @@ impl<'t> Sema<'t> {
                 &mut self.first_dirty_impl_sig,
                 &mut body_diags,
             );
-            if !self.drain(file, &mut alloc_diags) {
+            if !self.drain(&mut alloc_diags) {
                 // The declarations and bodies are at a fixed point. Only failed arguments can still
                 // be waiting; a later library round must not inherit those pending defaults.
                 self.pending_defaults.clear();
@@ -803,8 +799,15 @@ impl<'t> Sema<'t> {
     ) -> tir::Program {
         // A test or bench build replaces the program's entry point with its dispatcher: the user's `main` is not
         // run, and a package whose items all live in other files needs none.
-        let main = if self.mode.wants_main() && self.library_program.is_none() { self.find_main(diags) } else { None };
-        self.check_declarations(&consts, diags);
+        let main = if self.mode.wants_main() && self.library_program.is_none() && !self.instance_limit_reported {
+            self.find_main(diags)
+        } else {
+            None
+        };
+        // Past the instantiation limit the program is incomplete, and what these would find follows from that.
+        if !self.instance_limit_reported {
+            self.check_declarations(&consts, diags);
+        }
         let mut owners: Vec<Option<u32>> =
             self.frozen_in.iter().map(|&layer| (layer != NOT_FROZEN).then_some(layer)).collect();
         for (id, _) in &self.export_srcs {

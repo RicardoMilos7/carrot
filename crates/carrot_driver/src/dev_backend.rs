@@ -88,6 +88,7 @@ pub(crate) fn automatic_requested(args: &Args, options: &CompileOptions) -> bool
         && options.emit_deps.is_none()
         && args.timings.is_none()
         && options.const_steps.is_none()
+        && options.instantiation_depth.is_none()
         && args.link_libs.is_empty()
         && args.program_args.is_empty()
         && ["CARROT_CODEGEN_UNITS", "CARROT_WHOLE_MODULE", "CARROT_VERIFY_IR"]
@@ -114,6 +115,7 @@ pub(super) fn doc_profile(options: &CompileOptions) -> bool {
         && !options.sanitize.needs_runtime()
         && options.link_libs.is_empty()
         && options.const_steps.is_none()
+        && options.instantiation_depth.is_none()
         && !carrot_tir::target::is_cross()
         && ["CARROT_CODEGEN_UNITS", "CARROT_WHOLE_MODULE", "CARROT_VERIFY_IR"]
             .iter()
