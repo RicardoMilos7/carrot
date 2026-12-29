@@ -480,3 +480,15 @@ and the codegen units of `-v` with `-j 1` and `-j 8`; the cached-executable line
 `crates/carrot_driver/tests/build_progress.rs` checks the default dependency and entry `Compiling`, `Finished`, and
 `Running` lines of `build` and `run`, their ordering, their suppression by `-q`, `-v`, and non-human formats, the
 failed-build output, and that `check` prints no progress lines.
+
+
+### Generated entry glue
+
+Frameworks can use `carrot check ENTRY --entry-append GLUE` or
+`carrot build ENTRY --entry-append GLUE` to supply a generated main or exports
+in the entry module. The compiler does not rewrite either file. An entry
+under the package's `src/`, or directly at its root, still uses that
+package's modules, manifest, features and lock; a loose script still uses
+its own script header. Imports and embedded paths resolve against the
+authored location. Authored and dependency errors retain their source
+coordinates; glue-only errors refer to `GLUE` in text and JSON diagnostics.

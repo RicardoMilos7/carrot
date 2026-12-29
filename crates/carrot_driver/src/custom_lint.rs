@@ -157,6 +157,7 @@ pub(crate) fn run_script(
         emit_ir: None,
         emit: None,
         check_only: false,
+        entry_append: None,
         incremental: false,
         link_libs: &[],
         mode: EntryMode::Build,

@@ -457,6 +457,29 @@ fn load_impl(
     texts: &HashMap<String, String>,
     bin: Option<&str>,
 ) -> Result<Workspace, String> {
+    load_entry(target, require_entry, dev, request, texts, bin, None)
+}
+
+/// Load one file as the binary entry in its original package, even when it is
+/// normally an internal module. Dependency, feature and lock resolution stays in the package.
+pub fn load_generated_entry(
+    dir: &Path,
+    file: &Path,
+    mode: EntryMode,
+    request: &FeatureRequest,
+) -> Result<Workspace, String> {
+    load_entry(dir, true, mode != EntryMode::Build, request, &HashMap::new(), None, Some(file))
+}
+
+fn load_entry(
+    target: &Path,
+    require_entry: bool,
+    dev: bool,
+    request: &FeatureRequest,
+    texts: &HashMap<String, String>,
+    bin: Option<&str>,
+    exact: Option<&Path>,
+) -> Result<Workspace, String> {
     if target.is_dir() {
         let dir = target.canonicalize().map_err(|e| format!("cannot open {}: {e}", target.display()))?;
         // The lockfile of the workspace the package belongs to (or its own, standalone) says which commit each git
@@ -472,31 +495,35 @@ fn load_impl(
             .executable
             .check_bins(&names)
             .map_err(|(line, error)| format!("{}:{line}: {error}", source_path_text(&dir.join(workspace::MANIFEST))))?;
-        let selected_bin = match bin {
-            Some(name) => {
-                let found = bins.iter().find(|b| b.name == name).cloned().ok_or_else(|| {
-                    let known: Vec<&str> = bins.iter().map(|b| b.name.as_str()).collect();
-                    if known.is_empty() {
-                        format!("package `{}` has no binary target `{name}`", loader.nodes[root].manifest.name)
-                    } else {
-                        format!(
-                            "package `{}` has no binary target `{name}`{}; its binaries are: {}",
-                            loader.nodes[root].manifest.name,
-                            suggestion_text(name, &known),
-                            known.join(", ")
-                        )
-                    }
-                })?;
-                Some(found)
-            }
-            None if require_entry && !lib_is_not_source(&loader.nodes[root].manifest.lib) => {
-                if bins.len() == 1 {
-                    Some(bins[0].clone())
-                } else {
-                    bins.iter().find(|b| b.path == dir.join("src/main.ct")).cloned()
+        let selected_bin = if let Some(source) = exact {
+            Some(ResolvedBin { name: loader.nodes[root].manifest.name.clone(), path: source.to_path_buf() })
+        } else {
+            match bin {
+                Some(name) => {
+                    let found = bins.iter().find(|b| b.name == name).cloned().ok_or_else(|| {
+                        let known: Vec<&str> = bins.iter().map(|b| b.name.as_str()).collect();
+                        if known.is_empty() {
+                            format!("package `{}` has no binary target `{name}`", loader.nodes[root].manifest.name)
+                        } else {
+                            format!(
+                                "package `{}` has no binary target `{name}`{}; its binaries are: {}",
+                                loader.nodes[root].manifest.name,
+                                suggestion_text(name, &known),
+                                known.join(", ")
+                            )
+                        }
+                    })?;
+                    Some(found)
                 }
+                None if require_entry && !lib_is_not_source(&loader.nodes[root].manifest.lib) => {
+                    if bins.len() == 1 {
+                        Some(bins[0].clone())
+                    } else {
+                        bins.iter().find(|b| b.path == dir.join("src/main.ct")).cloned()
+                    }
+                }
+                None => None,
             }
-            None => None,
         };
         loader.activate(root, dev, request)?;
         let (mut packages, foreign) = loader.into_packages(None)?;
@@ -504,7 +531,7 @@ fn load_impl(
             let entry_pkg = &mut packages[root];
             // Isolate the selected binary from `src/main.ct` and any other explicit `[[bin]]` entry files.
             let mut other_bins: Vec<PathBuf> =
-                bins.iter().filter(|b| b.name != selected.name).map(|b| b.path.clone()).collect();
+                bins.iter().filter(|b| b.path != selected.path).map(|b| b.path.clone()).collect();
             other_bins.push(dir.join("src/main.ct"));
             entry_pkg.modules.retain(|m| m.file != selected.path && !other_bins.iter().any(|other| other == &m.file));
             entry_pkg.modules.push(ModuleFile {

@@ -7,7 +7,7 @@ priv use distribution.{ArchiveBuilt, package_deb, package_stage}
 priv use project_build.build_project
 priv use project_bundle.bundle_project
 priv use project_clean.utilities_clean
-priv use project_config.load_config
+priv use project_config.{CompileInputs, load_config}
 priv use project_dev.dev_project
 priv use project_distribution.{package_project, package_project_deb}
 priv use project_icon.utilities_icon
@@ -66,6 +66,10 @@ priv struct ProjectArgs : Args, Deserialize {
 }
 
 priv struct BuildArgs : Args, Deserialize {
+    #[Arg(help: "Require an up-to-date Carrot package lockfile")] locked: bool,
+    #[Arg(help: "Enable named Carrot package features (comma separated)")] features: Option<String>,
+    #[Arg(help: "Do not enable Carrot's default package features")] no_default_features: bool,
+    #[Arg(help: "Emit compiler diagnostics as JSON on stderr")] json_errors: bool,
     #[Arg(default: ".", value_name: "PATH", help: "Project directory or radish.toml path")] project: String,
     #[Arg(value_name: "TARGET", help: "Override the configured build target")] target: Option<String>,
     #[Arg(help: "Use the release profile")] release: bool,
@@ -139,6 +143,10 @@ priv struct DistArgs : Args, Deserialize {
 }
 
 priv struct AppArgs : Args, Deserialize {
+    #[Arg(help: "Require an up-to-date Carrot package lockfile")] locked: bool,
+    #[Arg(help: "Enable named Carrot package features (comma separated)")] features: Option<String>,
+    #[Arg(help: "Do not enable Carrot's default package features")] no_default_features: bool,
+    #[Arg(help: "Emit compiler diagnostics as JSON on stderr")] json_errors: bool,
     #[Positional(help: "Standalone annotated .ct application")] source: String,
     #[Positional(help: "Executable, .wasm, or mobile .a output path (ignored in --check mode)")] output: String,
     #[Arg(default: "native", help: "Runtime target (desktop, wasm32-browser, Android or iOS)")] target: String,
@@ -270,7 +278,13 @@ priv fn bundle(options: BundleArgs) {
 }
 
 priv fn compile_project(options: BuildArgs, check: bool) {
-    let cfg = required(load_config(options.project.as_str()))
+    let mut cfg = required(load_config(options.project.as_str()))
+    cfg.compile.locked = options.locked || cfg.compile.locked
+    cfg.compile.default_features = !options.no_default_features && cfg.compile.default_features
+    cfg.compile.json_errors = options.json_errors
+    if let Option.Some(list) = options.features {
+        cfg.compile.features.push(list)
+    }
     let target = options.target.unwrap_or(String.new())
     let output = required(build_project(&cfg, target.as_str(), options.release, check))
     if check {
@@ -281,12 +295,20 @@ priv fn compile_project(options: BuildArgs, check: bool) {
 }
 
 priv fn compile_app(options: AppArgs) {
+    let mut inputs = CompileInputs.defaults()
+    inputs.locked = options.locked
+    inputs.default_features = !options.no_default_features
+    inputs.json_errors = options.json_errors
+    if let Option.Some(list) = options.features {
+        inputs.features.push(list)
+    }
     match build_app(
         options.source.as_str(),
         options.output.as_str(),
         options.target.as_str(),
         options.release,
         options.check,
+        &inputs,
     ) {
         Result.Ok(()) => (),
         Result.Err(why) => {

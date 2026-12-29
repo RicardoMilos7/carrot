@@ -55,14 +55,14 @@ dependencies = ["proxy", "quic", "tls"]
 name = "images"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:a6e758d439d3ced7dd184ec7fb91e4dcb580dcbffbb3499e6ec435555297f676"
+checksum = "sha256:e9897815a431ec960af8ea028700147049d62209117ceb1e048d72239c3075f0"
 dependencies = ["compress", "gpu"]
 
 [[package]]
 name = "json"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:d0c028d854e04a92bb6c2b96d925864918ebcc1f24a6c6e38d975a990a33ef10"
+checksum = "sha256:68d91b4c6ad40b4ab8b2045632d07547a624b812fb2d1d8545c9068ab09eeb93"
 dependencies = []
 
 [[package]]
@@ -121,7 +121,7 @@ dependencies = []
 name = "simd"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:89d3aa0375a91c1febb91bf4b443441a30ffdfa4023d51a96e7e4487c175af3e"
+checksum = "sha256:6c7156c800f1fc4b68ff7cf50d16ce4df5a0b710726554d55659f496b006e294"
 dependencies = []
 
 [[package]]
@@ -163,7 +163,7 @@ dependencies = []
 name = "watch"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:b62a623f60dad817013607952e4c84d0a488447443533d18c1c53442150cf975"
+checksum = "sha256:f455c6e661ef3c611336ce59951d4c8a66777d75a9ef6d700b938a2d5110a744"
 dependencies = ["linux", "macos", "windows"]
 
 [[package]]

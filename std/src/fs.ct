@@ -126,12 +126,14 @@ fn read_dir(path: str): Result<List<String>, IoError> {
 /// An error discards the whole list. Join a name to its parent's bytes before listing a child directory.
 ///
 /// ```
-/// create_dir("carrot-doc-byte-dir").unwrap()
-/// write("carrot-doc-byte-dir/é.txt", "x".as_bytes()).unwrap()
-/// let names = read_dir_bytes("carrot-doc-byte-dir".as_bytes()).unwrap()
+/// use std.fs
+/// use std.encoding.hex_encode
+/// fs.create_dir("carrot-doc-byte-dir").unwrap()
+/// fs.write("carrot-doc-byte-dir/é.txt", "x".as_bytes()).unwrap()
+/// let names = fs.read_dir_bytes("carrot-doc-byte-dir".as_bytes()).unwrap()
 /// assert_eq(names.len(), 1)
 /// assert_eq(hex_encode(names[0].as_slice()).as_str(), "c3a92e747874")
-/// remove_dir_all("carrot-doc-byte-dir").unwrap()
+/// fs.remove_dir_all("carrot-doc-byte-dir").unwrap()
 /// ```
 fn read_dir_bytes(path: [u8]): Result<List<List<u8>>, IoError> {
     for b in path {

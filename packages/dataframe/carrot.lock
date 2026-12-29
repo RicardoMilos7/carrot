@@ -6,7 +6,7 @@ version = 1
 name = "csv"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:9dea2aea884a171b214538f3f0f245a75397003132eb47740b0ebbfdd5c14193"
+checksum = "sha256:1c42028c6fecde61fd2151ae9bb669dbcbe02b980c7214922e8795975c16843a"
 dependencies = []
 
 [[package]]
@@ -18,5 +18,5 @@ dependencies = ["csv", "json"]
 name = "json"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:d0c028d854e04a92bb6c2b96d925864918ebcc1f24a6c6e38d975a990a33ef10"
+checksum = "sha256:68d91b4c6ad40b4ab8b2045632d07547a624b812fb2d1d8545c9068ab09eeb93"
 dependencies = []

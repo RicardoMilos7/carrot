@@ -28,6 +28,7 @@ mod debug;
 mod dev_backend;
 mod doc;
 mod emit;
+mod entry_append;
 mod expand;
 mod export;
 mod fix;
@@ -106,6 +107,7 @@ pub(crate) fn forget_on_exit<T>(value: T) {
 pub(crate) struct Args {
     pub(crate) command: String,
     pub(crate) target: PathBuf,
+    pub(crate) entry_append: Option<PathBuf>,
     /// `--release`: the `release` profile. Kept alongside `profile` because a few link and PGO decisions still
     /// ask whether the build is the optimized `release` one.
     pub(crate) release: bool,
@@ -359,6 +361,12 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         };
         match a {
             "--bundle-foreign" => args.bundle_foreign = flag_without_value(a, inline)?,
+            "--entry-append" if args.command == "build" => {
+                let file = option_value(&mut it, inline, a, "a generated entry file")?;
+                if args.entry_append.replace(PathBuf::from(file)).is_some() {
+                    return Err("duplicate --entry-append".into());
+                }
+            }
             "--release" => args.release = flag_without_value(a, inline)?,
             "--backend" if matches!(args.command.as_str(), "build" | "run" | "test") => {
                 let name = option_value(&mut it, inline, a, "a backend name")?;
@@ -1285,9 +1293,10 @@ fn driver_main() -> ExitCode {
         "bench" => "bench",
         _ => "dev",
     };
+    let entry_package = args.entry_append.as_ref().and_then(|_| crate::entry_append::package_dir(&args.target));
     let profile = match profile::resolve_for_command(
         &command,
-        &args.target,
+        entry_package.as_deref().unwrap_or(&args.target),
         args.profile_name.as_deref(),
         default_profile,
         args.opt_level,
@@ -1320,6 +1329,7 @@ fn driver_main() -> ExitCode {
         emit_ir: args.emit_ir.as_deref(),
         emit: emit.as_ref(),
         check_only: false,
+        entry_append: args.entry_append.as_deref(),
         incremental: true,
         link_libs: &args.link_libs,
         mode: if args.tests { EntryMode::Test } else { EntryMode::Build },
@@ -2018,6 +2028,8 @@ pub(crate) struct CompileOptions<'a> {
     pub(crate) emit: Option<&'a emit::Emit>,
     /// No code is generated from the checked program, and nothing shows the value of a constant.
     pub(crate) check_only: bool,
+    /// Append generated entry code only to this command’s source, not build scripts or dependencies.
+    pub(crate) entry_append: Option<&'a Path>,
     /// Reuse what the last command checked of the package, and keep what this one checks (`spec/query.md`, QL13): the
     /// commands that build or check a package do, and the ones that only read it write nothing in it.
     pub(crate) incremental: bool,
@@ -2344,6 +2356,7 @@ fn incremental_file(
 
 /// A target with its dependencies resolved, its build scripts run, and its files read, before anything is checked.
 pub(crate) struct Opened {
+    appended: Option<entry_append::Origin>,
     loaded: package::Workspace,
     /// Per file, its path and whether it is held in memory, in `FileId` order.
     files: Vec<(PathBuf, bool)>,
@@ -2386,14 +2399,26 @@ pub(crate) fn open_front_end_impl(
         eprintln!("compiling {}", target.display());
     }
     let mut phases = Phases::start(options.verbose);
-    if !dependencies_synced {
-        sync_dependencies(target, options.locked, options.offline, options.diagnostics.quiet)?;
+    let appended =
+        options.entry_append.map(|file| entry_append::Entry::read(target, file)).transpose().map_err(|why| {
+            eprintln!("error: {why}");
+            ExitCode::from(1)
+        })?;
+    let manifest = appended.as_ref().and_then(|entry| entry.package.as_deref()).unwrap_or(target);
+    if !dependencies_synced || appended.is_some() {
+        sync_dependencies(manifest, options.locked, options.offline, options.diagnostics.quiet)?;
         phases.mark("dependencies");
     }
     let source_library = mode == EntryMode::Library;
-    let load = || match source_library {
-        true => package::load_library(target, &options.features),
-        false => package::load_selected_bin(target, mode, &options.features, bin),
+    let load = || {
+        if let Some(entry) = &appended {
+            entry.workspace(mode, &options.features)
+        } else {
+            match source_library {
+                true => package::load_library(target, &options.features),
+                false => package::load_selected_bin(target, mode, &options.features, bin),
+            }
+        }
     };
     let mut loaded = match load() {
         Ok(loaded) => loaded,
@@ -2423,6 +2448,7 @@ pub(crate) fn open_front_end_impl(
         report_build_failure(&loaded, failure, options);
         return Err(ExitCode::from(1));
     }
+    let appended = appended.map(|entry| entry.install(&mut loaded));
     phases.mark("load");
     if platform::webassembly() {
         for package in &loaded.packages {
@@ -2534,14 +2560,15 @@ pub(crate) fn open_front_end_impl(
         keep_in: None,
         linked,
     };
-    if options.incremental && overrides.is_empty() && options.emit.is_none() {
+    if appended.is_none() && options.incremental && overrides.is_empty() && options.emit.is_none() {
         query_options.keep_in = incremental_file(target, &loaded, &query_options, options, bin);
         query_options.no_cache = query_options.keep_in.is_none();
     }
     // A verified local artifact hit and the ordinary package memo take precedence. If neither
     // provides the frontend, share an already-warm resident snapshot. Never redo a cold analysis
     // in the service, forward a build script, or run the target/test in the background process.
-    let seed = if !options.check_only
+    let seed = if appended.is_none()
+        && !options.check_only
         && options.incremental
         && options.emit.is_none()
         && overrides.is_empty()
@@ -2567,6 +2594,7 @@ pub(crate) fn open_front_end_impl(
                 eprintln!("daemon: seeded compilation from a resident checkpoint");
             }
             Ok(Opened {
+                appended,
                 loaded,
                 files: file_info,
                 db,
@@ -2588,6 +2616,7 @@ impl Opened {
     /// Checks the program.
     pub(crate) fn check(self, options: &CompileOptions) -> Result<FrontEnd, ExitCode> {
         let Opened {
+            appended,
             loaded,
             files: file_info,
             mut db,
@@ -2665,7 +2694,11 @@ impl Opened {
             }
         }
         let libraries = db.libraries();
-        let (sources, parsed) = db.into_parts();
+        let (mut sources, parsed) = db.into_parts();
+        let mut diags = analysis.diagnostics;
+        if let Some(origin) = appended {
+            origin.remap(&mut sources, &mut diags);
+        }
         Ok(FrontEnd {
             loaded,
             files: file_info,
@@ -2673,7 +2706,7 @@ impl Opened {
             libraries,
             sources,
             program: analysis.program,
-            diags: analysis.diagnostics,
+            diags,
             script_inputs,
             rust_libs,
             link_workspaces,
@@ -2740,7 +2773,7 @@ fn compile_under_policy(
     // Pre-front-end freshness check (`spec/target.md`, TG4; issue #1122): if every input recorded in the fingerprint
     // still matches on disk and the cached executable is intact, skip the front end, codegen, and link.
     let explain_rebuild = std::env::var("CARROT_EXPLAIN_REBUILD").ok();
-    let fast_hit = if !script_library {
+    let fast_hit = if !script_library && options.entry_append.is_none() {
         if let Some(ref mode) = explain_rebuild {
             let (hit, explanation) = artifact::explain_fast_hit_bin(target, options, bin, automatic_cranelift);
             if mode.eq_ignore_ascii_case("json") {

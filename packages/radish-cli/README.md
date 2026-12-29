@@ -29,6 +29,9 @@ radish bundle --target wasm32-browser
 and target. It complements `carrot.toml`, which still holds package and
 dependency settings. To add configuration to an existing app,
 run `radish init`; it does not replace an existing manifest or source.
+An annotated source under `src/` keeps its `carrot.toml` dependencies, features,
+lockfile and original diagnostic locations. Use `radish check --features maps`,
+`radish build --locked` or persist the settings under `[build]` in `radish.toml`.
 Run `radish serve` to develop a browser app on loopback. Reload rebuilds
 and starts a fresh model; it does not preserve application memory.
 

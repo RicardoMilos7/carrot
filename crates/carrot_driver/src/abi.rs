@@ -860,6 +860,7 @@ pub(crate) fn run_report(
         emit_ir: None,
         emit: None,
         check_only: false,
+        entry_append: None,
         incremental: false,
         link_libs: &[],
         mode: EntryMode::Test,
