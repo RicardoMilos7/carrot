@@ -3,7 +3,7 @@ use std.encoding.from_utf8
 use std.fs.{metadata, read_dir}
 use std.path.Path
 use std.target.{Os, os}
-use std.time.Instant
+use std.time.{Duration, Instant}
 
 // Linux inotify backend for file watching.
 
@@ -80,6 +80,12 @@ priv fn inotify_add_one(
         })
     }
     let key = path.to_string()
+    // inotify reuses the same descriptor for a renamed inode.
+    if let Option.Some(old) = wd_to_entry.get(&wd) {
+        if old.path != key {
+            let _ = path_to_wd.remove(&old.path)
+        }
+    }
     path_to_wd.insert(key.clone(), wd)
     wd_to_entry.insert(
         wd,
@@ -134,6 +140,55 @@ priv fn collect_matching_wds(wd_to_entry: &Map<i32, InotifyEntry>, path: str): L
         }
     }
     out
+}
+
+// A directory watch follows the inode outside the watched tree. Stop using old names
+// immediately, but keep the kernel descriptors until the paired MOVED_TO can re-register
+// them (the two halves may arrive in different reads). Only genuinely escaped watches expire.
+priv fn detach_moved_subtree(
+    path: str,
+    now: Instant,
+    entries: &mut Map<i32, InotifyEntry>,
+    paths: &mut Map<String, i32>,
+    detached: &mut Map<i32, Instant>,
+) {
+    let prefix = format("{path}/")
+    let mut ids = List<i32>.new()
+    for (wd, entry) in entries.iter() {
+        if entry.path.as_str() != entry.root.as_str()
+            && (entry.path.as_str() == path || entry.path.starts_with(prefix.as_str())) {
+            ids.push(*wd)
+        }
+    }
+    for id in ids {
+        if let Option.Some(entry) = entries.remove(&id) {
+            let _ = paths.remove(&entry.path)
+            detached.insert(id, now)
+        }
+    }
+}
+
+priv fn retire_detached(
+    fd: i32,
+    now: Instant,
+    window: Duration,
+    entries: &Map<i32, InotifyEntry>,
+    detached: &mut Map<i32, Instant>,
+) {
+    let mut retired = List<i32>.new()
+    for (wd, since) in detached.iter() {
+        if entries.contains_key(wd) {
+            retired.push(*wd)
+        } else if now.duration_since(*since) >= window {
+            unsafe {
+                let _ = inotify_rm_watch(fd, *wd)
+            }
+            retired.push(*wd)
+        }
+    }
+    for id in retired {
+        let _ = detached.remove(&id)
+    }
 }
 
 priv struct InotifyRecord {
@@ -212,7 +267,7 @@ priv fn handle_inotify_record(
     let is_dir = (mask & IN_ISDIR) != 0
     let mut add_dir: Option<(String, String)> = Option.None
     if is_recursive && is_dir && ((mask & IN_CREATE) != 0 || (mask & IN_MOVED_TO) != 0) {
-        add_dir = Option.Some((full_path.clone(), root_path))
+        add_dir = Option.Some((full_path.clone(), root_path.clone()))
     }
     let raw_kind_opt: Option<RawEventKind> = if (mask & IN_MOVED_FROM) != 0 {
         Option.Some(RawEventKind.RenameFrom)
@@ -226,7 +281,8 @@ priv fn handle_inotify_record(
         Option.Some(RawEventKind.Modify)
     } else if (mask & IN_ATTRIB) != 0 {
         Option.Some(RawEventKind.Metadata)
-    } else if (mask & IN_MOVE_SELF) != 0 {
+    } else if (mask & IN_MOVE_SELF) != 0 && base_path == root_path {
+        // A recursive child already has a parent MOVED_FROM/MOVED_TO pair.
         Option.Some(RawEventKind.RenameFrom)
     } else {
         Option.None
@@ -254,6 +310,7 @@ fn run_inotify_loop(
 
         let mut wd_to_entry = Map<i32, InotifyEntry>.new()
         let mut path_to_wd = Map<String, i32>.new()
+        let mut detached = Map<i32, Instant>.new()
         let mut pairer = RenamePairer.new(config.rename_window)
         let mut debouncer = Debouncer.new(config.debounce)
 
@@ -396,6 +453,15 @@ fn run_inotify_loop(
                         )
                         match effect {
                             InotifyEffect.Emit { raw, add_dir } => {
+                                if (hdr.mask & IN_ISDIR) != 0 && (hdr.mask & IN_MOVED_FROM) != 0 {
+                                    detach_moved_subtree(
+                                        raw.path.as_str(),
+                                        now,
+                                        &mut wd_to_entry,
+                                        &mut path_to_wd,
+                                        &mut detached,
+                                    )
+                                }
                                 match add_dir {
                                     Option.Some((dir_path, root)) => {
                                         let _ = inotify_add_recursive(
@@ -428,6 +494,9 @@ fn run_inotify_loop(
                 }
             }
 
+            if !detached.is_empty() {
+                retire_detached(fd, now, config.rename_window, &wd_to_entry, &mut detached)
+            }
             flush_pipelines(&mut pairer, &mut debouncer, &events, now)
         }
 

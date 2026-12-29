@@ -2661,6 +2661,9 @@ jobs:
           python tests/check_blas.py --carrot target/ci/carrot.exe --provider linked --cblas "$dll" --import-lib "$importLib"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       # The `graphics` official package (issue #619; spec/graphics.md): paths, fills, strokes, gradients, rasterizer, SVG renderer.
+      - name: Check legacy ICO alpha against native Win32 drawing
+        if: matrix.part == 'tools-pkg-native'
+        run: python tests/images/windows_ico_oracle.py
       - name: Check the graphics package
         if: matrix.part == 'tools-pkg-native'
         run: target/carrot_test_driver check_graphics

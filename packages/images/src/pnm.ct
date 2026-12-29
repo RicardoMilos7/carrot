@@ -256,35 +256,78 @@ fn decode_pnm(data: [u8], limits: Limits): Result<Image, ImageError> {
     Result.Err(ImageError.InvalidData(String.from("unknown PNM magic")))
 }
 
+/// Encode a PBM bitmap (P4). BT.709 luma below 128 is black; alpha is discarded.
+/// Each row is MSB-first with zero padding to the next byte.
+///
+/// ```carrot
+/// use images.{Image, Rgba, encode_pbm}
+/// let pixel = Image.filled(1, 1, Rgba.rgb(0, 0, 0)).unwrap()
+/// let bitmap = encode_pbm(&pixel).unwrap()
+/// assert_eq(bitmap[bitmap.len() - 1], 128)
+/// ```
+fn encode_pbm(img: &Image): Result<List<u8>, ImageError> {
+    let gray = img.to_gray8()
+    let h = format("P4\n{} {}\n", img.width, img.height)
+    let mut out = h.as_bytes().to_list()
+    let w = img.width as usize
+    for y in 0..img.height as usize {
+        let mut packed: u8 = 0
+        for x in 0..w {
+            if gray.data[y * w + x] < 128 {
+                packed = packed | (128 as u8 >> ((x % 8) as u8))
+            }
+            if x % 8 == 7 || x + 1 == w {
+                out.push(packed)
+                packed = 0
+            }
+        }
+    }
+    Result.Ok(out)
+}
+
+/// Encode a PAM (P7) without discarding alpha or changing gray/RGB layout.
+///
+/// ```carrot
+/// use images.{Image, Rgba, decode, encode_pam}
+/// let pixel = Image.filled(1, 1, Rgba.new(10, 20, 30, 40)).unwrap()
+/// assert_eq(decode(encode_pam(&pixel).unwrap().as_slice()).unwrap(), pixel)
+/// ```
+fn encode_pam(img: &Image): Result<List<u8>, ImageError> {
+    let name = match img.color_type {
+        ColorType.Gray8 => "GRAYSCALE",
+        ColorType.GrayAlpha8 => "GRAYSCALE_ALPHA",
+        ColorType.Rgb8 => "RGB",
+        ColorType.Rgba8 => "RGB_ALPHA",
+    }
+    let h = format(
+        "P7\nWIDTH {}\nHEIGHT {}\nDEPTH {}\nMAXVAL 255\nTUPLTYPE {}\nENDHDR\n",
+        img.width,
+        img.height,
+        img.color_type.channels(),
+        name,
+    )
+    Result.Ok(with_header(h.as_str(), img.data.as_slice()))
+}
+
+priv fn with_header(header: str, raster: [u8]): List<u8> {
+    let mut out = List<u8>.with_capacity(header.len() + raster.len())
+    for b in header.as_bytes() {
+        out.push(b)
+    }
+    for b in raster {
+        out.push(b)
+    }
+    out
+}
+
 /// Encode `img` as binary PNM (P5 for Gray8, P6 for Rgb8, P7 PAM for GrayAlpha8/Rgba8).
 fn encode_pnm(img: &Image): Result<List<u8>, ImageError> {
     let header = match img.color_type {
         ColorType.Gray8 => format("P5\n{} {}\n255\n", img.width, img.height),
         ColorType.Rgb8 => format("P6\n{} {}\n255\n", img.width, img.height),
-        ColorType.GrayAlpha8 => format(
-            "P7\nWIDTH {}\nHEIGHT {}\nDEPTH 2\nMAXVAL 255\nTUPLTYPE GRAYSCALE_ALPHA\nENDHDR\n",
-            img.width,
-            img.height,
-        ),
-        ColorType.Rgba8 => format(
-            "P7\nWIDTH {}\nHEIGHT {}\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n",
-            img.width,
-            img.height,
-        ),
+        _ => { return encode_pam(img) }
     }
-    let hb = header.as_bytes()
-    let mut out = List<u8>.with_capacity(hb.len() + img.data.len())
-    let mut i: usize = 0
-    while i < hb.len() {
-        out.push(hb[i])
-        i = i + 1
-    }
-    let mut j: usize = 0
-    while j < img.data.len() {
-        out.push(img.data[j])
-        j = j + 1
-    }
-    Result.Ok(out)
+    Result.Ok(with_header(header.as_str(), img.data.as_slice()))
 }
 
 test "PAM tokenized header preserves all leading raster bytes" {

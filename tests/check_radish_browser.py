@@ -9,6 +9,7 @@ import re
 import shutil
 import sys
 import tempfile
+import zipfile
 from time import monotonic
 
 from check_radish_project import check_project
@@ -38,6 +39,25 @@ def check_host(engine, browser, root, env):
     copy_browser_packages(folder)
     shutil.copyfile(FIXTURES / "host.mjs", folder / "host.mjs")
     print(in_browser(engine, browser, folder, "host.mjs", "Radish browser host lifecycle passed",
+                     root, env), flush=True)
+
+
+def check_documented_bundle(cli, engine, browser, root, env):
+    """Run the standalone README workflow, then interact inside the shipped index."""
+    folder = root / "clean-bundle"
+    folder.mkdir()
+    for args in (["new", "counter"], ["bundle", "--project", "counter", "--target", "wasm32-browser"]):
+        result = run([cli, *args], cwd=folder, env=env)
+        require(result.returncode == 0, describe(result))
+    archive = folder / "counter/target/radish/wasm32-browser/release/bundle/counter-0.1.0-wasm32-browser.zip"
+    with zipfile.ZipFile(archive) as site:
+        site.extractall(folder / "site")
+    # Only serve the extracted bundle; the fixture's iframe loads its real index.html.
+    proof = folder / "browser-check"
+    proof.mkdir()
+    shutil.move(folder / "site", proof / "site")
+    shutil.copyfile(FIXTURES / "bundle.mjs", proof / "bundle.mjs")
+    print(in_browser(engine, browser, proof, "bundle.mjs", "Standalone counter bundle incremented",
                      root, env), flush=True)
 
 
@@ -197,6 +217,7 @@ def main():
             env["CARROT"] = os.fspath(carrot)
             cli_build = run([carrot, "build", "--offline", ROOT / "packages/radish-cli", "-o", cli], cwd=root, env=env)
             require(cli_build.returncode == 0, f"Radish CLI build failed\n{describe(cli_build)}")
+            check_documented_bundle(cli, engine, browser, root, env)
             check_annotated_entry(cli, root, env)
             check_project(cli, root, env)
             if sys.platform == "linux":

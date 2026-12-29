@@ -131,6 +131,22 @@ export async function verify(){
  const overridden = await mountRadish({canvas: configuredCanvas, module: configFixture, gpu: {}, renderer: "auto"});
  if (reads !== 2 || (start[3] & 1) !== 0) throw Error("host renderer override ignored");
  overridden.dispose();
+ // IDL properties normalize absent, empty, invalid and leading-zero content
+ // attributes. Restoring those numbers changes selector matching and DOM state.
+ for (const [w, h] of [[null,null],["",""],["auto","invalid"],["0061","00042"]]) {
+     for (const [name,val] of [["width",w], ["height",h]]) {
+         if (val === null) configuredCanvas.removeAttribute(name);
+         else configuredCanvas.setAttribute(name,val);
+     }
+     for (let n=0;n<2;n++) {
+         const check=await mountRadish({canvas:configuredCanvas,module:configFixture,renderer:"canvas2d"});
+         configuredCanvas.width=39; configuredCanvas.height=41;
+         check.dispose();
+         if (configuredCanvas.getAttribute("width")!==w || configuredCanvas.getAttribute("height")!==h ||
+             configuredCanvas.style.width || configuredCanvas.style.height ||
+             configuredCanvas.matches("canvas:not([height])")!==(h===null)) throw Error("canvas attribute restoration");
+     }
+ }
  config = 1 << 29;
  let badConfig = false;
  try { await mountRadish({canvas: configuredCanvas, module: configFixture, gpu: {}}); }

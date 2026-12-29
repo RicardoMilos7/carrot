@@ -78,3 +78,51 @@ fn main() {
     println("{}x{} png={} bytes exact={}", decoded.width(), decoded.height(), png.len(), decoded == resized)
 }
 ```
+
+## Keep image formats and transparency intact
+
+`images.save(&image, path)` chooses the exact Netpbm subtype from the extension:
+`.pbm` writes an MSB-first P4 bitmap (BT.709 luma below 128 is black), `.pgm`
+writes P5 grayscale and `.ppm` writes P6 RGB. These three drop alpha without
+compositing. Use `.pam` for P7 with the original channels, or `.pnm` to choose
+automatically. P7 input accepts whitespace-delimited header fields, Gray,
+Gray+Alpha, RGB and RGBA, and big-endian samples up to MAXVAL 65535. Samples
+are rounded to the nearest 8-bit value.
+
+For Windows, 32-bit BI_RGB bitmaps import with opaque alpha, even if the
+unused high bytes are zero. RGBA BMP export declares an explicit alpha mask.
+`.cur` writes a real Windows cursor with hotspot (0,0); `.ico` writes an icon.
+Use `encode_cur` to place the hotspot anywhere inside the image. Legacy 32-bit
+DIB icons or cursors with exclusively zero high bytes use their AND mask.
+One nonzero alpha byte selects per-pixel alpha for the whole entry.
+
+```carrot
+use images.{Image, Limits, Rgba, decode_ico_entries, encode_cur}
+
+fn main() {
+    let cursor = Image.filled(16, 16, Rgba.rgb(30, 200, 150)).unwrap()
+    let bytes = encode_cur(&cursor, 4, 7).unwrap()
+    let entries = decode_ico_entries(bytes.as_slice(), Limits.default()).unwrap()
+    assert_eq(entries[0].hotspot_x, 4)
+    assert_eq(entries[0].hotspot_y, 7)
+}
+```
+
+TIFF imports support both contiguous and plane-separated strips, including
+partial last strips, PackBits, Deflate and horizontal differencing. Associated
+alpha becomes straight alpha; zero-alpha associated pixels have zero color.
+The ordinary decoder applies the orientation tag for display. If you need the
+original scanlines, `decode_tiff_raw` returns the stored dimensions and pixels
+along with the unmodified orientation (1–8).
+
+```carrot
+use images.{Image, Limits, Rgba, decode_tiff_raw, encode_tiff}
+
+fn main() {
+    let image = Image.filled(3, 2, Rgba.rgb(90, 150, 210)).unwrap()
+    let file = encode_tiff(&image).unwrap()
+    let (stored, orientation) = decode_tiff_raw(file.as_slice(), Limits.default()).unwrap()
+    assert_eq(stored, image)
+    assert_eq(orientation, 1)
+}
+```

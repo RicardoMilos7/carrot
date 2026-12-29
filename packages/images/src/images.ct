@@ -39,15 +39,15 @@ use icc.{
     extract_icc_tiff,
     littlecms_available,
 }
-use ico.{IcoEntry, decode_ico, decode_ico_entries, encode_ico}
+use ico.{IcoEntry, decode_ico, decode_ico_entries, encode_cur, encode_ico}
 use image.{Image, Limits}
 use jpeg.{decode_jpeg, encode_jpeg, encode_jpeg_with_icc, extract_jpeg_icc_bytes}
 use pdf.{RasterPdfOptions, encode_raster_pdf}
 use pipeline.{Blend, Pipeline}
 use png.{PngFilter, PngOptions, decode_png, encode_png, encode_png_with, encode_png_with_icc, extract_png_icc_bytes}
-use pnm.{decode_pnm, encode_pnm}
+use pnm.{decode_pnm, encode_pam, encode_pbm, encode_pnm}
 use qoi.{decode_qoi, encode_qoi}
-use tiff.{decode_tiff, encode_tiff, encode_tiff_with_icc, extract_tiff_icc_bytes}
+use tiff.{decode_tiff, decode_tiff_raw, encode_tiff, encode_tiff_with_icc, extract_tiff_icc_bytes}
 use webp.{decode_webp, encode_webp, encode_webp_lossy}
 
 /// Supported image file formats.
@@ -210,7 +210,20 @@ fn save(img: &Image, path: str): Result<(), ImageError> {
             return Result.Err(ImageError.InvalidParameter(format("cannot infer image format from '{}'", path)))
         }
     }
-    let bytes = encode(img, fmt)?
+    let ext = path.to_lowercase()
+    let bytes = if fmt == Format.Ico && ext.ends_with(".cur") {
+        encode_cur(img, 0, 0)?
+    } else if fmt == Format.Pnm && ext.ends_with(".pbm") {
+        encode_pbm(img)?
+    } else if fmt == Format.Pnm && ext.ends_with(".pgm") {
+        encode_pnm(&img.to_gray8())?
+    } else if fmt == Format.Pnm && ext.ends_with(".ppm") {
+        encode_pnm(&img.to_rgb8())?
+    } else if fmt == Format.Pnm && ext.ends_with(".pam") {
+        encode_pam(img)?
+    } else {
+        encode(img, fmt)?
+    }
     match fs.write(path, bytes.as_slice()) {
         Result.Ok(()) => Result.Ok(()),
         Result.Err(err) => Result.Err(ImageError.Io(format("failed to write '{}': {:?}", path, err))),

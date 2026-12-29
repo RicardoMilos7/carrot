@@ -536,3 +536,49 @@ test "windows overflow completion requests rescan and clears stale state" {
         _ => panic("overflow completion did not deliver RescanRequired"),
     }
 }
+
+test "recursive Linux directory moves rebase descendants without deleting the destination" {
+    if os != Os.Linux {
+        return Result.Ok(())
+    }
+    create_dir_all("watched/inbox/child/deeper").unwrap()
+    let cfg = Config
+        .default()
+        .with_backend(Backend.Inotify)
+        .with_debounce(Duration.from_millis(5))
+        .with_rename_window(Duration.from_millis(30))
+    let mut watcher = watch_with("watched", WatchMode.Recursive, cfg).unwrap()
+    let ch = watcher.events()
+    rename("watched/inbox", "watched/done").unwrap()
+    let moved = wait_for_event(&ch, Duration.from_secs(3), |e: &Event|: bool {
+        e.kind == EventKind.Rename && e.path.ends_with("/done")
+    })
+    assert(moved.is_some())?
+    sleep(Duration.from_millis(90))
+    write("watched/done/child/deeper/note", "hello".as_bytes()).unwrap()
+    let mut saw_note = false
+    let when = Instant.now()
+    while !saw_note && when.elapsed() < Duration.from_secs(3) {
+        match ch.recv_timeout(Duration.from_millis(40)) {
+            TryRecv.Value(e) => {
+                assert(!(e.kind == EventKind.Remove && e.path.ends_with("/done")))?
+                saw_note = e.path.ends_with("/done/child/deeper/note")
+            }
+            _ => {}
+        }
+    }
+    assert(saw_note)?
+    rename("watched/done", "outside-tree").unwrap()
+    assert(
+        wait_for_event(&ch, Duration.from_secs(3), |e: &Event|: bool {
+            e.kind == EventKind.Remove && e.path.ends_with("/done")
+        }).is_some(),
+    )?
+    write("outside-tree/child/deeper/outside-note", "outside".as_bytes()).unwrap()
+    assert(
+        wait_for_event(&ch, Duration.from_millis(100), |e: &Event|: bool {
+            e.path.ends_with("outside-note")
+        }).is_none(),
+    )?
+    watcher.close()
+}

@@ -79,7 +79,8 @@ export async function mountRadish({
 
     const original = {
         tabIndex: canvas.getAttribute("tabindex"), label: canvas.getAttribute("aria-label"),
-        backend: canvas.getAttribute("data-radish-renderer"), width: canvas.width, height: canvas.height,
+        backend: canvas.getAttribute("data-radish-renderer"),
+        width: canvas.getAttribute("width"), height: canvas.getAttribute("height"),
         widthStyle: canvas.style.width, heightStyle: canvas.style.height, touchAction: canvas.style.touchAction,
         cursor: canvas.style.cursor,
     };
@@ -240,7 +241,7 @@ export async function mountRadish({
             }
             active = canvas;
             for (const [key, value] of [["tabindex", original.tabIndex], ["aria-label", original.label],
-                ["data-radish-renderer", original.backend]]) {
+                ["data-radish-renderer", original.backend], ["width", original.width], ["height", original.height]]) {
                 if (value === null) canvas.removeAttribute(key);
                 else canvas.setAttribute(key, value);
             }
@@ -249,8 +250,6 @@ export async function mountRadish({
             }
             canvas.style.touchAction = original.touchAction;
             canvas.style.cursor = original.cursor;
-            canvas.width = original.width;
-            canvas.height = original.height;
             gpuCanvas?.remove();
             mounted.delete(canvas);
             if (gpuCanvas) mounted.delete(gpuCanvas);
