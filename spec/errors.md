@@ -270,7 +270,8 @@ file-handle primitives, `__run`, `__read_dir`, `__create_dir`, `__remove_dir`, `
 operating system's code, which the `std` wrapper turns into the `IoError` with `__io_kind(code)` (ERR11).
 `__stdin_read`, `__stdin_read_until`, and `__file_*` report the code separately through `__stdin_error` and
 `__file_error`, because their results are the byte counts or a descriptor. The process and pipe primitives report 0 when their runtime path has no
-code, and `std` maps 0 to `IoErrorKind.Other` with `os_code() == Option.None`. The integer parsers stay typed with
+code, and `std` maps 0 to `IoErrorKind.Other` with `os_code() == Option.None`. A pipe read or wait interrupted by a
+signal is retried; another pipe failure reports the system code (issue #2257). The integer parsers stay typed with
 `ParseIntError` and produce a placeholder error value, which the `std` wrapper replaces with `Invalid`.
 
 ## ERR11. I/O error kinds and OS codes

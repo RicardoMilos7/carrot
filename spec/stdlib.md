@@ -139,7 +139,8 @@ Standard output is buffered (64 KiB) and standard error is not; the buffer is fl
 stdout is a terminal, and before the process ends through a normal return, `process.exit`, a panic, or the
 stack-overflow guard. The `stdout` handle below writes into the same buffer, and its `flush` is the same flush; a
 program that does not use the handles sees no difference. The flush points are what keep the order of stdout and
-stderr correct before an abnormal end.
+stderr correct before an abnormal end. Starting a child shares the same output lock while flushing buffered bytes, so
+another thread's write cannot race it (issue #2259).
 
 ## Streams (issue #410)
 
@@ -2816,6 +2817,8 @@ struct Output {
 - **Errors.** A spawn failure — a program that does not exist, an argument or environment entry the system cannot
   take, or a pipe or process that cannot be created — is `IoError.Run` with the program name. A pipe read failure is
   `IoError.Read` with `<stdout>`, `<stderr>`, or `<child>`, and a write failure is `IoError.Write` with `<stdin>`.
+  A wait or read interrupted by a signal is retried instead of reported as a failure; other pipe failures keep the
+  system's error code (issue #2257).
   A program name without a separator is looked up on `PATH`: on Unix the search uses the child's environment, while
   on Windows `CreateProcessW` searches the calling process's `PATH`.
 - None of these runs at compile time: a compile-time evaluation that reaches one fails with E0224 (`const-eval.md`, CE6).
