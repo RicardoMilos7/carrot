@@ -21,46 +21,61 @@ priv fn multiply(a: [f32; 16], b: [f32; 16]): [f32; 16] {
     m
 }
 
-priv fn transform(node: &Node): Result<[f32; 16], GltfError> {
-    let mut m = identity()
+// A node's local TRS, or its explicit matrix when the file has one.
+priv struct NodeBasis : Copy {
+    translation: [f32; 3],
+    rotation: [f32; 4],
+    scale: [f32; 3],
+    matrix: Option<[f32; 16]>,
+}
+
+priv fn basis(node: &Node): Result<NodeBasis, GltfError> {
+    let mut out = NodeBasis {
+        translation: [0.0, 0.0, 0.0],
+        rotation: [0.0, 0.0, 0.0, 1.0],
+        scale: [1.0, 1.0, 1.0],
+        matrix: Option.None,
+    }
     if let Option.Some(matrix) = node.matrix.clone() {
         if node.translation.is_some() || node.rotation.is_some() || node.scale.is_some() || matrix.len() != 16 {
             return Result.Err(invalid("invalid node matrix or conflicting TRS"))
         }
+        let mut m: [f32; 16] = identity()
         for i in (0 as usize)..16 {
+            if !matrix[i].is_finite() {
+                return Result.Err(invalid("non-finite transform"))
+            }
             m[i] = matrix[i]
         }
+        if m[3] != 0.0 || m[7] != 0.0 || m[11] != 0.0 || m[15] != 1.0 {
+            return Result.Err(invalid("matrix must be affine"))
+        }
+        out.matrix = Option.Some(m)
     } else {
         if let Option.Some(q) = node.rotation.clone() {
             if q.len() != 4 {
                 return Result.Err(invalid("rotation length"))
             }
-            let x = q[0]
-            let y = q[1]
-            let z = q[2]
-            let w = q[3]
-            let length = x * x + y * y + z * z + w * w
+            let length = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]
             if !length.is_finite() || length < 0.999 || length > 1.001 {
                 return Result.Err(invalid("rotation must be a unit quaternion"))
             }
-            m[0] = 1.0 - 2.0 * (y * y + z * z)
-            m[1] = 2.0 * (x * y + z * w)
-            m[2] = 2.0 * (x * z - y * w)
-            m[4] = 2.0 * (x * y - z * w)
-            m[5] = 1.0 - 2.0 * (x * x + z * z)
-            m[6] = 2.0 * (y * z + x * w)
-            m[8] = 2.0 * (x * z + y * w)
-            m[9] = 2.0 * (y * z - x * w)
-            m[10] = 1.0 - 2.0 * (x * x + y * y)
+            for i in (0 as usize)..4 {
+                if !q[i].is_finite() {
+                    return Result.Err(invalid("non-finite transform"))
+                }
+                out.rotation[i] = q[i]
+            }
         }
         if let Option.Some(s) = node.scale.clone() {
             if s.len() != 3 {
                 return Result.Err(invalid("scale length"))
             }
-            for col in (0 as usize)..3 {
-                for row in (0 as usize)..3 {
-                    m[col * 4 + row] = m[col * 4 + row] * s[col]
+            for i in (0 as usize)..3 {
+                if !s[i].is_finite() {
+                    return Result.Err(invalid("non-finite transform"))
                 }
+                out.scale[i] = s[i]
             }
         }
         if let Option.Some(t) = node.translation.clone() {
@@ -68,9 +83,43 @@ priv fn transform(node: &Node): Result<[f32; 16], GltfError> {
                 return Result.Err(invalid("translation length"))
             }
             for i in (0 as usize)..3 {
-                m[12 + i] = t[i]
+                if !t[i].is_finite() {
+                    return Result.Err(invalid("non-finite transform"))
+                }
+                out.translation[i] = t[i]
             }
         }
+    }
+    Result.Ok(out)
+}
+
+// A local transform matrix, column by column, from a unit quaternion and scale and translation.
+priv fn compose(translation: [f32; 3], rotation: [f32; 4], scale: [f32; 3]): [f32; 16] {
+    let x = rotation[0]
+    let y = rotation[1]
+    let z = rotation[2]
+    let w = rotation[3]
+    let mut m = identity()
+    m[0] = (1.0 - 2.0 * (y * y + z * z)) * scale[0]
+    m[1] = (2.0 * (x * y + z * w)) * scale[0]
+    m[2] = (2.0 * (x * z - y * w)) * scale[0]
+    m[4] = (2.0 * (x * y - z * w)) * scale[1]
+    m[5] = (1.0 - 2.0 * (x * x + z * z)) * scale[1]
+    m[6] = (2.0 * (y * z + x * w)) * scale[1]
+    m[8] = (2.0 * (x * z + y * w)) * scale[2]
+    m[9] = (2.0 * (y * z - x * w)) * scale[2]
+    m[10] = (1.0 - 2.0 * (x * x + y * y)) * scale[2]
+    m[12] = translation[0]
+    m[13] = translation[1]
+    m[14] = translation[2]
+    m
+}
+
+priv fn transform(node: &Node): Result<[f32; 16], GltfError> {
+    let b = basis(node)?
+    let m = match b.matrix {
+        Option.Some(matrix) => matrix,
+        Option.None => compose(b.translation, b.rotation, b.scale),
     }
     for i in (0 as usize)..16 {
         if !m[i].is_finite() {
@@ -98,6 +147,12 @@ priv enum Slot : Copy, Eq {
     TexCoord,
     Vec3,
     Vec4,
+    Scalar,
+    Matrix,
+    Vec3Data,
+    Vec4Data,
+    Joints,
+    Weights,
 }
 
 priv fn span(doc: &Document, index: usize, slot: Slot): Result<Span, GltfError> {
@@ -115,17 +170,26 @@ priv fn span(doc: &Document, index: usize, slot: Slot): Result<Span, GltfError> 
         5125 | 5126 => 4,
         _ => 0,
     }
-    let (kind, parts, allowed) = match slot {
-        Slot.Index => ("SCALAR", 1 as usize, a.component != 5126),
-        Slot.TexCoord => ("VEC2", 2, a.component != 5125),
-        Slot.Vec3 => ("VEC3", 3, a.component == 5126),
-        Slot.Vec4 => ("VEC4", 4, a.component == 5126),
+    let (kind, parts, allowed, normalized_ok, vertex) = match slot {
+        Slot.Index => ("SCALAR", 1 as usize, a.component != 5126, !a.normalized, false),
+        Slot.TexCoord => ("VEC2", 2, a.component != 5125, a.normalized == (a.component != 5126), true),
+        Slot.Vec3 => ("VEC3", 3, a.component == 5126, !a.normalized, true),
+        Slot.Vec4 => ("VEC4", 4, a.component == 5126, !a.normalized, true),
+        Slot.Scalar => ("SCALAR", 1, a.component == 5126, !a.normalized, false),
+        Slot.Matrix => ("MAT4", 16, a.component == 5126, !a.normalized, false),
+        Slot.Vec3Data => ("VEC3", 3, a.component == 5126, !a.normalized, false),
+        Slot.Vec4Data => ("VEC4", 4, a.component == 5126, !a.normalized, false),
+        Slot.Joints => ("VEC4", 4, a.component == 5121 || a.component == 5123, !a.normalized, true),
+        Slot.Weights => (
+            "VEC4",
+            4,
+            a.component == 5121 || a.component == 5123 || a.component == 5126,
+            if a.component == 5126 { !a.normalized } else { a.normalized },
+            true,
+        ),
     }
-    // Integer texture coordinates are fractions of the type's maximum. Nothing else is normalized.
-    let fraction = slot == Slot.TexCoord && a.component != 5126
-    let vertex = slot != Slot.Index
     let size = width * parts
-    let alignment = if allowed && a.kind.as_str() == kind && a.normalized == fraction { width } else { 0 }
+    let alignment = if allowed && a.kind.as_str() == kind && normalized_ok { width } else { 0 }
     if alignment == 0 {
         return Result.Err(invalid("accessor component/type"))
     }
@@ -134,7 +198,7 @@ priv fn span(doc: &Document, index: usize, slot: Slot): Result<Span, GltfError> 
         || stride < size
         || vertex && stride % 4 != 0
         || a.offset % alignment != 0
-        || (v.offset + a.offset % alignment) % alignment != 0 {
+        || (v.offset + a.offset) % alignment != 0 {
         return Result.Err(invalid("accessor offset/alignment or byte stride"))
     }
     if a.offset > v.length || size > v.length - a.offset || a.count - 1 > (v.length - a.offset - size) / stride {
@@ -195,7 +259,7 @@ priv fn index_at(buffers: &List<List<u8>>, indices: Option<Span>, i: usize): Res
     }
 }
 
-// One float component of a vertex element, with integer texture coordinates scaled to 0..1.
+// One float component of an accessor, with normalized integer data scaled to 0..1.
 priv fn component(buffers: &List<List<u8>>, s: Span, i: usize, part: usize): Result<f32, GltfError> {
     let b = buffers[s.buffer].as_slice()
     let at = s.start + i * s.stride
@@ -210,8 +274,22 @@ priv fn component(buffers: &List<List<u8>>, s: Span, i: usize, part: usize): Res
     Result.Ok(value)
 }
 
+// One signed-integer joint index of a JOINTS_0 element.
+priv fn joint(buffers: &List<List<u8>>, s: Span, i: usize, part: usize): usize {
+    let b = buffers[s.buffer].as_slice()
+    let at = s.start + i * s.stride
+    if s.component == 5121 {
+        b[at + part] as usize
+    } else {
+        (b[at + part * 2] as usize) | ((b[at + part * 2 + 1] as usize) << 8)
+    }
+}
+
 // The selected scene's mesh nodes, parents first and children in document order.
 priv fn walk(doc: &Document): Result<List<Instance>, GltfError> {
+    if doc.scene >= doc.scenes.len() {
+        return Result.Err(invalid("scene index"))
+    }
     let mut visited = List<bool>.new()
     visited.resize(doc.nodes.len(), false)
     let mut out = List<Instance>.new()

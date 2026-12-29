@@ -1,0 +1,1069 @@
+//! Typed animated glTF scenes: nodes, skinning, morph targets and sampled animation.
+priv use document.{Document, Opened, open}
+priv use geometry.{Slot, Span, basis, component, compose, identity, multiply, span}
+priv use gltf.{Asset, GltfError, invalid}
+priv use model.{Image, Material, Mesh, Sampler, Texture, load_parts}
+
+priv const MAX_ANIMATIONS: usize = 1024
+priv const MAX_ANIMATION_SAMPLERS: usize = 16384
+priv const MAX_ANIMATION_CHANNELS: usize = 16384
+priv const MAX_ANIMATION_KEYS: usize = 1000000
+priv const MAX_SKINS: usize = 1024
+
+/// One typed glTF node. `translation`, `rotation`, `scale`, `weights` and `matrix` are the file's
+/// values, with glTF's defaults when omitted. `matrix` is present only for a node that stores a matrix.
+struct SceneNode {
+    name: Option<String>,
+    /// An index into `AnimatedModel.meshes`, or None for a transform or joint node.
+    mesh: Option<usize>,
+    /// An index into `AnimatedModel.skins`.
+    skin: Option<usize>,
+    /// Child node indices, in file order.
+    children: List<usize>,
+    /// Local translation. Default `[0, 0, 0]`.
+    translation: [f32; 3],
+    /// Local unit quaternion in glTF's XYZW order. Default `[0, 0, 0, 1]`.
+    rotation: [f32; 4],
+    /// Local scale. Default `[1, 1, 1]`.
+    scale: [f32; 3],
+    /// A 4x4 local matrix, column by column. None when the node uses TRS.
+    matrix: Option<[f32; 16]>,
+    /// Per-node morph target weight overrides. Empty when the node uses the mesh's defaults.
+    weights: List<f32>,
+}
+
+/// A skin: the joint nodes and the inverse bind matrix for each joint.
+struct Skin {
+    name: Option<String>,
+    /// Node indices in `AnimatedModel.nodes`.
+    joints: List<usize>,
+    /// The skeleton root node, if the file names one.
+    skeleton: Option<usize>,
+    /// One 4x4 inverse bind matrix per joint, column by column. Identity when the file omits them.
+    inverse_bind: List<[f32; 16]>,
+}
+
+/// What an animation channel changes.
+enum TargetPath : Copy, Clone, Eq, Debug {
+    /// A node's local translation, three floats.
+    Translation,
+    /// A node's local rotation quaternion in XYZW order, four floats.
+    Rotation,
+    /// A node's local scale, three floats.
+    Scale,
+    /// A node's mesh morph target weights, one float per morph target.
+    Weights,
+}
+
+/// How an animation sampler interpolates between keyframes.
+enum Interpolation : Copy, Clone, Eq, Debug {
+    /// Hold the earlier keyframe's value.
+    Step,
+    /// Interpolate linearly; rotations use shortest-path slerp.
+    Linear,
+    /// Hermite interpolation with glTF's in-tangent, value, out-tangent rows.
+    CubicSpline,
+}
+
+/// One sampler's timing and typed output.
+///
+/// `values` is row-major and finite. A row has `width` floats: 3 for translation and scale, 4 for
+/// rotation, or the target mesh's morph target count for weights. For `Interpolation.CubicSpline`
+/// there are three rows per keyframe in glTF's in-tangent, value, out-tangent order; otherwise one
+/// value row per keyframe.
+struct AnimationSampler {
+    /// The target path that gives the rows their meaning.
+    path: TargetPath,
+    /// Strictly increasing keyframe times in seconds.
+    times: List<f32>,
+    /// Flat, row-major output values, finite and owned by this sampler.
+    values: List<f32>,
+    /// Floats in one output row: 3, 4, or the morph target count.
+    width: usize,
+    interpolation: Interpolation,
+}
+
+/// The node property that an animation channel drives.
+struct AnimationTarget : Copy, Clone, Eq, Debug {
+    /// An index into `AnimatedModel.nodes`.
+    node: usize,
+    /// Which local property of the node changes.
+    path: TargetPath,
+}
+
+/// An animation channel: one sampler driving one node property.
+struct AnimationChannel : Copy, Clone {
+    /// An index into `Animation.samplers`.
+    sampler: usize,
+    /// The target node and path.
+    target: AnimationTarget,
+    /// The target node index, also available as `target.node`.
+    node: usize,
+    /// The target path, also available as `target.path`.
+    path: TargetPath,
+}
+
+/// A named animation with its channels and typed samplers.
+struct Animation {
+    name: Option<String>,
+    /// Channels driving nodes and properties, in file order.
+    channels: List<AnimationChannel>,
+    /// Samplers indexed by channels, in file order.
+    samplers: List<AnimationSampler>,
+}
+
+/// A bounded glTF scene with its node graph, skins, morph targets and animations.
+///
+/// The lists keep the file's order, so an index is the index in the file. All returned data is
+/// owned: the caller may drop the input bytes and assets after loading. `load_animated` accepts a
+/// static file too; `load_model` remains the explicit static-only path.
+struct AnimatedModel {
+    /// The file's meshes, in file order, including morph targets and their default weights.
+    meshes: List<Mesh>,
+    /// Every node in the file, in file order, with its local transform and hierarchy.
+    nodes: List<SceneNode>,
+    /// The selected scene's root nodes, in file order.
+    roots: List<usize>,
+    /// The file's animations, with typed channels and samplers.
+    animations: List<Animation>,
+    /// The file's skins, including joint nodes and inverse bind matrices.
+    skins: List<Skin>,
+    materials: List<Material>,
+    textures: List<Texture>,
+    samplers: List<Sampler>,
+    images: List<Image>,
+}
+
+/// A synonym for `AnimatedModel`.
+type AnimatedScene = AnimatedModel
+
+/// A synonym for `TargetPath`.
+type AnimationPath = TargetPath
+
+/// One node's sampled local state. Morph weights are per node.
+struct NodePose : Clone {
+    /// Local translation.
+    translation: [f32; 3],
+    /// Local unit quaternion in XYZW order.
+    rotation: [f32; 4],
+    /// Local scale.
+    scale: [f32; 3],
+    /// The node's matrix when the file uses one instead of TRS.
+    matrix: Option<[f32; 16]>,
+    /// The effective morph weights for the node's mesh, in target order.
+    weights: List<f32>,
+}
+
+/// A sampled snapshot of every node, with its local state and world matrix.
+///
+/// The pose owns its lists and never borrows the model or input bytes; it stays valid if the model
+/// is borrowed elsewhere and can be sampled again at another time.
+struct Pose {
+    /// Local state for every node, indexed like `AnimatedModel.nodes`.
+    nodes: List<NodePose>,
+    /// World matrices for every node, column by column, indexed like `AnimatedModel.nodes`.
+    world: List<[f32; 16]>,
+}
+
+/// Loads a glTF or GLB scene with typed animation channels, skinning and morph targets.
+///
+/// It uses the same bytes, assets and limits as `load_model`, plus at most 1,024 animations, 16,384
+/// samplers and channels per animation, 1,000,000 keyframes per sampler, 1,024 skins and 64 morph
+/// targets per mesh. The static loaders continue to refuse animated fields rather than dropping them.
+///
+/// ```
+/// use gltf.{Asset, load_animated}
+/// let json = r#"{"asset":{"version":"2.0"},"scenes":[{"nodes":[0]}],"nodes":[{"mesh":0}],
+///   "meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}],
+///   "accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}],
+///   "bufferViews":[{"buffer":0,"byteLength":36}],"buffers":[{"byteLength":36,"uri":"a.bin"}]}"#
+/// let mut bytes = List<u8>.new()
+/// bytes.resize(36, 0)
+/// let assets = List<Asset>.from([Asset { uri: "a.bin".to_string(), bytes }])
+/// let scene = load_animated(json.as_bytes(), &assets).unwrap()
+/// assert_eq(scene.nodes.len(), 1)
+/// assert(scene.animations.is_empty())
+/// ```
+fn load_animated(data: [u8], assets: &List<Asset>): Result<AnimatedModel, GltfError> {
+    let opened = open(data, assets)?
+    load_opened(&opened, assets)
+}
+
+/// A synonym for `load_animated`.
+fn load_animated_model(data: [u8], assets: &List<Asset>): Result<AnimatedModel, GltfError> {
+    load_animated(data, assets)
+}
+
+/// A synonym for `load_animated`.
+fn load_scene(data: [u8], assets: &List<Asset>): Result<AnimatedModel, GltfError> {
+    load_animated(data, assets)
+}
+
+priv fn load_opened(opened: &Opened, assets: &List<Asset>): Result<AnimatedModel, GltfError> {
+    let doc = &opened.doc
+    if doc.animations.len() > MAX_ANIMATIONS || doc.skins.len() > MAX_SKINS {
+        return Result.Err(invalid("animation or skin count"))
+    }
+    let parts = load_parts(opened, assets, true)?
+    let nodes = read_nodes(doc, &parts.meshes, doc.skins.len())?
+    let roots = scene_roots(doc, &nodes)?
+    validate_hierarchy(&nodes, &roots)?
+    let skins = read_skins(opened, nodes.len())?
+    validate_skins(&nodes, &parts.meshes, &skins)?
+    let animations = read_animations(opened, &nodes, &parts.meshes)?
+    Result.Ok(
+        AnimatedModel {
+            meshes: parts.meshes,
+            nodes,
+            roots,
+            animations,
+            skins,
+            materials: parts.materials,
+            textures: parts.textures,
+            samplers: parts.samplers,
+            images: parts.images,
+        },
+    )
+}
+
+priv fn mesh_target_count(mesh: &Mesh): usize {
+    if mesh.primitives.is_empty() {
+        return 0
+    }
+    mesh.primitives[0].targets.len()
+}
+
+priv fn read_nodes(doc: &Document, meshes: &List<Mesh>, skins: usize): Result<List<SceneNode>, GltfError> {
+    let count = doc.nodes.len()
+    let mut out = List<SceneNode>.new()
+    for i in 0..count {
+        let source = &doc.nodes[i]
+        let b = basis(source)?
+        let mut children = List<usize>.new()
+        for child in source.children.iter() {
+            if child >= count {
+                return Result.Err(invalid("node child index"))
+            }
+            children.push(child)
+        }
+        if let Option.Some(mesh) = source.mesh {
+            if mesh >= meshes.len() {
+                return Result.Err(invalid("mesh index"))
+            }
+        }
+        if let Option.Some(skin) = source.skin {
+            if skin >= skins {
+                return Result.Err(invalid("skin index"))
+            }
+            if source.mesh.is_none() {
+                return Result.Err(invalid("a skin needs a mesh node"))
+            }
+        }
+        let targets = match source.mesh {
+            Option.Some(mesh) => mesh_target_count(&meshes[mesh]),
+            Option.None => 0,
+        }
+        let mut weights = List<f32>.new()
+        if let Option.Some(values) = source.weights.clone() {
+            if source.mesh.is_none() || targets == 0 || values.len() != targets {
+                return Result.Err(invalid("node morph weight count"))
+            }
+            for value in values {
+                if !value.is_finite() {
+                    return Result.Err(invalid("non-finite morph weight"))
+                }
+                weights.push(value)
+            }
+        }
+        out.push(
+            SceneNode {
+                name: source.name.clone(),
+                mesh: source.mesh,
+                skin: source.skin,
+                children,
+                translation: b.translation,
+                rotation: b.rotation,
+                scale: b.scale,
+                matrix: b.matrix,
+                weights,
+            },
+        )
+    }
+    Result.Ok(out)
+}
+
+priv fn scene_roots(doc: &Document, nodes: &List<SceneNode>): Result<List<usize>, GltfError> {
+    if doc.scene >= doc.scenes.len() {
+        return Result.Err(invalid("scene index"))
+    }
+    let mut out = List<usize>.new()
+    let mut seen = List<bool>.new()
+    seen.resize(nodes.len(), false)
+    for root in doc.scenes[doc.scene].nodes.iter() {
+        if root >= nodes.len() {
+            return Result.Err(invalid("scene node index"))
+        }
+        if seen[root] {
+            return Result.Err(invalid("duplicate scene root"))
+        }
+        seen[root] = true
+        out.push(root)
+    }
+    Result.Ok(out)
+}
+
+// The whole node forest is acyclic, each node has at most one parent and depth stays bounded.
+priv fn validate_hierarchy(nodes: &List<SceneNode>, roots: &List<usize>): Result<(), GltfError> {
+    let count = nodes.len()
+    let mut parent = List<usize>.new()
+    parent.resize(count, count)
+    for i in 0..count {
+        for child in nodes[i].children.iter() {
+            if child >= count {
+                return Result.Err(invalid("node child index"))
+            }
+            if parent[child] != count {
+                return Result.Err(invalid("node has multiple parents"))
+            }
+            parent[child] = i
+        }
+    }
+    for root in roots.iter() {
+        if parent[root] != count {
+            return Result.Err(invalid("scene root has a parent"))
+        }
+    }
+    for i in 0..count {
+        let mut at = i
+        let mut depth: usize = 0
+        while parent[at] != count {
+            at = parent[at]
+            depth += 1
+            if depth >= 64 {
+                return Result.Err(invalid("node cycle or depth"))
+            }
+        }
+    }
+    Result.Ok(())
+}
+
+priv fn read_scalars(buffers: &List<List<u8>>, s: Span): Result<List<f32>, GltfError> {
+    let mut out = List<f32>.with_capacity(s.count)
+    for i in 0..s.count {
+        out.push(component(buffers, s, i, 0)?)
+    }
+    Result.Ok(out)
+}
+
+priv fn read_flat(buffers: &List<List<u8>>, s: Span, width: usize): Result<List<f32>, GltfError> {
+    let mut out = List<f32>.with_capacity(s.count * width)
+    for i in 0..s.count {
+        for part in 0..width {
+            out.push(component(buffers, s, i, part)?)
+        }
+    }
+    Result.Ok(out)
+}
+
+priv fn read_skins(opened: &Opened, node_count: usize): Result<List<Skin>, GltfError> {
+    let doc = &opened.doc
+    let buffers = &opened.buffers
+    let mut out = List<Skin>.new()
+    for source in doc.skins.iter() {
+        if source.joints.is_empty() || source.joints.len() > node_count {
+            return Result.Err(invalid("skin joint count"))
+        }
+        let mut seen = List<bool>.new()
+        seen.resize(node_count, false)
+        let mut joints = List<usize>.new()
+        for joint in source.joints.iter() {
+            if joint >= node_count {
+                return Result.Err(invalid("skin joint node index"))
+            }
+            if seen[joint] {
+                return Result.Err(invalid("duplicate skin joint"))
+            }
+            seen[joint] = true
+            joints.push(joint)
+        }
+        if let Option.Some(skeleton) = source.skeleton {
+            if skeleton >= node_count {
+                return Result.Err(invalid("skin skeleton node index"))
+            }
+        }
+        let mut inverse_bind = List<[f32; 16]>.new()
+        if let Option.Some(index) = source.inverse_bind {
+            let s = span(doc, index, Slot.Matrix)?
+            if s.count != joints.len() {
+                return Result.Err(invalid("inverse bind matrix count"))
+            }
+            for i in 0..s.count {
+                let mut m: [f32; 16] = [0.0; 16]
+                for part in (0 as usize)..16 {
+                    m[part] = component(buffers, s, i, part)?
+                }
+                if m[3] != 0.0 || m[7] != 0.0 || m[11] != 0.0 || m[15] != 1.0 {
+                    return Result.Err(invalid("inverse bind matrix must be affine"))
+                }
+                // lint: allow(large_copy_in_loop): every joint owns its 64-byte matrix.
+                inverse_bind.push(m)
+            }
+        } else {
+            let unit = identity()
+            for _ in 0..joints.len() {
+                // lint: allow(large_copy_in_loop): every joint owns its 64-byte matrix.
+                inverse_bind.push(unit)
+            }
+        }
+        out.push(
+            Skin {
+                name: source.name.clone(),
+                joints,
+                skeleton: source.skeleton,
+                inverse_bind,
+            },
+        )
+    }
+    Result.Ok(out)
+}
+
+priv fn validate_skins(nodes: &List<SceneNode>, meshes: &List<Mesh>, skins: &List<Skin>): Result<(), GltfError> {
+    for i in 0..nodes.len() {
+        let node = &nodes[i]
+        let mesh_index = match node.mesh {
+            Option.Some(m) => m,
+            Option.None => continue,
+        }
+        let mesh = &meshes[mesh_index]
+        match node.skin {
+            Option.Some(skin_index) => {
+                let skin = &skins[skin_index]
+                for primitive in mesh.primitives.iter() {
+                    if primitive.joints.is_none() || primitive.joint_weights.is_none() {
+                        return Result.Err(invalid("a skinned primitive needs JOINTS_0 and WEIGHTS_0"))
+                    }
+                    match primitive.joints {
+                        Option.None => return Result.Err(invalid("a skinned primitive needs JOINTS_0 and WEIGHTS_0")),
+                        Option.Some(joints) => {
+                            match primitive.joint_weights {
+                                Option.None => {
+                                    return Result.Err(invalid("a skinned primitive needs JOINTS_0 and WEIGHTS_0"))
+                                }
+                                Option.Some(weights) => {
+                                    if joints.len() != primitive.positions.len()
+                                        || weights.len() != primitive.positions.len() {
+                                        return Result.Err(invalid("skin attribute vertex count"))
+                                    }
+                                    for row in joints.iter() {
+                                        for part in (0 as usize)..4 {
+                                            if row[part] as usize >= skin.joints.len() {
+                                                return Result.Err(invalid("joint index outside skin"))
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Option.None => {
+                for primitive in mesh.primitives.iter() {
+                    if primitive.joints.is_some() || primitive.joint_weights.is_some() {
+                        return Result.Err(invalid("JOINTS_0 and WEIGHTS_0 need a node skin"))
+                    }
+                }
+            }
+        }
+    }
+    Result.Ok(())
+}
+
+priv fn read_interpolation(text: Option<String>): Result<Interpolation, GltfError> {
+    let value = text.unwrap_or("LINEAR".to_string())
+    if value.as_str() == "LINEAR" {
+        return Result.Ok(Interpolation.Linear)
+    }
+    if value.as_str() == "STEP" {
+        return Result.Ok(Interpolation.Step)
+    }
+    if value.as_str() == "CUBICSPLINE" {
+        return Result.Ok(Interpolation.CubicSpline)
+    }
+    Result.Err(invalid("animation sampler interpolation"))
+}
+
+priv fn parse_path(text: str): Result<TargetPath, GltfError> {
+    if text.as_str() == "translation" {
+        return Result.Ok(TargetPath.Translation)
+    }
+    if text.as_str() == "rotation" {
+        return Result.Ok(TargetPath.Rotation)
+    }
+    if text.as_str() == "scale" {
+        return Result.Ok(TargetPath.Scale)
+    }
+    if text.as_str() == "weights" {
+        return Result.Ok(TargetPath.Weights)
+    }
+    Result.Err(invalid("animation target path"))
+}
+
+priv fn path_bit(path: TargetPath): u8 {
+    match path {
+        TargetPath.Translation => 1,
+        TargetPath.Rotation => 2,
+        TargetPath.Scale => 4,
+        TargetPath.Weights => 8,
+    }
+}
+
+priv fn read_animations(
+    opened: &Opened,
+    nodes: &List<SceneNode>,
+    meshes: &List<Mesh>,
+): Result<List<Animation>, GltfError> {
+    let doc = &opened.doc
+    let buffers = &opened.buffers
+    let mut out = List<Animation>.new()
+    for source in doc.animations.iter() {
+        if source.channels.is_empty() || source.samplers.is_empty() {
+            return Result.Err(invalid("animation needs channels and samplers"))
+        }
+        if source.channels.len() > MAX_ANIMATION_CHANNELS || source.samplers.len() > MAX_ANIMATION_SAMPLERS {
+            return Result.Err(invalid("animation channel or sampler count"))
+        }
+        let mut channels = List<AnimationChannel>.new()
+        let mut targets = List<u8>.new()
+        targets.resize(nodes.len(), 0)
+        let mut sampler_path: List<Option<TargetPath>> = List<Option<TargetPath>>.new()
+        sampler_path.resize(source.samplers.len(), Option.None)
+        let mut sampler_width = List<usize>.new()
+        sampler_width.resize(source.samplers.len(), 0)
+        for channel in source.channels.iter() {
+            if channel.sampler >= source.samplers.len() {
+                return Result.Err(invalid("animation sampler index"))
+            }
+            let node = channel.target.node orelse return Result.Err(invalid("animation channel needs a target node"))
+            if node >= nodes.len() {
+                return Result.Err(invalid("animation channel target node"))
+            }
+            let path = parse_path(channel.target.path.as_str())?
+            if nodes[node].matrix.is_some() {
+                return Result.Err(invalid("cannot animate a matrix node"))
+            }
+            let bit = path_bit(path)
+            if targets[node] & bit != 0 {
+                return Result.Err(invalid("duplicate animation channel target"))
+            }
+            targets[node] = targets[node] | bit
+            let width: usize = match path {
+                TargetPath.Translation | TargetPath.Scale => 3,
+                TargetPath.Rotation => 4,
+                TargetPath.Weights => {
+                    let mesh = nodes[node].mesh orelse return Result.Err(invalid("weights channel needs a mesh node"))
+                    let count = mesh_target_count(&meshes[mesh])
+                    if count == 0 {
+                        return Result.Err(invalid("weights channel needs morph targets"))
+                    }
+                    count
+                }
+            }
+            match sampler_path[channel.sampler] {
+                Option.Some(previous) => {
+                    if previous != path {
+                        return Result.Err(invalid("animation sampler is used by different target paths"))
+                    }
+                    if sampler_width[channel.sampler] != width {
+                        return Result.Err(invalid("animation sampler target count mismatch"))
+                    }
+                }
+                Option.None => {
+                    sampler_path[channel.sampler] = Option.Some(path)
+                    sampler_width[channel.sampler] = width
+                }
+            }
+            channels.push(
+                AnimationChannel {
+                    sampler: channel.sampler,
+                    target: AnimationTarget { node, path },
+                    node,
+                    path,
+                },
+            )
+        }
+        let mut samplers = List<AnimationSampler>.new()
+        for index in 0..source.samplers.len() {
+            let path = match sampler_path[index] {
+                Option.Some(p) => p,
+                Option.None => return Result.Err(invalid("unused animation sampler")),
+            }
+            let width = sampler_width[index]
+            let json = &source.samplers[index]
+            let times_span = span(doc, json.input, Slot.Scalar)?
+            if times_span.count > MAX_ANIMATION_KEYS {
+                return Result.Err(invalid("animation keyframe count"))
+            }
+            let times = read_scalars(buffers, times_span)?
+            for i in (1 as usize)..times.len() {
+                if !(times[i] > times[i - 1]) {
+                    return Result.Err(invalid("animation sampler times must be strictly increasing"))
+                }
+            }
+            let interpolation = read_interpolation(json.interpolation.clone())?
+            let keys = times.len()
+            let rows = if interpolation == Interpolation.CubicSpline { keys * 3 } else { keys }
+            let mut values = List<f32>.new()
+            if path == TargetPath.Weights {
+                let s = span(doc, json.output, Slot.Scalar)?
+                if s.count != rows * width {
+                    return Result.Err(invalid("animation sampler output count"))
+                }
+                values = read_flat(buffers, s, 1)?
+            } else {
+                let slot = if path == TargetPath.Rotation { Slot.Vec4Data } else { Slot.Vec3Data }
+                let s = span(doc, json.output, slot)?
+                if s.count != rows {
+                    return Result.Err(invalid("animation sampler output count"))
+                }
+                values = read_flat(buffers, s, width)?
+            }
+            if path == TargetPath.Rotation {
+                for row in 0..rows {
+                    if interpolation == Interpolation.CubicSpline && row % 3 != 1 {
+                        continue
+                    }
+                    let at = row * width
+                    let x = values[at]
+                    let y = values[at + 1]
+                    let z = values[at + 2]
+                    let w = values[at + 3]
+                    let length = x * x + y * y + z * z + w * w
+                    if !length.is_finite() || length < 0.999 || length > 1.001 {
+                        return Result.Err(invalid("rotation keys must be unit quaternions"))
+                    }
+                }
+            }
+            samplers.push(
+                AnimationSampler {
+                    path,
+                    times,
+                    values,
+                    width,
+                    interpolation,
+                },
+            )
+        }
+        out.push(Animation { name: source.name.clone(), channels, samplers })
+    }
+    Result.Ok(out)
+}
+
+priv fn normalize_quat(v: [f32; 4]): [f32; 4] {
+    let length = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2] + v[3] * v[3]).sqrt()
+    if !(length > 0.0) || !length.is_finite() {
+        return [0.0, 0.0, 0.0, 1.0]
+    }
+    [v[0] / length, v[1] / length, v[2] / length, v[3] / length]
+}
+
+priv fn slerp(a: [f32; 4], b: [f32; 4], t: f32): [f32; 4] {
+    let mut bb = b
+    let mut dot = a[0] * bb[0] + a[1] * bb[1] + a[2] * bb[2] + a[3] * bb[3]
+    if dot < 0.0 {
+        for i in (0 as usize)..4 {
+            bb[i] = -bb[i]
+        }
+        dot = -dot
+    }
+    if dot > 1.0 {
+        dot = 1.0
+    }
+    if dot > 0.9995 {
+        let mut out: [f32; 4] = [0.0; 4]
+        for i in (0 as usize)..4 {
+            out[i] = a[i] + (bb[i] - a[i]) * t
+        }
+        return normalize_quat(out)
+    }
+    let theta = dot.acos()
+    let sine = theta.sin()
+    if !(sine > 0.0) || !sine.is_finite() {
+        let mut out: [f32; 4] = [0.0; 4]
+        for i in (0 as usize)..4 {
+            out[i] = a[i] + (bb[i] - a[i]) * t
+        }
+        return normalize_quat(out)
+    }
+    let w0 = ((1.0 - t) * theta).sin() / sine
+    let w1 = (t * theta).sin() / sine
+    normalize_quat([a[0] * w0 + bb[0] * w1, a[1] * w0 + bb[1] * w1, a[2] * w0 + bb[2] * w1, a[3] * w0 + bb[3] * w1])
+}
+
+priv fn value_row(sampler: &AnimationSampler, key: usize): Result<List<f32>, GltfError> {
+    let row = if sampler.interpolation == Interpolation.CubicSpline { key * 3 + 1 } else { key }
+    let at = row * sampler.width
+    if at + sampler.width > sampler.values.len() {
+        return Result.Err(invalid("animation sampler data"))
+    }
+    let mut out = List<f32>.with_capacity(sampler.width)
+    for part in 0..sampler.width {
+        out.push(sampler.values[at + part])
+    }
+    Result.Ok(out)
+}
+
+priv fn sample_vec(sampler: &AnimationSampler, row: usize, part: usize): f32 {
+    sampler.values[row * sampler.width + part]
+}
+
+priv fn sample_sampler(sampler: &AnimationSampler, time: f32): Result<List<f32>, GltfError> {
+    if !time.is_finite() {
+        return Result.Err(invalid("animation sample time must be finite"))
+    }
+    let n = sampler.times.len()
+    if n == 0 {
+        return Result.Err(invalid("animation sampler has no keyframes"))
+    }
+    if n == 1 || time <= sampler.times[0] {
+        return value_row(sampler, 0)
+    }
+    if time >= sampler.times[n - 1] {
+        return value_row(sampler, n - 1)
+    }
+    let mut lo: usize = 0
+    let mut hi: usize = n - 1
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if sampler.times[mid] <= time {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    let k = lo
+    if sampler.interpolation == Interpolation.Step {
+        return value_row(sampler, k)
+    }
+    let dt = sampler.times[k + 1] - sampler.times[k]
+    if !(dt > 0.0) || !dt.is_finite() {
+        return Result.Err(invalid("animation sampler times"))
+    }
+    let s = (time - sampler.times[k]) / dt
+    if sampler.interpolation == Interpolation.Linear {
+        if sampler.path == TargetPath.Rotation {
+            let a = [
+                sample_vec(sampler, k, 0),
+                sample_vec(sampler, k, 1),
+                sample_vec(sampler, k, 2),
+                sample_vec(sampler, k, 3),
+            ]
+            let b = [
+                sample_vec(sampler, k + 1, 0),
+                sample_vec(sampler, k + 1, 1),
+                sample_vec(sampler, k + 1, 2),
+                sample_vec(sampler, k + 1, 3),
+            ]
+            let q = slerp(a, b, s)
+            return Result.Ok(List<f32>.from([q[0], q[1], q[2], q[3]]))
+        }
+        let mut out = List<f32>.with_capacity(sampler.width)
+        for part in 0..sampler.width {
+            let v0 = sample_vec(sampler, k, part)
+            let v1 = sample_vec(sampler, k + 1, part)
+            out.push(v0 + (v1 - v0) * s)
+        }
+        return Result.Ok(out)
+    }
+    // CUBICSPLINE: rows per keyframe are in-tangent, value, out-tangent.
+    let r0 = k * 3
+    let r1 = (k + 1) * 3
+    let s2 = s * s
+    let s3 = s2 * s
+    let h00 = 2.0 * s3 - 3.0 * s2 + 1.0
+    let h10 = s3 - 2.0 * s2 + s
+    let h01 = -2.0 * s3 + 3.0 * s2
+    let h11 = s3 - s2
+    let mut raw = List<f32>.with_capacity(sampler.width)
+    for part in 0..sampler.width {
+        let v0 = sample_vec(sampler, r0 + 1, part)
+        let out0 = sample_vec(sampler, r0 + 2, part)
+        let in1 = sample_vec(sampler, r1, part)
+        let v1 = sample_vec(sampler, r1 + 1, part)
+        raw.push(h00 * v0 + h10 * dt * out0 + h01 * v1 + h11 * dt * in1)
+    }
+    if sampler.path == TargetPath.Rotation {
+        let q = normalize_quat([raw[0], raw[1], raw[2], raw[3]])
+        return Result.Ok(List<f32>.from([q[0], q[1], q[2], q[3]]))
+    }
+    Result.Ok(raw)
+}
+
+priv fn transform_point(m: [f32; 16], p: [f32; 3]): [f32; 3] {
+    [
+        m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12],
+        m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13],
+        m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14],
+    ]
+}
+
+AnimatedModel {
+    /// Samples an animation at `time` seconds into a pose that owns its node state.
+    ///
+    /// Channels replace the node's translation, rotation, scale or morph weights and missing
+    /// channels keep the file's base values. Times before the first keyframe clamp to the first
+    /// key, and times after the last clamp to the last. STEP holds the earlier key, LINEAR
+    /// interpolates vectors and weights and uses shortest-path quaternion slerp for rotation, and
+    /// CUBICSPLINE uses glTF's Hermite formula with the in/out tangents and normalizes rotations.
+    /// The model is unchanged and the returned `Pose` borrows nothing from it.
+    ///
+    /// ```
+    /// use gltf.{Asset, load_animated}
+    /// let json = r#"{"asset":{"version":"2.0"},"scenes":[{"nodes":[0]}],"nodes":[{"mesh":0}],
+    ///   "meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}],
+    ///   "accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}],
+    ///   "bufferViews":[{"buffer":0,"byteLength":36}],"buffers":[{"byteLength":36,"uri":"a.bin"}]}"#
+    /// let mut bytes = List<u8>.new()
+    /// bytes.resize(36, 0)
+    /// let assets = List<Asset>.from([Asset { uri: "a.bin".to_string(), bytes }])
+    /// let model = load_animated(json.as_bytes(), &assets).unwrap()
+    /// let pose = model.sample_static().unwrap()
+    /// assert_eq(pose.world[0][12], 0.0)
+    /// ```
+    fn sample(&self, animation: usize, time: f32): Result<Pose, GltfError> {
+        if animation >= self.animations.len() {
+            return Result.Err(invalid("animation index"))
+        }
+        let mut poses = self.base_poses()?
+        let anim = &self.animations[animation]
+        for channel in anim.channels.iter() {
+            let sampler = &anim.samplers[channel.sampler]
+            let sampled = sample_sampler(sampler, time)?
+            if sampled.len() != sampler.width {
+                return Result.Err(invalid("animation sampler data"))
+            }
+            let node = channel.node
+            match channel.path {
+                TargetPath.Translation => {
+                    for i in (0 as usize)..3 {
+                        poses[node].translation[i] = sampled[i]
+                    }
+                }
+                TargetPath.Rotation => {
+                    for i in (0 as usize)..4 {
+                        poses[node].rotation[i] = sampled[i]
+                    }
+                }
+                TargetPath.Scale => {
+                    for i in (0 as usize)..3 {
+                        poses[node].scale[i] = sampled[i]
+                    }
+                }
+                TargetPath.Weights => { poses[node].weights = sampled }
+            }
+        }
+        self.finish_pose(poses)
+    }
+
+    /// Returns the base pose without any animation channels applied.
+    ///
+    /// ```
+    /// use gltf.{Asset, load_animated}
+    /// let json = r#"{"asset":{"version":"2.0"},"scenes":[{"nodes":[]}],"nodes":[],"meshes":[],"accessors":[],"bufferViews":[],"buffers":[]}"#
+    /// let model = load_animated(json.as_bytes(), &List<Asset>.new()).unwrap()
+    /// let pose = model.sample_static().unwrap()
+    /// assert(pose.nodes.is_empty())
+    /// ```
+    fn sample_static(&self): Result<Pose, GltfError> {
+        let poses = self.base_poses()?
+        self.finish_pose(poses)
+    }
+
+    priv fn base_poses(&self): Result<List<NodePose>, GltfError> {
+        let mut out = List<NodePose>.new()
+        for i in 0..self.nodes.len() {
+            let node = &self.nodes[i]
+            let targets = match node.mesh {
+                Option.Some(mesh) => mesh_target_count(&self.meshes[mesh]),
+                Option.None => 0,
+            }
+            let mut weights = List<f32>.new()
+            if !node.weights.is_empty() {
+                for value in node.weights.iter() {
+                    weights.push(value)
+                }
+            } else if let Option.Some(mesh) = node.mesh {
+                for value in self.meshes[mesh].weights.iter() {
+                    weights.push(value)
+                }
+            }
+            if weights.len() < targets {
+                let missing = targets - weights.len()
+                for _ in 0..missing {
+                    weights.push(0.0)
+                }
+            }
+            if weights.len() != targets {
+                return Result.Err(invalid("morph weight count"))
+            }
+            out.push(
+                NodePose {
+                    translation: node.translation,
+                    rotation: node.rotation,
+                    scale: node.scale,
+                    matrix: node.matrix,
+                    weights,
+                },
+            )
+        }
+        Result.Ok(out)
+    }
+
+    priv fn finish_pose(&self, poses: List<NodePose>): Result<Pose, GltfError> {
+        let count = self.nodes.len()
+        let mut parents = List<usize>.new()
+        parents.resize(count, count)
+        for i in 0..count {
+            for child in self.nodes[i].children.iter() {
+                if child >= count || parents[child] != count {
+                    return Result.Err(invalid("node hierarchy"))
+                }
+                parents[child] = i
+            }
+        }
+        let mut locals = List<[f32; 16]>.new()
+        for pose in poses.iter() {
+            let local = match pose.matrix {
+                Option.Some(m) => m,
+                Option.None => compose(pose.translation, pose.rotation, pose.scale),
+            }
+            for value in local {
+                if !value.is_finite() {
+                    return Result.Err(invalid("non-finite sampled transform"))
+                }
+            }
+            // lint: allow(large_copy_in_loop): each node stores its own local matrix snapshot.
+            locals.push(local)
+        }
+        let mut world = List<[f32; 16]>.new()
+        for i in 0..count {
+            let mut m = locals[i]
+            let mut at = parents[i]
+            let mut depth: usize = 0
+            while at < count {
+                m = multiply(locals[at], m)
+                at = parents[at]
+                depth += 1
+                if depth >= 64 {
+                    return Result.Err(invalid("node cycle or depth"))
+                }
+            }
+            for value in m {
+                if !value.is_finite() {
+                    return Result.Err(invalid("non-finite sampled transform"))
+                }
+            }
+            // lint: allow(large_copy_in_loop): each node stores its own world matrix snapshot.
+            world.push(m)
+        }
+        Result.Ok(Pose { nodes: poses, world })
+    }
+
+    /// The world-space position of one primitive vertex after morph targets and skinning.
+    ///
+    /// For a skinned node, skinning combines `pose.world[joint] * inverse_bind[joint]` with the
+    /// four JOINTS_0/WEIGHTS_0 influences. For an unskinned node, the node's world matrix is used.
+    /// The result is finite and owned by the caller.
+    fn world_vertex(
+        &self,
+        pose: &Pose,
+        node: usize,
+        primitive: usize,
+        vertex: usize,
+    ): Result<[f32; 3], GltfError> {
+        if node >= self.nodes.len() || pose.nodes.len() != self.nodes.len() || pose.world.len() != self.nodes.len() {
+            return Result.Err(invalid("pose or node index"))
+        }
+        let scene_node = &self.nodes[node]
+        let mesh_index = scene_node.mesh orelse return Result.Err(invalid("node has no mesh"))
+        if mesh_index >= self.meshes.len() || primitive >= self.meshes[mesh_index].primitives.len() {
+            return Result.Err(invalid("mesh or primitive index"))
+        }
+        let shape = &self.meshes[mesh_index].primitives[primitive]
+        if vertex >= shape.positions.len() {
+            return Result.Err(invalid("vertex index"))
+        }
+        let weights = &pose.nodes[node].weights
+        if weights.len() != shape.targets.len() {
+            return Result.Err(invalid("morph weight count"))
+        }
+        let mut p = shape.positions[vertex]
+        for target in 0..shape.targets.len() {
+            if let Option.Some(deltas) = shape.targets[target].positions {
+                let w = weights[target]
+                p[0] += deltas[vertex][0] * w
+                p[1] += deltas[vertex][1] * w
+                p[2] += deltas[vertex][2] * w
+            }
+        }
+        if let Option.Some(skin_index) = scene_node.skin {
+            if skin_index >= self.skins.len() {
+                return Result.Err(invalid("skin index"))
+            }
+            let skin = &self.skins[skin_index]
+            match shape.joints {
+                Option.None => return Result.Err(invalid("a skinned primitive needs JOINTS_0 and WEIGHTS_0")),
+                Option.Some(js) => {
+                    match shape.joint_weights {
+                        Option.None => {
+                            return Result.Err(invalid("a skinned primitive needs JOINTS_0 and WEIGHTS_0"))
+                        }
+                        Option.Some(ws) => {
+                            let mut out: [f32; 3] = [0.0; 3]
+                            let mut total: f32 = 0.0
+                            for part in (0 as usize)..4 {
+                                let w = ws[vertex][part]
+                                if w == 0.0 {
+                                    continue
+                                }
+                                let joint = js[vertex][part] as usize
+                                if joint >= skin.joints.len() {
+                                    return Result.Err(invalid("joint index outside skin"))
+                                }
+                                let joint_node = skin.joints[joint]
+                                if joint_node >= self.nodes.len() || joint_node >= pose.world.len() {
+                                    return Result.Err(invalid("skin joint node index"))
+                                }
+                                let m = multiply(pose.world[joint_node], skin.inverse_bind[joint])
+                                let moved = transform_point(m, p)
+                                out[0] += moved[0] * w
+                                out[1] += moved[1] * w
+                                out[2] += moved[2] * w
+                                total += w
+                            }
+                            if !(total > 0.0) || !total.is_finite() {
+                                return Result.Err(invalid("skin weight sum"))
+                            }
+                            out = [out[0] / total, out[1] / total, out[2] / total]
+                            if !out[0].is_finite() || !out[1].is_finite() || !out[2].is_finite() {
+                                return Result.Err(invalid("non-finite skinned position"))
+                            }
+                            return Result.Ok(out)
+                        }
+                    }
+                }
+            }
+        }
+        let moved = transform_point(pose.world[node], p)
+        if !moved[0].is_finite() || !moved[1].is_finite() || !moved[2].is_finite() {
+            return Result.Err(invalid("non-finite vertex position"))
+        }
+        Result.Ok(moved)
+    }
+
+    /// The world-space position of one unskinned primitive vertex without morph targets, after the
+    /// node's sampled transform.
+    fn world_position(&self, pose: &Pose, node: usize, primitive: usize, vertex: usize): Result<[f32; 3], GltfError> {
+        self.world_vertex(pose, node, primitive, vertex)
+    }
+}

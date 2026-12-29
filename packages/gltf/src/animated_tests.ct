@@ -1,0 +1,441 @@
+//! Typed animated glTF scene loading, sampling, skinning and morph targets (#2169).
+priv use gltf.{AnimatedModel, Asset, Interpolation, TargetPath, load, load_animated, load_model}
+
+priv fn translation_glb(): [u8] {
+    embed("fixtures/animated-translation.glb")
+}
+
+priv fn rig_glb(): [u8] {
+    embed("fixtures/animated-skin-morph.glb")
+}
+
+priv fn u32le(b: [u8], at: usize): usize {
+    let mut value = b[at] as usize
+    value = value | ((b[at + 1] as usize) << 8)
+    value = value | ((b[at + 2] as usize) << 16)
+    value = value | ((b[at + 3] as usize) << 24)
+    value
+}
+
+priv fn split_glb(glb: [u8]): Result<(String, List<u8>)> {
+    let json_len = u32le(glb, 12)
+    let json = str.from_utf8(glb[20..20 + json_len]).unwrap()
+    let bin_start = 20 + json_len + 8
+    let bin = glb[bin_start..glb.len()].to_list()
+    let length = bin.len()
+    let old = "\"buffers\":[{{\"byteLength\":{length}}}]"
+    assert(json.contains(old))?
+    let external = json.replace(old, "\"buffers\":[{{\"uri\":\"animated.bin\",\"byteLength\":{length}}}]")
+    Result.Ok((external, bin))
+}
+
+priv fn load_external(json: str, bin: List<u8>): Result<AnimatedModel> {
+    let asset = Asset { uri: "animated.bin".to_string(), bytes: bin }
+    let assets = List<Asset>.from([asset])
+    Result.Ok(load_animated(json.as_bytes(), &assets)?)
+}
+
+priv fn refused_json(json: str, bin: List<u8>, what: str, reason: str): Result<()> {
+    let asset = Asset { uri: "animated.bin".to_string(), bytes: bin }
+    let assets = List<Asset>.from([asset])
+    match load_animated(json.as_bytes(), &assets) {
+        Result.Ok(_) => panic("accepted: {what}"),
+        Result.Err(problem) => {
+            let text = "{problem}"
+            if !text.contains(reason) {
+                panic("{what}: {text}")
+            }
+        }
+    }
+    Result.Ok(())
+}
+
+priv fn refused(from: str, to: str, reason: str): Result<()> {
+    let (json, bin) = split_glb(translation_glb())?
+    assert(json.contains(from))?
+    refused_json(json.replace(from, to), bin, to, reason)
+}
+
+priv fn refused_rig(from: str, to: str, reason: str): Result<()> {
+    let (json, bin) = split_glb(rig_glb())?
+    assert(json.contains(from))?
+    refused_json(json.replace(from, to), bin, to, reason)
+}
+
+priv fn put_f32(bytes: &mut List<u8>, at: usize, value: f32) {
+    let bits = value.to_bits()
+    bytes[at] = (bits & 255) as u8
+    bytes[at + 1] = ((bits >> 8) & 255) as u8
+    bytes[at + 2] = ((bits >> 16) & 255) as u8
+    bytes[at + 3] = ((bits >> 24) & 255) as u8
+}
+
+priv fn close(a: f32, b: f32): bool {
+    (a - b).abs() < 0.00001
+}
+
+priv fn close3(a: [f32; 3], b: [f32; 3]): bool {
+    close(a[0], b[0]) && close(a[1], b[1]) && close(a[2], b[2])
+}
+
+priv fn close4(a: [f32; 4], b: [f32; 4]): bool {
+    close(a[0], b[0]) && close(a[1], b[1]) && close(a[2], b[2]) && close(a[3], b[3])
+}
+
+priv fn loaded_from_local_buffer(): Result<AnimatedModel> {
+    let bytes = translation_glb().to_list()
+    let assets = List<Asset>.new()
+    Result.Ok(load_animated(bytes.as_slice(), &assets)?)
+}
+
+test "an animated GLB returns typed channels and samples the expected translation" {
+    let model = load_animated(translation_glb(), &List<Asset>.new())?
+    assert_eq(model.nodes.len(), 1)?
+    assert_eq(model.nodes[0].name.clone().unwrap().as_str(), "Leaf")?
+    assert(model.nodes[0].mesh == Option.Some(0 as usize))?
+    assert(model.nodes[0].skin.is_none())?
+    assert_eq(model.animations.len(), 1)?
+    let animation = &model.animations[0]
+    assert_eq(animation.name.clone().unwrap().as_str(), "Unfurl")?
+    assert_eq(animation.channels.len(), 1)?
+    assert_eq(animation.channels[0].node, 0)?
+    assert(animation.channels[0].path == TargetPath.Translation)?
+    let sampler = &animation.samplers[0]
+    assert(sampler.path == TargetPath.Translation)?
+    assert(sampler.interpolation == Interpolation.Linear)?
+    assert_eq(sampler.width, 3)?
+    assert(sampler.times == List<f32>.from([0.0, 1.0]))?
+    assert(sampler.values == List<f32>.from([0.0, 0.0, 0.0, 2.0, 0.0, 0.0]))?
+
+    let pose = model.sample(0, 0.5)?
+    assert(close(pose.nodes[0].translation[0], 1.0))?
+    assert(close(pose.world[0][12], 1.0))?
+    // The top vertex moves with the node at t=0.5.
+    assert(close3(model.world_vertex(&pose, 0, 0, 2)?, [1.0, 1.0, 0.0]))?
+    // Sampling clamps outside the keyframe range and leaves the model reusable.
+    let before = model.sample(0, -1.0)?
+    assert(close(before.nodes[0].translation[0], 0.0))?
+    let after = model.sample(0, 4.0)?
+    assert(close(after.nodes[0].translation[0], 2.0))?
+    let again = model.sample(0, 0.5)?
+    assert(close(again.nodes[0].translation[0], 1.0))?
+}
+
+test "the static loaders stay explicitly scoped on animated files" {
+    let bytes = translation_glb()
+    let empty = List<Asset>.new()
+    match load_model(bytes, &empty) {
+        Result.Ok(_) => assert(false)?,
+        Result.Err(problem) => assert("{problem}".contains("load_animated"))?,
+    }
+    match load(bytes, &empty) {
+        Result.Ok(_) => assert(false)?,
+        Result.Err(problem) => assert("{problem}".contains("load_animated"))?,
+    }
+    // A static GLB still loads on the animated path with empty animated lists.
+    let plain: [u8] = embed("fixtures/plain.glb")
+    let model = load_animated(plain, &empty)?
+    assert(model.animations.is_empty() && model.skins.is_empty())?
+    assert_eq(model.nodes.len(), 1)?
+    let pose = model.sample_static()?
+    assert(close3(model.world_vertex(&pose, 0, 0, 1)?, [1.0, 0.0, 0.0]))?
+}
+
+test "external buffer glTF produces the same animated translation as GLB" {
+    let (json, bin) = split_glb(translation_glb())?
+    let model = load_external(json.as_str(), bin)?
+    let animation = &model.animations[0]
+    assert(animation.channels[0].path == TargetPath.Translation)?
+    assert(animation.samplers[0].times == List<f32>.from([0.0, 1.0]))?
+    let pose = model.sample(0, 0.5)?
+    assert(close(pose.nodes[0].translation[0], 1.0))?
+    let (rig_json, rig_bin) = split_glb(rig_glb())?
+    let rig = load_external(rig_json.as_str(), rig_bin)?
+    let rig_pose = rig.sample(0, 0.5)?
+    assert(close3(rig.world_vertex(&rig_pose, 0, 0, 2)?, [1.0, 1.25, 0.0]))?
+}
+
+test "loaded data owns its buffers after the input bytes are gone" {
+    let model = loaded_from_local_buffer()?
+    let pose = model.sample(0, 0.5)?
+    assert(close(pose.nodes[0].translation[0], 1.0))?
+    assert(model.animations[0].name.clone().unwrap().as_str() == "Unfurl")?
+}
+
+test "a skinned and morphed GLB exposes joints, weights, morph deltas and pose at t=0.5" {
+    let model = load_animated(rig_glb(), &List<Asset>.new())?
+    assert_eq(model.nodes.len(), 2)?
+    assert_eq(model.roots, List<usize>.from([0, 1]))?
+    assert(model.nodes[0].skin == Option.Some(0 as usize))?
+    assert(model.nodes[0].mesh == Option.Some(0 as usize))?
+    assert(model.nodes[1].mesh.is_none())?
+    assert_eq(model.skins.len(), 1)?
+    let skin = &model.skins[0]
+    assert_eq(skin.name.clone().unwrap().as_str(), "Stem rig")?
+    assert_eq(skin.joints, List<usize>.from([1]))?
+    assert(skin.skeleton == Option.Some(1 as usize))?
+    assert_eq(skin.inverse_bind.len(), 1)?
+    let identity: [f32; 16] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+    assert(skin.inverse_bind[0] == identity)?
+
+    let mesh = &model.meshes[0]
+    assert(mesh.weights == List<f32>.from([0.0]))?
+    let primitive = &mesh.primitives[0]
+    assert_eq(primitive.targets.len(), 1)?
+    let delta = primitive.targets[0].positions.clone().unwrap()
+    assert(close3(delta[2], [0.0, 0.5, 0.0]))?
+    let joints = primitive.joints.clone().unwrap()
+    assert(joints[2] == [0 as u32, 0, 0, 0])?
+    let weights = primitive.joint_weights.clone().unwrap()
+    assert(weights[2] == [1.0 as f32, 0.0, 0.0, 0.0])?
+
+    let animation = &model.animations[0]
+    assert_eq(animation.channels.len(), 2)?
+    assert(animation.channels[0].path == TargetPath.Translation)?
+    assert(animation.channels[0].node == 1)?
+    assert(animation.channels[1].path == TargetPath.Weights)?
+    assert(animation.channels[1].node == 0)?
+    assert_eq(animation.samplers[1].width, 1)?
+    assert(animation.samplers[1].values == List<f32>.from([0.0, 1.0]))?
+
+    let pose = model.sample(0, 0.5)?
+    assert(close(pose.nodes[1].translation[0], 1.0))?
+    assert(pose.nodes[0].weights == List<f32>.from([0.5]))?
+    assert(close(pose.world[1][12], 1.0))?
+    // Top vertex (0,1,0) + 0.5*(0,0.5,0) = (0,1.25,0), moved by the joint to x=1.
+    assert(close3(model.world_vertex(&pose, 0, 0, 2)?, [1.0, 1.25, 0.0]))?
+    let end = model.sample(0, 1.0)?
+    assert(close3(model.world_vertex(&end, 0, 0, 2)?, [2.0, 1.5, 0.0]))?
+}
+
+test "an explicit inverse bind matrix transforms skinned vertices" {
+    let (mut json, mut bin) = split_glb(rig_glb())?
+    json = json.replace(
+        "\"uri\":\"animated.bin\",\"byteLength\":172",
+        "\"uri\":\"animated.bin\",\"byteLength\":236",
+    )
+    json = json.replace(
+        "{{\"buffer\":0,\"byteOffset\":164,\"byteLength\":8}}]",
+        "{{\"buffer\":0,\"byteOffset\":164,\"byteLength\":8}},{{\"buffer\":0,\"byteOffset\":172,\"byteLength\":64}}]",
+    )
+    json = json.replace(
+        "\"bufferView\":6,\"componentType\":5126,\"type\":\"SCALAR\",\"count\":2}}]",
+        "\"bufferView\":6,\"componentType\":5126,\"type\":\"SCALAR\",\"count\":2}},{{\"bufferView\":7,\"componentType\":5126,\"type\":\"MAT4\",\"count\":1}}]",
+    )
+    json = json.replace(
+        "\"joints\":[1],\"skeleton\":1}}]",
+        "\"joints\":[1],\"skeleton\":1,\"inverseBindMatrices\":7}}]",
+    )
+    let inverse: [f32; 16] = [
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        -1.0,
+        0.0,
+        0.0,
+        1.0,
+    ]
+    bin.resize(236, 0)
+    for i in (0 as usize)..16 {
+        put_f32(&mut bin, 172 + i * 4, inverse[i])
+    }
+    let model = load_external(json.as_str(), bin)?
+    assert(model.skins[0].inverse_bind[0] == inverse)?
+    let pose = model.sample(0, 0.5)?
+    // The inverse bind cancels the joint's x=1 translation.
+    assert(close3(model.world_vertex(&pose, 0, 0, 2)?, [0.0, 1.25, 0.0]))?
+    let end = model.sample(0, 1.0)?
+    assert(close3(model.world_vertex(&end, 0, 0, 2)?, [1.0, 1.5, 0.0]))?
+}
+
+test "STEP holds the earlier key and CUBICSPLINE uses the glTF Hermite tangents" {
+    let (json, bin) = split_glb(translation_glb())?
+    let step = load_external(json.replace("\"interpolation\":\"LINEAR\"", "\"interpolation\":\"STEP\""), bin)?
+    let half = step.sample(0, 0.5)?
+    assert(close(half.nodes[0].translation[0], 0.0))?
+    let almost = step.sample(0, 0.999)?
+    assert(close(almost.nodes[0].translation[0], 0.0))?
+    let last = step.sample(0, 1.0)?
+    assert(close(last.nodes[0].translation[0], 2.0))?
+
+    let (mut json, mut bin) = split_glb(translation_glb())?
+    json = json.replace("\"byteOffset\":44,\"byteLength\":24", "\"byteOffset\":44,\"byteLength\":72")
+    json = json.replace("\"uri\":\"animated.bin\",\"byteLength\":68", "\"uri\":\"animated.bin\",\"byteLength\":116")
+    json = json.replace(
+        "\"bufferView\":2,\"componentType\":5126,\"type\":\"VEC3\",\"count\":2",
+        "\"bufferView\":2,\"componentType\":5126,\"type\":\"VEC3\",\"count\":6",
+    )
+    json = json.replace("\"interpolation\":\"LINEAR\"", "\"interpolation\":\"CUBICSPLINE\"")
+    bin.resize(116, 0)
+    let cubic: [f32; 18] = [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        2.0,
+        0.0,
+        0.0,
+        -2.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+    ]
+    for i in 0..cubic.len() {
+        put_f32(&mut bin, 44 + i * 4, cubic[i])
+    }
+    let curved = load_external(json.as_str(), bin)?
+    let sampler = &curved.animations[0].samplers[0]
+    assert(sampler.interpolation == Interpolation.CubicSpline)?
+    assert_eq(sampler.values.len(), 18)?
+    let pose = curved.sample(0, 0.5)?
+    assert(close(pose.nodes[0].translation[0], 0.5))?
+    let start = curved.sample(0, 0.0)?
+    assert(close(start.nodes[0].translation[0], 0.0))?
+    let finish = curved.sample(0, 1.0)?
+    assert(close(finish.nodes[0].translation[0], 0.0))?
+}
+
+test "LINEAR rotation uses shortest-path slerp" {
+    let (mut json, mut bin) = split_glb(translation_glb())?
+    json = json.replace("\"byteOffset\":44,\"byteLength\":24", "\"byteOffset\":44,\"byteLength\":32")
+    json = json.replace("\"uri\":\"animated.bin\",\"byteLength\":68", "\"uri\":\"animated.bin\",\"byteLength\":76")
+    json = json.replace(
+        "\"bufferView\":2,\"componentType\":5126,\"type\":\"VEC3\",\"count\":2",
+        "\"bufferView\":2,\"componentType\":5126,\"type\":\"VEC4\",\"count\":2",
+    )
+    json = json.replace("\"path\":\"translation\"", "\"path\":\"rotation\"")
+    bin.resize(76, 0)
+    let angle: f32 = 0.78539816
+    let rotation: [f32; 8] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, angle.sin(), angle.cos()]
+    for i in 0..rotation.len() {
+        put_f32(&mut bin, 44 + i * 4, rotation[i])
+    }
+    let model = load_external(json.as_str(), bin)?
+    let pose = model.sample(0, 0.5)?
+    assert(close4(pose.nodes[0].rotation, [0.0, 0.0, 0.38268343, 0.92387953]))?
+    // A 90-degree turn about Z moves the top vertex (0,1,0) to (-1,0,0) and halfway at 0.5.
+    assert(close3(model.world_vertex(&pose, 0, 0, 2)?, [-0.70710678, 0.70710678, 0.0]))?
+    let end = model.sample(0, 1.0)?
+    assert(close3(model.world_vertex(&end, 0, 0, 2)?, [-1.0, 0.0, 0.0]))?
+    let start = model.sample(0, 0.0)?
+    assert(close3(model.world_vertex(&start, 0, 0, 2)?, [0.0, 1.0, 0.0]))?
+}
+
+test "CUBICSPLINE weights drive morph targets together with skinning" {
+    let (mut json, mut bin) = split_glb(rig_glb())?
+    json = json.replace("\"byteOffset\":164,\"byteLength\":8", "\"byteOffset\":164,\"byteLength\":24")
+    json = json.replace("\"uri\":\"animated.bin\",\"byteLength\":172", "\"uri\":\"animated.bin\",\"byteLength\":188")
+    json = json.replace(
+        "\"bufferView\":6,\"componentType\":5126,\"type\":\"SCALAR\",\"count\":2",
+        "\"bufferView\":6,\"componentType\":5126,\"type\":\"SCALAR\",\"count\":6",
+    )
+    json = json.replace(
+        "{{\"input\":1,\"output\":6,\"interpolation\":\"LINEAR\"}}",
+        "{{\"input\":1,\"output\":6,\"interpolation\":\"CUBICSPLINE\"}}",
+    )
+    bin.resize(188, 0)
+    let values: [f32; 6] = [0.0, 0.0, 1.0, -1.0, 0.0, 0.0]
+    for i in 0..values.len() {
+        put_f32(&mut bin, 164 + i * 4, values[i])
+    }
+    let model = load_external(json.as_str(), bin)?
+    let pose = model.sample(0, 0.5)?
+    assert(close(pose.nodes[0].weights[0], 0.25))?
+    // Weight 0.25 scales the 0.5 delta to 0.125: top vertex is (1, 1.125, 0).
+    assert(close3(model.world_vertex(&pose, 0, 0, 2)?, [1.0, 1.125, 0.0]))?
+}
+
+test "malformed animation data is refused with a reason" {
+    refused("\"interpolation\":\"LINEAR\"", "\"interpolation\":\"BEZIER\"", "interpolation")?
+    refused("\"path\":\"translation\"", "\"path\":\"color\"", "target path")?
+    refused(
+        "\"target\":{{\"node\":0,\"path\":\"translation\"}}",
+        "\"target\":{{\"path\":\"translation\"}}",
+        "target node",
+    )?
+    refused("\"sampler\":0,\"target\"", "\"sampler\":1,\"target\"", "sampler index")?
+    refused("\"type\":\"VEC3\",\"count\":3,\"min\"", "\"type\":\"VEC3\",\"count\":4,\"min\"", "accessor range")?
+    refused(
+        "\"bufferView\":2,\"componentType\":5126,\"type\":\"VEC3\",\"count\":2",
+        "\"bufferView\":2,\"componentType\":5126,\"type\":\"VEC3\",\"count\":1",
+        "output count",
+    )?
+    refused(
+        "\"scenes\":[{{\"nodes\":[0]}}]",
+        "\"scenes\":[{{\"nodes\":[0,0]}}]",
+        "duplicate scene root",
+    )?
+    refused(
+        "\"nodes\":[{{\"name\":\"Leaf\",\"mesh\":0}}]",
+        "\"nodes\":[{{\"name\":\"Leaf\",\"mesh\":0,\"children\":[9]}}]",
+        "node child index",
+    )?
+    refused(
+        "\"nodes\":[{{\"name\":\"Leaf\",\"mesh\":0}}]",
+        "\"nodes\":[{{\"name\":\"Leaf\",\"mesh\":0,\"matrix\":[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]}}]",
+        "matrix node",
+    )?
+
+    let (json, mut bin) = split_glb(translation_glb())?
+    // Times are at byte offset 36: [0, 1].
+    put_f32(&mut bin, 40, 0.0)
+    refused_json(json.as_str(), bin, "non-increasing time", "strictly increasing")?
+
+    let (json, mut bin) = split_glb(translation_glb())?
+    put_f32(&mut bin, 40, f32.from_bits(0x7fc00000))
+    refused_json(json.as_str(), bin, "non-finite time", "non-finite")?
+
+    let (json, mut bin) = split_glb(translation_glb())?
+    put_f32(&mut bin, 44, f32.from_bits(0x7fc00000))
+    refused_json(json.as_str(), bin, "non-finite output", "non-finite")?
+
+    let oversized = "{{\"asset\":{{\"version\":\"2.0\"}},\"scenes\":[{{\"nodes\":[]}}],\"nodes\":[],\"meshes\":[],\"accessors\":[],\"bufferViews\":[],\"buffers\":[{{\"byteLength\":33554433}}]}}"
+    match load_animated(oversized.as_bytes(), &List<Asset>.new()) {
+        Result.Ok(_) => assert(false)?,
+        Result.Err(problem) => assert("{problem}".contains("buffer allocation limit"))?,
+    }
+}
+
+test "malformed skin and morph data is refused with a reason" {
+    refused_rig("\"targets\":[{{\"POSITION\":5}}]", "\"targets\":[{{\"COLOR_0\":5}}]", "morph targets are supported")?
+    refused_rig("\"weights\":[0]}}", "\"weights\":[0,0]}}", "mesh morph weight count")?
+    refused_rig(
+        "\"nodes\":[{{\"name\":\"Leaf\",\"mesh\":0,\"skin\":0}}",
+        "\"nodes\":[{{\"name\":\"Leaf\",\"mesh\":0,\"skin\":0,\"weights\":[0,0]}}",
+        "node morph weight count",
+    )?
+    refused_rig("\"joints\":[1]", "\"joints\":[1,1]", "duplicate skin joint")?
+    refused_rig("\"skeleton\":1", "\"skeleton\":2", "skin skeleton node index")?
+    refused_rig(",\"JOINTS_0\":3,\"WEIGHTS_0\":4", "", "needs JOINTS_0 and WEIGHTS_0")?
+    refused_rig(
+        "\"target\":{{\"node\":0,\"path\":\"weights\"}}",
+        "\"target\":{{\"node\":1,\"path\":\"weights\"}}",
+        "weights channel needs a mesh node",
+    )?
+
+    let (json, mut bin) = split_glb(rig_glb())?
+    // JOINTS_0 starts at byte 68: a u8x4 row per vertex. Joint 1 is outside the one-joint skin.
+    bin[68] = 1
+    refused_json(json.as_str(), bin, "joint outside skin", "joint index outside skin")?
+
+    let (json, mut bin) = split_glb(rig_glb())?
+    // WEIGHTS_0 starts at byte 80, one f32x4 row per vertex.
+    put_f32(&mut bin, 80, 0.5)
+    refused_json(json.as_str(), bin, "unnormalized weights", "skin weights must be")?
+}
