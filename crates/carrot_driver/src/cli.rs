@@ -283,6 +283,7 @@ Environment:
   CARROT_REGISTRY       Default registry URL or local directory
   CARROT_REGISTRY_TOKEN Registry authentication token (overrides credentials.toml)
   CARROT_COLOR          Diagnostic color policy: auto, always, or never
+  CARROT_PROGRESS       Build progress lines: auto (terminal only), always, or never
   CARROT_CODEGEN_UNITS  Split code generation into exactly this many units (default: by program size)
   LLVM_SYS_231_PREFIX   The LLVM 23 installation; its bin/llvm-config resolves `--link-lib LLVM-C`
   COLUMNS               The terminal width used when --width is not given

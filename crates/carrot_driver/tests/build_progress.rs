@@ -49,6 +49,7 @@ fn carrot(root: &Path, args: &[&str]) -> Output {
         .args(args)
         .current_dir(root)
         .env("CARROT_HOME", root.join("home"))
+        .env("CARROT_PROGRESS", "always")
         .env_remove("CARROT_JOBS")
         .env_remove("CARROT_CODEGEN_UNITS")
         .env_remove("NO_COLOR")

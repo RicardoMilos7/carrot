@@ -31,12 +31,22 @@ pub(crate) struct Status {
     unit: Mutex<Option<Unit>>,
 }
 
-/// The configured progress reporter for `options`, or `None` when status lines are off.
+/// The configured progress reporter for `options`, or `None` when status lines are off. Default progress is for an
+/// interactive terminal; `CARROT_PROGRESS=always` forces it and `never` turns it off.
 pub(crate) fn settings(diagnostics: &crate::DiagnosticOptions, verbose: bool) -> Option<Arc<Status>> {
     if verbose || diagnostics.quiet || diagnostics.format != DiagnosticFormat::Human {
         return None;
     }
-    let color = crate::render_options(diagnostics, std::io::stderr().is_terminal()).color;
+    let terminal = std::io::stderr().is_terminal();
+    let show = match std::env::var("CARROT_PROGRESS").ok().as_deref().map(str::trim) {
+        Some("always") => true,
+        Some("never") => false,
+        _ => terminal,
+    };
+    if !show {
+        return None;
+    }
+    let color = crate::render_options(diagnostics, terminal).color;
     Some(Arc::new(Status { color, unit: Mutex::new(None) }))
 }
 
@@ -168,7 +178,12 @@ mod tests {
         diagnostics.format = DiagnosticFormat::Json;
         assert!(settings(&diagnostics, false).is_none());
         diagnostics.format = DiagnosticFormat::Human;
+        // The test process's stderr is captured, so progress is off unless forced.
+        assert!(settings(&diagnostics, false).is_none());
+        // SAFETY: this test only reads and writes its own process environment before checking one setting.
+        unsafe { std::env::set_var("CARROT_PROGRESS", "always") };
         assert!(settings(&diagnostics, false).is_some());
+        unsafe { std::env::remove_var("CARROT_PROGRESS") };
     }
 
     #[test]
