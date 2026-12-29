@@ -262,7 +262,7 @@ fn build_release_pipeline(
     let mut release = Command::new(&compiler);
     release
         .current_dir(src)
-        .args(["release", "--version", &version.to_string(), "--channel", "dev", "--out"])
+        .args(["release", "--prebuilt", "--version", &version.to_string(), "--channel", "dev", "--out"])
         .arg(&release_dir)
         .env("CARROT_HOME", &build_home)
         .env("CARGO_TARGET_DIR", target_dir)

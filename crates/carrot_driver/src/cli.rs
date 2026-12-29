@@ -1442,9 +1442,9 @@ fn release_cmd() -> Command {
         .after_help(
             "Builds, smoke-tests, packages, and checksums one Carrot compiler release archive, or packages an \
              existing binary with --binary. Options: --target <triple>, --version <x.y.z>, --channel <dev|nightly|stable>, \
-             --out <dir>, --binary <path>, --llvm-dll <path>, --wgpu-lib <path>, --skip-wgpu, --manager <path>, \
-             --lsp <path>, --components, --skip-smoke, --verify-reproducible, --print-version. Used by the release \
-             workflow and `carrot toolchain install main` (docs/releasing.md).",
+             --out <dir>, --prebuilt, --binary <path>, --llvm-dll <path>, --wgpu-lib <path>, --skip-wgpu, \
+             --manager <path>, --lsp <path>, --components, --skip-smoke, --verify-reproducible, --print-version. \
+             Used by the release workflow and `carrot toolchain install main` (docs/releasing.md).",
         )
 }
 

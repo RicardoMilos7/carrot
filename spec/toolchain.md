@@ -157,11 +157,13 @@ packages (`spec/ctlib.md`, CL17), the optional components, and the archive layou
   directory in `<home>/toolchains/sources/main`, and build with the release pipeline (`carrot release`,
   `docs/releasing.md`): the release compiler, manager, and language server, smoke tests of build/run/test, the
   compiled `std` and official package bundle in `lib/carrot`, the official packages, and all four component archives
-  with checksums into a local release root. That root is `dist/`, laid out as a release root, so installing the
+  with checksums into a local release root. The compiler is built first and then invoked with `carrot release
+  --prebuilt`, so the running executable is not rebuilt or replaced; the historical `build_release` forwarding also
+  passes `--prebuilt`. That root is `dist/`, laid out as a release root, so installing the
   toolchain checksums and verifies the archive, and `component add` later reads the component archives from it. A
   manager installed before `carrot release` existed runs the source's test driver with its historical
   `build_release` subcommand instead; the test driver's `build_release` forwards its arguments to the new compiler's
-  `release` command, so such a manager updates `main` and replaces itself with the new manager. After a successful or
+  `release --prebuilt` command, so such a manager updates `main` and replaces itself with the new manager. After a successful or
   failed install or update, the source archive, unpacked source (`src/`), Cargo build directory
   (`target/`), build home (`home/`), `archives/`, and staging directories are removed; only `dist/` remains (and
   after a failed update the previous `dist/` stays). `carrot release` needs what any release build needs: the pinned

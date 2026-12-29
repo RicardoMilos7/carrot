@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use archive::{TarEntry, write_tar_gz};
 use carrot_sha256::Sha256;
 
-pub const USAGE: &str = "Builds, smoke-tests, packages, and checksums one Carrot compiler release archive.\n\nUsage: carrot release [options]\n  --target <triple>       target triple for the archive name (default: the host triple)\n  --version <x.y.z>       version (default: the workspace version in Cargo.toml)\n  --channel <channel>     dev, nightly, or stable (default: CARROT_CHANNEL, else dev)\n  --out <dir>             output directory (default: dist/)\n  --binary <path>         package this binary instead of building; its --version must match\n  --llvm-dll <path>       Windows: bundle this LLVM-C.dll beside carrot.exe (default for a build: LLVM-C.dll in\n                          LLVM_SYS_231_PREFIX/bin, else on PATH; --binary bundles one only when this is given)\n  --wgpu-lib <path>       bundle this wgpu-native library as lib/<name> (--binary bundles one only when this is\n                          given; a full build fetches the pinned v29.0.1.1 library unless --skip-wgpu)\n  --skip-wgpu             do not bundle the pinned wgpu-native library in a full build\n  --manager <path>        with --binary: bundle this toolchain manager as carrot-toolchain (a build bundles its own)\n  --lsp <path>            with --binary: package this carrot-lsp as the lsp component (a build packages its own)\n  --components            with --binary: also package the std-src, docs, and debuggers components (a build always does)\n  --skip-smoke            do not run build/run/test with the binary\n  --verify-reproducible   build twice from two copies and require identical archives\n  --print-version         print the workspace version and exit\n  -h, --help              show this help";
+pub const USAGE: &str = "Builds, smoke-tests, packages, and checksums one Carrot compiler release archive.\n\nUsage: carrot release [options]\n  --target <triple>       target triple for the archive name (default: the host triple)\n  --version <x.y.z>       version (default: the workspace version in Cargo.toml)\n  --channel <channel>     dev, nightly, or stable (default: CARROT_CHANNEL, else dev)\n  --out <dir>             output directory (default: dist/)\n  --prebuilt              package the compiler already built in the target directory instead of rebuilding it\n  --binary <path>         package this binary instead of building; its --version must match\n  --llvm-dll <path>       Windows: bundle this LLVM-C.dll beside carrot.exe (default for a build: LLVM-C.dll in\n                          LLVM_SYS_231_PREFIX/bin, else on PATH; --binary bundles one only when this is given)\n  --wgpu-lib <path>       bundle this wgpu-native library as lib/<name> (--binary bundles one only when this is\n                          given; a full build fetches the pinned v29.0.1.1 library unless --skip-wgpu)\n  --skip-wgpu             do not bundle the pinned wgpu-native library in a full build\n  --manager <path>        with --binary: bundle this toolchain manager as carrot-toolchain (a build bundles its own)\n  --lsp <path>            with --binary: package this carrot-lsp as the lsp component (a build packages its own)\n  --components            with --binary: also package the std-src, docs, and debuggers components (a build always does)\n  --skip-smoke            do not run build/run/test with the binary\n  --verify-reproducible   build twice from two copies and require identical archives\n  --print-version         print the workspace version and exit\n  -h, --help              show this help";
 
 fn env_var(name: &str) -> String {
     env::var(name).unwrap_or_default()
@@ -404,6 +404,25 @@ fn build_binary(
     Ok(binary)
 }
 
+fn prebuilt_binary(source_root: &Path, target_dir_in: &str, target: &str) -> Result<String, String> {
+    let target_dir = resolve_path(source_root, target_dir_in);
+    let binary = dir_string(&target_dir.join("release").join(format!("carrot{}", exe_suffix(target))));
+    if !is_file(&binary) {
+        return Err(format!("the prebuilt compiler is missing: {binary}"));
+    }
+    if uses_static_llvm(target) && !target.ends_with("-pc-windows-msvc") {
+        check_no_llvm_library(&binary)?;
+    }
+    let (manager, lsp) = companions(&binary, target);
+    if !is_file(&manager) {
+        return Err(format!("the prebuilt manager is missing: {manager}"));
+    }
+    if !is_file(&lsp) {
+        return Err(format!("the prebuilt language server is missing: {lsp}"));
+    }
+    Ok(binary)
+}
+
 fn smoke_test_manager(manager: &str) -> Result<(), String> {
     eprintln!("smoke-testing the toolchain manager");
     let out = run_binary(manager, &["toolchain".to_string(), "--help".to_string()], "", true);
@@ -589,6 +608,10 @@ fn compile_libraries(
     }
 }
 
+fn bundle_program(uses: &str) -> String {
+    format!("{uses}\nfn main() {{\n    println(\"bundle\")\n}}\n")
+}
+
 fn std_libraries(binary: &str, stage: &Path, llvm_dll: &str, target: &str, packages: &str) -> Result<String, String> {
     let library_dir = stage.join("lib/carrot");
     let work = stage.join("work");
@@ -626,7 +649,7 @@ fn std_libraries(binary: &str, stage: &Path, llvm_dll: &str, target: &str, packa
     if uses.is_empty() {
         return Err(format!("no official packages in {packages}"));
     }
-    write_text(&work.join("bundle.ct"), &format!("{uses}\nfn main() {{\n    println!(\"bundle\")\n}}\n"))?;
+    write_text(&work.join("bundle.ct"), &bundle_program(&uses))?;
     let bundle_envs = bundle_env(stage, packages);
     eprintln!("compiling the official packages");
     compile_libraries(&compiler, "build --backend=llvm --release bundle.ct -o bundle", &work, &bundle_envs, 3600)?;
@@ -944,6 +967,7 @@ pub fn run(args: &[String]) -> i32 {
     let mut manager = String::new();
     let mut lsp = String::new();
     let mut components = false;
+    let mut prebuilt = false;
     let mut skip_smoke = false;
     let mut skip_wgpu = false;
     let mut wgpu_lib = String::new();
@@ -977,6 +1001,11 @@ pub fn run(args: &[String]) -> i32 {
         }
         if arg == "--components" {
             components = true;
+            i += 1;
+            continue;
+        }
+        if arg == "--prebuilt" {
+            prebuilt = true;
             i += 1;
             continue;
         }
@@ -1046,6 +1075,12 @@ pub fn run(args: &[String]) -> i32 {
         }
         if !is_valid_version(&version) {
             return Err(format!("not a MAJOR.MINOR.PATCH version: {version}"));
+        }
+        if prebuilt && !binary.is_empty() {
+            return Err("--prebuilt packages the built compiler; it cannot be combined with --binary".to_string());
+        }
+        if prebuilt && reproducible {
+            return Err("--prebuilt cannot be combined with --verify-reproducible".to_string());
         }
         if reproducible && !binary.is_empty() {
             return Err("--verify-reproducible builds the compiler; it cannot be combined with --binary".to_string());
@@ -1234,7 +1269,11 @@ pub fn run(args: &[String]) -> i32 {
         if target_dir.is_empty() {
             target_dir = format!("{}/target", dir_string(&root));
         }
-        let binary_built = build_binary(&root, &target_dir, &version, &channel, &target, &commit, &epoch_text)?;
+        let binary_built = if prebuilt {
+            prebuilt_binary(&root, &target_dir, &target)?
+        } else {
+            build_binary(&root, &target_dir, &version, &channel, &target, &commit, &epoch_text)?
+        };
         check_binary_version(&binary_built, &version, &channel, &target)?;
         let (mgr, lsp_built) = companions(&binary_built, &target);
         if !skip_smoke {
@@ -1285,6 +1324,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(manifest_version(dir.path()), "0.13.1");
+    }
+
+    #[test]
+    fn bundle_program_is_carrot_source() {
+        let source = bundle_program("use json\nuse toml\n");
+        assert!(source.contains("println(\"bundle\")"), "{source}");
+        assert!(!source.contains("println!"), "{source}");
     }
 
     #[test]

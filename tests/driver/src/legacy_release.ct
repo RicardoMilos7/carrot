@@ -13,9 +13,22 @@ fn legacy_build_release(args: &List<String>): i32 {
         eprintln("error: cannot find the compiler for the legacy build_release command")
         return 1
     }
+    let mut fresh_build = false
+    let mut index: usize = 1
+    while index < args.len() {
+        let arg = args[index].as_str()
+        if arg == "--binary" || arg == "--verify-reproducible" {
+            fresh_build = true
+        }
+        index = index + 1
+    }
     let mut command = Command.new(compiler.as_str())
     command.arg("release")
-    let mut index: usize = 1
+    if !fresh_build {
+        // The manager already built this compiler; reuse it so cargo does not try to replace the running binary.
+        command.arg("--prebuilt")
+    }
+    index = 1
     while index < args.len() {
         command.arg(args[index].as_str())
         index = index + 1

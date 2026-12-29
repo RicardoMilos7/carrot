@@ -107,7 +107,9 @@ Each job runs `target/release/carrot release --target <triple> --out dist` (the 
 The toolchain manager's `main` channel runs this same build locally from the latest commit of the main branch
 (`carrot toolchain install main`, `spec/toolchain.md` TC16): it checks out that commit, builds the compiler, manager,
 and language server, packages the standard library and official package bundle, components, and checksums, and
-installs the result through the same verified release path as a published release.
+installs the result through the same verified release path as a published release. Because the manager has already
+built the compiler before running it, it passes `--prebuilt` so `carrot release` packages that compiler and its
+companions instead of rebuilding the running executable (which Windows cannot replace while it runs).
 
 The toolchain manager's `main` channel runs this same build locally from the latest commit of the main branch
 (`carrot toolchain install main`, `spec/toolchain.md` TC16): it checks out that commit, builds the compiler, manager,

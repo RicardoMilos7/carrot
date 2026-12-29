@@ -58,6 +58,23 @@ fn manifest_version66(root: str): String {
     found
 }
 
+fn host_target66(): String {
+    let out = run_command(
+        "rustc",
+        &List<String>.from(["-vV".to_string()]),
+        "",
+        &List<String>.new(),
+        "",
+        60,
+    )
+    for line in text_lines(strip_cr(out.stdout.as_str()).as_str()).iter() {
+        if line.starts_with("host: ") {
+            return line.get(6, line.len()).unwrap().trim().to_string()
+        }
+    }
+    String.new()
+}
+
 fn is_version66(text: str): bool {
     let mut core_end = text.len()
     let mut suffix_start: i64 = -1
@@ -464,6 +481,7 @@ fn check_release(_args: &List<String>): i32 {
             "smoke_test",
             "\"carrot_driver\".to_string()",
             "--remap-path-prefix",
+            "--prebuilt",
             "SOURCE_DATE_EPOCH",
             "sha256_file",
             "packaging ",
@@ -529,6 +547,35 @@ fn check_release(_args: &List<String>): i32 {
                     "carrot_test_driver build_release: cannot locate the test driver executable".to_string(),
                 )
             }
+        }
+
+        checker.bump()
+        let target_env_text = format("CARGO_TARGET_DIR={}/empty-target", work)
+        let prebuilt_out = format("{}/dist-prebuilt-missing", work)
+        let empty_target_env = List<String>.from([target_env_text])
+        let missing_prebuilt = run_release66(
+            carrot.as_str(),
+            &List<String>.from([
+                "--prebuilt".to_string(),
+                "--target".to_string(),
+                host_target66(),
+                "--version".to_string(),
+                "9.9.9".to_string(),
+                "--channel".to_string(),
+                "stable".to_string(),
+                "--out".to_string(),
+                prebuilt_out,
+            ]),
+            &empty_target_env,
+            &no_env,
+        )
+        if missing_prebuilt.code == Option.Some(0)
+            || !strip_cr(format("{}{}", missing_prebuilt.stdout, missing_prebuilt.stderr).as_str()).contains(
+                "prebuilt compiler",
+            ) {
+            checker.problems.push(
+                "carrot release --prebuilt did not report a missing prebuilt compiler".to_string(),
+            )
         }
 
         let fake = format("{}/fake-carrot", work)
