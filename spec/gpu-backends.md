@@ -2,22 +2,30 @@
 
 Issues #625, #1351, #2116. See [GPU API](gpu.md) for user-facing behavior.
 
-**GB1 — one ABI.** The native provider is
-[wgpu-native v29.0.1.1](https://github.com/gfx-rs/wgpu-native/releases/tag/v29.0.1.1).
-The pinned release headers, provenance and licenses are under
-[packages/gpu/native](../packages/gpu/native/README.md). No driver or network
-is needed to compile an ordinary program. The optional
-[installer](../packages/gpu/tools/provider.py) verifies the archive SHA256
-before extracting just the dynamic library. An explicit
-`CARROT_WGPU_LIBRARY` overrides normal lookup. Set it to the absolute path
-of a trusted library. Otherwise use libwgpu_native.so, libwgpu_native.dylib
-or wgpu_native.dll. Missing libraries, missing entry points and incompatible
-version numbers are errors when opening the instance. The module stays
-loaded for the process lifetime, not the lifetime of a particular instance.
+**GB1 - one ABI.** The native provider is the workspace crate
+`crates/carrot_gpu_provider`, which implements the wgpu-native compatible C
+ABI directly on the Rust `wgpu` crate (31.0.1) instead of shipping the
+prebuilt [wgpu-native v29.0.1.1](https://github.com/gfx-rs/wgpu-native/releases/tag/v29.0.1.1)
+binary. Existing C symbols, numeric enum values, structures and library
+names stay unchanged; missing capabilities are additive extensions in the
+headers under [packages/gpu/native](../packages/gpu/native/README.md), whose
+base provenance and licenses are documented there. `wgpuGetVersion()` keeps
+reporting the compatible 29.0.1.1 ABI. No driver or network is needed to
+compile an ordinary Carrot program. Building the provider needs a Rust
+toolchain and the workspace dependencies; the optional
+[installer](../packages/gpu/tools/provider.py) runs
+`cargo rustc --release -p carrot_gpu_provider` and copies the resulting
+library (no download). An explicit `CARROT_WGPU_LIBRARY` overrides normal
+lookup. Set it to the absolute path of a trusted library. Otherwise use
+libwgpu_native.so, libwgpu_native.dylib or wgpu_native.dll. Missing
+libraries, missing entry points and incompatible version numbers are errors
+when opening the instance. The module stays loaded for the process lifetime,
+not the lifetime of a particular instance.
 
-The installer has a pinned archive for each desktop host and, with
-`--target <triple>`, for the mobile targets. Installing the same target again
-changes nothing; a different file in the way is an error, not overwritten.
+The installer builds the host provider by default and, with
+`--target <triple>`, cross-builds the mobile targets (cdylib for Android,
+staticlib for iOS). Installing the same target again changes nothing; a
+different file in the way is an error, not overwritten.
 
 | Target | File | How an app carries it |
 | --- | --- | --- |
@@ -42,9 +50,14 @@ layouts, constants and C function-pointer types). The golden is a digest of
 the complete generated module (use `--raw /tmp/wgpu.ct` to inspect it), plus
 the generated private dispatch table `src/wgpu_procs.ct`. The pure-Carrot
 bridge in `src/ffi.ct` resolves the `wgpu*` procedure pointers with platform
-loader calls, fills native descriptors and owns callback storage. The public
-resource, descriptor, error, and task-parking interfaces are Carrot.
-Importing the official package builds ordinary Carrot sources; no C shim,
+loader calls, fills native descriptors and owns callback storage. The
+headers keep every v29 declaration unchanged and append only the Carrot
+extensions: runtime memory hints, ray-query acceleration structures (BLAS,
+TLAS, build entries, acceleration-structure bindings) and the additional
+BLAS/TLAS buffer-usage bits. The provider generates its Rust bindings from
+the same headers in `crates/carrot_gpu_provider`. The public resource,
+descriptor, error, and task-parking interfaces are Carrot. Importing the
+official package builds ordinary Carrot sources; no C shim,
 compiler-embedded object or package-specific native build hook is used.
 
 **GB3 — selection.** `Instance.new(backend)` restricts the native instance to
@@ -74,9 +87,9 @@ Applications query capabilities at run time, not from platform names.
 
 | Backend | Baseline in the shared test | Examples of conditional capabilities |
 | --- | --- | --- |
-| Vulkan | WGSL compute, storage buffers, RGBA8 render, staging | Timestamp queries, f16, BC, depth-clip control |
-| Metal | Same, on a Metal-capable host | Timestamp queries, f16, BC, filterable float32 |
-| Dx12 | Same, on a compatible adapter or WARP | Timestamp queries, f16, BC, depth-clip control |
+| Vulkan | WGSL compute, storage buffers, RGBA8 render, staging | Timestamp queries, f16, BC, depth-clip control, ray queries |
+| Metal | Same, on a Metal-capable host | Timestamp queries, f16, BC, filterable float32, ray queries |
+| Dx12 | Same, on a compatible adapter or WARP | Timestamp queries, f16, BC, depth-clip control, ray queries with DXC |
 | GL | Same on a compute-capable driver | Entry points and extensions depend on the GL/GLES context |
 
 The table is not a guarantee of any optional feature, driver or hardware.
@@ -86,10 +99,18 @@ dimension, bind groups, workgroups per dimension and invocations per
 workgroup. A requested larger buffer limit is checked against the adapter.
 Indirect commands keep the provider's indirect-call validation flag enabled
 in all profiles. Query `indirect_first_instance` before requesting nonzero
-first-instance values. Use the unsafe extension boundary for unsupported
-native capabilities.
+first-instance values. `Features.ray_query` maps to `wgpu`'s experimental
+ray-query feature (`WGPUNativeFeature_RayQuery`, enabled through the device's
+experimental-feature token when requested). Adapters expose it when the
+backend and driver can accelerate acceleration structures and shader ray
+queries; `Adapter.supports_ray_query()` and `Device.supports_ray_query()`
+report availability and enabled state, and requesting the feature on an
+unsupported adapter returns an error. Acceleration-structure and memory-hint
+extensions are additive parts of the same provider C ABI; see
+[GPU API](gpu.md) GPU4 and GPU4b. Use the unsafe extension boundary for
+native capabilities the wrapped API does not expose.
 
-**GB5 — asynchronous operations.** The pinned provider invokes adapter/device
+**GB5 - asynchronous operations.** The native provider invokes adapter/device
 request and error-scope callbacks inline. Requests and enumeration run off
 the calling worker. Map and queue-completion callbacks run as the device is
 polled. Callback jobs retain their inputs on the heap until both the caller
@@ -157,7 +178,7 @@ results never count as a successful adapter test.
 Android and an iOS host. The Radish mobile workflow runs it on an x86-64
 Android emulator and an Apple Silicon iOS Simulator:
 
-- the pinned provider is installed, linked or packaged, and opened;
+- the built provider is installed, linked or packaged, and opened;
 - a triangle is on screen, read back from a screenshot, not only submitted;
 - the drawable changes size, and frames continue at the new size;
 - the app goes to the background and back, and draws again;

@@ -44,6 +44,9 @@ priv const KIND_SURFACE: u32 = 18
 priv const KIND_BINDINGS: u32 = 19
 priv const KIND_ADAPTER_LIST: u32 = 20
 priv const KIND_QUERY_SET: u32 = 21
+priv const KIND_BLAS: u32 = 22
+priv const KIND_TLAS: u32 = 23
+priv const KIND_BLAS_GEOMETRY: u32 = 24
 
 priv const ALPHA_PREMULTIPLIED: u32 = 0
 priv const ALPHA_STRAIGHT: u32 = 1
@@ -89,13 +92,14 @@ priv const BACKENDS: [i32; 5] = [
     wb.WGPUBackendType_OpenGLES,
 ]
 
-priv const FEATURES: [i32; 6] = [
+priv const FEATURES: [i32; 7] = [
     wb.WGPUFeatureName_TimestampQuery,
     wb.WGPUFeatureName_ShaderF16,
     wb.WGPUFeatureName_DepthClipControl,
     wb.WGPUFeatureName_TextureCompressionBC,
     wb.WGPUFeatureName_Float32Filterable,
     wb.WGPUFeatureName_IndirectFirstInstance,
+    wb.WGPUNativeFeature_RayQuery,
 ]
 
 priv const FORMATS: [i32; 5] = [
@@ -250,6 +254,9 @@ priv struct Context : C, Copy {
     instances: wb.WGPUBuffer,
     viewport: wb.WGPUBuffer,
     capacity: u64,
+    anchors: CPtr<wb.WGPUBuffer>,
+    anchor_count: usize,
+    anchor_capacity: usize,
 }
 
 priv struct VertexInput : C, Copy {
@@ -336,6 +343,9 @@ priv struct Job : C, Copy {
     enumerate: i32,
     required: u32,
     max_buffer: u64,
+    hint_mode: i32,
+    hint_start: u64,
+    hint_end: u64,
 }
 
 priv struct Adapters : C, Copy {
@@ -345,6 +355,7 @@ priv struct Adapters : C, Copy {
 
 priv struct Slot : C, Copy {
     entry: wb.WGPUBindGroupEntry,
+    accel: wb.WGPUBindGroupEntryAccelerationStructure,
     resource: CPtr<Object>,
     next: CPtr<Slot>,
 }
@@ -353,6 +364,38 @@ priv struct Bindings : C, Copy {
     head: CPtr<Slot>,
     count: usize,
     static_uniform_count: usize,
+}
+
+priv struct GeometryItem : C, Copy {
+    kind: u32,
+    reserved: u32,
+    buffer: CPtr<Object>,
+    stride: u64,
+    offset: u64,
+    index_buffer: CPtr<Object>,
+    first_index: u32,
+    reserved2: u32,
+}
+
+priv struct BlasGeometryState : C {
+    kind: u32,
+    pad: u32,
+    expected: u32,
+    pad2: u32,
+    count: usize,
+    capacity: usize,
+    items: CPtr<GeometryItem>,
+}
+
+priv struct TriangleGeometryIn : C, Copy {
+    vertex_count: u32,
+    index_count: u32,
+    flags: u32,
+}
+
+priv struct AabbGeometryIn : C, Copy {
+    primitive_count: u32,
+    flags: u32,
 }
 
 priv struct PaintUniform : C, Copy {
@@ -872,6 +915,15 @@ priv unsafe fn release_context(ctx: CPtr<Context>) {
     if !(*ctx).instances.is_null() {
         (*p).BufferRelease((*ctx).instances)
     }
+    let mut a: usize = 0
+    while a < (*ctx).anchor_count {
+        let anchor = *((*ctx).anchors + a)
+        if !anchor.is_null() {
+            (*p).BufferRelease(anchor)
+        }
+        a += 1
+    }
+    free((*ctx).anchors as CPtr<u8>)
     let mut i: usize = 0
     while i < 2 {
         if !(*ctx).quad_samplers[i].is_null() {
@@ -928,6 +980,28 @@ priv unsafe fn release_bindings(raw: CPtr<CVoid>) {
     free(list as CPtr<u8>)
 }
 
+priv unsafe fn release_blas_geometry(raw: CPtr<CVoid>) {
+    unsafe {
+        let state = raw as CPtr<BlasGeometryState>
+        if state.is_null() {
+            return
+        }
+        let mut i: usize = 0
+        while i < (*state).count {
+            let item = *((*state).items + i)
+            if !item.buffer.is_null() {
+                cgp_release(item.buffer as CPtr<CVoid>)
+            }
+            if !item.index_buffer.is_null() {
+                cgp_release(item.index_buffer as CPtr<CVoid>)
+            }
+            i += 1
+        }
+        free((*state).items as CPtr<u8>)
+        free(state as CPtr<u8>)
+    }
+}
+
 priv unsafe fn release_raw(kind: u32, raw: CPtr<CVoid>) {
     if raw.is_null() {
         return
@@ -973,6 +1047,12 @@ priv unsafe fn release_raw(kind: u32, raw: CPtr<CVoid>) {
         release_bindings(raw)
     } else if kind == KIND_ADAPTER_LIST {
         release_adapters(raw as CPtr<Adapters>)
+    } else if kind == KIND_BLAS {
+        (*p).BlasRelease(raw as wb.WGPUBlas)
+    } else if kind == KIND_TLAS {
+        (*p).TlasRelease(raw as wb.WGPUTlas)
+    } else if kind == KIND_BLAS_GEOMETRY {
+        release_blas_geometry(raw)
     }
 }
 
@@ -1287,7 +1367,7 @@ priv unsafe fn native_cgp_features(handle: CPtr<CVoid>): u32 {
         let obj = handle as CPtr<Object>
         let mut result: u32 = 0
         let mut i: usize = 0
-        while i < 6 {
+        while i < 7 {
             let present = if !(*obj).ctx.is_null() {
                 (*p).DeviceHasFeature((*(*obj).ctx).device, FEATURES[i])
             } else {
@@ -1750,10 +1830,10 @@ priv unsafe fn open_device(job: CPtr<Job>) {
     (*ctx).adapter = (*adapter).raw as wb.WGPUAdapter
     (*p).InstanceAddRef((*ctx).instance)
     (*p).AdapterAddRef((*ctx).adapter)
-    let mut requested: [i32; 6] = [0; 6]
+    let mut requested: [i32; 7] = [0; 7]
     let mut required_count: usize = 0
     let mut i: usize = 0
-    while i < 6 {
+    while i < 7 {
         if ((*job).required & (1 << (i as u32))) != 0 {
             requested[required_count] = FEATURES[i]
             required_count += 1
@@ -1780,6 +1860,22 @@ priv unsafe fn open_device(job: CPtr<Job>) {
     (*desc).deviceLostCallbackInfo.userdata1 = ctx as CPtr<CVoid>
     (*desc).uncapturedErrorCallbackInfo.callback = on_error
     (*desc).uncapturedErrorCallbackInfo.userdata1 = ctx as CPtr<CVoid>
+    let mut hints: CPtr<wb.WGPUDeviceMemoryHints> = CPtr.null()
+    if (*job).hint_mode != 0 {
+        hints = calloc(1, wb.WGPUDeviceMemoryHints.size()) as CPtr<wb.WGPUDeviceMemoryHints>
+        if hints.is_null() {
+            free(desc as CPtr<u8>)
+            release_context(ctx)
+            copy_str_to((*job).job_error, ERROR_SIZE, "out of memory building device memory hints")
+            return
+        }
+        (*hints).chain.next = CPtr.null()
+        (*hints).chain.sType = wb.WGPUSType_DeviceMemoryHints
+        (*hints).mode = (*job).hint_mode
+        (*hints).suballocatedBlockSizeStart = (*job).hint_start
+        (*hints).suballocatedBlockSizeEnd = (*job).hint_end
+        (*desc).nextInChain = (&mut (*hints).chain) as CPtr<wb.WGPUChainedStruct>
+    }
     let cb = wb.WGPURequestDeviceCallbackInfo {
         nextInChain: CPtr.null(),
         mode: wb.WGPUCallbackMode_AllowSpontaneous,
@@ -1789,6 +1885,9 @@ priv unsafe fn open_device(job: CPtr<Job>) {
     }
     let _ = (*p).AdapterRequestDevice((*ctx).adapter, desc, cb)
     free(desc as CPtr<u8>)
+    if !hints.is_null() {
+        free(hints as CPtr<u8>)
+    }
     release_context(ctx)
 }
 
@@ -1841,12 +1940,25 @@ priv unsafe fn native_cgp_request_adapter(instance: CPtr<CVoid>, power: i32, fal
     }
 }
 
-priv unsafe fn native_cgp_request_device(adapter: CPtr<CVoid>, required: u32, max_buffer: u64): CPtr<CVoid> {
+priv unsafe fn native_cgp_request_device_hints(
+    adapter: CPtr<CVoid>,
+    required: u32,
+    max_buffer: u64,
+    hint_mode: i32,
+    hint_start: u64,
+    hint_end: u64,
+): CPtr<CVoid> {
     if (required & !cgp_features(adapter)) != 0 {
         return fail("requested feature not available on this adapter")
     }
     if max_buffer > cgp_limit(adapter, 0) {
         return fail("requested max_buffer_size exceeds adapter limits")
+    }
+    if hint_mode < 0 || hint_mode > 2 {
+        return fail("unknown memory hints mode")
+    }
+    if hint_mode == 2 && (hint_start == 0 || hint_end < hint_start) {
+        return fail("manual memory hints require 1 <= block_size_start <= block_size_end")
     }
     unsafe {
         let job = new_job(adapter as CPtr<Object>)
@@ -1855,8 +1967,15 @@ priv unsafe fn native_cgp_request_device(adapter: CPtr<CVoid>, required: u32, ma
         }
         (*job).required = required
         (*job).max_buffer = max_buffer
+        (*job).hint_mode = hint_mode
+        (*job).hint_start = hint_start
+        (*job).hint_end = hint_end
         job as CPtr<CVoid>
     }
+}
+
+priv unsafe fn native_cgp_request_device(adapter: CPtr<CVoid>, required: u32, max_buffer: u64): CPtr<CVoid> {
+    native_cgp_request_device_hints(adapter, required, max_buffer, 0, 0, 0)
 }
 
 priv unsafe fn native_cgp_queue(device: CPtr<CVoid>): CPtr<CVoid> {
@@ -2187,8 +2306,9 @@ priv unsafe fn texture_levels(
             }
         }
         if FORMATS[format as usize] == wb.WGPUTextureFormat_RGBA16Float {
-            if (usage & !(16 | 4)) != 0 {
-                return fail("RGBA16Float supports only render attachment and texture binding usage")
+            if (usage & !(16 | 4)) != 0
+                || (samples > 1 && (samples != COLOR_MSAA_SAMPLES || usage != 16 || levels != 1)) {
+                return fail("RGBA16Float supports render attachment, texture binding and four-sample color only")
             }
         } else if !color_format(FORMATS[format as usize]) {
             let mut mask: u32 = 16
@@ -2235,8 +2355,8 @@ priv unsafe fn native_cgp_multisampled_color(
     format: u32,
     alpha: u32,
 ): CPtr<CVoid> {
-    if format != 0 && format != 2 {
-        return fail("multisampled color requires RGBA8 or BGRA8")
+    if format != 0 && format != 1 && format != 2 {
+        return fail("multisampled color requires RGBA8, BGRA8 or Rgba16Float")
     }
     texture_levels(
         device,
@@ -2245,6 +2365,27 @@ priv unsafe fn native_cgp_multisampled_color(
         format,
         wb.WGPUTextureUsage_RenderAttachment as u32,
         alpha,
+        1,
+        COLOR_MSAA_SAMPLES,
+    )
+}
+
+priv unsafe fn native_cgp_multisampled_depth(
+    device: CPtr<CVoid>,
+    width: u32,
+    height: u32,
+    format: u32,
+): CPtr<CVoid> {
+    if format != 3 && format != 4 {
+        return fail("multisampled depth requires Depth24Plus or Depth24PlusStencil8")
+    }
+    texture_levels(
+        device,
+        width,
+        height,
+        format,
+        wb.WGPUTextureUsage_RenderAttachment as u32,
+        ALPHA_PREMULTIPLIED,
         1,
         COLOR_MSAA_SAMPLES,
     )
@@ -4170,9 +4311,676 @@ priv unsafe fn range_ok(obj: CPtr<Object>, offset: u64, count: u64): bool {
     unsafe { offset <= (*obj).size && count <= (*obj).size - offset }
 }
 
+priv unsafe fn native_cgp_prepare_memory(device: CPtr<CVoid>, bytes: u64): i32 {
+    unsafe {
+        let owner = device as CPtr<Object>
+        if owner.is_null() || (*owner).kind != KIND_DEVICE || (*owner).ctx.is_null() {
+            let _ = fail("expected a GPU device")
+            return 0
+        }
+        let ctx = (*owner).ctx
+        if !alive(ctx) {
+            return 0
+        }
+        // Keep the request within a sane video-memory range, and round the
+        // amount up to the four-byte buffer alignment used by the provider.
+        let limit: u64 = 64 * 1024 * 1024 * 1024
+        if bytes == 0 || bytes > limit {
+            let _ = fail("prepared memory must be between one byte and 64 GiB")
+            return 0
+        }
+        let total = (bytes + 3) & !3
+        let chunk: u64 = 4 * 1024 * 1024
+        let p = procs_ptr()
+        let usage = wb.WGPUBufferUsage_CopyDst
+        let start_anchors = (*ctx).anchor_count
+        let mut fillers: CPtr<wb.WGPUBuffer> = CPtr.null()
+        let mut filler_count: usize = 0
+        let mut filler_capacity: usize = 0
+        let mut done: u64 = 0
+        let mut index: u64 = 0
+        let mut okay = true
+        while done < total && okay {
+            if (index % 4) == 0 {
+                let anchor = buffer_new(ctx, 4, usage) as wb.WGPUBuffer
+                if anchor.is_null() || !healthy(ctx) {
+                    if !anchor.is_null() {
+                        (*p).BufferRelease(anchor)
+                    }
+                    okay = false
+                    break
+                }
+                if (*ctx).anchor_count == (*ctx).anchor_capacity {
+                    let next = if (*ctx).anchor_capacity != 0 { (*ctx).anchor_capacity * 2 } else { 16 }
+                    if next < (*ctx).anchor_capacity || next > usize.MAX / 8 {
+                        (*p).BufferRelease(anchor)
+                        let _ = fail("too many memory anchors")
+                        okay = false
+                        break
+                    }
+                    let grown = realloc((*ctx).anchors as CPtr<u8>, next * 8) as CPtr<wb.WGPUBuffer>
+                    if grown.is_null() {
+                        (*p).BufferRelease(anchor)
+                        let _ = fail("out of memory tracking prepared memory")
+                        okay = false
+                        break
+                    }
+                    (*ctx).anchors = grown
+                    (*ctx).anchor_capacity = next
+                }
+                *((*ctx).anchors + (*ctx).anchor_count) = anchor
+                (*ctx).anchor_count += 1
+            }
+            let remaining = total - done
+            let size = if remaining < chunk { remaining } else { chunk }
+            let filler = buffer_new(ctx, size, usage) as wb.WGPUBuffer
+            if filler.is_null() || !healthy(ctx) {
+                if !filler.is_null() {
+                    (*p).BufferRelease(filler)
+                }
+                okay = false
+                break
+            }
+            if filler_count == filler_capacity {
+                let next = if filler_capacity != 0 { filler_capacity * 2 } else { 16 }
+                if next < filler_capacity || next > usize.MAX / 8 {
+                    (*p).BufferRelease(filler)
+                    let _ = fail("out of memory tracking prepared memory")
+                    okay = false
+                    break
+                }
+                let grown = realloc(fillers as CPtr<u8>, next * 8) as CPtr<wb.WGPUBuffer>
+                if grown.is_null() {
+                    (*p).BufferRelease(filler)
+                    let _ = fail("out of memory tracking prepared memory")
+                    okay = false
+                    break
+                }
+                fillers = grown
+                filler_capacity = next
+            }
+            *(fillers + filler_count) = filler
+            filler_count += 1
+            done += size
+            index += 1
+        }
+        let mut i: usize = 0
+        while i < filler_count {
+            (*p).BufferRelease(*(fillers + i))
+            i += 1
+        }
+        free(fillers as CPtr<u8>)
+        if !okay {
+            while (*ctx).anchor_count > start_anchors {
+                (*ctx).anchor_count -= 1
+                (*p).BufferRelease(*((*ctx).anchors + (*ctx).anchor_count))
+            }
+            return 0
+        }
+        // Flush the released fillers so their blocks are available for reuse.
+        let _ = (*p).DevicePoll((*ctx).device, 0, CPtr.null())
+        if healthy(ctx) {
+            1
+        } else {
+            0
+        }
+    }
+}
+
+priv unsafe fn native_cgp_blas_triangles(
+    device: CPtr<CVoid>,
+    geometries: CPtr<CVoid>,
+    count: usize,
+    flags: u64,
+    update_mode: i32,
+): CPtr<CVoid> {
+    unsafe {
+        let dev = device as CPtr<Object>
+        if dev.is_null() || (*dev).kind != KIND_DEVICE || (*dev).ctx.is_null() {
+            return fail("expected a GPU device")
+        }
+        let ctx = (*dev).ctx
+        if !alive(ctx) {
+            return CPtr.null()
+        }
+        if count == 0 || count > 65536 || geometries.is_null() {
+            return fail("BLAS needs between 1 and 65536 geometry groups")
+        }
+        if update_mode != wb.WGPUAccelerationStructureUpdateMode_Build
+            && update_mode != wb.WGPUAccelerationStructureUpdateMode_PreferUpdate {
+            return fail("unknown acceleration structure update mode")
+        }
+        let desc = calloc(1, wb.WGPUBlasDescriptor.size()) as CPtr<wb.WGPUBlasDescriptor>
+        let sizes = calloc(count, wb.WGPUBlasTriangleGeometrySize.size()) as CPtr<
+            wb.WGPUBlasTriangleGeometrySize,
+        >
+        if desc.is_null() || sizes.is_null() {
+            free(desc as CPtr<u8>)
+            free(sizes as CPtr<u8>)
+            return fail("out of memory creating BLAS")
+        }
+        (*desc).flags = flags
+        (*desc).updateMode = update_mode
+        let input = geometries as CPtr<TriangleGeometryIn>
+        let mut okay = true
+        let mut i: usize = 0
+        while i < count {
+            let g = input + i
+            if (*g).vertex_count == 0 {
+                okay = false
+                break
+            }
+            let s = sizes + i
+            (*s).vertexFormat = wb.WGPUVertexFormat_Float32x3
+            (*s).vertexCount = (*g).vertex_count
+            if ((*g).flags & 2) != 0 {
+                if (*g).index_count == 0 || ((*g).index_count % 3) != 0 {
+                    okay = false
+                    break
+                }
+                (*s).indexFormat = wb.WGPUIndexFormat_Uint32
+                (*s).indexCount = (*g).index_count
+            } else {
+                (*s).indexFormat = wb.WGPUIndexFormat_Undefined
+                (*s).indexCount = 0
+            }
+            (*s).flags = if ((*g).flags & 1) != 0 { wb.WGPUAccelerationStructureGeometryFlags_Opaque } else { 0 }
+            i += 1
+        }
+        if !okay {
+            free(desc as CPtr<u8>)
+            free(sizes as CPtr<u8>)
+            return fail("invalid triangle geometry descriptor")
+        }
+        let p = procs_ptr()
+        let raw = (*p).DeviceCreateBlas(
+            (*ctx).device,
+            desc,
+            sizes,
+            count as u32,
+            CPtr.null(),
+            0,
+        )
+        free(desc as CPtr<u8>)
+        free(sizes as CPtr<u8>)
+        let out = wrap(ctx, KIND_BLAS, raw as CPtr<CVoid>)
+        if !out.is_null() {
+            (*out).format = 1
+            (*out).size = count as u64
+        }
+        out as CPtr<CVoid>
+    }
+}
+
+priv unsafe fn native_cgp_blas_aabbs(
+    device: CPtr<CVoid>,
+    geometries: CPtr<CVoid>,
+    count: usize,
+    flags: u64,
+    update_mode: i32,
+): CPtr<CVoid> {
+    unsafe {
+        let dev = device as CPtr<Object>
+        if dev.is_null() || (*dev).kind != KIND_DEVICE || (*dev).ctx.is_null() {
+            return fail("expected a GPU device")
+        }
+        let ctx = (*dev).ctx
+        if !alive(ctx) {
+            return CPtr.null()
+        }
+        if count == 0 || count > 65536 || geometries.is_null() {
+            return fail("BLAS needs between 1 and 65536 geometry groups")
+        }
+        if update_mode != wb.WGPUAccelerationStructureUpdateMode_Build
+            && update_mode != wb.WGPUAccelerationStructureUpdateMode_PreferUpdate {
+            return fail("unknown acceleration structure update mode")
+        }
+        let desc = calloc(1, wb.WGPUBlasDescriptor.size()) as CPtr<wb.WGPUBlasDescriptor>
+        let sizes = calloc(count, wb.WGPUBlasAABBGeometrySize.size()) as CPtr<
+            wb.WGPUBlasAABBGeometrySize,
+        >
+        if desc.is_null() || sizes.is_null() {
+            free(desc as CPtr<u8>)
+            free(sizes as CPtr<u8>)
+            return fail("out of memory creating BLAS")
+        }
+        (*desc).flags = flags
+        (*desc).updateMode = update_mode
+        let input = geometries as CPtr<AabbGeometryIn>
+        let mut okay = true
+        let mut i: usize = 0
+        while i < count {
+            let g = input + i
+            if (*g).primitive_count == 0 {
+                okay = false
+                break
+            }
+            let s = sizes + i
+            (*s).primitiveCount = (*g).primitive_count
+            (*s).flags = if ((*g).flags & 1) != 0 { wb.WGPUAccelerationStructureGeometryFlags_Opaque } else { 0 }
+            i += 1
+        }
+        if !okay {
+            free(desc as CPtr<u8>)
+            free(sizes as CPtr<u8>)
+            return fail("invalid AABB geometry descriptor")
+        }
+        let p = procs_ptr()
+        let raw = (*p).DeviceCreateBlas(
+            (*ctx).device,
+            desc,
+            CPtr.null(),
+            0,
+            sizes,
+            count as u32,
+        )
+        free(desc as CPtr<u8>)
+        free(sizes as CPtr<u8>)
+        let out = wrap(ctx, KIND_BLAS, raw as CPtr<CVoid>)
+        if !out.is_null() {
+            (*out).format = 2
+            (*out).size = count as u64
+        }
+        out as CPtr<CVoid>
+    }
+}
+
+priv unsafe fn native_cgp_tlas(
+    device: CPtr<CVoid>,
+    max_instances: u32,
+    flags: u64,
+    update_mode: i32,
+): CPtr<CVoid> {
+    unsafe {
+        let dev = device as CPtr<Object>
+        if dev.is_null() || (*dev).kind != KIND_DEVICE || (*dev).ctx.is_null() {
+            return fail("expected a GPU device")
+        }
+        let ctx = (*dev).ctx
+        if !alive(ctx) {
+            return CPtr.null()
+        }
+        if max_instances == 0 || max_instances > 1000000 {
+            return fail("TLAS needs between 1 and 1000000 instances")
+        }
+        if update_mode != wb.WGPUAccelerationStructureUpdateMode_Build
+            && update_mode != wb.WGPUAccelerationStructureUpdateMode_PreferUpdate {
+            return fail("unknown acceleration structure update mode")
+        }
+        let desc = calloc(1, wb.WGPUTlasDescriptor.size()) as CPtr<wb.WGPUTlasDescriptor>
+        if desc.is_null() {
+            return fail("out of memory creating TLAS")
+        }
+        (*desc).maxInstances = max_instances
+        (*desc).flags = flags
+        (*desc).updateMode = update_mode
+        let p = procs_ptr()
+        let raw = (*p).DeviceCreateTlas((*ctx).device, desc)
+        free(desc as CPtr<u8>)
+        let out = wrap(ctx, KIND_TLAS, raw as CPtr<CVoid>)
+        if !out.is_null() {
+            (*out).size = max_instances as u64
+        }
+        out as CPtr<CVoid>
+    }
+}
+
+priv unsafe fn native_cgp_blas_geometry(blas: CPtr<CVoid>): CPtr<CVoid> {
+    unsafe {
+        let obj = blas as CPtr<Object>
+        if obj.is_null() || (*obj).kind != KIND_BLAS || (*obj).ctx.is_null() {
+            return fail("expected a bottom-level acceleration structure")
+        }
+        let ctx = (*obj).ctx
+        if !alive(ctx) {
+            return CPtr.null()
+        }
+        let state = calloc(1, BlasGeometryState.size()) as CPtr<BlasGeometryState>
+        if state.is_null() {
+            return fail("out of memory creating BLAS geometry")
+        }
+        (*state).kind = (*obj).format as u32
+        (*state).expected = (*obj).size as u32
+        let out = wrap(ctx, KIND_BLAS_GEOMETRY, state as CPtr<CVoid>)
+        if !out.is_null() {
+            (*out).parent = retain(obj)
+        }
+        out as CPtr<CVoid>
+    }
+}
+
+priv unsafe fn append_blas_geometry(
+    builder: CPtr<CVoid>,
+    expected_kind: u32,
+    buffer: CPtr<CVoid>,
+    stride: u64,
+    offset: u64,
+    index: CPtr<CVoid>,
+    first_index: u32,
+): i32 {
+    unsafe {
+        let owner = builder as CPtr<Object>
+        if owner.is_null() || (*owner).kind != KIND_BLAS_GEOMETRY || (*owner).ctx.is_null() {
+            let _ = fail("expected BLAS geometry")
+            return 0
+        }
+        let ctx = (*owner).ctx
+        if !alive(ctx) {
+            return 0
+        }
+        let state = (*owner).raw as CPtr<BlasGeometryState>
+        if (*state).kind != expected_kind {
+            let _ = fail("geometry kind does not match the BLAS creation descriptor")
+            return 0
+        }
+        if (*state).count >= (*state).expected as usize {
+            let _ = fail("too many BLAS geometry groups")
+            return 0
+        }
+        if offset > 4294967295 {
+            let _ = fail("BLAS geometry offset must fit in 32 bits")
+            return 0
+        }
+        let obj = buffer as CPtr<Object>
+        if !same_device(ctx, obj) {
+            return 0
+        }
+        if (*obj).kind != KIND_BUFFER || ((*obj).usage & wb.WGPUNativeBufferUsage_BlasInput) == 0 {
+            let _ = fail("expected a BLAS-input buffer")
+            return 0
+        }
+        let mut index_obj: CPtr<Object> = CPtr.null()
+        if !index.is_null() {
+            index_obj = index as CPtr<Object>
+            if !same_device(ctx, index_obj) {
+                return 0
+            }
+            if (*index_obj).kind != KIND_BUFFER || ((*index_obj).usage & wb.WGPUNativeBufferUsage_BlasInput) == 0 {
+                let _ = fail("expected a BLAS-input index buffer")
+                return 0
+            }
+        }
+        if (*state).count == (*state).capacity {
+            let next = if (*state).capacity != 0 { (*state).capacity * 2 } else { 4 }
+            if next < (*state).capacity || next > usize.MAX / GeometryItem.size() {
+                let _ = fail("too many BLAS geometry groups")
+                return 0
+            }
+            let grown = realloc((*state).items as CPtr<u8>, next * GeometryItem.size()) as CPtr<
+                GeometryItem,
+            >
+            if grown.is_null() {
+                let _ = fail("out of memory adding BLAS geometry")
+                return 0
+            }
+            (*state).items = grown
+            (*state).capacity = next
+        }
+        let item = (*state).items + (*state).count
+        (*item).kind = if expected_kind == 1 { 0 } else { 1 }
+        (*item).reserved = 0
+        (*item).buffer = retain(obj)
+        (*item).stride = stride
+        (*item).offset = offset
+        (*item).index_buffer = if index_obj.is_null() { CPtr.null() } else { retain(index_obj) }
+        (*item).first_index = first_index
+        (*item).reserved2 = 0
+        (*state).count += 1
+        1
+    }
+}
+
+priv unsafe fn native_cgp_geometry_triangle(
+    builder: CPtr<CVoid>,
+    vertex: CPtr<CVoid>,
+    stride: u64,
+    first_vertex: u32,
+    index: CPtr<CVoid>,
+    first_index: u32,
+): i32 {
+    if stride < 12 || (stride & 3) != 0 {
+        let _ = fail("triangle BLAS vertex stride must be at least 12 and four-byte aligned")
+        return 0
+    }
+    append_blas_geometry(builder, 1, vertex, stride, first_vertex as u64, index, first_index)
+}
+
+priv unsafe fn native_cgp_geometry_aabb(
+    builder: CPtr<CVoid>,
+    buffer: CPtr<CVoid>,
+    stride: u64,
+    primitive_offset: u32,
+): i32 {
+    if stride < 24 || (stride & 7) != 0 {
+        let _ = fail("AABB BLAS stride must be at least 24 and eight-byte aligned")
+        return 0
+    }
+    if (primitive_offset & 7) != 0 {
+        let _ = fail("AABB BLAS primitive offset must be eight-byte aligned")
+        return 0
+    }
+    append_blas_geometry(builder, 2, buffer, stride, primitive_offset as u64, CPtr.null(), 0)
+}
+
+priv unsafe fn native_cgp_build_blas(encoder: CPtr<CVoid>, geometry: CPtr<CVoid>): i32 {
+    unsafe {
+        let cmd = encoder as CPtr<Object>
+        let builder = geometry as CPtr<Object>
+        if cmd.is_null()
+            || (*cmd).kind != KIND_ENCODER
+            || builder.is_null()
+            || (*builder).kind != KIND_BLAS_GEOMETRY
+            || (*builder).ctx.is_null() {
+            let _ = fail("expected a command encoder and BLAS geometry")
+            return 0
+        }
+        let ctx = (*cmd).ctx
+        if !alive(ctx) || (*builder).ctx != ctx {
+            return 0
+        }
+        let state = (*builder).raw as CPtr<BlasGeometryState>
+        if (*state).count == 0 || (*state).count > (*state).expected as usize {
+            let _ = fail("BLAS geometry count does not match its creation descriptor")
+            return 0
+        }
+        let blas_obj = (*builder).parent
+        let entry = calloc(1, wb.WGPUBlasBuildEntry.size()) as CPtr<wb.WGPUBlasBuildEntry>
+        if entry.is_null() {
+            let _ = fail("out of memory building BLAS")
+            return 0
+        }
+        let p = procs_ptr()
+        (*entry).blas = (*blas_obj).raw as wb.WGPUBlas
+        if (*state).kind == 1 {
+            let list = calloc((*state).count, wb.WGPUBlasTriangleGeometry.size()) as CPtr<
+                wb.WGPUBlasTriangleGeometry,
+            >
+            if list.is_null() {
+                free(entry as CPtr<u8>)
+                let _ = fail("out of memory building BLAS")
+                return 0
+            }
+            let mut i: usize = 0
+            while i < (*state).count {
+                let item = *((*state).items + i)
+                let g = list + i
+                (*g).vertexBuffer = (*(item.buffer)).raw as wb.WGPUBuffer
+                (*g).firstVertex = item.offset as u32
+                (*g).vertexStride = item.stride
+                (*g).indexBuffer = if item.index_buffer.is_null() {
+                    CPtr.null()
+                } else {
+                    (*(item.index_buffer)).raw as wb.WGPUBuffer
+                }
+                (*g).firstIndex = item.first_index
+                (*g).transformBuffer = CPtr.null()
+                (*g).transformBufferOffset = 0
+                i += 1
+            }
+            (*entry).triangles = list
+            (*entry).triangleCount = (*state).count as u32
+            (*entry).aabbs = CPtr.null()
+            (*entry).aabbCount = 0
+            (*p).CommandEncoderBuildAccelerationStructures(
+                (*cmd).raw as wb.WGPUCommandEncoder,
+                entry,
+                1,
+                CPtr.null(),
+                0,
+            )
+            free(list as CPtr<u8>)
+        } else {
+            let list = calloc((*state).count, wb.WGPUBlasAABBGeometry.size()) as CPtr<
+                wb.WGPUBlasAABBGeometry,
+            >
+            if list.is_null() {
+                free(entry as CPtr<u8>)
+                let _ = fail("out of memory building BLAS")
+                return 0
+            }
+            let mut i: usize = 0
+            while i < (*state).count {
+                let item = *((*state).items + i)
+                let g = list + i
+                (*g).aabbBuffer = (*(item.buffer)).raw as wb.WGPUBuffer
+                (*g).stride = item.stride
+                (*g).primitiveOffset = item.offset as u32
+                i += 1
+            }
+            (*entry).triangles = CPtr.null()
+            (*entry).triangleCount = 0
+            (*entry).aabbs = list
+            (*entry).aabbCount = (*state).count as u32
+            (*p).CommandEncoderBuildAccelerationStructures(
+                (*cmd).raw as wb.WGPUCommandEncoder,
+                entry,
+                1,
+                CPtr.null(),
+                0,
+            )
+            free(list as CPtr<u8>)
+        }
+        free(entry as CPtr<u8>)
+        if healthy(ctx) {
+            1
+        } else {
+            0
+        }
+    }
+}
+
+priv unsafe fn native_cgp_build_tlas(encoder: CPtr<CVoid>, tlas: CPtr<CVoid>): i32 {
+    unsafe {
+        let cmd = encoder as CPtr<Object>
+        let obj = tlas as CPtr<Object>
+        if cmd.is_null()
+            || (*cmd).kind != KIND_ENCODER
+            || obj.is_null()
+            || (*obj).kind != KIND_TLAS
+            || (*obj).ctx.is_null() {
+            let _ = fail("expected a command encoder and top-level acceleration structure")
+            return 0
+        }
+        let ctx = (*cmd).ctx
+        if !alive(ctx) || (*obj).ctx != ctx {
+            return 0
+        }
+        let p = procs_ptr()
+        let mut handle: wb.WGPUTlas = (*obj).raw as wb.WGPUTlas
+        (*p).CommandEncoderBuildAccelerationStructures(
+            (*cmd).raw as wb.WGPUCommandEncoder,
+            CPtr.null(),
+            0,
+            (&mut handle) as CPtr<wb.WGPUTlas>,
+            1,
+        )
+        if healthy(ctx) {
+            1
+        } else {
+            0
+        }
+    }
+}
+
+priv unsafe fn native_cgp_tlas_set_instance(
+    tlas: CPtr<CVoid>,
+    index: u32,
+    blas: CPtr<CVoid>,
+    transform: CPtr<f32>,
+    custom_data: u32,
+    mask: u32,
+): i32 {
+    unsafe {
+        let t = tlas as CPtr<Object>
+        let b = blas as CPtr<Object>
+        if t.is_null() || (*t).kind != KIND_TLAS || b.is_null() || (*b).kind != KIND_BLAS || (*t).ctx.is_null() {
+            let _ = fail("expected top-level and bottom-level acceleration structures")
+            return 0
+        }
+        let ctx = (*t).ctx
+        if !same_device(ctx, b) {
+            return 0
+        }
+        if index as u64 >= (*t).size {
+            let _ = fail("TLAS instance index is outside max_instances")
+            return 0
+        }
+        if mask > 255 {
+            let _ = fail("TLAS instance mask must be an 8-bit value")
+            return 0
+        }
+        if custom_data >= 16777216 {
+            let _ = fail("TLAS instance custom data must fit in 24 bits")
+            return 0
+        }
+        if transform.is_null() {
+            let _ = fail("TLAS instance transform is missing")
+            return 0
+        }
+        let p = procs_ptr()
+        let status = (*p).TlasSetInstance(
+            (*t).raw as wb.WGPUTlas,
+            index,
+            (*b).raw as wb.WGPUBlas,
+            transform,
+            custom_data,
+            mask,
+        )
+        if status != wb.WGPUStatus_Success {
+            let _ = fail("provider rejected the acceleration structure instance")
+            return 0
+        }
+        1
+    }
+}
+
+priv unsafe fn native_cgp_tlas_clear_instance(tlas: CPtr<CVoid>, index: u32): i32 {
+    unsafe {
+        let t = tlas as CPtr<Object>
+        if t.is_null() || (*t).kind != KIND_TLAS || (*t).ctx.is_null() {
+            let _ = fail("expected a top-level acceleration structure")
+            return 0
+        }
+        if !alive((*t).ctx) {
+            return 0
+        }
+        if index as u64 >= (*t).size {
+            let _ = fail("TLAS instance index is outside max_instances")
+            return 0
+        }
+        let p = procs_ptr()
+        (*p).TlasClearInstance((*t).raw as wb.WGPUTlas, index)
+        1
+    }
+}
+
 priv unsafe fn native_cgp_buffer(device: CPtr<CVoid>, size: u64, usage: u32): CPtr<CVoid> {
     unsafe {
-        let allowed: u32 = 511 | (wb.WGPUBufferUsage_QueryResolve as u32)
+        let allowed: u32 =
+            511 |
+            (wb.WGPUBufferUsage_QueryResolve as u32) |
+            (wb.WGPUNativeBufferUsage_BlasInput as u32) |
+            (wb.WGPUNativeBufferUsage_TlasInput as u32)
         if usage == 0 || (usage & !allowed) != 0 || (size % 4) != 0 {
             return fail("invalid usage or unaligned buffer size")
         }
@@ -4775,6 +5583,14 @@ priv unsafe fn native_cgp_layout(device: CPtr<CVoid>, bindings: CPtr<CVoid>, cou
         if entries.is_null() {
             return fail("out of memory allocating layout")
         }
+        let accel = calloc(
+            if count != 0 { count } else { 1 },
+            wb.WGPUBindGroupLayoutEntryAccelerationStructure.size(),
+        ) as CPtr<wb.WGPUBindGroupLayoutEntryAccelerationStructure>
+        if accel.is_null() {
+            free(entries as CPtr<u8>)
+            return fail("out of memory allocating acceleration structure layout")
+        }
         let mut dynamic_count: usize = 0
         let mut static_count: usize = 0
         let mut dynamic_storage_count: u32 = 0
@@ -4816,6 +5632,7 @@ priv unsafe fn native_cgp_layout(device: CPtr<CVoid>, bindings: CPtr<CVoid>, cou
                 if (*e).visibility != wb.WGPUShaderStage_Compute
                     || has_storage_texture
                     || !supports_storage_texture(ctx) {
+                    free(accel as CPtr<u8>)
                     free(entries as CPtr<u8>)
                     return fail("expected one RGBA8 storage texture slot visible only to compute on a supported device")
                 }
@@ -4826,18 +5643,27 @@ priv unsafe fn native_cgp_layout(device: CPtr<CVoid>, bindings: CPtr<CVoid>, cou
                 storage_texture_binding = binding_value
             } else if kind == 10 {
                 if (*e).visibility != wb.WGPUShaderStage_Compute {
+                    free(accel as CPtr<u8>)
                     free(entries as CPtr<u8>)
                     return fail("writable dynamic storage buffer slots must be compute-only")
                 }
                 dynamic_storage_count += 1
                 if dynamic_storage_count > dynamic_storage_limit(ctx) {
+                    free(accel as CPtr<u8>)
                     free(entries as CPtr<u8>)
                     return fail("dynamic storage buffer slots exceed enabled device limits")
                 }
                 (*e).buffer.type_ = wb.WGPUBufferBindingType_Storage
                 (*e).buffer.hasDynamicOffset = 1
                 dynamic_count += 1
+            } else if kind == 11 {
+                let extra = accel + i
+                (*extra).chain.next = CPtr.null()
+                (*extra).chain.sType = wb.WGPUSType_BindGroupLayoutEntryAccelerationStructure
+                (*extra).vertexReturn = 0
+                (*e).nextInChain = (&mut (*extra).chain) as CPtr<wb.WGPUChainedStruct>
             } else {
+                free(accel as CPtr<u8>)
                 free(entries as CPtr<u8>)
                 return fail("unknown binding type")
             }
@@ -4850,6 +5676,7 @@ priv unsafe fn native_cgp_layout(device: CPtr<CVoid>, bindings: CPtr<CVoid>, cou
         if dynamic_count != 0 {
             dynamic = calloc(dynamic_count, DynamicBuffer.size()) as CPtr<DynamicBuffer>
             if dynamic.is_null() {
+                free(accel as CPtr<u8>)
                 free(desc as CPtr<u8>)
                 free(entries as CPtr<u8>)
                 return fail("out of memory allocating dynamic bindings")
@@ -4873,6 +5700,7 @@ priv unsafe fn native_cgp_layout(device: CPtr<CVoid>, bindings: CPtr<CVoid>, cou
         if static_count != 0 {
             statics = calloc(static_count, 4) as CPtr<u32>
             if statics.is_null() {
+                free(accel as CPtr<u8>)
                 free(dynamic as CPtr<u8>)
                 free(desc as CPtr<u8>)
                 free(entries as CPtr<u8>)
@@ -4892,6 +5720,7 @@ priv unsafe fn native_cgp_layout(device: CPtr<CVoid>, bindings: CPtr<CVoid>, cou
         }
         let p = procs_ptr()
         let raw = (*p).DeviceCreateBindGroupLayout((*ctx).device, desc)
+        free(accel as CPtr<u8>)
         free(entries as CPtr<u8>)
         free(desc as CPtr<u8>)
         let out = wrap(ctx, KIND_BIND_LAYOUT, raw as CPtr<CVoid>)
@@ -5209,6 +6038,48 @@ priv unsafe fn native_cgp_bind(builder: CPtr<CVoid>, binding: u32, resource: CPt
 
 priv unsafe fn native_cgp_bind_storage_texture(builder: CPtr<CVoid>, binding: u32, view: CPtr<CVoid>): i32 {
     bind_resource(builder, binding, view, 0, 0, true)
+}
+
+priv unsafe fn native_cgp_bind_acceleration_structure(
+    builder: CPtr<CVoid>,
+    binding: u32,
+    tlas: CPtr<CVoid>,
+): i32 {
+    unsafe {
+        let desc = builder as CPtr<Object>
+        let obj = tlas as CPtr<Object>
+        if !(*desc).ctx.is_null() && !same_device((*desc).ctx, obj) {
+            return 0
+        }
+        if obj.is_null() || (*obj).kind != KIND_TLAS {
+            let _ = fail("expected a top-level acceleration structure")
+            return 0
+        }
+        let list = (*desc).raw as CPtr<Bindings>
+        if (*list).count >= (*(*desc).ctx).limits.maxBindingsPerBindGroup as usize {
+            let _ = fail("too many bind group entries")
+            return 0
+        }
+        if !bound_slot(list, binding).is_null() {
+            let _ = fail("duplicate binding index")
+            return 0
+        }
+        let slot = calloc(1, Slot.size()) as CPtr<Slot>
+        if slot.is_null() {
+            let _ = fail("out of memory adding binding")
+            return 0
+        }
+        (*slot).entry = blank_entry(binding)
+        (*slot).accel.chain.next = CPtr.null()
+        (*slot).accel.chain.sType = wb.WGPUSType_BindGroupEntryAccelerationStructure
+        (*slot).accel.tlas = (*obj).raw as wb.WGPUTlas
+        (*slot).entry.nextInChain = (&mut (*slot).accel.chain) as CPtr<wb.WGPUChainedStruct>
+        (*slot).resource = retain(obj)
+        (*slot).next = (*list).head
+        (*list).head = slot
+        (*list).count += 1
+        1
+    }
 }
 
 priv unsafe fn native_cgp_bind_group(builder: CPtr<CVoid>): CPtr<CVoid> {
@@ -5609,20 +6480,20 @@ priv unsafe fn render_pipeline(
         if !same_device(ctx, module) || (!layout.is_null() && !same_device(ctx, layout as CPtr<Object>)) {
             return CPtr.null()
         }
-        if !multisample.is_null() && (depth_only != 0 || opt.depth != 0 || opt.stencil != 0) {
-            return fail("multisampled color pipelines do not support depth/stencil")
+        if !multisample.is_null() && depth_only != 0 {
+            return fail("multisampled pipelines require a color attachment")
         }
         if !bias.is_null()
             && (
-                !multisample.is_null()
-                    || opt.depth != 3
+                opt.depth != 3
+                    || opt.stencil != 0
                     || !(*bias).slope_scale.is_finite()
                     || (
                         opt.topology != wb.WGPUPrimitiveTopology_TriangleList as u32
                             && opt.topology != wb.WGPUPrimitiveTopology_TriangleStrip as u32
                     )
             ) {
-            return fail("depth bias requires finite slope scale and single-sampled Depth24Plus triangles")
+            return fail("depth bias requires finite slope scale and Depth24Plus triangles without stencil")
         }
         if count > (*ctx).limits.maxVertexAttributes as usize
             || (count != 0 && attributes.is_null())
@@ -5635,7 +6506,6 @@ priv unsafe fn render_pipeline(
                 return fail("depth-only pipelines require Depth24Plus and no color blend or stencil")
             }
         } else if opt.color > 2
-            || (opt.color == 1 && !multisample.is_null())
             || (opt.depth != 0 && opt.depth != 3 && opt.depth != 4)
             || (opt.stencil != 0 && opt.depth != 4) {
             return fail("expected color format, and Depth24PlusStencil8 when stencil is enabled")
@@ -6245,12 +7115,8 @@ priv unsafe fn render_pass(
         return fail("expected a renderable color attachment")
     }
     if !resolve.is_null() {
-        if (*dst).sample_count != COLOR_MSAA_SAMPLES
-            || (*dst).mip_count != 1
-            || !z.is_null()
-            || load != 0
-            || !timestamps.is_null() {
-            return fail("expected a four-sample color-only clear pass")
+        if (*dst).sample_count != COLOR_MSAA_SAMPLES || (*dst).mip_count != 1 || load != 0 || !timestamps.is_null() {
+            return fail("expected a four-sample clear pass")
         }
         if resolve == dst
             || (*resolve).kind != KIND_TEXTURE
@@ -6335,6 +7201,33 @@ priv unsafe fn native_cgp_render_pass_resolve(
         return fail("expected a resolve target")
     }
     unsafe { render_pass(encoder, color, CPtr.null(), clear, 1.0, 0, 0, CPtr.null(), resolve as CPtr<Object>) }
+}
+
+priv unsafe fn native_cgp_render_pass_resolve_depth(
+    encoder: CPtr<CVoid>,
+    color: CPtr<CVoid>,
+    depth: CPtr<CVoid>,
+    resolve: CPtr<CVoid>,
+    clear: u32,
+    depth_clear: f32,
+    stencil_clear: u32,
+): CPtr<CVoid> {
+    if depth.is_null() || resolve.is_null() {
+        return fail("expected multisampled depth and a resolve target")
+    }
+    unsafe {
+        render_pass(
+            encoder,
+            color,
+            depth,
+            clear,
+            depth_clear,
+            stencil_clear,
+            0,
+            CPtr.null(),
+            resolve as CPtr<Object>,
+        )
+    }
 }
 
 priv unsafe fn native_cgp_render_pass_timed(
@@ -6938,6 +7831,22 @@ priv unsafe fn cgp_request_device(adapter: CPtr<CVoid>, required: u32, max_buffe
     }
 }
 
+priv unsafe fn cgp_request_device_hints(
+    adapter: CPtr<CVoid>,
+    required: u32,
+    max_buffer: u64,
+    hint_mode: i32,
+    hint_start: u64,
+    hint_end: u64,
+): CPtr<CVoid> {
+    if web.WEBGPU {
+        web.web_fail("use Adapter.request_device_browser on wasm32-browser")
+        CPtr.null()
+    } else {
+        native_cgp_request_device_hints(adapter, required, max_buffer, hint_mode, hint_start, hint_end)
+    }
+}
+
 priv unsafe fn cgp_queue(device: CPtr<CVoid>): CPtr<CVoid> {
     if web.WEBGPU {
         web_core.cgp_queue(device)
@@ -7015,6 +7924,154 @@ priv unsafe fn cgp_multisampled_color(
         web_render.cgp_multisampled_color(device, width, height, format, alpha)
     } else {
         native_cgp_multisampled_color(device, width, height, format, alpha)
+    }
+}
+
+priv unsafe fn cgp_multisampled_depth(
+    device: CPtr<CVoid>,
+    width: u32,
+    height: u32,
+    format: u32,
+): CPtr<CVoid> {
+    if web.WEBGPU {
+        web_render.cgp_multisampled_depth(device, width, height, format)
+    } else {
+        native_cgp_multisampled_depth(device, width, height, format)
+    }
+}
+
+priv unsafe fn cgp_prepare_memory(device: CPtr<CVoid>, bytes: u64): i32 {
+    if web.WEBGPU {
+        web.web_fail("prepare_memory is unavailable on wasm32-browser")
+        0
+    } else {
+        native_cgp_prepare_memory(device, bytes)
+    }
+}
+
+priv unsafe fn cgp_blas_triangles(
+    device: CPtr<CVoid>,
+    geometries: CPtr<CVoid>,
+    count: usize,
+    flags: u64,
+    update_mode: i32,
+): CPtr<CVoid> {
+    if web.WEBGPU {
+        web.web_fail("ray queries and acceleration structures are unavailable on wasm32-browser")
+        CPtr.null()
+    } else {
+        native_cgp_blas_triangles(device, geometries, count, flags, update_mode)
+    }
+}
+
+priv unsafe fn cgp_blas_aabbs(
+    device: CPtr<CVoid>,
+    geometries: CPtr<CVoid>,
+    count: usize,
+    flags: u64,
+    update_mode: i32,
+): CPtr<CVoid> {
+    if web.WEBGPU {
+        web.web_fail("ray queries and acceleration structures are unavailable on wasm32-browser")
+        CPtr.null()
+    } else {
+        native_cgp_blas_aabbs(device, geometries, count, flags, update_mode)
+    }
+}
+
+priv unsafe fn cgp_tlas(
+    device: CPtr<CVoid>,
+    max_instances: u32,
+    flags: u64,
+    update_mode: i32,
+): CPtr<CVoid> {
+    if web.WEBGPU {
+        web.web_fail("ray queries and acceleration structures are unavailable on wasm32-browser")
+        CPtr.null()
+    } else {
+        native_cgp_tlas(device, max_instances, flags, update_mode)
+    }
+}
+
+priv unsafe fn cgp_blas_geometry(blas: CPtr<CVoid>): CPtr<CVoid> {
+    if web.WEBGPU {
+        web.web_fail("ray queries and acceleration structures are unavailable on wasm32-browser")
+        CPtr.null()
+    } else {
+        native_cgp_blas_geometry(blas)
+    }
+}
+
+priv unsafe fn cgp_geometry_triangle(
+    builder: CPtr<CVoid>,
+    vertex: CPtr<CVoid>,
+    stride: u64,
+    first_vertex: u32,
+    index: CPtr<CVoid>,
+    first_index: u32,
+): i32 {
+    if web.WEBGPU {
+        web.web_fail("ray queries and acceleration structures are unavailable on wasm32-browser")
+        0
+    } else {
+        native_cgp_geometry_triangle(builder, vertex, stride, first_vertex, index, first_index)
+    }
+}
+
+priv unsafe fn cgp_geometry_aabb(
+    builder: CPtr<CVoid>,
+    buffer: CPtr<CVoid>,
+    stride: u64,
+    primitive_offset: u32,
+): i32 {
+    if web.WEBGPU {
+        web.web_fail("ray queries and acceleration structures are unavailable on wasm32-browser")
+        0
+    } else {
+        native_cgp_geometry_aabb(builder, buffer, stride, primitive_offset)
+    }
+}
+
+priv unsafe fn cgp_build_blas(encoder: CPtr<CVoid>, geometry: CPtr<CVoid>): i32 {
+    if web.WEBGPU {
+        web.web_fail("ray queries and acceleration structures are unavailable on wasm32-browser")
+        0
+    } else {
+        native_cgp_build_blas(encoder, geometry)
+    }
+}
+
+priv unsafe fn cgp_build_tlas(encoder: CPtr<CVoid>, tlas: CPtr<CVoid>): i32 {
+    if web.WEBGPU {
+        web.web_fail("ray queries and acceleration structures are unavailable on wasm32-browser")
+        0
+    } else {
+        native_cgp_build_tlas(encoder, tlas)
+    }
+}
+
+priv unsafe fn cgp_tlas_set_instance(
+    tlas: CPtr<CVoid>,
+    index: u32,
+    blas: CPtr<CVoid>,
+    transform: CPtr<f32>,
+    custom_data: u32,
+    mask: u32,
+): i32 {
+    if web.WEBGPU {
+        web.web_fail("ray queries and acceleration structures are unavailable on wasm32-browser")
+        0
+    } else {
+        native_cgp_tlas_set_instance(tlas, index, blas, transform, custom_data, mask)
+    }
+}
+
+priv unsafe fn cgp_tlas_clear_instance(tlas: CPtr<CVoid>, index: u32): i32 {
+    if web.WEBGPU {
+        web.web_fail("ray queries and acceleration structures are unavailable on wasm32-browser")
+        0
+    } else {
+        native_cgp_tlas_clear_instance(tlas, index)
     }
 }
 
@@ -7628,6 +8685,15 @@ priv unsafe fn cgp_bind_storage_texture(builder: CPtr<CVoid>, binding: u32, view
     }
 }
 
+priv unsafe fn cgp_bind_acceleration_structure(builder: CPtr<CVoid>, binding: u32, tlas: CPtr<CVoid>): i32 {
+    if web.WEBGPU {
+        web.web_fail("acceleration structures are unavailable on wasm32-browser")
+        0
+    } else {
+        native_cgp_bind_acceleration_structure(builder, binding, tlas)
+    }
+}
+
 priv unsafe fn cgp_bind_group(builder: CPtr<CVoid>): CPtr<CVoid> {
     if web.WEBGPU {
         web_core.cgp_bind_group(builder)
@@ -8050,6 +9116,22 @@ priv unsafe fn cgp_render_pass_resolve(
         web_render.cgp_render_pass_resolve(encoder, color, resolve, clear)
     } else {
         native_cgp_render_pass_resolve(encoder, color, resolve, clear)
+    }
+}
+
+priv unsafe fn cgp_render_pass_resolve_depth(
+    encoder: CPtr<CVoid>,
+    color: CPtr<CVoid>,
+    depth: CPtr<CVoid>,
+    resolve: CPtr<CVoid>,
+    clear: u32,
+    depth_clear: f32,
+    stencil_clear: u32,
+): CPtr<CVoid> {
+    if web.WEBGPU {
+        web_render.cgp_render_pass_resolve_depth(encoder, color, depth, resolve, clear, depth_clear, stencil_clear)
+    } else {
+        native_cgp_render_pass_resolve_depth(encoder, color, depth, resolve, clear, depth_clear, stencil_clear)
     }
 }
 

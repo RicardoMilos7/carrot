@@ -25,9 +25,9 @@ def options(description):
     parser.add_argument("--carrot", default=CARROT)
     parser.add_argument("--release", action="store_true")
     provider = parser.add_mutually_exclusive_group()
-    provider.add_argument("--provider", type=Path, help="path to wgpu-native v29.0.1.1")
+    provider.add_argument("--provider", type=Path, help="path to the built wgpu_native provider library")
     provider.add_argument("--install-provider", type=Path,
-                          help="opt in to a SHA256-verified release download into this directory")
+                          help="build and install the workspace wgpu provider into this directory")
     parser.add_argument("--require-software", action="store_true",
                         help="fail if explicit fallback-adapter selection never works")
     parser.add_argument("--require-backend", choices=BACKENDS[1:], action="append", default=[])

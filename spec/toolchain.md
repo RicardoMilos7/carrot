@@ -167,7 +167,7 @@ packages (`spec/ctlib.md`, CL17), the optional components, and the archive layou
   failed install or update, the source archive, unpacked source (`src/`), Cargo build directory
   (`target/`), build home (`home/`), `archives/`, and staging directories are removed; only `dist/` remains (and
   after a failed update the previous `dist/` stays). `carrot release` needs what any release build needs: the pinned
-  Rust toolchain, LLVM 23, a C compiler driver, and Python 3 for the pinned wgpu-native library. `CARROT_STATIC_LLVM`,
+  Rust toolchain, LLVM 23, a C compiler driver, Python 3 and Cargo to build the wgpu provider library. `CARROT_STATIC_LLVM`,
   `RUSTFLAGS`, and `SOURCE_DATE_EPOCH` apply as for a release build; without `SOURCE_DATE_EPOCH` the timestamp is
   fixed at 1980-01-01.
 - **Updates.** `update main` resolves the latest commit and compares it with the record: the same commit prints

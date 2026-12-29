@@ -1,0 +1,21 @@
+[package]
+name = "carrot_gpu_provider"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[lib]
+name = "wgpu_native"
+crate-type = ["cdylib", "staticlib"]
+
+[dependencies]
+wgpu = { version = "=31.0.1", default-features = false, features = [
+  "std",
+  "dx12",
+  "metal",
+  "gles",
+  "vulkan",
+  "wgsl",
+] }
+pollster = "=0.4.0"
+raw-window-handle = "=0.6.2"

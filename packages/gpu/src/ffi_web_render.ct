@@ -109,6 +109,10 @@ priv unsafe fn cgp_multisampled_color(device: CPtr<CVoid>, width: u32, height: u
     web_texture(device, width, height, format, 16, alpha, 1, 4)
 }
 
+priv unsafe fn cgp_multisampled_depth(device: CPtr<CVoid>, width: u32, height: u32, format: u32): CPtr<CVoid> {
+    web_texture(device, width, height, format, 16, 0, 1, 4)
+}
+
 priv unsafe fn cgp_view(texture: CPtr<CVoid>): CPtr<CVoid> {
     web_handle(format("{{\"op\":\"view\",\"texture\":{}}}", web_id(texture)).as_str())
 }
@@ -691,6 +695,18 @@ priv unsafe fn cgp_render_pass_resolve(
     clear: u32,
 ): CPtr<CVoid> {
     web_render_pass(encoder, color, CPtr.null(), resolve, clear, 1.0, 0, false, false)
+}
+
+priv unsafe fn cgp_render_pass_resolve_depth(
+    encoder: CPtr<CVoid>,
+    color: CPtr<CVoid>,
+    depth: CPtr<CVoid>,
+    resolve: CPtr<CVoid>,
+    clear: u32,
+    depth_clear: f32,
+    stencil_clear: u32,
+): CPtr<CVoid> {
+    web_render_pass(encoder, color, depth, resolve, clear, depth_clear, stencil_clear, false, false)
 }
 
 priv unsafe fn cgp_render_pass_timed(

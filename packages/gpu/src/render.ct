@@ -1,5 +1,5 @@
 use commands.{Buffer, BufferUsage, CommandEncoder}
-use drawing.{MultisampledColor, Texture, TextureFormat, texture_format_id}
+use drawing.{MultisampledColor, MultisampledDepth, Texture, TextureFormat, texture_format_id}
 use ffi
 use gpu.{Device, GpuError, Handle, checked, handle, invalid}
 use pipelines.{BindGroup, BindGroupLayout, PipelineLayout, ShaderModule}
@@ -606,10 +606,13 @@ priv fn validate_alpha_to_coverage(config: &RenderConfig, operation: str): Resul
     if config.fragment_entry.is_empty() {
         return Result.Err(invalid(operation, "alpha-to-coverage requires a fragment entry point"))
     }
-    if (config.color != TextureFormat.Rgba8Unorm && config.color != TextureFormat.Bgra8Unorm)
-        || config.depth.is_some()
-        || config.stencil != StencilMode.Off {
-        return Result.Err(invalid(operation, "alpha-to-coverage requires RGBA8 or BGRA8 with no depth/stencil"))
+    if config.color != TextureFormat.Rgba8Unorm
+        && config.color != TextureFormat.Bgra8Unorm
+        && config.color != TextureFormat.Rgba16Float {
+        return Result.Err(invalid(operation, "alpha-to-coverage requires RGBA8, BGRA8 or Rgba16Float"))
+    }
+    if config.stencil != StencilMode.Off && config.depth != Option.Some(TextureFormat.Depth24PlusStencil8) {
+        return Result.Err(invalid(operation, "alpha-to-coverage stencil requires Depth24PlusStencil8"))
     }
     Result.Ok(())
 }
@@ -632,9 +635,6 @@ Device {
         }
         if sampling == GraphicsSamples.AlphaToCoverage {
             validate_alpha_to_coverage(config, operation)?
-        }
-        if sampling != GraphicsSamples.Single && config.color == TextureFormat.Rgba16Float {
-            return Result.Err(invalid(operation, "multisampled pipelines require an RGBA8 or BGRA8 color format"))
         }
         let options = config.options(depth_only)?
         let vertex = config.vertex_entry.as_bytes()
@@ -994,9 +994,11 @@ Device {
         self.graphics_bias(shader, config, bias, true)
     }
 
-    /// Build a four-sample pipeline for a color-only resolve pass. The
-    /// depth format must be None and stencil Off. Legacy single-stream vertex
-    /// input and BlendMode work as on a regular color pipeline.
+    /// Build a four-sample pipeline for a color resolve pass. RGBA8, BGRA8
+    /// and Rgba16Float color formats are supported, optionally with a
+    /// multisampled Depth24Plus or Depth24PlusStencil8 attachment. Legacy
+    /// single-stream vertex input and BlendMode work as on a regular color
+    /// pipeline.
     #[track_caller]
     fn render_pipeline_multisampled(
         &self,
@@ -1007,7 +1009,7 @@ Device {
     }
 
     /// Build a four-sample color pipeline with explicit resource group layouts.
-    /// The resources themselves remain single-sampled.
+    /// Resources bound to groups remain single-sampled.
     #[track_caller]
     fn render_pipeline_multisampled_with_layout(
         &self,
@@ -1018,10 +1020,10 @@ Device {
         unsafe { self.graphics(shader, config, layout.handle.ptr, CPtr.null(), false, GraphicsSamples.Four) }
     }
 
-    /// Build a four-sample RGBA8/BGRA8 pipeline whose fragment alpha at
-    /// location zero controls sample coverage. The shader must output RGBA
-    /// there and not output its own sample mask. Use begin_render_resolve
-    /// without depth or stencil. Intermediate alpha coverage varies by
+    /// Build a four-sample RGBA8/BGRA8/Rgba16Float pipeline whose fragment
+    /// alpha at location zero controls sample coverage. The shader must output
+    /// RGBA there and not output its own sample mask. Use begin_render_resolve
+    /// or begin_render_resolve_depth. Intermediate alpha coverage varies by
     /// implementation. This does not change blend or color encoding.
     #[track_caller]
     fn render_pipeline_alpha_to_coverage(
@@ -1135,6 +1137,38 @@ CommandEncoder {
             handle(
                 ffi.cgp_render_pass_resolve(self.handle.ptr, source.handle.ptr, target.handle.ptr, clear),
                 "CommandEncoder.begin_render_resolve",
+            )
+        }?
+        Result.Ok(RenderPass { handle: owner, encoder: self })
+    }
+
+    /// Clear four-sample color and depth/stencil attachments, resolve the
+    /// color attachment into `target` at pass end, and discard the
+    /// multisampled contents. All three attachments must share the device,
+    /// size and depth sample count. Clear color uses straight 0xRRGGBBAA;
+    /// depth must be in [0,1] and stencil in [0,255].
+    #[track_caller]
+    fn begin_render_resolve_depth(
+        self,
+        source: &MultisampledColor,
+        depth: &MultisampledDepth,
+        target: &Texture,
+        clear: u32 = 0,
+        depth_clear: f32 = 1.0,
+        stencil_clear: u32 = 0,
+    ): Result<RenderPass, GpuError> {
+        let owner = unsafe {
+            handle(
+                ffi.cgp_render_pass_resolve_depth(
+                    self.handle.ptr,
+                    source.handle.ptr,
+                    depth.handle.ptr,
+                    target.handle.ptr,
+                    clear,
+                    depth_clear,
+                    stencil_clear,
+                ),
+                "CommandEncoder.begin_render_resolve_depth",
             )
         }?
         Result.Ok(RenderPass { handle: owner, encoder: self })
@@ -1510,21 +1544,26 @@ RenderPipeline {
     }
 }
 
-test "alpha-to-coverage preflights supported color-only fragment descriptors" {
+test "alpha-to-coverage preflights supported multisampled fragment descriptors" {
     let operation = "Device.render_pipeline_alpha_to_coverage"
     let mut config = RenderConfig.new()
     validate_alpha_to_coverage(&config, operation)?
     config.color = TextureFormat.Bgra8Unorm
     validate_alpha_to_coverage(&config, operation)?
     config.color = TextureFormat.Rgba16Float
-    assert(validate_alpha_to_coverage(&config, operation).is_err())?
+    validate_alpha_to_coverage(&config, operation)?
     config.color = TextureFormat.Depth24Plus
     assert(validate_alpha_to_coverage(&config, operation).is_err())?
     config.color = TextureFormat.Rgba8Unorm
     config.depth = Option.Some(TextureFormat.Depth24Plus)
+    validate_alpha_to_coverage(&config, operation)?
+    config.depth = Option.Some(TextureFormat.Depth24PlusStencil8)
+    validate_alpha_to_coverage(&config, operation)?
+    config.stencil = StencilMode.Write
+    validate_alpha_to_coverage(&config, operation)?
+    config.depth = Option.Some(TextureFormat.Depth24Plus)
     assert(validate_alpha_to_coverage(&config, operation).is_err())?
     config.depth = Option.None
-    config.stencil = StencilMode.Write
     assert(validate_alpha_to_coverage(&config, operation).is_err())?
     config.stencil = StencilMode.Off
     config.fragment_entry = String.new()

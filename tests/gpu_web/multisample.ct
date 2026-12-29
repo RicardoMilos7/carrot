@@ -1,0 +1,131 @@
+// Multisampled depth, RGBA16Float color and alpha-to-coverage on browser WebGPU (#2183).
+use gpu.{AdapterRequest, BrowserTextureReadback, Device, DeviceRequest, Instance, RenderConfig, TextureFormat}
+
+priv enum State {
+    Adapter(Instance, AdapterRequest),
+    Device(DeviceRequest),
+    Read(Device, BrowserTextureReadback),
+}
+
+priv static mut STATE: usize = 0
+
+priv fn save(value: State) {
+    unsafe {
+        assert_eq(STATE, 0)
+        let p = __alloc(State.size(), State.align()) as CPtr<State>
+        assert(!p.is_null())
+        __write(p, value)
+        STATE = p as usize
+    }
+}
+
+priv fn take(): State {
+    unsafe {
+        let raw = STATE as CPtr<State>
+        assert(!raw.is_null())
+        STATE = 0
+        let value = __read(raw)
+        __dealloc(raw as CPtr<u8>, State.size(), State.align())
+        value
+    }
+}
+
+fn main() {}
+
+js fn cleanup() {
+    if unsafe { STATE != 0 } {
+        drop(take())
+    }
+}
+
+js fn start(): i32 {
+    let instance = Instance.new().unwrap()
+    let pending = instance.request_adapter_browser().unwrap()
+    let ticket = pending.ticket_id()
+    save(State.Adapter(instance, pending))
+    ticket
+}
+
+js fn next(): i32 {
+    match take() {
+        State.Adapter(instance, pending) => {
+            let mut pending = pending
+            let adapter = pending.poll().unwrap().unwrap()
+            assert(!adapter.supports_ray_query())
+            drop(instance)
+            let pending = adapter.request_device_browser().unwrap()
+            let ticket = pending.ticket_id()
+            save(State.Device(pending))
+            ticket
+        }
+        State.Device(pending) => {
+            let mut pending = pending
+            let device = pending.poll().unwrap().unwrap()
+            assert(!device.supports_ray_query())
+            assert(device.prepare_memory(4096).is_err())
+            let shader = device
+                .shader(
+                    "
+                @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {{
+                    let p = array<vec2f, 3>(vec2f(-1, -1), vec2f(3, -1), vec2f(-1, 3));
+                    return vec4f(p[i], 0.5, 1.0);
+                }}
+                @fragment fn coverage(@builtin(position) p: vec4f) -> @location(0) vec4f {{
+                    if p.x < 2.0 {{ return vec4f(1.0, 0.0, 0.0, 0.0); }}
+                    return vec4f(0.25, 2.0, 4.0, 1.0);
+                }}
+                @group(0) @binding(0) var hdr: texture_2d<f32>;
+                @fragment fn tonemap(@builtin(position) p: vec4f) -> @location(0) vec4f {{
+                    let light = textureLoad(hdr, vec2i(p.xy), 0).rgb;
+                    return vec4f(light / (vec3f(1.0) + light), 1.0);
+                }}",
+                )
+                .unwrap()
+            let mut config = RenderConfig.new()
+            config.color = TextureFormat.Rgba16Float
+            config.depth = Option.Some(TextureFormat.Depth24Plus)
+            config.fragment_entry = "coverage".to_string()
+            let coverage = device.render_pipeline_alpha_to_coverage(&shader, &config).unwrap()
+            let mut tonemap_config = RenderConfig.new()
+            tonemap_config.fragment_entry = "tonemap".to_string()
+            let tonemap = device.render_pipeline(&shader, &tonemap_config).unwrap()
+            let source = device.multisampled_color(4, 1, TextureFormat.Rgba16Float).unwrap()
+            let depth = device.multisampled_depth(4, 1, TextureFormat.Depth24Plus).unwrap()
+            let resolved = device.texture(4, 1, TextureFormat.Rgba16Float).unwrap()
+            let display = device.render_target(4, 1).unwrap()
+            let mut first = device
+                .command_encoder()
+                .unwrap()
+                .begin_render_resolve_depth(&source, &depth, &resolved, 0x0000ffff, 1.0)
+                .unwrap()
+            first.set_pipeline(&coverage).unwrap()
+            first.draw(3).unwrap()
+            let mut second = first.end().unwrap().begin_render(&display, 0).unwrap()
+            let mut bindings = tonemap.bind_group_layout(0).unwrap().bindings().unwrap()
+            bindings.texture(0, &resolved.view().unwrap()).unwrap()
+            let group = bindings.finish().unwrap()
+            second.set_pipeline(&tonemap).unwrap()
+            second.set_bind_group(0, &group).unwrap()
+            second.draw(3).unwrap()
+            device.queue().unwrap().submit(second.end().unwrap().finish().unwrap()).unwrap()
+            let readback = device.begin_read_rgba_browser(&display).unwrap()
+            let ticket = readback.ticket_id()
+            save(State.Read(device, readback))
+            ticket
+        }
+        State.Read(device, readback) => {
+            let mut readback = readback
+            let bytes = readback.poll().unwrap().unwrap()
+            let expected: [u8; 16] = [0, 0, 128, 255, 0, 0, 128, 255, 51, 170, 204, 255, 51, 170, 204, 255]
+            let mut i: usize = 0
+            while i < 16 {
+                let got = bytes[i] as i32
+                let want = expected[i] as i32
+                assert((got - want).abs() <= 1)
+                i += 1
+            }
+            drop(device)
+            0
+        }
+    }
+}

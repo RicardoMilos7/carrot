@@ -2333,6 +2333,9 @@ const WGPUSType_SurfaceConfigurationExtras: i32 = 196616
 const WGPUSType_SurfaceSourceSwapChainPanel: i32 = 196617
 const WGPUSType_PrimitiveStateExtras: i32 = 196618
 const WGPUSType_SamplerDescriptorExtras: i32 = 196619
+const WGPUSType_DeviceMemoryHints: i32 = 196620
+const WGPUSType_BindGroupLayoutEntryAccelerationStructure: i32 = 196621
+const WGPUSType_BindGroupEntryAccelerationStructure: i32 = 196622
 const WGPUNativeSType_Force32: i32 = 2147483647
 type WGPUNativeSurfaceGetCurrentTextureStatus = i32
 const WGPUSurfaceGetCurrentTextureStatus_Occluded: i32 = 196609
@@ -2787,6 +2790,159 @@ priv const WGPUSAMPLER_DESCRIPTOR_EXTRAS_SIZE_CHECK: () = if WASM_TARGET
 priv const WGPUSAMPLER_DESCRIPTOR_EXTRAS_ALIGN_CHECK: () = if WASM_TARGET
     || WGPUSamplerDescriptorExtras.align() == 8 {} else {
     panic("`WGPUSamplerDescriptorExtras` must have alignment 8, as in the C header")
+}
+const WGPUNativeBufferUsage_BlasInput: u64 = 1024
+const WGPUNativeBufferUsage_TlasInput: u64 = 2048
+type WGPUMemoryHintMode = i32
+const WGPUMemoryHintMode_Performance: i32 = 0
+const WGPUMemoryHintMode_MemoryUsage: i32 = 1
+const WGPUMemoryHintMode_Manual: i32 = 2
+const WGPUMemoryHintMode_Force32: i32 = 2147483647
+struct WGPUDeviceMemoryHints : C, Copy, Clone {
+    chain: WGPUChainedStruct,
+    mode: WGPUMemoryHintMode,
+    suballocatedBlockSizeStart: u64,
+    suballocatedBlockSizeEnd: u64,
+}
+priv const WGPUDEVICE_MEMORY_HINTS_SIZE_CHECK: () = if WASM_TARGET || WGPUDeviceMemoryHints.size() == 40 {} else {
+    panic("`WGPUDeviceMemoryHints` must have size 40, as in the C header")
+}
+priv const WGPUDEVICE_MEMORY_HINTS_ALIGN_CHECK: () = if WASM_TARGET || WGPUDeviceMemoryHints.align() == 8 {} else {
+    panic("`WGPUDeviceMemoryHints` must have alignment 8, as in the C header")
+}
+struct WGPUBindGroupLayoutEntryAccelerationStructure : C, Copy, Clone {
+    chain: WGPUChainedStruct,
+    vertexReturn: WGPUBool,
+}
+priv const WGPUBIND_GROUP_LAYOUT_ENTRY_ACCELERATION_STRUCTURE_SIZE_CHECK: () = if WASM_TARGET
+    || WGPUBindGroupLayoutEntryAccelerationStructure.size() == 24 {} else {
+    panic("`WGPUBindGroupLayoutEntryAccelerationStructure` must have size 24, as in the C header")
+}
+priv const WGPUBIND_GROUP_LAYOUT_ENTRY_ACCELERATION_STRUCTURE_ALIGN_CHECK: () = if WASM_TARGET
+    || WGPUBindGroupLayoutEntryAccelerationStructure.align() == 8 {} else {
+    panic("`WGPUBindGroupLayoutEntryAccelerationStructure` must have alignment 8, as in the C header")
+}
+struct WGPUBlasImpl : C {}
+type WGPUBlas = CPtr<WGPUBlasImpl>
+struct WGPUTlasImpl : C {}
+type WGPUTlas = CPtr<WGPUTlasImpl>
+struct WGPUBindGroupEntryAccelerationStructure : C, Copy, Clone {
+    chain: WGPUChainedStruct,
+    tlas: WGPUTlas,
+}
+priv const WGPUBIND_GROUP_ENTRY_ACCELERATION_STRUCTURE_SIZE_CHECK: () = if WASM_TARGET
+    || WGPUBindGroupEntryAccelerationStructure.size() == 24 {} else {
+    panic("`WGPUBindGroupEntryAccelerationStructure` must have size 24, as in the C header")
+}
+priv const WGPUBIND_GROUP_ENTRY_ACCELERATION_STRUCTURE_ALIGN_CHECK: () = if WASM_TARGET
+    || WGPUBindGroupEntryAccelerationStructure.align() == 8 {} else {
+    panic("`WGPUBindGroupEntryAccelerationStructure` must have alignment 8, as in the C header")
+}
+type WGPUAccelerationStructureFlags = WGPUFlags
+const WGPUAccelerationStructureFlags_AllowUpdate: u64 = 1
+const WGPUAccelerationStructureFlags_AllowCompaction: u64 = 2
+const WGPUAccelerationStructureFlags_PreferFastTrace: u64 = 4
+const WGPUAccelerationStructureFlags_PreferFastBuild: u64 = 8
+const WGPUAccelerationStructureFlags_LowMemory: u64 = 16
+const WGPUAccelerationStructureFlags_UseTransform: u64 = 32
+const WGPUAccelerationStructureFlags_AllowRayHitVertexReturn: u64 = 64
+type WGPUAccelerationStructureGeometryFlags = WGPUFlags
+const WGPUAccelerationStructureGeometryFlags_Opaque: u64 = 1
+const WGPUAccelerationStructureGeometryFlags_NoDuplicateAnyHitInvocation: u64 = 2
+type WGPUAccelerationStructureUpdateMode = i32
+const WGPUAccelerationStructureUpdateMode_Build: i32 = 0
+const WGPUAccelerationStructureUpdateMode_PreferUpdate: i32 = 1
+const WGPUAccelerationStructureUpdateMode_Force32: i32 = 2147483647
+struct WGPUBlasDescriptor : C, Copy, Clone {
+    nextInChain: CPtr<WGPUChainedStruct>,
+    label: WGPUStringView,
+    flags: WGPUAccelerationStructureFlags,
+    updateMode: WGPUAccelerationStructureUpdateMode,
+}
+priv const WGPUBLAS_DESCRIPTOR_SIZE_CHECK: () = if WASM_TARGET || WGPUBlasDescriptor.size() == 40 {} else {
+    panic("`WGPUBlasDescriptor` must have size 40, as in the C header")
+}
+priv const WGPUBLAS_DESCRIPTOR_ALIGN_CHECK: () = if WASM_TARGET || WGPUBlasDescriptor.align() == 8 {} else {
+    panic("`WGPUBlasDescriptor` must have alignment 8, as in the C header")
+}
+struct WGPUBlasTriangleGeometrySize : C, Copy, Clone {
+    vertexFormat: WGPUVertexFormat,
+    vertexCount: u32,
+    indexFormat: WGPUIndexFormat,
+    indexCount: u32,
+    flags: WGPUAccelerationStructureGeometryFlags,
+}
+priv const WGPUBLAS_TRIANGLE_GEOMETRY_SIZE_SIZE_CHECK: () = if WASM_TARGET
+    || WGPUBlasTriangleGeometrySize.size() == 24 {} else {
+    panic("`WGPUBlasTriangleGeometrySize` must have size 24, as in the C header")
+}
+priv const WGPUBLAS_TRIANGLE_GEOMETRY_SIZE_ALIGN_CHECK: () = if WASM_TARGET
+    || WGPUBlasTriangleGeometrySize.align() == 8 {} else {
+    panic("`WGPUBlasTriangleGeometrySize` must have alignment 8, as in the C header")
+}
+struct WGPUBlasAABBGeometrySize : C, Copy, Clone {
+    primitiveCount: u32,
+    flags: WGPUAccelerationStructureGeometryFlags,
+}
+priv const WGPUBLAS_AABBGEOMETRY_SIZE_SIZE_CHECK: () = if WASM_TARGET || WGPUBlasAABBGeometrySize.size() == 16 {} else {
+    panic("`WGPUBlasAABBGeometrySize` must have size 16, as in the C header")
+}
+priv const WGPUBLAS_AABBGEOMETRY_SIZE_ALIGN_CHECK: () = if WASM_TARGET
+    || WGPUBlasAABBGeometrySize.align() == 8 {} else {
+    panic("`WGPUBlasAABBGeometrySize` must have alignment 8, as in the C header")
+}
+struct WGPUTlasDescriptor : C, Copy, Clone {
+    nextInChain: CPtr<WGPUChainedStruct>,
+    label: WGPUStringView,
+    maxInstances: u32,
+    flags: WGPUAccelerationStructureFlags,
+    updateMode: WGPUAccelerationStructureUpdateMode,
+}
+priv const WGPUTLAS_DESCRIPTOR_SIZE_CHECK: () = if WASM_TARGET || WGPUTlasDescriptor.size() == 48 {} else {
+    panic("`WGPUTlasDescriptor` must have size 48, as in the C header")
+}
+priv const WGPUTLAS_DESCRIPTOR_ALIGN_CHECK: () = if WASM_TARGET || WGPUTlasDescriptor.align() == 8 {} else {
+    panic("`WGPUTlasDescriptor` must have alignment 8, as in the C header")
+}
+struct WGPUBlasTriangleGeometry : C, Copy, Clone {
+    vertexBuffer: WGPUBuffer,
+    firstVertex: u32,
+    vertexStride: u64,
+    indexBuffer: WGPUBuffer,
+    firstIndex: u32,
+    transformBuffer: WGPUBuffer,
+    transformBufferOffset: u64,
+}
+priv const WGPUBLAS_TRIANGLE_GEOMETRY_SIZE_CHECK: () = if WASM_TARGET || WGPUBlasTriangleGeometry.size() == 56 {} else {
+    panic("`WGPUBlasTriangleGeometry` must have size 56, as in the C header")
+}
+priv const WGPUBLAS_TRIANGLE_GEOMETRY_ALIGN_CHECK: () = if WASM_TARGET
+    || WGPUBlasTriangleGeometry.align() == 8 {} else {
+    panic("`WGPUBlasTriangleGeometry` must have alignment 8, as in the C header")
+}
+struct WGPUBlasAABBGeometry : C, Copy, Clone {
+    aabbBuffer: WGPUBuffer,
+    stride: u64,
+    primitiveOffset: u32,
+}
+priv const WGPUBLAS_AABBGEOMETRY_SIZE_CHECK: () = if WASM_TARGET || WGPUBlasAABBGeometry.size() == 24 {} else {
+    panic("`WGPUBlasAABBGeometry` must have size 24, as in the C header")
+}
+priv const WGPUBLAS_AABBGEOMETRY_ALIGN_CHECK: () = if WASM_TARGET || WGPUBlasAABBGeometry.align() == 8 {} else {
+    panic("`WGPUBlasAABBGeometry` must have alignment 8, as in the C header")
+}
+struct WGPUBlasBuildEntry : C, Copy, Clone {
+    blas: WGPUBlas,
+    triangles: CPtr<WGPUBlasTriangleGeometry>,
+    triangleCount: u32,
+    aabbs: CPtr<WGPUBlasAABBGeometry>,
+    aabbCount: u32,
+}
+priv const WGPUBLAS_BUILD_ENTRY_SIZE_CHECK: () = if WASM_TARGET || WGPUBlasBuildEntry.size() == 40 {} else {
+    panic("`WGPUBlasBuildEntry` must have size 40, as in the C header")
+}
+priv const WGPUBLAS_BUILD_ENTRY_ALIGN_CHECK: () = if WASM_TARGET || WGPUBlasBuildEntry.align() == 8 {} else {
+    panic("`WGPUBlasBuildEntry` must have alignment 8, as in the C header")
 }
 c {
     fn wgpuCreateInstance(descriptor: CPtr<WGPUInstanceDescriptor>): WGPUInstance
@@ -3305,4 +3461,33 @@ c {
         descriptor: CPtr<WGPUShaderModuleDescriptor>,
         runtimeChecks: WGPUShaderRuntimeChecks,
     ): WGPUShaderModule
+    fn wgpuDeviceCreateBlas(
+        device: WGPUDevice,
+        descriptor: CPtr<WGPUBlasDescriptor>,
+        triangles: CPtr<WGPUBlasTriangleGeometrySize>,
+        triangleCount: u32,
+        aabbs: CPtr<WGPUBlasAABBGeometrySize>,
+        aabbCount: u32,
+    ): WGPUBlas
+    fn wgpuDeviceCreateTlas(device: WGPUDevice, descriptor: CPtr<WGPUTlasDescriptor>): WGPUTlas
+    fn wgpuTlasSetInstance(
+        tlas: WGPUTlas,
+        index: u32,
+        blas: WGPUBlas,
+        transform: CPtr<f32>,
+        customData: u32,
+        mask: u32,
+    ): WGPUStatus
+    fn wgpuTlasClearInstance(tlas: WGPUTlas, index: u32)
+    fn wgpuCommandEncoderBuildAccelerationStructures(
+        encoder: WGPUCommandEncoder,
+        blasEntries: CPtr<WGPUBlasBuildEntry>,
+        blasEntryCount: usize,
+        tlas: CPtr<WGPUTlas>,
+        tlasCount: usize,
+    )
+    fn wgpuBlasAddRef(blas: WGPUBlas)
+    fn wgpuBlasRelease(blas: WGPUBlas)
+    fn wgpuTlasAddRef(tlas: WGPUTlas)
+    fn wgpuTlasRelease(tlas: WGPUTlas)
 }

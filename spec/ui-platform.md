@@ -52,8 +52,8 @@ fn main() {
   libraries that the operating system or desktop session supplies, so an app
   ships no window runtime.
   The GPU provider, text libraries and accessibility adapter have
-  independent availability. Use the GPU package's pinned provider, not an
-  arbitrary WebGPU library with a potentially incompatible C ABI.
+  independent availability. Use the GPU package's own wgpu-based provider, not
+  an arbitrary WebGPU library with a potentially incompatible C ABI.
 
 ## Runtime bundle identity (#1689, metadata slice)
 
@@ -231,8 +231,9 @@ list. A completed empty gesture sends no file action.
 
 ## Licences
 
-The GPU package pins wgpu-native (MIT or
-Apache-2.0) and WebGPU headers (BSD-3-Clause). AccessKit C is MIT or
+The GPU package builds its provider on wgpu (MIT or Apache-2.0) behind
+wgpu-native compatible headers (gfx-rs, MIT or Apache-2.0; WebGPU native,
+BSD-3-Clause). AccessKit C is MIT or
 Apache-2.0. The optional text stack uses HarfBuzz (MIT-style), FreeType
 (FTL or GPLv2), and Fontconfig (permissive, see its COPYING) on Linux;
 font licences remain with each font. The bundled glyph masks use the

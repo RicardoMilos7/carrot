@@ -39,6 +39,12 @@ typedef enum WGPUNativeSType
     WGPUSType_PrimitiveStateExtras = 0x0003000A,
     /** Identifies @ref WGPUSamplerDescriptorExtras. */
     WGPUSType_SamplerDescriptorExtras = 0x0003000B,
+    /** Identifies @ref WGPUDeviceMemoryHints. Carrot provider extension. */
+    WGPUSType_DeviceMemoryHints = 0x0003000C,
+    /** Identifies @ref WGPUBindGroupLayoutEntryAccelerationStructure. Carrot provider extension. */
+    WGPUSType_BindGroupLayoutEntryAccelerationStructure = 0x0003000D,
+    /** Identifies @ref WGPUBindGroupEntryAccelerationStructure. Carrot provider extension. */
+    WGPUSType_BindGroupEntryAccelerationStructure = 0x0003000E,
     WGPUNativeSType_Force32 = 0x7FFFFFFF
 } WGPUNativeSType;
 
@@ -1474,6 +1480,142 @@ typedef struct WGPUSamplerDescriptorExtras {
     WGPUSamplerBorderColor samplerBorderColor;
 } WGPUSamplerDescriptorExtras WGPU_STRUCTURE_ATTRIBUTE;
 
+/*
+ * Carrot provider extensions (additive).
+ *
+ * The declarations below only add capabilities that the v29 ABI did not
+ * expose. Existing structures, enum values and function signatures are kept
+ * unchanged. Callers that do not use these types see the same ABI as before.
+ */
+
+/** Additional buffer usage bits understood by the Carrot provider. */
+static const WGPUBufferUsage WGPUNativeBufferUsage_BlasInput = 0x0000000000000400;
+static const WGPUBufferUsage WGPUNativeBufferUsage_TlasInput = 0x0000000000000800;
+
+/** Memory allocation policy requested when creating a device. */
+typedef enum WGPUMemoryHintMode
+{
+    /** Favor performance over memory usage (the default). */
+    WGPUMemoryHintMode_Performance = 0,
+    /** Favor memory usage over performance. */
+    WGPUMemoryHintMode_MemoryUsage = 1,
+    /**
+     * Use a manual range of suballocated device memory block sizes, with
+     * @c suballocatedBlockSizeStart as the initial size and
+     * @c suballocatedBlockSizeEnd as the maximum.
+     */
+    WGPUMemoryHintMode_Manual = 2,
+    WGPUMemoryHintMode_Force32 = 0x7FFFFFFF
+} WGPUMemoryHintMode;
+
+/** Chained in @ref WGPUDeviceDescriptor to select runtime memory hints. */
+typedef struct WGPUDeviceMemoryHints {
+    WGPUChainedStruct chain;
+    WGPUMemoryHintMode mode;
+    uint64_t suballocatedBlockSizeStart;
+    uint64_t suballocatedBlockSizeEnd;
+} WGPUDeviceMemoryHints WGPU_STRUCTURE_ATTRIBUTE;
+
+/** Chained in @ref WGPUBindGroupLayoutEntry to declare an acceleration structure slot. */
+typedef struct WGPUBindGroupLayoutEntryAccelerationStructure {
+    WGPUChainedStruct chain;
+    /** Whether the shader may request hit vertex positions from this slot. */
+    WGPUBool vertexReturn;
+} WGPUBindGroupLayoutEntryAccelerationStructure WGPU_STRUCTURE_ATTRIBUTE;
+
+typedef struct WGPUBlasImpl* WGPUBlas;
+typedef struct WGPUTlasImpl* WGPUTlas;
+
+/** Chained in @ref WGPUBindGroupEntry to bind a top-level acceleration structure. */
+typedef struct WGPUBindGroupEntryAccelerationStructure {
+    WGPUChainedStruct chain;
+    WGPUTlas tlas;
+} WGPUBindGroupEntryAccelerationStructure WGPU_STRUCTURE_ATTRIBUTE;
+
+/** Bit flags for acceleration structures. */
+typedef WGPUFlags WGPUAccelerationStructureFlags;
+static const WGPUAccelerationStructureFlags WGPUAccelerationStructureFlags_AllowUpdate = 0x0000000000000001;
+static const WGPUAccelerationStructureFlags WGPUAccelerationStructureFlags_AllowCompaction = 0x0000000000000002;
+static const WGPUAccelerationStructureFlags WGPUAccelerationStructureFlags_PreferFastTrace = 0x0000000000000004;
+static const WGPUAccelerationStructureFlags WGPUAccelerationStructureFlags_PreferFastBuild = 0x0000000000000008;
+static const WGPUAccelerationStructureFlags WGPUAccelerationStructureFlags_LowMemory = 0x0000000000000010;
+static const WGPUAccelerationStructureFlags WGPUAccelerationStructureFlags_UseTransform = 0x0000000000000020;
+static const WGPUAccelerationStructureFlags WGPUAccelerationStructureFlags_AllowRayHitVertexReturn = 0x0000000000000040;
+
+/** Bit flags for acceleration structure geometries. */
+typedef WGPUFlags WGPUAccelerationStructureGeometryFlags;
+static const WGPUAccelerationStructureGeometryFlags WGPUAccelerationStructureGeometryFlags_Opaque = 0x0000000000000001;
+static const WGPUAccelerationStructureGeometryFlags WGPUAccelerationStructureGeometryFlags_NoDuplicateAnyHitInvocation = 0x0000000000000002;
+
+/** Whether an acceleration structure build is a full build or prefers an update. */
+typedef enum WGPUAccelerationStructureUpdateMode
+{
+    WGPUAccelerationStructureUpdateMode_Build = 0,
+    WGPUAccelerationStructureUpdateMode_PreferUpdate = 1,
+    WGPUAccelerationStructureUpdateMode_Force32 = 0x7FFFFFFF
+} WGPUAccelerationStructureUpdateMode;
+
+typedef struct WGPUBlasDescriptor {
+    WGPUChainedStruct *nextInChain;
+    WGPUStringView label;
+    WGPUAccelerationStructureFlags flags;
+    WGPUAccelerationStructureUpdateMode updateMode;
+} WGPUBlasDescriptor WGPU_STRUCTURE_ATTRIBUTE;
+
+/** Triangle geometry size limits for a bottom-level acceleration structure. */
+typedef struct WGPUBlasTriangleGeometrySize {
+    /** Must be WGPUVertexFormat_Float32x3 with ray queries. */
+    WGPUVertexFormat vertexFormat;
+    uint32_t vertexCount;
+    /** WGPUIndexFormat_Undefined when the geometry has no index buffer. */
+    WGPUIndexFormat indexFormat;
+    uint32_t indexCount;
+    WGPUAccelerationStructureGeometryFlags flags;
+} WGPUBlasTriangleGeometrySize WGPU_STRUCTURE_ATTRIBUTE;
+
+/** Axis-aligned bounding box geometry size limits for a BLAS. */
+typedef struct WGPUBlasAABBGeometrySize {
+    uint32_t primitiveCount;
+    WGPUAccelerationStructureGeometryFlags flags;
+} WGPUBlasAABBGeometrySize WGPU_STRUCTURE_ATTRIBUTE;
+
+typedef struct WGPUTlasDescriptor {
+    WGPUChainedStruct *nextInChain;
+    WGPUStringView label;
+    uint32_t maxInstances;
+    WGPUAccelerationStructureFlags flags;
+    WGPUAccelerationStructureUpdateMode updateMode;
+} WGPUTlasDescriptor WGPU_STRUCTURE_ATTRIBUTE;
+
+/** Geometry buffers used when building one triangle group of a BLAS. */
+typedef struct WGPUBlasTriangleGeometry {
+    WGPUBuffer vertexBuffer;
+    uint32_t firstVertex;
+    uint64_t vertexStride;
+    /** Optional; NULL for non-indexed geometry. */
+    WGPUBuffer indexBuffer;
+    uint32_t firstIndex;
+    /** Optional; requires WGPUAccelerationStructureFlags_UseTransform. */
+    WGPUBuffer transformBuffer;
+    uint64_t transformBufferOffset;
+} WGPUBlasTriangleGeometry WGPU_STRUCTURE_ATTRIBUTE;
+
+/** Geometry buffers used when building one AABB group of a BLAS. */
+typedef struct WGPUBlasAABBGeometry {
+    WGPUBuffer aabbBuffer;
+    uint64_t stride;
+    uint32_t primitiveOffset;
+} WGPUBlasAABBGeometry WGPU_STRUCTURE_ATTRIBUTE;
+
+/** One BLAS build entry; triangle and AABB lists are mutually exclusive. */
+typedef struct WGPUBlasBuildEntry {
+    WGPUBlas blas;
+    WGPUBlasTriangleGeometry const *triangles;
+    uint32_t triangleCount;
+    WGPUBlasAABBGeometry const *aabbs;
+    uint32_t aabbCount;
+} WGPUBlasBuildEntry WGPU_STRUCTURE_ATTRIBUTE;
+
 #ifdef __cplusplus
 extern "C"
 {
@@ -1543,6 +1685,17 @@ extern "C"
     void wgpuCommandEncoderClearTexture(WGPUCommandEncoder commandEncoder, WGPUTexture texture, WGPUImageSubresourceRange const * range);
 
     WGPUShaderModule wgpuDeviceCreateShaderModuleTrusted(WGPUDevice device, WGPUShaderModuleDescriptor const * descriptor, WGPUShaderRuntimeChecks runtimeChecks);
+
+    /* Carrot provider acceleration-structure extensions (additive). */
+    WGPUBlas wgpuDeviceCreateBlas(WGPUDevice device, WGPUBlasDescriptor const *descriptor, WGPUBlasTriangleGeometrySize const *triangles, uint32_t triangleCount, WGPUBlasAABBGeometrySize const *aabbs, uint32_t aabbCount);
+    WGPUTlas wgpuDeviceCreateTlas(WGPUDevice device, WGPUTlasDescriptor const *descriptor);
+    WGPUStatus wgpuTlasSetInstance(WGPUTlas tlas, uint32_t index, WGPUBlas blas, float const *transform, uint32_t customData, uint32_t mask);
+    void wgpuTlasClearInstance(WGPUTlas tlas, uint32_t index);
+    void wgpuCommandEncoderBuildAccelerationStructures(WGPUCommandEncoder encoder, WGPUBlasBuildEntry const *blasEntries, size_t blasEntryCount, WGPUTlas const *tlas, size_t tlasCount);
+    void wgpuBlasAddRef(WGPUBlas blas);
+    void wgpuBlasRelease(WGPUBlas blas);
+    void wgpuTlasAddRef(WGPUTlas tlas);
+    void wgpuTlasRelease(WGPUTlas tlas);
 
 #ifdef __cplusplus
 } // extern "C"

@@ -105,7 +105,7 @@ test "a half-float intermediate keeps radiance above one for tone mapping" {
     pass_env("LD_LIBRARY_PATH"),
     pass_env("LP_NUM_THREADS"),
 ]
-test "a half-float texture refuses copies, storage, multisampling and mismatched pipelines" {
+test "a half-float texture refuses copies, storage and mismatched pipelines" {
     let mut device = float_device()?
     let format = TextureFormat.Rgba16Float
     let render = TextureUsage.render_attachment()
@@ -115,12 +115,13 @@ test "a half-float texture refuses copies, storage, multisampling and mismatched
             Result.Err(problem) => assert(problem.message.contains("render attachment and texture binding"))?,
         }
     }
-    assert(device.multisampled_color(1, 1, format).is_err())?
+    assert(device.multisampled_color(1, 1, TextureFormat.Depth24Plus).is_err())?
     let shader = device.shader(SHADER)?
     let mut config = RenderConfig.new()
     config.fragment_entry = "radiance".to_string()
     config.color = format
-    assert(device.render_pipeline_multisampled(&shader, &config).is_err())?
+    let _ = device.multisampled_color(1, 1, format)?
+    let _ = device.render_pipeline_multisampled(&shader, &config)?
     let float_pipe = device.render_pipeline(&shader, &config)?
     config.depth = Option.Some(format)
     assert(device.render_pipeline(&shader, &config).is_err())?

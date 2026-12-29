@@ -30,9 +30,10 @@ capability probe reports that WebGPU or its adapter is absent;
   (tolerance one code value per channel), snapshots a presented canvas,
   and checks that invalid WGSL reports both browser and Carrot source lines.
   Both explicit `Backend.WebGPU` and `Backend.Auto` run the same program.
-- Two additional pages in the first selected profile cover explicit compute
-  layouts, queue completion, and transfers larger than one WebGPU message,
-  including raw versus straight alpha readback and padded texture rows.
+- Additional pages in the first selected profile cover explicit compute
+  layouts, queue completion, transfers larger than one WebGPU message,
+  including raw versus straight alpha readback and padded texture rows, and
+  four-sample depth plus `rgba16float` color with alpha-to-coverage resolve.
 - `--profile debug` or `--profile release` selects one compiler profile.
 
 The separate `node crates/carrot_driver/tests/browser_webgpu_loader.mjs`

@@ -88,6 +88,7 @@ def main():
         for test in (
             ("extended", "gpu.wasm", "extended.mjs", "Explicit layouts and mapped upload round-trip passed"),
             ("texture_io", "texture_gpu.wasm", "texture_io.mjs", "WebGPU large texture roundtrip and alpha conversion passed"),
+            ("multisample", "gpu.wasm", "multisample.mjs", "WebGPU multisampled depth and HDR coverage passed"),
         ):
             compiled_page(carrot, engine, browser, labels[0], test, cwd, env)
     return 0

@@ -10,10 +10,10 @@ need a window or canvas to render an image or dispatch a compute shader.
 
 ## Pick a desktop adapter
 
-Install [wgpu-native v29.0.1.1](https://github.com/gfx-rs/wgpu-native/releases/tag/v29.0.1.1).
-Set `CARROT_WGPU_LIBRARY` to the absolute path of the library, or put it
-on the system library path. From a Carrot source checkout you can download
-the pinned release and verify its checksum with:
+The native provider is built directly on Rust `wgpu` with a wgpu-native
+compatible C ABI. Set `CARROT_WGPU_LIBRARY` to the absolute path of the
+library, or put it on the system library path. From a Carrot source checkout
+you can build the release provider through Cargo with:
 
 ```sh
 export CARROT_WGPU_LIBRARY="$(python3 packages/gpu/tools/provider.py target/wgpu)"
@@ -208,9 +208,87 @@ fn main(): Result<()> {
 }
 ```
 
-The format has one mip and one sample, and supports only those two usages.
-Copies, uploads, readback, storage, multisampling, surfaces and `QuadBatch` refuse it,
-so tone-map into an 8-bit target before you present or read a frame.
+The format has one mip and supports only those two usages. It can also be a
+four-sample color attachment resolved into a single-sample `Rgba16Float`
+texture, with optional multisampled depth. Copies, uploads, readback, storage,
+surfaces and `QuadBatch` refuse it, so tone-map into an 8-bit target before you
+present or read a frame.
+
+## Multisampled rendering and memory readiness
+
+`Device.multisampled_color` accepts `Rgba8Unorm`, `Bgra8Unorm` and
+`Rgba16Float`; `Device.multisampled_depth` creates a matching four-sample
+`Depth24Plus` or `Depth24PlusStencil8` attachment. `render_pipeline_multisampled`
+and `render_pipeline_alpha_to_coverage` accept depth/stencil state and
+`Rgba16Float`, and `encoder.begin_render_resolve_depth(&color, &depth, &target, clear)`
+resolves the color attachment into a matching single-sample target while
+discarding the multisample contents.
+
+To avoid allocator stalls while streaming large textures and buffers, call
+`device.prepare_memory(bytes)?` in a loading phase. It prepares the native
+provider's video memory in small chunks while retaining only tiny anchors;
+`reserve_memory`, `preallocate_memory` and `prefetch_memory` are aliases,
+along with `warm_memory`, `prepare_video_memory`, `reserve_video_memory` and
+`make_memory_ready`. Browser WebGPU manages its own allocation and reports
+that instead.
+
+Choose the native device's runtime allocation policy with
+`adapter.request_device_with_memory_hints(hints, required, max_buffer_size)`.
+`MemoryHints.performance()` is the default, `MemoryHints.memory_usage()` favors
+a smaller footprint, and `MemoryHints.manual(start, end)` selects the
+suballocated device-memory block-size range with
+`1 <= start <= end`. `device.memory_hints()` reports the hint and
+`device.recreate()` preserves it.
+
+## Hardware ray queries and acceleration structures
+
+Check `adapter.supports_ray_query()` before requesting
+`Features.ray_query`; `device.supports_ray_query()` reports whether it is
+enabled. Create a bottom-level structure with
+`device.create_blas_triangles(geometries)` (from `TriangleGeometry.new` or
+`TriangleGeometry.indexed`) or `device.create_blas_aabbs(geometries)` (from
+`AabbGeometry.new`). `blas.geometry()` returns a builder with
+`triangle`, `triangle_indexed` and `aabb` methods for buffers carrying
+`BufferUsage.blas_input()`.
+
+Create a top-level structure with `device.create_tlas(max_instances)`, call
+`tlas.set_instance(index, &blas, transform, custom_data, mask)` with a
+row-major 3x4 affine transform, then record `encoder.build_blas(&geometry)`
+before `encoder.build_tlas(&tlas)`. An explicit layout declares
+`BindingType.AccelerationStructure` and
+`builder.acceleration_structure(binding, &tlas)` binds the built TLAS. Shaders
+use the provider's `enable wgpu_ray_query;` WGSL extension with the
+`ray_query` type. The browser target does not expose this native extension.
+
+```carrot
+use gpu.{BufferUsage, Features, Instance, MemoryHints, TriangleGeometry}
+
+fn probe() {
+    if let Result.Ok(instance) = Instance.new() {
+        if let Result.Ok(adapter) = instance.request_adapter() {
+            if let Result.Ok(device) = adapter.request_device_with_memory_hints(MemoryHints.memory_usage()) {
+                let _ = device.memory_hints()
+            }
+            if adapter.supports_ray_query() {
+                let mut required = Features.none()
+                required.ray_query = true
+                if let Result.Ok(device) = adapter.request_device(required) {
+                    if let Result.Ok(_loaded) = device.buffer(36, BufferUsage.blas_input()) {
+                        let geometries = [TriangleGeometry.new(3)]
+                        if let Result.Ok(blas) = device.create_blas_triangles(geometries[0..1]) {
+                            let _ = blas.geometry()
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn main() {
+    probe()
+}
+```
 
 ## Run a compute shader
 
@@ -268,8 +346,8 @@ the buffer, so Carrot rejects unmapping or dropping it while a view is live.
 If setup fails, `Instance.new` and `Device.open` include the location where
 your Carrot code called them. `Device.open` names that operation and preserves
 the failing stage (runtime, adapter or device) in the message. For a missing
-runtime, check that `CARROT_WGPU_LIBRARY` names the pinned library itself, not
-its directory.
+runtime, check that `CARROT_WGPU_LIBRARY` names the provider library itself,
+not its directory.
 
 Invalid WGSL reports a shader source position alongside the Carrot call
 site. To inspect provider validation errors across several calls, pair
@@ -283,7 +361,7 @@ identity no longer matches the replacement.
 
 ## Run on Android and iOS
 
-Install the pinned provider for each target you ship:
+Build the provider for each target you ship:
 
 ```sh
 python3 packages/gpu/tools/provider.py --target aarch64-linux-android vendor/wgpu/aarch64-linux-android
@@ -312,7 +390,7 @@ object while it is alive.
 Build your app with `carrot build --target wasm32-browser`. Serve its
 `.wasm` and generated `.mjs` together over HTTPS, or over HTTP on loopback
 for development. Browser builds use `Backend.WebGPU` (also selected by
-`Backend.Auto`) and do not load wgpu-native. A browser may expose
+`Backend.Auto`) and do not load the native provider. A browser may expose
 `navigator.gpu` but offer no adapter for your request. Report that case to
 the user; there is no automatic WebGL or CPU canvas fallback.
 

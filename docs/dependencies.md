@@ -15,7 +15,8 @@ and [`carrot_test_driver check_deps`](../tests/driver/src/validators.ct) enforce
   other. The optional `cranelift` feature adds the pinned codegen, frontend, module, native, object
   and JIT crates. LLVM and the original dependencies remain available without that feature.
 - **Exact pins in the manifests, resolved versions in the lockfile.** An external requirement is written
-  `=x.y.z`, never a range. `Cargo.lock` is committed and records the resolved version, the crates.io
+  `=x.y.z`, never a range (resolved locked versions may carry semver `+build` metadata).
+  `Cargo.lock` is committed and records the resolved version, the crates.io
   source, and the checksum of every crate, so a build is reproducible and a changed crate cannot pass
   unnoticed. Transitive versions selected by incompatible dependency requirements are each audited.
   No git or path patches exist outside the workspace.
@@ -24,8 +25,8 @@ and [`carrot_test_driver check_deps`](../tests/driver/src/validators.ct) enforce
   Unicode-3.0, or Unicode-DFS-2016, or the expression must contain the exact term
   `Apache-2.0 WITH LLVM-exception`. A copyleft license (GPL, LGPL, AGPL, MPL, EPL, ...) fails the check,
   including when it appears as one branch of an `OR`, so the project never has to choose that branch.
-  The historical `MIT/Apache-2.0` spelling is recognized only for the reviewed `bitflags 1.3.2`
-  and `fallible-iterator 0.3.0` entries; their literal metadata is still compared.
+  Historical Cargo slash-separated dual-license spellings such as `MIT/Apache-2.0` and
+  `Apache-2.0/MIT` are read as `OR` for the policy check only; the literal metadata is still compared.
 - **The license strings are not taken on trust.** CI loads locked metadata for all features and then
   requires `cargo metadata --all-features --locked --offline` to succeed in the audit. That
   re-reads each crate's license from its own metadata, proves the lockfile is still current with the

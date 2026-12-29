@@ -396,7 +396,8 @@ platform.
 [`dependencies.txt`](dependencies.txt) is the reviewed record of every external crate: one
 `name<TAB>version<TAB>license<TAB>why` line per crate in `Cargo.lock`. `carrot_test_driver check_deps` fails when the
 lockfile and the record disagree, when a crate has no checksum, when a direct requirement is not an exact
-`=x.y.z` pin, or when a license is outside the permissive policy stated at the top of that file. It also
+`=x.y.z` pin (resolved versions may carry semver `+build` metadata), or when a license is outside the permissive
+policy stated at the top of that file. It also
 re-reads each crate's license and proves the lockfile is current with `cargo metadata --locked --offline`;
 a missing registry cache makes that verification a note, unless `CARROT_DEPS_REQUIRE_METADATA=1` (which
 every CI job sets, after `cargo build`). The policy and the review are

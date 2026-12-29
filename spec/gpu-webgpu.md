@@ -9,8 +9,8 @@ are specified in [GPU backends](gpu-backends.md).
 
 **GW1.** On the browser target, `Backend.Auto` selects `Backend.WebGPU`.
 The backend uses the browser's
-[`navigator.gpu`](https://www.w3.org/TR/webgpu/#navigator-gpu), not
-wgpu-native. It requires a secure context: serve the app over HTTPS in
+[`navigator.gpu`](https://www.w3.org/TR/webgpu/#navigator-gpu), not the
+native provider. It requires a secure context: serve the app over HTTPS in
 production, or from loopback during development. A missing WebGPU API,
 null adapter, or rejected device request is an error. Requiring a fallback
 adapter is an explicit request; absence of such an adapter is not permission
@@ -67,8 +67,9 @@ or keep it past the owning resource's lifetime.
 **GW5.** The backend uses WebGPU buffers, textures, views and samplers,
 bind groups and layouts, WGSL shader modules, compute/render pipelines, and
 command encoders. Ending a pass returns its encoder; finishing an encoder
-or submitting a command does not wait for GPU completion. An offscreen
-texture is persistent until its owner is dropped. A browser-owned canvas
+or submitting a command does not wait for GPU completion. Offscreen textures
+are persistent until their owners are dropped, including four-sample color and
+depth attachments resolved with depth and `rgba16float`. A browser-owned canvas
 texture is frame-local. Do not retain it across frames, canvas reconfiguration,
 or instance disposal; reacquire it for the next presentation. For canvas
 layout and input use the browser, not a native window handle.

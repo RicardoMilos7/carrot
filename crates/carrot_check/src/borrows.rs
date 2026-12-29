@@ -962,6 +962,7 @@ impl<'a> Checker<'a> {
                 }
             }
             K::ClosureCall { callee, args, kind } => {
+                let loans_before = self.loans.len();
                 match kind {
                     tir::FnKind::Fn => self.access_place(callee, Access::Read),
                     tir::FnKind::FnMut => {
@@ -1005,6 +1006,10 @@ impl<'a> Checker<'a> {
                 if e.ty.is_second_class() {
                     let mutable = matches!(e.ty, Ty::Ref { mutable: true, .. });
                     self.add_loan(callee, mutable);
+                } else {
+                    // A first-class result cannot hold a borrow, so temporary loans made for the
+                    // arguments end when the call returns (RF2).
+                    self.end_unheld_loans(loans_before);
                 }
             }
             K::Call(f, args, order) => self.call(f.0, args, order),
@@ -1084,6 +1089,7 @@ impl<'a> Checker<'a> {
             // A dynamic call borrows the box: shared for `self`, exclusive for `&mut self`. Its result is always
             // an owned type (object safety), so it holds no loan after the call.
             K::AnyCall { recv, iface, slot, params, args, eval_order } => {
+                let loans_before = self.loans.len();
                 let exclusive = self
                     .env
                     .any_ifaces
@@ -1133,6 +1139,9 @@ impl<'a> Checker<'a> {
                             }
                         }
                     }
+                }
+                if !e.ty.is_second_class() {
+                    self.end_unheld_loans(loans_before);
                 }
             }
             K::Method(m, args) => {

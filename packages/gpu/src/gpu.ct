@@ -8,6 +8,7 @@ use commands.{Buffer, BufferUsage, CommandBuffer, CommandEncoder, MapMode}
 use drawing.{
     BrowserTextureReadback,
     MultisampledColor,
+    MultisampledDepth,
     QuadBatch,
     QuadBlend,
     Region,
@@ -43,6 +44,15 @@ use presentation.{
     SurfaceConfig,
     SurfaceFormat,
     SurfacePresentMode,
+}
+use ray_tracing.{
+    AabbGeometry,
+    AccelerationStructureOptions,
+    AccelerationStructureUpdate,
+    Blas,
+    BlasGeometry,
+    Tlas,
+    TriangleGeometry,
 }
 use render.{
     AttachmentStore,
@@ -217,6 +227,73 @@ enum Power : Copy, Clone, Eq, Debug {
     Low,
 }
 
+/// Memory allocation policy requested when a device is created.
+///
+/// ```
+/// use gpu.MemoryHintMode
+/// assert(MemoryHintMode.Performance != MemoryHintMode.MemoryUsage)
+/// ```
+enum MemoryHintMode : Copy, Clone, Eq, Debug {
+    Performance,
+    MemoryUsage,
+    Manual,
+}
+
+/// Runtime memory-allocation hints for a device request.
+///
+/// `MemoryHints.performance()` favors speed and is the default. Use
+/// `MemoryHints.memory_usage()` on memory-constrained devices, or
+/// `MemoryHints.manual(start, end)` to choose the range of suballocated
+/// device-memory block sizes.
+///
+/// ```
+/// use gpu.{MemoryHintMode, MemoryHints}
+/// let hints = MemoryHints.manual(16 * 1024 * 1024, 64 * 1024 * 1024)
+/// assert_eq(hints.mode, MemoryHintMode.Manual)
+/// ```
+struct MemoryHints : Copy, Clone, Eq, Debug {
+    mode: MemoryHintMode,
+    block_size_start: u64,
+    block_size_end: u64,
+}
+
+MemoryHints {
+    /// Favor performance over memory usage (the provider default).
+    fn performance(): MemoryHints {
+        MemoryHints { mode: MemoryHintMode.Performance, block_size_start: 0, block_size_end: 0 }
+    }
+
+    /// Favor memory usage over performance.
+    fn memory_usage(): MemoryHints {
+        MemoryHints { mode: MemoryHintMode.MemoryUsage, block_size_start: 0, block_size_end: 0 }
+    }
+
+    /// Use a manual suballocated device-memory block-size range. The start
+    /// must be nonzero and no larger than the end.
+    fn manual(block_size_start: u64, block_size_end: u64): MemoryHints {
+        MemoryHints { mode: MemoryHintMode.Manual, block_size_start: block_size_start, block_size_end: block_size_end }
+    }
+
+    priv fn mode_id(self): i32 {
+        match self.mode {
+            MemoryHintMode.Performance => 0,
+            MemoryHintMode.MemoryUsage => 1,
+            MemoryHintMode.Manual => 2,
+        }
+    }
+
+    priv fn validate(self, operation: str): Result<(), GpuError> {
+        if self.mode == MemoryHintMode.Manual {
+            if self.block_size_start == 0 || self.block_size_end < self.block_size_start {
+                return Result.Err(
+                    invalid(operation, "manual memory hints require 1 <= block_size_start <= block_size_end"),
+                )
+            }
+        }
+        Result.Ok(())
+    }
+}
+
 /// Optional GPU capabilities. Require only what the workload actually uses.
 ///
 /// ```
@@ -230,6 +307,10 @@ struct Features : Copy, Clone, Eq, Debug {
     texture_compression_bc: bool,
     float32_filterable: bool,
     indirect_first_instance: bool,
+    /// Hardware ray queries and acceleration structures. Query
+    /// `Adapter.supports_ray_query()` before requesting it; requesting it on
+    /// an adapter without support returns an error.
+    ray_query: bool,
 }
 
 Features {
@@ -265,6 +346,9 @@ Features {
         if self.indirect_first_instance {
             flags = flags | 32
         }
+        if self.ray_query {
+            flags = flags | 64
+        }
         flags
     }
 }
@@ -277,6 +361,7 @@ priv fn features(flags: u32): Features {
         texture_compression_bc: flags & 8 != 0,
         float32_filterable: flags & 16 != 0,
         indirect_first_instance: flags & 32 != 0,
+        ray_query: flags & 64 != 0,
     }
 }
 
@@ -533,17 +618,60 @@ Adapter {
     ///     if let Result.Ok(adapter) = instance.request_adapter() { let _ = adapter.request_device() }
     /// }
     /// ```
-    #[track_caller]
     fn request_device(&self, required: Features = Features.none(), max_buffer_size: u64 = 0): Result<Device, GpuError> {
+        self.request_device_as(MemoryHints.performance(), required, max_buffer_size, "Adapter.request_device")
+    }
+
+    /// Open a device with explicit runtime memory hints. Default memory hints
+    /// are equivalent to `MemoryHints.performance()`. Manual block-size ranges
+    /// are validated before the device request is scheduled.
+    ///
+    /// ```
+    /// use gpu.{Instance, MemoryHints}
+    /// if let Result.Ok(instance) = Instance.new() {
+    ///     if let Result.Ok(adapter) = instance.request_adapter() {
+    ///         let _ = adapter.request_device_with_memory_hints(MemoryHints.memory_usage())
+    ///     }
+    /// }
+    /// ```
+    #[track_caller]
+    fn request_device_with_memory_hints(
+        &self,
+        hints: MemoryHints,
+        required: Features = Features.none(),
+        max_buffer_size: u64 = 0,
+    ): Result<Device, GpuError> {
+        self.request_device_as(hints, required, max_buffer_size, "Adapter.request_device_with_memory_hints")
+    }
+
+    #[track_caller]
+    priv fn request_device_as(
+        &self,
+        hints: MemoryHints,
+        required: Features,
+        max_buffer_size: u64,
+        operation: str,
+    ): Result<Device, GpuError> {
+        hints.validate(operation)?
         if max_buffer_size > self.limits().max_buffer_size {
-            return Result.Err(invalid("Adapter.request_device", "requested max_buffer_size exceeds adapter limits"))
+            return Result.Err(invalid(operation, "requested max_buffer_size exceeds adapter limits"))
         }
-        let raw = unsafe { ffi.cgp_request_device(self.handle.ptr, required.flags(), max_buffer_size) }
+        let raw = unsafe {
+            ffi.cgp_request_device_hints(
+                self.handle.ptr,
+                required.flags(),
+                max_buffer_size,
+                hints.mode_id(),
+                hints.block_size_start,
+                hints.block_size_end,
+            )
+        }
         Result.Ok(Device {
-            handle: requested(unsafe { raw }, "Adapter.request_device")?,
+            handle: requested(unsafe { raw }, operation)?,
             selection: self.selection,
             required: required,
             max_buffer_size: max_buffer_size,
+            hints: hints,
             atlas_table: List<CPtr<CVoid>>.new(),
         })
     }
@@ -560,6 +688,7 @@ struct Device {
     priv selection: Selection,
     priv required: Features,
     priv max_buffer_size: u64,
+    priv hints: MemoryHints,
     // Empty between calls; reuse the scratch allocation across frames.
     priv atlas_table: List<CPtr<CVoid>>,
 }
@@ -604,7 +733,7 @@ Device {
         let selection = self.selection
         let instance = Instance.new(selection.backend, selection.validation)?
         let adapter = instance.request_adapter(selection.power, selection.fallback)?
-        let next = adapter.request_device(self.required, self.max_buffer_size)?
+        let next = adapter.request_device_with_memory_hints(self.hints, self.required, self.max_buffer_size)?
         *self = next
         Result.Ok(())
     }
@@ -702,6 +831,19 @@ Adapter {
         unsafe { resource_limits(self.handle.ptr, "Adapter.resource_limits") }
     }
 
+    /// Whether hardware ray queries and acceleration structures can be
+    /// requested and used through this package.
+    ///
+    /// ```
+    /// use gpu.Instance
+    /// if let Result.Ok(instance) = Instance.new() {
+    ///     if let Result.Ok(adapter) = instance.request_adapter() { let _ = adapter.supports_ray_query() }
+    /// }
+    /// ```
+    fn supports_ray_query(&self): bool {
+        self.features().ray_query
+    }
+
     /// Borrow the native handle. Do not release it or use it after its owner drops.
     ///
     /// ```
@@ -752,6 +894,150 @@ Device {
         unsafe { resource_limits(self.handle.ptr, "Device.resource_limits") }
     }
 
+    #[track_caller]
+    priv fn prepare_memory_as(&self, bytes: u64, operation: str): Result<(), GpuError> {
+        if WEBGPU {
+            return Result.Err(invalid(operation, "browser WebGPU manages video memory allocation"))
+        }
+        checked(unsafe { ffi.cgp_prepare_memory(self.handle.ptr, bytes) }, operation)
+    }
+
+    /// Warm the provider's video-memory allocator so that later uploads do
+    /// not pause to create new blocks. The amount is rounded up to four
+    /// bytes and is requested in small chunks; tiny anchor buffers keep the
+    /// prepared memory blocks available for reuse. This is a native-only
+    /// hint; browser WebGPU manages its own allocation.
+    ///
+    /// ```
+    /// use gpu.Device
+    /// if let Result.Ok(device) = Device.open() {
+    ///     let _ = device.prepare_memory(16 * 1024 * 1024)
+    /// }
+    /// ```
+    #[track_caller]
+    fn prepare_memory(&self, bytes: u64): Result<(), GpuError> {
+        self.prepare_memory_as(bytes, "Device.prepare_memory")
+    }
+
+    /// Alias for `Device.prepare_memory`: reserve about `bytes` of video
+    /// memory capacity in the provider's allocator ahead of time.
+    ///
+    /// ```
+    /// use gpu.Device
+    /// if let Result.Ok(device) = Device.open() {
+    ///     let _ = device.reserve_memory(16 * 1024 * 1024)
+    /// }
+    /// ```
+    #[track_caller]
+    fn reserve_memory(&self, bytes: u64): Result<(), GpuError> {
+        self.prepare_memory_as(bytes, "Device.reserve_memory")
+    }
+
+    /// Alias for `Device.prepare_memory`: preallocate about `bytes` of
+    /// video memory capacity in the provider's allocator.
+    ///
+    /// ```
+    /// use gpu.Device
+    /// if let Result.Ok(device) = Device.open() {
+    ///     let _ = device.preallocate_memory(16 * 1024 * 1024)
+    /// }
+    /// ```
+    #[track_caller]
+    fn preallocate_memory(&self, bytes: u64): Result<(), GpuError> {
+        self.prepare_memory_as(bytes, "Device.preallocate_memory")
+    }
+
+    /// Alias for `Device.prepare_memory`: prefetch about `bytes` of video
+    /// memory into the provider's allocator.
+    ///
+    /// ```
+    /// use gpu.Device
+    /// if let Result.Ok(device) = Device.open() {
+    ///     let _ = device.prefetch_memory(16 * 1024 * 1024)
+    /// }
+    /// ```
+    #[track_caller]
+    fn prefetch_memory(&self, bytes: u64): Result<(), GpuError> {
+        self.prepare_memory_as(bytes, "Device.prefetch_memory")
+    }
+
+    /// Alias for `Device.prepare_memory`: warm the provider's video-memory
+    /// allocator for about `bytes` of upcoming resources.
+    ///
+    /// ```
+    /// use gpu.Device
+    /// if let Result.Ok(device) = Device.open() {
+    ///     let _ = device.warm_memory(16 * 1024 * 1024)
+    /// }
+    /// ```
+    #[track_caller]
+    fn warm_memory(&self, bytes: u64): Result<(), GpuError> {
+        self.prepare_memory_as(bytes, "Device.warm_memory")
+    }
+
+    /// Alias for `Device.prepare_memory`: prepare about `bytes` of video
+    /// memory for reuse by later textures and buffers.
+    ///
+    /// ```
+    /// use gpu.Device
+    /// if let Result.Ok(device) = Device.open() {
+    ///     let _ = device.prepare_video_memory(16 * 1024 * 1024)
+    /// }
+    /// ```
+    #[track_caller]
+    fn prepare_video_memory(&self, bytes: u64): Result<(), GpuError> {
+        self.prepare_memory_as(bytes, "Device.prepare_video_memory")
+    }
+
+    /// Alias for `Device.prepare_memory`: reserve about `bytes` of video
+    /// memory for reuse by later textures and buffers.
+    ///
+    /// ```
+    /// use gpu.Device
+    /// if let Result.Ok(device) = Device.open() {
+    ///     let _ = device.reserve_video_memory(16 * 1024 * 1024)
+    /// }
+    /// ```
+    #[track_caller]
+    fn reserve_video_memory(&self, bytes: u64): Result<(), GpuError> {
+        self.prepare_memory_as(bytes, "Device.reserve_video_memory")
+    }
+
+    /// Alias for `Device.prepare_memory`: make about `bytes` of video
+    /// memory ready in the provider's allocator.
+    ///
+    /// ```
+    /// use gpu.Device
+    /// if let Result.Ok(device) = Device.open() {
+    ///     let _ = device.make_memory_ready(16 * 1024 * 1024)
+    /// }
+    /// ```
+    #[track_caller]
+    fn make_memory_ready(&self, bytes: u64): Result<(), GpuError> {
+        self.prepare_memory_as(bytes, "Device.make_memory_ready")
+    }
+
+    /// Whether hardware ray queries and acceleration structures are enabled
+    /// on this device.
+    ///
+    /// ```
+    /// use gpu.Device
+    /// if let Result.Ok(device) = Device.open() { let _ = device.supports_ray_query() }
+    /// ```
+    fn supports_ray_query(&self): bool {
+        self.features().ray_query
+    }
+
+    /// The runtime memory hints this device was requested with.
+    ///
+    /// ```
+    /// use gpu.{Device, MemoryHints}
+    /// if let Result.Ok(device) = Device.open() { let _ = device.memory_hints() }
+    /// ```
+    fn memory_hints(&self): MemoryHints {
+        self.hints
+    }
+
     /// Borrow the native handle. Do not release it or use it after its owner drops.
     ///
     /// ```
@@ -780,6 +1066,59 @@ Queue {
 test "portable features do not implicitly enable optional capabilities" {
     assert_eq(Features.none().flags(), 0)?
     assert_eq(features(63).flags(), 63)?
+    assert(!Features.none().ray_query)?
+    assert(!features(63).ray_query)?
+    assert_eq(features(64).flags(), 64)?
+    assert_eq(features(64).ray_query, true)?
+}
+
+test "memory hints validate and survive recreation" {
+    if let Result.Ok(instance) = Instance.new() {
+        if let Result.Ok(adapter) = instance.request_adapter() {
+            let invalid = MemoryHints.manual(0, 16 * 1024 * 1024)
+            assert(adapter.request_device_with_memory_hints(invalid).is_err())?
+            let reversed = MemoryHints.manual(32 * 1024 * 1024, 16 * 1024 * 1024)
+            assert(adapter.request_device_with_memory_hints(reversed).is_err())?
+            let mut device = adapter.request_device_with_memory_hints(MemoryHints.memory_usage())?
+            assert(device.memory_hints().mode == MemoryHintMode.MemoryUsage)?
+            let manual = MemoryHints.manual(4 * 1024 * 1024, 16 * 1024 * 1024)
+            device = adapter.request_device_with_memory_hints(manual)?
+            assert(device.memory_hints() == manual)?
+            device.recreate()?
+            assert(device.memory_hints() == manual)?
+            device.poll()?
+        }
+    }
+}
+
+test "prepared memory validates requests and keeps allocations usable" {
+    if let Result.Ok(instance) = Instance.new() {
+        if let Result.Ok(adapter) = instance.request_adapter() {
+            let supports_ray = adapter.supports_ray_query()
+            assert_eq(supports_ray, adapter.features().ray_query)?
+            let mut required = Features.none()
+            required.ray_query = true
+            if supports_ray {
+                let ray_device = adapter.request_device(required)?
+                assert(ray_device.supports_ray_query())?
+            } else {
+                assert(adapter.request_device(required).is_err())?
+            }
+            if let Result.Ok(device) = adapter.request_device() {
+                assert(!device.supports_ray_query())?
+                assert(device.prepare_memory(0).is_err())?
+                assert(device.prepare_memory(u64.MAX).is_err())?
+                device.prepare_memory(4 * 1024 * 1024)?
+                device.reserve_memory(1024)?
+                device.preallocate_memory(1024)?
+                device.prefetch_memory(1024)?
+                // Prepared memory does not disturb normal allocations or device health.
+                let target = device.render_target(8, 8)?
+                device.poll()?
+                assert_eq(target.width(), 8)?
+            }
+        }
+    }
 }
 
 test "adapter selection, limits and independently owned handles" {

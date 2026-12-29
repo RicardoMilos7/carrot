@@ -264,10 +264,12 @@ test "four-sample color resolve averages covered samples and rejects mismatched 
     let four_samples = device.render_pipeline_multisampled(&shader, &config)?
 
     config.depth = Option.Some(TextureFormat.Depth24Plus)
-    assert(device.render_pipeline_multisampled(&shader, &config).is_err())?
+    let _depth_pipeline = device.render_pipeline_multisampled(&shader, &config)?
     config.depth = Option.None
     assert(device.multisampled_color(0, 1).is_err())?
     assert(device.multisampled_color(2, 1, TextureFormat.Depth24Plus).is_err())?
+    assert(device.multisampled_depth(0, 1).is_err())?
+    assert(device.multisampled_depth(2, 1, TextureFormat.Rgba8Unorm).is_err())?
 
     let source = device.multisampled_color(2, 1)?
     assert_eq(source.sample_count(), 4)?

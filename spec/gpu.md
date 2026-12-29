@@ -25,8 +25,8 @@ releases it exactly once. A queue, encoder, pass, mapped buffer, image, view,
 sampler, shader, group, layout, pipeline or surface keeps its device alive.
 Objects belonging to distinct devices cannot be used together. `Device.id()`
 and `Texture.id()` are process-local cache keys, not raw handles. Recreating a
-device replays its original selection, feature and limit requests. It replaces
-the old device only on success. Rebuild device-local caches and surfaces after
+device replays its original selection, feature, limit and memory-hint
+requests. It replaces the old device only on success. Rebuild device-local caches and surfaces after
 a change of identity. Old resources are still independently droppable.
 Handles are not `Send` or `Sync`. A task can open and drive its own device;
 move ordinary upload data or readback bytes between tasks, not handles.
@@ -46,8 +46,9 @@ callback is sticky; use `lost_message()`, `poll()` and `recreate()` to recover.
 
 ## Data movement
 
-**GPU4.** `BufferUsage` combines storage, uniform, vertex, index and indirect
-roles. These roles include copy source and destination. Staging uses either
+**GPU4.** `BufferUsage` combines storage, uniform, vertex, index, indirect and
+acceleration-structure input (`blas_input()` / `tlas_input()`) roles. These
+roles include copy source and destination. Staging uses either
 `upload()` (map write + copy source) or `readback()` (map read + copy
 destination), never both, and never shader or drawing roles. A nonzero size,
 offsets for queue writes and buffer copies, and their byte counts must be
@@ -67,6 +68,53 @@ available maxima or requirements; enabled device values govern validation.
 The compact `Limits` snapshot is unchanged. Mip-chain capacity is derived
 from the actual texture dimensions, not a separate provider-wide number.
 
+`Device.prepare_memory(bytes)` warms the native provider's video-memory
+allocator for a later loading phase without retaining large live resources:
+it requests the rounded-up amount in bounded chunks and keeps only tiny
+anchor buffers so cached blocks remain reusable. Zero or requests above
+64 GiB fail; the browser host reports that it manages its own allocation.
+`reserve_memory`, `preallocate_memory`, `prefetch_memory`, `warm_memory`,
+`prepare_video_memory`, `reserve_video_memory` and `make_memory_ready` are
+aliases.
+
+`Adapter.request_device_with_memory_hints(hints, required, max_buffer_size)`
+opens a device with runtime `MemoryHints`: `MemoryHints.performance()` is the
+default, `MemoryHints.memory_usage()` favors memory over speed, and
+`MemoryHints.manual(start, end)` selects the provider's suballocated
+device-memory block-size range. Manual hints require `1 <= start <= end`;
+invalid ranges fail before the device request is scheduled. The default
+`Adapter.request_device` uses performance hints. `Device.memory_hints()`
+reports the hints used to create the device, and `Device.recreate()` replays
+them. The browser host manages its own allocation and does not open devices
+through this native path.
+
+**GPU4b - ray queries and acceleration structures.** `Features.ray_query`
+requests the provider's experimental hardware ray-query feature.
+`Adapter.supports_ray_query()` and `Device.supports_ray_query()` report
+adapter availability and enabled-device state; requesting the feature on an
+adapter that lacks it fails. The feature is native-only. `Device` creates
+bottom-level structures with `create_blas_triangles` or `create_blas_aabbs`
+from `TriangleGeometry` (`new` or `indexed`) or `AabbGeometry` descriptors
+and `AccelerationStructureOptions`; top-level structures with
+`create_tlas(max_instances, options)`. `Blas.geometry()` returns a
+`BlasGeometry` builder whose `triangle`, `triangle_indexed` and `aabb`
+methods retain their buffers until the builder is dropped. Geometry buffers
+must carry `BufferUsage.blas_input()`: triangle vertices are `Float32x3` with
+a four-byte-aligned stride of at least 12 bytes, indexed geometries use
+32-bit indices in groups of three, and AABBs are 24-byte min/max pairs at an
+eight-byte-aligned stride and offset. `Tlas.set_instance(index, blas,
+transform, custom_data, mask)` installs a row-major 3x4 affine transform
+with 24-bit custom data and an 8-bit mask; `Tlas.clear_instance(index)`
+removes it. `CommandEncoder.build_blas(&geometry)` and
+`CommandEncoder.build_tlas(&tlas)` record builds in submission order, with
+referenced BLASes built before the TLAS. Explicit layouts declare
+`BindingType.AccelerationStructure` for compute visibility, and
+`BindGroupBuilder.acceleration_structure(binding, &tlas)` binds a built TLAS.
+WGSL ray-query shaders enable the provider's ray-query extension and read the
+acceleration structure through that binding. Invalid kinds, limits, strides,
+indices or unbuilt references return an operation error (or a provider
+validation error) rather than a partial structure.
+
 **GPU5.** Color textures support RGBA8, BGRA8 and RGBA16Float (GPU5b); depth
 attachments support Depth24Plus or Depth24PlusStencil8. Dimensions must be positive and within
 device limits. A color texture may combine render attachment, texture binding,
@@ -82,11 +130,25 @@ attachment usage. The legacy texture constructors do not enable storage.
 **GPU5b.** `TextureFormat.Rgba16Float` is an intermediate for linear light: it
 can be a render attachment, a sampled texture, or both. Values outside zero to
 one survive a pass, and alpha blending works on it. `Device.texture` grants
-those two usages. The texture has one mip, one layer and one sample. Copy and
-storage usages, uploads, readback, multisampled sources and pipelines, native
-surfaces and `QuadBatch` drawing refuse the format, in the package where the
-host can check it. The browser host allocates `rgba16float` under the same
-rules.
+those two usages. The texture has one mip and one layer. It can also be a
+four-sample color attachment (`Device.multisampled_color`) resolved into a
+single-sample `Rgba16Float` texture; `render_pipeline_multisampled`,
+`render_pipeline_alpha_to_coverage` and their explicit-layout variants accept
+the format, with or without multisampled depth. Copy and storage usages,
+uploads, readback, native surfaces and `QuadBatch` drawing refuse the format,
+in the package where the host can check it. The browser host allocates
+`rgba16float` under the same rules.
+
+**GPU5c.** `Device.multisampled_depth(width, height, format)` creates a
+four-sample depth or depth/stencil attachment for `Depth24Plus` or
+`Depth24PlusStencil8`, with no sampling or copy capability.
+`CommandEncoder.begin_render_resolve` and `begin_render_resolve_depth` clear
+four-sample attachments and resolve the color attachment into a matching
+single-sample `Texture`; the depth attachment must match the color
+attachment's device, dimensions and sample count. The multisampled color and
+depth contents are discarded at pass end. Multisampled color and depth
+pipelines accept depth/stencil state, and alpha-to-coverage accepts
+`Rgba16Float` as well as `RGBA8`/`BGRA8`.
 
 `TextureUsage.storage_binding()` opts a 2D RGBA8Unorm texture into write-only
 compute access. It permits one layer, one mip and one sample, and may combine
@@ -165,6 +227,10 @@ in WGSL. The pipeline can have one storage texture slot alongside normal
 resources. `BindGroupBuilder.storage_texture` accepts its matching owned
 view, not an ordinary sample view. Explicit slot metadata survives retrieval
 from the pipeline. Inferred layouts and render passes cannot bind this kind.
+
+Explicit layouts may declare one or more `BindingType.AccelerationStructure`
+slots with `ShaderStage.Compute`; `BindGroupBuilder.acceleration_structure`
+binds the matching `Tlas`. This falls under GPU4b.
 
 Explicit layouts may use `BindingType.DynamicUniform` for uniform records
 or `BindingType.DynamicStorage` for writable compute storage. Give offsets

@@ -5,9 +5,22 @@
 priv use std.list.resize
 
 priv use commands.{Buffer, CommandBuffer, CommandEncoder, MapMode}
-priv use drawing.{MultisampledColor, Sampler, Texture, TextureView}
+priv use drawing.{MultisampledColor, MultisampledDepth, Sampler, Texture, TextureView}
 priv use ffi_web.{WEBGPU, WebRequest, web_call, web_id, web_quote, web_start, web_start_data, web_text, web_u32}
-priv use gpu.{Adapter, Backend, Device, Features, GpuError, Instance, Power, Queue, Selection, handle, invalid}
+priv use gpu.{
+    Adapter,
+    Backend,
+    Device,
+    Features,
+    GpuError,
+    Instance,
+    MemoryHints,
+    Power,
+    Queue,
+    Selection,
+    handle,
+    invalid,
+}
 priv use mask.{R8Mask, Rg8Texture}
 priv use pipelines.{
     BindGroup,
@@ -92,6 +105,11 @@ Adapter {
         required: Features = Features.none(),
         max_buffer_size: u64 = 0,
     ): Result<DeviceRequest, GpuError> {
+        if required.ray_query {
+            return Result.Err(
+                invalid("Adapter.request_device_browser", "ray queries are not available in this provider"),
+            )
+        }
         let header = format(
             "{{\"op\":\"request_device\",\"adapter\":{},\"required\":{},\"maxBufferSize\":{}}}",
             unsafe { web_id(self.handle.ptr) },
@@ -122,6 +140,7 @@ DeviceRequest {
                     selection: self.selection,
                     required: self.required,
                     max_buffer_size: self.max_buffer_size,
+                    hints: MemoryHints.performance(),
                     atlas_table: List<CPtr<CVoid>>.new(),
                 })),
         }
@@ -526,6 +545,14 @@ TextureView {
 }
 
 MultisampledColor {
+    /// Borrow the opaque ID for the instance's JavaScript WebGPU object.
+    /// Use only with the same loader and while the Carrot owner is live.
+    unsafe fn browser_handle(&self): Option<u32> {
+        object_id(self.handle.ptr)
+    }
+}
+
+MultisampledDepth {
     /// Borrow the opaque ID for the instance's JavaScript WebGPU object.
     /// Use only with the same loader and while the Carrot owner is live.
     unsafe fn browser_handle(&self): Option<u32> {
