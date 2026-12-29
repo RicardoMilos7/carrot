@@ -3392,6 +3392,7 @@ fn emit_program_with_sidecar(
         library_functions: Default::default(),
         local_prefix: "carrot.cgu".to_string(),
         library: matches!(product, Product::Library(_)),
+        shared_library_runtime: false,
         profile_alloc: options.profile_alloc,
         profile_cpu: options.profile_cpu,
     };
