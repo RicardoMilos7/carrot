@@ -320,7 +320,10 @@ is on top of that one state, and reads one file for all of the official packages
 (CL14). Beside them, `official-<key>.bundle`, named by the first key of the chain, lists the libraries in order: each
 package's name, key, content, root module, dependencies, and native libraries. `CARROT_MAKE_BUNDLE=1` makes it: the
 release script builds a program that uses every official package with it, in each of the three ways
-(`docs/releasing.md`).
+(`docs/releasing.md`). While that bundle is made, the compiler reports each package on standard error as it checks
+it (`compiling package` followed by the package name in backticks) and as its archive finishes (`compiled package`
+and the name), and the release script passes the compiler's output through so a long release build shows its
+progress.
 
 A program that uses official packages is checked against the whole bundle when it fits: every official package the
 program uses is in it, and adding the others to the program's packages gives the chain the bundle's keys. The packages
@@ -340,7 +343,7 @@ changes. A packaged compiler is known by its content instead: `lib/carrot/compil
 SHA-256, and is ignored when the size is not that of the executable beside it. Compiling `std` twice gives the same
 bytes, so a release stays reproducible (`docs/releasing.md`).
 Tests: `a_packaged_compiler_uses_the_std_it_came_with`, `a_packaged_compiler_uses_the_official_packages_it_came_with`,
-which also checks that an edited official package is compiled again, and
+which also checks the per-package progress and that an edited official package is compiled again, and
 `an_unused_official_package_that_reads_an_annotation_leaves_a_programs_libraries_alone`
 (`crates/carrot_driver/tests/library_code.rs`).
 

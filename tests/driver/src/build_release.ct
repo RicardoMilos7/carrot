@@ -1,6 +1,8 @@
 use std.env
 use std.fs
+use std.process.{Command, Stdio}
 use std.thread
+use std.time.{Duration, sleep}
 
 use compress.gzip
 use crypto.{sha256}
@@ -751,18 +753,63 @@ fn is_official_bundle_package_br(packages: str, name: str): bool {
         && is_file(format("{}/{}/src/{}.ct", packages, name, name).as_str())
 }
 
-/// Runs the staged compiler with the words of `line` in `work`; false, after saying why, when it fails.
+/// Runs the staged compiler with the words of `line` in `work`, letting its stdout and stderr through as it writes
+/// them so the per-package bundle progress shows during a long build; false, after saying why, when it fails.
 fn compile_libraries_br(compiler: str, line: str, work: str, envs: &List<String>, timeout: i64): bool {
-    let mut args = List<String>.new()
+    let mut cmd = Command.new(compiler)
     for word in line.split(" ") {
-        args.push(word.to_string())
+        cmd.arg(word.as_str())
     }
-    let made = run_command(compiler, &args, work, envs, "", timeout)
-    if made.code != Option.Some(0) {
-        die_br(format("carrot {} failed: {}{}", line, made.stdout, made.stderr).as_str())
-        return false
+    if work.len() > 0 {
+        cmd.cwd(work)
     }
-    true
+    for entry in envs.iter() {
+        match entry.find('=') {
+            Option.Some(at) => {
+                let key = entry.get(0, at).unwrap()
+                let value = entry.get(at + 1, entry.len()).unwrap()
+                cmd.env(key, value)
+            }
+            Option.None => { cmd.env(entry.as_str(), "") }
+        }
+    }
+    cmd.stdin(Stdio.Null)
+    cmd.stdout(Stdio.Inherit)
+    cmd.stderr(Stdio.Inherit)
+    let mut child = match cmd.spawn() {
+        Result.Ok(child) => child,
+        Result.Err(e) => {
+            die_br(format("cannot run carrot {}: {}", line, e).as_str())
+            return false
+        }
+    }
+    let mut ticks: i64 = 0
+    let limit: i64 = if timeout < 1 { 600 } else { timeout * 20 }
+    loop {
+        match child.try_wait() {
+            Result.Ok(Option.Some(status)) => {
+                if !status.success() {
+                    die_br(format("carrot {} failed", line).as_str())
+                    return false
+                }
+                return true
+            }
+            Result.Ok(Option.None) => {
+                if ticks >= limit {
+                    let _ = child.kill()
+                    let _ = child.wait()
+                    die_br(format("carrot {} timed out after {} seconds", line, timeout).as_str())
+                    return false
+                }
+                sleep(Duration.from_millis(50))
+                ticks = ticks + 1
+            }
+            Result.Err(e) => {
+                die_br(format("carrot {} failed: {}", line, e).as_str())
+                return false
+            }
+        }
+    }
 }
 
 // ---- Deterministic ustar + gzip archive writer --------------------------------------------------

@@ -450,6 +450,9 @@ fn library_rounds<'a>(
             Some((sema, state)) => (sema, Some(state)),
             None => (Sema::empty(EntryMode::Build, traces, sources), None),
         };
+        if library::make_bundle() {
+            eprintln!("compiling package `{}`", package.name);
+        }
         match check_library(before, packages, count, memory, cache) {
             Some(mut sema) => {
                 let embedded = sema.globals.embedded.borrow().clone();

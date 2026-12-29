@@ -570,6 +570,8 @@ fn check_release(_args: &List<String>): i32 {
             "SOURCE_DATE_EPOCH",
             "gzip.compress",
             "sha256_of_br",
+            "cmd.stdout(Stdio.Inherit)",
+            "cmd.stderr(Stdio.Inherit)",
         ] {
             checker.bump()
             if !release_text.contains(needle) {

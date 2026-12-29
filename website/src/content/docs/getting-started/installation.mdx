@@ -88,6 +88,8 @@ when the branch has not moved it prints the installed version and builds nothing
 the downloaded source archive, unpacked source, and Cargo build directories are removed; only the local release root
 that `component add` reads is kept. Select it with `carrot +main ...` or make it the default with
 `carrot toolchain default main`. `carrot toolchain remove main` removes the toolchain and its local release root.
+While the release build compiles the official packages, it prints a `compiling package` line naming each package as
+it starts, so the long build shows its progress.
 
 `carrot --version` reports the compiler of the selected toolchain; `carrot toolchain self show` reports the toolchain
 manager's own version. Updating to a stable release also updates the installed `carrot` and `carrot-lsp` proxies, and

@@ -604,6 +604,7 @@ impl Libraries<'_> {
             plan.pending.iter().map(|p| (p.layer_index, p.stem.as_str(), p.started)).collect();
         let stored: std::sync::Mutex<Vec<Option<SavedArchive>>> =
             std::sync::Mutex::new((0..plan.pending.len()).map(|_| None).collect());
+        let progress = library::make_bundle();
         let batch_result = crate::timings::codegen_batch(
             &jobs,
             threads,
@@ -611,16 +612,20 @@ impl Libraries<'_> {
             |idx, program, res| {
                 let (layer_index, stem, started) = meta[idx];
                 let before = &layers[..layer_index];
+                let package = layers[layer_index].package.as_str();
                 let saved = match res {
                     Ok(emitted) => {
                         if verbose {
-                            report_direct_archive(&layers[layer_index].package, emitted);
+                            report_direct_archive(package, emitted);
                         }
                         store_archive(self.checked, self.parsed, before, stem, program, emitted)
                             .map(|s| (s, started.elapsed()))
                     }
                     Err(e) => Err(e.clone()),
                 };
+                if progress && saved.is_ok() {
+                    eprintln!("compiled package `{package}`");
+                }
                 stored.lock().expect("a codegen thread panicked")[idx] = Some(saved);
             },
         );
@@ -719,6 +724,7 @@ impl Libraries<'_> {
             std::sync::Mutex::new((0..plan.pending.len()).map(|_| None).collect());
         let prog_started = std::time::Instant::now();
         let prog_elapsed: std::sync::Mutex<Option<std::time::Duration>> = std::sync::Mutex::new(None);
+        let progress = library::make_bundle();
         let mut results = crate::timings::codegen_batch(
             &jobs,
             opts.jobs,
@@ -730,16 +736,20 @@ impl Libraries<'_> {
                 }
                 let (layer_index, stem, started) = meta[idx];
                 let before = &layers[..layer_index];
+                let package = layers[layer_index].package.as_str();
                 let saved = match res {
                     Ok(emitted) => {
                         if verbose {
-                            report_direct_archive(&layers[layer_index].package, emitted);
+                            report_direct_archive(package, emitted);
                         }
                         store_archive(self.checked, self.parsed, before, stem, program, emitted)
                             .map(|s| (s, started.elapsed()))
                     }
                     Err(e) => Err(e.clone()),
                 };
+                if progress && saved.is_ok() {
+                    eprintln!("compiled package `{package}`");
+                }
                 stored.lock().expect("a codegen thread panicked")[idx] = Some(saved);
             },
         )?;
