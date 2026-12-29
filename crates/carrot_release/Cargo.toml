@@ -1,0 +1,10 @@
+[package]
+name = "carrot_release"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+carrot_sha256.workspace = true
+miniz_oxide = "=0.9.1"
+crc32fast = "=1.5.6"

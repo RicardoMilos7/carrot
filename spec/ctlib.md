@@ -310,16 +310,17 @@ Tests: `an_edit_in_a_private_body_of_a_dependency_compiles_that_package_and_link
 ## Releases
 
 **CL17. A release comes with `std` and the official packages compiled.** A release archive has, in `lib/carrot` beside
-the compiler, the files a first development build, release build, and test run would make for `std`, and for a program
-that uses every official package: the *bundle*. A fresh installation checks and compiles none of them, whichever
-official packages a program uses. The compiler looks there before the cache.
+the compiler, the files a release build would make for `std`, and for a program that uses every official package: the
+*bundle*. A fresh installation checks and compiles none of them for a release build, whichever official packages a
+program uses; development and test builds compile their own archives into the user cache. The compiler looks there
+before the cache.
 
 The bundle is one chain (CL13): `std`, then every official package. Only its last library keeps a checked state (CL12),
 written whole and not on top of the others; those keep their package and what it was built from. A program's own chain
 is on top of that one state, and reads one file for all of the official packages. Each library's archive is made too
 (CL14). Beside them, `official-<key>.bundle`, named by the first key of the chain, lists the libraries in order: each
 package's name, key, content, root module, dependencies, and native libraries. `CARROT_MAKE_BUNDLE=1` makes it: the
-release script builds a program that uses every official package with it, in each of the three ways
+release script builds a program that uses every official package with it, once, in the release profile
 (`docs/releasing.md`). While that bundle is made, the compiler reports each package on standard error as it checks
 it (`compiling package` followed by the package name in backticks) and as its archive finishes (`compiled package`
 and the name), and the release script passes the compiler's output through so a long release build shows its

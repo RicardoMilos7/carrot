@@ -114,7 +114,7 @@ target/carrot_test_driver check_verbosity          check `-q`/`--quiet` and `-v`
 target/carrot_test_driver check_ctlib             check that builds with the checked and compiled libraries say and do what builds from source do (spec/ctlib.md, CL18); `-j N` sets its workers
 target/carrot_test_driver check_profiles          check named build profiles: inheritance, settings, overflow, debug info, per-package overrides
 target/carrot_test_driver check_release           check the release workflow, archives, checksums, installers, and version policy
-target/carrot_test_driver build_release   build, smoke-test, and package one release target (--verify-reproducible)
+carrot release                            build, smoke-test, and package one release target (--verify-reproducible)
 cargo fmt --all --check            formatting
 cargo clippy --all-targets -- -D warnings
 cargo test                         unit tests
@@ -274,6 +274,7 @@ crates/                   carrot_diag, carrot_syntax, carrot_tir, carrot_sema,
                           carrot_query (the query-based compiler library),
                           carrot_pkg (the package resolver: git dependencies, `carrot.lock`, `carrot add`),
                           carrot_toolchain (`carrot toolchain` and the `carrot` proxy), carrot_sha256 (SHA-256),
+                          carrot_release (`carrot release`: release archives and checksums),
                           carrot_ctlib (the `.ctlib` compiled-library format, spec/ctlib.md),
                           carrot_lsp (the language server behind `carrot lsp`),
                           carrot_refactor (the refactoring engine: `carrot ssr` and `carrot refactor`, spec/refactor.md),

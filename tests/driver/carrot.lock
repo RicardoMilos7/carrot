@@ -5,14 +5,7 @@ version = 1
 [[package]]
 name = "carrot_test_driver"
 version = "0.1.0"
-dependencies = ["compress", "crypto", "tempfile"]
-
-[[package]]
-name = "compress"
-version = "0.1.0"
-source = "official"
-checksum = "sha256:393ae8f8073e6513d9c9239e7f86f6c58b4be9cdc1e71413a7a8008e56c18cb6"
-dependencies = []
+dependencies = ["crypto", "tempfile"]
 
 [[package]]
 name = "crypto"

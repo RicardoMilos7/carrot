@@ -156,6 +156,7 @@ dependencies = [
  "carrot_pkg",
  "carrot_query",
  "carrot_refactor",
+ "carrot_release",
  "carrot_repl",
  "carrot_rustgen",
  "carrot_sha256",
@@ -274,6 +275,15 @@ dependencies = [
  "carrot_diag",
  "carrot_query",
  "carrot_syntax",
+]
+
+[[package]]
+name = "carrot_release"
+version = "0.13.2"
+dependencies = [
+ "carrot_sha256",
+ "crc32fast",
+ "miniz_oxide",
 ]
 
 [[package]]

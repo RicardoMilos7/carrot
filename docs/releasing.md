@@ -29,7 +29,7 @@ outside a git checkout still reports where it came from.
 
 | Channel | Built by | Version | Published? |
 | --- | --- | --- | --- |
-| `dev` | a local `cargo build`, or `carrot_test_driver build_release` without `--channel` | the manifest version | never |
+| `dev` | a local `cargo build`, or `carrot release` without `--channel` | the manifest version | never |
 | `nightly` | the weekly schedule or a manual workflow run | `<manifest>-nightly.YYYYMMDD` | only when a manual run sets `publish`, as a prerelease |
 | `stable` | a push of a `vMAJOR.MINOR.PATCH` tag | exactly the manifest version | yes |
 
@@ -86,7 +86,8 @@ Five native targets are built, each on a hosted runner of the same architecture 
 | `x86_64-pc-windows-msvc` | `windows-2025` |
 | `aarch64-pc-windows-msvc` | `windows-11-arm` |
 
-Each job runs `target/carrot_test_driver build_release --target <triple> --out dist`, which
+Each job runs `target/release/carrot release --target <triple> --out dist` (the packager lives in the Rust
+`carrot_release` crate and is the `carrot release` command), which
 
 1. builds the compiler, the toolchain manager, and `carrot-lsp` with `cargo build --release --locked -p carrot_driver
    -p carrot_toolchain -p carrot_lsp` and the pinned toolchain; native `x86_64-unknown-linux-gnu`
@@ -96,10 +97,11 @@ Each job runs `target/carrot_test_driver build_release --target <triple> --out d
 3. smoke-tests `carrot build`, `carrot run`, and `carrot test` on a small program; the Linux x86-64
    binary also runs it with `--backend=cranelift` and `--jit`; packaging the alternative backend does not
    change which backend handles optimized Carrot program builds;
-4. compiles `std` and then every official package with the compiler it packages, for development builds, release
-   builds, and tests, so a fresh installation does not (`spec/ctlib.md`, CL17): a program that uses them all is built
-   with `CARROT_MAKE_BUNDLE=1`, which takes a few minutes and about 4 GB of memory and streams a `compiling package`
-   line naming each package as it goes;
+4. compiles `std` and then every official package once, in the release profile, with the compiler it packages, so a
+   fresh installation does not have to for a release build (`spec/ctlib.md`, CL17): a program that uses them all is
+   built with `CARROT_MAKE_BUNDLE=1`, which takes a few minutes and about 4 GB of memory and streams a
+   `compiling package` line naming each package as it goes; other profiles compile their own archives into the user
+   cache on first use;
 5. writes `carrot-<version>-<target>.tar.gz`, one archive per optional component, and their SHA-256 checksums.
 
 The toolchain manager's `main` channel runs this same build locally from the latest commit of the main branch
@@ -117,14 +119,12 @@ or unavailable compatible archive is rebuilt in the user cache, not the installe
 Do not set `CARROT_DIRECT_ARCHIVES` on only one side of the reproducibility comparison: the
 whole-module and direct policies deliberately use distinct archive keys and may choose different member partitions.
 
-The hosted jobs run the package passes one at a time (`CARROT_RELEASE_PACKAGE_JOBS=1`): two passes at once ran the
-Linux runners out of memory as the official packages grew. A local build with more memory can set 2 to overlap the
-optimized pass with the development and test passes, splitting the compiler threads between the two processes. The
-optimized worker then uses its own staged compiler, working directory and cache, seeded with the same standard
-library; the packager joins both workers and compares shared cache files byte for byte before building an archive,
-and a conflict aborts the merge.
-The packager explicitly builds its archive seeds with LLVM: an eligible Cranelift dev executable
-can otherwise succeed without having produced the std or official native archives being packaged.
+The packager compiles the standard library and the official package bundle once each, in the release profile, without
+a test pass, and prints a line as each step starts and finishes: compiling, packaging the archive, compressing it
+(with the byte count and gzip level), and checking the checksums. Archives compress at gzip level 1: packaging stays
+fast and the archives are slightly larger than with the slow maximum-compression level. The packager explicitly
+builds its archive seeds with LLVM: an eligible Cranelift dev executable can otherwise succeed without having
+produced the std or official native archives being packaged.
 
 The archive is uniform across platforms (`.tar.gz`, not `.zip`) so one packaging path and one installer shape cover
 all five. Its layout is:
@@ -137,8 +137,8 @@ carrot-<version>-<target>/
   README.md
   docs/error-codes.md
   docs/lints.md
-  lib/carrot/       (`std` and the bundle of the official packages, checked and compiled, and the hash of the
-                    compiler they are for; about 80 MB of the archive, 5 MB of it `std`)
+  lib/carrot/       (`std` and the bundle of the official packages, checked and compiled for release, and the hash of
+                    the compiler they are for; about 80 MB of the archive, 5 MB of it `std`)
   packages/         (the official packages, spec/packages.md; the compiler finds them beside itself)
 ```
 
@@ -147,14 +147,14 @@ Each target also gets the optional components of `spec/toolchain.md` (TC10) as s
 `SHA256SUMS`. The release job requires all five compiler archives and every component archive.
 
 **Runtime requirement.** Development builds link LLVM 23 as a shared library (the static Windows archives crash in a
-dynamic-CRT Rust binary). Release builds on Linux and macOS link it statically: `carrot_test_driver build_release` sets
+dynamic-CRT Rust binary). Release builds on Linux and macOS link it statically: `carrot release` sets
 `CARROT_STATIC_LLVM=1`, `crates/carrot_driver/build.rs` passes the archives `llvm-config --link-static --libs` names
 and the C++ runtime as link arguments of the `carrot` binary (they must come after `inkwell` and `llvm-sys` on the
 link line; a native library declared by `carrot_codegen` comes before them and leaves symbols unresolved on arm64
 Linux), and the script fails the build if `ldd` or `otool -L` still lists an LLVM library. The binary is about 70 MB
 and needs only the system C and C++ libraries (`libz`, `libzstd`, `libstdc++` on Linux), plus the `cc` that linking
 programs needs anyway; the archive stays under 30 MB. The Windows archives carry the `LLVM-C.dll` from the LLVM 23
-release the build linked against (found through `LLVM_SYS_231_PREFIX`, or `--llvm-dll`; `build_release` refuses to
+release the build linked against (found through `LLVM_SYS_231_PREFIX`, or `--llvm-dll`; `carrot release` refuses to
 package a Windows build without it), and `install.ps1` installs it beside `carrot.exe`. Linking programs on Windows
 still needs the MSVC `cl`. A static Windows build is wired but unproven: `CARROT_STATIC_LLVM=1` there builds with
 `-C target-feature=+crt-static` and links the `LLVM*.lib` archives, so try it in a dry-run release before relying on it.
@@ -185,7 +185,7 @@ A release build is made reproducible rather than merely repeatable:
   builder identity;
 - compiling `std` and the official packages twice gives the same files: nothing in them records a time, a path, or the
   installation (the packages' files have portable names, CL19), and the compiler they are for is named by its SHA-256;
-- `target/carrot_test_driver build_release --verify-reproducible` copies the tree to a second path, builds both copies into separate
+- `target/release/carrot release --verify-reproducible` copies the tree to a second path, builds both copies into separate
   target directories, and requires the two archives to have the same SHA-256. This is a local check: the release workflow
   does not run it.
 
@@ -245,7 +245,7 @@ for above the generated notes.
    new workspace versions, and commit both.
 2. Run the full local gate: `cargo fmt --all --check`, `cargo clippy --all-targets -- -D warnings`,
    `cargo test --workspace`, `tests/driver` and `tests/driver --release`, `carrot_test_driver check_release`, and
-   `target/carrot_test_driver build_release --verify-reproducible`.
+   `target/release/carrot release --verify-reproducible`.
 3. Run the release workflow by hand with `publish: false` and inspect the five archives and `SHA256SUMS`.
    Install the Linux archive with `install.sh` and run `carrot build/run/test` on a sample
    package.
@@ -263,8 +263,8 @@ Every item below is automated; run it before the first real tag and after a chan
 | --- | --- | --- |
 | Policy and scripts | `carrot_test_driver check_release` | `No problems.` |
 | Version metadata | `target/debug/carrot --version` | six lines, and `channel:` is `dev` for a local build |
-| Local package | `target/carrot_test_driver build_release --target <host> --out dist` | an archive and two checksum files; the script's smoke test passes |
-| Reproducibility | `target/carrot_test_driver build_release --verify-reproducible` | `reproducible: <same SHA-256>` for two checkout paths |
+| Local package | `target/release/carrot release --target <host> --out dist` | an archive and two checksum files; the script's smoke test passes |
+| Reproducibility | `target/release/carrot release --verify-reproducible` | `reproducible: <same SHA-256>` for two checkout paths |
 | Install rehearsal | `CARROT_RELEASE_DIR=$PWD/dist CARROT_VERSION=<v> CARROT_INSTALL_DIR=$PWD/bin sh install.sh` | the installed compiler prints `<v>`; a sample `build`, `run`, and `test` pass |
 | Checksum refusal | append a byte to the archive and rerun the installer | `checksum mismatch`, non-zero exit, nothing installed |
 | Dry run | Actions → Release → Run workflow, `publish` unchecked | five artifacts, a verified `SHA256SUMS`, no GitHub release |

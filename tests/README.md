@@ -356,14 +356,15 @@ as they happen, so a run that is killed still shows which tests were running.
 
 ### All Python test scripts migrated (issue #1446)
 
-Every `tests/check_*.py` black-box check, `tests/run_tests.py`, `tests/pkgcheck.py`, `tests/build_release.py`,
+Every `tests/check_*.py` black-box check, `tests/run_tests.py`, `tests/pkgcheck.py`, (the former `tests/build_release.py`
+is now the Rust `carrot release` command),
 `tests/harness.py`, and every `tests/*/regenerate.py` fixture generator is now part of `carrot_test_driver`
 (`tests/driver/src/`), with no `.py` files remaining under `tests/`:
 
 - **Checks and conformance runner:** `carrot_test_driver` (`tests/driver/src/`) runs the conformance suite and
   all `check_*` commands directly in Carrot.
-- **Release packager:** `carrot_test_driver build_release` (`tests/driver/src/build_release.ct`) builds,
-  smoke-tests, packages, and checksums release archives.
+- **Release packager:** `carrot release` (`crates/carrot_release`, formerly the `tests/driver/src/build_release.ct`
+  command) builds, smoke-tests, packages, and checksums release archives.
 - **Fixture generators:** `regen_tls`, `regen_uuid`, `regen_x509`, `gen_encoding_reference`, `gen_int_std`,
   `gen_atomic_std`, and the independent-oracle generators `regen_crypto`, `regen_bignum`, `regen_math`,
   `regen_compress`, `regen_archive` (which keep their external oracles as embedded snippets in
