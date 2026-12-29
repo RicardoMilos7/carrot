@@ -47,6 +47,7 @@ mod perf_metrics;
 mod pkg_query;
 mod platform;
 mod profile;
+mod progress;
 mod refactor;
 mod registry;
 mod relink;
@@ -1281,6 +1282,10 @@ fn driver_main() -> ExitCode {
     };
     args.profile = profile;
     args.profile.wasm_stack_size = args.wasm_stack_size;
+    let verbose = args.verbose && matches!(args.command.as_str(), "build" | "run");
+    let status = matches!(args.command.as_str(), "build" | "run")
+        .then(|| progress::settings(&args.diagnostics, verbose))
+        .flatten();
     let emit = (!args.emit.is_empty()).then(|| emit::Emit {
         kinds: args.emit.clone(),
         asm_syntax: args.asm_syntax,
@@ -1315,7 +1320,8 @@ fn driver_main() -> ExitCode {
         jobs: jobs_or_default(args.jobs),
         sanitize: args.sanitize,
         fuzz_target: None,
-        verbose: args.verbose && matches!(args.command.as_str(), "build" | "run"),
+        verbose,
+        status,
     };
     if args.command == "test"
         && args.backend == Some(dev_backend::Backend::Cranelift)
@@ -1801,6 +1807,7 @@ fn run(args: &Args, options: &CompileOptions) -> ExitCode {
         Ok(compiled) => compiled.exe,
         Err(code) => return code,
     };
+    progress::running(options.status.as_deref(), &exe.display().to_string());
     let trace_path = args.profile_alloc.then(|| dir.path.join("alloc_profile.bin"));
     let mut cmd = match program_command(&exe) {
         Ok(command) => command,
@@ -1920,6 +1927,7 @@ fn run_example(args: &Args, options: &CompileOptions, name: &str) -> ExitCode {
         Ok(compiled) => compiled.exe,
         Err(code) => return code,
     };
+    progress::running(options.status.as_deref(), &exe.display().to_string());
     let mut cmd = match program_command(&exe) {
         Ok(command) => command,
         Err(error) => {
@@ -2025,6 +2033,9 @@ pub(crate) struct CompileOptions<'a> {
     /// `-v` on `carrot build` and `carrot run`: print each phase of the compilation and each codegen unit, with its
     /// time, to standard error (`spec/build-tool.md`). Quiet output (`-q`) is in the diagnostic options.
     pub(crate) verbose: bool,
+    /// Default progress output (`spec/build-tool.md`, BT8): the command-level configuration on the options passed to
+    /// a command, replaced by a fresh per-unit status when a compilation starts.
+    pub(crate) status: Option<std::sync::Arc<progress::Status>>,
 }
 
 /// What a successful compilation produced: the executable, its `test` blocks and `bench` blocks (empty for a
@@ -2697,6 +2708,8 @@ fn compile_under_policy(
     script_library: bool,
     test_policy: Option<dev_backend::TestPolicy>,
 ) -> Result<Compiled, ExitCode> {
+    let unit_options = progress::with_progress(options, "Compiling", target);
+    let options = &unit_options;
     let record_timings = timings::is_active();
     let unit_start = if record_timings { timings::session_elapsed() } else { std::time::Duration::ZERO };
     let unit_instant = std::time::Instant::now();
@@ -2735,6 +2748,7 @@ fn compile_under_policy(
             eprintln!("compiling {}", target.display());
             eprintln!("phase cache: the executable is up to date, so the front end, codegen, and link are skipped");
         }
+        progress::announce(options);
         if !options.diagnostics.quiet && !hit.warnings.is_empty() {
             eprint!("{}", hit.warnings);
         }
@@ -2752,6 +2766,7 @@ fn compile_under_policy(
                 generic_instances: timings::GenericInstancesSummary::default(),
             });
         }
+        progress::finish(options);
         return Ok(Compiled::program(out_path));
     }
     let opened = if script_library {
@@ -2762,7 +2777,11 @@ fn compile_under_policy(
         let opened = open_front_end(target, options, &SourceOverrides::new(), bin)?;
         // Only a dependency's private bodies changed: the program's own code is up to date (`spec/ctlib.md`, CL16).
         match relink::attempt(target, output_dir, output, options, opened, automatic_cranelift)? {
-            relink::Attempt::Linked(compiled) => return Ok(compiled),
+            relink::Attempt::Linked(compiled) => {
+                progress::announce(options);
+                progress::finish(options);
+                return Ok(compiled);
+            }
             relink::Attempt::Full(opened) => opened,
         }
     };
@@ -2967,6 +2986,7 @@ fn compile_under_policy(
         fuzz_sites,
         build_inputs: std::mem::take(&mut program.build_inputs),
     };
+    progress::finish(options);
     // Dropping the syntax trees of every module takes longer than the process has left (issue #1117).
     forget_on_exit((loaded, files, parsed, sources, program, diags, rust_libs));
     Ok(compiled)
@@ -3392,6 +3412,7 @@ fn emit_program_with_sidecar(
                 &object,
                 &mut opts,
                 options.verbose,
+                options.status.as_deref(),
             )
             .map_err(fail)?
     } else {
@@ -3402,9 +3423,17 @@ fn emit_program_with_sidecar(
             && let Some(precompiled) = program.precompiled.as_ref()
         {
             let checking = carrot_codegen::uses_checking_allocator(program);
-            let _ = libraries.archives(precompiled.layers.len(), checking, sources, &opts, options.verbose);
+            let _ = libraries.archives(
+                precompiled.layers.len(),
+                checking,
+                sources,
+                &opts,
+                options.verbose,
+                options.status.as_deref(),
+            );
         }
         // A large program is split into codegen units compiled on several threads, one object each (issue #334).
+        progress::announce(options);
         let started = std::time::Instant::now();
         let emitted = carrot_codegen::emit_object_timed(program, sources, stem, &object, &opts).map_err(fail)?;
         (None, emitted, started.elapsed())

@@ -44,6 +44,23 @@ $ carrot build -o hello hello.ct
 $ carrot check .
 ```
 
+`build` and `run` print Cargo's basic status lines to a terminal's standard error while they work, so a large
+compilation does not look stuck:
+
+```console
+$ carrot build .
+   Compiling helper
+   Compiling hello v0.1.0 (/path/to/hello)
+    Finished `dev` profile [unoptimized] target(s) in 1.24s
+```
+
+When a dependency library's code has to be compiled too (for example `std` or a path dependency with no cached archive),
+it gets its own `Compiling <name>` line before the entry package. `carrot run` prints ``Running `<program>` `` before
+the program starts. `check` prints no progress lines. `CARROT_PROGRESS=always` prints the lines when standard error is
+not a terminal, and `CARROT_PROGRESS=never` turns them off. `-q` keeps only errors, `-v` replaces the status lines with
+each phase and codegen unit and its time, and non-human diagnostic formats emit no status lines so their output stays
+machine-readable. See `spec/build-tool.md` (BT8).
+
 Development, release, and test builds for the same target reuse the checked libraries when the dependencies and
 features are unchanged. Switching to `--release` still compiles optimized library code, but does not check the
 libraries again. Release builds still omit error trace frames.
@@ -342,7 +359,7 @@ The option comes before the manifest, and among packages the largest value appli
 Settings are read with the following precedence (highest to lowest):
 
 1. CLI flags (`-j`, `--offline`, `--registry`, `--color` / `--no-color`, `--token`)
-2. Environment variables (`CARROT_TARGET_DIR`, `CARROT_JOBS`, `CARROT_OFFLINE`, `CARROT_REGISTRY`, `CARROT_NICE`, `CARROT_COLOR` / `NO_COLOR`, `CARROT_REGISTRY_TOKEN`)
+2. Environment variables (`CARROT_TARGET_DIR`, `CARROT_JOBS`, `CARROT_OFFLINE`, `CARROT_REGISTRY`, `CARROT_NICE`, `CARROT_COLOR` / `NO_COLOR`, `CARROT_PROGRESS`, `CARROT_REGISTRY_TOKEN`)
 3. `CARROT_CONFIG` (explicit path to a `config.toml` file)
 4. Project `.carrot/config.toml` (package or workspace root)
 5. User `<CARROT_HOME>/config.toml`

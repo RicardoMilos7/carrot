@@ -379,6 +379,7 @@ pub(crate) fn run(words: &[String]) -> ExitCode {
         sanitize: Default::default(),
         fuzz_target: None,
         verbose: false,
+        status: None,
     };
     let built = match compile(&target, &dir.path, Some(&exe), &options) {
         Ok(built) => built,

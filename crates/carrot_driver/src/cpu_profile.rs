@@ -1123,6 +1123,7 @@ pub(crate) fn run(rest: &[String]) -> ExitCode {
         sanitize: Default::default(),
         fuzz_target: None,
         verbose: false,
+        status: None,
     };
     if static_mode {
         if let Err(code) = compile(&target, &dir.path, None, &options) {

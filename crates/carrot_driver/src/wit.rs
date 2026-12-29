@@ -831,6 +831,7 @@ pub(crate) fn run(
         sanitize: Default::default(),
         fuzz_target: None,
         verbose: false,
+        status: None,
     };
     let front = match front_end(target_path, &options, &SourceOverrides::new()) {
         Ok(front) => front,

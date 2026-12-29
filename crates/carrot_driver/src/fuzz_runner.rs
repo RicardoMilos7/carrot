@@ -90,6 +90,7 @@ pub(crate) fn run(args: &Args) -> ExitCode {
         sanitize,
         fuzz_target: Some(name),
         verbose: false,
+        status: None,
     };
     let exe = binaries.path.join(format!("fuzz-{name}")).with_extension(std::env::consts::EXE_EXTENSION);
     if let Err(code) = compile(&args.target, &binaries.path, Some(&exe), &options) {

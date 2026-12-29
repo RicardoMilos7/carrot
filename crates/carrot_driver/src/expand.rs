@@ -98,6 +98,7 @@ pub(crate) fn run(argv: &[String]) -> ExitCode {
         sanitize: Default::default(),
         fuzz_target: None,
         verbose: false,
+        status: None,
     };
     let FrontEnd { loaded, files, parsed, sources, program, diags, .. } =
         match front_end(&args.target, &options, &SourceOverrides::new()) {

@@ -33,8 +33,9 @@ pub(crate) fn build(
         timings::clear_pending();
         (timings::session_elapsed(), std::time::Instant::now())
     });
-    // What the check finds is kept as a library, not in the memo of the packages checked as the entry.
-    let options = &CompileOptions { mode: EntryMode::Library, incremental: false, ..options.clone() };
+    let base = CompileOptions { mode: EntryMode::Library, incremental: false, ..options.clone() };
+    let unit_options = crate::progress::with_progress(&base, "Compiling", target);
+    let options = &unit_options;
     let opened = open_front_end_impl(target, options, &SourceOverrides::new(), None, false, None)?;
     let FrontEnd {
         loaded,
@@ -87,13 +88,21 @@ pub(crate) fn build(
     {
         let checking = carrot_codegen::uses_checking_allocator(&program);
         let code = library_code::Libraries { checked: &libraries, parsed: &parsed };
-        let archives = code.archives(precompiled.layers.len(), checking, &sources, &opts, options.verbose);
+        let archives = code.archives(
+            precompiled.layers.len(),
+            checking,
+            &sources,
+            &opts,
+            options.verbose,
+            options.status.as_deref(),
+        );
         if !archives.is_some_and(|a| a.layers.iter().any(|layer| layer.package == name)) && !options.diagnostics.quiet {
             eprintln!("note: no compiled code was kept for `{name}`: each program that uses it compiles what it needs");
         }
     } else if options.verbose {
         eprintln!("phase library code `{name}`: not made: this build's options compile it with each program (CL14)");
     }
+    crate::progress::announce(options);
 
     if let Err(message) = libraries.export(name, &parsed, &sources, &program.build_inputs, &output) {
         eprintln!("error: cannot write {}: {message}", output.display());
@@ -113,6 +122,7 @@ pub(crate) fn build(
             generic_instances: timings::GenericInstancesSummary::default(),
         });
     }
+    crate::progress::finish(options);
     forget_on_exit((loaded, files, parsed, sources, program, diags));
     Ok(())
 }

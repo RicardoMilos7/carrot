@@ -165,6 +165,7 @@ pub(crate) fn run(argv: &[String]) -> ExitCode {
         sanitize: Default::default(),
         fuzz_target: None,
         verbose: args.verbose,
+        status: None,
     };
     let mut installed_names = Vec::with_capacity(selected.len());
     for bin in &selected {

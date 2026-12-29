@@ -141,7 +141,7 @@ Supported tables in `config.toml`: `[build]` (`target-dir`, `jobs`, `nice`), `[n
 
 The variables the tool reads are listed on the root help page: `CARROT_CC`, `CARROT_LD`, `CARROT_INCREMENTAL`,
 `CARROT_JOBS`, `CARROT_NICE`, `CARROT_CORE_DUMPS`, `CARROT_HOME`, `CARROT_CONFIG`, `CARROT_TARGET_DIR`, `CARROT_OFFLINE`, `CARROT_REGISTRY`,
-`CARROT_REGISTRY_TOKEN`, `CARROT_COLOR`, `CARROT_CODEGEN_UNITS`, `LLVM_SYS_231_PREFIX`, `COLUMNS`, `FORCE_HYPERLINK`,
+`CARROT_REGISTRY_TOKEN`, `CARROT_COLOR`, `CARROT_PROGRESS`, `CARROT_CODEGEN_UNITS`, `LLVM_SYS_231_PREFIX`, `COLUMNS`, `FORCE_HYPERLINK`,
 and `NO_COLOR`. The build-script environment adds `CARROT`, `CARROT_MANIFEST_DIR`, `CARROT_OUT_DIR`, and
 `CARROT_PROFILE` (`spec/build-scripts.md`, BS3); the release build adds `CARROT_VERSION` and `CARROT_CHANNEL`
 (`docs/releasing.md`).
@@ -164,10 +164,23 @@ and `test` runs the same checked program's test dispatcher. `carrot_test_driver 
 it, checks it, and tests it in one flow, and checks that the unknown-command and out-of-scope-command behavior of
 BT2 holds.
 
-## BT8. Quiet and verbose output
+## BT8. Quiet, verbose, and progress output
 
-`build`, `run`, and `check` take two flags for what they print besides their results (issue #799):
+`build`, `run`, and `check` print Cargo-style progress lines to standard error by default when the diagnostic format is
+human, and take two flags for what they print besides their results (issue #799):
 
+- **Default progress.** When standard error is a terminal, without `-q` or `-v`, `build` and `run` print Cargo's basic
+  status lines: `Compiling <dependency>` for each dependency library whose code is compiled now (such as `std` or a
+  path dependency without a cached archive), then `Compiling <target>` for the entry program, then
+  `` Finished `<profile>` profile [<flags>] target(s) in <seconds>s `` when it succeeds, with `unoptimized` or
+  `optimized` and ` + debuginfo` when debug information is emitted. Dependencies compiled first are listed first. `run`
+  also prints `` Running `<program>` `` before starting the program. `CARROT_PROGRESS=always` prints the lines even when
+  standard error is not a terminal (for CI logs or tests) and `CARROT_PROGRESS=never` turns them off; `auto`, the
+  default, uses the terminal.
+  `check` prints no progress lines, and a build that fails before code generation prints no progress lines either, so
+  diagnostics keep the first line. The lines are colourised only when diagnostics are. Non-human diagnostic formats,
+  `-q`, and `-v` print none of these lines, so JSON and SARIF output stay parsable and the verbose format below is
+  unchanged.
 - `-q`/`--quiet` prints only errors. Warnings and informational notes (such as `note: skipped` for a workspace member
   with no `src/main.ct`) are left out, in every diagnostic format. Errors print as they do without the flag, and a
   SARIF log is still written under `build` and `check`, holding only the errors. A result a command asks for is
@@ -464,3 +477,6 @@ one pool and reads the trace, and by the unit tests of `crates/carrot_jobs`, whi
 `carrot_test_driver check_verbosity` checks BT8 with the fixture packages under `tests/verbosity/`: the quiet output of a
 warning-only package and of a failing one (golden text under `tests/verbosity/golden/`), in every format; the phases
 and the codegen units of `-v` with `-j 1` and `-j 8`; the cached-executable line; and the usage errors.
+`crates/carrot_driver/tests/build_progress.rs` checks the default dependency and entry `Compiling`, `Finished`, and
+`Running` lines of `build` and `run`, their ordering, their suppression by `-q`, `-v`, and non-human formats, the
+failed-build output, and that `check` prints no progress lines.

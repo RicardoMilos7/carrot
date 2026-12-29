@@ -244,6 +244,7 @@ fn document(target: &Path, args: &DocArgs) -> ExitCode {
         sanitize: Default::default(),
         fuzz_target: None,
         verbose: false,
+        status: None,
     };
     // The standard library is documented through an empty program that loads it beside itself: the compiler's own
     // copy is the package, and there is no other way to name it. The directory lives as long as the front end.

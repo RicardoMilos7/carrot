@@ -284,6 +284,7 @@ pub(crate) fn run(argv: &[String]) -> ExitCode {
         sanitize: Default::default(),
         fuzz_target: None,
         verbose: args.verbose,
+        status: None,
     };
     match scope {
         Scope::Standalone => {

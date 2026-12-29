@@ -148,6 +148,7 @@ pub(crate) fn check_fixture(fixture: &Path) -> Result<FixtureOutcome, String> {
         sanitize: Default::default(),
         fuzz_target: None,
         verbose: false,
+        status: None,
     };
     let front = crate::front_end_bin(fixture, &options, &crate::SourceOverrides::new(), None)
         .map_err(|_| format!("failed to run front end on `{}`", fixture.display()))?;

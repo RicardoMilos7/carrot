@@ -310,6 +310,7 @@ fn run_packages(args: &Args, owned: Option<&OwnedTarget>) -> ExitCode {
         sanitize: Default::default(),
         fuzz_target: None,
         verbose: false,
+        status: None,
     };
     // A counter-bearing baseline keeps comparing counters even if --metrics was omitted.
     let probe = args.metrics || baseline.as_ref().is_some_and(|b| b.benches.values().any(|e| e.metrics.is_some()));

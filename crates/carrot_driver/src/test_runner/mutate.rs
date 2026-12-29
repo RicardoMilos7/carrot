@@ -504,6 +504,7 @@ pub(crate) fn run(args: &Args) -> ExitCode {
         sanitize: args.sanitize,
         fuzz_target: None,
         verbose: false,
+        status: None,
     };
     let fe = match front_end(&args.target, &options, &SourceOverrides::default()) {
         Ok(fe) => fe,
