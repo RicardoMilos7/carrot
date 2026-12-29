@@ -108,3 +108,39 @@ impl Origin {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use carrot_diag::{Code, Diagnostic, Severity};
+
+    #[test]
+    fn related_labels_notes_and_edits_keep_their_own_origins() {
+        let mut sources = SourceMap::default();
+        let user_file = sources.add("original.ct".into(), "user\nglue".into());
+        let dep = sources.add("dep.ct".into(), "foreign".into());
+        let authored = Span::new(user_file, 0, 4);
+        let generated = Span::new(user_file, 5, 9);
+        let outside = Span::new(dep, 2, 4);
+        let mut nested = Diagnostic::new(Code::SYNTAX, Severity::Error, generated, "nested");
+        nested.note(outside, "from package dependency");
+        let mut diags = Diagnostics::default();
+        diags
+            .error(Code::SYNTAX, generated, "wrapper against authored declaration")
+            .label(authored, "original application")
+            .note(generated, "startup code")
+            .suggest(generated, "fix glue", "edit")
+            .child(nested);
+        Origin { file: user_file, boundary: 5, path: "generated.ct".into(), text: "glue".into() }
+            .remap(&mut sources, &mut diags);
+        let d = diags.iter().next().unwrap();
+        let relocated = Span::new(FileId(2), 0, 4);
+        assert_eq!(d.span, relocated);
+        assert_eq!(d.labels[0].span, authored);
+        assert_eq!(d.notes[0].span, Some(relocated));
+        assert_eq!(d.suggestions[0].edits[0].span, relocated);
+        assert_eq!(d.children[0].span, relocated);
+        assert_eq!(d.children[0].notes[0].span, Some(outside));
+        assert_eq!(sources.get(relocated.file).path, "generated.ct");
+    }
+}

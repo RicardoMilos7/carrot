@@ -71,3 +71,61 @@ fn entry_uses_package_features_local_modules_and_stable_error_spans() {
     assert!(custom.status.success(), "{}", String::from_utf8_lossy(&custom.stderr));
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn locked_workspace_entry_uses_pinned_git_dependency_after_branch_moves() {
+    // A real local Git remote and an isolated Carrot home; no network or
+    // developer cache. The lock belongs to the workspace root, not to the app.
+    let tmp = std::env::temp_dir().join(format!("carrot-entry-git-{}", std::process::id()));
+    let remote = tmp.join("remote");
+    let workspace = tmp.join("workspace");
+    let app = workspace.join("ui");
+    let home = tmp.join("home");
+    fs::create_dir_all(remote.join("src")).unwrap();
+    fs::create_dir_all(app.join("src")).unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false"])
+            .args(args)
+            .current_dir(&remote)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    fs::write(remote.join("carrot.toml"), "[package]\nname=\"trail_model\"\nversion=\"1.0.0\"\n").unwrap();
+    let api = remote.join("src/trail_model.ct");
+    fs::write(&api, "fn caption(): str { \"pinned\" }\n").unwrap();
+    git(&["init", "-b", "main"]);
+    git(&["add", "."]);
+    git(&["commit", "-m", "original"]);
+    let rev = git(&["rev-parse", "HEAD"]);
+    fs::write(workspace.join("carrot.toml"), "[workspace]\nmembers=[\"ui\"]\n").unwrap();
+    let url = remote.to_string_lossy().replace('\\', "/");
+    fs::write(app.join("carrot.toml"), format!("[package]\nname=\"trail\"\nversion=\"1.0.0\"\n[dependencies]\ntrail_model={{git=\"{url}\",branch=\"main\"}}\n")).unwrap();
+    let entry = app.join("src/main.ct");
+    let glue = tmp.join("generated.ct");
+    fs::write(&entry, "priv use trail_model.caption\npriv fn start(): str { caption() }\n").unwrap();
+    fs::write(&glue, "fn main() { println(start()) }\n").unwrap();
+    let run = |locked: bool| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_carrot"));
+        cmd.env("CARROT_HOME", &home).arg("check").arg(&entry).arg("--entry-append").arg(&glue);
+        if locked {
+            cmd.args(["--offline", "--locked"]);
+        }
+        let output = cmd.current_dir(&app).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    };
+    run(false);
+    let lock = workspace.join("carrot.lock");
+    let before = fs::read_to_string(&lock).unwrap();
+    assert!(before.contains(&rev));
+    assert!(!app.join("carrot.lock").exists());
+    fs::write(&api, "fn changed(): str { \"moved\" }\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-m", "move upstream branch"]);
+    assert_ne!(git(&["rev-parse", "HEAD"]), rev);
+    run(true);
+    assert_eq!(fs::read_to_string(&lock).unwrap(), before);
+    fs::remove_dir_all(tmp).unwrap();
+}
