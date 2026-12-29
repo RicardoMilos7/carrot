@@ -47,7 +47,7 @@ test "a missing item is a problem document" {
 | `Result<T, E>` | `T`, or the error |
 | `Redirect` | `to` (303), `temporary` (307), `permanent` (308), `back(req)` |
 | `Bytes`, `Stream`, `Response` | what you build |
-| `Negotiated<T>` | JSON when `Accept` allows it, else 406 |
+| `Negotiated<T>` | JSON when `Accept` allows it, else 406. The most specific matching media range wins: `application/json;q=0, */*` refuses JSON. Both results vary on `Accept` |
 | `Reply<Json<T>>` | JSON with its own status or headers |
 | `ViewResponse`, `Download`, `Sse` | [pages](/turnip/docs/views/) and [streams](/turnip/docs/realtime/) |
 | `Page<T>`, `CursorPage<T>` | [a page of results](/turnip/docs/data/) |

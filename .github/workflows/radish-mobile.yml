@@ -143,12 +143,16 @@ jobs:
           python3 tests/check_mobile_archives.py --carrot "$CARROT" --llvm-bin "$ndk_bin" --ndk-bin "$ndk_bin"
       - name: Install the pinned GPU providers and link the native app for a physical device
         run: |
+          rustup target add aarch64-linux-android x86_64-linux-android
+          ndk_bin="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$ndk_bin/aarch64-linux-android29-clang"
+          export CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="$ndk_bin/x86_64-linux-android29-clang"
           for triple in aarch64-linux-android x86_64-linux-android; do
             python3 packages/gpu/tools/provider.py --target "$triple" "$RUNNER_TEMP/wgpu/$triple"
           done
           python3 tests/mobile_native/smoke.py link --target aarch64-linux-android \
             --provider "$RUNNER_TEMP/wgpu/aarch64-linux-android/libwgpu_native.so" \
-            --ndk-bin "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+            --ndk-bin "$ndk_bin"
       - name: Package the GPU provider with the Radish CLI
         run: |
           python3 tests/mobile_native/check_packaging.py android --radish "$RADISH" --providers "$RUNNER_TEMP/wgpu"
@@ -243,6 +247,7 @@ jobs:
       - name: Install the pinned GPU providers and link the native app for a physical device
         run: |
           python3 -m unittest discover -s tests/mobile_native
+          rustup target add aarch64-apple-ios aarch64-apple-ios-sim
           for triple in aarch64-apple-ios aarch64-apple-ios-sim; do
             python3 packages/gpu/tools/provider.py --target "$triple" "$RUNNER_TEMP/wgpu/$triple"
           done

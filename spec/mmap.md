@@ -8,6 +8,7 @@ target.os == ...` branches (`const-eval.md`, CE4), so each target references onl
 ```
 struct Mmap : Index<u8>, Send, Sync, Drop {
     fn open(path: str): Result<Mmap, IoError>
+    fn open_range(path: str, offset: u64, len: usize): Result<Mmap, IoError>
     fn len(&self): usize
     fn is_empty(&self): bool
     fn as_slice(&self): [u8]
@@ -16,6 +17,7 @@ struct Mmap : Index<u8>, Send, Sync, Drop {
 
 struct MmapMut : Index<u8>, IndexMut<u8>, Send, Sync, Drop {
     fn open(path: str): Result<MmapMut, IoError>
+    fn open_range(path: str, offset: u64, len: usize): Result<MmapMut, IoError>
     fn anonymous(len: usize): Result<MmapMut, IoError>
     fn len(&self): usize
     fn is_empty(&self): bool
@@ -73,3 +75,5 @@ operating system's code (`errno` on Linux and macOS, the Win32 code on Windows).
 | MM5 | `carrot_test_driver check_mmap` (`truncate`: `SIGBUS` on Linux, `panic: invalid memory access` on macOS, a refused truncation on Windows) |
 
 `target/carrot_test_driver check_mmap` runs them all; CI runs it on Linux, macOS, and Windows.
+
+**MM4. Range mappings.** Both owners accept an absolute byte offset and a logical length. The entire requested range must lie within the current file, including an empty range at EOF. Overflow or past-EOF returns InvalidInput; files are never extended. The OS view is aligned down to the actual page size or Windows allocation granularity. Indexing and borrowed slices expose only the requested bytes, and flush/drop use the aligned view.

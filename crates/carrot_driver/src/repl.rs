@@ -69,6 +69,7 @@ fn session_options<'a>(args: &'a ReplArgs, jobs: usize, emit_ir: Option<&'a Path
         emit_ir,
         emit: None,
         check_only: false,
+        entry_append: None,
         incremental: false,
         link_libs: &[],
         // The session's `test` items are checked by the interpreter's analysis; a native build is an ordinary

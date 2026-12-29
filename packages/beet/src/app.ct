@@ -151,6 +151,28 @@ TaskScope<M> {
         count
     }
 
+    /// Join and remove finished tasks without waiting on the others. Returns the number collected.
+    /// Use this periodically in a long-lived app; unlike `active_count`, it examines worker completion,
+    /// not just cancellation flags. A worker that failed is reported just as in `join_all`.
+    ///
+    /// ```carrot
+    /// use beet.TaskScope
+    /// let mut scope = TaskScope<i32>.unbound()
+    /// assert_eq(scope.reap_finished(), 0)
+    /// ```
+    fn reap_finished(&mut self): usize {
+        let before = self.tasks.len()
+        let mut i: usize = 0
+        while i < self.tasks.len() {
+            if self.tasks[i].handle.try_join().is_some() {
+                let _ = self.tasks.swap_remove(i)
+            } else {
+                i += 1
+            }
+        }
+        before - self.tasks.len()
+    }
+
     /// Wait for every tracked task to finish without cancelling them.
     fn join_all(&mut self) {
         while let Option.Some(entry) = self.tasks.pop() {
@@ -386,26 +408,45 @@ fn run_app_with<A: App>(app: &mut A, config: AppConfig): Result<(), TerminalErro
                 app.shutdown()
                 return Result.Err(reason)
             }
-            flow = Flow.Wait
         }
-        let mut next = events.next()
-        for _ in 0..BATCH {
-            let event = next orelse break
-            if let Event.InputError(reason) = event {
+        let result = event_batch(&mut *app, &events.queue)
+        match result {
+            Result.Ok(Flow.Quit) => {
+                app.shutdown()
+                return Result.Ok(())
+            }
+            Result.Err(reason) => {
                 app.shutdown()
                 return Result.Err(reason)
             }
-            match step(&mut *app, event) {
-                Flow.Quit => {
-                    app.shutdown()
-                    return Result.Ok(())
-                }
-                Flow.Draw => { flow = Flow.Draw }
-                Flow.Wait => {}
-            }
-            next = events.try_next()
+            Result.Ok(next) => { flow = next }
         }
     }
+}
+
+// Read only at the start of an admitted iteration. Prefetching at the end drops
+// the (BATCH + 1)th event before the next draw. A closed queue ends the loop.
+priv fn event_batch<A: App>(app: &mut A, queue: &Channel<Event<A.Message>>): Result<Flow, TerminalError> {
+    let mut flow = Flow.Wait
+    for i in 0..BATCH {
+        let event = if i == 0 {
+            queue.recv() orelse return Result.Ok(Flow.Quit)
+        } else {
+            match queue.try_recv() {
+                TryRecv.Value(event) => event,
+                _ => break,
+            }
+        }
+        if let Event.InputError(reason) = event {
+            return Result.Err(reason)
+        }
+        match step(&mut *app, event) {
+            Flow.Quit => return Result.Ok(Flow.Quit),
+            Flow.Draw => { flow = Flow.Draw }
+            Flow.Wait => {}
+        }
+    }
+    Result.Ok(flow)
 }
 
 priv fn step<A: App>(app: &mut A, event: Event<A.Message>): Flow {
@@ -969,4 +1010,60 @@ test "an application needs a terminal to run" {
     if Session.open().is_err() {
         assert(run_app(&mut app).is_err())?
     }
+}
+
+test "bounded event batches preserve messages and control events at boundaries" {
+    for count in [63, 64, 65, 128, 191] {
+        let mut app = counter()
+        let q = Channel<Event<i32>>.unbounded()
+        for value in 1..count + 1 {
+            let _ = q.send(Event.Message(value))
+        }
+        let _ = q.send(Event.Resize(TerminalSize { width: 40, height: 6 }))
+        let _ = q.send(Event.Input(key_script("esc").unwrap().remove(0)))
+        let _ = q.send(Event.Message(-1)) // Must remain queued after Quit.
+        let mut batches: usize = 0
+        loop {
+            let got = event_batch(&mut app, &q).unwrap()
+            batches += 1
+            if got == Flow.Quit {
+                break
+            }
+            assert_eq(got, Flow.Draw)?
+        }
+        assert_eq(app.count, count * (count + 1) / 2)?
+        assert_eq(batches, ((count as usize) + 2 + BATCH - 1) / BATCH)?
+        match q.try_recv() {
+            TryRecv.Value(Event.Message(n)) => assert_eq(n, -1)?,
+            _ => assert(false)?,
+        }
+    }
+}
+
+test "reaping completed tasks never waits on or cancels an unrelated blocked job" {
+    let events = Channel<Event<i32>>.unbounded()
+    let mut scope = TaskScope<i32>.new(EventSender { queue: events.clone() })
+    let gate = Channel<i32>.bounded(1)
+    let worker_gate = gate.clone()
+    let _ = scope.spawn(|_token: CancelToken|: Option<i32> { worker_gate.recv() })
+    for n in 0..32 {
+        let _ = scope.spawn_latest("refresh", |_token: CancelToken|: Option<i32> { Option.Some(n) })
+        match events.recv_timeout(Duration.from_secs(5)) {
+            TryRecv.Value(Event.Message(value)) => assert_eq(value, n)?,
+            _ => assert(false)?,
+        }
+    }
+    let deadline = std.time.Instant.now()
+    let mut completed: usize = 0
+    while completed != 32 && deadline.elapsed() < Duration.from_secs(5) {
+        completed += scope.reap_finished()
+        std.time.sleep(Duration.from_millis(1))
+    }
+    assert_eq(completed, 32)?
+    assert_eq(scope.len(), 1)?
+    assert_eq(scope.active_count(), 1)?
+    assert_eq(scope.reap_finished(), 0)?
+    gate.send(42).unwrap()
+    scope.join_all()
+    assert_eq(scope.len(), 0)?
 }

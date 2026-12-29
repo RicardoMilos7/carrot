@@ -326,3 +326,42 @@ test "the wire has the shapes the schemas promise" {
         assert_eq(got.as_str(), expected)?
     }
 }
+
+test "paginated OpenAPI describes actual configured query item types links and results" {
+    let client = TestClient.new(
+        App
+            .bare()
+            .set("paging.default_per_page", "7")
+            .set("paging.max_per_page", "9")
+            .get("/entries", |q: paging.PageQuery| { q.of<String>(["hello".to_string()].to_list(), 13) })
+            .get("/more", |q: paging.CursorQuery| {
+                q.of<u32>([1 as u32].to_list(), |n: &u32|: String { format("{}", n) })
+            })
+            .openapi(info()),
+    )
+    let doc = json.Document.parse(client.get("/openapi.json").send().expect_status(200).text().as_str()).unwrap()
+    check(&doc, [
+        ("/paths/~1entries/get/parameters/0/name", "page"),
+        ("/paths/~1entries/get/parameters/0/required", "false"),
+        ("/paths/~1entries/get/parameters/0/schema/default", "1"),
+        ("/paths/~1entries/get/parameters/0/schema/minimum", "1"),
+        ("/paths/~1entries/get/parameters/0/schema/maximum", "1000000000"),
+        ("/paths/~1entries/get/parameters/1/name", "per_page"),
+        ("/paths/~1entries/get/parameters/1/schema/default", "7"),
+        ("/paths/~1entries/get/parameters/1/schema/maximum", "9"),
+        ("/paths/~1entries/get/responses/200/headers/Link/schema/type", "string"),
+        (
+            "/paths/~1entries/get/responses/200/content/application~1json/schema/required",
+            "items,total,page,per_page,pages",
+        ),
+        ("/paths/~1entries/get/responses/200/content/application~1json/schema/properties/items/items/type", "string"),
+        ("/paths/~1entries/get/responses/200/content/application~1json/schema/properties/total/type", "integer"),
+        ("/paths/~1more/get/parameters/0/name", "after"),
+        ("/paths/~1more/get/parameters/0/schema/maxLength", "2048"),
+        ("/paths/~1more/get/responses/200/content/application~1json/schema/required", "items,next"),
+    ])
+    let data = client.get("/entries?per_page=50").send().expect_status(200)
+    let actual = json.Document.parse(data.text().as_str()).unwrap()
+    check(&actual, [("/page", "1"), ("/per_page", "9"), ("/total", "13"), ("/pages", "2")])
+    assert(data.header("Link").unwrap().contains("next"))?
+}

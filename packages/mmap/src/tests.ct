@@ -86,3 +86,33 @@ test "anonymous maps are zeroed and writable" {
     let empty = MmapMut.anonymous(0).unwrap()
     assert(empty.is_empty())?
 }
+
+test "unaligned windows map only the requested bytes with checked EOF and shared flush" {
+    let path = "banked"
+    let offset: u64 = 131085
+    let mut file = fs.File.create(path).unwrap()
+    file.seek(SeekFrom.Start(offset - 1)).unwrap()
+    file.write("l0123456789abcdefR".as_bytes()).unwrap()
+    drop(file)
+    let view = Mmap.open_range(path, offset, 16).unwrap()
+    assert_eq(view.len(), 16)?
+    assert_eq(view[15], 102)?
+    let mut writable = MmapMut.open_range(path, offset, 16).unwrap()
+    writable.fill(90)
+    writable[15] = 33
+    writable.flush().unwrap()
+    assert_eq(view[15], 33)?
+    drop(writable)
+    drop(view)
+    let check = Mmap.open_range(path, offset - 1, 18).unwrap()
+    assert_eq(check[0], 108)?
+    assert_eq(check[1], 90)?
+    assert_eq(check[16], 33)?
+    assert_eq(check[17], 82)?
+    let eof = offset + 17
+    assert(Mmap.open_range(path, eof, 0).unwrap().is_empty())?
+    MmapMut.open_range(path, eof, 0).unwrap().flush().unwrap()
+    assert_eq(Mmap.open_range(path, eof, 1).err().unwrap().kind(), IoErrorKind.InvalidInput)?
+    assert_eq(Mmap.open_range(path, eof + 1, 0).err().unwrap().kind(), IoErrorKind.InvalidInput)?
+    assert_eq(MmapMut.open_range(path, u64.MAX, usize.MAX).err().unwrap().kind(), IoErrorKind.InvalidInput)?
+}

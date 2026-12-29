@@ -178,6 +178,8 @@ pub enum Builtin {
     StdinError,
     /// `__read_dir(path)`: the names of the entries in a directory (`spec/stdlib.md`, issue #411).
     ReadDir,
+    /// A lossless listing from an OS byte path; never treats an arbitrary filename as UTF-8.
+    ReadDirBytes,
     /// `__dir_open(path) -> Result<u64, i32>`: opens a directory for `__dir_next` and returns its handle (issue
     /// #1021). The handle must be closed with `__dir_close`.
     DirOpen,

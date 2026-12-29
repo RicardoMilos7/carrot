@@ -98,3 +98,22 @@ test "table paste planning round-trips a copied trailing blank cell in a one-col
     assert_eq(plan.edits[1].target, last)?
     assert_eq(plan.edits[1].value.as_str(), "")?
 }
+
+test "table record-terminated paste consumes one LF or CRLF and preserves quoted newlines" {
+    let table = paste_table()
+    let cell = TableCell.new(table.source_id("red").unwrap(), 0)
+    for end in ["\n", "\r\n"] {
+        let incoming = format("Écru\t12{end}\"Blue\tlinen\"\t\"8\nleft\"{end}")
+        let plan = table.plan_paste_tsv_records(cell, incoming.as_str())?
+        assert_eq((plan.rows, plan.columns), (2, 2))?
+        assert_eq(plan.edits[2].value.as_str(), "Blue\tlinen")?
+        assert_eq(plan.edits[3].value.as_str(), "8\nleft")?
+        assert_eq(table.plan_paste_tsv_records(cell, format("x{end}{end}").as_str())?.rows, 2)?
+        assert_eq(table.plan_paste_tsv_records(cell, format("a\t{end}").as_str())?.edits[1].value.as_str(), "")?
+    }
+    assert_eq(table.plan_paste_tsv_records(cell, "\"unclosed\n"), Result.Err(TablePasteError.InvalidSyntax(0)))?
+    assert_eq(
+        table.plan_paste_tsv_records(cell, format("{}\n", "x".repeat(1024 * 1024)).as_str()),
+        Result.Err(TablePasteError.TooLarge),
+    )?
+}

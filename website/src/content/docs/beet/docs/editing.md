@@ -8,6 +8,8 @@ text and can inspect or test it directly.
 
 ## Single-line and multiline editing
 
+Length limits count visible glyphs in the edited text. A split accent or emoji joiner can extend the last glyph even at the limit; an additional independent glyph is refused.
+
 `TextState.line()` and `TextState.multiline()` support grapheme-cluster cursor motion, word and line jumps, selection,
 bracketed paste, undo/redo history, placeholders, max length, read-only mode, and password masking:
 

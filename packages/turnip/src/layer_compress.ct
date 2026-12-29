@@ -15,10 +15,14 @@ use response.Response
 /// assert_eq(turnip.layer_compress.choose("*;q=0.5, br;q=0"), "zstd")
 /// ```
 fn choose(accept: str): str {
-    let mut br = -1
-    let mut zstd = -1
-    let mut gzip = -1
-    let mut star = -1
+    preferred(accept).0
+}
+
+// A matching token overrides the wildcard. Identity is normally an acceptable fallback,
+// but an explicit positive weight competes with the advertised representation codings.
+priv fn weight_of(accept: str, coding: str): (i32, i32) {
+    let mut direct = -1
+    let mut wildcard = -1
     for part in accept.split(",") {
         let part = part.trim()
         let mut name = part
@@ -27,54 +31,57 @@ fn choose(accept: str): str {
             name = part[0..semi].trim()
             q = quality(part[semi + 1..part.len()].trim())
         }
-        if name.eq_ignore_ascii_case("br") {
-            br = q
-        } else if name.eq_ignore_ascii_case("zstd") {
-            zstd = q
-        } else if name.eq_ignore_ascii_case("gzip") || name.eq_ignore_ascii_case("x-gzip") {
-            gzip = q
+        if name.eq_ignore_ascii_case(coding) || (coding == "gzip" && name.eq_ignore_ascii_case("x-gzip")) {
+            direct = q
         } else if name == "*" {
-            star = q
+            wildcard = q
         }
     }
-    let br = if br < 0 { star } else { br }
-    let zstd = if zstd < 0 { star } else { zstd }
-    let gzip = if gzip < 0 { star } else { gzip }
-    if br > 0 && br >= zstd && br >= gzip {
-        "br"
-    } else if zstd > 0 && zstd >= gzip {
-        "zstd"
-    } else if gzip > 0 {
-        "gzip"
+    (direct, wildcard)
+}
+
+priv fn offered(accept: str, coding: str): i32 {
+    let (direct, wildcard) = weight_of(accept, coding)
+    if direct < 0 {
+        wildcard
     } else {
-        ""
+        direct
     }
 }
 
-// `q=0.5` in thousandths; 0 when it does not parse.
-priv fn quality(text: str): i32 {
-    let bytes = text.as_bytes()
-    if bytes.len() < 3 || (bytes[0] != 113 && bytes[0] != 81) || bytes[1] != 61 {
-        return 0
-    }
-    if bytes[2] == 49 {
-        return 1000
-    }
-    if bytes[2] != 48 {
-        return 0
-    }
-    let mut q = 0
-    let mut scale = 100
-    let mut i: usize = 4
-    while i < bytes.len() && scale > 0 {
-        if bytes[i] < 48 || bytes[i] > 57 {
-            return q
+priv fn preferred(accept: str): (str, bool) {
+    let (identity, wildcard) = weight_of(accept, "identity")
+    let identity_ok = identity > 0 || (identity < 0 && wildcard != 0)
+    let mut best = ""
+    let mut weight = 0
+    for name in ["br", "zstd", "gzip"] {
+        let q = offered(accept, name)
+        if q > weight {
+            best = name
+            weight = q
         }
-        q = q + (bytes[i] - 48) as i32 * scale
-        scale = scale / 10
-        i = i + 1
     }
-    q
+    (if identity > weight { "" } else { best }, identity_ok)
+}
+
+priv fn quality(text: str): i32 {
+    let Option.Some(eq) = text.find('=') else {
+        return 0
+    }
+    if !text[0..eq].trim().eq_ignore_ascii_case("q") {
+        return 0
+    }
+    response.__weight(text[eq + 1..text.len()].trim())
+}
+
+priv fn rejected(prior: &Response): Response {
+    // No acceptable representation: the error itself must not carry a forbidden identity-encoded body.
+    let mut out = Response.new(statuses.Status.NOT_ACCEPTABLE)
+    for value in prior.header_values("Vary").iter() {
+        out.add_header("Vary", value.as_str())
+    }
+    out.vary_on("Accept-Encoding")
+    out
 }
 
 /// Whether a content type is worth compressing.
@@ -97,7 +104,7 @@ fn compressible(content_type: str): bool {
         || content_type.starts_with("application/wasm")
 }
 
-/// Compresses buffered bodies of a compressible type and at least `min_size` bytes. It leaves alone a response that is
+/// Compresses buffered bodies of a compressible type when the client prefers a coding. Below `min_size`, or if compression grows the body, identity is preferred only when allowed. If no representation is acceptable, returns an empty 406. It leaves alone a response that is
 /// already encoded, says `Cache-Control: no-transform`, is partial, or is streamed (so server-sent events are never
 /// buffered). A strong `ETag` becomes weak, and `Vary: Accept-Encoding` is added.
 ///
@@ -141,23 +148,43 @@ Compress : Layer {
         if response.failure().is_some() || status < 200 || status == 204 || status == 206 || status == 304 {
             return response
         }
-        if response.header("Content-Encoding").is_some() {
+        let accept = req.headers().get_all("Accept-Encoding").join(",")
+        response.vary_on("Accept-Encoding")
+        let (coding, identity_ok) = preferred(accept.as_str())
+        if let Option.Some(existing) = response.header("Content-Encoding") {
+            if req.headers().contains("Accept-Encoding") {
+                for token in existing.split(",") {
+                    let token = token.trim()
+                    if token.eq_ignore_ascii_case("identity") {
+                        if !identity_ok {
+                            return rejected(&response)
+                        }
+                    } else if offered(accept.as_str(), token) <= 0 {
+                        return rejected(&response)
+                    }
+                }
+            }
+            return response
+        }
+        if coding == "" {
+            if !identity_ok {
+                return rejected(&response)
+            }
             return response
         }
         let kind = (response.header("Content-Type") orelse "").to_string()
-        if !compressible(kind.as_str()) {
-            return response
-        }
         let cache = (response.header("Cache-Control") orelse "").to_string()
-        if cache.contains("no-transform") {
-            return response
-        }
         let size = response.body_view().len()
-        if size < self.min_size {
+        let buffered = size > 0 || response.is_empty()
+        if !compressible(kind.as_str()) || cache.to_lowercase().contains("no-transform") || !buffered {
+            if !identity_ok {
+                return rejected(&response)
+            }
             return response
         }
-        response.add_header("Vary", "Accept-Encoding")
-        let coding = choose((req.header("Accept-Encoding") orelse ""))
+        if size < self.min_size && identity_ok {
+            return response
+        }
         let packed = if coding == "br" {
             compress.brotli.compress(response.body_view(), 4)
         } else if coding == "zstd" {
@@ -167,7 +194,7 @@ Compress : Layer {
         } else {
             return response
         }
-        if packed.len() >= size {
+        if packed.len() >= size && identity_ok {
             return response
         }
         let tag = (response.header("ETag") orelse "").to_string()

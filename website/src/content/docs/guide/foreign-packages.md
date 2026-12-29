@@ -60,6 +60,21 @@ Rust registry bindings use statically known concrete types. The [Axum example](h
 
 If you distribute a Carrot library through Git or as an official package, prepare and commit pins for every target you support in the library checkout. Consumers can populate the cache; their builds don't modify that immutable checkout to add missing pins.
 
+## Ship a native app that uses npm or PyPI
+
+A normal development build points at its verified local build cache. To move a program and its pinned dependencies to another directory or machine with a compatible runtime, request a bundle:
+
+```sh
+carrot fetch --locked
+carrot build --release --bundle-foreign --locked --offline -o dist/my-app
+```
+
+Copy **both** `dist/my-app` (on Windows, use `-o dist/my-app.exe`) **and** the sibling `dist/carrot.foreign/` directory, preserving the layout. Start the executable from any working directory. Generated calls locate their adapters, wheel import roots, and JS modules next to the executable, not in your checkout or the registry cache. When writing a custom bridge, use the generated `npm_runtime_entry_path()?` or `python_runtime_import_path()?` for an absolute path. Existing `Module.new(node, dep.npm_entry_path())` calls also understand the compiler's bundle keys.
+
+The build verifies the pinned archive bytes and copies only files supplied by those archives and the compiler's adapters. Rebuilding validates an existing bundle and refuses modified or extra files. Build/staging does not import wheel modules or execute npm lifecycle scripts. Runtime package code executes normally when called; install the binary and its resources in a trusted directory. Missing resources are reported, not downloaded or recovered from the developer's checkout.
+
+This bundles **dependencies, not runtimes**: provide the same compatible Node executable at its configured path (or pass the new absolute executable to an explicit JS host adapter). For Python provide the pinned CPython release at `CARROT_PYTHON` or at the interpreter path you configured. These are native **host** builds, not a way to move platform-specific wheels or executables to a different OS or architecture.
+
 ## Troubleshoot without guessing
 
 | What you see | First thing to check |

@@ -7,6 +7,8 @@ The official `json` package has two layers. The typed helpers `to_string`, `to_s
 write Carrot types with `Serialize` and `Deserialize`. When a program only inspects a small part of JSON whose shape is
 not known at compile time, `json.Document` and `json.Value` parse an owned, bounded value tree instead.
 
+Compact `json.to_string(&value)` and indented `json.to_string_pretty(&value)` borrow their input. The original value remains available after either call.
+
 ## Typed values
 
 ```carrot

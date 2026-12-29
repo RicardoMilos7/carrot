@@ -132,6 +132,7 @@ pub(crate) fn check_fixture(fixture: &Path) -> Result<FixtureOutcome, String> {
         emit_ir: None,
         emit: None,
         check_only: true,
+        entry_append: None,
         incremental: false,
         link_libs: &[],
         mode: EntryMode::Build,

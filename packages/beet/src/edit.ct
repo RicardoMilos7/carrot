@@ -218,8 +218,9 @@ TextState {
         let (start, end) = self.selection() orelse (self.cursor, self.cursor)
         let mut added = self.clean(text)
         if self.limit != usize.MAX {
-            let kept = self.glyph_count().saturating_sub(count_glyphs(self.between(start, end)))
-            added = take_glyphs(added, self.limit.saturating_sub(kept))
+            let left = self.between(TextPosition { line: 0, offset: 0 }, start)
+            let right = self.between(end, self.line_end(self.lines.len() - 1))
+            added = limited_insert(left.as_str(), added.as_str(), right.as_str(), self.limit)
         }
         self.replace(start, end, added, join)
     }
@@ -521,14 +522,6 @@ TextState {
         } else {
             self.replace(cursor, target, String.new(), false)
         }
-    }
-
-    priv fn glyph_count(&self): usize {
-        let mut count = self.lines.len() - 1
-        for line in self.lines.iter() {
-            count += count_glyphs(line)
-        }
-        count
     }
 
     // Movement.
@@ -895,14 +888,24 @@ priv fn count_glyphs(text: str): usize {
     count
 }
 
-priv fn take_glyphs(text: str, limit: usize): String {
+// Count the proposed text, not the fragment in isolation: a combining mark, flag half or
+// ZWJ can join text on either side of the edit. The common path is one linear scan.
+priv fn limited_insert(left: str, added: str, right: str, limit: usize): String {
+    let candidate = format("{left}{added}{right}")
+    if count_glyphs(candidate) <= limit {
+        return added.to_string()
+    }
+    // Reserve room for the unedited suffix, then stop only at whole, composed glyphs.
+    // Including the left context lets an overlong paste keep its initial combining marks.
+    let budget = limit.saturating_sub(count_glyphs(right))
+    let body = candidate.as_str()[0..left.len() + added.len()]
     let mut at: usize = 0
     let mut count: usize = 0
-    while at < text.len() && count < limit {
-        at = next_glyph(text, at).end
+    while at < body.len() && count < budget {
+        at = next_glyph(body, at).end
         count += 1
     }
-    text[0..at].to_string()
+    added[0..at.saturating_sub(left.len())].to_string()
 }
 
 // 0 for space, 1 for a word and 2 for punctuation.
@@ -1304,4 +1307,27 @@ test "line numbers align and long lines scroll as one" {
     TextArea.new().line_numbers(true).render_stateful(Rect.new(0, 0, 1, 1), &mut buf, &mut state)
     TextArea.new().render_stateful(Rect.new(0, 0, 0, 0), &mut buf, &mut state)
     assert(state.cursor_position().is_none())?
+}
+
+test "length caps count the edited text, including split glyph continuations" {
+    let mut entry = TextState.line().max_length(1)
+    assert(entry.insert("e"))?
+    assert(entry.insert("́"))?
+    assert_eq(entry.text().as_str(), "é")?
+    assert(!entry.insert("x"))?
+    assert(entry.undo())?
+    assert_eq(entry.text().as_str(), "e")?
+    assert(entry.redo())?
+    entry.select_all()
+    assert(entry.insert("👩"))?
+    assert(entry.insert("‍"))?
+    assert(entry.insert("💻"))?
+    assert_eq(entry.text().as_str(), "👩‍💻")?
+    play(&mut entry, "backspace")
+    assert_eq(entry.text().as_str(), "")?
+    assert(entry.undo())?
+    assert_eq(entry.text().as_str(), "👩‍💻")?
+    let mut pasted = TextState.line("e").max_length(1)
+    assert(pasted.insert("́x"))?
+    assert_eq(pasted.text().as_str(), "é")?
 }

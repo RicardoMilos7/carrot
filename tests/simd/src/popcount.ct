@@ -1,0 +1,49 @@
+use simd
+
+const COUNTS: [i8; 4] = simd.i8x4.from_array([0, -1, i8.MIN, 5]).count_ones().to_array()
+
+test "integer popcount all lane representations and short tails" {
+    assert_eq(COUNTS, [0, 8, 1, 2])?
+    let i8_values: [i8; 4] = [0, i8.MAX, i8.MIN, 5]
+    let i8_counts = simd.i8x4.from_array(i8_values).count_ones().to_array()
+    for i in (0 as usize)..4 {
+        assert_eq(i8_counts[i] as u32, i8_values[i].count_ones())?
+    }
+    let i16_values: [i16; 4] = [0, i16.MAX, i16.MIN, 5]
+    let i16_counts = simd.i16x4.from_array(i16_values).count_ones().to_array()
+    for i in (0 as usize)..4 {
+        assert_eq(i16_counts[i] as u32, i16_values[i].count_ones())?
+    }
+    let i32_values: [i32; 4] = [0, i32.MAX, i32.MIN, 5]
+    let i32_counts = simd.i32x4.from_array(i32_values).count_ones().to_array()
+    for i in (0 as usize)..4 {
+        assert_eq(i32_counts[i] as u32, i32_values[i].count_ones())?
+    }
+    let i64_values: [i64; 4] = [0, i64.MAX, i64.MIN, 5]
+    let i64_counts = simd.i64x4.from_array(i64_values).count_ones().to_array()
+    for i in (0 as usize)..4 {
+        assert_eq(i64_counts[i] as u32, i64_values[i].count_ones())?
+    }
+    let u8_values: [u8; 4] = [0, u8.MAX, u8.MIN, 5]
+    let u8_counts = simd.u8x4.from_array(u8_values).count_ones().to_array()
+    for i in (0 as usize)..4 {
+        assert_eq(u8_counts[i] as u32, u8_values[i].count_ones())?
+    }
+    let u16_values: [u16; 4] = [0, u16.MAX, u16.MIN, 5]
+    let u16_counts = simd.u16x4.from_array(u16_values).count_ones().to_array()
+    for i in (0 as usize)..4 {
+        assert_eq(u16_counts[i] as u32, u16_values[i].count_ones())?
+    }
+    let u32_values: [u32; 4] = [0, u32.MAX, u32.MIN, 5]
+    let u32_counts = simd.u32x4.from_array(u32_values).count_ones().to_array()
+    for i in (0 as usize)..4 {
+        assert_eq(u32_counts[i] as u32, u32_values[i].count_ones())?
+    }
+    let u64_values: [u64; 4] = [0, u64.MAX, u64.MIN, 5]
+    let u64_counts = simd.u64x4.from_array(u64_values).count_ones().to_array()
+    for i in (0 as usize)..4 {
+        assert_eq(u64_counts[i] as u32, u64_values[i].count_ones())?
+    }
+    let values: [u8; 3] = [255, 0, 128]
+    assert_eq(simd.u8x4.load_or_default(values[0..3]).count_ones().to_array(), [8, 0, 1, 0])?
+}

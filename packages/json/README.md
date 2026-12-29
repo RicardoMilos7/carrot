@@ -6,8 +6,18 @@ Use it with `use json`; no `carrot.toml` entry is needed.
 ```carrot
 use json
 
-let text = json.to_string(config)?
-let config = json.from_str(text.as_str())?
+struct Config : Serialize, Deserialize {
+    port: u16,
+}
+
+fn main(): Result<()> {
+    let config = Config { port: 8080 }
+    let text = json.to_string(&config)?
+    let pretty = json.to_string_pretty(&config)?
+    assert_eq(json.from_str<Config>(text.as_str())?.port, config.port)
+    assert_eq(json.from_str<Config>(pretty.as_str())?.port, config.port)
+    Result.Ok(())
+}
 ```
 
 The reader preserves UTF-8 string contents. Long literal runs without a quote, backslash, or unescaped ASCII
@@ -17,8 +27,8 @@ changes neither the JSON grammar nor error offsets, and needs no application-sid
 ## Surface
 
 ```
-fn to_string<T: Serialize>(value: T): Result<String, DeError>        // compact
-fn to_string_pretty<T: Serialize>(value: T): Result<String, DeError> // two-space indentation, final newline
+fn to_string<T: Serialize>(value: &T): Result<String, DeError>        // compact
+fn to_string_pretty<T: Serialize>(value: &T): Result<String, DeError> // two-space indentation, final newline
 fn from_str<T: Deserialize>(text: str): Result<T, DeError>
 ```
 
@@ -72,10 +82,14 @@ unchanged. `json.parse_document(text)` (or `Document.parse(text)`) reads one com
 ```carrot
 use json
 
-let doc = json.Document.parse(r#"{"servers": [{"port": 8080}]}"#)?
-let port = doc.pointer("/servers/0/port")?.unwrap().as_number()?.as_i64()
-let missing = doc.pointer("/servers/1")?
-let present_null = doc.pointer("/note")?
+fn main(): Result<()> {
+    let doc = json.Document.parse(r#"{"servers": [{"port": 8080}], "note": null}"#)?
+    let port = doc.pointer("/servers/0/port")?.unwrap().as_number().unwrap().as_i64()
+    assert_eq(port, Option.Some(8080))
+    assert(doc.pointer("/servers/1")?.is_none())
+    assert(doc.pointer("/note")?.unwrap().is_null())
+    Result.Ok(())
+}
 ```
 
 - **Values.** `Value` is `Null`, `Bool`, `Number`, `String`, `Array(List<Value>)`, or `Object(List<(String, Value)>)`.

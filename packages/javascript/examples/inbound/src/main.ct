@@ -28,6 +28,30 @@ struct Combined : Deserialize {
 
 fn typed(runtime: str, path: str): Result<()> {
     let module = Module.new(runtime, path)?
+    let mut batch = List<Arguments>.new()
+    for i in 0..5 {
+        let mut row = Arguments.new()
+        row.push(&i)?
+        batch.push(row)
+    }
+    let answers = module.call_many<i32>("ordered", &batch, Duration.from_secs(5))?
+    assert_eq(answers.len(), 5)
+    assert(if let Result.Ok(n) = answers[0] { n == 1 } else { false })
+    assert(answers[1].is_err())
+    assert(answers[2].is_err())
+    assert(answers[3].is_err())
+    assert(if let Result.Ok(n) = answers[4] { n == 5 } else { false })
+    expect_error(
+        module.call_many<i32>("spin", &batch, Duration.from_millis(250)),
+        "the JavaScript subprocess exceeded the call deadline",
+    )
+    for _i in 0..252 {
+        batch.push(Arguments.new())
+    }
+    expect_error(
+        module.call_many<i32>("ordered", &batch, Duration.from_secs(2)),
+        "a JavaScript batch accepts at most 256 rows",
+    )
     let mut args = Arguments.new()
     let greeting = Greeting { greeting: "Hola".to_string(), name: "café".to_string() }
     let scores: List<f64> = List.from([1.25, 2.5])

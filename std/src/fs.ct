@@ -8,7 +8,7 @@
 
 use anyerror.Error
 use cstring.{CString, WideCString}
-use encoding.{from_utf8, to_utf8}
+use encoding.{from_utf8, hex_encode, to_utf8}
 use fmt.{Debug, Display, Formatter}
 use glob.{Glob, GlobCase, GlobError, compile_ignore}
 use int.{div_euclid, rem_euclid}
@@ -99,6 +99,7 @@ Metadata {
 
 /// The names of the entries in the directory `path`, in the order the system returns them, without `.` and `..`.
 /// Sort the list for a deterministic order. The names are not paths; join them with `Path.join`.
+/// A name that is not valid Unicode returns `InvalidData`. To preserve arbitrary POSIX names, use `read_dir_bytes`.
 ///
 /// ```
 /// create_dir("carrot-doc-list").unwrap()
@@ -116,6 +117,43 @@ fn read_dir(path: str): Result<List<String>, IoError> {
             kind: __io_kind(code),
             os_code: Option.Some(code),
         }),
+    }
+}
+
+/// Lists exact filename bytes, excluding `.` and `..`, in the system's order. On POSIX both the directory
+/// path and every returned name are arbitrary bytes. On Windows they use UTF-8 and names with isolated
+/// UTF-16 surrogates return `InvalidData`. Embedded NUL in a path is rejected, never truncated.
+/// An error discards the whole list. Join a name to its parent's bytes before listing a child directory.
+///
+/// ```
+/// use std.fs
+/// use std.encoding.hex_encode
+/// fs.create_dir("carrot-doc-byte-dir").unwrap()
+/// fs.write("carrot-doc-byte-dir/é.txt", "x".as_bytes()).unwrap()
+/// let names = fs.read_dir_bytes("carrot-doc-byte-dir".as_bytes()).unwrap()
+/// assert_eq(names.len(), 1)
+/// assert_eq(hex_encode(names[0].as_slice()).as_str(), "c3a92e747874")
+/// fs.remove_dir_all("carrot-doc-byte-dir").unwrap()
+/// ```
+fn read_dir_bytes(path: [u8]): Result<List<List<u8>>, IoError> {
+    for b in path {
+        if b == 0 {
+            return Result.Err(IoError.Read {
+                path: format("byte path 0x{}", hex_encode(path)),
+                kind: IoErrorKind.InvalidInput,
+                os_code: Option.None,
+            })
+        }
+    }
+    match offload(|| __read_dir_bytes(path)) {
+        Result.Ok(names) => Result.Ok(names),
+        Result.Err(code) => {
+            let display = match str.from_utf8(path) {
+                Result.Ok(text) => String.from(text),
+                Result.Err(_) => format("byte path 0x{}", hex_encode(path)),
+            }
+            Result.Err(IoError.Read { path: display, kind: __io_kind(code), os_code: Option.Some(code) })
+        }
     }
 }
 

@@ -17,7 +17,7 @@ pub unsafe fn str_view(view: b::WGPUStringView) -> String {
     let bytes = if view.length == usize::MAX {
         unsafe { CStr::from_ptr(view.data as *const c_char) }.to_bytes()
     } else {
-        unsafe { std::slice::from_raw_parts(view.data as *const u8, view.length) }
+        unsafe { std::slice::from_raw_parts(view.data.cast::<u8>(), view.length) }
     };
     String::from_utf8_lossy(bytes).into_owned()
 }

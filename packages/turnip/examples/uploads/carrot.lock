@@ -97,7 +97,7 @@ dependencies = ["proxy", "quic", "tls"]
 name = "i18n"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:688fff4ee791d705531432781fc8866d7313ded0bacd425eaf8d53e369371c05"
+checksum = "sha256:a6d03ba73b0e1a22dea7d48d5bf536cd39ffdc81597103aa3c73dcf758dd928a"
 dependencies = ["datetime", "unicode"]
 
 [[package]]
@@ -111,7 +111,7 @@ dependencies = []
 name = "json"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:d0c028d854e04a92bb6c2b96d925864918ebcc1f24a6c6e38d975a990a33ef10"
+checksum = "sha256:68d91b4c6ad40b4ab8b2045632d07547a624b812fb2d1d8545c9068ab09eeb93"
 dependencies = []
 
 [[package]]
@@ -153,7 +153,7 @@ dependencies = ["grpc", "http", "log", "protobuf"]
 name = "mime"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:a29b585fd2fde029958aeeb56fbad25c8657dcf063eb507f26cb1ee923df0930"
+checksum = "sha256:1d36e67109c8843db3009a6601053e34e2b84b9236d6d1ef96988b15de5e0749"
 dependencies = ["tempfile"]
 
 [[package]]
@@ -214,15 +214,8 @@ dependencies = []
 name = "simd"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:89d3aa0375a91c1febb91bf4b443441a30ffdfa4023d51a96e7e4487c175af3e"
+checksum = "sha256:6c7156c800f1fc4b68ff7cf50d16ce4df5a0b710726554d55659f496b006e294"
 dependencies = []
-
-[[package]]
-name = "sqlite"
-version = "0.1.0"
-source = "official"
-checksum = "sha256:fa06a1c3af9a10e5b71a45ceb46b3f23df7c6beb269c0384897d9b39f711037f"
-dependencies = ["db"]
 
 [[package]]
 name = "tempfile"
@@ -256,8 +249,8 @@ dependencies = []
 name = "turnip"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:033d19db54c37b3a44267177f8ae0a4cb96afaa5f7abbc57b922c8b0f2f074db"
-dependencies = ["compress", "config", "cron", "crypto", "datetime", "db", "dotenv", "email", "http", "i18n", "json", "jwt", "log", "metrics", "mime", "oauth", "redis", "regex", "sqlite", "tempfile", "template", "tls", "url", "uuid", "websocket"]
+checksum = "sha256:a53293e81e58229b605b1a62c4ce02ba756f97b9941da6612b50f7889c504069"
+dependencies = ["compress", "config", "cron", "crypto", "datetime", "db", "dotenv", "email", "http", "i18n", "json", "jwt", "log", "metrics", "mime", "oauth", "redis", "regex", "tempfile", "template", "tls", "url", "uuid", "websocket"]
 
 [[package]]
 name = "unicode"

@@ -370,3 +370,9 @@ For an explicit physical check on a Mac, use
 using the radio. After signing and authorizing the app, the separate
 `--macos-app` mode checks the app signature and scans for the supplied
 CoreBluetooth UUID before reading Battery Level. It does not run in CI.
+
+A zero-context unified diff uses an empty range to identify the gap after the specified line; line zero means the start of the file. The `diff` package applies these coordinates in both forward and reverse mode.
+
+A recursive Linux `watch` follows a directory renamed within its root and reports descendant edits under the new path. Moving it outside the root produces a removal after the rename window; subsequent edits outside the root are not reported.
+
+For a bank in a large file, use `Mmap.open_range(path, offset, len)`, or `MmapMut.open_range` for shared writes. Offsets are bytes and need not be page-aligned. The returned slice is only the requested length, not a view of the entire file.

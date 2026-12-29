@@ -1,0 +1,14 @@
+use netcdf
+
+fn main(): Result<()> {
+    let args = env.args()
+    if args.len() < 2 {
+        return Result.Ok(())
+    }
+    let mut dataset = netcdf.Dataset.open(args[1].as_str())?
+    let origin = [0 as usize]
+    let count = [1 as usize]
+    let cell = dataset.read_f64_hyperslab("sensor", origin[0..1], count[0..1])?
+    println("{}", cell[0])
+    Result.Ok(())
+}

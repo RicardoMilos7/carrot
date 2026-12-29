@@ -131,11 +131,50 @@ export async function verify(){
  const overridden = await mountRadish({canvas: configuredCanvas, module: configFixture, gpu: {}, renderer: "auto"});
  if (reads !== 2 || (start[3] & 1) !== 0) throw Error("host renderer override ignored");
  overridden.dispose();
+ // IDL properties normalize absent, empty, invalid and leading-zero content
+ // attributes. Restoring those numbers changes selector matching and DOM state.
+ for (const [w, h] of [[null,null],["",""],["auto","invalid"],["0061","00042"]]) {
+     for (const [name,val] of [["width",w], ["height",h]]) {
+         if (val === null) configuredCanvas.removeAttribute(name);
+         else configuredCanvas.setAttribute(name,val);
+     }
+     for (let n=0;n<2;n++) {
+         const check=await mountRadish({canvas:configuredCanvas,module:configFixture,renderer:"canvas2d"});
+         configuredCanvas.width=39; configuredCanvas.height=41;
+         check.dispose();
+         if (configuredCanvas.getAttribute("width")!==w || configuredCanvas.getAttribute("height")!==h ||
+             configuredCanvas.style.width || configuredCanvas.style.height ||
+             configuredCanvas.matches("canvas:not([height])")!==(h===null)) throw Error("canvas attribute restoration");
+     }
+ }
  config = 1 << 29;
  let badConfig = false;
  try { await mountRadish({canvas: configuredCanvas, module: configFixture, gpu: {}}); }
  catch (error) { badConfig = error instanceof RangeError; }
  if (!badConfig || configuredCanvas.style.height) throw Error("invalid guest config was not refused");
+ // A finite deadline must fire even without DOM input. Subsequent static
+ // frames park, and an external resize wakes exactly one new turn.
+ const clockCanvas=document.createElement("canvas");
+ document.body.append(clockCanvas);
+ let startedAt=0, fired=0, turns=0, need=120, stops=0;
+ const clockGuest={async instantiate(){return {
+     run(){return 0;},dispose(){},hasExport:n=>n==="radish_web_next_frame_ms",
+     callExport(n,d){
+         if(n==="radish_web_start"){startedAt=performance.now();return 0;}
+         if(n==="radish_web_frame"){turns++;need-=d;if(need<=0&&!fired)fired=performance.now();return 0;}
+         if(n==="radish_web_next_frame_ms")return fired?-1:Math.ceil(need);
+         if(n==="radish_web_stop")stops++;
+         return 0;
+     }
+ };}};
+ const clockApp=await mountRadish({canvas:clockCanvas,module:clockGuest,renderer:"canvas2d"});
+ await until(()=>!!fired);
+ if(fired-startedAt<95 || turns>8)throw Error("deadline fired early or polled every frame");
+ const settled=turns;await new Promise(r=>setTimeout(r,150));
+ if(turns!==settled)throw Error("deadline did not park");
+ clockCanvas.style.width="89px";await until(()=>turns>settled);
+ clockCanvas.remove();await until(()=>clockApp.closed);
+ if(stops!==1)throw Error("parked app teardown");
  css.remove();
  configuredCanvas.remove();
  return "Radish browser host lifecycle passed";

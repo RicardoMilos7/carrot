@@ -338,6 +338,8 @@ pub(crate) struct Runtime<'ctx> {
     pub file_error: FunctionValue<'ctx>,
     /// `(path, path_len, out: *List<String>) -> i32`: the names in a directory; 0, or the OS error code.
     pub read_dir: FunctionValue<'ctx>,
+    /// Same ABI, but the result owns independent byte lists rather than strings.
+    pub read_dir_bytes: FunctionValue<'ctx>,
     /// `(path, path_len, out: *u64) -> i32`: opens a directory for `dir_next`; 0, or the OS error code.
     pub dir_open: FunctionValue<'ctx>,
     /// `(handle: u64, out: *String, kind: *u64) -> i32`: the next name into `out` and its kind code into `kind`; 0,
@@ -1870,7 +1872,8 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
             file_set_len: self.file_set_len(file_error_ptr)?,
             file_close: self.file_close(file_error_ptr)?,
             file_error: self.file_error(file_error_ptr)?,
-            read_dir: self.read_dir(&h)?,
+            read_dir: self.read_dir(&h, false)?,
+            read_dir_bytes: self.read_dir(&h, true)?,
             dir_open: self.dir_open()?,
             dir_next: self.dir_next()?,
             dir_close: self.dir_close()?,
@@ -6115,13 +6118,14 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
     }
 
     /// `read_dir(path, path_len, out: *List<String>) -> i32`: the entry names; 0, or the OS error code. `.`
-    /// and `..` are skipped. Every failure leaves an empty, valid list in `out`.
-    fn read_dir(&mut self, h: &Helpers<'ctx>) -> GenResult<FunctionValue<'ctx>> {
+    /// and `..` are skipped. On failure `out` may hold a valid prefix which the caller drops.
+    fn read_dir(&mut self, h: &Helpers<'ctx>, bytes: bool) -> GenResult<FunctionValue<'ctx>> {
         let (usize_ty, ptr_ty, i32_ty) = (self.usize_ty, self.ptr_ty, self.i32());
         let malloc = libc(self.module, "malloc", ptr_ty.fn_type(&[usize_ty.into()], false));
         let free = libc(self.module, "free", self.cx.void_type().fn_type(&[ptr_ty.into()], false));
         let params = [ptr_ty.into(), usize_ty.into(), ptr_ty.into()];
-        let f = self.function("carrot_rt_read_dir", i32_ty.fn_type(&params, false));
+        let symbol = if bytes { "carrot_rt_read_dir_bytes" } else { "carrot_rt_read_dir" };
+        let f = self.function(symbol, i32_ty.fn_type(&params, false));
         let (path, plen, out) = (Self::ptr_param(f, 0), Self::int_param(f, 1), Self::ptr_param(f, 2));
         for (i, name) in ["list.ptr", "list.len", "list.cap"].iter().enumerate() {
             let field = self.b.build_struct_gep(self.string_ty, out, i as u32, name).map_err(llvm_err)?;
@@ -6133,9 +6137,9 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         }
         let cpath = self.cstring_of(path, plen, malloc)?;
         if self.windows {
-            self.read_dir_windows(f, cpath, free, out, h)?;
+            self.read_dir_windows(f, cpath, free, out, (!bytes).then_some(h))?;
         } else {
-            self.read_dir_unix(f, cpath, free, out, h)?;
+            self.read_dir_unix(f, cpath, free, out, (!bytes).then_some(h))?;
         }
         Ok(f)
     }
@@ -6147,7 +6151,7 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         path: PointerValue<'ctx>,
         free: FunctionValue<'ctx>,
         out: PointerValue<'ctx>,
-        h: &Helpers<'ctx>,
+        text: Option<&Helpers<'ctx>>,
     ) -> GenResult<()> {
         let (usize_ty, ptr_ty, i32_ty) = (self.usize_ty, self.ptr_ty, self.i32());
         let opendir = libc(self.module, "opendir", ptr_ty.fn_type(&[ptr_ty.into()], false));
@@ -6188,6 +6192,7 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         self.b.build_conditional_branch(bad, read_fail, done).map_err(llvm_err)?;
 
         self.b.position_at_end(read_fail);
+        self.call(closedir, &[dir.into()])?;
         self.call(free, &[path.into()])?;
         self.b.build_return(Some(&code)).map_err(llvm_err)?;
 
@@ -6198,7 +6203,14 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         self.b.build_conditional_branch(skip, scan, append).map_err(llvm_err)?;
 
         self.b.position_at_end(append);
-        self.list_append_name(f, out, name, nlen, h)?;
+        if text.is_some() {
+            let valid = self.validate_entry_name(f, name, nlen)?;
+            self.call(closedir, &[dir.into()])?;
+            self.call(free, &[path.into()])?;
+            self.b.build_return(Some(&self.eilseq())).map_err(llvm_err)?;
+            self.b.position_at_end(valid);
+        }
+        self.list_append_name(f, out, name, nlen, text)?;
         self.b.build_unconditional_branch(scan).map_err(llvm_err)?;
 
         self.b.position_at_end(done);
@@ -6208,6 +6220,37 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         Ok(())
     }
 
+    /// Validate POSIX bytes before allocating or overwriting a String. The eager caller owns its directory
+    /// and temporary path; a lazy iterator is closed by its public handle owner after the error.
+    fn validate_entry_name(
+        &mut self,
+        f: FunctionValue<'ctx>,
+        name: PointerValue<'ctx>,
+        len: IntValue<'ctx>,
+    ) -> GenResult<BasicBlock<'ctx>> {
+        let validator = self.module.get_function("carrot.sso.valid_utf8").expect("linked string runtime");
+        let valid = self.call(validator, &[name.into(), len.into()])?.expect("boolean result").into_int_value();
+        let good = self.block(f, "dir.utf8");
+        let bad = self.block(f, "dir.invalid_utf8");
+        self.b.build_conditional_branch(valid, good, bad).map_err(llvm_err)?;
+        self.b.position_at_end(bad);
+        Ok(good)
+    }
+
+    /// POSIX EILSEQ (carrot_tir::ioerror maps each target's code to InvalidData).
+    fn eilseq(&self) -> IntValue<'ctx> {
+        self.i32().const_int(
+            if self.wasi {
+                25
+            } else if self.darwin {
+                92
+            } else {
+                84
+            },
+            false,
+        )
+    }
+
     /// The Windows half of `read_dir`: `FindFirstFileW` over `path\*`, with `WIN32_FIND_DATAW`'s layout.
     fn read_dir_windows(
         &mut self,
@@ -6215,7 +6258,7 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         path: PointerValue<'ctx>,
         free: FunctionValue<'ctx>,
         out: PointerValue<'ctx>,
-        h: &Helpers<'ctx>,
+        text: Option<&Helpers<'ctx>>,
     ) -> GenResult<()> {
         let (usize_ty, ptr_ty, i32_ty) = (self.usize_ty, self.ptr_ty, self.i32());
         let find_next = libc(self.module, "FindNextFileW", i32_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
@@ -6255,7 +6298,7 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         self.b.build_conditional_branch(skip, next, append).map_err(llvm_err)?;
 
         self.b.position_at_end(append);
-        self.list_append_name(f, out, name, nlen, h)?;
+        self.list_append_name(f, out, name, nlen, text)?;
         self.b.build_unconditional_branch(next).map_err(llvm_err)?;
 
         self.b.position_at_end(next);
@@ -6607,6 +6650,9 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
             let skip = self.is_dot_or_dotdot(name, nlen)?;
             self.b.build_conditional_branch(skip, scan, set).map_err(llvm_err)?;
             self.b.position_at_end(set);
+            let valid = self.validate_entry_name(f, name, nlen)?;
+            self.b.build_return(Some(&self.eilseq())).map_err(llvm_err)?;
+            self.b.position_at_end(valid);
             let type_at = self.offset(ent, usize_ty.const_int(self.sys.dirent_type_offset, false))?;
             let d_type = self.b.build_load(self.i8(), type_at, "d_type").map_err(llvm_err)?.into_int_value();
             let mut code = i64_ty.const_int(KIND_OTHER, false);
@@ -6696,7 +6742,7 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         out: PointerValue<'ctx>,
         name: PointerValue<'ctx>,
         nlen: IntValue<'ctx>,
-        h: &Helpers<'ctx>,
+        text: Option<&Helpers<'ctx>>,
     ) -> GenResult<()> {
         let (usize_ty, ptr_ty) = (self.usize_ty, self.ptr_ty);
         let elem_size = 3 * u64::from(self.usize_ty.get_bit_width() / 8);
@@ -6729,7 +6775,11 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         let len = self.b.build_load(usize_ty, len_field, "").map_err(llvm_err)?.into_int_value();
         let ptr = self.b.build_load(ptr_ty, ptr_field, "").map_err(llvm_err)?.into_pointer_value();
         let elem = unsafe { self.b.build_in_bounds_gep(self.string_ty, ptr, &[len], "list.elem") }.map_err(llvm_err)?;
-        self.call(h.alloc_string, &[elem.into(), name.into(), nlen.into()])?;
+        if let Some(h) = text {
+            self.call(h.alloc_string, &[elem.into(), name.into(), nlen.into()])?;
+        } else {
+            self.copy_to_byte_list(elem, name, nlen)?;
+        }
         let next = self.b.build_int_add(len, usize_ty.const_int(1, false), "").map_err(llvm_err)?;
         self.b.build_store(len_field, next).map_err(llvm_err)?;
         Ok(())

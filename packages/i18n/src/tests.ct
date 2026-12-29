@@ -236,7 +236,12 @@ test "number, percent, compact, and currency formatting" {
 
     let fr = Locale.parse("fr-FR").unwrap()
     let nf_fr = NumberFormat.for_locale(&fr)
-    assert_eq(nf_fr.format_i64(1234567), format("1{nbsp}234{nbsp}567"))?
+    let narrow = (0x202F as u32).to_char().unwrap()
+    assert_eq(nf_fr.format_i64(1234567), format("1{narrow}234{narrow}567"))?
+    assert_eq(nf_fr.format_currency(1234.5, "EUR").unwrap(), format("1{narrow}234,50{nbsp}{eur}"))?
+    let ca = NumberFormat.for_locale(&Locale.parse("fr-CA").unwrap())
+    assert_eq(ca.format_i64(9007199254740993), format("9{nbsp}007{nbsp}199{nbsp}254{nbsp}740{nbsp}993"))?
+    assert_eq(ca.format_currency(1234.5, "EUR").unwrap(), format("1{nbsp}234,50{nbsp}{eur}"))?
     assert_eq(nf_fr.format_percent(0.25), format("25{nbsp}%"))?
 
     let en_in = Locale.parse("en-IN").unwrap()
@@ -375,4 +380,32 @@ test "Catalog fallback, file/dir loading, and trimming" {
     let base = LocaleData.root()
     let custom_bundle = Bundle.from_ftl(Locale.root(), "hi = Hi").unwrap().with_data(base)
     assert_eq(custom_bundle.format_plain("hi").unwrap().as_str(), "Hi")?
+}
+
+test "compact counts use CLDR regional scales, spacing, rounded boundaries and plural suffixes" {
+    for (tag, expected) in [
+        ("en-US", "12K"),
+        ("es", "12 mil"),
+        ("fr", "12 k"),
+        ("de", "12.000"),
+        ("ja", "1.2万"),
+        ("ko", "1.2만"),
+        ("zh-Hant-TW", "1.2萬"),
+        ("es-MX", "12 k"),
+        ("zz", "12K"),
+    ] {
+        assert_eq(NumberFormat.for_locale(&Locale.parse(tag)?).format_compact(12000.0).as_str(), expected)?
+    }
+    let jp = NumberFormat.for_locale(&Locale.parse("ja")?)
+    assert_eq(jp.format_compact(9999.0).as_str(), "9,999")?
+    assert_eq(jp.format_compact(10000.0).as_str(), "1万")?
+    assert_eq(jp.format_compact(99999999.0).as_str(), "1億")?
+    let en = NumberFormat.for_locale(&Locale.parse("en-US")?)
+    assert_eq(en.format_compact(-999999.0).as_str(), "-1M")?
+    assert_eq(en.format_compact(999499.0).as_str(), "999K")?
+    assert_eq(NumberFormat.for_locale(&Locale.parse("en-IN")?).format_compact(100000.0).as_str(), "1L")?
+    let arabic = NumberFormat.for_locale(&Locale.parse("ar")?).numbering(NumberingSystem.Latn)
+    assert_eq(arabic.format_compact(2999.0).as_str(), "3 آلاف")?
+    assert_eq(arabic.format_compact(3000.0).as_str(), "3 آلاف")?
+    assert_eq(arabic.format_compact(2500.0).as_str(), "2٫5 ألف")?
 }

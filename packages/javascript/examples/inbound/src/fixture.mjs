@@ -46,3 +46,14 @@ export function unsafe() { return 9007199254740992; }
 export function bigText() { return 'a'.repeat(1048577); }
 export function optionalValue() { return null; }
 export function plainRecord() { return { ['__proto__']: 'is data' }; }
+
+let counter = 0;
+export function ordered(row) {
+  counter++;
+  if (row === 1) throw Error("row failure");
+  if (row === 2) return undefined;
+  if (row === 3) return "mistyped";
+  return counter;
+}
+// A callable can carry library metadata named "apply"; batching still uses its actual call operation.
+ordered.apply = false;

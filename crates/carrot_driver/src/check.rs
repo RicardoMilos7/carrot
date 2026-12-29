@@ -35,6 +35,7 @@ enum OwnershipFormat {
 
 #[derive(Debug, Default)]
 struct CheckArgs {
+    entry_append: Option<PathBuf>,
     target: PathBuf,
     release: bool,
     /// `--profile <name>` (`spec/profiles.md`).
@@ -105,6 +106,12 @@ fn parse(argv: &[String]) -> Result<CheckArgs, String> {
             continue;
         }
         match a {
+            "--entry-append" => {
+                let file = option_value(&mut it, inline, a, "a generated entry file")?;
+                if args.entry_append.replace(PathBuf::from(file)).is_some() {
+                    return Err("duplicate --entry-append".into());
+                }
+            }
             "--release" => args.release = flag_without_value(a, inline)?,
             "--profile" => args.profile_name = Some(option_value(&mut it, inline, a, "a profile name")?),
             "-O" => {
@@ -245,9 +252,10 @@ pub(crate) fn run(argv: &[String]) -> ExitCode {
     } else {
         Scope::Standalone
     };
+    let entry_package = args.entry_append.as_ref().and_then(|_| crate::entry_append::package_dir(&args.target));
     let profile = match crate::profile::resolve_for_command(
         "check",
-        &args.target,
+        entry_package.as_deref().unwrap_or(&args.target),
         args.profile_name.as_deref(),
         "dev",
         args.opt_level,
@@ -267,6 +275,7 @@ pub(crate) fn run(argv: &[String]) -> ExitCode {
         emit_ir: None,
         emit: None,
         check_only: true,
+        entry_append: args.entry_append.as_deref(),
         incremental: true,
         link_libs: &[],
         mode: if args.tests || args.lib_only { EntryMode::Test } else { EntryMode::Build },
@@ -501,7 +510,8 @@ fn check_one_bin(
     let options = &for_target(target, options, bin);
     // Resolve the CLI profile/target first. Keep lockfile resolution and its diagnostics in this
     // process; a refused/dead daemon must not repeat downloads, warnings or manifest updates.
-    let supports_resident = crate::daemon::enabled()
+    let supports_resident = options.entry_append.is_none()
+        && crate::daemon::enabled()
         && !args.selects()
         && bin.is_none()
         && !args.all_targets

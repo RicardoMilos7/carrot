@@ -1,0 +1,11 @@
+//@ run
+//@ keep-run: its subject is source dependency re-export resolution and grouped module imports
+//> 42 7 100 200
+// A grouped exported value wins over an existing physical module, including a re-export of a re-export.
+use util.{same, tools}
+use util.{answer}
+use util.same as module_same
+
+fn main() {
+    println("{} {} {} {}", same(), answer(), module_same.call(), tools.call())
+}

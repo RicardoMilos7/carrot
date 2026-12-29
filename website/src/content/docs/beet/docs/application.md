@@ -17,7 +17,7 @@ An `App` defines a `Message` type and up to four methods:
 - `view(&mut self, frame: &mut Frame)` — paint the entire screen for the current state.
 - `shutdown(&mut self)` — called once on `Flow.Quit` or input error, right before the terminal session is restored.
 
-Waiting events are coalesced (up to 64 at a time) before drawing so bursts of input or messages redraw smoothly. A
+Every queued event is delivered in order. Only redraw requests are coalesced: after at most 64 events, the loop gives the application a chance to paint before reading the next batch. A
 resize always forces a draw.
 
 ## Background tasks and stale-result rejection
@@ -70,6 +70,8 @@ test "task scope delivers results cleanly" {
     h.assert_contains("42 matches")?
 }
 ```
+
+Call `scope.reap_finished()` from your update loop to collect completed jobs without waiting for a still-running job. It returns how many were collected; `len()` counts the handles remaining, while `active_count()` counts uncancelled tokens. Use `shutdown()` when leaving the application.
 
 ## Deterministic timers
 

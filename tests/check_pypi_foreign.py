@@ -386,6 +386,21 @@ class UnexpectedContext:
     assert {o["item"] for o in origins} >= {"Counter", "Counter.open", "Counter.enter", "Counter.increment",
                                              "Counter.get_value", "Counter.set_value", "Counter.close"}
 
+    # Both one-shot and live object-session calls must work with only the executable and sidecars.
+    bundle = root / "install a"
+    app = bundle / ("app.exe" if os.name == "nt" else "app")
+    run(carrot, project, "build", env, "--locked", "--offline", "--bundle-foreign", "-o", app)
+    source = project.rename(root / "old source")
+    moved = bundle.rename(root / "install b")
+    try:
+        result = subprocess.run([moved / app.name], cwd=root, env=env, text=True, capture_output=True, timeout=180)
+        assert result.returncode == 0 and "typed Python wheel fixture passed" in result.stdout, (result.stdout, result.stderr)
+        payload, = (moved / "carrot.foreign").glob("pypi-fixture-*")
+        (payload / "adapter.py").rename(payload / "gone.py")
+        result = subprocess.run([moved / app.name], cwd=root, env=env, text=True, capture_output=True, timeout=180)
+        assert result.returncode != 0 and payload.name in result.stderr + result.stdout, (result.stdout, result.stderr)
+    finally:
+        source.rename(project)
     artifact = project / "target/carrot/foreign/v1/artifacts/pypi" / digest
     artifact.write_bytes(artifact.read_bytes() + b"oops")
     run(carrot, project, "check", env, "--offline", "--locked", failure="SHA-256 mismatch")

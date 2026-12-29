@@ -169,7 +169,7 @@ Writer {
             self.out.push('\n')
             self.indent()
         }
-        __write_quoted(&mut self.out, name)
+        __write_quoted(&mut self.out, name)?
         self.out.push(':')
         if self.pretty {
             self.out.push(' ')
@@ -301,7 +301,7 @@ Writer : Serializer {
 
     fn serialize_str(&mut self, value: str): Result<(), DeError> {
         self.value_start()?
-        __write_quoted(&mut self.out, value)
+        __write_quoted(&mut self.out, value)?
         Result.Ok(())
     }
 
@@ -392,7 +392,7 @@ Writer : Serializer {
         }
         self.value_start()?
         if arity == 0 {
-            __write_quoted(&mut self.out, variant)
+            __write_quoted(&mut self.out, variant)?
             self.frames.push(Frame { kind: 2, count: 0, pending: false })
             return Result.Ok(())
         }
@@ -1600,12 +1600,18 @@ priv fn __write_number(out: &mut String, text: str) {
 }
 
 /// Writes `text` as a JSON string, with `"` and `\` escaped and control characters written as `\u00XX`.
-priv fn __write_quoted(out: &mut String, text: str) {
+priv fn __write_quoted(out: &mut String, text: str): Result<(), DeError> {
+    // Foreign/native input can violate a String's invariant. Never run a character iterator or output
+    // a quote until the whole byte span has been validated, including values, keys and enum tags.
+    if str.from_utf8(text.as_bytes()).is_err() {
+        return Result.Err(DeError.new("cannot serialize a string containing invalid UTF-8"))
+    }
     out.push('"')
     for c in text.chars() {
         __write_escaped(out, c)
     }
     out.push('"')
+    Result.Ok(())
 }
 
 /// Writes one character, escaped for a JSON string.
@@ -1823,6 +1829,23 @@ test "floats and booleans" {
     assert(to_string(&f64.INFINITY).is_err())?
     assert_eq(to_string(&true).unwrap().as_str(), "true")?
     assert_eq(from_str<bool>("false").unwrap(), false)?
+}
+
+test "malformed external bytes cannot be serialized as JSON strings or object keys" {
+    let bad: [u8; 5] = [97, 0xED, 0xA0, 0x80, 98]
+    // Model an invalid str returned across a native boundary. No decoder or String formatting
+    // touches this value until the serializer proves it is UTF-8.
+    let malformed = unsafe { __view_as_text(bad[0..5]) }
+    let mut writer = Writer.new()
+    assert(writer.serialize_str(malformed).is_err())?
+    assert_eq(writer.finish().as_str(), "")?
+    let mut keyed = Writer.new()
+    keyed.begin_map(1).unwrap()
+    assert(keyed.map_key(malformed).is_err())?
+    let mut variant = Writer.new()
+    assert(variant.begin_variant("Message", malformed, 0, 0).is_err())?
+    let real_replacement = String.from("�")
+    assert_eq(to_string(&real_replacement).unwrap().as_str(), "\"�\"")?
 }
 
 test "strings escape what JSON requires and nothing more" {

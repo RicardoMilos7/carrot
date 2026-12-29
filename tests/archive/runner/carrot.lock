@@ -39,5 +39,5 @@ dependencies = ["simd"]
 name = "simd"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:89d3aa0375a91c1febb91bf4b443441a30ffdfa4023d51a96e7e4487c175af3e"
+checksum = "sha256:6c7156c800f1fc4b68ff7cf50d16ce4df5a0b710726554d55659f496b006e294"
 dependencies = []

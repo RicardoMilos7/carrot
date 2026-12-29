@@ -55,7 +55,7 @@ dependencies = ["collections", "unicode"]
 name = "gpu"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:a33d3a094dfb8473827227bd881e40c4c288c8817c7d6526b509604b9848848a"
+checksum = "sha256:2c7c7cfdc499b15c1ae1302900465925b8906bf4ba85e019eb41a0ecc3acdb97"
 dependencies = ["window_handles"]
 
 [[package]]
@@ -73,24 +73,31 @@ checksum = "sha256:b2855c8e19a469bf1812a11b63134c3cf046e29f912031f7989a9faf20ea2
 dependencies = []
 
 [[package]]
+name = "i18n"
+version = "0.1.0"
+source = "official"
+checksum = "sha256:a6d03ba73b0e1a22dea7d48d5bf536cd39ffdc81597103aa3c73dcf758dd928a"
+dependencies = ["datetime", "unicode"]
+
+[[package]]
 name = "images"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:a6e758d439d3ced7dd184ec7fb91e4dcb580dcbffbb3499e6ec435555297f676"
+checksum = "sha256:e9897815a431ec960af8ea028700147049d62209117ceb1e048d72239c3075f0"
 dependencies = ["compress", "gpu"]
 
 [[package]]
 name = "javascript"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:11d166eda3e15cef278c18dde8fd24ccf568c797b1bfac32c0817d7bfdd8c13d"
+checksum = "sha256:c55fb283a05e1847262d154a2072a61a063bff6401f311d6e304cf42ac11bacf"
 dependencies = ["json", "subprocess", "tempfile"]
 
 [[package]]
 name = "json"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:d0c028d854e04a92bb6c2b96d925864918ebcc1f24a6c6e38d975a990a33ef10"
+checksum = "sha256:68d91b4c6ad40b4ab8b2045632d07547a624b812fb2d1d8545c9068ab09eeb93"
 dependencies = []
 
 [[package]]
@@ -125,8 +132,8 @@ dependencies = []
 name = "radish"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:f89dbfaa70ea3541831881d58226526adb7ecd547bcb3bfd94469cb416696749"
-dependencies = ["appdirs", "audio", "collections", "datetime", "filelock", "fonts", "gpu", "graphics", "html", "images", "javascript", "json", "markdown", "semver", "subprocess", "tempfile", "toml", "unicode", "url", "window", "windows"]
+checksum = "sha256:ad464f42fb7730a27ac5d4d75109575afacab9c8aef1b49ea255a015b01548d4"
+dependencies = ["appdirs", "audio", "collections", "datetime", "filelock", "fonts", "gpu", "graphics", "html", "i18n", "images", "javascript", "json", "markdown", "semver", "subprocess", "tempfile", "toml", "unicode", "url", "window", "windows"]
 
 [[package]]
 name = "radish_view_buttons"

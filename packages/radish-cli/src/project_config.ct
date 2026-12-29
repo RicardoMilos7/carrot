@@ -10,7 +10,20 @@ priv use toml
 
 priv const CONFIG_LIMIT: u64 = 256 * 1024
 
+/// Compiler controls shared by package checks, native archives and browser builds.
+struct CompileInputs {
+    features: List<String>,
+    locked: bool,
+    default_features: bool,
+    json_errors: bool,
+}
+CompileInputs {
+    fn defaults(): CompileInputs {
+        CompileInputs { features: List<String>.new(), locked: false, default_features: true, json_errors: false }
+    }
+}
 struct ProjectConfig {
+    compile: CompileInputs,
     root: String,
     manifest: String,
     name: String,
@@ -139,6 +152,13 @@ priv fn allowed_path(value: str, root_allowed: bool): bool {
     portable_path(value) || (root_allowed && value == ".")
 }
 
+priv fn bool_value(entry: &toml.Entry): Result<bool, String> {
+    match *entry.item.value {
+        toml.Value.Bool(value) => Result.Ok(value),
+        _ => Result.Err("expected a boolean".to_string()),
+    }
+}
+
 priv fn path_value(entry: &toml.Entry, root_allowed: bool): Result<String, String> {
     let value = string_value(entry)?
     if !allowed_path(value.as_str(), root_allowed) {
@@ -212,6 +232,9 @@ priv fn set_field(config: &mut ProjectConfig, section: str, entry: &toml.Entry):
             Version.parse(value.as_str()).map_err(|why| format("expected a semantic version: {why}"))?
             config.version = value
         }
+        ("build", "features") => config.compile.features = text_list(entry, false)?,
+        ("build", "default-features") => config.compile.default_features = bool_value(entry)?,
+        ("build", "locked") => config.compile.locked = bool_value(entry)?,
         ("build", "entry") => {
             let value = path_value(entry, true)?
             if value.as_str() != "." && !value.ends_with(".ct") {
@@ -264,6 +287,7 @@ priv fn parse_config(source: str, root: str, manifest: str): Result<ProjectConfi
         _ => return Result.Err(format("{manifest}: expected a table")),
     }
     let mut config = ProjectConfig {
+        compile: CompileInputs.defaults(),
         root: root.to_string(),
         manifest: manifest.to_string(),
         name: String.new(),

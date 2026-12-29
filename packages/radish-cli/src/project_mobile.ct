@@ -11,7 +11,7 @@ priv use mobile_android.{android_doctor, android_tools, assemble_android, run_an
 priv use mobile_config.{MobileTarget, check_mobile_identifier, variable}
 priv use mobile_ios.{assemble_ios, copy_mobile_assets, ios_doctor, ios_tools, run_ios}
 priv use mobile_tools.write_text
-priv use project_config.{ProjectConfig, read_text_bounded}
+priv use project_config.{CompileInputs, ProjectConfig, read_text_bounded}
 
 priv const ABI: str = embed("mobile/radish_mobile.h")
 priv const APP_MARKER: str = ".radish-app-bundle"
@@ -37,9 +37,18 @@ priv fn compile(
     archiver: str,
 ): Result<(), String> {
     if config.entry.as_str() == "." {
-        invoke_carrot(source, source, output, target_name, release, check, archiver)
+        invoke_carrot("", source, output, target_name, release, check, archiver, &config.compile)
     } else {
-        build_app_configured(source, output, target_name, release, check, Option.Some(config), archiver)
+        build_app_configured(
+            source,
+            output,
+            target_name,
+            release,
+            check,
+            Option.Some(config),
+            archiver,
+            &config.compile,
+        )
     }
 }
 
@@ -174,11 +183,29 @@ fn mobile_doctor(platform: MobileTarget, target_name: str): Result<(), String> {
     write_text(probe.as_str(), "c fn radish_mobile_probe(): i32 {{ 1971 }}\n")?
     if platform.is_android() {
         let sdk = android_tools()?
-        invoke_carrot(probe.as_str(), probe.as_str(), archive.as_str(), target_name, false, false, sdk.ar.as_str())?
+        invoke_carrot(
+            "",
+            probe.as_str(),
+            archive.as_str(),
+            target_name,
+            false,
+            false,
+            sdk.ar.as_str(),
+            &CompileInputs.defaults(),
+        )?
         android_doctor(&sdk, platform, &work, archive.as_str())?
     } else {
         let sdk = ios_tools(platform)?
-        invoke_carrot(probe.as_str(), probe.as_str(), archive.as_str(), target_name, false, false, sdk.ar.as_str())?
+        invoke_carrot(
+            "",
+            probe.as_str(),
+            archive.as_str(),
+            target_name,
+            false,
+            false,
+            sdk.ar.as_str(),
+            &CompileInputs.defaults(),
+        )?
         ios_doctor(&sdk, &work, archive.as_str())?
     }
     println("Compiler and native SDK can link {target_name}. No device, simulator or GPU was probed.")

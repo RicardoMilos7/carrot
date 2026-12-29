@@ -111,7 +111,7 @@ ViewResponse {
     }
 
     /// Renders the block `block` for a request that htmx sent (`HX-Request: true`, not boosted), and the whole page
-    /// otherwise. The response says `Vary: HX-Request`.
+    /// otherwise. All variants vary on HX-Request, HX-Boosted, and HX-History-Restore-Request.
     ///
     /// ```
     /// let _ = turnip.ViewResponse.new("users").partial("rows")
@@ -535,7 +535,7 @@ ViewEngine {
             return Result.Err(format("the data of `{}`: {}", view.name, view.problem))
         }
         self.fill_routes(req)
-        let htmx = view.partial.len() > 0
+        let htmx = view.partial.len() > 0 && view.block.len() == 0
         let boosted =
             req.header("HX-Boosted") == Option.Some("true")
             || req.header("HX-History-Restore-Request") == Option.Some("true")
@@ -783,7 +783,9 @@ Response {
                     Result.Ok((text, htmx)) => {
                         out.set_body(http.ServerBody.from_text(text.as_str()))
                         if htmx {
-                            out.add_header("Vary", "HX-Request")
+                            out.vary_on("HX-Request")
+                            out.vary_on("HX-Boosted")
+                            out.vary_on("HX-History-Restore-Request")
                         }
                         out
                     }

@@ -150,6 +150,7 @@ pub(crate) fn run(argv: &[String]) -> ExitCode {
         emit_ir: None,
         emit: None,
         check_only: false,
+        entry_append: None,
         // The front end's memo (`spec/query.md`, QL13) and the linter's module cache (`spec/lint.md`, LN54).
         incremental: true,
         link_libs: &[],

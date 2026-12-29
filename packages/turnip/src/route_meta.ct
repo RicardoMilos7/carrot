@@ -84,6 +84,7 @@ struct BodyMeta : Clone {
 /// assert(turnip.ResponseMeta.new().content_type.is_empty())
 /// ```
 struct ResponseMeta : Clone {
+    headers: List<(String, String, Schema)>,
     type_name: String,
     content_type: String,
     schema: Schema,
@@ -96,7 +97,23 @@ ResponseMeta {
     /// assert_eq(turnip.ResponseMeta.new().type_name.len(), 0)
     /// ```
     fn new(): ResponseMeta {
-        ResponseMeta { type_name: String.new(), content_type: String.new(), schema: Schema.of(SchemaKind.Any) }
+        ResponseMeta {
+            headers: List<(String, String, Schema)>.new(),
+            type_name: String.new(),
+            content_type: String.new(),
+            schema: Schema.of(SchemaKind.Any),
+        }
+    }
+
+    /// Documents one header of a successful response.
+    ///
+    /// ```
+    /// let mut m = turnip.ResponseMeta.new()
+    /// m.header("Link", "Links to related resources.", turnip.Schema.string())
+    /// assert_eq(m.headers.len(), 1)
+    /// ```
+    fn header(&mut self, name: str, description: str, schema: Schema) {
+        self.headers.push((name.to_string(), description.to_string(), schema))
     }
 
     /// Sets the content type and schema, as `IntoResponse.describe` does.

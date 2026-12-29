@@ -457,6 +457,29 @@ fn load_impl(
     texts: &HashMap<String, String>,
     bin: Option<&str>,
 ) -> Result<Workspace, String> {
+    load_entry(target, require_entry, dev, request, texts, bin, None)
+}
+
+/// Load one file as the binary entry in its original package, even when it is
+/// normally an internal module. Dependency, feature and lock resolution stays in the package.
+pub fn load_generated_entry(
+    dir: &Path,
+    file: &Path,
+    mode: EntryMode,
+    request: &FeatureRequest,
+) -> Result<Workspace, String> {
+    load_entry(dir, true, mode != EntryMode::Build, request, &HashMap::new(), None, Some(file))
+}
+
+fn load_entry(
+    target: &Path,
+    require_entry: bool,
+    dev: bool,
+    request: &FeatureRequest,
+    texts: &HashMap<String, String>,
+    bin: Option<&str>,
+    exact: Option<&Path>,
+) -> Result<Workspace, String> {
     if target.is_dir() {
         let dir = target.canonicalize().map_err(|e| format!("cannot open {}: {e}", target.display()))?;
         // The lockfile of the workspace the package belongs to (or its own, standalone) says which commit each git
@@ -472,31 +495,35 @@ fn load_impl(
             .executable
             .check_bins(&names)
             .map_err(|(line, error)| format!("{}:{line}: {error}", source_path_text(&dir.join(workspace::MANIFEST))))?;
-        let selected_bin = match bin {
-            Some(name) => {
-                let found = bins.iter().find(|b| b.name == name).cloned().ok_or_else(|| {
-                    let known: Vec<&str> = bins.iter().map(|b| b.name.as_str()).collect();
-                    if known.is_empty() {
-                        format!("package `{}` has no binary target `{name}`", loader.nodes[root].manifest.name)
-                    } else {
-                        format!(
-                            "package `{}` has no binary target `{name}`{}; its binaries are: {}",
-                            loader.nodes[root].manifest.name,
-                            suggestion_text(name, &known),
-                            known.join(", ")
-                        )
-                    }
-                })?;
-                Some(found)
-            }
-            None if require_entry && !lib_is_not_source(&loader.nodes[root].manifest.lib) => {
-                if bins.len() == 1 {
-                    Some(bins[0].clone())
-                } else {
-                    bins.iter().find(|b| b.path == dir.join("src/main.ct")).cloned()
+        let selected_bin = if let Some(source) = exact {
+            Some(ResolvedBin { name: loader.nodes[root].manifest.name.clone(), path: source.to_path_buf() })
+        } else {
+            match bin {
+                Some(name) => {
+                    let found = bins.iter().find(|b| b.name == name).cloned().ok_or_else(|| {
+                        let known: Vec<&str> = bins.iter().map(|b| b.name.as_str()).collect();
+                        if known.is_empty() {
+                            format!("package `{}` has no binary target `{name}`", loader.nodes[root].manifest.name)
+                        } else {
+                            format!(
+                                "package `{}` has no binary target `{name}`{}; its binaries are: {}",
+                                loader.nodes[root].manifest.name,
+                                suggestion_text(name, &known),
+                                known.join(", ")
+                            )
+                        }
+                    })?;
+                    Some(found)
                 }
+                None if require_entry && !lib_is_not_source(&loader.nodes[root].manifest.lib) => {
+                    if bins.len() == 1 {
+                        Some(bins[0].clone())
+                    } else {
+                        bins.iter().find(|b| b.path == dir.join("src/main.ct")).cloned()
+                    }
+                }
+                None => None,
             }
-            None => None,
         };
         loader.activate(root, dev, request)?;
         let (mut packages, foreign) = loader.into_packages(None)?;
@@ -504,7 +531,7 @@ fn load_impl(
             let entry_pkg = &mut packages[root];
             // Isolate the selected binary from `src/main.ct` and any other explicit `[[bin]]` entry files.
             let mut other_bins: Vec<PathBuf> =
-                bins.iter().filter(|b| b.name != selected.name).map(|b| b.path.clone()).collect();
+                bins.iter().filter(|b| b.path != selected.path).map(|b| b.path.clone()).collect();
             other_bins.push(dir.join("src/main.ct"));
             entry_pkg.modules.retain(|m| m.file != selected.path && !other_bins.iter().any(|other| other == &m.file));
             entry_pkg.modules.push(ModuleFile {
@@ -750,37 +777,50 @@ pub fn official_root() -> Option<PathBuf> {
     Some(root)
 }
 
-/// The names of the official packages in `root`, sorted: its subdirectories that hold a `carrot.toml`.
-///
-/// A build asks once for each package, so the names are kept until the directory changes.
-fn official_names_in(root: &Path) -> Vec<String> {
-    type Listed = (PathBuf, std::time::SystemTime, Vec<String>);
+/// Index the official packages by their manifest import name, not their installation directory name.
+type OfficialIndex = BTreeMap<String, Vec<PathBuf>>;
+
+/// A build asks once for each package, so the index is kept until the installation directory changes.
+fn official_index_in(root: &Path) -> OfficialIndex {
+    type Listed = (PathBuf, std::time::SystemTime, OfficialIndex);
     static LISTED: std::sync::Mutex<Option<Listed>> = std::sync::Mutex::new(None);
     let Some(changed) = std::fs::metadata(root).and_then(|meta| meta.modified()).ok() else {
-        return list_official_names(root);
+        return list_official_packages(root);
     };
     let mut listed = LISTED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some((of, at, names)) = &*listed
+    if let Some((of, at, index)) = &*listed
         && of == root
         && *at == changed
     {
-        return names.clone();
+        return index.clone();
     }
-    let names = list_official_names(root);
-    *listed = Some((root.to_path_buf(), changed, names.clone()));
-    names
+    let index = list_official_packages(root);
+    *listed = Some((root.to_path_buf(), changed, index.clone()));
+    index
 }
 
-fn list_official_names(root: &Path) -> Vec<String> {
-    let Ok(entries) = std::fs::read_dir(root) else { return Vec::new() };
-    let mut names: Vec<String> = entries
-        .filter_map(Result::ok)
-        .filter(|entry| entry.path().join("carrot.toml").is_file())
-        .filter_map(|entry| entry.file_name().to_str().map(str::to_string))
-        .filter(|name| is_ident(name))
-        .collect();
-    names.sort();
-    names
+fn official_names_in(root: &Path) -> Vec<String> {
+    official_index_in(root).into_keys().collect()
+}
+
+fn list_official_packages(root: &Path) -> OfficialIndex {
+    let Ok(entries) = std::fs::read_dir(root) else { return BTreeMap::new() };
+    let mut index: OfficialIndex = BTreeMap::new();
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        let manifest = path.join("carrot.toml");
+        let Ok(text) = std::fs::read_to_string(&manifest) else { continue };
+        let Ok(doc) = parse_document(&text, &manifest) else { continue };
+        if let Some((name, _)) = doc.name
+            && is_ident(&name)
+        {
+            index.entry(name).or_default().push(path);
+        }
+    }
+    for dirs in index.values_mut() {
+        dirs.sort();
+    }
+    index
 }
 
 /// The names of the official packages this compiler has, sorted; empty when it has none.
@@ -1018,10 +1058,15 @@ pub fn official_dir(name: &str) -> Result<PathBuf, String> {
 }
 
 fn official_dir_in(root: &Path, name: &str) -> Result<PathBuf, String> {
-    let names = official_names_in(root);
-    if names.iter().any(|official| official == name) {
-        return Ok(root.join(name));
+    let index = official_index_in(root);
+    if let Some(dirs) = index.get(name) {
+        if let [dir] = dirs.as_slice() {
+            return Ok(dir.clone());
+        }
+        let paths: Vec<_> = dirs.iter().map(|dir| source_path_text(dir)).collect();
+        return Err(format!("duplicate official package import name `{name}`: {}", paths.join(", ")));
     }
+    let names: Vec<_> = index.into_keys().collect();
     let known = if names.is_empty() {
         "this carrot has no official packages".to_string()
     } else {
@@ -4057,6 +4102,30 @@ e = { git = \"https://example.com/mono.git\", tag = \"v2\", subdir = \"packages/
         assert!(roots[0].ends_with("../packages") && roots[1].ends_with("packages"), "{roots:?}");
         #[cfg(debug_assertions)]
         assert!(roots.last().unwrap().ends_with("../../packages"), "{roots:?}");
+    }
+
+    #[test]
+    fn official_import_names_come_from_manifests() {
+        let temp = TempDir::new("official-manifest-names");
+        let root = temp.0.join("packages");
+        let pdf = root.join("vector-pdf");
+        fs::create_dir_all(&pdf).unwrap();
+        fs::write(pdf.join("carrot.toml"), "[package]\nname = \"vector_pdf\"\n").unwrap();
+        let mismatch = root.join("not_the_name");
+        fs::create_dir_all(&mismatch).unwrap();
+        fs::write(mismatch.join("carrot.toml"), "[package]\nname = \"actual_name\"\n").unwrap();
+        assert_eq!(official_names_in(&root), ["actual_name", "vector_pdf"]);
+        assert_eq!(official_dir_in(&root, "vector_pdf").unwrap(), pdf);
+        assert!(official_dir_in(&root, "not_the_name").is_err());
+        let duplicate = root.join("another-pdf");
+        fs::create_dir_all(&duplicate).unwrap();
+        fs::write(duplicate.join("carrot.toml"), "[package]\nname = \"vector_pdf\"\n").unwrap();
+        // A separate installation root avoids filesystem timestamp granularity in this test.
+        let second = temp.0.join("duplicate-packages");
+        fs::rename(&root, &second).unwrap();
+        let err = official_dir_in(&second, "vector_pdf").unwrap_err();
+        assert!(err.contains("duplicate official package import name"), "{err}");
+        assert!(err.find("another-pdf").unwrap() < err.find("vector-pdf").unwrap(), "{err}");
     }
 
     #[test]

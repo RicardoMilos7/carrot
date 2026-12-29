@@ -45,3 +45,5 @@ test "code view highlights syntax with custom starting line" {
     assert(buf.plain().contains("10 fn main()"))?
 }
 ```
+
+In multi-select file browsers, marks apply to visible files. Changing the filter or hiding files clears marks that no longer appear; refreshing also clears marks for removed, broken, or newly non-file entries. Enter confirms remaining marks in display order, or the highlighted file if none remain.

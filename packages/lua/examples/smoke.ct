@@ -1,6 +1,6 @@
 use std.env
 
-use lua.{LuaError, State, Value}
+use lua.{LuaError, StandardLibrary, State, Value}
 
 fn main(): Result<()> {
     let argv = env.args()
@@ -8,6 +8,24 @@ fn main(): Result<()> {
     let before = vm.evaluate("return debug, pcall")?
     assert(if let Value.Nil = before[0] { true } else { false })
     assert(if let Value.Nil = before[1] { true } else { false })
+    let absent = vm.evaluate("return math, string, table, utf8, coroutine, io, os, package, debug")?
+    assert_eq(absent.len(), 9)
+    for value in absent.iter() {
+        assert(if let Value.Nil = value { true } else { false })
+    }
+    vm.enable_library(StandardLibrary.Math)?
+    vm.evaluate("math.marker = 71")?
+    vm.enable_library(StandardLibrary.Math)?
+    let min = vm.evaluate("return math.min(100, 95+7) + math.marker")?
+    assert(if let Value.Integer(n) = min[0] { n == 171 } else { false })
+    vm.enable_library(StandardLibrary.String)?
+    vm.enable_library(StandardLibrary.Table)?
+    vm.enable_library(StandardLibrary.Utf8)?
+    vm.enable_library(StandardLibrary.Coroutine)?
+    let good = vm.evaluate(
+        r"local t = {}; table.insert(t, 'a'); return string.upper(t[1]) == 'A' and utf8.len('é') == 1 and coroutine.wrap(function() return true end)() and not io and not os and not package and not debug and not loadfile",
+    )?
+    assert(if let Value.Boolean(b) = good[0] { b } else { false })
     vm.enable_base_library()?
     let caught = vm.evaluate("return pcall(function() error('sentinel') end), debug")?
     assert(if let Value.Boolean(value) = caught[0] { !value } else { false })

@@ -294,6 +294,7 @@ fn run_packages(args: &Args, owned: Option<&OwnedTarget>) -> ExitCode {
         emit_ir: args.emit_ir.as_deref(),
         emit: None,
         check_only: false,
+        entry_append: None,
         incremental: true,
         link_libs: &args.link_libs,
         mode: EntryMode::Bench,

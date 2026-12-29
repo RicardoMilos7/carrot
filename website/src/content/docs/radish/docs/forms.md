@@ -353,6 +353,8 @@ captured this way.
 
 ## Choose a time of day
 
+Override built-in action names, hints, validation and captions with `TimePicker.new_localized`. For example, set `UiText.TimeApplyName` to `r"Aplicar {title}"` in a `UiLocale`, then pass it and an `i18n.NumberingSystem` to the constructor. The same digits are used for typed drafts, spoken values and range hints. `TimePicker.new` keeps English labels and ASCII digits.
+
 `TimePicker` edits a wall-clock `datetime.Time` without picking a date or time
 zone. The field accepts 24-hour `HH:MM` text, such as `08:45`. Its inclusive
 bounds are whole minutes on one day; a range can't straddle midnight. If you

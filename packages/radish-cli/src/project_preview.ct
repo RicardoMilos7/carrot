@@ -8,8 +8,9 @@ priv use tempfile.TempDir
 
 priv use project_assets.{PROJECT_FILE_LIMIT, asset_paths, owned_path, read_local_file, within_dir}
 
-priv const MODULES: [str; 4] = [
+priv const MODULES: [str; 5] = [
     "radish/browser/accessibility.mjs",
+    "radish/browser/announcements.mjs",
     "radish/browser/host.mjs",
     "radish/browser/input.mjs",
     "javascript/browser/interop.mjs",

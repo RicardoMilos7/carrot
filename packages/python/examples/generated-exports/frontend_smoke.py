@@ -6,6 +6,7 @@ from pathlib import Path
 import stat
 import sys
 import tempfile
+import typing
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "runtime"))
 from carrot_exports import CarrotExportError, CarrotProtocolError, CarrotTimeout, load
@@ -41,6 +42,10 @@ if op == "sum_values":
     result = sum(data["values"]) + data["offset"]
 elif op == "describe":
     result = {"title": data["title"], "ok": True, "values": [1, 2]}
+elif op in ("from", "from_"):
+    result = [op, data["from"], data["from_"]]
+elif op == "nested":
+    result = data["rows"]
 elif op == "failed":
     sys.exit(12)
 elif op == "slow":
@@ -65,6 +70,9 @@ with tempfile.TemporaryDirectory(prefix="carrot-python-frontend-") as directory:
     schema = {"version": 1, "language": "python", "module": "fixture", "functions": [
         function("sum_values", "i32", ("values", "List<i32>"), ("offset", "i32")),
         function("describe", "Report", ("title", "String")),
+        function("from", "List<String>", ("from", "String"), ("from_", "String")),
+        function("from_", "List<String>", ("from_", "String"), ("from", "String")),
+        function("nested", "Option<List<Option<i32>>>", ("rows", "Option<List<Option<i32>>>")),
         function("failed", "()"),
         function("slow", "()"),
         function("bad", "f64"),
@@ -76,6 +84,13 @@ with tempfile.TemporaryDirectory(prefix="carrot-python-frontend-") as directory:
     assert exports.sum_values(values=[-1], offset=3) == 2
     assert inspect.signature(exports.sum_values).parameters["values"].annotation == list[int]
     assert inspect.signature(exports.sum_values).return_annotation is int
+    assert exports.from__(from_="literal", from__="reserved") == ["from", "reserved", "literal"]
+    assert exports.from_("literal", "reserved") == ["from_", "reserved", "literal"]
+    assert typing.get_type_hints(exports.nested) == {
+        "rows": list[int | None] | None, "return": list[int | None] | None,
+    }
+    for value in (None, [], [None, 42]):
+        assert exports.nested(value) == value
     title = "raíces 🌱\0"
     assert exports.describe(title) == {"title": title, "ok": True, "values": [1, 2]}
     raises(TypeError, exports.sum_values, [1])

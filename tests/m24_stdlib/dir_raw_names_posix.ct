@@ -1,0 +1,72 @@
+//@ run
+//@ skip-platform: windows macos
+//> text listings reject the invalid name; byte paths preserve all names
+
+// Linux accepts arbitrary non-NUL bytes; macOS volumes can reject them at creation.
+// Neither a real replacement character nor a multibyte name aliases an invalid entry.
+use std.encoding.hex_encode
+use std.fs
+
+c fn mkdir(path: CPtr<u8>, mode: u32): i32
+c fn rmdir(path: CPtr<u8>): i32
+
+fn main() {
+    fs.create_dir("files").unwrap()
+    fs.write("files/�", "replacement".as_bytes()).unwrap()
+    fs.write("files/🥕", "carrot".as_bytes()).unwrap()
+    let broken: [u8; 8] = [102, 105, 108, 101, 115, 47, 255, 0]
+    let nested: [u8; 10] = [102, 105, 108, 101, 115, 47, 255, 47, 254, 0]
+    assert_eq(unsafe { mkdir((&broken) as CPtr<u8>, 0o700) }, 0)
+    assert_eq(unsafe { mkdir((&nested) as CPtr<u8>, 0o700) }, 0)
+    let err = fs.read_dir("files").unwrap_err()
+    assert_eq(err.kind(), IoErrorKind.InvalidData)
+    assert_eq(err.os_code(), Option.Some(84))
+    assert_eq(fs.walk("files").unwrap_err().kind(), IoErrorKind.InvalidData)
+    assert_eq(fs.walk_glob("files", "**/*.ct").unwrap_err().kind(), IoErrorKind.InvalidData)
+    assert_eq(fs.walk_with("files", |_, _, _, _| fs.WalkAction.Continue).unwrap_err().kind(), IoErrorKind.InvalidData)
+    let mut walk_errors = 0
+    for item in fs.walk_entries("files", &fs.WalkOptions.new()) {
+        if let Result.Err(fs.WalkError.Io { cause }) = item.result {
+            assert_eq(cause.kind(), IoErrorKind.InvalidData)
+            walk_errors += 1
+        }
+    }
+    assert_eq(walk_errors, 1)
+    let mut names = fs.read_dir_iter("files").unwrap()
+    let mut errors = 0
+    for item in names.next_batch(64) {
+        if let Result.Err(e) = item {
+            assert_eq(e.kind(), IoErrorKind.InvalidData)
+            errors += 1
+        }
+    }
+    assert_eq(errors, 1)
+    assert(names.next().is_none())
+    let mut entries = fs.read_dir_entries("files").unwrap()
+    errors = 0
+    for item in entries.next_batch(64) {
+        if let Result.Err(e) = item {
+            assert_eq(e.kind(), IoErrorKind.InvalidData)
+            errors += 1
+        }
+    }
+    assert_eq(errors, 1)
+    assert(entries.next().is_none())
+    let mut raw = List<String>.new()
+    for name in fs.read_dir_bytes("files".as_bytes()).unwrap() {
+        raw.push(hex_encode(name.as_slice()))
+    }
+    raw.sort()
+    assert_eq(raw.len(), 3)
+    assert_eq(raw[0].as_str(), "efbfbd")
+    assert_eq(raw[1].as_str(), "f09fa595")
+    assert_eq(raw[2].as_str(), "ff")
+    let children = fs.read_dir_bytes(broken[0..7]).unwrap()
+    assert_eq(children.len(), 1)
+    assert_eq(hex_encode(children[0].as_slice()).as_str(), "fe")
+    assert_eq(fs.read_dir_bytes(broken[0..8]).unwrap_err().kind(), IoErrorKind.InvalidInput)
+    assert_eq(unsafe { rmdir((&nested) as CPtr<u8>) }, 0)
+    assert_eq(unsafe { rmdir((&broken) as CPtr<u8>) }, 0)
+    fs.remove_dir_all("files").unwrap()
+    println("text listings reject the invalid name; byte paths preserve all names")
+}

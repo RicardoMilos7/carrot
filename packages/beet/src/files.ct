@@ -193,6 +193,7 @@ FileBrowser {
     }
 
     /// Allow marking multiple files with Space and confirming them together with Enter.
+    /// Filtering, hiding files or refreshing removes marks on entries no longer visible and selectable.
     fn allow_multiple(self, enabled: bool = true): FileBrowser {
         let mut browser = self
         browser.multiple = enabled
@@ -404,6 +405,18 @@ FileBrowser {
             }
         }
         self.list.selected = if shown.is_empty() { Option.None } else { Option.Some(row) }
+        // Marks belong to the visible selection, not an earlier filter or directory snapshot.
+        // Keep only still-selectable files; stale marks must never turn Enter into ChosenMany([]).
+        if !self.marked.is_empty() {
+            let mut retained = Set<String>.new()
+            for index in shown.iter() {
+                let entry = &entries[index]
+                if !entry.is_directory && !entry.is_broken && self.marked.contains(&entry.name) {
+                    let _ = retained.insert(entry.name.clone())
+                }
+            }
+            self.marked = retained
+        }
         self.shown = shown
     }
 
@@ -879,4 +892,27 @@ test "a browser draws links, sizes, the filter and problems" {
     let path = Path.new("d").join("sub").as_str().to_string()
     assert_eq(play(&mut folder, "alt+enter"), FileEvent.Chosen(path))?
     FileView.new().render_stateful(Rect.new(0, 0, 1, 1), &mut buf, &mut folder)
+}
+
+test "filter and refresh discard only invisible or unselectable file marks" {
+    let mut browser = FileBrowser.later("dir").allow_multiple()
+    let (ticket, _) = browser.pending().unwrap()
+    let files = List.from([FileEntry.file("alpha"), FileEntry.file("beta-a"), FileEntry.file("beta-b")])
+    let _ = browser.supply(ticket, Result.Ok(files))
+    let _ = play(&mut browser, "space down space down space")
+    browser.filter("beta")
+    assert(!browser.is_marked("alpha"))?
+    let a = browser.path_of("beta-a")
+    let b = browser.path_of("beta-b")
+    assert_eq(play(&mut browser, "enter"), FileEvent.ChosenMany(List.from([a, b])))?
+    browser.refresh()
+    let (next, _) = browser.pending().unwrap()
+    let mut broken = FileEntry.file("beta-a")
+    broken.is_broken = true
+    let _ = browser.supply(next, Result.Ok(List.from([broken, FileEntry.file("other")])))
+    assert(browser.marked_paths().is_empty())?
+    browser.filter("other")
+    assert_eq(play(&mut browser, "enter"), FileEvent.Chosen(browser.path_of("other")))?
+    browser.filter("no match")
+    assert_eq(play(&mut browser, "enter"), FileEvent.Handled)?
 }

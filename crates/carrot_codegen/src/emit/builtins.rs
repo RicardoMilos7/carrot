@@ -1468,13 +1468,16 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             }
             // The directory and metadata primitives (`spec/stdlib.md`, issue #411). Each reports the operating
             // system's error code, with zero for success; the `std` wrappers build the `IoError`.
-            Builtin::ReadDir => {
-                let (ptr, len) = self.str_parts(&args[0])?;
+            Builtin::ReadDir | Builtin::ReadDirBytes => {
+                // Both str and [u8] are {ptr, len}; keep the actual type and the matching list element drop glue.
+                let path = self.expr_mode(&args[0], Mode::Use)?;
+                let path = self.need(path, &args[0].ty).into_struct_value();
+                let ptr = self.builder.build_extract_value(path, 0, "dir.path").map_err(llvm_err)?;
+                let len = self.builder.build_extract_value(path, 1, "dir.len").map_err(llvm_err)?;
+                let read = if b == Builtin::ReadDirBytes { self.rt.read_dir_bytes } else { self.rt.read_dir };
                 let out = self.alloca(self.string_ty.into(), "dir.list")?;
-                let call = self
-                    .builder
-                    .build_call(self.rt.read_dir, &[ptr.into(), len.into(), out.into()], "")
-                    .map_err(llvm_err)?;
+                let call =
+                    self.builder.build_call(read, &[ptr.into(), len.into(), out.into()], "").map_err(llvm_err)?;
                 let status = call.try_as_basic_value().basic().expect("read_dir returns a status").into_int_value();
                 let zero = self.cx.i32_type().const_zero();
                 let ok = self.builder.build_int_compare(IntPredicate::EQ, status, zero, "").map_err(llvm_err)?;
@@ -1498,7 +1501,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                 self.builder.build_store(slot, value).map_err(llvm_err)?;
                 self.builder.build_unconditional_branch(end).map_err(llvm_err)?;
                 self.builder.position_at_end(bad);
-                // The runtime leaves an empty list behind, so dropping it is safe and frees nothing.
+                // A read error can follow successful entries; discard the partial, correctly typed list.
                 self.drop_value(out, ok_ty)?;
                 let mut failure = self
                     .builder

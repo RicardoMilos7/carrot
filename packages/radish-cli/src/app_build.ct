@@ -3,14 +3,13 @@
 priv use std.env
 priv use std.fs
 priv use std.fs.File
-priv use std.path.Path
 
 priv use subprocess.Command
 priv use tempfile.TempOptions
 
 priv use app_source.{AppEntry, find_app}
 priv use mobile_config.mobile_target
-priv use project_config.{ProjectConfig, target_triple}
+priv use project_config.{CompileInputs, ProjectConfig, target_triple}
 
 priv const MOBILE_ENTRYPOINTS: str = embed("mobile/entrypoints.ct.inc")
 
@@ -86,6 +85,7 @@ priv fn entry_wrapper(entry: &AppEntry, target_name: str, defaults: Option<&Proj
     generated.push_str(
         "js fn radish_web_event(kind: i32, x: f64, y: f64, a: i32, b: i32): i32 {{\n    __radish_entry.browser_event(kind, x, y, a, b)\n}}\n",
     )
+    generated.push_str("js fn radish_web_next_frame_ms(): i32 {{\n    __radish_entry.browser_next_frame_ms()\n}}\n")
     generated.push_str("js fn radish_web_stop(): i32 {{\n    __radish_entry.browser_stop()\n}}\n")
     let packed = match defaults {
         Option.Some(cfg) =>
@@ -117,11 +117,14 @@ priv fn carrot_string(value: str): String {
     out
 }
 
-/// Compile an annotated standalone source, preserving the directory for
+/// Compile an annotated source in its original package, preserving
 /// relative embeds and script dependencies. Both the original annotation
 /// and source go through the ordinary compiler; only the entry is generated.
-fn build_app(source: str, output: str, target: str, release: bool, check: bool): Result<(), String> {
-    build_app_configured(source, output, target, release, check, Option.None, "")
+fn build_app(source: str, output: str, target: str, release: bool, check: bool, inputs: &CompileInputs): Result<
+    (),
+    String,
+> {
+    build_app_configured(source, output, target, release, check, Option.None, "", inputs)
 }
 
 fn build_app_configured(
@@ -132,6 +135,7 @@ fn build_app_configured(
     check: bool,
     defaults: Option<&ProjectConfig>,
     archiver: str,
+    inputs: &CompileInputs,
 ): Result<(), String> {
     let target = target_triple(target)?
     if !source.ends_with(".ct") {
@@ -145,26 +149,30 @@ fn build_app_configured(
             }
         }
     }
-    let source_path = Path.new(path.as_str())
-    let parent = source_path.parent().ok_or_else(|| "Source must have a parent directory".to_string())?
     let text = read_source(path.as_str())?
     let entry = find_app(text.as_str())?
     let mut names = TempOptions.new()
-    names.prefix("radish_app_")
+    names.prefix("radish_generated_entry_")
     names.suffix(".ct")
-    let mut staged = names
-        .file_in(parent.as_str())
-        .map_err(|why| format("Cannot stage the app beside its source: {why}"))?
-    staged.write_text(text.as_str()).map_err(|why| format("Cannot stage source: {why}"))?
+    let mut staged = names.file().map_err(|why| format("Cannot stage generated entry: {why}"))?
     let built = entry_wrapper(&entry, target, defaults)
     staged.write_text(built.as_str()).map_err(|why| format("Cannot stage entry: {why}"))?
-
-    // Close the descriptor before spawning to support Windows file sharing.
-    let staged_path = staged.keep()
-    let outcome = invoke_carrot(staged_path.as_str(), source, output, target, release, check, archiver)
-    let cleanup = fs.remove_file(staged_path.as_str()).map_err(|why| format("Cannot remove staged entry: {why}"))
-    outcome?
-    cleanup
+    // Close before handing the generated-only suffix to the compiler on Windows.
+    // Keep an erroneous suffix inspectable; the user's source file is never edited.
+    let wrapper = staged.keep()
+    if let Result.Err(why) = invoke_carrot(
+        wrapper.as_str(),
+        path.as_str(),
+        output,
+        target,
+        release,
+        check,
+        archiver,
+        inputs,
+    ) {
+        return Result.Err(format("{why}; generated entry kept at {wrapper}"))
+    }
+    fs.remove_file(wrapper.as_str()).map_err(|why| format("Cannot remove generated entry: {why}"))
 }
 
 fn invoke_carrot(
@@ -175,6 +183,7 @@ fn invoke_carrot(
     release: bool,
     check: bool,
     archiver: str,
+    inputs: &CompileInputs,
 ): Result<
     (),
     String,
@@ -199,7 +208,25 @@ fn invoke_carrot(
         command.arg("--target")
         command.arg(target)
     }
-    command.arg(staged_path)
+    if !staged_path.is_empty() {
+        command.arg("--entry-append")
+        command.arg(staged_path)
+    }
+    if inputs.locked {
+        command.arg("--locked")
+    }
+    if !inputs.default_features {
+        command.arg("--no-default-features")
+    }
+    for feature in inputs.features.iter() {
+        command.arg("--features")
+        command.arg(feature.as_str())
+    }
+    if inputs.json_errors {
+        command.arg("--diagnostic-format")
+        command.arg("json")
+    }
+    command.arg(source)
     if !check {
         command.arg("-o")
         command.arg(output)

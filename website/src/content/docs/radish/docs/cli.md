@@ -58,10 +58,22 @@ radish init --project my_app --entry src/main.ct
 radish check --project my_app
 ```
 
-An annotated entry points at the source file with the model factory.
-Radish builds this as a standalone Carrot file: official packages and
-leading `//! [dependencies]` script path imports work, but the
-surrounding `carrot.toml` dependency graph is not loaded for that entry.
+An annotated entry under `src/` is compiled inside its Carrot package, not
+as a copied script. Put path, Git and official dependencies in `carrot.toml`;
+relative paths use the manifest directory. The generated startup code can
+call a private factory without changing the source. Errors in your code and
+its dependencies point back to the original files, including in
+`radish check --json-errors`. Errors confined to generated startup code
+point to a separate generated file.
+
+For an optional dependency, select its Carrot feature with
+`radish check --features "maps,labels"`, or set
+`features = ["maps", "labels"]` under `[build]` in `radish.toml` for all
+targets. Set `locked = true` only after resolving the project's lockfile;
+`default-features = false` disables the root package's defaults.
+For a project entry outside `src/`, register its path as `[[bin]]` in
+`carrot.toml` so normal package tooling and Radish agree on ownership.
+Loose scripts can still use leading script dependencies.
 For a conventional multi-file Carrot package with its own `main`, set
 `entry = "."` to build the package normally. Manual entry points own
 startup, so manifest window defaults do not rewrite them. A manual browser

@@ -624,8 +624,14 @@ fn build() -> Command {
        \n                 carrot build <workspace root> -p <member>... | --workspace [--exclude <member>]... [OPTIONS]",
             )
             .arg(target_or_here())
+            .arg(option(
+                "entry-append",
+                "file",
+                "Append a generated entry to a .ct file using its original package context and source locations",
+            ))
             .arg(option("backend", "llvm|cranelift", "Select the code generator (Cranelift is experimental)"))
             .arg(Arg::new("output").short('o').value_name("output").help("Where to write the executable"))
+            .arg(flag("bundle-foreign", "Stage verified native npm and PyPI payloads next to -o; requires --locked"))
             .arg(option("example", "name", "Build the named example under examples/"))
             .arg(flag("examples", "Build all examples under examples/"))
             .args([
@@ -992,6 +998,11 @@ fn check() -> Command {
        \n                 carrot check <workspace root> -p <member>... | --workspace [--exclude <member>]... [OPTIONS]",
             )
             .arg(target_or_here())
+            .arg(option(
+                "entry-append",
+                "file",
+                "Append a generated entry to a .ct file using its original package context and source locations",
+            ))
             .arg(option("example", "name", "Build and run the named example under examples/"))
             .args([
                 option("bin", "name", "Check only the named binary target (spec/build-tool.md, BT11)"),

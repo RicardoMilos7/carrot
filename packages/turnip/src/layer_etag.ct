@@ -29,25 +29,53 @@ fn etag_of(body: [u8]): String {
 /// assert(turnip.layer_etag.matches("*", "\"9\"", false))
 /// ```
 fn matches(header: str, tag: str, weak: bool): bool {
-    let bare = if tag.starts_with("W/") { tag[2..tag.len()] } else { tag }
-    if !weak && tag.starts_with("W/") {
+    let header = header.trim()
+    if header == "*" {
+        return true
+    }
+    let current = tag.strip_prefix("W/") orelse tag
+    if !weak && current.len() != tag.len() {
         return false
     }
-    for part in header.split(",") {
-        let part = part.trim()
-        if part == "*" {
-            return true
-        }
-        let weakly = part.starts_with("W/")
-        if weakly && !weak {
+    let bytes = header.as_bytes()
+    let mut at: usize = 0
+    let mut matched = false
+    while at < bytes.len() {
+        // Commas delimit list members only outside a quoted opaque-tag. Backslashes are opaque bytes, not escapes.
+        if bytes[at] == 32 || bytes[at] == 9 || bytes[at] == 44 {
+            at += 1
             continue
         }
-        let skip: usize = if weakly { 2 } else { 0 }
-        if part[skip..part.len()] == bare {
-            return true
+        let weak_member = at + 1 < bytes.len() && bytes[at] == 87 && bytes[at + 1] == 47
+        if weak_member {
+            at += 2
+        }
+        if at >= bytes.len() || bytes[at] != 34 {
+            return false
+        }
+        let start = at
+        at += 1
+        while at < bytes.len() && bytes[at] != 34 {
+            if bytes[at] < 33 || bytes[at] == 127 {
+                return false
+            }
+            at += 1
+        }
+        if at == bytes.len() {
+            return false
+        }
+        at += 1
+        if (weak || !weak_member) && header[start..at] == current {
+            matched = true
+        }
+        while at < bytes.len() && (bytes[at] == 32 || bytes[at] == 9) {
+            at += 1
+        }
+        if at < bytes.len() && bytes[at] != 44 {
+            return false
         }
     }
-    false
+    matched
 }
 
 /// For an unsafe method that knows the current tag of what it changes: the 412 when `If-Match` does not name it, or
@@ -93,7 +121,9 @@ ETag : Layer {
         }
         let mut tag = (response.header("ETag") orelse "").to_string()
         if tag.len() == 0 {
-            if response.is_empty() {
+            // A stream/upgrade is not an empty response, but has no buffered bytes to hash.
+            let buffered_size = response.body_view().len()
+            if buffered_size == 0 {
                 return response
             }
             tag = etag_of(response.body_view())

@@ -284,6 +284,7 @@ impl Visit for Walk<'_> {
                 | Builtin::FileClose
                 | Builtin::FileError
                 | Builtin::ReadDir
+                | Builtin::ReadDirBytes
                 | Builtin::DirOpen
                 | Builtin::DirNext
                 | Builtin::DirClose
