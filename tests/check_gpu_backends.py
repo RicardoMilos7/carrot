@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check the pinned GPU ABI, provider failure path and backend matrix (#1351)."""
+"""Check the compatible GPU ABI, provider failure path and backend matrix (#1351)."""
 import json
 from pathlib import Path
 import platform
@@ -41,7 +41,7 @@ def bindings(args, env):
     # ABI. The checked-in generated modules use one canonical generator.
     if sys.platform == "linux" and platform.machine().lower() == "x86_64":
         run([sys.executable, PACKAGE / "tools/bindgen.py", "--carrot", args.carrot, "--check"], env)
-        print("PASS pinned headers and generated Carrot bindings and dispatch table")
+        print("PASS checked-in headers and generated Carrot bindings and dispatch table")
     else:
         print("SKIP full bindgen golden: canonical target is Linux x86_64")
 

@@ -880,8 +880,9 @@ export function createWebGpuHost(options = {}) {
                     throw new RangeError("Invalid texture extent, usage, mip or sample count");
                 }
                 // Render and sample only: the copy and readback paths handle 8-bit texels.
-                if (format === "rgba16float" && ((usage & ~(4 | 16)) || mipLevelCount !== 1 || sampleCount !== 1)) {
-                    throw new TypeError("rgba16float supports only single-level render attachment and texture binding usage");
+                if (format === "rgba16float" && ((usage & ~(4 | 16)) || mipLevelCount !== 1
+                    || (sampleCount !== 1 && !(sampleCount === 4 && !(usage & 4))))) {
+                    throw new TypeError("rgba16float supports render attachment, texture binding and four-sample color only");
                 }
                 const value = device.value.createTexture({size: {width, height}, format, usage, mipLevelCount, sampleCount});
                 return add("texture", value, device, {straight: req.alpha === 1 || req.alpha === "straight"}, context);

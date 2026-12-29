@@ -1,20 +1,42 @@
 # Provider ABI
 
-`wgpu.h` (gfx-rs, MIT OR Apache-2.0) and `webgpu.h` (WebGPU native,
-BSD-3-Clause) are unmodified from the [wgpu-native v29.0.1.1 release](https://github.com/gfx-rs/wgpu-native/releases/tag/v29.0.1.1),
+`webgpu.h` (WebGPU native, BSD-3-Clause) and the base declarations in
+`wgpu.h` (gfx-rs, MIT OR Apache-2.0) originate from the
+[wgpu-native v29.0.1.1 release](https://github.com/gfx-rs/wgpu-native/releases/tag/v29.0.1.1),
 `wgpu-linux-x86_64-release.zip`, `include/webgpu/`. See adjacent license
-files. The optional runtime installer pins the archive SHA256 per platform.
-Nothing is downloaded when Carrot builds a program.
+files. Existing declarations and their numeric values are unchanged.
+`wgpu.h` appends Carrot provider extensions for runtime memory hints,
+acceleration structures (BLAS/TLAS and acceleration-structure bindings), and
+BLAS/TLAS input buffer usage bits; they are additive so existing callers and
+programs compile and run unchanged.
 
-`packages/gpu` automatically discovers the bundled `wgpu-native v29.0.1.1`
-shipped with Carrot releases: it looks beside the executable, in `lib/`, in
-`providers/`, in `CARROT_HOME/lib/`, in `~/.local/state/carrot/lib/`, and in
-installed toolchains. `CARROT_WGPU_LIBRARY` remains available as an explicit
-override that points at a specific library file. The library is loaded with
-platform loader calls from the pure Carrot bridge in `src/ffi.ct`.
+The runtime library is no longer the prebuilt upstream archive. The
+`crates/carrot_gpu_provider` crate implements the same C ABI directly on the
+Rust `wgpu` crate (31.0.1) and exports the historical `wgpu_native` library
+basename (`wgpu_native.dll`, `libwgpu_native.so`, `libwgpu_native.dylib`, or
+`libwgpu_native.a`). `wgpuGetVersion()` reports the compatible 29.0.1.1 ABI
+value. The provider generates its Rust bindings from these headers.
 
-The headers remain the upstream bindgen inputs. Regenerate the checked-in
-modules from a Linux x86-64 checkout with:
+Build and install it with the optional runtime installer, which runs
+`cargo rustc --release -p carrot_gpu_provider` and copies the library (or
+cross-builds `--target <triple>` into the mobile output form):
+
+    python3 packages/gpu/tools/provider.py target/wgpu
+
+No network download is performed by the installer and nothing is built when
+Carrot compiles an ordinary program. Building the provider requires Cargo and
+the workspace's Rust dependencies; running a program that supplies its own
+provider library does not.
+
+`packages/gpu` discovers the library by the existing names: it looks beside
+the executable, in `lib/`, in `providers/`, in `CARROT_HOME/lib/`, in
+`~/.local/state/carrot/lib/`, and in installed toolchains.
+`CARROT_WGPU_LIBRARY` remains available as an explicit override that points
+at a specific library file. The library is loaded with platform loader calls
+from the pure Carrot bridge in `src/ffi.ct`.
+
+The headers remain the bindgen inputs. Regenerate the checked-in modules from
+a Linux x86-64 checkout with:
 
     python3 packages/gpu/tools/bindgen.py --carrot target/ci/carrot
 

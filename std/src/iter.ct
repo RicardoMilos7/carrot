@@ -8426,6 +8426,63 @@ test "iter partition" {
     assert_eq(testout.taken(), testout.lines(["[30, 50, 50] [10, 20]", "[\"pear\", \"apple\"] [\"fig\"]"]))?
 }
 
+priv fn long_name(p: &String): bool {
+    p.len() > 1
+}
+
+// Owning iterators of non-Copy items lend each item to their predicate and then move it out; the borrow ends with
+// the call even when the predicate is a closure or a named function (#2180).
+
+test "iter owning adapters lend and move non-copy items" {
+    let names = ["a".to_string(), "bb".to_string(), "ccc".to_string()].to_list()
+    let hit = names.clone().into_iter().find(|p| p.len() > 1)
+    let hit = hit.unwrap()
+    assert_eq(hit.as_str(), "bb")?
+    let named = names.clone().into_iter().find(long_name).unwrap()
+    assert_eq(named.as_str(), "bb")?
+    let annotated = |p: &String| p.len() > 1
+    let found = names.clone().into_iter().find(annotated).unwrap()
+    assert_eq(found.as_str(), "bb")?
+
+    let long = names.clone().into_iter().filter(|p| p.len() > 1).to_list()
+    assert_eq(long.len(), 2)?
+    assert_eq(long[0].as_str(), "bb")?
+    assert_eq(long[1].as_str(), "ccc")?
+
+    let head = names.clone().into_iter().take_while(|p| p.len() < 3).to_list()
+    assert_eq(head.len(), 2)?
+    let tail = names.clone().into_iter().skip_while(|p| p.len() < 2).to_list()
+    assert_eq(tail.len(), 2)?
+
+    let mut seen = List<usize>.new()
+    let inspected = names.clone().into_iter().inspect(|p| seen.push(p.len())).to_list()
+    assert_eq(inspected.len(), 3)?
+    assert_eq(seen.len(), 3)?
+    assert_eq(seen[1], 2)?
+
+    let tried: Result<Option<String>, String> = names
+        .clone()
+        .into_iter()
+        .try_find(|p|: Result<bool, String> { Result.Ok(p.len() > 1) })
+    let tried = tried.unwrap().unwrap()
+    assert_eq(tried.as_str(), "bb")?
+
+    match names.clone().into_iter().find_position(|p| p.len() > 1) {
+        Option.Some((index, value)) => {
+            assert_eq(index, 1)?
+            assert_eq(value.as_str(), "bb")?
+        }
+        Option.None => assert(false)?,
+    }
+    assert_eq(names.clone().into_iter().min_by_key(|p| p.len()).unwrap().as_str(), "a")?
+    assert_eq(names.clone().into_iter().max_by_key(|p| p.len()).unwrap().as_str(), "ccc")?
+    let sorted = names.clone().into_iter().sorted_by_key(|p| p.len()).to_list()
+    assert_eq(sorted[0].as_str(), "a")?
+    assert_eq(sorted[2].as_str(), "ccc")?
+    assert_eq(names.clone().into_iter().unique_by(|p| p.len()).count(), 3)?
+    assert_eq(names.into_iter().counts_by(|p| p.len()).len(), 3)?
+}
+
 // `rev` walks a double-ended iterator from the back. The built-in slice, range, and `Chars` iterators are
 // double-ended, so are `Deque`'s, and a user type implements `DoubleEndedIterator<T>` to join them. `rev` passes
 // through the adapters that keep the order of their source.

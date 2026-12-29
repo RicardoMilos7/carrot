@@ -20,6 +20,28 @@ type WGPUProcDevicePoll = c fn(wb.WGPUDevice, wb.WGPUBool, CPtr<wb.WGPUSubmissio
 type WGPUProcQueueGetTimestampPeriod = c fn(wb.WGPUQueue): f32
 type WGPUProcSetLogCallback = c fn(wb.WGPULogCallback, CPtr<CVoid>): ()
 type WGPUProcSetLogLevel = c fn(wb.WGPULogLevel): ()
+type WGPUProcDeviceCreateBlas = c fn(
+    wb.WGPUDevice,
+    CPtr<wb.WGPUBlasDescriptor>,
+    CPtr<wb.WGPUBlasTriangleGeometrySize>,
+    u32,
+    CPtr<wb.WGPUBlasAABBGeometrySize>,
+    u32,
+): wb.WGPUBlas
+type WGPUProcDeviceCreateTlas = c fn(wb.WGPUDevice, CPtr<wb.WGPUTlasDescriptor>): wb.WGPUTlas
+type WGPUProcTlasSetInstance = c fn(wb.WGPUTlas, u32, wb.WGPUBlas, CPtr<f32>, u32, u32): wb.WGPUStatus
+type WGPUProcTlasClearInstance = c fn(wb.WGPUTlas, u32): ()
+type WGPUProcCommandEncoderBuildAccelerationStructures = c fn(
+    wb.WGPUCommandEncoder,
+    CPtr<wb.WGPUBlasBuildEntry>,
+    usize,
+    CPtr<wb.WGPUTlas>,
+    usize,
+): ()
+type WGPUProcBlasAddRef = c fn(wb.WGPUBlas): ()
+type WGPUProcBlasRelease = c fn(wb.WGPUBlas): ()
+type WGPUProcTlasAddRef = c fn(wb.WGPUTlas): ()
+type WGPUProcTlasRelease = c fn(wb.WGPUTlas): ()
 
 priv struct WgpuProcs : C {
     CreateInstance: wb.WGPUProcCreateInstance,
@@ -230,6 +252,15 @@ priv struct WgpuProcs : C {
     QueueGetTimestampPeriod: WGPUProcQueueGetTimestampPeriod,
     SetLogCallback: WGPUProcSetLogCallback,
     SetLogLevel: WGPUProcSetLogLevel,
+    DeviceCreateBlas: WGPUProcDeviceCreateBlas,
+    DeviceCreateTlas: WGPUProcDeviceCreateTlas,
+    TlasSetInstance: WGPUProcTlasSetInstance,
+    TlasClearInstance: WGPUProcTlasClearInstance,
+    CommandEncoderBuildAccelerationStructures: WGPUProcCommandEncoderBuildAccelerationStructures,
+    BlasAddRef: WGPUProcBlasAddRef,
+    BlasRelease: WGPUProcBlasRelease,
+    TlasAddRef: WGPUProcTlasAddRef,
+    TlasRelease: WGPUProcTlasRelease,
 }
 
 priv unsafe fn lookup_proc(lib: CPtr<CVoid>, name: str): CPtr<CVoid> {
@@ -1385,6 +1416,56 @@ priv fn wgpu_procs_load(procs: CPtr<WgpuProcs>, lib: CPtr<CVoid>): Option<String
             return Option.Some(String.from("missing wgpuSetLogLevel"))
         }
         (*p).SetLogLevel = sSetLogLevel as WGPUProcSetLogLevel
+        let sDeviceCreateBlas = lookup_proc(lib, "wgpuDeviceCreateBlas")
+        if sDeviceCreateBlas.is_null() {
+            return Option.Some(String.from("missing wgpuDeviceCreateBlas"))
+        }
+        (*p).DeviceCreateBlas = sDeviceCreateBlas as WGPUProcDeviceCreateBlas
+        let sDeviceCreateTlas = lookup_proc(lib, "wgpuDeviceCreateTlas")
+        if sDeviceCreateTlas.is_null() {
+            return Option.Some(String.from("missing wgpuDeviceCreateTlas"))
+        }
+        (*p).DeviceCreateTlas = sDeviceCreateTlas as WGPUProcDeviceCreateTlas
+        let sTlasSetInstance = lookup_proc(lib, "wgpuTlasSetInstance")
+        if sTlasSetInstance.is_null() {
+            return Option.Some(String.from("missing wgpuTlasSetInstance"))
+        }
+        (*p).TlasSetInstance = sTlasSetInstance as WGPUProcTlasSetInstance
+        let sTlasClearInstance = lookup_proc(lib, "wgpuTlasClearInstance")
+        if sTlasClearInstance.is_null() {
+            return Option.Some(String.from("missing wgpuTlasClearInstance"))
+        }
+        (*p).TlasClearInstance = sTlasClearInstance as WGPUProcTlasClearInstance
+        let sCommandEncoderBuildAccelerationStructures = lookup_proc(
+            lib,
+            "wgpuCommandEncoderBuildAccelerationStructures",
+        )
+        if sCommandEncoderBuildAccelerationStructures.is_null() {
+            return Option.Some(String.from("missing wgpuCommandEncoderBuildAccelerationStructures"))
+        }
+        (
+            *p
+        ).CommandEncoderBuildAccelerationStructures = sCommandEncoderBuildAccelerationStructures as WGPUProcCommandEncoderBuildAccelerationStructures
+        let sBlasAddRef = lookup_proc(lib, "wgpuBlasAddRef")
+        if sBlasAddRef.is_null() {
+            return Option.Some(String.from("missing wgpuBlasAddRef"))
+        }
+        (*p).BlasAddRef = sBlasAddRef as WGPUProcBlasAddRef
+        let sBlasRelease = lookup_proc(lib, "wgpuBlasRelease")
+        if sBlasRelease.is_null() {
+            return Option.Some(String.from("missing wgpuBlasRelease"))
+        }
+        (*p).BlasRelease = sBlasRelease as WGPUProcBlasRelease
+        let sTlasAddRef = lookup_proc(lib, "wgpuTlasAddRef")
+        if sTlasAddRef.is_null() {
+            return Option.Some(String.from("missing wgpuTlasAddRef"))
+        }
+        (*p).TlasAddRef = sTlasAddRef as WGPUProcTlasAddRef
+        let sTlasRelease = lookup_proc(lib, "wgpuTlasRelease")
+        if sTlasRelease.is_null() {
+            return Option.Some(String.from("missing wgpuTlasRelease"))
+        }
+        (*p).TlasRelease = sTlasRelease as WGPUProcTlasRelease
         Option.None
     }
 }

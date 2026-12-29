@@ -3,6 +3,7 @@ use commands.{Buffer, BufferUsage, CommandEncoder, MapMode}
 use drawing.{Sampler, TextureView}
 use ffi
 use gpu.{Device, GpuError, Handle, checked, failed, handle, invalid}
+use ray_tracing.Tlas
 
 priv use timing.TimestampQueries
 
@@ -111,6 +112,8 @@ enum BindingType : Copy, Clone, Eq, Debug {
     WriteOnlyRgba8StorageTexture,
     /// A writable storage buffer range with a dynamic byte offset, compute-only.
     DynamicStorage,
+    /// A top-level acceleration structure read by a ray query shader.
+    AccelerationStructure,
 }
 
 /// Stages which may access a binding.
@@ -159,6 +162,7 @@ Binding {
             BindingType.DynamicUniform => 8,
             BindingType.WriteOnlyRgba8StorageTexture => 9,
             BindingType.DynamicStorage => 10,
+            BindingType.AccelerationStructure => 11,
         }
         let visible: u32 = match stage {
             ShaderStage.Vertex => 1,
@@ -404,6 +408,24 @@ BindGroupBuilder {
         checked(
             unsafe { ffi.cgp_bind_storage_texture(self.handle.ptr, binding, view.handle.ptr) },
             "BindGroupBuilder.storage_texture",
+        )
+    }
+
+    /// Bind a top-level acceleration structure to an explicit
+    /// `BindingType.AccelerationStructure` slot. The device must have been
+    /// requested with `Features.ray_query`.
+    ///
+    /// ```
+    /// use gpu.{BindGroupBuilder, Tlas}
+    /// fn example(builder: &mut BindGroupBuilder, tlas: &Tlas) {
+    ///     let _ = builder.acceleration_structure(0, tlas)
+    /// }
+    /// ```
+    #[track_caller]
+    fn acceleration_structure(&mut self, binding: u32, tlas: &Tlas): Result<(), GpuError> {
+        checked(
+            unsafe { ffi.cgp_bind_acceleration_structure(self.handle.ptr, binding, tlas.handle.ptr) },
+            "BindGroupBuilder.acceleration_structure",
         )
     }
 

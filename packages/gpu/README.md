@@ -1,15 +1,17 @@
 # gpu
 
 Hardware-accelerated graphics and compute for native Carrot programs. Import
-`gpu` directly. The safe front end is Carrot; the private runtime provider
-is [wgpu-native v29.0.1.1](https://github.com/gfx-rs/wgpu-native/releases/tag/v29.0.1.1).
+`gpu` directly. The safe front end is Carrot; the private runtime provider is
+the workspace's Rust `carrot_gpu_provider` crate built directly on `wgpu`
+(31.0.1) with a wgpu-native compatible C ABI and additive extensions.
 Vulkan, Metal, Direct3D 12 and OpenGL/GLES share one API where the host
 provides them. Software adapters can run the same code without a physical GPU.
 
 ## Run it
 
-Install a matching library on the system, or opt in to a pinned download
-from this checkout. Nothing downloads at build time.
+Build the provider from this checkout with Cargo through the installer, or
+install a compatible library on the system. Nothing is downloaded or built
+when Carrot compiles a program.
 
 ```sh
 export CARROT_WGPU_LIBRARY="$(python3 packages/gpu/tools/provider.py target/wgpu)"
@@ -19,8 +21,9 @@ carrot run packages/gpu/examples/headless.ct -- Auto
 On Windows PowerShell, use
 `$env:CARROT_WGPU_LIBRARY = python packages/gpu/tools/provider.py target/wgpu`.
 The package bridge is pure Carrot over `std.dylib` runtime lookup and
-generated bindings; no C compiler is needed to build a program. The provider
-and a compatible driver are required at run time, not link time.
+generated bindings; no C compiler or Rust toolchain is needed to build a
+Carrot program. The provider and a compatible driver are required at run
+time, not link time.
 The example prints the actual adapter, compares a WGSL matrix multiply
 with `math.Matrix`, reduces eight values and reads back two tiny images.
 For a software Vulkan adapter use `-- Vulkan software` with Mesa lavapipe.
@@ -172,9 +175,59 @@ fn hdr_frame(device: &Device): Result<List<u8>, GpuError> {
 }
 ```
 
-The format has one mip and one sample, and supports only those two usages.
-Copies, uploads, readback, storage, multisampling, surfaces and `QuadBatch` refuse it,
-so tone-map into an 8-bit target before you present or read a frame.
+The format has one mip and supports only those two usages. It also works as a
+four-sample color attachment (`Device.multisampled_color`) resolved into a
+single-sample half-float texture, optionally with `Device.multisampled_depth`.
+Copies, uploads, readback, storage, surfaces and `QuadBatch` refuse it, so
+tone-map into an 8-bit target before you present or read a frame.
+
+## Multisampled passes
+
+`render_pipeline_multisampled` and `render_pipeline_alpha_to_coverage` accept
+`Rgba16Float` color and `Depth24Plus` or `Depth24PlusStencil8` depth. Allocate
+the attachments with `device.multisampled_color(w, h, format)?` and
+`device.multisampled_depth(w, h, format)?`, then clear and resolve them with
+`encoder.begin_render_resolve_depth(&color, &depth, &target, clear)?`. The
+single-sample target must match the color format, size and alpha encoding; the
+depth values are not resolved and the multisample contents are discarded.
+
+## Prepare video memory and choose memory hints
+
+When a game streams large textures and buffers, creating a new allocator block
+can briefly stall the frame. Call `device.prepare_memory(bytes)?` during a
+loading phase to keep about that much video memory ready for reuse. It requests
+the amount in small chunks and retains only tiny anchor buffers; zero or more
+than 64 GiB fails, and browser WebGPU reports that it manages its own
+allocation. `reserve_memory`, `preallocate_memory`, `prefetch_memory`,
+`warm_memory`, `prepare_video_memory`, `reserve_video_memory` and
+`make_memory_ready` are aliases.
+
+Choose the allocation policy when opening a device with
+`adapter.request_device_with_memory_hints(hints)?`. `MemoryHints.performance()`
+is the default, `MemoryHints.memory_usage()` favors a smaller footprint, and
+`MemoryHints.manual(start, end)` selects the range of suballocated device
+memory block sizes (`1 <= start <= end`). `device.memory_hints()` reports the
+hints and `device.recreate()` preserves them. Invalid manual ranges return an
+error before scheduling the device request.
+
+## Hardware ray queries
+
+Request `Features.ray_query` after checking `adapter.supports_ray_query()`
+(`device.supports_ray_query()` reports whether it is enabled). Create
+bottom-level structures with `device.create_blas_triangles(...)` or
+`device.create_blas_aabbs(...)` from `TriangleGeometry` or `AabbGeometry`
+descriptors, then fill `blas.geometry()?` with
+`triangle(...)`/`triangle_indexed(...)`/`aabb(...)` buffers. Geometry buffers
+use `BufferUsage.blas_input()`; triangle vertices are `Float32x3` and indexed
+triangles use 32-bit indices. Create a top-level structure with
+`device.create_tlas(max_instances)?`, install instances with
+`tlas.set_instance(index, &blas, transform, custom_data, mask)`, and record
+`encoder.build_blas(&geometry)` before `encoder.build_tlas(&tlas)`.
+Explicit layouts declare `BindingType.AccelerationStructure` and
+`builder.acceleration_structure(slot, &tlas)` binds the built TLAS. Ray-query
+WGSL uses the provider's `enable wgpu_ray_query;` extension. See
+`spec/gpu.md` GPU4b for the exact validation rules; browsers do not expose
+this native extension.
 
 ## Go lower level
 
@@ -478,29 +531,35 @@ returned layout alone does not prove that the shader uses that group.
 ## Resolve a four-sample color pass
 
 Use `Device.multisampled_color` for a dedicated non-sampleable, non-copyable
-RGBA8 or BGRA8 attachment. Build a matching pipeline with
-`Device.render_pipeline_multisampled`. The ordinary resolved target must
-have render attachment usage and match the source's device, dimensions,
-format and alpha convention.
+RGBA8, BGRA8 or Rgba16Float attachment, and optionally `Device.multisampled_depth`
+for a matching four-sample Depth24Plus or Depth24PlusStencil8 attachment.
+Build a matching pipeline with `Device.render_pipeline_multisampled`; it may
+set `RenderConfig.depth`, `stencil`, `compare` and `depth_write`. The ordinary
+resolved target must have render attachment usage and match the source's
+device, dimensions, format and alpha convention.
 
 ```carrot
 let source = device.multisampled_color(640, 480)?
+let depth = device.multisampled_depth(640, 480)?
 let target = device.render_target(640, 480)?
 let config = RenderConfig.new()
 let pipeline = device.render_pipeline_multisampled(&shader, &config)?
-let mut pass = device.command_encoder()?.begin_render_resolve(&source, &target, 0x102030ff)?
+let mut pass = device.command_encoder()?.begin_render_resolve_depth(&source, &depth, &target, 0x102030ff)?
 pass.set_pipeline(&pipeline)?
 pass.draw(3)?
 device.queue()?.submit(pass.end()?.finish()?)?
 ```
 
-The pass clears and discards the multisample source, preserving only the
-resolved destination. Use the ordinary `Texture` destination for subsequent
-sampling, presentation or readback, according to its usages. Existing passes
-and `RenderConfig` literals remain unchanged. This path does not add
-multisampled depth, multiple color attachments, custom blend equations,
-custom sample masks, or persistent multisample contents.
+The pass clears and discards the multisample color and depth sources,
+preserving only the resolved color destination. Depth is not resolved. Use the
+ordinary `Texture` destination for subsequent sampling, presentation or
+readback, according to its usages. Existing passes and `RenderConfig` literals
+remain unchanged. Multiple color attachments, custom blend equations on
+multisampled pipelines and persistent multisample contents are still not
+exposed.
 
+Multi-sample pipelines may use `Rgba8Unorm`, `Bgra8Unorm` or `Rgba16Float`
+color with optional `Depth24Plus`/`Depth24PlusStencil8` depth and stencil.
 To use the fragment's alpha to select covered samples, replace the pipeline
 builder in the example with `device.render_pipeline_alpha_to_coverage(&shader, &config)?`.
 For explicitly shared resource layouts, use
@@ -559,7 +618,7 @@ before rendering. The capability snapshot owns its lists and exposes
 the supported SDR formats and modes in API order. After configuration,
 `surface.configuration()` reports the chosen values, or returns
 `None` while suspended. Resize and surface recovery retain the
-requested choices. `desired_frame_latency` is a wgpu-native hint:
+requested choices. `desired_frame_latency` is a native-provider hint:
 0 leaves the default, 1 favors latency, and 2 or more may allow greater
 overlap. It is not a measurement of compositor latency.
 
@@ -571,7 +630,7 @@ window can be translucent.
 
 ## Run on Android and iOS
 
-Install the pinned provider for each target you ship:
+Build the provider for each target you ship:
 
 ```sh
 python3 packages/gpu/tools/provider.py --target aarch64-linux-android vendor/wgpu/aarch64-linux-android

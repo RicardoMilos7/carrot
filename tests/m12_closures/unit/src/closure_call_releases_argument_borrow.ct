@@ -1,0 +1,30 @@
+// A closure call with a first-class result cannot keep a temporary borrow alive after the call returns, so the
+// borrowed value can then be moved (#2180). Named functions and generic FnMut predicates behave the same way.
+priv fn long(p: &String): bool {
+    p.len() > 1
+}
+
+priv fn first_accepted<T, I, F>(it: I, f: F): Option<T>
+where
+    I: Iterator<T>,
+    F: FnMut(&T): bool,
+{
+    let mut it = it
+    it.find(f)
+}
+
+test "a closure call ends temporary argument borrows before the next statement" {
+    let value = "hello".to_string()
+    let nonempty = |p: &String| p.len() > 0
+    if nonempty(&value) {
+        let moved = value
+        assert_eq(moved.as_str(), "hello")?
+    }
+
+    let names = ["a".to_string(), "bb".to_string()].to_list()
+    let accepted = first_accepted(names.clone().into_iter(), long).unwrap()
+    assert_eq(accepted.as_str(), "bb")?
+    let filtered = names.into_iter().filter(long).to_list()
+    assert_eq(filtered.len(), 1)?
+    assert_eq(filtered[0].as_str(), "bb")?
+}

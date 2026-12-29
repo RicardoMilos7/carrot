@@ -10,8 +10,9 @@ priv use render.{Compare, compare_id}
 ///
 /// `Rgba16Float` stores linear half-float channels that are not clamped to 0..1, for
 /// an HDR pass that a later pass samples. It can be a render attachment, a sampled
-/// texture, or both. It has no copies, CPU readback, storage access, multisampling
-/// or presentation: tone-map it into an 8-bit color texture first.
+/// texture, or both. It also supports four-sample color attachments resolved into a
+/// single-sample texture. It has no copies, CPU readback, storage access or
+/// presentation: tone-map it into an 8-bit color texture first.
 ///
 /// ```
 /// use gpu.TextureFormat
@@ -186,6 +187,36 @@ MultisampledColor {
     }
 
     /// Four samples per pixel on the portable color resolve path.
+    fn sample_count(&self): u32 {
+        4
+    }
+}
+
+/// An owned four-sample depth or depth/stencil attachment for a resolve pass.
+/// Use it with a multisampled color attachment; the depth values are not resolved.
+struct MultisampledDepth {
+    priv handle: Handle,
+    priv w: u32,
+    priv h: u32,
+    priv kind: TextureFormat,
+}
+
+MultisampledDepth {
+    /// Dimensions in physical pixels.
+    fn width(&self): u32 {
+        self.w
+    }
+
+    fn height(&self): u32 {
+        self.h
+    }
+
+    /// Depth24Plus or Depth24PlusStencil8.
+    fn format(&self): TextureFormat {
+        self.kind
+    }
+
+    /// Four samples per pixel on the portable depth resolve path.
     fn sample_count(&self): u32 {
         4
     }
@@ -460,6 +491,7 @@ Device {
     /// Create a sampleable, premultiplied color render target with both
     /// copy capabilities, or a render-only depth/stencil attachment.
     /// An Rgba16Float target is sampleable but has no copy capabilities.
+    /// Multisampled color and depth attachments use the dedicated constructors.
     ///
     /// ```
     /// use gpu.{Device, TextureFormat}
@@ -505,9 +537,10 @@ Device {
         self.allocate_texture(width, height, format, usage, alpha, "Device.texture_with_usage")
     }
 
-    /// Allocate a four-sample RGBA8/BGRA8 attachment with no sampling or
-    /// copy capability. Resolve it into a matching ordinary color texture.
-    /// Unsupported provider configurations return a GpuError.
+    /// Allocate a four-sample RGBA8, BGRA8 or Rgba16Float attachment with no
+    /// sampling or copy capability. Resolve it into a matching ordinary color
+    /// texture, optionally with a multisampled depth attachment. Unsupported
+    /// provider configurations return a GpuError.
     #[track_caller]
     fn multisampled_color(
         &self,
@@ -516,9 +549,11 @@ Device {
         format: TextureFormat = TextureFormat.Rgba8Unorm,
         alpha: TextureAlpha = TextureAlpha.Premultiplied,
     ): Result<MultisampledColor, GpuError> {
-        if format == TextureFormat.Rgba16Float {
+        if format != TextureFormat.Rgba8Unorm
+            && format != TextureFormat.Bgra8Unorm
+            && format != TextureFormat.Rgba16Float {
             return Result.Err(
-                invalid("Device.multisampled_color", "expected RGBA8 or BGRA8; Rgba16Float is single-sample"),
+                invalid("Device.multisampled_color", "multisampled color requires RGBA8, BGRA8 or Rgba16Float"),
             )
         }
         let encoding: u32 = if alpha == TextureAlpha.Straight { 1 } else { 0 }
@@ -529,6 +564,30 @@ Device {
             )
         }?
         Result.Ok(MultisampledColor { handle: native, w: width, h: height, kind: format, encoding: alpha })
+    }
+
+    /// Allocate a four-sample depth or depth/stencil attachment with no
+    /// sampling or copy capability. Attach it to the same multisampled color
+    /// resolve pass. Only Depth24Plus and Depth24PlusStencil8 are accepted.
+    #[track_caller]
+    fn multisampled_depth(
+        &self,
+        width: u32,
+        height: u32,
+        format: TextureFormat = TextureFormat.Depth24Plus,
+    ): Result<MultisampledDepth, GpuError> {
+        if format != TextureFormat.Depth24Plus && format != TextureFormat.Depth24PlusStencil8 {
+            return Result.Err(
+                invalid("Device.multisampled_depth", "multisampled depth requires Depth24Plus or Depth24PlusStencil8"),
+            )
+        }
+        let native = unsafe {
+            handle(
+                ffi.cgp_multisampled_depth(self.handle.ptr, width, height, texture_format_id(format)),
+                "Device.multisampled_depth",
+            )
+        }?
+        Result.Ok(MultisampledDepth { handle: native, w: width, h: height, kind: format })
     }
 
     /// Allocate a sampleable, copyable RGBA8 mip chain. Upload each level

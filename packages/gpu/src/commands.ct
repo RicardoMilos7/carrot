@@ -70,6 +70,23 @@ BufferUsage {
         BufferUsage { flags: 512 | 4 }
     }
 
+    /// Vertex, index or transform input for a bottom-level acceleration
+    /// structure. Requires `Features.ray_query`; combine with upload when
+    /// filling the buffer on the CPU.
+    ///
+    /// ```
+    /// use gpu.BufferUsage
+    /// let _ = BufferUsage.blas_input()
+    /// ```
+    fn blas_input(): BufferUsage {
+        BufferUsage { flags: 1024 | 12 }
+    }
+
+    /// Shader input for a top-level acceleration structure.
+    fn tlas_input(): BufferUsage {
+        BufferUsage { flags: 2048 | 12 }
+    }
+
     /// CPU-writable staging buffer for uploads.
     ///
     /// ```

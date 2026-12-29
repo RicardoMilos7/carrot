@@ -612,13 +612,13 @@ fn allowed_license(token: str): bool {
     false
 }
 
-fn licenses_allowed(name: str, version: str, expression_in: str): bool {
+fn licenses_allowed(expression_in: str): bool {
     let mut expression = expression_in.to_string()
-    // These two locked crates publish the old Cargo spelling of this permissive dual license.
-    // Normalize it for policy checks only; metadata comparison below still compares the original.
-    if expression_in == "MIT/Apache-2.0"
-        && ((name == "bitflags" && version == "1.3.2") || (name == "fallible-iterator" && version == "0.3.0")) {
-        expression = "MIT OR Apache-2.0".to_string()
+    // Some locked crates still publish the historical Cargo spelling of a permissive dual license
+    // with a slash (`MIT/Apache-2.0`, `Apache-2.0/MIT`). Normalize it for policy checks only;
+    // metadata comparison below still compares the original expression.
+    if expression.contains("/") {
+        expression = expression.replace("/", " OR ")
     }
     let mut opens: i64 = 0
     let mut closes: i64 = 0
@@ -678,8 +678,38 @@ fn is_crate_name(text: str): bool {
     true
 }
 
+fn is_build_metadata(text: str): bool {
+    if text.len() == 0 {
+        return false
+    }
+    let mut segment_len: usize = 0
+    for b in text.bytes() {
+        if b == 46 {
+            if segment_len == 0 {
+                return false
+            }
+            segment_len = 0
+        } else if (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 {
+            segment_len = segment_len + 1
+        } else {
+            return false
+        }
+    }
+    segment_len > 0
+}
+
 fn is_xyz_version(text: str): bool {
-    let parts = split_words(text.replace(".", " ").as_str())
+    let mut core = text
+    match text.find_byte(43) {
+        Option.Some(at) => {
+            if !is_build_metadata(text.get(at + 1, text.len()).unwrap()) {
+                return false
+            }
+            core = text.get(0, at).unwrap()
+        }
+        Option.None => {}
+    }
+    let parts = split_words(core.replace(".", " ").as_str())
     if parts.len() != 3 {
         return false
     }
@@ -956,7 +986,7 @@ fn check_deps(_args: &List<String>): i32 {
         if !is_xyz_version(version.as_str()) {
             problems.push(format("tests/dependencies.txt: {}: '{}' is not an exact x.y.z version", name, version))
         }
-        if !licenses_allowed(name.as_str(), version.as_str(), license_text.as_str()) {
+        if !licenses_allowed(license_text.as_str()) {
             problems.push(
                 format("tests/dependencies.txt: {}: license '{}' is not in the permissive policy", name, license_text),
             )

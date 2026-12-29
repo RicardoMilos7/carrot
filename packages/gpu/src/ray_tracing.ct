@@ -1,0 +1,425 @@
+//! Hardware ray queries, bottom/top-level acceleration structures (native extension).
+use commands.{Buffer, CommandEncoder}
+use ffi
+use gpu.{Device, GpuError, Handle, checked, handle, invalid}
+
+/// Whether an acceleration-structure build is a full build or prefers an update.
+///
+/// ```
+/// use gpu.AccelerationStructureUpdate
+/// assert(AccelerationStructureUpdate.Build != AccelerationStructureUpdate.PreferUpdate)
+/// ```
+enum AccelerationStructureUpdate : Copy, Clone, Eq, Debug {
+    Build,
+    PreferUpdate,
+}
+
+/// Creation policy for a bottom-level or top-level acceleration structure.
+///
+/// ```
+/// use gpu.AccelerationStructureOptions
+/// let options = AccelerationStructureOptions.new()
+/// assert(options.prefer_fast_trace)
+/// ```
+struct AccelerationStructureOptions : Copy, Clone, Eq, Debug {
+    allow_update: bool,
+    allow_compaction: bool,
+    prefer_fast_trace: bool,
+    prefer_fast_build: bool,
+    low_memory: bool,
+    update: AccelerationStructureUpdate,
+}
+
+AccelerationStructureOptions {
+    /// Prefer trace speed and a full build.
+    fn new(): AccelerationStructureOptions {
+        AccelerationStructureOptions {
+            allow_update: false,
+            allow_compaction: false,
+            prefer_fast_trace: true,
+            prefer_fast_build: false,
+            low_memory: false,
+            update: AccelerationStructureUpdate.Build,
+        }
+    }
+
+    priv fn flag_bits(&self): u64 {
+        let mut flags: u64 = 0
+        if self.allow_update {
+            flags = flags | 1
+        }
+        if self.allow_compaction {
+            flags = flags | 2
+        }
+        if self.prefer_fast_trace {
+            flags = flags | 4
+        }
+        if self.prefer_fast_build {
+            flags = flags | 8
+        }
+        if self.low_memory {
+            flags = flags | 16
+        }
+        flags
+    }
+
+    priv fn update_mode(&self): i32 {
+        match self.update {
+            AccelerationStructureUpdate.Build => 0,
+            AccelerationStructureUpdate.PreferUpdate => 1,
+        }
+    }
+}
+
+/// Size description of one triangle geometry group in a BLAS.
+///
+/// ```
+/// use gpu.TriangleGeometry
+/// let indexed = TriangleGeometry.indexed(4, 6)
+/// let plain = TriangleGeometry.new(3)
+/// ```
+struct TriangleGeometry : C, Copy, Clone, Eq, Debug {
+    priv vertex_count: u32,
+    priv index_count: u32,
+    priv flags: u32,
+}
+
+TriangleGeometry {
+    /// A non-indexed triangle list of `vertex_count` vertices.
+    fn new(vertex_count: u32): TriangleGeometry {
+        TriangleGeometry { vertex_count: vertex_count, index_count: 0, flags: 1 }
+    }
+
+    /// An indexed triangle list using 32-bit indices.
+    fn indexed(vertex_count: u32, index_count: u32): TriangleGeometry {
+        TriangleGeometry { vertex_count: vertex_count, index_count: index_count, flags: 3 }
+    }
+}
+
+/// Size description of one axis-aligned bounding-box geometry group in a BLAS.
+///
+/// ```
+/// use gpu.AabbGeometry
+/// let group = AabbGeometry.new(2)
+/// ```
+struct AabbGeometry : C, Copy, Clone, Eq, Debug {
+    priv primitive_count: u32,
+    priv flags: u32,
+}
+
+AabbGeometry {
+    /// One group of `primitive_count` opaque AABB primitives.
+    fn new(primitive_count: u32): AabbGeometry {
+        AabbGeometry { primitive_count: primitive_count, flags: 1 }
+    }
+}
+
+/// A bottom-level acceleration structure created on a device.
+///
+/// ```
+/// use gpu.{Device, TriangleGeometry}
+/// fn example(device: &Device) {
+///     let geometries = [TriangleGeometry.new(3)]
+///     let _ = device.create_blas_triangles(geometries[0..1])
+/// }
+/// ```
+struct Blas {
+    priv handle: Handle,
+}
+
+/// A top-level acceleration structure containing instances of BLASes.
+///
+/// ```
+/// use gpu.Device
+/// fn example(device: &Device) {
+///     let _ = device.create_tlas(1)
+/// }
+/// ```
+struct Tlas {
+    priv handle: Handle,
+}
+
+/// Geometry buffers accumulated for one BLAS build.
+///
+/// ```
+/// use gpu.Blas
+/// fn example(blas: &Blas) {
+///     let _ = blas.geometry()
+/// }
+/// ```
+struct BlasGeometry {
+    priv handle: Handle,
+}
+
+Device {
+    /// Create a BLAS for one or more triangle geometry groups. Request
+    /// `Features.ray_query` when opening the device. Geometry buffers used to
+    /// build it need `BufferUsage.blas_input()`.
+    ///
+    /// ```
+    /// use gpu.{Device, TriangleGeometry}
+    /// fn example(device: &Device) {
+    ///     let geometries = [TriangleGeometry.new(3)]
+    ///     let _ = device.create_blas_triangles(geometries[0..1])
+    /// }
+    /// ```
+    #[track_caller]
+    fn create_blas_triangles(
+        &self,
+        geometries: [TriangleGeometry],
+        options: AccelerationStructureOptions = AccelerationStructureOptions.new(),
+    ): Result<Blas, GpuError> {
+        if geometries.len() == 0 {
+            return Result.Err(invalid("Device.create_blas_triangles", "at least one triangle geometry is required"))
+        }
+        let owner = unsafe {
+            let ptr: CPtr<CVoid> = &geometries[0] as CPtr<CVoid>
+            handle(
+                ffi.cgp_blas_triangles(
+                    self.handle.ptr,
+                    ptr,
+                    geometries.len(),
+                    options.flag_bits(),
+                    options.update_mode(),
+                ),
+                "Device.create_blas_triangles",
+            )
+        }?
+        Result.Ok(Blas { handle: owner })
+    }
+
+    /// Create a BLAS for one or more axis-aligned bounding-box groups.
+    ///
+    /// ```
+    /// use gpu.{AabbGeometry, Device}
+    /// fn example(device: &Device) {
+    ///     let geometries = [AabbGeometry.new(1)]
+    ///     let _ = device.create_blas_aabbs(geometries[0..1])
+    /// }
+    /// ```
+    #[track_caller]
+    fn create_blas_aabbs(
+        &self,
+        geometries: [AabbGeometry],
+        options: AccelerationStructureOptions = AccelerationStructureOptions.new(),
+    ): Result<Blas, GpuError> {
+        if geometries.len() == 0 {
+            return Result.Err(invalid("Device.create_blas_aabbs", "at least one AABB geometry is required"))
+        }
+        let owner = unsafe {
+            let ptr: CPtr<CVoid> = &geometries[0] as CPtr<CVoid>
+            handle(
+                ffi.cgp_blas_aabbs(
+                    self.handle.ptr,
+                    ptr,
+                    geometries.len(),
+                    options.flag_bits(),
+                    options.update_mode(),
+                ),
+                "Device.create_blas_aabbs",
+            )
+        }?
+        Result.Ok(Blas { handle: owner })
+    }
+
+    /// Create a top-level acceleration structure for up to `max_instances`
+    /// instances. Set its instances before building it with
+    /// `CommandEncoder.build_tlas`.
+    ///
+    /// ```
+    /// use gpu.Device
+    /// fn example(device: &Device) {
+    ///     let _ = device.create_tlas(1)
+    /// }
+    /// ```
+    #[track_caller]
+    fn create_tlas(
+        &self,
+        max_instances: u32,
+        options: AccelerationStructureOptions = AccelerationStructureOptions.new(),
+    ): Result<Tlas, GpuError> {
+        let owner = unsafe {
+            handle(
+                ffi.cgp_tlas(
+                    self.handle.ptr,
+                    max_instances,
+                    options.flag_bits(),
+                    options.update_mode(),
+                ),
+                "Device.create_tlas",
+            )
+        }?
+        Result.Ok(Tlas { handle: owner })
+    }
+}
+
+Blas {
+    /// Start describing the geometry buffers used to build this BLAS.
+    ///
+    /// ```
+    /// use gpu.Blas
+    /// fn example(blas: &Blas) {
+    ///     let _ = blas.geometry()
+    /// }
+    /// ```
+    #[track_caller]
+    fn geometry(&self): Result<BlasGeometry, GpuError> {
+        let owner = unsafe { handle(ffi.cgp_blas_geometry(self.handle.ptr), "Blas.geometry") }?
+        Result.Ok(BlasGeometry { handle: owner })
+    }
+}
+
+BlasGeometry {
+    /// Add one non-indexed triangle geometry group bound to a vertex buffer
+    /// with `BufferUsage.blas_input()`. The stride is in bytes.
+    ///
+    /// ```
+    /// use gpu.{BlasGeometry, Buffer, BufferUsage}
+    /// fn example(builder: &mut BlasGeometry, vertices: &Buffer) {
+    ///     let _ = builder.triangle(vertices, 12)
+    /// }
+    /// ```
+    #[track_caller]
+    fn triangle(
+        &mut self,
+        vertex_buffer: &Buffer,
+        vertex_stride: u64,
+        first_vertex: u32 = 0,
+    ): Result<(), GpuError> {
+        checked(
+            unsafe {
+                ffi.cgp_geometry_triangle(
+                    self.handle.ptr,
+                    vertex_buffer.handle.ptr,
+                    vertex_stride,
+                    first_vertex,
+                    CPtr.null(),
+                    0,
+                )
+            },
+            "BlasGeometry.triangle",
+        )
+    }
+
+    /// Add one indexed triangle geometry group. The index buffer uses 32-bit
+    /// indices and both buffers need `BufferUsage.blas_input()`.
+    ///
+    /// ```
+    /// use gpu.{BlasGeometry, Buffer}
+    /// fn example(builder: &mut BlasGeometry, vertices: &Buffer, indices: &Buffer) {
+    ///     let _ = builder.triangle_indexed(vertices, 12, indices)
+    /// }
+    /// ```
+    #[track_caller]
+    fn triangle_indexed(
+        &mut self,
+        vertex_buffer: &Buffer,
+        vertex_stride: u64,
+        index_buffer: &Buffer,
+        first_vertex: u32 = 0,
+        first_index: u32 = 0,
+    ): Result<(), GpuError> {
+        checked(
+            unsafe {
+                ffi.cgp_geometry_triangle(
+                    self.handle.ptr,
+                    vertex_buffer.handle.ptr,
+                    vertex_stride,
+                    first_vertex,
+                    index_buffer.handle.ptr,
+                    first_index,
+                )
+            },
+            "BlasGeometry.triangle_indexed",
+        )
+    }
+
+    /// Add one AABB geometry group bound to a buffer with
+    /// `BufferUsage.blas_input()`. Each AABB is 24 bytes (two `vec3f` corners).
+    ///
+    /// ```
+    /// use gpu.{BlasGeometry, Buffer}
+    /// fn example(builder: &mut BlasGeometry, boxes: &Buffer) {
+    ///     let _ = builder.aabb(boxes, 24)
+    /// }
+    /// ```
+    #[track_caller]
+    fn aabb(&mut self, aabb_buffer: &Buffer, stride: u64, primitive_offset: u32 = 0): Result<(), GpuError> {
+        checked(
+            unsafe { ffi.cgp_geometry_aabb(self.handle.ptr, aabb_buffer.handle.ptr, stride, primitive_offset) },
+            "BlasGeometry.aabb",
+        )
+    }
+}
+
+Tlas {
+    /// Set one instance in this TLAS to a BLAS with a row-major 3x4 affine
+    /// transform. `custom_data` is available in shaders as the instance
+    /// custom index; `mask` is an 8-bit visibility mask.
+    ///
+    /// ```
+    /// use gpu.{Blas, Tlas}
+    /// fn example(tlas: &mut Tlas, blas: &Blas) {
+    ///     let identity: [f32; 12] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+    ///     let _ = tlas.set_instance(0, blas, identity)
+    /// }
+    /// ```
+    #[track_caller]
+    fn set_instance(
+        &mut self,
+        index: u32,
+        blas: &Blas,
+        transform: [f32; 12],
+        custom_data: u32 = 0,
+        mask: u32 = 255,
+    ): Result<(), GpuError> {
+        checked(
+            unsafe {
+                let ptr = &transform[0] as CPtr<f32>
+                ffi.cgp_tlas_set_instance(self.handle.ptr, index, blas.handle.ptr, ptr, custom_data, mask)
+            },
+            "Tlas.set_instance",
+        )
+    }
+
+    /// Remove one instance from this TLAS before the next build.
+    ///
+    /// ```
+    /// use gpu.Tlas
+    /// fn example(tlas: &mut Tlas) {
+    ///     let _ = tlas.clear_instance(0)
+    /// }
+    /// ```
+    #[track_caller]
+    fn clear_instance(&mut self, index: u32): Result<(), GpuError> {
+        checked(unsafe { ffi.cgp_tlas_clear_instance(self.handle.ptr, index) }, "Tlas.clear_instance")
+    }
+}
+
+CommandEncoder {
+    /// Record the build of one BLAS from its accumulated geometry buffers.
+    ///
+    /// ```
+    /// use gpu.{Blas, BlasGeometry, CommandEncoder}
+    /// fn example(encoder: &mut CommandEncoder, geometry: &BlasGeometry) {
+    ///     let _ = encoder.build_blas(geometry)
+    /// }
+    /// ```
+    #[track_caller]
+    fn build_blas(&mut self, geometry: &BlasGeometry): Result<(), GpuError> {
+        checked(unsafe { ffi.cgp_build_blas(self.handle.ptr, geometry.handle.ptr) }, "CommandEncoder.build_blas")
+    }
+
+    /// Record the build of one TLAS after its instances have been set.
+    ///
+    /// ```
+    /// use gpu.{CommandEncoder, Tlas}
+    /// fn example(encoder: &mut CommandEncoder, tlas: &Tlas) {
+    ///     let _ = encoder.build_tlas(tlas)
+    /// }
+    /// ```
+    #[track_caller]
+    fn build_tlas(&mut self, tlas: &Tlas): Result<(), GpuError> {
+        checked(unsafe { ffi.cgp_build_tlas(self.handle.ptr, tlas.handle.ptr) }, "CommandEncoder.build_tlas")
+    }
+}

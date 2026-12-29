@@ -92,11 +92,11 @@ class Reports(unittest.TestCase):
 
 
 class Provider(unittest.TestCase):
-    def test_every_triple_has_a_pinned_archive(self):
+    def test_every_triple_maps_to_a_provider_artifact(self):
         for triple, (target, library) in provider.TRIPLE_TO_TARGET.items():
-            self.assertRegex(provider.SHA256[target], r"^[0-9a-f]{64}$", triple)
             self.assertEqual(provider.resolve_target(triple), (target, library))
-        self.assertEqual(set(provider.SHA256), {target for target, _ in provider.TRIPLE_TO_TARGET.values()})
+            self.assertIn(library, {"wgpu_native.dll", "libwgpu_native.so",
+                                    "libwgpu_native.dylib", "libwgpu_native.a"})
 
     def test_mobile_triples_get_what_their_apps_can_carry(self):
         for triple in smoke.ANDROID:

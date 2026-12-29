@@ -194,7 +194,7 @@ target/ci/carrot run packages/window/examples/native_initial_state.ct -- cocoa -
 ## #1719: native GPU surface policy
 
 Build the compiler from this checkout and point `CARROT_WGPU_LIBRARY` at
-the matching pinned wgpu-native library. Run only the example for the
+the matching built GPU provider library. Run only the example for the
 actual desktop:
 
 ```sh

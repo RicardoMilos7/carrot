@@ -13,7 +13,10 @@ ROOT = Path(__file__).resolve().parents[3]
 NATIVE = Path("packages/gpu/native")
 SRC = Path("packages/gpu/src")
 EXTENSIONS = ("GetVersion", "InstanceEnumerateAdapters", "DevicePoll",
-              "QueueGetTimestampPeriod", "SetLogCallback", "SetLogLevel")
+              "QueueGetTimestampPeriod", "SetLogCallback", "SetLogLevel",
+              "DeviceCreateBlas", "DeviceCreateTlas", "TlasSetInstance",
+              "TlasClearInstance", "CommandEncoderBuildAccelerationStructures",
+              "BlasAddRef", "BlasRelease", "TlasAddRef", "TlasRelease")
 EXTENSION_TYPES = {
     "GetVersion": "c fn(): u32",
     "InstanceEnumerateAdapters": "c fn(wb.WGPUInstance, CPtr<wb.WGPUInstanceEnumerateAdapterOptions>, CPtr<wb.WGPUAdapter>): usize",
@@ -21,6 +24,15 @@ EXTENSION_TYPES = {
     "QueueGetTimestampPeriod": "c fn(wb.WGPUQueue): f32",
     "SetLogCallback": "c fn(wb.WGPULogCallback, CPtr<CVoid>): ()",
     "SetLogLevel": "c fn(wb.WGPULogLevel): ()",
+    "DeviceCreateBlas": "c fn(wb.WGPUDevice, CPtr<wb.WGPUBlasDescriptor>, CPtr<wb.WGPUBlasTriangleGeometrySize>, u32, CPtr<wb.WGPUBlasAABBGeometrySize>, u32): wb.WGPUBlas",
+    "DeviceCreateTlas": "c fn(wb.WGPUDevice, CPtr<wb.WGPUTlasDescriptor>): wb.WGPUTlas",
+    "TlasSetInstance": "c fn(wb.WGPUTlas, u32, wb.WGPUBlas, CPtr<f32>, u32, u32): wb.WGPUStatus",
+    "TlasClearInstance": "c fn(wb.WGPUTlas, u32): ()",
+    "CommandEncoderBuildAccelerationStructures": "c fn(wb.WGPUCommandEncoder, CPtr<wb.WGPUBlasBuildEntry>, usize, CPtr<wb.WGPUTlas>, usize): ()",
+    "BlasAddRef": "c fn(wb.WGPUBlas): ()",
+    "BlasRelease": "c fn(wb.WGPUBlas): ()",
+    "TlasAddRef": "c fn(wb.WGPUTlas): ()",
+    "TlasRelease": "c fn(wb.WGPUTlas): ()",
 }
 
 

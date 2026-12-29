@@ -1,0 +1,161 @@
+//! Hardware ray queries, acceleration structures and runtime memory hints.
+priv use commands.{BufferUsage, MapMode}
+priv use gpu.{AabbGeometry, Backend, Device, Features, Instance, TriangleGeometry}
+priv use pipelines.{Binding, BindingType, ShaderStage}
+
+priv fn ray_device(): Result<Device> {
+    let backends = [Backend.Auto, Backend.Vulkan, Backend.Dx12, Backend.GL]
+    for i in 0..backends.len() {
+        let instance = match Instance.new(backends[i]) {
+            Result.Ok(instance) => instance,
+            Result.Err(_) => continue,
+        }
+        let adapter = match instance.request_adapter() {
+            Result.Ok(adapter) => adapter,
+            Result.Err(_) => continue,
+        }
+        if !adapter.supports_ray_query() {
+            continue
+        }
+        let mut required = Features.none()
+        required.ray_query = true
+        return Result.Ok(adapter.request_device(required)?)
+    }
+    skip("GPU ray query feature unavailable")
+}
+
+#[
+    pass_env("CARROT_WGPU_LIBRARY"),
+    pass_env("XDG_RUNTIME_DIR"),
+    pass_env("EGL_PLATFORM"),
+    pass_env("LIBGL_ALWAYS_SOFTWARE"),
+    pass_env("VK_DRIVER_FILES"),
+    pass_env("LD_LIBRARY_PATH"),
+]
+test "ray query hits a built triangle acceleration structure" {
+    let device = ray_device()?
+    assert(device.supports_ray_query())?
+    let queue = device.queue()?
+    let vertices = device.buffer(36, BufferUsage.blas_input())?
+    let data: [f32; 9] = [-1.0, -1.0, 0.0, 1.0, -1.0, 0.0, 0.0, 1.0, 0.0]
+    queue.write_f32(&vertices, 0, data[0..9])?
+    let geometries = [TriangleGeometry.new(3)]
+    let blas = device.create_blas_triangles(geometries[0..1])?
+    let mut geometry = blas.geometry()?
+    geometry.triangle(&vertices, 12)?
+    let mut tlas = device.create_tlas(1)?
+    let identity: [f32; 12] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+    tlas.set_instance(0, &blas, identity)?
+    let output = device.buffer(16, BufferUsage.storage())?
+    let mut readback = device.buffer(16, BufferUsage.readback())?
+    let source = r#"
+        enable wgpu_ray_query;
+        @group(0) @binding(0) var accel: acceleration_structure;
+        @group(0) @binding(1) var<storage, read_write> out: array<u32, 4>;
+        @compute @workgroup_size(1)
+        fn main() {
+            var query: ray_query;
+            rayQueryInitialize(&query, accel, RayDesc(0u, 0xffu, 0.0, 100.0, vec3f(0.0, 0.0, 1.0), vec3f(0.0, 0.0, -1.0)));
+            loop {
+                if !rayQueryProceed(&query) { break; }
+            }
+            let hit = rayQueryGetCommittedIntersection(&query);
+            if hit.kind != RAY_QUERY_INTERSECTION_NONE {
+                out[0] = 1u;
+                out[1] = hit.primitive_index + 1u;
+                out[2] = hit.instance_custom_data + 1u;
+                out[3] = bitcast<u32>(hit.t);
+            } else {
+                out[0] = 0u;
+                out[1] = 0u;
+                out[2] = 0u;
+                out[3] = 0u;
+            }
+        }
+    "#
+    let shader = device.shader(source)?
+    let bindings = [
+        Binding.new(0, BindingType.AccelerationStructure, ShaderStage.Compute),
+        Binding.new(1, BindingType.Storage, ShaderStage.Compute),
+    ]
+    let layout = device.bind_group_layout(bindings[0..2])?
+    let groups = [layout]
+    let descriptor = device.pipeline_layout(groups[0..1])?
+    let pipeline = device.compute_pipeline_with_layout(&shader, &descriptor)?
+    let mut builder = pipeline.bind_group_layout(0)?.bindings()?
+    builder.acceleration_structure(0, &tlas)?
+    builder.buffer(1, &output)?
+    let group = builder.finish()?
+    let mut encoder = device.command_encoder()?
+    encoder.build_blas(&geometry)?
+    encoder.build_tlas(&tlas)?
+    let mut pass = encoder.begin_compute()?
+    pass.set_pipeline(&pipeline)?
+    pass.set_bind_group(0, &group)?
+    pass.dispatch(1)?
+    let mut encoder = pass.end()?
+    encoder.copy_buffer(&output, 0, &readback, 0, 16)?
+    queue.submit(encoder.finish()?)?
+    readback.map_async(MapMode.Read)?
+    let words = readback.mapped_u32()
+    assert_eq(words[0], 1)?
+    assert_eq(words[1], 1)?
+    assert_eq(words[2], 1)?
+    assert_eq(words[3], 0x3f800000)?
+    readback.unmap()?
+}
+
+#[
+    pass_env("CARROT_WGPU_LIBRARY"),
+    pass_env("XDG_RUNTIME_DIR"),
+    pass_env("EGL_PLATFORM"),
+    pass_env("LIBGL_ALWAYS_SOFTWARE"),
+    pass_env("VK_DRIVER_FILES"),
+    pass_env("LD_LIBRARY_PATH"),
+]
+test "indexed triangles and AABBs build and reject invalid instances" {
+    let device = ray_device()?
+    assert(device.create_tlas(0).is_err())?
+    let queue = device.queue()?
+    let vertices = device.buffer(36, BufferUsage.blas_input())?
+    let indices = device.buffer(12, BufferUsage.blas_input())?
+    let vertex_data: [f32; 9] = [-1.0, -1.0, 0.0, 1.0, -1.0, 0.0, 0.0, 1.0, 0.0]
+    let index_data: [u32; 3] = [0, 1, 2]
+    queue.write_f32(&vertices, 0, vertex_data[0..9])?
+    queue.write_u32(&indices, 0, index_data[0..3])?
+    let triangle_sizes = [TriangleGeometry.indexed(3, 3)]
+    let indexed = device.create_blas_triangles(triangle_sizes[0..1])?
+    let mut triangle_geometry = indexed.geometry()?
+    triangle_geometry.triangle_indexed(&vertices, 12, &indices)?
+
+    let boxes = device.buffer(24, BufferUsage.blas_input())?
+    let box_data: [f32; 6] = [-1.0, -1.0, -1.0, 1.0, 1.0, 1.0]
+    queue.write_f32(&boxes, 0, box_data[0..6])?
+    let aabb_sizes = [AabbGeometry.new(1)]
+    let aabb_blas = device.create_blas_aabbs(aabb_sizes[0..1])?
+    let mut aabb_geometry = aabb_blas.geometry()?
+    aabb_geometry.aabb(&boxes, 24)?
+    assert(aabb_geometry.triangle(&vertices, 12).is_err())?
+    assert(triangle_geometry.aabb(&boxes, 24).is_err())?
+
+    let mut tlas = device.create_tlas(1)?
+    let identity: [f32; 12] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+    assert(tlas.set_instance(1, &indexed, identity).is_err())?
+    assert(tlas.set_instance(0, &indexed, identity, 0, 256).is_err())?
+    assert(tlas.set_instance(0, &indexed, identity, 16777216, 255).is_err())?
+    tlas.set_instance(0, &indexed, identity)?
+
+    let mut encoder = device.command_encoder()?
+    encoder.build_blas(&triangle_geometry)?
+    encoder.build_blas(&aabb_geometry)?
+    encoder.build_tlas(&tlas)?
+    queue.submit(encoder.finish()?)?
+    device.poll()?
+
+    tlas.clear_instance(0)?
+    tlas.set_instance(0, &aabb_blas, identity, 7, 0x80)?
+    let mut encoder = device.command_encoder()?
+    encoder.build_tlas(&tlas)?
+    queue.submit(encoder.finish()?)?
+    device.poll()?
+}

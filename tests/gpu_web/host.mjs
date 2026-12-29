@@ -251,10 +251,14 @@ export async function verify() {
             await call("unmap_buffer", {buffer: result});
         }
         for (const usage of [1 | 16, 2 | 4, 8]) {
-            await refuses(invoke("texture", {device, width: 1, height: 1, format: 1, usage}), /rgba16float supports only/);
+            await refuses(invoke("texture", {device, width: 1, height: 1, format: 1, usage}), /rgba16float supports/);
         }
-        await refuses(invoke("texture", {device, width: 1, height: 1, format: 1, usage: 16, sampleCount: 4}),
-            /rgba16float supports only/);
+        await refuses(invoke("texture", {device, width: 1, height: 1, format: 1, usage: 4 | 16, sampleCount: 4}),
+            /rgba16float supports/);
+        const msaaHdr = await id("texture", {device, width: 1, height: 1, format: 1, usage: 16, sampleCount: 4});
+        await call("release", {id: msaaHdr});
+        const msaaDepth = await id("texture", {device, width: 1, height: 1, format: "depth24plus", usage: 16, sampleCount: 4});
+        await call("release", {id: msaaDepth});
 
         await refuses(invoke("surface", {device, name: "missing"}), /Unknown canvas/);
         const surface = await id("surface", {device, name: "main", width: 4, height: 4, format: "bgra8unorm"});

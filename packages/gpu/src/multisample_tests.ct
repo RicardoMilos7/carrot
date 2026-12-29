@@ -1,0 +1,264 @@
+//! Multisampled resolve passes with depth, RGBA16Float color and alpha-to-coverage (#2183).
+priv use std.env
+
+priv use commands.{BufferUsage}
+priv use drawing.{TextureAlpha, TextureFormat, TextureUsage}
+priv use gpu.{Backend, Device}
+priv use pipelines.BindGroupLayout
+priv use render.{Compare, RenderConfig, StencilMode, VertexAttribute, VertexFormat}
+
+priv fn ms_device(): Result<Device> {
+    let backend = match env.get("CARROT_GPU_COLOR_TEST_BACKEND") {
+        Option.Some(name) if name.as_str() == "gl" => Backend.GL,
+        Option.Some(name) if name.as_str() == "vulkan" => Backend.Vulkan,
+        Option.Some(_) => panic("CARROT_GPU_COLOR_TEST_BACKEND must be gl or vulkan"),
+        Option.None => Backend.Auto,
+    }
+    match Device.open(backend) {
+        Result.Ok(device) => Result.Ok(device),
+        Result.Err(reason) => {
+            if backend != Backend.Auto {
+                panic(format("GPU color backend required: {reason}").as_str())
+            }
+            skip("GPU color adapter unavailable")
+        }
+    }
+}
+
+priv fn pixel(actual: [u8], expected: [u8; 4]): Result<()> {
+    for i in 0..4 {
+        let i = i as usize
+        assert((actual[i] as i32 - expected[i] as i32).abs() <= 1)?
+    }
+    Result.Ok(())
+}
+
+#[
+    pass_env("CARROT_WGPU_LIBRARY"),
+    pass_env("CARROT_GPU_COLOR_TEST_BACKEND"),
+    pass_env("XDG_RUNTIME_DIR"),
+    pass_env("EGL_PLATFORM"),
+    pass_env("LIBGL_ALWAYS_SOFTWARE"),
+    pass_env("VK_DRIVER_FILES"),
+    pass_env("LD_LIBRARY_PATH"),
+    pass_env("LP_NUM_THREADS"),
+]
+test "multisampled color and depth resolve honor depth tests and attachment matching" {
+    let device = ms_device()?
+    let shader = device.shader(
+        "
+        struct VertexOut {{
+            @builtin(position) pos: vec4f,
+            @location(0) color: vec4f,
+        }}
+        @vertex fn vs(@location(0) p: vec2f, @location(1) z: f32, @location(2) color: vec4f) -> VertexOut {{
+            return VertexOut(vec4f(p, z, 1.0), color);
+        }}
+        @fragment fn fs(i: VertexOut) -> @location(0) vec4f {{ return i.color; }}",
+    )?
+    let queue = device.queue()?
+    let mut config = RenderConfig.new()
+    config.depth = Option.Some(TextureFormat.Depth24Plus)
+    config.compare = Compare.LessEqual
+    config.stride = 28
+    config.attributes.push(VertexAttribute.new(0, VertexFormat.Float32x2, 0))
+    config.attributes.push(VertexAttribute.new(1, VertexFormat.Float32, 8))
+    config.attributes.push(VertexAttribute.new(2, VertexFormat.Float32x4, 12))
+    let pipeline = device.render_pipeline_multisampled(&shader, &config)?
+    let vertices = device.buffer(6 * 28, BufferUsage.vertex())?
+    let data: [f32; 42] = [
+        -1.0,
+        -1.0,
+        0.25,
+        1.0,
+        0.0,
+        0.0,
+        1.0,
+        3.0,
+        -1.0,
+        0.25,
+        1.0,
+        0.0,
+        0.0,
+        1.0,
+        -1.0,
+        3.0,
+        0.25,
+        1.0,
+        0.0,
+        0.0,
+        1.0,
+        -1.0,
+        -1.0,
+        0.75,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        3.0,
+        -1.0,
+        0.75,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        -1.0,
+        3.0,
+        0.75,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+    ]
+    queue.write_f32(&vertices, 0, data[0..42])?
+    let source = device.multisampled_color(2, 1)?
+    let depth = device.multisampled_depth(2, 1)?
+    let target = device.render_target(2, 1)?
+
+    // The nearer red triangle is drawn first; the farther green triangle must fail the depth test.
+    let mut pass = device.command_encoder()?.begin_render_resolve_depth(&source, &depth, &target, 0x0000ffff, 1.0)?
+    pass.set_pipeline(&pipeline)?
+    pass.set_vertex_buffer(&vertices)?
+    pass.draw(3)?
+    pass.draw(3, 1, 3)?
+    queue.submit(pass.end()?.finish()?)?
+    let bytes = device.read_rgba_raw(&target)?
+    pixel(bytes[0..4], [255, 0, 0, 255])?
+    pixel(bytes[4..8], [255, 0, 0, 255])?
+
+    // Drawing the far plane first lets the later near plane pass and replace it.
+    let mut pass = device.command_encoder()?.begin_render_resolve_depth(&source, &depth, &target, 0x0000ffff, 1.0)?
+    pass.set_pipeline(&pipeline)?
+    pass.set_vertex_buffer(&vertices)?
+    pass.draw(3, 1, 3)?
+    pass.draw(3, 1, 0)?
+    queue.submit(pass.end()?.finish()?)?
+    let bytes = device.read_rgba_raw(&target)?
+    pixel(bytes[0..4], [255, 0, 0, 255])?
+    pixel(bytes[4..8], [255, 0, 0, 255])?
+
+    // Attachment mismatches fail before changing the provider pass.
+    assert(device.multisampled_depth(0, 1).is_err())?
+    assert(device.multisampled_depth(2, 1, TextureFormat.Rgba8Unorm).is_err())?
+    assert(device.multisampled_color(2, 1, TextureFormat.Depth24Plus).is_err())?
+    let wrong_target = device.render_target(1, 1)?
+    assert(device.command_encoder()?.begin_render_resolve_depth(&source, &depth, &wrong_target).is_err())?
+    let wrong_depth = device.multisampled_depth(1, 1)?
+    assert(device.command_encoder()?.begin_render_resolve_depth(&source, &wrong_depth, &target).is_err())?
+    let wrong_format = device.texture(2, 1, TextureFormat.Bgra8Unorm)?
+    assert(device.command_encoder()?.begin_render_resolve_depth(&source, &depth, &wrong_format).is_err())?
+    let wrong_alpha = device.texture_with_usage(
+        2,
+        1,
+        TextureFormat.Rgba8Unorm,
+        TextureUsage.render_attachment(),
+        TextureAlpha.Straight,
+    )?
+    assert(device.command_encoder()?.begin_render_resolve_depth(&source, &depth, &wrong_alpha).is_err())?
+    assert(device.command_encoder()?.begin_render_resolve_depth(&source, &depth, &target, 0, 2.0).is_err())?
+
+    // A pipeline for Depth24PlusStencil8 can bind to a matching multisampled stencil depth attachment,
+    // but not to a Depth24Plus attachment.
+    let mut stencil_config = RenderConfig.new()
+    stencil_config.depth = Option.Some(TextureFormat.Depth24PlusStencil8)
+    stencil_config.stencil = StencilMode.Write
+    stencil_config.stride = 28
+    stencil_config.attributes.push(VertexAttribute.new(0, VertexFormat.Float32x2, 0))
+    stencil_config.attributes.push(VertexAttribute.new(1, VertexFormat.Float32, 8))
+    stencil_config.attributes.push(VertexAttribute.new(2, VertexFormat.Float32x4, 12))
+    let stencil_pipeline = device.render_pipeline_multisampled(&shader, &stencil_config)?
+    let mut pass = device.command_encoder()?.begin_render_resolve_depth(&source, &depth, &target)?
+    assert(pass.set_pipeline(&stencil_pipeline).is_err())?
+    assert(pass.set_pipeline(&pipeline).is_ok())?
+    drop(pass)
+    let stencil_depth = device.multisampled_depth(2, 1, TextureFormat.Depth24PlusStencil8)?
+    let mut pass = device
+        .command_encoder()?
+        .begin_render_resolve_depth(&source, &stencil_depth, &target, 0x0000ffff, 1.0, 7)?
+    pass.set_pipeline(&stencil_pipeline)?
+    pass.set_vertex_buffer(&vertices)?
+    pass.draw(3, 1, 3)?
+    pass.draw(3, 1, 0)?
+    queue.submit(pass.end()?.finish()?)?
+    let bytes = device.read_rgba_raw(&target)?
+    pixel(bytes[0..4], [255, 0, 0, 255])?
+    pixel(bytes[4..8], [255, 0, 0, 255])?
+}
+
+#[
+    pass_env("CARROT_WGPU_LIBRARY"),
+    pass_env("CARROT_GPU_COLOR_TEST_BACKEND"),
+    pass_env("XDG_RUNTIME_DIR"),
+    pass_env("EGL_PLATFORM"),
+    pass_env("LIBGL_ALWAYS_SOFTWARE"),
+    pass_env("VK_DRIVER_FILES"),
+    pass_env("LD_LIBRARY_PATH"),
+    pass_env("LP_NUM_THREADS"),
+]
+test "half-float multisampled color resolves with depth and alpha-to-coverage" {
+    let device = ms_device()?
+    let shader = device.shader(
+        "
+        @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {{
+            let p = array<vec2f, 3>(vec2f(-1, -1), vec2f(3, -1), vec2f(-1, 3));
+            return vec4f(p[i], 0.5, 1.0);
+        }}
+        @fragment fn radiance() -> @location(0) vec4f {{ return vec4f(0.25, 2.0, 4.0, 1.0); }}
+        @fragment fn coverage(@builtin(position) p: vec4f) -> @location(0) vec4f {{
+            if p.x < 1.0 {{ return vec4f(1.0, 0.0, 0.0, 0.0); }}
+            return vec4f(0.25, 2.0, 4.0, 1.0);
+        }}
+        @group(0) @binding(0) var hdr: texture_2d<f32>;
+        @fragment fn tonemap(@builtin(position) p: vec4f) -> @location(0) vec4f {{
+            let light = textureLoad(hdr, vec2i(p.xy), 0).rgb;
+            return vec4f(light / (vec3f(1.0) + light), 1.0);
+        }}",
+    )?
+    let queue = device.queue()?
+    let mut config = RenderConfig.new()
+    config.color = TextureFormat.Rgba16Float
+    config.depth = Option.Some(TextureFormat.Depth24Plus)
+    config.compare = Compare.LessEqual
+    config.fragment_entry = "radiance".to_string()
+    let ordinary = device.render_pipeline_multisampled(&shader, &config)?
+    config.fragment_entry = "coverage".to_string()
+    let groups = List<BindGroupLayout>.new()
+    let layout = device.pipeline_layout(groups.as_slice())?
+    let coverage = device.render_pipeline_alpha_to_coverage_with_layout(&shader, &config, &layout)?
+
+    let mut tonemap_config = RenderConfig.new()
+    tonemap_config.fragment_entry = "tonemap".to_string()
+    let tonemap_pipeline = device.render_pipeline(&shader, &tonemap_config)?
+    let display = device.render_target(2, 1)?
+    let resolved = device.texture(2, 1, TextureFormat.Rgba16Float)?
+    let source = device.multisampled_color(2, 1, TextureFormat.Rgba16Float)?
+    let depth = device.multisampled_depth(2, 1, TextureFormat.Depth24Plus)?
+
+    let mut first = device.command_encoder()?.begin_render_resolve_depth(&source, &depth, &resolved, 0x0000ffff, 1.0)?
+    first.set_pipeline(&ordinary)?
+    first.draw(3)?
+    let mut second = first.end()?.begin_render(&display, 0)?
+    let mut bindings = tonemap_pipeline.bind_group_layout(0)?.bindings()?
+    bindings.texture(0, &resolved.view()?)?
+    let source_group = bindings.finish()?
+    second.set_pipeline(&tonemap_pipeline)?
+    second.set_bind_group(0, &source_group)?
+    second.draw(3)?
+    queue.submit(second.end()?.finish()?)?
+    let bytes = device.read_rgba_raw(&display)?
+    pixel(bytes[0..4], [51, 170, 204, 255])?
+    pixel(bytes[4..8], [51, 170, 204, 255])?
+
+    // Alpha zero drops every sample of the left pixel, leaving the clear color.
+    let mut first = device.command_encoder()?.begin_render_resolve_depth(&source, &depth, &resolved, 0x0000ffff, 1.0)?
+    first.set_pipeline(&coverage)?
+    first.draw(3)?
+    let mut second = first.end()?.begin_render(&display, 0)?
+    second.set_pipeline(&tonemap_pipeline)?
+    second.set_bind_group(0, &source_group)?
+    second.draw(3)?
+    queue.submit(second.end()?.finish()?)?
+    let bytes = device.read_rgba_raw(&display)?
+    pixel(bytes[0..4], [0, 0, 128, 255])?
+    pixel(bytes[4..8], [51, 170, 204, 255])?
+}
