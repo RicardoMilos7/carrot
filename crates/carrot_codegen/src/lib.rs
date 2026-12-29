@@ -239,6 +239,10 @@ pub struct Options {
     /// runs when the object is loaded, every function that is not an exported `c fn` is local, and the
     /// plain allocator is used, as in a program.
     pub library: bool,
+    /// Emit the plain allocator in a dependency archive destined for a shared library.
+    /// An executable may cache heap blocks per thread; an unloadable image must never register allocator
+    /// callbacks in the host or retain a thread-local allocator cache after the image is closed.
+    pub shared_library_runtime: bool,
     /// Install the allocation-profiling tracking allocator as the default allocator (`carrot run --profile-alloc`).
     pub profile_alloc: bool,
     /// Link the CPU sampling profiler runtime and force frame pointers on every function (`carrot profile`).
@@ -261,6 +265,7 @@ impl Default for Options {
             jit_test_dispatch: false,
             local_prefix: "carrot.cgu".to_string(),
             library: false,
+            shared_library_runtime: false,
             profile_alloc: false,
             profile_cpu: false,
             emit_ir: None,
@@ -802,9 +807,10 @@ fn new_codegen<'ctx, 'a>(
             packages: opts.package_flags.clone(),
             library: opts.library,
             profile_alloc: opts.profile_alloc,
-            // Static std archives are generated exclusively for executables (can_link_library_code
-            // rejects library outputs). Let the first archive own the executable's single heap state.
+            // A shared library's first archive must use the same allocator as the inline library.
+            // Executables can own a thread-local heap cache for the lifetime of their process.
             small_cache: !opts.library
+                && !opts.shared_library_runtime
                 && !opts.profile_alloc
                 && !opts.runtime_metrics
                 && !opts.sanitize.instruments()
