@@ -82,6 +82,7 @@ fn commands58(): List<String> {
         "bloat".to_string(),
         "explain".to_string(),
         "package".to_string(),
+        "release".to_string(),
         "vendor".to_string(),
         "fetch".to_string(),
         "install".to_string(),

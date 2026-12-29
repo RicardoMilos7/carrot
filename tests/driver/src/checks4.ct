@@ -1021,7 +1021,7 @@ fn check_ci(_args: &List<String>): i32 {
             ],
         ),
     )
-    for relative in ["docs/releasing.md", "tests/driver/src/build_release.ct", "install.sh", "install.ps1"] {
+    for relative in ["docs/releasing.md", "crates/carrot_release/src/lib.rs", "install.sh", "install.ps1"] {
         if !is_file(ci_join(root.as_str(), relative).as_str()) {
             problems.push(format("{}: missing", relative))
         }
@@ -1158,7 +1158,6 @@ fn check_scripts_exist(problems: &mut List<String>, root: str) {
         "install.sh",
     ]
     let driver_sources = [
-        "tests/driver/src/build_release.ct",
         "tests/driver/src/runner.ct",
         "tests/driver/src/checks.ct",
         "tests/driver/src/checks2.ct",

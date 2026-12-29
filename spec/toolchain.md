@@ -154,14 +154,14 @@ packages (`spec/ctlib.md`, CL17), the optional components, and the archive layou
   prerelease on the first 12 characters of the commit, on the `dev` channel, with the commit in `--version`. Its
   record stores the full commit; `list` and `show` show that version.
 - **The build.** `install main` and `update main` download the source archive, unpack it under a temporary build
-  directory in `<home>/toolchains/sources/main`, and build with the release pipeline (`carrot_test_driver build_release`,
+  directory in `<home>/toolchains/sources/main`, and build with the release pipeline (`carrot release`,
   `docs/releasing.md`): the release compiler, manager, and language server, smoke tests of build/run/test, the
   compiled `std` and official package bundle in `lib/carrot`, the official packages, and all four component archives
   with checksums into a local release root. That root is `dist/`, laid out as a release root, so installing the
   toolchain checksums and verifies the archive, and `component add` later reads the component archives from it. After
   a successful or failed install or update, the source archive, unpacked source (`src/`), Cargo build directory
   (`target/`), build home (`home/`), `archives/`, and staging directories are removed; only `dist/` remains (and
-  after a failed update the previous `dist/` stays). `build_release` needs what any release build needs: the pinned
+  after a failed update the previous `dist/` stays). `carrot release` needs what any release build needs: the pinned
   Rust toolchain, LLVM 23, a C compiler driver, and Python 3 for the pinned wgpu-native library. `CARROT_STATIC_LLVM`,
   `RUSTFLAGS`, and `SOURCE_DATE_EPOCH` apply as for a release build; without `SOURCE_DATE_EPOCH` the timestamp is
   fixed at 1980-01-01.

@@ -222,7 +222,7 @@ target/carrot_test_driver check_profiles          check named build profiles: in
 target/carrot_test_driver check_target            check the target directory's artifact cache: the layout, fingerprints, invalidation, the failure paths (spec/target.md)
 target/carrot_test_driver check_cross             check `--target`: the six targets' objects, the target facts, the per-platform runtime layouts, and the cross link (spec/cross-compilation.md)
 target/carrot_test_driver check_release           check the release workflow, archives, checksums, installers, and version policy
-python3 tests/build_release.py           build, smoke-test, and package one release target (--verify-reproducible)
+carrot release                           build, smoke-test, and package one release target (--verify-reproducible)
 target/carrot_test_driver check_platform_support  check the platform support page against CI and binary-safe output (needs a built driver)
 target/carrot_test_driver fuzz                    long lexer/parser fuzzing session; the scheduled CI job runs it (issue #447)
 cargo test --workspace                   the Rust unit and integration tests, including `carrot_query` and the
@@ -288,6 +288,8 @@ crates/
                             `carrot-toolchain.toml` (`select.rs`), the proxy (`proxy.rs`), the commands (`cli.rs`,
                             `selfcmd.rs`); it links no compiler crate and no LLVM, only carrot_json and carrot_sha256
   carrot_sha256/            SHA-256, shared by the package resolver and the toolchain manager
+  carrot_release/           the `carrot release` packager (docs/releasing.md): build, smoke-test, deterministic
+                            ustar+gzip archives at gzip level 1, component archives, and SHA-256 checksums
   carrot_jobs/              how much runs at once (spec/build-tool.md, BT15-BT17): the pool of job slots shared with other
                             processes over make's jobserver protocol (`pool.rs`), the free memory and what it allows
                             (`memory.rs`), and the process's priority (`priority.rs`); it depends only on libc

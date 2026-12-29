@@ -389,6 +389,7 @@ pub(crate) fn command() -> Command {
             explain(),
             // Packaging, bindings, and editor tooling.
             package(),
+            release_cmd(),
             vendor(),
             fetch(),
             install(),
@@ -1420,6 +1421,19 @@ fn package() -> Command {
         .after_help(
             "Writes target/package/<name>-<version>.tar and prints its checksum. The files are chosen by [package] \
              include and exclude, and the archive is the same for the same tree (spec/packages.md, PKG20-PKG22).",
+        )
+}
+
+fn release_cmd() -> Command {
+    Command::new("release")
+        .about("Build, smoke-test, package, and checksum a compiler release archive")
+        .override_usage("carrot release [OPTIONS]")
+        .after_help(
+            "Builds, smoke-tests, packages, and checksums one Carrot compiler release archive, or packages an \
+             existing binary with --binary. Options: --target <triple>, --version <x.y.z>, --channel <dev|nightly|stable>, \
+             --out <dir>, --binary <path>, --llvm-dll <path>, --wgpu-lib <path>, --skip-wgpu, --manager <path>, \
+             --lsp <path>, --components, --skip-smoke, --verify-reproducible, --print-version. Used by the release \
+             workflow and `carrot toolchain install main` (docs/releasing.md).",
         )
 }
 

@@ -31,6 +31,7 @@ Commands:
   bloat        Report the size of each function, module, package, and generic in the executable [alias: bl]
   explain      Print the reference entry for an error code or lint [alias: ex]
   package      Write the package's reproducible archive to target/package [alias: pk]
+  release      Build, smoke-test, package, and checksum a compiler release archive
   vendor       Copy the git dependencies into vendor/ for offline builds [alias: v]
   fetch        Pin foreign registry dependencies and prepare offline editor bindings
   install      Build and install a package's binary targets into <root>/bin [alias: in]

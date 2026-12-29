@@ -451,6 +451,7 @@ Every subcommand listed by `carrot --help` (run `carrot help <command>` for its 
 | `carrot bloat` | `bl` | Report binary size by function, module, package, and generic |
 | `carrot explain` | `ex` | Print the reference entry for an error code or lint |
 | `carrot package` | `pk` | Write a reproducible package archive to `target/package` |
+| `carrot release` | — | Build, smoke-test, package, and checksum a compiler release archive (`docs/releasing.md`) |
 | `carrot vendor` | `v` | Copy git dependencies into `vendor/` for offline builds |
 | `carrot install` | `in` | Build and install binary targets into `<root>/bin` |
 | `carrot update` | `up` | Update dependencies in `carrot.lock` within requirements |

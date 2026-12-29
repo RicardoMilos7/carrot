@@ -26,6 +26,7 @@ carrot_doc.workspace = true
 carrot_query.workspace = true
 carrot_pkg.workspace = true
 carrot_sha256.workspace = true
+carrot_release.workspace = true
 carrot_lsp.workspace = true
 carrot_dap.workspace = true
 carrot_repl.workspace = true

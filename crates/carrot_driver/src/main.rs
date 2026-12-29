@@ -1217,6 +1217,7 @@ fn driver_main() -> ExitCode {
         "remove" => return remove::run(rest),
         "clean" => return clean::run(rest),
         "package" => return pack::run(rest),
+        "release" => return ExitCode::from(carrot_release::run(rest) as u8),
         "vendor" => return vendor::run(rest),
         "fetch" => return foreign::run_fetch(rest),
         "install" => return install::run(rest),

@@ -234,14 +234,10 @@ jobs:
 
       - name: Build, smoke-test, and package
         shell: bash
-        env:
-          # One package pass at a time: two no longer fit in a hosted runner's memory with the official packages.
-          CARROT_RELEASE_PACKAGE_JOBS: '1'
         run: |
           set -eu
           cargo build --release --locked -p carrot_driver
-          CARROT_PACKAGES=packages target/release/carrot build tests/driver -o target/carrot_test_driver
-          target/carrot_test_driver build_release --target "${{ matrix.target }}" --out dist
+          target/release/carrot release --target "${{ matrix.target }}" --out dist
 
       # Use the Windows-on-Arm runner already needed for the native release.
       # Unlike an x64 runner's --target check, these probes execute Windows

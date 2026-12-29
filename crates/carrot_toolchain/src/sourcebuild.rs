@@ -201,9 +201,9 @@ fn build_source(
     build_release_pipeline(src, target_dir, out_root, version, revision, ctx.target)
 }
 
-/// Builds and packages `main` with the same steps as `carrot_test_driver build_release`: the release compiler,
-/// manager and language server, the test driver, then the compiler's standard library and official package bundle
-/// (`spec/ctlib.md`, CL17), smoke tests, archives and checksums.
+/// Builds and packages `main` with the same steps as `carrot release`: the release compiler, manager and language
+/// server, then the compiler's standard library and official package bundle (`spec/ctlib.md`, CL17), smoke tests,
+/// archives and checksums.
 fn build_release_pipeline(
     src: &Path,
     target_dir: &Path,
@@ -257,36 +257,20 @@ fn build_release_pipeline(
     if !compiler.is_file() {
         return Err(format!("cargo did not produce {}", compiler.display()));
     }
-    let driver = target_dir.join(format!("carrot_test_driver{EXE}"));
     let build_home = target_dir.parent().unwrap_or(target_dir).join("home");
-    let mut build_driver = Command::new(&compiler);
-    build_driver
-        .current_dir(src)
-        .arg("build")
-        .arg("tests/driver")
-        .arg("-o")
-        .arg(&driver)
-        .env("CARROT_HOME", &build_home)
-        .env("CARROT_PACKAGES", src.join("packages"));
-    run_tool(&mut build_driver, "building the test driver")?;
-    if !driver.is_file() {
-        return Err(format!("the compiler did not produce the test driver {}", driver.display()));
-    }
-
     let release_dir = out_root.join(format!("v{version}"));
-    let mut release = Command::new(&driver);
+    let mut release = Command::new(&compiler);
     release
         .current_dir(src)
-        .args(["build_release", "--version", &version.to_string(), "--channel", "dev", "--out"])
+        .args(["release", "--version", &version.to_string(), "--channel", "dev", "--out"])
         .arg(&release_dir)
         .env("CARROT_HOME", &build_home)
-        .env("CARROT_TESTS_DIR", src.join("tests"))
         .env("CARGO_TARGET_DIR", target_dir)
         .env("CARROT_VERSION", version.to_string())
         .env("CARROT_CHANNEL", "dev")
         .env("CARROT_COMMIT", commit)
         .env("SOURCE_DATE_EPOCH", &epoch);
-    run_tool(&mut release, "build_release")
+    run_tool(&mut release, "carrot release")
 }
 
 fn run_tool(command: &mut Command, what: &str) -> Result<(), String> {
