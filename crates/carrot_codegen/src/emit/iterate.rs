@@ -177,8 +177,10 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         }
         self.builder.build_unconditional_branch(end).map_err(llvm_err)?;
         self.builder.position_at_end(some_bb);
-        // A non-`Copy` element is yielded as a shared view of the buffer.
-        let payload = if matches!(item, Ty::Ref { .. }) {
+        // A non-`Copy` element is yielded as a shared view of the buffer. An element that is itself a
+        // reference is `Copy`, so its item equals the element and is loaded from the buffer like any
+        // other value (issue #2185).
+        let payload = if matches!(item, Ty::Ref { mutable: false, inner } if **inner == *elem) {
             Some(base.into())
         } else {
             match self.llvm_ty(elem) {
@@ -246,7 +248,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             }
             None => base,
         };
-        let payload = if matches!(item, Ty::Ref { .. }) {
+        let payload = if matches!(item, Ty::Ref { mutable: false, inner } if **inner == *elem) {
             Some(last_ptr.into())
         } else {
             match self.llvm_ty(elem) {

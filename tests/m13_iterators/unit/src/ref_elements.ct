@@ -1,0 +1,41 @@
+// Reference elements are `Copy` values: a slice iterator yields each reference itself, not a view of the slot that
+// stores it (issue #2185).
+
+struct Item {
+    bytes: u64,
+}
+
+test "array of references iterates by value" {
+    let a = Item { bytes: 5 }
+    let b = Item { bytes: 7 }
+    let all = [&a, &b]
+    assert_eq(all.iter().fold(0 as u64, |n, x| n + x.bytes), 12)?
+    assert_eq(all.iter().map(|x| x.bytes).fold(0 as u64, |n, x| n + x), 12)?
+    assert(all.iter().any(|x| x.bytes == 7))?
+    assert_eq(all.iter().filter(|x| x.bytes == 7).count(), 1)?
+    let reversed: List<u64> = all.iter().rev().map(|x| x.bytes).to_list()
+    assert_eq(reversed[0], 7)?
+    assert_eq(reversed[1], 5)?
+    let mut it = all.iter()
+    assert_eq(it.next().unwrap().bytes, 5)?
+    assert_eq(it.next_back().unwrap().bytes, 7)?
+    let mut n: u64 = 0
+    for x in all.iter() {
+        n += x.bytes
+    }
+    assert_eq(n, 12)?
+}
+
+test "list of references iterates by value" {
+    let a = Item { bytes: 5 }
+    let b = Item { bytes: 7 }
+    let mut list = List<&Item>.new()
+    list.push(&a)
+    list.push(&b)
+    assert_eq(list.iter().fold(0 as u64, |n, x| n + x.bytes), 12)?
+    assert_eq(list.iter().map(|x| x.bytes).fold(0 as u64, |n, x| n + x), 12)?
+    assert(list.iter().any(|x| x.bytes == 7))?
+    assert_eq(list.iter().filter(|x| x.bytes == 7).count(), 1)?
+    assert_eq(list.iter().rev().map(|x| x.bytes).to_list()[0], 7)?
+    assert_eq(list.into_iter().fold(0 as u64, |n, x| n + x.bytes), 12)?
+}
