@@ -71,7 +71,9 @@ For an optional dependency, select its Carrot feature with
 `features = ["maps", "labels"]` under `[build]` in `radish.toml` for all
 targets. Set `locked = true` only after resolving the project's lockfile;
 `default-features = false` disables the root package's defaults.
-Loose files outside packages can still use leading script dependencies.
+For a project entry outside `src/`, register its path as `[[bin]]` in
+`carrot.toml` so normal package tooling and Radish agree on ownership.
+Loose scripts can still use leading script dependencies.
 For a conventional multi-file Carrot package with its own `main`, set
 `entry = "."` to build the package normally. Manual entry points own
 startup, so manifest window defaults do not rewrite them. A manual browser

@@ -1,6 +1,7 @@
 priv use std.process
 
 priv use args.{Arg, Args, Command, Positional, Subcommand}
+priv use json
 
 priv use app_build.build_app
 priv use distribution.{ArchiveBuilt, package_deb, package_stage}
@@ -277,8 +278,25 @@ priv fn bundle(options: BundleArgs) {
     println("Packaged: {artifact}")
 }
 
+// A JSON diagnostic stream must not end with a non-JSON line from the
+// wrapper. Keep the compiler's diagnostics intact, including related spans.
+priv fn compile_result<T>(result: Result<T, String>, json_errors: bool): T {
+    match result {
+        Result.Ok(value) => value,
+        Result.Err(why) => {
+            if json_errors {
+                let message = json.to_string(&why).unwrap()
+                eprintln("{{\"type\":\"radish-error\",\"message\":{message}}}")
+            } else {
+                eprintln("radish: {why}")
+            }
+            process.exit(1)
+        }
+    }
+}
+
 priv fn compile_project(options: BuildArgs, check: bool) {
-    let mut cfg = required(load_config(options.project.as_str()))
+    let mut cfg = compile_result(load_config(options.project.as_str()), options.json_errors)
     cfg.compile.locked = options.locked || cfg.compile.locked
     cfg.compile.default_features = !options.no_default_features && cfg.compile.default_features
     cfg.compile.json_errors = options.json_errors
@@ -286,7 +304,7 @@ priv fn compile_project(options: BuildArgs, check: bool) {
         cfg.compile.features.push(list)
     }
     let target = options.target.unwrap_or(String.new())
-    let output = required(build_project(&cfg, target.as_str(), options.release, check))
+    let output = compile_result(build_project(&cfg, target.as_str(), options.release, check), options.json_errors)
     if check {
         println("Checked {}", cfg.name)
     } else {
@@ -302,20 +320,17 @@ priv fn compile_app(options: AppArgs) {
     if let Option.Some(list) = options.features {
         inputs.features.push(list)
     }
-    match build_app(
-        options.source.as_str(),
-        options.output.as_str(),
-        options.target.as_str(),
-        options.release,
-        options.check,
-        &inputs,
-    ) {
-        Result.Ok(()) => (),
-        Result.Err(why) => {
-            eprintln("radish: {why}")
-            process.exit(1)
-        }
-    }
+    compile_result(
+        build_app(
+            options.source.as_str(),
+            options.output.as_str(),
+            options.target.as_str(),
+            options.release,
+            options.check,
+            &inputs,
+        ),
+        options.json_errors,
+    )
 }
 
 priv fn pin_arg(pin: Option<String>): String {

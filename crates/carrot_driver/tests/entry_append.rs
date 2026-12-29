@@ -59,5 +59,15 @@ fn entry_uses_package_features_local_modules_and_stable_error_spans() {
     let syntax = check(&entry, &suffix, &opts);
     assert!(!syntax.status.success());
     assert!(String::from_utf8_lossy(&syntax.stderr).contains("main.ct:"));
+    // A project may locate an explicitly declared binary outside src/.
+    fs::write(&entry, "fn main() {}\n").unwrap();
+    let custom = app.join("ui/view.ct");
+    fs::create_dir(app.join("ui")).unwrap();
+    fs::write(&custom, authored).unwrap();
+    let m = app.join("carrot.toml");
+    let manifest = fs::read_to_string(&m).unwrap();
+    fs::write(m, format!("{manifest}\n[[bin]]\nname=\"view\"\npath=\"ui/view.ct\"\n")).unwrap();
+    let custom = check(&custom, &suffix, &opts);
+    assert!(custom.status.success(), "{}", String::from_utf8_lossy(&custom.stderr));
     fs::remove_dir_all(dir).unwrap();
 }

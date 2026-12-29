@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise the Radish project CLI against real tools and generated apps."""
 import argparse
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -45,6 +46,23 @@ def check_project(cli, root, env):
         require(needle in result.stderr + result.stdout, f"missing config field diagnostic\n{describe(result)}")
     manifest.write_text(scaffold, encoding="utf-8")
     require((project / "src/main.ct").read_bytes() == initial, "radish changed app source while building")
+
+    # Editors follow the diagnostic path, not the last generic rejection
+    # message. Check the original file and byte range are still navigable.
+    source = project / "src/main.ct"
+    bad = initial.replace(b'button("Count: {self.count}")', b'unknown_caption("Count: {self.count}")')
+    require(bad != initial, "scaffold caption changed")
+    source.write_bytes(bad)
+    observed = radish("app", source, project / "unused", "--check", "--json-errors", success=False)
+    messages = [json.loads(line) for line in observed.stderr.splitlines() if line.strip()]
+    errors = [d for d in messages if d.get("code") == "E0002" and "unknown_caption" in d.get("message", "")]
+    require(errors, f"missing authored error: {messages}")
+    point = errors[0]["span"]
+    link = (project / point["file"]).resolve()
+    require(link == source.resolve() and link.read_bytes()[point["byte_start"]:point["byte_end"]] == b"unknown_caption"
+            and source.read_text(encoding="utf-8").splitlines()[point["line"]-1][point["column"]-1:].startswith("unknown_caption"),
+            f"editor location does not select authored token: {point}")
+    source.write_bytes(initial)
 
     guide = ROOT / "website/src/content/docs/radish/docs/cli.md"
     example = guide.read_text(encoding="utf-8").split("```toml\n", 1)[1].split("```", 1)[0]

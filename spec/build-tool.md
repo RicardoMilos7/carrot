@@ -487,7 +487,8 @@ failed-build output, and that `check` prints no progress lines.
 Frameworks can use `carrot check ENTRY --entry-append GLUE` or
 `carrot build ENTRY --entry-append GLUE` to supply a generated main or exports
 in the entry module. The compiler does not rewrite either file. An entry
-under the package's `src/`, or directly at its root, still uses that
+under the package's `src/`, directly at its root, or registered as a
+`[[bin]]` elsewhere in the package, still uses that
 package's modules, manifest, features and lock; a loose script still uses
 its own script header. Imports and embedded paths resolve against the
 authored location. Authored and dependency errors retain their source

@@ -18,8 +18,18 @@ pub(crate) fn package_dir(source: &Path) -> Option<PathBuf> {
     let source = source.canonicalize().ok()?;
     let parent = source.parent()?;
     let dir = parent.ancestors().find(|dir| dir.join("carrot.toml").is_file())?;
-    // Loose files under examples, fixtures etc. keep their own script manifest.
-    (source.starts_with(dir.join("src")) || dir == parent).then(|| dir.to_owned())
+    if source.starts_with(dir.join("src")) || dir == parent {
+        return Some(dir.to_owned());
+    }
+    // Also honor a package's explicitly registered binaries outside src/.
+    // Other loose examples/fixtures still use their own script manifest.
+    let manifest = package::parse_manifest(&dir.join("carrot.toml")).ok()?;
+    manifest
+        .bins
+        .iter()
+        .filter_map(|bin| bin.path.as_ref())
+        .any(|p| dir.join(p).canonicalize().is_ok_and(|bin| bin == source))
+        .then(|| dir.to_owned())
 }
 
 impl Entry {
