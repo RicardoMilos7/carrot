@@ -4,14 +4,14 @@ priv use std.cstring.CString
 priv use std.env
 
 priv use images
-priv use window.{NativeEventLoop, PhysicalSize, WindowConfig, WindowCorners}
+priv use window.{NativeEventLoop, PhysicalSize, WindowConfig, WindowCorners, WindowId}
 
 priv use app.{App, Program}
 priv use native_run.NativeRunner
 priv use paragraph.paragraph
 priv use platform.Desktop
 priv use platform_control.{WindowHitRegion, WindowHitRole}
-priv use platform_events.{DesktopAction, DropPreview, next_event}
+priv use platform_events.{DesktopAction, DropPreview, next_event, next_event_live}
 priv use platform_system.{
     MessageKind,
     add_tray_item,
@@ -396,6 +396,30 @@ test "a window lays out and presents every size of a resize drag, and nothing mo
     resize_drag(id, [620, 240][0..2])
     assert(runner.step(0).unwrap())?
     assert(frames(id).0 <= count + 1)?
+}
+
+#[
+    only_if(env: "CARROT_UI_TEST_DESKTOP"),
+    pass_env("CARROT_WINDOW_BACKEND"),
+    pass_env("LD_LIBRARY_PATH"),
+    pass_env("XDG_CACHE_HOME"),
+]
+test "an own loop draws each resize size through next_event_live" {
+    if !headless() {
+        return Result.Ok(())
+    }
+    let host = Desktop.open("Live", 400, 200).unwrap()
+    let id = host.id().raw as u32
+    drain()
+    resize_drag(id, [320, 180, 240, 120][0..4])
+    let drawn = Shared.new(atomic.AtomicI32.new(0))
+    let count = drawn.clone()
+    let mut draw: FnMut(WindowId): bool = |_window: WindowId| {
+        let _ = count.get().fetch_add(1)
+        true
+    }
+    assert(next_event_live(0, &mut draw).is_none())?
+    assert_eq(drawn.get().load(), 2)?
 }
 
 #[

@@ -8120,8 +8120,9 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         let startup = Self::int_param(f, 14);
         let inherit = Self::int_param(f, 15);
         let out = Self::ptr_param(f, 16);
-        // Output already written must reach the stream before the child writes to it.
-        if let Some(flush) = self.module.get_function("carrot_rt_flush") {
+        // Output already written must reach the stream before the child writes to it. The checked flush holds the
+        // output lock, so it cannot race another thread's buffered write (issue #2259).
+        if let Some(flush) = self.module.get_function("carrot_rt_flush_checked") {
             self.call(flush, &[])?;
         }
         let mut bad = self.has_byte(program, program_len, 0)?;
@@ -9400,14 +9401,23 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
             libc(self.module, "waitpid", i32_ty.fn_type(&[i32_ty.into(), self.ptr_ty.into(), i32_ty.into()], false));
         let status = self.b.build_alloca(i32_ty, "wait.status").map_err(llvm_err)?;
         self.b.build_store(status, i32_ty.const_zero()).map_err(llvm_err)?;
+        let wait_loop = self.block(f, "wait.loop");
+        let wait_check = self.block(f, "wait.check");
+        let bad = self.block(f, "wait.bad");
+        let got = self.block(f, "wait.got");
+        self.b.build_unconditional_branch(wait_loop).map_err(llvm_err)?;
+        self.b.position_at_end(wait_loop);
         let r = self
             .call(waitpid, &[pid.into(), status.into(), i32_ty.const_zero().into()])?
             .expect("waitpid returns a pid")
             .into_int_value();
-        let bad = self.block(f, "wait.bad");
-        let got = self.block(f, "wait.got");
         let failed = self.b.build_int_compare(IntPredicate::SLT, r, i32_ty.const_zero(), "").map_err(llvm_err)?;
-        self.b.build_conditional_branch(failed, bad, got).map_err(llvm_err)?;
+        self.b.build_conditional_branch(failed, wait_check, got).map_err(llvm_err)?;
+        self.b.position_at_end(wait_check);
+        let code = self.last_error(true)?;
+        let interrupted =
+            self.b.build_int_compare(IntPredicate::EQ, code, i32_ty.const_int(4, false), "eintr").map_err(llvm_err)?;
+        self.b.build_conditional_branch(interrupted, wait_loop, bad).map_err(llvm_err)?;
         self.b.position_at_end(got);
         let s = self.b.build_load(i32_ty, status, "status").map_err(llvm_err)?.into_int_value();
         let low = self.b.build_and(s, i32_ty.const_int(0x7f, false), "").map_err(llvm_err)?;
@@ -9530,9 +9540,45 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         Ok(f)
     }
 
-    /// The platform read wrapper for a pipe: `(fd, buffer, count) -> isize`.
+    /// The platform read wrapper for a pipe: `(fd, buffer, count) -> isize`. A POSIX signal can interrupt a read
+    /// after it starts; retry it instead of reporting a spurious failure (issue #2257).
     fn pipe_read_fn(&mut self) -> GenResult<FunctionValue<'ctx>> {
-        platform::read(self.cx, self.module, self.usize_ty, self.windows)
+        const NAME: &str = "carrot_rt_pipe_read";
+        if let Some(f) = self.module.get_function(NAME) {
+            return Ok(f);
+        }
+        let (i32_ty, usize_ty, ptr_ty) = (self.i32(), self.usize_ty, self.ptr_ty);
+        let read = platform::read(self.cx, self.module, usize_ty, self.windows)?;
+        let saved = self.b.get_insert_block().expect("the caller is positioned");
+        let ty = usize_ty.fn_type(&[i32_ty.into(), ptr_ty.into(), usize_ty.into()], false);
+        let f = self.function(NAME, ty);
+        let fd = Self::int_param(f, 0);
+        let buf = Self::ptr_param(f, 1);
+        let len = Self::int_param(f, 2);
+        if self.windows {
+            let n =
+                self.call(read, &[fd.into(), buf.into(), len.into()])?.expect("read returns a count").into_int_value();
+            self.b.build_return(Some(&n)).map_err(llvm_err)?;
+            self.b.position_at_end(saved);
+            return Ok(f);
+        }
+        let lp = self.block(f, "read.loop");
+        let check = self.block(f, "read.check");
+        let done = self.block(f, "read.done");
+        self.b.build_unconditional_branch(lp).map_err(llvm_err)?;
+        self.b.position_at_end(lp);
+        let n = self.call(read, &[fd.into(), buf.into(), len.into()])?.expect("read returns a count").into_int_value();
+        let failed = self.b.build_int_compare(IntPredicate::SLT, n, usize_ty.const_zero(), "").map_err(llvm_err)?;
+        self.b.build_conditional_branch(failed, check, done).map_err(llvm_err)?;
+        self.b.position_at_end(check);
+        let code = self.last_error(true)?;
+        let interrupted =
+            self.b.build_int_compare(IntPredicate::EQ, code, i32_ty.const_int(4, false), "eintr").map_err(llvm_err)?;
+        self.b.build_conditional_branch(interrupted, lp, done).map_err(llvm_err)?;
+        self.b.position_at_end(done);
+        self.b.build_return(Some(&n)).map_err(llvm_err)?;
+        self.b.position_at_end(saved);
+        Ok(f)
     }
 
     /// `(fd, buffer, count)`, returning the count as a signed `usize`.
@@ -9578,7 +9624,8 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         self.b.position_at_end(ended);
         self.b.build_return(Some(&i32_ty.const_zero())).map_err(llvm_err)?;
         self.b.position_at_end(failed);
-        self.b.build_return(Some(&i32_ty.const_all_ones())).map_err(llvm_err)?;
+        let code = self.last_error(true)?;
+        self.b.build_return(Some(&code)).map_err(llvm_err)?;
         Ok(f)
     }
 
@@ -9647,7 +9694,8 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         self.b.position_at_end(eof_empty);
         self.b.build_return(Some(&i32_ty.const_int(1, false))).map_err(llvm_err)?;
         self.b.position_at_end(failed);
-        self.b.build_return(Some(&i32_ty.const_all_ones())).map_err(llvm_err)?;
+        let code = self.last_error(true)?;
+        self.b.build_return(Some(&code)).map_err(llvm_err)?;
         Ok(f)
     }
 
@@ -9903,8 +9951,17 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
                 .expect("poll returns a count")
                 .into_int_value();
             let bad = self.b.build_int_compare(IntPredicate::SLT, r, i32_ty.const_zero(), "").map_err(llvm_err)?;
+            let poll_check = self.block(f, "both.poll.check");
             let polled = self.block(f, "both.polled");
-            self.b.build_conditional_branch(bad, failed, polled).map_err(llvm_err)?;
+            self.b.build_conditional_branch(bad, poll_check, polled).map_err(llvm_err)?;
+
+            self.b.position_at_end(poll_check);
+            let code = self.last_error(true)?;
+            let interrupted = self
+                .b
+                .build_int_compare(IntPredicate::EQ, code, i32_ty.const_int(4, false), "eintr")
+                .map_err(llvm_err)?;
+            self.b.build_conditional_branch(interrupted, lp, failed).map_err(llvm_err)?;
 
             self.b.position_at_end(polled);
             let first = entry(self, 0)?;
@@ -9985,7 +10042,8 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         self.b.position_at_end(done);
         self.b.build_return(Some(&i32_ty.const_zero())).map_err(llvm_err)?;
         self.b.position_at_end(failed);
-        self.b.build_return(Some(&i32_ty.const_all_ones())).map_err(llvm_err)?;
+        let code = self.last_error(true)?;
+        self.b.build_return(Some(&code)).map_err(llvm_err)?;
         Ok(f)
     }
 
@@ -12144,6 +12202,35 @@ mod tests {
                 module.verify().unwrap_or_else(|e| {
                     panic!("the runtime (windows={windows}, checking={checking}) does not verify: {e}")
                 });
+            }
+        }
+    }
+
+    /// Interrupted pipe waits and reads are retried, pipe failures keep the system code, and a launch flushes
+    /// standard output under its lock (issues #2257, #2259).
+    #[test]
+    fn pipe_reads_retry_interrupts_and_process_launches_use_the_locked_flush() {
+        use inkwell::values::AnyValue;
+
+        for windows in [false, true] {
+            let cx = Context::create();
+            let module = cx.create_module("runtime");
+            let ptr = cx.ptr_type(AddressSpace::default());
+            let usize_ty = cx.i64_type();
+            let string_ty = cx.struct_type(&[ptr.into(), usize_ty.into(), usize_ty.into()], false);
+            generate(&cx, &module, usize_ty, string_ty, windows, false, false, false, false).unwrap();
+            module.verify().unwrap();
+            let spawn = module.get_function("carrot_rt_process_spawn").unwrap().print_to_string().to_string();
+            assert!(spawn.contains("@carrot_rt_flush_checked("), "{spawn}");
+            assert!(!spawn.contains("call i32 @carrot_rt_flush("), "{spawn}");
+            let read = module.get_function("carrot_rt_pipe_read").unwrap().print_to_string().to_string();
+            assert_eq!(read.contains("read.check"), !windows, "{read}");
+            let both = module.get_function("carrot_rt_pipe_read_both").unwrap().print_to_string().to_string();
+            assert!(!both.contains("ret i32 -1"), "{both}");
+            assert_eq!(both.contains("both.poll.check"), !windows, "{both}");
+            if !windows {
+                let wait = module.get_function("carrot_rt_process_wait").unwrap().print_to_string().to_string();
+                assert!(wait.contains("wait.loop") && wait.contains("wait.check"), "{wait}");
             }
         }
     }

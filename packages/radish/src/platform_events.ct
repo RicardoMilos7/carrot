@@ -932,6 +932,34 @@ fn next_event(wait_ms: i32 = 0): Option<DesktopEvent> {
     Option.Some(DesktopEvent { window_id, action })
 }
 
+/// `next_event`, with a callback that draws a window while the user resizes it.
+///
+/// Windows and macOS follow a drag of a window's edge in a loop of their own, and `next_event` returns only when
+/// the user lets go. At each new size `draw` is called from inside that loop: query `metrics`, lay out, present, and
+/// return true. The size is then not reported as an event as well. Return false when nothing was presented. On
+/// Windows the calls begin at least 16 ms apart, and the last size is always among them.
+///
+/// The callback may query and present on this loop. It must not poll it, or open or close a window. Do not mix this
+/// and `next_event` on the same queue. X11 and Wayland have no such loop: there every size is an ordinary event.
+///
+/// ```
+/// use radish.{DesktopEvent, next_event_live}
+/// use window.WindowId
+/// fn wait(draw: &mut FnMut(WindowId): bool): Option<DesktopEvent> {
+///     next_event_live(0, draw)
+/// }
+/// ```
+fn next_event_live(wait_ms: i32, draw: &mut FnMut(WindowId): bool): Option<DesktopEvent> {
+    let signal = next_live_signal(wait_ms, false, draw) orelse return Option.None
+    match signal {
+        RoutedSignal.Destroyed(window_id) => { Option.Some(DesktopEvent { window_id, action: DesktopAction.Close }) }
+        RoutedSignal.Live(window_id, action, _) => {
+            let action = action orelse return Option.None
+            Option.Some(DesktopEvent { window_id, action })
+        }
+    }
+}
+
 test "close guard distinguishes requests and destruction without changing legacy input" {
     let mut adapter = WindowInput.new()
     if let Option.Some(DesktopSignal.Action(DesktopAction.Close)) = adapter.translate_signal(

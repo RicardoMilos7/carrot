@@ -277,6 +277,14 @@ import `radish.control_window` for `windows.control_window(key, request)`.
 A headless pane has no desktop window and returns `UnsupportedPlatform`; a missing
 key returns `InvalidHandle`. You don't need these APIs for ordinary annotated apps.
 
+When your own loop calls `radish.next_event`, use `radish.next_event_live` if the
+window also needs to draw while the user drags its edge. The callback runs from
+inside the platform's resize loop for each new size: query `metrics`, lay out and
+present the window there, and return `true` when it presented. That size is then
+not reported again as a `Resize` event. Return `false` when nothing was presented,
+and do not poll the queue or open or close a window from inside the callback. On
+X11 and Wayland a resize arrives as an ordinary event instead.
+
 - **Live geometry:** `geometry()` reports the client size, optional
   desktop position, and observed maximized, minimized, fullscreen, always-on-top and
   decoration flags. `metrics()` still reports physical drawable pixels and a last
