@@ -201,7 +201,7 @@ ScaleInfo {
     fn unpack(&self, raw: f64): Option<f64> {
         match self.fill_value {
             Option.Some(fv) => {
-                if raw == fv {
+                if raw == fv || (raw.is_nan() && fv.is_nan()) {
                     return Option.None
                 }
             }
@@ -589,6 +589,8 @@ Dataset {
         let var_count = read_u32_be(bytes, &mut pos)? as usize
         let mut variables = List<VariableInfo>.new()
         let mut record_stride: usize = 0
+        let mut record_count: usize = 0
+        let mut sole_record: usize = 0
         if var_tag == 11 {
             if var_count > limits.max_variables {
                 return Result.Err(NetCdfError.LimitExceeded)
@@ -618,7 +620,9 @@ Dataset {
                 }
                 let is_record = ndims > 0 && dimensions[dim_ids[0]].is_unlimited
                 if is_record {
-                    record_stride = record_stride + vsize
+                    record_stride = record_stride.checked_add(vsize).ok_or(NetCdfError.LimitExceeded)?
+                    record_count += 1
+                    sole_record = i
                 }
                 variables.push(VariableInfo {
                     name: name,
@@ -634,6 +638,17 @@ Dataset {
             }
         } else if !(var_tag == 0 && var_count == 0) {
             return Result.Err(NetCdfError.InvalidHeader)
+        }
+
+        // CDF-1 and CDF-2 do not pad the last dimension of a sole
+        // record variable between records, even though its vsize is rounded.
+        if record_count == 1 {
+            let var = &variables[sole_record]
+            let mut size = var.data_type.byte_size()
+            for d in 1..var.shape.len() {
+                size = size.checked_mul(var.shape[d]).ok_or(NetCdfError.LimitExceeded)?
+            }
+            record_stride = size
         }
 
         let mut owned = List<u8>.with_capacity(bytes.len())
@@ -1022,4 +1037,30 @@ test "netcdf reports explicit capability error for hdf5 and rejects invalid hype
         ds.read_f64_hyperslab("temp", bad_start[0..2], bad_count[0..2]).unwrap_err(),
         NetCdfError.InvalidHyperslab,
     )?
+}
+
+test "Unidata CDF-1 and CDF-2 lone record byte stride is not padded" {
+    let v1: [u8] = embed("fixtures/record-byte-cdf1.nc")
+    let v2: [u8] = embed("fixtures/record-byte-cdf2.nc")
+    for bytes in [v1, v2] {
+        let dataset = Dataset.from_bytes(bytes)?
+        let values = dataset.read_f64_hyperslab("sensor", [0 as usize][0..1], [4 as usize][0..1])?
+        assert_eq(values, List.from([11.0, 22.0, 33.0, 44.0]))?
+    }
+}
+
+test "declared float and double NaN fill values mask only matching raw NaNs" {
+    let bytes: [u8] = embed("fixtures/nan-float.nc")
+    let ds = Dataset.from_bytes(bytes)?
+    let start = [0 as usize]
+    let count = [3 as usize]
+    let raw = ds.read_f64_hyperslab("sensor", start[0..1], count[0..1])?
+    assert(raw[1].is_nan())?
+    let masked = ds.read_unpacked_hyperslab("sensor", start[0..1], count[0..1])?
+    assert_eq(masked, List.from([Option.Some(3.0), Option.None, Option.Some(-1.0)]))?
+    let nan = f64.from_bits(0x7ff8000000000035)
+    let mut scale = ScaleInfo { fill_value: Option.Some(nan), scale_factor: Option.None, add_offset: Option.None }
+    assert(scale.unpack(f64.from_bits(0xfff8000000000001)).is_none())?
+    scale.fill_value = Option.None
+    assert(scale.unpack(nan).unwrap().is_nan())?
 }

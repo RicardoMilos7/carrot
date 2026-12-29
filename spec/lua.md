@@ -5,7 +5,7 @@ single-threaded state. Loading rejects a different release series before
 creating the VM. Copy results before resuming the VM; no native
 handles or temporary byte pointers are exposed. A normal call returns
 detached typed values. The VM runs trusted application code and is not
-sandboxed. Base library functions are opt-in.
+sandboxed. Base library functions are opt-in. Math, string, table, utf8 and coroutine each have an independent, idempotent opt-in that preserves VM stack and table identity.
 
 Both source evaluation and named function invocation use the protected
 text loader and Lua protected call. A named call accepts a dot-separated

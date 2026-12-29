@@ -37,7 +37,7 @@ syntax errors and tracebacks (for example `rules.lua:3:`). This does not
 read the named file. Labels are limited to 48 UTF-8 bytes and may not
 contain ASCII control characters.
 
-No Lua standard libraries are exposed by default. Call
+No Lua standard libraries are exposed by default. Enable `StandardLibrary.Math`, `String`, `Table`, `Utf8` or `Coroutine` individually with `vm.enable_library(...)`; a repeat preserves the original library table. This does not load base, OS, I/O, debug or the module loader. Call
 `vm.enable_base_library()` for base functions such as `pcall`, `type`, and
 `error`. The base library also includes `loadfile` and `dofile`, so enable
 it only for trusted application scripts. **This is not a sandbox:** even a

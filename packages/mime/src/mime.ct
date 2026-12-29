@@ -5,7 +5,7 @@ use errors.MimeError
 use ext
 use ext.{extensions_for, from_extension, from_path}
 use media_type
-use media_type.{MediaParam, MediaType}
+use media_type.{Disposition, MediaParam, MediaType}
 use multipart
 use multipart.{ByteReader, MultipartLimits, MultipartReader, Part, PartData, PartHeader, parse_boundary}
 use sniff

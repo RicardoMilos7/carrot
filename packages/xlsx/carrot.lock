@@ -31,6 +31,13 @@ checksum = "sha256:1559ce2d62b455ab58b4127795c43e72f93d982898f3935dac9d7d90467b9
 dependencies = ["simd"]
 
 [[package]]
+name = "datetime"
+version = "0.1.0"
+source = "official"
+checksum = "sha256:1d3a6d02a88b47df8c132e155630eb9d790380fd902e5559f9b75843e0f9695e"
+dependencies = []
+
+[[package]]
 name = "simd"
 version = "0.1.0"
 source = "official"
@@ -40,7 +47,7 @@ dependencies = []
 [[package]]
 name = "xlsx"
 version = "0.1.0"
-dependencies = ["archive", "xml"]
+dependencies = ["archive", "datetime", "xml"]
 
 [[package]]
 name = "xml"

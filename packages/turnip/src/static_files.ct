@@ -783,23 +783,6 @@ priv fn found_on_disk(path: String, meta: fs.Metadata, name: str): Found {
     }
 }
 
-priv fn tag_in(header: str, tag: str, weak: bool): bool {
-    if header.trim() == "*" {
-        return true
-    }
-    for part in header.split(",") {
-        let part = part.trim()
-        if part.starts_with("W/") && !weak {
-            continue
-        }
-        let bare: str = part.strip_prefix("W/") orelse part
-        if bare == tag {
-            return true
-        }
-    }
-    false
-}
-
 priv fn date_of(req: &Request, header: str): Option<i64> {
     http.parse_http_date(req.header(header)?)
 }
@@ -807,7 +790,7 @@ priv fn date_of(req: &Request, header: str): Option<i64> {
 // 412, 304, or neither, in the order of RFC 9110 13.2.2.
 priv fn precondition(req: &Request, tag: str, modified: Option<i64>): Option<u16> {
     if let Option.Some(wanted) = req.header("If-Match") {
-        if !tag_in(wanted, tag, false) {
+        if !layer_etag.matches(wanted, tag, false) {
             return Option.Some(412)
         }
     } else if let (Option.Some(since), Option.Some(at)) = (date_of(req, "If-Unmodified-Since"), modified) {
@@ -816,7 +799,7 @@ priv fn precondition(req: &Request, tag: str, modified: Option<i64>): Option<u16
         }
     }
     if let Option.Some(other) = req.header("If-None-Match") {
-        if tag_in(other, tag, true) {
+        if layer_etag.matches(other, tag, true) {
             return Option.Some(304)
         }
     } else if let (Option.Some(since), Option.Some(at)) = (date_of(req, "If-Modified-Since"), modified) {

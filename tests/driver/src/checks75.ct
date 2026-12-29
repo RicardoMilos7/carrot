@@ -316,6 +316,8 @@ fn turnip_pin(run: &TurnipRun, checker: &mut Checker) {
     )
     let lock = read_text(format("{}/carrot.lock", app).as_str())
     checker.check(lock.contains("source = \"official\""), "carrot.lock does not record the official source")
+    checker.check(!lock.contains("name = \"sqlite\""), "a plain HTTP application depends on the SQLite driver")
+    run.expect(checker, words(["build", "--locked", "."]), app.as_str(), "a plain HTTP application without SQLite")
     let checksum = tree_checksum(package.as_str())
     checker.check(
         lock.contains(format("checksum = \"{}\"", checksum).as_str()),

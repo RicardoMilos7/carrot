@@ -24,7 +24,7 @@ use layer_security.{CspNonce, SecurityHeaders}
 use layer_timeout.{Deadline, Timeout}
 use layer_trace.{Trace, TraceContext}
 use ratelimit.{MemoryRateStore, Rate, RateDecision, RateStore, gcra}
-use response.Response
+use response.{Negotiated, Response}
 
 priv fn big(): String {
     "turnip ".repeat(400)
@@ -211,6 +211,23 @@ test "conditional requests answer 304 and 412" {
     client.get("/").header("If-None-Match", tag.as_str()).send().expect_status(304).expect_text("")
     client.get("/").header("If-None-Match", "\"other\"").send().expect_status(200)
     client.get("/").header("If-Match", "\"other\"").send().expect_status(412)
+}
+
+test "entity tag lists respect opaque commas and weak and strong validators" {
+    let client = TestClient.new(
+        App.bare().layer(ETag {}).get("/", || { Response.text("north").with_header("ETag", "\"north,revision3\"") }),
+    )
+    for tags in ["\"north,revision3\"", "\"old\", W/\"north,revision3\"", " * "] {
+        client.get("/").header("If-None-Match", tags).send().expect_status(304)
+    }
+    for tags in ["\"x\", \"north,revision3\"", "*"] {
+        client.get("/").header("If-Match", tags).send().expect_status(200)
+    }
+    for tags in ["W/\"north,revision3\"", "\"north,revision3\" junk", "*,\"old\"", "\"north,revision3"] {
+        client.get("/").header("If-Match", tags).send().expect_status(412)
+    }
+    assert(layer_etag.matches("*", "W/\"v\"", false))?
+    assert(!layer_etag.matches("\"v\"", "W/\"v\"", false))?
 }
 
 test "a bare error status gets the error body" {
@@ -436,4 +453,21 @@ test "a proxy's forwarded host is believed only when asked for, and the scheme u
         .header("X-Forwarded-Proto", "https")
         .send()
         .expect_text("http b.test")
+}
+
+test "negotiated JSON honors ranges quality and caches both outcomes by Accept" {
+    let c = TestClient.new(App.bare().get("/", || { Negotiated { value: 7 } }))
+    for (accept, status) in [
+        ("APPLICATION/JSON", 200),
+        ("application/json;q=0, */*;q=1", 406),
+        ("text/notjson", 406),
+        ("application/*;q=0.1, */*;q=0", 200),
+        ("text/html, */*;q=0", 406),
+        ("application/json;q=bogus", 406),
+        ("application/json;q=1.001", 406),
+        ("other/item;note=\"a, b\", Application/*", 200),
+    ] {
+        c.get("/").header("Accept", accept).send().expect_status(status as u16).expect_header("Vary", "Accept")
+    }
+    c.get("/").send().expect_status(200).expect_header("Vary", "Accept")
 }

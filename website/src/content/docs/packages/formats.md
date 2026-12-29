@@ -78,3 +78,21 @@ with the same records, order, and serial error line, column, record index, and f
   compression is a separate concern that `archive` can handle through `compress`.
 - [`checksum`](/api/checksum/index.html) — use checksums and non-cryptographic hashes for tasks like detecting accidental
   file damage. They are not authentication; see [networking and security](/packages/networking/) for cryptographic APIs.
+
+## Scientific grids
+
+The `netcdf` reader recognizes both classic and 64-bit-offset NetCDF-3 datasets. A sole record variable is packed between records, unlike multiple interleaved record variables. Raw numeric hyperslabs preserve NaNs. An unpacked hyperslab returns `None` if and only if a sample matches its declared fill value, including a declared NaN.
+
+## Inspect Excel worksheets
+
+`xlsx.Workbook.open(path)` reads sparse cells without filling every missing row or column. `sheet.cell("F7")` uses standard A1 addresses even when the file omits a reference after an explicit cell. Contradictory or backward coordinates are rejected. Shared, inline, and rich text decode OOXML escaped UTF-16 units exactly once: an escaped underscore does not turn literal text into a control character.
+
+## Index caption tracks
+
+`webvtt.parse_webvtt(source)` keeps the original text for byte-exact re-export, including CR, LF or CRLF. Each cue exposes its timing, caption text and raw placement settings. Use `track.seek(milliseconds)` to get all active cue indices; settings never affect temporal lookup.
+
+ISO dates and times (`t="d"`) return `CellValue.DateSerial`, just like style-based numeric dates. The fraction represents time of day, not a second date epoch. Use the workbook's `is_date1904()` when converting the integer day to a calendar date.
+
+Both vector PDF drawing operations and WebVTT parsing return typed errors. Propagate them with `?` from a `Result<()>` entry point, or match `PdfError.UnsupportedGlyph(codepoint)` and `WebVttError.Syntax { line, reason }` for diagnostics.
+
+PDF text uses Base-14 fonts for WinAnsi runs and an embedded, selectable DejaVu Sans subset for supported Unicode runs. Greek and Cyrillic labels render on systems without that font installed. An unsupported glyph returns an error before changing the page, rather than producing a blank symbol.

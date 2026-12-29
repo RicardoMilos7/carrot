@@ -101,8 +101,8 @@ function parameters(ts) {
     const colon = optional ? 2 : 1;
     if (!declarationName(name) || p[colon]?.value !== ":" || args.some(a => a.name === name)) return null;
     let type = rawType(p.slice(colon + 1));
-    if (!type) return null;
-    if (optional && type.kind !== "option") type = {kind: "option", item: type};
+    if (!type && !optional) return null;
+    if (type && optional && type.kind !== "option") type = {kind: "option", item: type};
     args.push({name, type, optional});
   }
   return args.length <= 64 ? args : null;
@@ -188,8 +188,8 @@ function structFields(ts) {
     if (!name || !declarationName(name) || reserved.has(name) || bits[colon]?.value !== ":" ||
         fields.some(x => x.name === name)) return null;
     let type = rawType(bits.slice(colon + 1));
-    if (!type) return null;
-    if (optional && type.kind !== "option") type = {kind: "option", item: type};
+    if (!type && !optional) return null;
+    if (type && optional && type.kind !== "option") type = {kind: "option", item: type};
     fields.push({name, type, optional, line: bits[0].line, column: bits[0].column, docs: bits[0].docs});
   }
   return fields.length <= 128 ? fields : null;
@@ -405,14 +405,23 @@ export function declarations(text, {path = "index.d.ts", resolveTypes = () => ({
       [exportedAssignments.get(f.local[0]) ?? f.local[0], ...f.local.slice(1)];
     const base = declarationName(f.defaultExport || path.length === 1 && f.local[0] === exportEqual ? f.name : path.join("_"));
     const count = overloads.get(f.local.join("."));
-    if (!base || ["npm_entry_path", "NpmPending", "poll_npm_ticket"].includes(base) || !f.choices) {
+    if (!base || ["npm_entry_path", "npm_module", "NpmPending", "poll_npm_ticket"].includes(base) || !f.choices) {
       note(f.line, f.local.join("."), f.reason);
       continue;
     }
     for (const substitutions of f.choices) {
-      const args = f.args?.map(a => ({...a, type: mapped(a.type, new Set(), substitutions)}));
+      let args = f.args?.map(a => ({...a, type: mapped(a.type, new Set(), substitutions)}));
       const result = mapped(f.type, new Set(), substitutions);
-      if (!result || !args || args.some(a => !a.type || containsVoid(a.type) || a.type.kind === "promise")) {
+      const unsupported = args?.findIndex(a => !a.type || containsVoid(a.type) || a.type.kind === "promise");
+      if (unsupported >= 0 && args.slice(unsupported).every(a => a.optional)) {
+        // A shorter TypeScript call omits these slots entirely (not explicit null).
+        // Keep only the safe prefix, never represent callbacks as empty records.
+        note(f.line, f.local.join("."), "unrepresentable optional suffix omitted; shorter arity available");
+        args = args.slice(0, unsupported);
+      } else if (unsupported >= 0) {
+        args = null;
+      }
+      if (!result || !args) {
         note(f.line, f.local.join("."), f.reason);
         continue;
       }
@@ -442,7 +451,7 @@ export function declarations(text, {path = "index.d.ts", resolveTypes = () => ({
     const selected = exportedAssignments.get(candidate.name);
     const name = declarationName(selected === "default" ? candidate.name : selected ?? candidate.name);
     const slot = candidate.defaultExport || exportEqual === candidate.name ? "default" : exportedAssignments.get(candidate.name) ?? candidate.name;
-    if (!name || name.length > 72 || ["NpmPending","npm_entry_path"].includes(name) || occupied.has(name)
+    if (!name || name.length > 72 || ["NpmPending","npm_entry_path","npm_module"].includes(name) || occupied.has(name)
         || occupied.has(name + "Pending") || occupied.has(name + "Handle") || records.has(candidate.name) || classes.length >= 32) {
       note(candidate.origin.line,candidate.name,"unsupported or colliding browser class declaration");
       continue;
@@ -626,7 +635,9 @@ export function carrotBindings(bindings, {alias, browser, adapter, node, entryPa
     if (browser) {
       out.push("use browser.{Pending, Ticket, request_text}", "use json");
       if (classes.length) out.push("use browser.{JsError, request_bytes}");
-    } else out.push("use javascript.{Arguments, Module}");
+    } else out.push("use javascript.{Arguments, Module}",
+      "/// Open the same checked npm adapter for explicit bounded Module.call_many batches.",
+      `fn npm_module(): Result<Module> { Result.Ok(Module.new(${ctLiteral(node)}, ${ctLiteral(adapter)})?) }`);
   }
   out.push("");
   for (const r of bindings.records) {
@@ -642,7 +653,7 @@ export function carrotBindings(bindings, {alias, browser, adapter, node, entryPa
   for (const [published,type] of bindings.types ?? []) {
     const name = declarationName(published);
     if (!name || published === "default" || declared.has(name) ||
-        bindings.items.some(item => item.name === name) || ["NpmPending","npm_entry_path"].includes(name)) continue;
+        bindings.items.some(item => item.name === name) || ["NpmPending","npm_entry_path","npm_module"].includes(name)) continue;
     if (type.kind === "void" || type.kind === "promise") continue;
     const label = ctType(type);
     if (label !== name) out.push("type " + name + " = " + label, "");

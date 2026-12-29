@@ -1,0 +1,15 @@
+use std.env
+use std.io
+
+use vector_pdf.{PdfDocument, PdfPage, PdfPoint}
+
+fn main(): Result<()> {
+    let mut doc = PdfDocument.new()
+    for label in ["Α", "Β", "Ε", "Ο"] {
+        let mut p = PdfPage.new(100, 100)?
+        p.text(PdfPoint { x: 10, y: 30 }, 48, label)?
+        doc.add_page(p)?
+    }
+    io.write_file(env.args()[1].as_str(), doc.render()?.as_str())?
+    Result.Ok(())
+}

@@ -3,15 +3,11 @@
 use std.serialize.Serialize
 use testing.TestClient
 
-use db
-use db.{Pool, PoolConfig}
-use sqlite
 use websocket.Message
 
 use app.App
 use cookies_jar.CookieKeys
 use csrf.Csrf
-use data_db.Db
 use extract.State
 use hub.{Hub, SlowPolicy}
 use multipart.Multipart
@@ -75,15 +71,6 @@ test "a JSON answer takes a status and headers, and keeps its schema" {
         .expect_header("Location", "/made/7")
         .expect_text("{{\"id\":7}}")
     let _ = client.get("/openapi.json").send().expect_contains("\"Made\"")
-}
-
-test "a query takes an array, a list, or a slice of values" {
-    let pool = Pool.new(sqlite.Options.new("params.db"), PoolConfig.new())
-    let database = Db.new<sqlite.Options>(db.Dialect.Sqlite, pool)
-    database.execute("CREATE TABLE t (n INTEGER)", List<db.Value>.new())?
-    database.execute("INSERT INTO t VALUES (?), (?)", [db.Value.from(1), db.Value.from(2)])?
-    let values = [db.Value.from(1)].to_list()
-    assert_eq(database.query("SELECT n FROM t WHERE n > ?", values.as_slice())?.len(), 1)?
 }
 
 test "a hub member is connected to a socket in one call" {

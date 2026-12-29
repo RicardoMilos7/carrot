@@ -1,0 +1,4 @@
+This is an intentional regular file. CPython treats an unavailable bytecode
+cache as a cache miss, so normal imports use the verified source without
+writing .pyc files into the SDK package. Do not remove or replace it with a
+directory. An externally configured PYTHONPYCACHEPREFIX is still supported.

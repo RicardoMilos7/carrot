@@ -381,47 +381,6 @@ priv fn find(haystack: [u8], needle: [u8]): Option<usize> {
     Option.None
 }
 
-priv fn index_of(text: str, marker: str): Option<usize> {
-    match text.match_indices(marker).next() {
-        Option.Some(found) => Option.Some(found.0),
-        Option.None => Option.None,
-    }
-}
-
-// The value of `name="..."` in a header line.
-priv fn quoted(line: str, key: str): Option<String> {
-    let marker = format("{}=\"", key)
-    let Option.Some(mut at) = index_of(line, marker.as_str()) else {
-        return Option.None
-    }
-    // `filename=` also contains `name=`: take the occurrence that starts a parameter.
-    loop {
-        if at == 0 || line.as_bytes()[at - 1] == 32 || line.as_bytes()[at - 1] == 59 {
-            break
-        }
-        let rest = line[at + 1..line.len()]
-        let Option.Some(next) = index_of(rest, marker.as_str()) else {
-            return Option.None
-        }
-        at = at + 1 + next
-    }
-    let mut out = String.new()
-    let mut escaped = false
-    for c in line[at + marker.len()..line.len()].chars() {
-        if escaped {
-            out.push(c)
-            escaped = false
-        } else if c == '\\' {
-            escaped = true
-        } else if c == '"' {
-            return Option.Some(out)
-        } else {
-            out.push(c)
-        }
-    }
-    Option.None
-}
-
 priv fn part_from(headers: str): Result<Part, Error> {
     let mut name: Option<String> = Option.None
     let mut file_name: Option<String> = Option.None
@@ -433,8 +392,14 @@ priv fn part_from(headers: str): Result<Part, Error> {
         let field = line[0..colon].trim()
         let value = line[colon + 1..line.len()].trim()
         if field.eq_ignore_ascii_case("Content-Disposition") {
-            name = quoted(value, "name")
-            file_name = quoted(value, "filename")
+            let Result.Ok(disposition) = mime.Disposition.parse(value) else {
+                return Result.Err(bad("invalid Content-Disposition parameters"))
+            }
+            if disposition.kind.as_str() != "form-data" {
+                return Result.Err(bad("a part needs a form-data disposition"))
+            }
+            name = disposition.param("name")
+            file_name = disposition.param("filename")
         } else if field.eq_ignore_ascii_case("Content-Type") {
             content_type = Option.Some(value.to_string())
         }
@@ -447,29 +412,6 @@ priv fn part_from(headers: str): Result<Part, Error> {
     )
 }
 
-// The boundary of a `multipart/form-data` content type.
-priv fn boundary_of(content_type: str): Option<String> {
-    let Option.Some(found) = content_type.match_indices("boundary=").next() else {
-        return Option.None
-    }
-    let rest = content_type[found.0 + 9..content_type.len()]
-    let rest = match rest.find(';') {
-        Option.Some(end) => rest[0..end],
-        Option.None => rest,
-    }
-    let rest = rest.trim()
-    let value = if rest.len() >= 2 && rest.starts_with("\"") && rest.ends_with("\"") {
-        rest[1..rest.len() - 1]
-    } else {
-        rest
-    }
-    if value.len() == 0 || value.len() > 70 {
-        Option.None
-    } else {
-        Option.Some(value.to_string())
-    }
-}
-
 // The parts of a body the CSRF check had to read, kept for the `Multipart` extractor. A request is read once.
 struct ReadParts : Clone {
     cell: Shared<Mutex<Option<Multipart>>>,
@@ -480,7 +422,7 @@ Multipart : FromRequest {
         let kind = req.content_type() orelse ""
         let is_form =
             req.media_type().map(|t: str|: bool { t.eq_ignore_ascii_case("multipart/form-data") }) orelse false
-        let Option.Some(boundary) = boundary_of(kind) else {
+        let Result.Ok(boundary) = mime.parse_boundary(kind) else {
             return Result.Err(
                 Error
                     .new(Status.UNSUPPORTED_MEDIA_TYPE, "unsupported_media_type", "Unsupported Media Type")

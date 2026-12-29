@@ -23,6 +23,7 @@ error enum JavascriptError {
     Timeout "the JavaScript subprocess exceeded the call deadline",
     Arguments "JavaScript arguments must serialize to supported JSON values",
     ArgumentCount "a JavaScript call accepts at most 64 arguments",
+    BatchLimit "a JavaScript batch accepts at most 256 rows",
     JsonResult "the JavaScript result is not supported JSON",
     ResultDecode "the JavaScript result does not match the requested Carrot type",
 }
@@ -165,6 +166,11 @@ Arguments {
     }
 }
 
+priv struct BatchReply : Deserialize {
+    code: u8,
+    body: String,
+}
+
 /// Named, typed JSON calls into a trusted local ES module.
 struct Module {
     priv executable: String,
@@ -179,6 +185,64 @@ Module {
 
     fn call<T: Deserialize>(&self, name: str, arguments: &Arguments): Result<T> {
         self.call_timeout<T>(name, arguments, Duration.from_secs(30))
+    }
+
+    /// Call one trusted export on up to 256 argument rows in **one** subprocess.
+    /// Each row runs in order against the same module state, even after an individual
+    /// row throws. Results retain their input index. Timeout, invalid transport, or
+    /// the aggregate 1 MiB cap fail the whole batch; executed side effects are not undone.
+    ///
+    /// ```
+    /// use javascript.{Arguments, Module}
+    /// use std.time.Duration
+    /// let module = Module.new("/tools/node", "/app/rules.mjs").unwrap()
+    /// let empty = List<Arguments>.new()
+    /// assert_eq(module.call_many<String>("label", &empty, Duration.from_secs(1)).unwrap().len(), 0)
+    /// ```
+    fn call_many<T: Deserialize>(&self, name: str, rows: &List<Arguments>, timeout: Duration): Result<
+        List<Result<T, JavascriptError>>,
+    > {
+        let local = LocalModule.new(self.executable.as_str(), self.path.as_str(), name)?
+        let mut results = List<Result<T, JavascriptError>>.new()
+        if rows.len() == 0 {
+            return Result.Ok(results)
+        }
+        if rows.len() > 256 {
+            return Result.Err(JavascriptError.BatchLimit)
+        }
+        let mut encoded = "[".to_string()
+        for row in rows.iter() {
+            let separator: usize = if encoded.len() == 1 { 0 } else { 1 }
+            if encoded.len() + separator + 2 > LIMIT || row.text.len() > LIMIT - encoded.len() - separator - 2 {
+                return Result.Err(JavascriptError.InputLimit)
+            }
+            if separator != 0 {
+                encoded.push(',')
+            }
+            encoded.push_str(row.text.as_str())
+            encoded.push(']')
+        }
+        encoded.push(']')
+        let output = local.run(encoded.as_str().as_bytes(), timeout, "batch")?
+        let text = match String.from_utf8(output) {
+            Result.Ok(valid) => valid,
+            Result.Err(_) => return Result.Err(JavascriptError.ResultDecode),
+        }
+        let replies = json.from_str<List<BatchReply>>(text.as_str())?
+        if replies.len() != rows.len() {
+            return Result.Err(JavascriptError.ResultDecode)
+        }
+        for row in replies.iter() {
+            let result: Result<T, JavascriptError> = match row.code {
+                0 => json.from_str<T>(row.body.as_str()).map_err(|_| JavascriptError.ResultDecode),
+                1 => Result.Err(JavascriptError.Execution),
+                2 => Result.Err(JavascriptError.JsonResult),
+                3 => Result.Err(JavascriptError.OutputLimit),
+                _ => return Result.Err(JavascriptError.ResultDecode),
+            }
+            results.push(result)
+        }
+        Result.Ok(results)
     }
 
     fn call_timeout<T: Deserialize>(&self, name: str, arguments: &Arguments, timeout: Duration): Result<T> {

@@ -104,6 +104,143 @@ priv fn skip_ows(bytes: [u8], pos: usize): usize {
     i
 }
 
+// Content-Type and Content-Disposition share the MIME parameter grammar.
+priv fn parse_params(text: str, start: usize): Result<List<MediaParam>, MimeError> {
+    let bytes = text.as_bytes()
+    let len = bytes.len()
+    let mut params = List<MediaParam>.new()
+    let mut i = skip_ows(bytes, start)
+
+    while i < len {
+        if bytes[i] != 59 {
+            return Result.Err(MimeError.InvalidMediaType("expected ';' before parameter".to_string()))
+        }
+        i = i + 1
+        i = skip_ows(bytes, i)
+        if i >= len {
+            // Trailing semicolon is tolerated only if nothing follows? RFC 9110 forbids empty param, reject it.
+            return Result.Err(MimeError.InvalidMediaType("trailing ';' without parameter".to_string()))
+        }
+
+        // Parameter name
+        let name_start = i
+        while i < len && is_tchar(bytes[i]) {
+            i = i + 1
+        }
+        if i == name_start {
+            return Result.Err(MimeError.InvalidMediaType("missing parameter name".to_string()))
+        }
+        let pname = to_ascii_lower(text.get(name_start, i).unwrap())
+
+        // Check duplicate parameter name
+        for existing in params.iter() {
+            if existing.name == pname {
+                return Result.Err(MimeError.InvalidMediaType(format("duplicate parameter: {}", pname)))
+            }
+        }
+
+        if i >= len || bytes[i] != 61 {
+            return Result.Err(MimeError.InvalidMediaType(format("expected '=' after parameter {}", pname)))
+        }
+        i = i + 1
+
+        if i >= len {
+            return Result.Err(MimeError.InvalidMediaType(format("missing value for parameter {}", pname)))
+        }
+
+        let pvalue = if bytes[i] == 34 {
+            // Quoted string
+            i = i + 1
+            let mut buf = List<u8>.new()
+            let mut closed = false
+            while i < len {
+                let b = bytes[i]
+                if b == 92 {
+                    i = i + 1
+                    if i >= len {
+                        return Result.Err(
+                            MimeError.InvalidMediaType("unterminated escape in quoted-string".to_string()),
+                        )
+                    }
+                    buf.push(bytes[i])
+                    i = i + 1
+                } else if b == 34 {
+                    i = i + 1
+                    closed = true
+                    break
+                } else if b < 32 && b != 9 {
+                    return Result.Err(MimeError.InvalidMediaType("control character in quoted-string".to_string()))
+                } else {
+                    buf.push(b)
+                    i = i + 1
+                }
+            }
+            if !closed {
+                return Result.Err(MimeError.InvalidMediaType("unterminated quoted-string".to_string()))
+            }
+            match String.from_utf8(buf) {
+                Result.Ok(s) => s,
+                Result.Err(_) => return Result.Err(
+                    MimeError.InvalidMediaType("invalid UTF-8 in parameter value".to_string()),
+                ),
+            }
+        } else {
+            // Token value
+            let val_start = i
+            while i < len && is_tchar(bytes[i]) {
+                i = i + 1
+            }
+            if i == val_start {
+                return Result.Err(MimeError.InvalidMediaType(format("invalid value for parameter {}", pname)))
+            }
+            text.get(val_start, i).unwrap().to_string()
+        }
+
+        params.push(MediaParam { name: pname, value: pvalue })
+        i = skip_ows(bytes, i)
+    }
+
+    Result.Ok(params)
+}
+
+/// A MIME disposition token and its parameters. Only names are folded to lowercase.
+/// Quoted values retain case and UTF-8; a quoted-pair contributes its escaped byte.
+struct Disposition : Clone, Eq, Debug {
+    kind: String,
+    params: List<MediaParam>,
+}
+
+Disposition {
+    /// Parses e.g. `form-data; NAME=manifest; filename="sales; Q1.csv"`.
+    ///
+    /// ```
+    /// let d = mime.Disposition.parse("form-data; NAME=Manifest").unwrap()
+    /// assert_eq(d.param("name").unwrap().as_str(), "Manifest")
+    /// ```
+    fn parse(text: str): Result<Disposition, MimeError> {
+        let bytes = text.as_bytes()
+        let start = skip_ows(bytes, 0)
+        let mut end = start
+        while end < bytes.len() && is_tchar(bytes[end]) {
+            end += 1
+        }
+        if start == end {
+            return Result.Err(MimeError.InvalidMediaType("missing disposition token".to_string()))
+        }
+        Result.Ok(Disposition { kind: to_ascii_lower(text[start..end]), params: parse_params(text, end)? })
+    }
+
+    /// Looks up a disposition parameter without interpreting its value as a local filename.
+    fn param(&self, name: str): Option<String> {
+        for p in self.params.iter() {
+            if p.name.eq_ignore_ascii_case(name) {
+                return Option.Some(p.value.clone())
+            }
+        }
+        Option.None
+    }
+}
+
 MediaType {
     /// Creates a `MediaType` from lowercase `type_name` and `subtype` with no parameters.
     fn new(type_name: str, subtype: str): Result<MediaType, MimeError> {
@@ -170,97 +307,7 @@ MediaType {
         }
         let sub_raw = text.get(sub_start, i).unwrap()
 
-        let mut params = List<MediaParam>.new()
-        i = skip_ows(bytes, i)
-
-        while i < len {
-            if bytes[i] != 59 {
-                return Result.Err(MimeError.InvalidMediaType("expected ';' before parameter".to_string()))
-            }
-            i = i + 1
-            i = skip_ows(bytes, i)
-            if i >= len {
-                // Trailing semicolon is tolerated only if nothing follows? RFC 9110 forbids empty param, reject it.
-                return Result.Err(MimeError.InvalidMediaType("trailing ';' without parameter".to_string()))
-            }
-
-            // Parameter name
-            let name_start = i
-            while i < len && is_tchar(bytes[i]) {
-                i = i + 1
-            }
-            if i == name_start {
-                return Result.Err(MimeError.InvalidMediaType("missing parameter name".to_string()))
-            }
-            let pname = to_ascii_lower(text.get(name_start, i).unwrap())
-
-            // Check duplicate parameter name
-            for existing in params.iter() {
-                if existing.name == pname {
-                    return Result.Err(MimeError.InvalidMediaType(format("duplicate parameter: {}", pname)))
-                }
-            }
-
-            if i >= len || bytes[i] != 61 {
-                return Result.Err(MimeError.InvalidMediaType(format("expected '=' after parameter {}", pname)))
-            }
-            i = i + 1
-
-            if i >= len {
-                return Result.Err(MimeError.InvalidMediaType(format("missing value for parameter {}", pname)))
-            }
-
-            let pvalue = if bytes[i] == 34 {
-                // Quoted string
-                i = i + 1
-                let mut buf = List<u8>.new()
-                let mut closed = false
-                while i < len {
-                    let b = bytes[i]
-                    if b == 92 {
-                        i = i + 1
-                        if i >= len {
-                            return Result.Err(
-                                MimeError.InvalidMediaType("unterminated escape in quoted-string".to_string()),
-                            )
-                        }
-                        buf.push(bytes[i])
-                        i = i + 1
-                    } else if b == 34 {
-                        i = i + 1
-                        closed = true
-                        break
-                    } else if b < 32 && b != 9 {
-                        return Result.Err(MimeError.InvalidMediaType("control character in quoted-string".to_string()))
-                    } else {
-                        buf.push(b)
-                        i = i + 1
-                    }
-                }
-                if !closed {
-                    return Result.Err(MimeError.InvalidMediaType("unterminated quoted-string".to_string()))
-                }
-                match String.from_utf8(buf) {
-                    Result.Ok(s) => s,
-                    Result.Err(_) => return Result.Err(
-                        MimeError.InvalidMediaType("invalid UTF-8 in parameter value".to_string()),
-                    ),
-                }
-            } else {
-                // Token value
-                let val_start = i
-                while i < len && is_tchar(bytes[i]) {
-                    i = i + 1
-                }
-                if i == val_start {
-                    return Result.Err(MimeError.InvalidMediaType(format("invalid value for parameter {}", pname)))
-                }
-                text.get(val_start, i).unwrap().to_string()
-            }
-
-            params.push(MediaParam { name: pname, value: pvalue })
-            i = skip_ows(bytes, i)
-        }
+        let params = parse_params(text, i)?
 
         Result.Ok(
             MediaType {

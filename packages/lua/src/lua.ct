@@ -141,6 +141,23 @@ Api {
     }
 }
 
+/// Lua 5.4 libraries that may be enabled independently on a trusted VM.
+/// The OS, I/O, package loader and debug module are deliberately not options.
+///
+/// ```
+/// use lua.{State, StandardLibrary}
+/// if let Result.Ok(mut vm) = State.open() {
+///     vm.enable_library(StandardLibrary.Math).unwrap()
+/// }
+/// ```
+enum StandardLibrary : Copy, Eq {
+    Math,
+    String,
+    Table,
+    Utf8,
+    Coroutine,
+}
+
 /// Non-copyable state. This type cannot be sent across threads.
 /// An owned VM with no Lua libraries exposed unless explicitly enabled.
 ///
@@ -152,6 +169,7 @@ struct State {
     priv library: Library,
     priv api: Api,
     priv inner: CPtr<lua_State>,
+    priv enabled_libraries: i32,
     priv worker_bridge: List<WorkerBridge>,
     priv workers: List<Heap<Worker>>,
 }
@@ -199,7 +217,7 @@ State {
         if inner.is_null() {
             return Result.Err(LuaError.Memory)
         }
-        let state = State { library, api, inner, worker_bridge: List.new(), workers: List.new() }
+        let state = State { library, api, inner, enabled_libraries: 0, worker_bridge: List.new(), workers: List.new() }
         state.prepare_traceback()?
         Result.Ok(state)
     }
@@ -262,6 +280,50 @@ State {
                 return Result.Err(failure)
             }
         }
+        Result.Ok(())
+    }
+
+    /// Expose one standard library. Repeating an enable leaves its existing table and state intact.
+    /// No other library is loaded. These capabilities are for trusted code, not a sandbox.
+    ///
+    /// ```
+    /// use lua.{State, StandardLibrary, Value}
+    /// if let Result.Ok(mut vm) = State.open() {
+    ///     vm.enable_library(StandardLibrary.Math).unwrap()
+    ///     let result = vm.evaluate("return math.min(100, 95+7)").unwrap()
+    ///     assert(if let Value.Integer(n) = result[0] { n == 100 } else { false })
+    /// }
+    /// ```
+    fn enable_library(&mut self, library: StandardLibrary): Result<(), LuaError> {
+        let (bit, symbol, install) = match library {
+            StandardLibrary.Math => (1, "luaopen_math", "math = ..."),
+            StandardLibrary.String => (2, "luaopen_string", "string = ..."),
+            StandardLibrary.Table => (4, "luaopen_table", "table = ..."),
+            StandardLibrary.Utf8 => (8, "luaopen_utf8", "utf8 = ..."),
+            StandardLibrary.Coroutine => (16, "luaopen_coroutine", "coroutine = ..."),
+        }
+        if (self.enabled_libraries & bit) != 0 {
+            return Result.Ok(())
+        }
+        unsafe {
+            let open = self.library.symbol(symbol).map_err(library_error)? as raw.lua_CFunction
+            // Prepare the global assignment before calling the native opener. Both
+            // allocate inside Lua and must never longjmp across a Carrot frame.
+            let mut status = self.load(install, "=carrot library bootstrap")
+            if status == 0 {
+                (self.api.lua_pushcclosure)(self.inner, open, 0)
+                status = self.protected(0, 1, 1)
+            }
+            if status == 0 {
+                status = self.protected(1, 0, 1)
+            }
+            if status != 0 {
+                let failure = self.script_error(status)
+                (self.api.lua_settop)(self.inner, 1)
+                return Result.Err(failure)
+            }
+        }
+        self.enabled_libraries |= bit
         Result.Ok(())
     }
 

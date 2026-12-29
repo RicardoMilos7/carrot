@@ -73,9 +73,26 @@ def _write_json(path, value):
 
 def _name(value):
     if (not isinstance(value, str) or not value.isascii() or not value.isidentifier()
-            or value.startswith("_") or keyword.iskeyword(value)):
+            or value.startswith("_")):
         raise CarrotProtocolError(f"invalid exported Python identifier: {value!r}")
     return value
+
+
+def _aliases(names):
+    """Preserve usable spellings first, then append underscores to reserved names."""
+    names = [_name(name) for name in names]
+    if len(set(names)) != len(names):
+        raise CarrotProtocolError("duplicate Carrot export or parameter")
+    used = {name for name in names if not keyword.iskeyword(name)}
+    result = {}
+    for name in names:
+        alias = name
+        if keyword.iskeyword(name):
+            while alias == name or alias in used:
+                alias += "_"
+            used.add(alias)
+        result[name] = alias
+    return result
 
 
 _TYPES = {
@@ -101,22 +118,25 @@ def _annotation(value, depth=0):
             return list[_annotation(value[5:-1].strip(), depth + 1)]
         if value.startswith("Option<"):
             item = _annotation(value[7:-1].strip(), depth + 1)
-            if isinstance(item, type):
+            # Scalar classes, generic aliases and unions all support | None.
+            # Untranslated schema names are inert strings, never Python expressions.
+            if not isinstance(item, str):
                 return item | None
     # Keep unfamiliar types as schema names. Never evaluate them as Python.
     return value
 
 
-def _method(executable, entry, timeout):
+def _method(executable, entry, alias, timeout):
     if not isinstance(entry, dict) or not isinstance(entry.get("parameters"), list):
         raise CarrotProtocolError("invalid Carrot function schema")
     name = _name(entry.get("name"))
     parameters = []
+    if any(not isinstance(p, dict) for p in entry["parameters"]):
+        raise CarrotProtocolError("invalid Carrot parameter schema")
+    aliases = _aliases(p.get("name") for p in entry["parameters"])
     for param in entry["parameters"]:
-        if not isinstance(param, dict):
-            raise CarrotProtocolError("invalid Carrot parameter schema")
         parameters.append(inspect.Parameter(
-            _name(param.get("name")),
+            aliases[param["name"]],
             inspect.Parameter.POSITIONAL_OR_KEYWORD,
             annotation=_annotation(param.get("type")),
         ))
@@ -133,7 +153,7 @@ def _method(executable, entry, timeout):
             directory = Path(work).resolve()
             request = directory / "request.json"
             response = directory / "response.json"
-            _write_json(request, arguments)
+            _write_json(request, {wire: arguments[local] for wire, local in aliases.items()})
             try:
                 status = subprocess.run(
                     [str(executable), name, str(request), str(response)],
@@ -153,15 +173,15 @@ def _method(executable, entry, timeout):
                 )
             return _read_json(response)
 
-    call.__name__ = name
-    call.__qualname__ = name
+    call.__name__ = alias
+    call.__qualname__ = alias
     call.__signature__ = signature
     call.__annotations__ = {
         **{param.name: param.annotation for param in parameters},
         "return": signature.return_annotation,
     }
     call.__doc__ = f"Call the Carrot export {name}."
-    return name, call
+    return call
 
 
 def load(executable, schema, *, timeout=10.0):
@@ -181,10 +201,12 @@ def load(executable, schema, *, timeout=10.0):
         raise ValueError("timeout must be a positive finite number of seconds")
     if not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("timeout must be a positive finite number of seconds")
+    entries = schema["functions"]
+    if any(not isinstance(entry, dict) for entry in entries):
+        raise CarrotProtocolError("invalid Carrot function schema")
+    aliases = _aliases(entry.get("name") for entry in entries)
     methods = {}
-    for entry in schema["functions"]:
-        name, method = _method(executable, entry, timeout)
-        if name in methods:
-            raise CarrotProtocolError(f"duplicate Carrot export {name}")
-        methods[name] = method
+    for entry in entries:
+        alias = aliases[entry["name"]]
+        methods[alias] = _method(executable, entry, alias, timeout)
     return SimpleNamespace(**methods)

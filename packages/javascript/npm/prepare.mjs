@@ -445,7 +445,7 @@ export async function prepare(request, out) {
   const generatedNames = new Set([
     ...bindings.items.map(item => item.name),
     ...bindings.records.map(record => declarationName(record.name)),
-    "NpmPending","npm_entry_path",
+    "NpmPending","npm_entry_path","npm_module",
   ]);
   const declarations = [
     ...bindings.items.map(item => [item.name,item.origin]),

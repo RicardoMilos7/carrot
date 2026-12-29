@@ -694,3 +694,17 @@ test("bind a browser default class imported through conditional ESM declarations
   functions["npm.gauge.Gauge.release"](token,objects);
   assert.equal(live,undefined);
 });
+
+test("omit only unsupported optional tails, preserving genuine call arity and original source", async () => {
+  const {declarations} = await import("./bindings.mjs");
+  const parsed = declarations(`interface Options { choose(s: string): string; }
+export function kebabCase(input: string, options?: Options): string;
+export function callback(input: string, fn?: (s: string) => string): string;
+export function required(input: string, options: Options): string;
+export function ambiguous(input: string, fn?: Options): string;
+export function ambiguous(input: string): number;`, {path:"api.d.ts"});
+  assert.deepEqual(parsed.items.map(f => [f.name, f.args.map(a => a.name), f.origin.file, f.origin.line]), [
+    ["kebabCase", ["input"], "api.d.ts", 2], ["callback", ["input"], "api.d.ts", 3],
+  ]);
+  assert.match(parsed.notes.join("\n"), /ambiguous_string: indistinguishable overload/);
+});
