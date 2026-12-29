@@ -236,7 +236,12 @@ test "number, percent, compact, and currency formatting" {
 
     let fr = Locale.parse("fr-FR").unwrap()
     let nf_fr = NumberFormat.for_locale(&fr)
-    assert_eq(nf_fr.format_i64(1234567), format("1{nbsp}234{nbsp}567"))?
+    let narrow = (0x202F as u32).to_char().unwrap()
+    assert_eq(nf_fr.format_i64(1234567), format("1{narrow}234{narrow}567"))?
+    assert_eq(nf_fr.format_currency(1234.5, "EUR").unwrap(), format("1{narrow}234,50{nbsp}{eur}"))?
+    let ca = NumberFormat.for_locale(&Locale.parse("fr-CA").unwrap())
+    assert_eq(ca.format_i64(9007199254740993), format("9{nbsp}007{nbsp}199{nbsp}254{nbsp}740{nbsp}993"))?
+    assert_eq(ca.format_currency(1234.5, "EUR").unwrap(), format("1{nbsp}234,50{nbsp}{eur}"))?
     assert_eq(nf_fr.format_percent(0.25), format("25{nbsp}%"))?
 
     let en_in = Locale.parse("en-IN").unwrap()

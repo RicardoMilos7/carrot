@@ -370,3 +370,5 @@ For an explicit physical check on a Mac, use
 using the radio. After signing and authorizing the app, the separate
 `--macos-app` mode checks the app signature and scans for the supplied
 CoreBluetooth UUID before reading Battery Level. It does not run in CI.
+
+A zero-context unified diff uses an empty range to identify the gap after the specified line; line zero means the start of the file. The `diff` package applies these coordinates in both forward and reverse mode.

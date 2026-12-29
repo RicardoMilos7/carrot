@@ -29,7 +29,7 @@ fn main() {
 | BMP | Yes | Yes | 24-bit BGR, 32-bit BGRA, 8-bit paletted, top-down and bottom-up |
 | ICO / CUR | Yes | Yes | Multi-entry directory (`decode_ico_entries`), PNG & 32-bit DIB payloads, CUR hotspots |
 | QOI | Yes | Yes | Full QOI specification (RGB & RGBA) |
-| PNM | Yes | Yes | P1–P6 (PBM, PGM, PPM) and P7 PAM |
+| PNM | Yes | Yes | P1–P6 (PBM, PGM, PPM) and P7 PAM; 1–4-channel PAM reads MAXVAL 1–65535 (big-endian for 16-bit, rounded to the nearest 8-bit sample) |
 | TIFF | Yes | Yes | Baseline TIFF (`II` and `MM`), uncompressed, PackBits, and Deflate; Gray, RGB, RGBA, Palette |
 
 ## Choose PNG export speed

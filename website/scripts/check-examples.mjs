@@ -180,7 +180,8 @@ for (const target of ['android', 'android-emulator', 'ios', 'ios-simulator']) {
 // 4. All docs compile; Radish docs also execute assertions unless explicitly `no-run`.
 const docsDir = join(root, 'src', 'content', 'docs');
 let blockIndex = 0;
-for (const file of listFiles(docsDir, (p) => /\.mdx?$/.test(p))) {
+const packageReadmes = ['csv', 'json'].map((name) => resolve(root, '..', 'packages', name, 'README.md'));
+for (const file of [...listFiles(docsDir, (p) => /\.mdx?$/.test(p)), ...packageReadmes]) {
 	const text = readFileSync(file, 'utf8');
 	const name = relative(root, file);
 	for (const { source, info, line } of carrotFences(text, { mdx: extname(file) === '.mdx' })) {

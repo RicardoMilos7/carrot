@@ -500,7 +500,8 @@ Lab {
     }
 }
 
-/// Compare opaque colors by the WCAG luminance ratio.
+/// Compare opaque, finite, normalized sRGB colors by the WCAG luminance ratio.
+/// Out-of-gamut colors require an explicit mapping before comparison.
 ///
 /// ```
 /// use color
@@ -509,7 +510,7 @@ Lab {
 /// assert_eq(color.contrast(a, b).unwrap(), 21.0)
 /// ```
 fn contrast(a: Srgb, b: Srgb): Option<f64> {
-    if a.alpha != 1.0 || b.alpha != 1.0 {
+    if a.alpha != 1.0 || b.alpha != 1.0 || !a.in_unit_range() || !b.in_unit_range() {
         return Option.None
     }
     let first = a.luminance()
@@ -949,4 +950,19 @@ test "layered contrast requires a known canvas and compares the painted backgrou
     assert_eq(contrast_on(clear, half_black, white), Option.Some(1.0))?
     assert_eq(contrast_on(black, clear, white), Option.Some(21.0))?
     assert((contrast_on(black, half_black, white).unwrap() - 11.0).abs() < 1e-12)?
+}
+
+test "opaque contrast refuses invalid sRGB rather than silently gamut mapping" {
+    let white = Srgb.rgba8(255, 255, 255)
+    let black = Srgb.rgba8(0, 0, 0)
+    let p3_red = parse_css("color(display-p3 1 0 0)").unwrap()
+    assert(contrast(p3_red, white).is_none())?
+    assert(contrast(white, p3_red).is_none())?
+    for bad in [-0.01, 1.01, 0.0 / 0.0, 1.0 / 0.0] {
+        assert(contrast(Srgb { r: bad, g: 0.0, b: 0.0, alpha: 1.0 }, white).is_none())?
+        assert(contrast(white, Srgb { r: 0.0, g: bad, b: 0.0, alpha: 1.0 }).is_none())?
+        assert(contrast(Srgb { r: 0.0, g: 0.0, b: bad, alpha: 1.0 }, white).is_none())?
+    }
+    assert_eq(contrast(black, white), Option.Some(21.0))?
+    assert_eq(contrast(white, white), Option.Some(1.0))?
 }

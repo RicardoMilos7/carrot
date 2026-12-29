@@ -404,3 +404,17 @@ test "patch application with offset, fuzz, reverse, and strict errors" {
         _ => assert(false)?,
     }
 }
+
+test "zero-context gaps refer to the number of preceding lines in both directions" {
+    let patch = parse_patch(
+        "--- a\n+++ b\n@@ -0,0 +1 @@\n+before\n@@ -1,0 +3 @@\n+界\n@@ -2,0 +5 @@\n+after\n\\ No newline at end of file\n",
+    ).unwrap()
+    let old = "one\ntwo\n"
+    let new = "before\none\n界\ntwo\nafter"
+    assert_eq(apply_patch(old, &patch).unwrap().as_str(), new)?
+    assert_eq(apply_patch_with(new, &patch, &ApplyOptions.default().with_reverse(true)).unwrap().text.as_str(), old)?
+    // Reversing a pure deletion must insert into the same gap.
+    let del = parse_patch("--- a\n+++ b\n@@ -2 +1,0 @@\n-middle\r\n").unwrap()
+    let reverse = apply_patch_with("a\r\nb\r\n", &del, &ApplyOptions.default().with_reverse(true)).unwrap()
+    assert_eq(reverse.text.as_str(), "a\r\nmiddle\r\nb\r\n")?
+}

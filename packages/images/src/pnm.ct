@@ -55,51 +55,76 @@ fn decode_pnm(data: [u8], limits: Limits): Result<Image, ImageError> {
         let mut width: u32 = 0
         let mut height: u32 = 0
         let mut depth: u32 = 0
-        let mut maxval: u32 = 255
+        let mut maxval: u32 = 0
+        // Parse complete lines only. In particular, whitespace or '#' after the
+        // ENDHDR newline is the first sample, not part of the header.
+        let mut complete = false
         while pos < data.len() {
-            while pos < data.len() && (data[pos] == 10 || data[pos] == 13) {
-                pos = pos + 1
-            }
-            if pos >= data.len() {
-                return Result.Err(ImageError.UnexpectedEof(String.from("unterminated PAM header")))
-            }
-            if data[pos] == 35 {
-                while pos < data.len() && data[pos] != 10 {
-                    pos = pos + 1
-                }
-                continue
-            }
-            let line_start = pos
+            let start = pos
             while pos < data.len() && data[pos] != 10 {
                 pos = pos + 1
             }
-            let line_end = if pos > line_start && data[pos - 1] == 13 { pos - 1 } else { pos }
-            if pos < data.len() {
-                pos = pos + 1
-            }
-            let mut line_bytes = List<u8>.with_capacity(line_end - line_start)
-            let mut li = line_start
-            while li < line_end {
-                line_bytes.push(data[li])
-                li = li + 1
-            }
-            let line = String.from_utf8(line_bytes).unwrap_or(String.from(""))
-            let trimmed = line.trim()
-            if trimmed == "ENDHDR" {
+            if pos == data.len() {
                 break
-            } else if trimmed.starts_with("WIDTH ") {
-                let mut lp = line_start + 6
-                width = read_u32_token(data, &mut lp)?
-            } else if trimmed.starts_with("HEIGHT ") {
-                let mut lp = line_start + 7
-                height = read_u32_token(data, &mut lp)?
-            } else if trimmed.starts_with("DEPTH ") {
-                let mut lp = line_start + 6
-                depth = read_u32_token(data, &mut lp)?
-            } else if trimmed.starts_with("MAXVAL ") {
-                let mut lp = line_start + 7
-                maxval = read_u32_token(data, &mut lp)?
             }
+            let line = str
+                .from_utf8(data[start..pos])
+                .map_err(|_| ImageError.InvalidData(String.from("invalid PAM header text")))?
+            pos = pos + 1
+            let trimmed = line.trim()
+            if trimmed.is_empty() || trimmed.starts_with("#") {
+                continue
+            }
+            let mut fields = trimmed.split_whitespace()
+            let key = fields.next().unwrap()
+            if key == "ENDHDR" {
+                if fields.next().is_some() {
+                    return Result.Err(ImageError.InvalidData(String.from("unexpected PAM ENDHDR value")))
+                }
+                complete = true
+                break
+            }
+            if key == "TUPLTYPE" {
+                continue
+            }
+            if key != "WIDTH" && key != "HEIGHT" && key != "DEPTH" && key != "MAXVAL" {
+                return Result.Err(ImageError.Unsupported(format("unrecognized PAM field {}", key)))
+            }
+            let value = fields.next() orelse ""
+            let mut cursor: usize = 0
+            let n = read_u32_token(value.as_bytes(), &mut cursor)?
+            if cursor != value.len() || fields.next().is_some() || n == 0 {
+                return Result.Err(ImageError.InvalidData(format("invalid PAM {} value", key)))
+            }
+            let previous = if key == "WIDTH" {
+                width
+            } else if key == "HEIGHT" {
+                height
+            } else if key == "DEPTH" {
+                depth
+            } else {
+                maxval
+            }
+            if previous != 0 {
+                return Result.Err(ImageError.InvalidData(format("duplicate PAM {} field", key)))
+            }
+            if key == "WIDTH" {
+                width = n
+            } else if key == "HEIGHT" {
+                height = n
+            } else if key == "DEPTH" {
+                depth = n
+            } else {
+                maxval = n
+            }
+        }
+        if !complete {
+            return Result.Err(ImageError.UnexpectedEof(String.from("unterminated PAM header")))
+        }
+        if width == 0 || height == 0 || depth == 0 || maxval == 0 || maxval > 65535 {
+            return Result.Err(
+                ImageError.InvalidData(String.from("PAM requires dimensions, depth and MAXVAL 1..=65535")),
+            )
         }
         let ct = if depth == 1 {
             ColorType.Gray8
@@ -114,18 +139,18 @@ fn decode_pnm(data: [u8], limits: Limits): Result<Image, ImageError> {
         }
         limits.check(width, height, ct.bytes_per_pixel())?
         let total = (width as usize) * (height as usize) * ct.bytes_per_pixel()
-        if maxval == 0 || maxval > 255 {
-            return Result.Err(ImageError.Unsupported(String.from("PAM maxval must be 1..=255")))
-        }
-        if pos + total > data.len() {
+        let bytes: usize = if maxval > 255 { 2 } else { 1 }
+        if total > (data.len() - pos) / bytes {
             return Result.Err(ImageError.UnexpectedEof(String.from("truncated PAM pixel payload")))
         }
         let mut out = List<u8>.with_capacity(total)
-        let mut i: usize = 0
-        while i < total {
-            let v = ((data[pos + i] as u32) * 255) / maxval
-            out.push(v as u8)
-            i = i + 1
+        for i in 0..total {
+            let p = pos + i * bytes
+            let v = if bytes == 1 { data[p] as u32 } else { (data[p] as u32) * 256 + data[p + 1] as u32 }
+            if v > maxval {
+                return Result.Err(ImageError.InvalidData(String.from("PAM sample exceeds MAXVAL")))
+            }
+            out.push(((v * 255 + maxval / 2) / maxval) as u8)
         }
         return Result.Ok(Image { width: width, height: height, color_type: ct, data: out })
     }
@@ -260,4 +285,41 @@ fn encode_pnm(img: &Image): Result<List<u8>, ImageError> {
         j = j + 1
     }
     Result.Ok(out)
+}
+
+test "PAM tokenized header preserves all leading raster bytes" {
+    let source = "P7\r\n\t # ignored\r\n  WIDTH\t 2 \n HEIGHT 1\n\tDEPTH\t2\nMAXVAL 255\nENDHDR\r\n\n# \t"
+    let img = decode_pnm(source.as_bytes(), Limits.default()).unwrap()
+    assert_eq(img.color_type, ColorType.GrayAlpha8)?
+    assert_eq(img.data, "\n# \t".as_bytes().to_list())?
+    for invalid in [
+        "P7\nWIDTH\n2\n",
+        "P7\nWIDTH 2foo\n",
+        "P7\nWIDTH 1\nWIDTH 1\n",
+        "P7\nWIDTH 1\nHEIGHT 1\nDEPTH 1\nMAXVAL 255\n# no terminator\n",
+    ] {
+        assert(decode_pnm(invalid.as_bytes(), Limits.default()).is_err())?
+    }
+}
+
+test "PAM scales big endian samples to nearest byte for all channel counts" {
+    let values: [u8; 8] = [0, 0, 0, 1, 0x80, 0, 0xff, 0xff]
+    let expected: [u8; 4] = [0, 0, 128, 255]
+    for depth in 1..5 {
+        let header = format("P7\nWIDTH 1\nHEIGHT 1\nDEPTH {}\nMAXVAL 65535\nENDHDR\n", depth)
+        let mut raw = header.as_bytes().to_list()
+        for b in values[0..(depth as usize) * 2] {
+            raw.push(b)
+        }
+        let img = decode_pnm(raw.as_slice(), Limits.default()).unwrap()
+        assert_eq(img.data, expected[0..depth as usize].to_list())?
+        assert(decode_pnm(raw.as_slice()[0..raw.len() - 1], Limits.default()).is_err())?
+    }
+    let h = "P7\nWIDTH 1\nHEIGHT 1\nDEPTH 1\nMAXVAL 256\nENDHDR\n"
+    let mut raw = h.as_bytes().to_list()
+    raw.push(1)
+    raw.push(0)
+    assert_eq(decode_pnm(raw.as_slice(), Limits.default()).unwrap().data[0], 255)?
+    raw[raw.len() - 1] = 1
+    assert(decode_pnm(raw.as_slice(), Limits.default()).is_err())?
 }
