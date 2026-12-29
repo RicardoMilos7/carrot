@@ -3066,8 +3066,8 @@ table covers, plus `Display` and `Iterable`; `Serialize`/`Deserialize` are in th
 | `Option<T>` | `T: Copy` | `T: Clone` | `T: Eq` | `T: Ord` | `T: Hash` | `Option.None` | `T: Debug` | no | no |
 | `Result<T, E>` | `T, E: Copy` | `T, E: Clone` | `T, E: Eq` | `T, E: Ord` | `T, E: Hash` | no | `T, E: Debug` | no | no |
 | tuples | parts | parts | parts | parts | parts | parts | 2 to 4 parts | no | no |
-| arrays `[T; N]` | `T: Copy` | `T: Clone` | `T: Eq` | `T: Ord` | `T: Hash` | no | no | no | yes |
-| slices `[T]` | yes | yes | no | no | no | no | no | no | yes |
+| arrays `[T; N]` | `T: Copy` | `T: Clone` | `T: Eq` | `T: Ord` | `T: Hash` | no | `T: Debug` | no | yes |
+| slices `[T]` | yes | yes | no | no | no | no | `T: Debug` | no | yes |
 | ranges `Range<T>` | `T: Copy` | `T: Clone` | `T: Eq` | `T: Ord` | `T: Hash` | no | no | no | yes |
 | `Ordering` | yes | yes | yes | yes | yes | no | yes | no | no |
 | dynamic `AnyError` | no | no | no | no | no | no | yes | yes | no |
@@ -3086,7 +3086,7 @@ a default from.
 `Hash` and `Eq` agree wherever both are present: equal values hash alike, including two maps with the same entries in
 different insertion order (a map hashes each entry from the offset basis and XORs the results, and a `List` folds its
 length and then its elements in order). A float has no `Hash` because `0.0 == -0.0` and a `NaN` never equals itself;
-`List` and `Map` have no `Ord`; `String` is not `Copy`; arrays have no `Debug` or `Default`; and slices and references
+`List` and `Map` have no `Ord`; `String` is not `Copy`; arrays have no `Default`; and slices and references
 have no structural `==`.
 
 The cells that are `no` are deliberate: deriving that interface on a struct that holds the type is E0130 at the

@@ -1,0 +1,18 @@
+struct Registers : Debug {
+    gpr: [u8; 3],
+}
+
+fn show(bytes: [u8]): String {
+    format("{bytes:?}")
+}
+
+test "Debug of fixed arrays, borrowed slices, and derived fields" {
+    let regs: [u8; 3] = [8, 2, 1]
+    assert_eq("{regs:?}".as_str(), "[8, 2, 1]")?
+    assert_eq(show(regs[0..3]).as_str(), "[8, 2, 1]")?
+    assert_eq(format("{:?}", Registers { gpr: regs }).as_str(), "Registers {{ gpr: [8, 2, 1] }}")?
+    let owned = [String.from("hi"), String.from("bye")]
+    assert_eq(format("{owned:?} {:?}", owned[0..2]).as_str(), "[\"hi\", \"bye\"] [\"hi\", \"bye\"]")?
+    let nested = [[1, 2], [3, 4]]
+    assert_eq(format("{nested:?} {:?}", regs[0..0]).as_str(), "[[1, 2], [3, 4]] []")?
+}

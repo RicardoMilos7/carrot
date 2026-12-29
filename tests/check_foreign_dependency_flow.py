@@ -208,8 +208,16 @@ def verify(carrot, root):
     finally:
         gone.rename(native)
         relocated.rename(bundle)
-    (bundle / "carrot.foreign" / payload.name / "extra.js").write_text("extra", encoding="utf-8")
-    assert "unexpected foreign bundle file" in run(command, native, env, fails=True)
+    extra = bundle / "carrot.foreign" / payload.name / "extra.js"
+    extra.write_text("extra", encoding="utf-8")
+    # Rendered diagnostics wrap at the terminal width, especially for Windows paths.
+    # Assert the structured error and the actual offending file instead.
+    output = run(command + ["--diagnostic-format", "json"], native, env, fails=True)
+    diagnostics = [json.loads(line) for line in output.splitlines() if line.startswith("{")]
+    assert any(d.get("code") == "E0316" and d.get("severity") == "error"
+               and "unexpected foreign bundle file: extra.js" in d.get("message", "")
+               for d in diagnostics), output
+    assert extra.read_text(encoding="utf-8") == "extra", "integrity refusal changed the bundle"
     archives = list((native / "target").rglob(digest + ".tgz"))
     assert len(archives) == 1
     archives[0].write_bytes(archives[0].read_bytes() + b"changed")

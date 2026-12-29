@@ -904,7 +904,7 @@ test "filter and refresh discard only invisible or unselectable file marks" {
     assert(!browser.is_marked("alpha"))?
     let a = browser.path_of("beta-a")
     let b = browser.path_of("beta-b")
-    assert_eq(play(&mut browser, "enter"), FileEvent.ChosenMany(List.from([a.clone(), b.clone()])))?
+    assert_eq(play(&mut browser, "enter"), FileEvent.ChosenMany(List.from([a, b])))?
     browser.refresh()
     let (next, _) = browser.pending().unwrap()
     let mut broken = FileEntry.file("beta-a")

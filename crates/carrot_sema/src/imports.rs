@@ -5,7 +5,27 @@
 use crate::session::Sema;
 use carrot_diag::{Code, Diagnostics};
 use carrot_syntax::ast;
-use std::collections::hash_map::Entry;
+use std::collections::{HashMap, hash_map::Entry};
+
+/// The syntactic names a public root import can supply. Even a module import can later turn
+/// out to be an item, so count both shapes until resolution establishes the actual bindings.
+fn reexport_names(u: &ast::UseDecl) -> impl Iterator<Item = &str> {
+    u.items
+        .iter()
+        .chain(u.items.is_empty().then(|| u.alias.as_ref().or_else(|| u.path.last())).flatten())
+        .map(|ident| ident.name.as_str())
+}
+
+fn finish_reexports<'a>(pending: &mut HashMap<(usize, &'a str), usize>, module: usize, u: &'a ast::UseDecl) {
+    for name in reexport_names(u) {
+        let key = (module, name);
+        let count = pending.get_mut(&key).expect("pending root import");
+        *count -= 1;
+        if *count == 0 {
+            pending.remove(&key);
+        }
+    }
+}
 
 impl Sema<'_> {
     pub(crate) fn resolve_imports(&mut self, diags: &mut Diagnostics) {
@@ -18,40 +38,80 @@ impl Sema<'_> {
             .skip(self.start.module)
             .flat_map(|(module, ast)| (0..ast.uses.len()).map(move |index| (module, index)))
             .collect();
+        // A grouped import prefers an exported item to a same-named submodule. Root-module uses can
+        // supply that item later in this loop, so record the names still potentially being re-exported
+        // rather than binding a submodule merely because its file is already indexed.
+        let mut pending_exports: HashMap<(usize, &str), usize> = HashMap::new();
+        for &(module, index) in &pending {
+            let u = &self.module_asts[module].uses[index];
+            if self.can_reexport(module, u) {
+                for name in reexport_names(u) {
+                    *pending_exports.entry((module, name)).or_default() += 1;
+                }
+            }
+        }
         while !pending.is_empty() {
             let mut next = Vec::new();
             let mut progress = false;
             for (module, index) in pending {
                 let u = &self.module_asts[module].uses[index];
-                if self.use_ready(module, u) {
+                if self.use_ready(module, u, &pending_exports) {
                     self.resolve_use(module, u, diags);
+                    if self.can_reexport(module, u) {
+                        finish_reexports(&mut pending_exports, module, u);
+                    }
                     progress = true;
                 } else {
                     next.push((module, index));
                 }
             }
             if !progress {
-                // Nothing became ready: resolve what is left so its error is reported once.
-                for (module, index) in next {
+                // A potential re-export may itself depend on a grouped module import. Only after
+                // reaching the item-first fixed point can a real module fallback break that cycle.
+                // Resume the normal pass immediately so newly exported names win subsequent lookups.
+                if let Some(at) = next.iter().position(|&(module, index)| {
+                    self.use_ready(module, &self.module_asts[module].uses[index], &HashMap::new())
+                }) {
+                    let (module, index) = next.remove(at);
                     let u = &self.module_asts[module].uses[index];
                     self.resolve_use(module, u, diags);
+                    if self.can_reexport(module, u) {
+                        finish_reexports(&mut pending_exports, module, u);
+                    }
+                } else {
+                    // Nothing became ready: resolve what is left so its error is reported once.
+                    for (module, index) in next {
+                        let u = &self.module_asts[module].uses[index];
+                        self.resolve_use(module, u, diags);
+                    }
+                    break;
                 }
-                break;
             }
             pending = next;
         }
     }
 
+    fn can_reexport(&self, module: usize, u: &ast::UseDecl) -> bool {
+        !u.is_priv && self.globals.packages[self.globals.package_of(module)].root_module == Some(module)
+    }
+
     /// Whether every name a `use` needs is already bound. A chain of re-exports is resolved from its far end inward.
-    fn use_ready(&self, module: usize, u: &ast::UseDecl) -> bool {
+    fn use_ready(&self, module: usize, u: &ast::UseDecl, pending_exports: &HashMap<(usize, &str), usize>) -> bool {
         let names: Vec<String> = u.path.iter().map(|i| i.name.clone()).collect();
         if !u.items.is_empty() {
             let target = self.globals.resolve_module_path(module, &names);
             return u.items.iter().all(|item| {
+                if let Some(target) = target {
+                    if self.item_exported(target, &item.name) {
+                        return true;
+                    }
+                    if pending_exports.contains_key(&(target, item.name.as_str())) {
+                        return false;
+                    }
+                }
                 let mut path = names.clone();
                 path.push(item.name.clone());
                 self.globals.resolve_module_path(module, &path).is_some()
-                    || target.is_some_and(|target| self.item_exported(target, &item.name))
             });
         }
         if self.globals.resolve_module_path(module, &names).is_some() {
@@ -77,7 +137,7 @@ impl Sema<'_> {
     fn resolve_use(&mut self, module: usize, u: &ast::UseDecl, diags: &mut Diagnostics) {
         let names: Vec<String> = u.path.iter().map(|i| i.name.clone()).collect();
         // A package's root module re-exports what it imports, unless the import is `priv use` (issue #79).
-        let reexport = !u.is_priv && self.globals.packages[self.globals.package_of(module)].root_module == Some(module);
+        let reexport = self.can_reexport(module, u);
 
         // `use path.{a, b}`: resolve each entry as its corresponding individual import.
         // This also allows grouping submodules of rootless packages such as std.

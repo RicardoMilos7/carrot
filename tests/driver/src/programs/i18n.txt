@@ -34,9 +34,12 @@ fn read_utf8(path: str): String {
     String.from_utf8(bytes).unwrap()
 }
 
-fn expand_nbsp(s: str): String {
+// Distinguish the very similar spaces in CLDR formatting; currency/percent
+// spacing is not necessarily the same character as digit grouping.
+fn expand_spaces(s: str): String {
     let nbsp = format("{}", (0x00A0 as u32).to_char().unwrap())
-    s.replace("<NBSP>", nbsp.as_str())
+    let nnbsp = format("{}", (0x202F as u32).to_char().unwrap())
+    s.replace("<NBSP>", nbsp.as_str()).replace("<NNBSP>", nnbsp.as_str())
 }
 
 fn split_lines(text: str): List<String> {
@@ -185,7 +188,7 @@ fn main() {
         let kind = f[0].as_str()
         let loc = Locale.parse(f[1].as_str()).unwrap()
         let val = f[2].as_str()
-        let want = expand_nbsp(f[3].as_str())
+        let want = expand_spaces(f[3].as_str())
         let nf = NumberFormat.for_locale(&loc)
         let got = match kind {
             "int" => nf.format_i64(i64.parse(val).unwrap()),
@@ -208,7 +211,7 @@ fn main() {
         let loc = Locale.parse(f[0].as_str()).unwrap()
         let code = f[1].as_str()
         let amount = f64.parse(f[2].as_str()).unwrap()
-        let want = expand_nbsp(f[3].as_str())
+        let want = expand_spaces(f[3].as_str())
         let res = NumberFormat.for_locale(&loc).format_currency(amount, code)
         if want.as_str() == "ERR" {
             if res.is_ok() {

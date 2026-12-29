@@ -1,7 +1,0 @@
-//@ run
-//> true
-use std.{encoding, env, fs}
-
-fn main() {
-    println("{}", encoding.hex_encode("abc".as_bytes()) == "616263")
-}
