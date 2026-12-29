@@ -19,6 +19,8 @@ priv struct Document : Deserialize {
     #[default] textures: List<Texture>,
     #[default] samplers: List<Sampler>,
     #[default] images: List<Image>,
+    #[default] animations: List<Animation>,
+    #[default] skins: List<Skin>,
     #[default, rename("extensionsRequired")] required: List<String>,
 }
 
@@ -59,6 +61,7 @@ priv struct Accessor : Deserialize {
 priv struct Mesh : Deserialize {
     primitives: List<Primitive>,
     #[default] name: Option<String>,
+    #[default] weights: Option<List<f32>>,
 }
 
 priv struct Primitive : Deserialize {
@@ -66,6 +69,7 @@ priv struct Primitive : Deserialize {
     #[default] indices: Option<usize>,
     #[default] material: Option<usize>,
     #[default] mode: Option<usize>,
+    #[default] targets: List<Map<String, usize>>,
 }
 
 priv struct Roots : Deserialize {
@@ -80,6 +84,8 @@ priv struct Node : Deserialize {
     #[default] translation: Option<List<f32>>,
     #[default] rotation: Option<List<f32>>,
     #[default] scale: Option<List<f32>>,
+    #[default] skin: Option<usize>,
+    #[default] weights: Option<List<f32>>,
     #[default] name: Option<String>,
 }
 
@@ -138,6 +144,35 @@ priv struct Image : Deserialize {
     #[default] uri: Option<String>,
     #[default, rename("bufferView")] view: Option<usize>,
     #[default, rename("mimeType")] mime: Option<String>,
+    #[default] name: Option<String>,
+}
+
+priv struct Animation : Deserialize {
+    channels: List<Channel>,
+    samplers: List<AnimationSampler>,
+    #[default] name: Option<String>,
+}
+
+priv struct Channel : Deserialize {
+    sampler: usize,
+    target: ChannelTarget,
+}
+
+priv struct ChannelTarget : Deserialize {
+    #[default] node: Option<usize>,
+    path: String,
+}
+
+priv struct AnimationSampler : Deserialize {
+    input: usize,
+    output: usize,
+    #[default] interpolation: Option<String>,
+}
+
+priv struct Skin : Deserialize {
+    joints: List<usize>,
+    #[default, rename("inverseBindMatrices")] inverse_bind: Option<usize>,
+    #[default] skeleton: Option<usize>,
     #[default] name: Option<String>,
 }
 

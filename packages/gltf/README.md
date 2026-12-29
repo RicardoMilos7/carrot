@@ -1,22 +1,27 @@
-# glTF static scenes
+# glTF scenes
 
 Load a bounded, local subset of [glTF 2.0](https://registry.khronos.org/glTF/specs/2.0/glTF-2.0.html)
-or its binary GLB container. The loader consumes caller-provided bytes and
-returns static triangles with world-space positions and base colors. It does
-not open files, make network requests, or create GPU resources. Supply an
-explicit asset list for external relative buffers and images; the embedded GLB
-BIN chunk needs no separate asset. This is not a full glTF implementation:
-animation, skinning, morph targets, vertex colors, sparse accessors, `data:`
-URIs, extensions and `extras` are errors.
+or its binary GLB container. The loaders consume caller-provided bytes and own
+every returned list and string, so the input bytes and asset list may be
+dropped after loading. They do not open files, make network requests, or create
+GPU resources. Supply an explicit asset list for external relative buffers and
+images; the embedded GLB BIN chunk needs no separate asset. This is not a full
+glTF implementation: vertex colors, sparse accessors, `data:` URIs, extensions
+and `extras` are errors.
 
-There are two loaders with the same input and limits:
+There are three loaders with the same input and limits:
 
 - `load` flattens the scene into world-space triangles with one color each. It
-  refuses a file with normals, texture coordinates or textures, because its
-  result cannot hold them.
-- `load_model` keeps the file's structure: meshes with indices, normals,
+  refuses a file with normals, texture coordinates, textures or any animated
+  field, because its result cannot hold them.
+- `load_model` keeps the static file's structure: meshes with indices, normals,
   tangents and texture coordinates, node transforms, metallic-roughness
-  materials, samplers, and the encoded images.
+  materials, samplers, and the encoded images. Animations, skins and morph
+  targets are explicitly refused with a `load_animated` hint rather than
+  dropped.
+- `load_animated` (also `load_animated_model` and `load_scene`) returns typed
+  nodes, animation channels and samplers, skins, joint weights and morph
+  targets. It accepts static files too, with empty animation and skin lists.
 
 ## Load normals, texture coordinates and textures
 
@@ -58,6 +63,79 @@ a sampler repeats, which is `Sampler.new()`. A material index of `None` means
 The limits are 1 MiB of JSON, 32 MiB of buffers, 4,096 nodes, 100,000 triangles,
 300,000 vertices, 128 images and 32 MiB of image bytes. They count each mesh
 once, so check `model.instances` before copying a mesh for every placement.
+
+## Sample animations, skinning and morph targets
+
+```carrot
+use gltf.{Asset, Interpolation, TargetPath, load_animated}
+
+fn show(glb: [u8]): Result<()> {
+    let scene = load_animated(glb, &List<Asset>.new())?
+    assert(scene.skins.len() <= scene.nodes.len())
+    for animation in scene.animations.iter() {
+        for channel in animation.channels.iter() {
+            let sampler = &animation.samplers[channel.sampler]
+            let target = channel.target.path
+            if target == TargetPath.Weights && sampler.interpolation == Interpolation.CubicSpline {
+                println("{} keys for node {}", sampler.times.len(), channel.target.node)
+            }
+        }
+    }
+    if scene.animations.is_empty() {
+        return Result.Ok(())
+    }
+    // A pose owns its node snapshots; sample again without mutating the scene.
+    let half = scene.sample(0, 0.5)?
+    let top = scene.world_vertex(&half, 0, 0, 2)?
+    println("top vertex: {top[0]} {top[1]} {top[2]}")
+    Result.Ok(())
+}
+```
+
+`load_animated` returns `AnimatedModel` (alias `AnimatedScene`):
+
+- `nodes` holds every file node in order with its local translation, unit
+  rotation quaternion, scale, optional matrix, children, mesh, skin and morph
+  weight overrides. The selected scene's roots are in `roots`.
+- `animations` holds instances of `Animation`, with `AnimationChannel` entries
+  carrying an `AnimationTarget { node, path }` and `AnimationSampler` entries
+  whose `path` is `TargetPath.Translation`, `Rotation`, `Scale` or `Weights`.
+  Each sampler owns its strictly increasing `times` and flat row-major `values`
+  (`width` floats per row: 3, 4, or the target mesh's morph target count).
+  `Interpolation` is `Step`, `Linear` or `CubicSpline`; cubic samplers store
+  three rows per keyframe in glTF's in-tangent, value, out-tangent order.
+- `skins` holds each `Skin`'s `joints` node indices, optional `skeleton` node,
+  and one `inverse_bind` 4x4 matrix per joint (identity when the file omits
+  them). `Primitive.joints` and `Primitive.joint_weights` carry JOINTS_0 and
+  WEIGHTS_0.
+- `meshes` reuses `Mesh` and `Primitive`, adding per-mesh default `weights` and
+  per-primitive `targets`. Each `MorphTarget` exposes optional position, normal
+  and tangent delta lists.
+
+`AnimatedModel.sample(animation, time)` samples into an owned `Pose`: missing
+channels keep the file's base values, channels replace the target property,
+times before the first key clamp to the first key and times after the last
+clamp to the last. STEP holds the earlier key, LINEAR interpolates vectors and
+weights and uses shortest-path slerp for rotations, and CUBICSPLINE applies
+glTF's Hermite formula with the tangent rows and normalizes rotations.
+`sample_static()` returns the base pose with no channels applied.
+`world_vertex(pose, node, primitive, vertex)` applies morph position deltas and,
+for a skinned node, the glTF skinning sum
+`pose.world[joint] * inverse_bind[joint]` with the vertex's four weights; an
+unskinned node uses `pose.world[node]`. Poses borrow nothing from the scene, so
+callers can keep them and sample other times independently.
+
+The loader rejects malformed or oversize input with a diagnostic: accessor
+ranges and types, vertex and output counts, non-finite times or values,
+non-increasing times, non-unit rotation keys, unsupported interpolation or
+paths, duplicate channels, matrix-node animation, cyclic or multiply-parented
+node graphs, invalid joint indices, unnormalized skin weights and unsupported
+morph target attributes. It also limits animations to 1,024 per file, samplers
+and channels to 16,384 per animation, keys to 1,000,000 per sampler, skins to
+1,024, and morph targets to 64 per mesh.
+
+The package tests are portable and also run on the browser target: `carrot
+test --offline --target wasm32-browser --release packages/gltf`.
 
 ## Run the offline example
 

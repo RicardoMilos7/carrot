@@ -90,11 +90,44 @@ applies if you ship its libraries.
   See the [graphics guide](/packages/graphics/) for coordinate conventions and examples.
 - [`fonts`](/api/fonts/index.html) — inspect fonts and work with glyphs, shaping, and text rasterization.
   See the [fonts guide](/packages/fonts/) for the available providers and supported fonts.
-- [`gltf`](/api/gltf/index.html) — load a bounded subset of static glTF and GLB scenes. `load_model` keeps
+- [`gltf`](/api/gltf/index.html) - load bounded static or animated glTF and GLB scenes. `load_model` keeps
   indexed meshes, normals, texture coordinates, metallic-roughness materials and encoded images; `load` flattens a
-  plain scene into colored triangles. Neither is a complete 3D scene runtime or renderer.
+  plain scene into colored triangles; `load_animated` adds typed nodes, animation channels and samplers with
+  STEP/LINEAR/CUBICSPLINE interpolation, skins with joint weights and inverse bind matrices, and morph targets with
+  deltas and weights. None is a complete 3D scene runtime or renderer.
 - [`audio`](/api/audio/index.html) — decode, encode, resample, and process audio; use supported native devices for
   playback and capture. The [audio guide](/packages/audio/) separates file processing from device I/O.
+
+## Load and sample an animated glTF scene
+
+`gltf.load_animated` returns typed channels (`TargetPath.Translation`, `Rotation`, `Scale` or
+`Weights`), sampler times and values with `Interpolation.Step`, `Linear` or `CubicSpline`, skin
+joints and inverse bind matrices, and morph target deltas and weights. The returned scene owns its
+data, and `sample` returns an owned `Pose` snapshot without mutating the scene. Static files still
+load through `load_model`; its static result refuses animated fields rather than dropping them.
+
+```carrot
+use gltf.{Asset, load_animated}
+
+fn main(): Result<()> {
+    let json = r#"{"asset":{"version":"2.0"},"scenes":[{"nodes":[0]}],"nodes":[{"mesh":0}],"meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}],"accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}],"bufferViews":[{"buffer":0,"byteLength":36}],"buffers":[{"byteLength":36,"uri":"mesh.bin"}]}"#
+    let mut positions = List<u8>.new()
+    positions.resize(36, 0)
+    let assets = List<Asset>.from([Asset { uri: "mesh.bin".to_string(), bytes: positions }])
+    let scene = load_animated(json.as_bytes(), &assets)?
+    let pose = scene.sample_static()?
+    assert_eq(scene.nodes.len(), 1)
+    assert_eq(pose.world[0][15], 1.0)
+    println("loaded {} node", scene.nodes.len())
+    Result.Ok(())
+}
+```
+
+Sampling clamps outside the keyframe range, STEP holds the earlier key, LINEAR interpolates
+vectors and weights and slerps shortest-path rotations, and CUBICSPLINE uses glTF's Hermite tangent
+rows and normalizes rotations. `world_vertex` applies morph deltas and skinning with the node's
+joint weights. Malformed accessor ranges, counts, times, non-finite values, topology, joint indices
+or unsupported interpolation are rejected with an error instead of being silently dropped.
 
 ## Render and present
 

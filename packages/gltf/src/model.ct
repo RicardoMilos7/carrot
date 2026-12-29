@@ -1,10 +1,10 @@
 //! Meshes with normals and texture coordinates, materials, textures and images, all still in glTF's own terms.
-priv use document.{Opened, find_asset, open}
+priv use document.{Document, Opened, find_asset, open}
 priv use document.Image as ImageJson
 priv use document.Material as MaterialJson
 priv use document.Primitive as PrimitiveJson
 priv use document.Sampler as SamplerJson
-priv use geometry.{Slot, Span, component, index_at, span, walk}
+priv use geometry.{Slot, Span, component, index_at, joint, span, walk}
 priv use gltf.{Asset, GltfError, invalid}
 
 priv const MAX_TRIANGLES: usize = 100000
@@ -12,6 +12,7 @@ priv const MAX_VERTICES: usize = 300000
 priv const MAX_IMAGES: usize = 128
 priv const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024
 priv const MAX_TEXCOORD_SETS: usize = 8
+priv const MAX_MORPH_TARGETS: usize = 64
 
 /// A loaded glTF scene. The lists keep the file's order, so an index here is the index in the file.
 ///
@@ -31,6 +32,18 @@ struct Model {
 struct Mesh {
     name: Option<String>,
     primitives: List<Primitive>,
+    /// Default morph target weights, in target order. Empty when the file omits them.
+    weights: List<f32>,
+}
+
+/// One morph target's vertex deltas, added to the base primitive scaled by its weight.
+struct MorphTarget {
+    /// XYZ position deltas added as `base + delta * weight`.
+    positions: Option<List<[f32; 3]>>,
+    /// XYZ normal deltas added as `base + delta * weight`.
+    normals: Option<List<[f32; 3]>>,
+    /// XYZ tangent deltas; the tangent's handedness stays with the base primitive.
+    tangents: Option<List<[f32; 3]>>,
 }
 
 /// A triangle list in the mesh's local coordinates.
@@ -51,6 +64,12 @@ struct Primitive {
     indices: List<u32>,
     /// Whether the file had indices.
     indexed: bool,
+    /// Morph targets in file order. Empty for a static primitive.
+    targets: List<MorphTarget>,
+    /// JOINTS_0: four skin joint indices into the skin's joint list. None without skinning data.
+    joints: Option<List<[u32; 4]>>,
+    /// WEIGHTS_0: four non-negative skin weights summing to one. None without skinning data.
+    joint_weights: Option<List<[f32; 4]>>,
 }
 
 /// A mesh placed in the scene.
@@ -341,7 +360,8 @@ priv fn unit(v: [f32; 3]): [f32; 3] {
 /// a file can place one mesh many times, so check `instances` before you copy meshes into the scene.
 ///
 /// An external image is looked up in `assets` like a buffer. Vertex colors, skins, morph targets,
-/// animations, cameras, sparse accessors, `data:` URIs, extensions and `extras` are errors.
+/// animations, cameras, sparse accessors, `data:` URIs, extensions and `extras` are errors. Use
+/// `load_animated` for a file with animations, skins or morph targets.
 ///
 /// ```
 /// use gltf.{Asset, load_model}
@@ -360,13 +380,64 @@ priv fn unit(v: [f32; 3]): [f32; 3] {
 fn load_model(data: [u8], assets: &List<Asset>): Result<Model, GltfError> {
     let opened = open(data, assets)?
     let doc = &opened.doc
-    let mut out = Model {
+    if has_animated(doc) {
+        return Result.Err(invalid("animations, skins and morph targets need load_animated"))
+    }
+    let parts = load_parts(&opened, assets, false)?
+    Result.Ok(
+        Model {
+            meshes: parts.meshes,
+            instances: walk(doc)?,
+            materials: parts.materials,
+            textures: parts.textures,
+            samplers: parts.samplers,
+            images: parts.images,
+        },
+    )
+}
+
+// Animated fields that the static loaders do not return.
+priv fn has_animated(doc: &Document): bool {
+    if !doc.animations.is_empty() || !doc.skins.is_empty() {
+        return true
+    }
+    for node in doc.nodes.iter() {
+        if node.skin.is_some() || node.weights.is_some() {
+            return true
+        }
+    }
+    for mesh in doc.meshes.iter() {
+        if mesh.weights.is_some() {
+            return true
+        }
+        for primitive in mesh.primitives.iter() {
+            if !primitive.targets.is_empty()
+                || primitive.attributes.contains_key(&"JOINTS_0".to_string())
+                || primitive.attributes.contains_key(&"WEIGHTS_0".to_string()) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+// The parts the static model and the animated scene share.
+priv struct Parts {
+    meshes: List<Mesh>,
+    materials: List<Material>,
+    textures: List<Texture>,
+    samplers: List<Sampler>,
+    images: List<Image>,
+}
+
+priv fn load_parts(opened: &Opened, assets: &List<Asset>, animated: bool): Result<Parts, GltfError> {
+    let doc = &opened.doc
+    let mut out = Parts {
         meshes: List<Mesh>.new(),
-        instances: walk(doc)?,
         materials: List<Material>.new(),
         textures: List<Texture>.new(),
         samplers: List<Sampler>.new(),
-        images: read_images(&opened, assets)?,
+        images: read_images(opened, assets)?,
     }
     for sampler in doc.samplers.iter() {
         out.samplers.push(read_sampler(&sampler)?)
@@ -383,10 +454,36 @@ fn load_model(data: [u8], assets: &List<Asset>): Result<Model, GltfError> {
     let mut budget = Budget { triangles: MAX_TRIANGLES, vertices: MAX_VERTICES }
     for mesh in doc.meshes.iter() {
         let mut primitives = List<Primitive>.new()
+        let mut target_count: Option<usize> = Option.None
         for primitive in mesh.primitives.iter() {
-            primitives.push(read_primitive(&opened, &primitive, &out.materials, &mut budget)?)
+            let read = read_primitive(opened, &primitive, &out.materials, &mut budget, animated)?
+            match target_count {
+                Option.Some(n) => {
+                    if n != read.targets.len() {
+                        return Result.Err(invalid("mesh primitives have different morph target counts"))
+                    }
+                }
+                Option.None => target_count = Option.Some(read.targets.len()),
+            }
+            primitives.push(read)
         }
-        out.meshes.push(Mesh { name: mesh.name.clone(), primitives })
+        let targets = target_count.unwrap_or(0)
+        let mut weights = List<f32>.new()
+        if let Option.Some(values) = mesh.weights.clone() {
+            if !animated {
+                return Result.Err(invalid("animations, skins and morph targets need load_animated"))
+            }
+            if values.len() != targets {
+                return Result.Err(invalid("mesh morph weight count"))
+            }
+            for value in values {
+                if !value.is_finite() {
+                    return Result.Err(invalid("non-finite morph weight"))
+                }
+                weights.push(value)
+            }
+        }
+        out.meshes.push(Mesh { name: mesh.name.clone(), primitives, weights })
     }
     Result.Ok(out)
 }
@@ -411,6 +508,7 @@ priv fn read_primitive(
     source: &PrimitiveJson,
     materials: &List<Material>,
     budget: &mut Budget,
+    animated: bool,
 ): Result<Primitive, GltfError> {
     if source.mode.unwrap_or(4) != 4 {
         return Result.Err(invalid("only TRIANGLES mode is supported"))
@@ -442,6 +540,9 @@ priv fn read_primitive(
         texcoords: List<List<[f32; 2]>>.new(),
         indices: List<u32>.with_capacity(corners),
         indexed: indices.is_some(),
+        targets: List<MorphTarget>.new(),
+        joints: Option.None,
+        joint_weights: Option.None,
     }
     let mut known: usize = 1
     if let Option.Some(s) = attribute(opened, named.get(&"NORMAL".to_string()), Slot.Vec3, verts.count)? {
@@ -462,9 +563,86 @@ priv fn read_primitive(
         out.texcoords.push(list)
         known += 1
     }
+    let joints_index = named.get(&"JOINTS_0".to_string())
+    let weights_index = named.get(&"WEIGHTS_0".to_string())
+    if joints_index.is_some() != weights_index.is_some() {
+        return Result.Err(invalid("JOINTS_0 and WEIGHTS_0 must be paired"))
+    }
+    if let Option.Some(s) = attribute(opened, joints_index, Slot.Joints, verts.count)? {
+        if !animated {
+            return Result.Err(invalid("animations, skins and morph targets need load_animated"))
+        }
+        let ws =
+            attribute(opened, weights_index, Slot.Weights, verts.count)?
+            orelse return Result.Err(invalid("JOINTS_0 and WEIGHTS_0 must be paired"))
+        let mut js = List<[u32; 4]>.with_capacity(s.count)
+        let mut wl = List<[f32; 4]>.with_capacity(ws.count)
+        for i in 0..s.count {
+            js.push(
+                [
+                    joint(buffers, s, i, 0) as u32,
+                    joint(buffers, s, i, 1) as u32,
+                    joint(buffers, s, i, 2) as u32,
+                    joint(buffers, s, i, 3) as u32,
+                ],
+            )
+            let w0 = component(buffers, ws, i, 0)?
+            let w1 = component(buffers, ws, i, 1)?
+            let w2 = component(buffers, ws, i, 2)?
+            let w3 = component(buffers, ws, i, 3)?
+            let sum = w0 + w1 + w2 + w3
+            if w0 < 0.0
+                || w1 < 0.0
+                || w2 < 0.0
+                || w3 < 0.0
+                || w0 > 1.0
+                || w1 > 1.0
+                || w2 > 1.0
+                || w3 > 1.0
+                || !sum.is_finite()
+                || !(sum > 0.0)
+                || (sum - 1.0).abs() > 0.01 {
+                return Result.Err(invalid("skin weights must be finite, non-negative and normalized"))
+            }
+            wl.push([w0, w1, w2, w3])
+        }
+        out.joints = Option.Some(js)
+        out.joint_weights = Option.Some(wl)
+        known += 2
+    }
+    if !source.targets.is_empty() {
+        if !animated {
+            return Result.Err(invalid("animations, skins and morph targets need load_animated"))
+        }
+        if source.targets.len() > MAX_MORPH_TARGETS {
+            return Result.Err(invalid("morph target count"))
+        }
+        for target in source.targets.iter() {
+            let mut morph = MorphTarget { positions: Option.None, normals: Option.None, tangents: Option.None }
+            let mut used: usize = 0
+            if let Option.Some(s) = attribute(opened, target.get(&"POSITION".to_string()), Slot.Vec3, verts.count)? {
+                morph.positions = Option.Some(read_vec3(buffers, s)?)
+                used += 1
+            }
+            if let Option.Some(s) = attribute(opened, target.get(&"NORMAL".to_string()), Slot.Vec3, verts.count)? {
+                morph.normals = Option.Some(read_vec3(buffers, s)?)
+                used += 1
+            }
+            if let Option.Some(s) = attribute(opened, target.get(&"TANGENT".to_string()), Slot.Vec3, verts.count)? {
+                morph.tangents = Option.Some(read_vec3(buffers, s)?)
+                used += 1
+            }
+            if used != target.len() || used == 0 {
+                return Result.Err(invalid("only non-empty POSITION, NORMAL and TANGENT morph targets are supported"))
+            }
+            out.targets.push(morph)
+        }
+    }
     if known != named.len() {
         return Result.Err(
-            invalid("only POSITION, NORMAL, TANGENT and consecutive TEXCOORD_0 to TEXCOORD_7 are supported"),
+            invalid(
+                "only POSITION, NORMAL, TANGENT, JOINTS_0, WEIGHTS_0 and consecutive TEXCOORD_0 to TEXCOORD_7 are supported",
+            ),
         )
     }
     for i in 0..corners {

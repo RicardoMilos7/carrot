@@ -1,6 +1,26 @@
-//! Bounded, offline glTF 2.0 loading: flattened triangles, or a model with its materials and textures.
+//! Bounded, offline glTF 2.0 loading: flattened triangles, a static model with its materials and
+//! textures, or a typed animated scene with channels, skins and morph targets.
 priv use document.{Document, open, safe_uri}
 priv use geometry.{Slot, Span, index_at, position, span, walk}
+priv use model.has_animated
+use animated.{
+    AnimatedModel,
+    AnimatedScene,
+    Animation,
+    AnimationChannel,
+    AnimationPath,
+    AnimationSampler,
+    AnimationTarget,
+    Interpolation,
+    NodePose,
+    Pose,
+    SceneNode,
+    Skin,
+    TargetPath,
+    load_animated,
+    load_animated_model,
+    load_scene,
+}
 use model.{
     AlphaMode,
     Filter,
@@ -10,6 +30,7 @@ use model.{
     Material,
     Mesh,
     Model,
+    MorphTarget,
     Primitive,
     Sampler,
     Texture,
@@ -46,12 +67,27 @@ priv fn invalid(message: str): GltfError {
 // The flattened result has no place for normals, texture coordinates or textures. Refuse
 // them instead of dropping them.
 priv fn flat_only(doc: &Document): bool {
-    if !doc.textures.is_empty() || !doc.samplers.is_empty() || !doc.images.is_empty() {
+    if !doc.textures.is_empty()
+        || !doc.samplers.is_empty()
+        || !doc.images.is_empty()
+        || !doc.animations.is_empty()
+        || !doc.skins.is_empty() {
         return false
     }
+    for node in doc.nodes.iter() {
+        if node.skin.is_some() || node.weights.is_some() {
+            return false
+        }
+    }
     for mesh in doc.meshes.iter() {
+        if mesh.weights.is_some() {
+            return false
+        }
         for primitive in mesh.primitives.iter() {
-            if primitive.attributes.len() != 1 {
+            if primitive.attributes.len() != 1
+                || !primitive.targets.is_empty()
+                || primitive.attributes.contains_key(&"JOINTS_0".to_string())
+                || primitive.attributes.contains_key(&"WEIGHTS_0".to_string()) {
                 return false
             }
         }
@@ -83,6 +119,9 @@ fn load(data: [u8], assets: &List<Asset>): Result<Scene, GltfError> {
     let opened = open(data, assets)?
     let doc = &opened.doc
     let buffers = &opened.buffers
+    if has_animated(doc) {
+        return Result.Err(invalid("animations, skins and morph targets need load_animated"))
+    }
     if !flat_only(doc) {
         return Result.Err(invalid("normals, texture coordinates and material textures need load_model"))
     }
