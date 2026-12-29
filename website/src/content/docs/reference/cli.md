@@ -44,19 +44,20 @@ $ carrot build -o hello hello.ct
 $ carrot check .
 ```
 
-`build`, `run`, and `check` print Cargo's basic status lines to standard error while they work, so a large compilation
-does not look stuck:
+`build` and `run` print Cargo's basic status lines to standard error while they work, so a large compilation does not
+look stuck:
 
 ```console
 $ carrot build .
+   Compiling helper
    Compiling hello v0.1.0 (/path/to/hello)
     Finished `dev` profile [unoptimized] target(s) in 1.24s
 ```
 
-`carrot check` prints `Checking` instead of `Compiling`, and `carrot run` prints ``Running `<program>` `` before the
-program starts. When a dependency library's code has to be compiled too (for example `std` or a path dependency with no
-cached archive), it gets its own `Compiling <name>` line. `-q` keeps only errors, `-v` replaces the status lines with
-each phase and codegen unit and its time, and non-human diagnostic formats emit no status lines so their output stays
+When a dependency library's code has to be compiled too (for example `std` or a path dependency with no cached archive),
+it gets its own `Compiling <name>` line before the entry package. `carrot run` prints ``Running `<program>` `` before
+the program starts. `check` prints no progress lines. `-q` keeps only errors, `-v` replaces the status lines with each
+phase and codegen unit and its time, and non-human diagnostic formats emit no status lines so their output stays
 machine-readable. See `spec/build-tool.md` (BT8).
 
 Development, release, and test builds for the same target reuse the checked libraries when the dependencies and

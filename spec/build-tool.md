@@ -169,14 +169,15 @@ BT2 holds.
 `build`, `run`, and `check` print Cargo-style progress lines to standard error by default when the diagnostic format is
 human, and take two flags for what they print besides their results (issue #799):
 
-- **Default progress.** Without `-q` or `-v`, `build`, `run`, and `check` print Cargo's basic status lines to standard
-  error: `Compiling <target>` as a build starts (`Checking <target>` for `check`), a `Compiling <dependency>` line for
-  each dependency library whose code is compiled now (such as `std` or a path dependency without a cached archive), then
+- **Default progress.** Without `-q` or `-v`, `build` and `run` print Cargo's basic status lines to standard error:
+  `Compiling <dependency>` for each dependency library whose code is compiled now (such as `std` or a path dependency
+  without a cached archive), then `Compiling <target>` for the entry program, then
   `` Finished `<profile>` profile [<flags>] target(s) in <seconds>s `` when it succeeds, with `unoptimized` or
-  `optimized` and ` + debuginfo` when debug information is emitted. `run` also prints `` Running `<program>` ``
-  before starting the program. The lines are colourised only when diagnostics are. Non-human diagnostic formats, `-q`,
-  and `-v` print none of these lines, so JSON and SARIF output stay parsable and the verbose format below is
-  unchanged.
+  `optimized` and ` + debuginfo` when debug information is emitted. Dependencies compiled first are listed first. `run`
+  also prints `` Running `<program>` `` before starting the program. `check` prints no progress lines by default, and a
+  build that fails before code generation prints no progress lines either, so diagnostics keep the first line. The
+  lines are colourised only when diagnostics are. Non-human diagnostic formats, `-q`, and `-v` print none of these
+  lines, so JSON and SARIF output stay parsable and the verbose format below is unchanged.
 - `-q`/`--quiet` prints only errors. Warnings and informational notes (such as `note: skipped` for a workspace member
   with no `src/main.ct`) are left out, in every diagnostic format. Errors print as they do without the flag, and a
   SARIF log is still written under `build` and `check`, holding only the errors. A result a command asks for is
@@ -473,6 +474,6 @@ one pool and reads the trace, and by the unit tests of `crates/carrot_jobs`, whi
 `carrot_test_driver check_verbosity` checks BT8 with the fixture packages under `tests/verbosity/`: the quiet output of a
 warning-only package and of a failing one (golden text under `tests/verbosity/golden/`), in every format; the phases
 and the codegen units of `-v` with `-j 1` and `-j 8`; the cached-executable line; and the usage errors.
-`crates/carrot_driver/tests/build_progress.rs` checks the default `Compiling`/`Checking`, dependency, `Finished`, and
-`Running` lines of `build`, `run`, and `check`, their suppression by `-q`, `-v`, and non-human formats, and the
-failed-build output.
+`crates/carrot_driver/tests/build_progress.rs` checks the default dependency and entry `Compiling`, `Finished`, and
+`Running` lines of `build` and `run`, their ordering, their suppression by `-q`, `-v`, and non-human formats, the
+failed-build output, and that `check` prints no progress lines.

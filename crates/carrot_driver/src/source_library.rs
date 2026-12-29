@@ -102,6 +102,7 @@ pub(crate) fn build(
     } else if options.verbose {
         eprintln!("phase library code `{name}`: not made: this build's options compile it with each program (CL14)");
     }
+    crate::progress::announce(options);
 
     if let Err(message) = libraries.export(name, &parsed, &sources, &program.build_inputs, &output) {
         eprintln!("error: cannot write {}: {message}", output.display());

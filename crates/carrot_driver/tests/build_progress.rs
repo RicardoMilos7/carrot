@@ -71,36 +71,54 @@ fn assert_ok(out: &Output, label: &str) -> String {
     stderr
 }
 
-const HELLO: &str = "fn main() {\n    println(\"hello\")\n}\n";
-
+/// The lines before `Running` (or the whole stderr of `build`): dependency `Compiling` lines in order, then the entry
+/// `Compiling` line, then `Finished`.
 fn assert_basic_build_stderr(stderr: &str, entry: &str) {
     let lines: Vec<&str> = stderr.lines().collect();
     assert!(lines.len() >= 2, "expected Compiling and Finished:\n{stderr}");
-    assert!(lines[0].starts_with(&format!("   Compiling {entry} v0.1.0 (")), "{stderr}");
-    assert!(
-        lines[1..lines.len() - 1].iter().all(|line| line.starts_with("   Compiling ")),
-        "only dependency Compiling lines may sit between the entry and Finished:\n{stderr}"
-    );
     assert!(lines[lines.len() - 1].starts_with("    Finished `dev` profile [unoptimized] target(s) in "), "{stderr}");
+    let compiling = &lines[..lines.len() - 1];
+    assert!(
+        compiling.iter().all(|line| line.starts_with("   Compiling ")),
+        "only Compiling lines may precede Finished:\n{stderr}"
+    );
+    let entry_prefix = format!("   Compiling {entry} v0.1.0 (");
+    assert!(
+        compiling.last().is_some_and(|line| line.starts_with(&entry_prefix)),
+        "the entry package must be the last Compiling line:\n{stderr}"
+    );
+    assert_eq!(
+        compiling.iter().filter(|line| line.starts_with(&entry_prefix)).count(),
+        1,
+        "the entry package was compiled more than once:\n{stderr}"
+    );
 }
+
+const HELLO: &str = "fn main() {\n    println(\"hello\")\n}\n";
 
 #[test]
 fn build_prints_compiling_and_finished() {
     let dir = TempDir::new("build");
     let pkg = package(&dir.0, "hello", HELLO);
+    let out = dir.0.join("hello_out");
 
-    let stderr = assert_ok(&carrot(&dir.0, &["build", pkg.to_str().unwrap(), "--color", "never"]), "carrot build");
+    let stderr = assert_ok(
+        &carrot(&dir.0, &["build", pkg.to_str().unwrap(), "-o", out.to_str().unwrap(), "--color", "never"]),
+        "carrot build",
+    );
     assert_basic_build_stderr(&stderr, "hello");
     assert!(!stderr.contains('\x1b'), "plain output contained color codes:\n{stderr}");
 
     // A cached build prints the same basic lines quickly.
-    let cached =
-        assert_ok(&carrot(&dir.0, &["build", pkg.to_str().unwrap(), "--color", "never"]), "cached carrot build");
+    let cached = assert_ok(
+        &carrot(&dir.0, &["build", pkg.to_str().unwrap(), "-o", out.to_str().unwrap(), "--color", "never"]),
+        "cached carrot build",
+    );
     assert_basic_build_stderr(&cached, "hello");
 }
 
 #[test]
-fn path_dependencies_are_named_when_their_code_is_compiled() {
+fn path_dependencies_are_named_before_the_entry_program() {
     let dir = TempDir::new("dependency");
     let helper = dir.0.join("helper");
     write(&helper.join("carrot.toml"), "[package]\nname = \"helper\"\nversion = \"0.3.0\"\n");
@@ -115,7 +133,14 @@ fn path_dependencies_are_named_when_their_code_is_compiled() {
     let out = carrot(&dir.0, &["run", app.to_str().unwrap(), "--color", "never"]);
     let stderr = assert_ok(&out, "carrot run with a path dependency");
     assert_eq!(text(&out.stdout), "from helper\n");
-    assert!(stderr.contains("   Compiling helper\n"), "dependency was not named:\n{stderr}");
+    let helper_at =
+        stderr.find("   Compiling helper\n").unwrap_or_else(|| panic!("dependency was not named:\n{stderr}"));
+    let app_at = stderr.find("   Compiling app v0.1.0 (").unwrap_or_else(|| panic!("entry was not named:\n{stderr}"));
+    let finished_at = stderr
+        .find("    Finished `dev` profile [unoptimized] target(s) in ")
+        .unwrap_or_else(|| panic!("no Finished line:\n{stderr}"));
+    let running_at = stderr.find("     Running `").unwrap_or_else(|| panic!("no Running line:\n{stderr}"));
+    assert!(helper_at < app_at && app_at < finished_at && finished_at < running_at, "{stderr}");
     assert_basic_build_stderr(stderr.split("     Running `").next().unwrap_or(&stderr), "app");
 }
 
@@ -129,30 +154,26 @@ fn run_prints_compiling_finished_running_and_keeps_program_stdout() {
     assert_eq!(text(&out.stdout), "hello\n");
     let lines: Vec<&str> = stderr.lines().collect();
     assert!(lines.len() >= 3, "expected Compiling, Finished, and Running:\n{stderr}");
-    assert!(lines[0].starts_with("   Compiling hello v0.1.0 ("), "{stderr}");
-    assert!(lines.iter().any(|line| line.starts_with("   Compiling ")), "{stderr}");
-    assert!(lines[lines.len() - 2].starts_with("    Finished `dev` profile [unoptimized] target(s) in "), "{stderr}");
     assert!(lines[lines.len() - 1].starts_with("     Running `"), "{stderr}");
+    assert_basic_build_stderr(stderr.split("     Running `").next().unwrap_or(&stderr), "hello");
 }
 
 #[test]
-fn check_prints_checking_and_finished() {
+fn check_prints_no_progress_lines() {
     let dir = TempDir::new("check");
     let pkg = package(&dir.0, "hello", HELLO);
 
     let stderr = assert_ok(&carrot(&dir.0, &["check", pkg.to_str().unwrap(), "--color", "never"]), "carrot check");
-    let lines: Vec<&str> = stderr.lines().collect();
-    assert_eq!(lines.len(), 2, "expected only Checking and Finished:\n{stderr}");
-    assert!(lines[0].starts_with("    Checking hello v0.1.0 ("), "{stderr}");
-    assert!(lines[1].starts_with("    Finished `dev` profile [unoptimized] target(s) in "), "{stderr}");
+    assert!(stderr.is_empty(), "check printed progress lines:\n{stderr}");
 }
 
 #[test]
 fn quiet_verbose_and_non_human_formats_suppress_progress_lines() {
     let dir = TempDir::new("flags");
     let pkg = package(&dir.0, "hello", HELLO);
+    let out = dir.0.join("flags_out");
 
-    let quiet = carrot(&dir.0, &["build", pkg.to_str().unwrap(), "-q"]);
+    let quiet = carrot(&dir.0, &["build", pkg.to_str().unwrap(), "-o", out.to_str().unwrap(), "-q"]);
     assert_ok(&quiet, "quiet build");
     assert!(quiet.stderr.is_empty(), "quiet build stderr:\n{}", text(&quiet.stderr));
 
@@ -161,12 +182,13 @@ fn quiet_verbose_and_non_human_formats_suppress_progress_lines() {
     assert_eq!(text(&quiet_run.stdout), "hello\n");
     assert!(quiet_run_err.is_empty(), "quiet run stderr:\n{quiet_run_err}");
 
-    let verbose = carrot(&dir.0, &["build", pkg.to_str().unwrap(), "-v"]);
+    let verbose = carrot(&dir.0, &["build", pkg.to_str().unwrap(), "-o", out.to_str().unwrap(), "-v"]);
     let verbose_err = assert_ok(&verbose, "verbose build");
     assert!(verbose_err.starts_with("compiling "), "verbose build does not keep its own first line:\n{verbose_err}");
     assert!(!verbose_err.contains("    Finished `"), "verbose build printed default status lines:\n{verbose_err}");
 
-    let short = carrot(&dir.0, &["build", pkg.to_str().unwrap(), "--diagnostic-format", "short"]);
+    let short =
+        carrot(&dir.0, &["build", pkg.to_str().unwrap(), "-o", out.to_str().unwrap(), "--diagnostic-format", "short"]);
     let short_err = assert_ok(&short, "short build");
     assert!(short_err.is_empty(), "short diagnostic format printed status lines:\n{short_err}");
 
@@ -176,7 +198,7 @@ fn quiet_verbose_and_non_human_formats_suppress_progress_lines() {
 }
 
 #[test]
-fn failed_build_prints_compiling_and_the_errors_but_no_finished_line() {
+fn failed_build_prints_diagnostics_without_progress_or_finished_lines() {
     let dir = TempDir::new("failure");
     let pkg = package(&dir.0, "broken", "fn main() {\n    let value: i64 = \"not a number\"\n}\n");
 
@@ -184,7 +206,7 @@ fn failed_build_prints_compiling_and_the_errors_but_no_finished_line() {
     assert_eq!(out.status.code(), Some(1));
     let stderr = text(&out.stderr);
     let lines: Vec<&str> = stderr.lines().collect();
-    assert!(lines.first().is_some_and(|line| line.starts_with("   Compiling broken v0.1.0 (")), "{stderr}");
-    assert!(stderr.contains("error[E"), "{stderr}");
+    assert!(lines.first().is_some_and(|line| line.starts_with("error[E")), "{stderr}");
+    assert!(!stderr.contains("   Compiling "), "failed build printed progress lines:\n{stderr}");
     assert!(!stderr.contains("Finished `"), "failed build printed a Finished line:\n{stderr}");
 }

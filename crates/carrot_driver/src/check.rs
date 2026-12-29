@@ -278,7 +278,7 @@ pub(crate) fn run(argv: &[String]) -> ExitCode {
         sanitize: Default::default(),
         fuzz_target: None,
         verbose: args.verbose,
-        status: crate::progress::settings(&args.diagnostics, args.verbose),
+        status: None,
     };
     match scope {
         Scope::Standalone => {
@@ -492,9 +492,7 @@ fn check_one_bin(
     bin: Option<&str>,
     synced: bool,
 ) -> ExitCode {
-    let base = for_target(target, options, bin);
-    let unit_options = crate::progress::with_progress(&base, "Checking", target);
-    let options = &unit_options;
+    let options = &for_target(target, options, bin);
     // Resolve the CLI profile/target first. Keep lockfile resolution and its diagnostics in this
     // process; a refused/dead daemon must not repeat downloads, warnings or manifest updates.
     let supports_resident = crate::daemon::enabled()
@@ -520,9 +518,6 @@ fn check_one_bin(
             return code;
         }
         if let Some(code) = crate::daemon::try_check(target, label, options) {
-            if code == ExitCode::SUCCESS {
-                crate::progress::finish(options);
-            }
             return code;
         }
         crate::open_front_end_impl(target, options, &SourceOverrides::new(), bin, true, None)
@@ -583,7 +578,6 @@ fn check_one_bin(
         show_ownership(&front, args);
     }
     crate::forget_on_exit(front);
-    crate::progress::finish(options);
     ExitCode::SUCCESS
 }
 

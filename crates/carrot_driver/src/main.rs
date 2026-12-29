@@ -2738,6 +2738,7 @@ fn compile_under_policy(
             eprintln!("compiling {}", target.display());
             eprintln!("phase cache: the executable is up to date, so the front end, codegen, and link are skipped");
         }
+        progress::announce(options);
         if !options.diagnostics.quiet && !hit.warnings.is_empty() {
             eprint!("{}", hit.warnings);
         }
@@ -2767,6 +2768,7 @@ fn compile_under_policy(
         // Only a dependency's private bodies changed: the program's own code is up to date (`spec/ctlib.md`, CL16).
         match relink::attempt(target, output_dir, output, options, opened, automatic_cranelift)? {
             relink::Attempt::Linked(compiled) => {
+                progress::announce(options);
                 progress::finish(options);
                 return Ok(compiled);
             }
@@ -3421,6 +3423,7 @@ fn emit_program_with_sidecar(
             );
         }
         // A large program is split into codegen units compiled on several threads, one object each (issue #334).
+        progress::announce(options);
         let started = std::time::Instant::now();
         let emitted = carrot_codegen::emit_object_timed(program, sources, stem, &object, &opts).map_err(fail)?;
         (None, emitted, started.elapsed())

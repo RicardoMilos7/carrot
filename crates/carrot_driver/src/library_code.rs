@@ -575,6 +575,9 @@ impl Libraries<'_> {
     ) -> Option<Archives> {
         let plan = self.plan_archives(count, checking, sources, opts, verbose);
         announce_pending(&plan, status);
+        if let Some(status) = status {
+            status.announce();
+        }
         let built = self.compile_pending(&plan, sources, opts.jobs, verbose);
         Self::assemble_archives(plan, built)
     }
@@ -682,6 +685,9 @@ impl Libraries<'_> {
                 announce_pending(&plan, status);
                 let _ = self.compile_pending(&plan, sources, opts.jobs, verbose);
             }
+            if let Some(status) = status {
+                status.announce();
+            }
             let started = std::time::Instant::now();
             let emitted = carrot_codegen::emit_object_timed(program, sources, stem, object, opts)?;
             return Ok((None, emitted, started.elapsed()));
@@ -691,12 +697,18 @@ impl Libraries<'_> {
         opts.library_functions = plan.predicted_functions.clone();
 
         if plan.pending.is_empty() {
+            if let Some(status) = status {
+                status.announce();
+            }
             let archives = Self::assemble_archives(plan, Vec::new());
             let started = std::time::Instant::now();
             let emitted = carrot_codegen::emit_object_timed(program, sources, stem, object, opts)?;
             return Ok((archives, emitted, started.elapsed()));
         }
         announce_pending(&plan, status);
+        if let Some(status) = status {
+            status.announce();
+        }
 
         let prog_idx = plan.pending.len();
         let mut jobs: Vec<carrot_codegen::CompileJob<'_>> = plan

@@ -16,6 +16,9 @@ const STATUS_WIDTH: usize = 12;
 
 /// One compilation unit's start time and profile.
 struct Unit {
+    verb: String,
+    label: String,
+    announced: bool,
     profile: String,
     flags: String,
     started: Instant,
@@ -51,13 +54,32 @@ impl Status {
         let _ = stderr.flush();
     }
 
-    /// Starts a unit: prints its `Compiling`/`Checking` line and remembers its start time and profile.
+    /// Starts a unit and remembers its start time and profile. Its `Compiling` line is printed by
+    /// [`Status::announce`], after any dependency lines that come first.
     pub(crate) fn begin(settings: &Status, verb: &str, target: &Path, profile: &Profile, debug: bool) -> Arc<Status> {
-        let unit =
-            Unit { profile: profile.name.clone(), flags: profile_flags(profile, debug), started: Instant::now() };
-        let status = Arc::new(Status { color: settings.color, unit: Mutex::new(Some(unit)) });
-        status.emit(verb, &target_label(target));
-        status
+        let unit = Unit {
+            verb: verb.to_string(),
+            label: target_label(target),
+            announced: false,
+            profile: profile.name.clone(),
+            flags: profile_flags(profile, debug),
+            started: Instant::now(),
+        };
+        Arc::new(Status { color: settings.color, unit: Mutex::new(Some(unit)) })
+    }
+
+    /// Prints the entry unit's `Compiling`/`Checking` line once, after any dependency lines before it.
+    pub(crate) fn announce(&self) {
+        let line = {
+            let mut state = self.unit.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(unit) = state.as_mut() else { return };
+            if unit.announced {
+                return;
+            }
+            unit.announced = true;
+            (unit.verb.clone(), unit.label.clone())
+        };
+        self.emit(&line.0, &line.1);
     }
 
     /// Prints the `Compiling <name>` line for a dependency whose code is being compiled now.
@@ -72,6 +94,9 @@ impl Status {
         let Some(unit) = self.unit.lock().unwrap_or_else(|e| e.into_inner()).take() else {
             return;
         };
+        if !unit.announced {
+            self.emit(&unit.verb, &unit.label);
+        }
         let elapsed = unit.started.elapsed().as_secs_f64();
         self.emit("Finished", &format!("`{}` profile {} target(s) in {elapsed:.2}s", unit.profile, unit.flags));
     }
@@ -101,6 +126,13 @@ pub(crate) fn with_progress<'a>(options: &CompileOptions<'a>, verb: &str, target
 pub(crate) fn finish(options: &CompileOptions) {
     if let Some(status) = options.status.as_deref() {
         status.finish();
+    }
+}
+
+/// Prints the entry unit's `Compiling` line if it has not been printed yet.
+pub(crate) fn announce(options: &CompileOptions) {
+    if let Some(status) = options.status.as_deref() {
+        status.announce();
     }
 }
 
@@ -152,6 +184,7 @@ mod tests {
     fn a_configured_status_without_a_unit_ignores_finish_lines() {
         let status = Arc::new(Status { color: false, unit: Mutex::new(None) });
         assert!(!status.is_unit());
+        status.announce();
         status.finish();
         assert!(!status.is_unit());
     }
