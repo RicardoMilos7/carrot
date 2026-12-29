@@ -410,6 +410,9 @@ pub(crate) struct Globals {
     pub(crate) from_methods: Vec<FuncId>,
     /// Instances asked for while resolving types and checking calls, to be allocated before the next pass.
     pub(crate) requests: RefCell<Vec<Request>>,
+    /// Per request, the instance that asked for it ([`crate::instances::Chains`]). It is filled in when an item is done
+    /// (`Globals::claim_requests`), so it can be shorter.
+    pub(crate) requesters: RefCell<Vec<Option<usize>>>,
     /// The call that first asked for each function (`false`) or method (`true`) instance, by template and
     /// arguments. An error a `str` const argument causes in the instance is reported there (`spec/reflection.md`,
     /// RFL15).

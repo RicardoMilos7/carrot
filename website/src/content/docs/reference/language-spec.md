@@ -49,6 +49,7 @@ When these disagree, the repository's files win over any copy hosted elsewhere, 
 | Const parameters and array lengths | [`spec/const-generics.md`](https://github.com/RicardoMilos7/carrot/blob/main/spec/const-generics.md) |
 | Generic type aliases | [`spec/type-aliases.md`](https://github.com/RicardoMilos7/carrot/blob/main/spec/type-aliases.md) |
 | Impl blocks for specific instances, and `Drop` on a generic type | [`spec/impls.md`](https://github.com/RicardoMilos7/carrot/blob/main/spec/impls.md) |
+| Instantiating generics and the depth limit | [`spec/monomorphization.md`](https://github.com/RicardoMilos7/carrot/blob/main/spec/monomorphization.md) |
 | Associated types, projections, and monomorphization | [`spec/associated-types.md`](https://github.com/RicardoMilos7/carrot/blob/main/spec/associated-types.md) |
 | Allocator parameters, `Arena`, and `Shared<T>` | [`spec/allocators.md`](https://github.com/RicardoMilos7/carrot/blob/main/spec/allocators.md) |
 

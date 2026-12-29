@@ -1,0 +1,102 @@
+//% args: --instantiation-depth 8
+//% exit: 1
+
+// `--instantiation-depth` sets how deep a generic may instantiate itself with larger types. `countdown` does so nine
+// levels deep and ends: that is fine with the default limit (the check script runs the file without the option too)
+// and E0181 with a limit of 8.
+
+interface Level {
+    fn next<A>(&self, a: A): i32
+}
+
+struct W<T> {
+    v: T,
+}
+
+fn countdown<L: Level, A>(level: L, a: A): i32 {
+    level.next(a)
+}
+
+struct L9 {}
+
+L9 : Level {
+    fn next<A>(&self, a: A): i32 {
+        countdown(L8 {}, W { v: a })
+    }
+}
+
+struct L8 {}
+
+L8 : Level {
+    fn next<A>(&self, a: A): i32 {
+        countdown(L7 {}, W { v: a })
+    }
+}
+
+struct L7 {}
+
+L7 : Level {
+    fn next<A>(&self, a: A): i32 {
+        countdown(L6 {}, W { v: a })
+    }
+}
+
+struct L6 {}
+
+L6 : Level {
+    fn next<A>(&self, a: A): i32 {
+        countdown(L5 {}, W { v: a })
+    }
+}
+
+struct L5 {}
+
+L5 : Level {
+    fn next<A>(&self, a: A): i32 {
+        countdown(L4 {}, W { v: a })
+    }
+}
+
+struct L4 {}
+
+L4 : Level {
+    fn next<A>(&self, a: A): i32 {
+        countdown(L3 {}, W { v: a })
+    }
+}
+
+struct L3 {}
+
+L3 : Level {
+    fn next<A>(&self, a: A): i32 {
+        countdown(L2 {}, W { v: a })
+    }
+}
+
+struct L2 {}
+
+L2 : Level {
+    fn next<A>(&self, a: A): i32 {
+        countdown(L1 {}, W { v: a })
+    }
+}
+
+struct L1 {}
+
+L1 : Level {
+    fn next<A>(&self, a: A): i32 {
+        countdown(L0 {}, W { v: a }) //~ E0181
+    }
+}
+
+struct L0 {}
+
+L0 : Level {
+    fn next<A>(&self, _a: A): i32 {
+        0
+    }
+}
+
+fn main() {
+    println("{countdown(L9 {}, 1)}")
+}

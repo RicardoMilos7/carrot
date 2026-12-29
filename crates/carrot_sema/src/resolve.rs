@@ -147,6 +147,8 @@ impl Sema<'_> {
             self.first_dirty_struct += 1;
         }
         let mut any_adt_resolved = false;
+        // From here on each item says which instance it belongs to, so what it asks for has a place in a chain.
+        self.globals.claim_requests(None);
         for id in self.first_dirty_struct..self.globals.structs.len() {
             if self.struct_clean[id] {
                 continue;
@@ -202,6 +204,7 @@ impl Sema<'_> {
             s.derives = derives;
             s.derives.clone_method = clone_method;
             self.struct_clean[id] = clean;
+            self.globals.claim_requests(self.link_of_adt((false, id)));
         }
         while self.first_dirty_enum < self.enum_clean.len() && self.enum_clean[self.first_dirty_enum] {
             self.first_dirty_enum += 1;
@@ -279,6 +282,7 @@ impl Sema<'_> {
             e.derives = derives;
             e.derives.clone_method = clone_method;
             self.enum_clean[id] = clean;
+            self.globals.claim_requests(self.link_of_adt((true, id)));
         }
         for ann in 0..self.globals.annotations.len() {
             if self.globals.annotations[ann].fields_checked {
@@ -392,6 +396,7 @@ impl Sema<'_> {
         while self.first_dirty_sig < self.sig_clean.len() && self.sig_clean[self.first_dirty_sig] {
             self.first_dirty_sig += 1;
         }
+        self.globals.claim_requests(None);
         for i in self.first_dirty_sig..self.fn_items.len() {
             if self.sig_clean[i] {
                 continue;
@@ -440,6 +445,7 @@ impl Sema<'_> {
                 && !sig_has_error(&sig);
             self.globals.sigs.set(i, sig);
             self.sig_clean[i] = clean;
+            self.globals.claim_requests(self.link_of_fn(i));
         }
         self.resolve_passes += 1;
         if !self.all_consts_clean {
@@ -467,6 +473,7 @@ impl Sema<'_> {
         {
             self.first_dirty_default_sig += 1;
         }
+        self.globals.claim_requests(None);
         for i in self.first_dirty_default_sig..self.fn_items.len() {
             // A clean one is skipped before its item is read: reading an item decodes it from its library.
             if self.default_sig_clean[i] {
@@ -500,6 +507,7 @@ impl Sema<'_> {
                 && !sig_has_error(&sig);
             self.globals.sigs[i] = sig;
             self.default_sig_clean[i] = clean;
+            self.globals.claim_requests(self.link_of_fn(i));
         }
         if !self.externs_clean {
             let diags_before = diags.len();

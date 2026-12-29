@@ -162,6 +162,7 @@ pub(crate) fn run_script(
         mode: EntryMode::Build,
         diagnostics: options.diagnostics,
         const_steps: options.const_steps,
+        instantiation_depth: options.instantiation_depth,
         emit_deps: None,
         report_clean: false,
         run_build_scripts: false,

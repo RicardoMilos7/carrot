@@ -87,14 +87,12 @@ impl FnCx<'_> {
         for a in args {
             self.expr(&a.expr, None);
         }
-        if self.check_instantiation_depth(&iface_args, Some(&recv.ty), span, "method", &name.name, None) {
-            self.globals.requests.borrow_mut().push(Request::BuiltinMethodTemplate {
-                iface,
-                method,
-                self_ty: recv.ty,
-                iface_args,
-            });
-        }
+        self.globals.requests.borrow_mut().push(Request::BuiltinMethodTemplate {
+            iface,
+            method,
+            self_ty: recv.ty,
+            iface_args,
+        });
         Some(error_expr(span))
     }
 

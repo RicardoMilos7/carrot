@@ -45,6 +45,8 @@ pub struct Config<'a> {
     pub release: bool,
     /// The step budget of each input's evaluation; `None` is the default.
     pub steps: Option<u64>,
+    /// How deep a generic may instantiate itself; `None` is the default.
+    pub instantiation_depth: Option<usize>,
     /// The most threads the front end may use; 0 is the machine's parallelism.
     pub jobs: usize,
     /// How diagnostics render (format, color, width, and limit).
@@ -159,6 +161,7 @@ impl<'a, 'n> Repl<'a, 'n> {
             overflow_checks: !config.release,
             debug_assertions: !config.release,
             const_steps: config.steps,
+            instantiation_depth: config.instantiation_depth,
             no_cache: false,
             jobs: config.jobs,
             lazy_methods: false,

@@ -167,6 +167,8 @@ pub(crate) struct Args {
     pub(crate) diagnostics: DiagnosticOptions,
     /// The step budget of each compile-time evaluation (`spec/const-eval.md`, CE8). `None` keeps the default.
     pub(crate) const_steps: Option<u64>,
+    /// `--instantiation-depth` (`spec/monomorphization.md`, MI3).
+    pub(crate) instantiation_depth: Option<usize>,
     /// Where to list the files `embed` read (`--emit-deps`).
     pub(crate) emit_deps: Option<PathBuf>,
     /// `--timings[=json|chrome-trace]`: write a per-unit build timing report (`spec/build-tool.md`, BT12).
@@ -575,6 +577,10 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
                     .filter(|n| *n > 0)
                     .ok_or_else(|| format!("`--const-steps` needs a positive number of steps, got `{value}`"))?;
                 args.const_steps = Some(steps);
+            }
+            "--instantiation-depth" => {
+                let value = option_value(&mut it, inline, a, "a depth")?;
+                args.instantiation_depth = Some(crate::cli::parse_instantiation_depth(&value)?);
             }
             "--timeout" => {
                 let value = option_value(&mut it, inline, a, "a number of milliseconds")?;
@@ -1299,6 +1305,7 @@ fn driver_main() -> ExitCode {
         mode: if args.tests { EntryMode::Test } else { EntryMode::Build },
         diagnostics: &args.diagnostics,
         const_steps: args.const_steps,
+        instantiation_depth: args.instantiation_depth,
         emit_deps: args.emit_deps.as_deref(),
         report_clean: args.command == "build",
         run_build_scripts: true,
@@ -1993,6 +2000,8 @@ pub(crate) struct CompileOptions<'a> {
     pub(crate) diagnostics: &'a DiagnosticOptions,
     /// The step budget of each compile-time evaluation; `None` is the default (`spec/const-eval.md`, CE8).
     pub(crate) const_steps: Option<u64>,
+    /// `--instantiation-depth` (`spec/monomorphization.md`, MI3).
+    pub(crate) instantiation_depth: Option<usize>,
     /// Where to list the files `embed` read; `None` writes nothing.
     pub(crate) emit_deps: Option<&'a Path>,
     /// Write a SARIF log even when the build found nothing (`carrot build` only).
@@ -2482,6 +2491,7 @@ pub(crate) fn open_front_end_impl(
         overflow_checks: options.profile.overflow_checks,
         debug_assertions: options.profile.debug_assertions,
         const_steps: options.const_steps,
+        instantiation_depth: options.instantiation_depth,
         // A run asks once and exits: what it checked is worth keeping only on disk, for the next one.
         no_cache: true,
         jobs: options.jobs,

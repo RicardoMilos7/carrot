@@ -1,2 +1,2 @@
-err_instance_limit.ct:1:1: error[E0181]: too many generic instantiations; a generic type or function may instantiate itself without end
+err_instance_limit.ct:21:17: error[E0181]: recursion limit reached while instantiating `A`: the generic type instantiates itself with ever larger arguments, more than 128 levels deep
 error: could not check err_instance_limit.ct (1 error)

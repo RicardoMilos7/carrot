@@ -2,7 +2,7 @@
 //@ keep-run: checks wide finite specialization set compiles and runs as a standalone program
 //> 80
 
-// A wide finite specialization set at bounded nesting depth is permitted by the monomorphization budget (issue #1916).
+// How many instances a generic has is not limited: only recursion that grows is (issues #1916 and #2173).
 
 struct Box1<T> {
     v: T,

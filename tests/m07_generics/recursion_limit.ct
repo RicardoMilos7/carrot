@@ -1,7 +1,7 @@
 //@ compile-fail
 
-// A generic function that instantiates itself with an ever deeper type hits the recursion limit instead of
-// running until the item-count backstop (issue #1159, E0181).
+// A generic function that instantiates itself with an ever deeper type hits the recursion limit
+// (issue #1159, E0181).
 
 struct W<T> {
     v: T,

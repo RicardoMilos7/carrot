@@ -39,8 +39,7 @@ impl<'t> Sema<'t> {
         }
         let first = self.tpl.impls.len();
         // The first attempt only queued the instances it needed; allocate them, then register the impls for real.
-        let file = self.entry_file();
-        self.drain(file, diags);
+        self.drain(diags);
         for (imp, module) in deferred {
             self.register_impl(imp, module, diags);
         }
@@ -1519,6 +1518,7 @@ impl<'t> Sema<'t> {
             let Some(segment) = segments.last() else { continue };
             let requests_before = self.globals.requests.borrow().len();
             let mut found = Diagnostics::default();
+            self.globals.claim_requests(None);
             let args = self.resolve_iface_args(
                 pending.iface,
                 Some(segment),
@@ -1528,6 +1528,7 @@ impl<'t> Sema<'t> {
                 pending.imp.span,
                 &mut found,
             );
+            self.globals.claim_requests(adt_key(&pending.self_ty).and_then(|key| self.link_of_adt(key)));
             if args.iter().any(crate::resolve::ty_has_error) || self.globals.requests.borrow().len() != requests_before
             {
                 // A cached alias can be unresolved without this lookup requesting anything: the pass

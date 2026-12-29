@@ -1,7 +1,7 @@
 //@ compile-fail
 
-// A branching type-growing generic chain trips the per-item expanding monomorphization budget (issue #1916, E0181)
-// with a stable location and causal instantiation chain long before hitting MAX_ITEMS.
+// A generic that instantiates itself with larger types in two ways doubles its instances at each level. It reaches the
+// depth limit after a small number of them (issues #1916 and #2174, E0181).
 
 struct Left<T> : Copy {
     v: T,

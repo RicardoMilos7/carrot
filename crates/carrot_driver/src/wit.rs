@@ -820,6 +820,7 @@ pub(crate) fn run(
         mode: EntryMode::Test,
         diagnostics,
         const_steps: None,
+        instantiation_depth: None,
         emit_deps: None,
         run_build_scripts: true,
         locked: false,

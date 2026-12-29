@@ -59,6 +59,8 @@ pub struct PackageFiles {
     /// The native libraries the package's manifest links on this host (`[link] libs` and the matching
     /// `[target.<platform>.link]` tables, `spec/packages.md`, PKG34), without duplicates.
     pub link_libs: Vec<String>,
+    /// `[package] instantiation-depth` (`spec/monomorphization.md`, MI3). The largest of the packages applies.
+    pub instantiation_depth: Option<usize>,
     /// The `[target.windows.executable]` tables (PKG64). Only the entry package's apply.
     pub executable: executable::Tables,
     /// The module other packages reach as `use <package>`.
@@ -130,6 +132,7 @@ impl Workspace {
             lint: Vec::new(),
             lib: Vec::new(),
             rust: RustConfig::default(),
+            instantiation_depth: None,
         });
         library
     }
@@ -237,6 +240,7 @@ fn empty_manifest(name: &str) -> Manifest {
         rust: Default::default(),
         foreign: Vec::new(),
         carrot_version: None,
+        instantiation_depth: None,
         profiles: Vec::new(),
         include: None,
         exclude: Vec::new(),
@@ -580,6 +584,7 @@ fn load_impl(
             rust: Default::default(),
             foreign: Vec::new(),
             carrot_version: None,
+            instantiation_depth: None,
             license: None,
             authors: Vec::new(),
             profiles: Vec::new(),
@@ -665,6 +670,7 @@ fn std_package() -> PackageFiles {
         lint: Vec::new(),
         lib: Vec::new(),
         rust: Default::default(),
+        instantiation_depth: None,
     }
 }
 
@@ -1488,6 +1494,7 @@ impl Loader {
                 lint: manifest.lint.clone(),
                 lib: manifest.lib.clone(),
                 rust: manifest.rust.clone(),
+                instantiation_depth: manifest.instantiation_depth,
             });
         }
         Ok((packages, foreign))
@@ -1636,6 +1643,8 @@ pub struct Manifest {
     pub foreign: Vec<foreign::Dependency>,
     /// The minimum compiler version and the manifest line that declared it.
     pub carrot_version: Option<(crate::semver::Version, usize)>,
+    /// `[package] instantiation-depth`: how deep a generic may instantiate itself (`spec/monomorphization.md`, MI3).
+    pub instantiation_depth: Option<usize>,
     /// The `[profile...]` entries, in file order (`spec/profiles.md`). The parser records them without checking
     /// them: only the entry package's tables are read, and the driver validates the selected profile, so a
     /// dependency's table (which is ignored) cannot fail a build.
@@ -2225,6 +2234,7 @@ pub(crate) const PACKAGE_KEYS: &[&str] = &[
     "version",
     "edition",
     "carrot-version",
+    "instantiation-depth",
     "license",
     "authors",
     "description",
@@ -2426,6 +2436,7 @@ pub fn parse_manifest_text(text: &str, path: &Path) -> Result<Manifest, String> 
     let mut test_cfg = TestConfig::default();
     let mut raw_bins: Vec<(Option<String>, Option<String>, usize)> = Vec::new();
     let mut patches: Vec<Dependency> = Vec::new();
+    let mut instantiation_depth: Option<usize> = None;
     let mut description: Option<String> = None;
     let mut repository: Option<String> = None;
     let mut homepage: Option<String> = None;
@@ -2653,6 +2664,12 @@ pub fn parse_manifest_text(text: &str, path: &Path) -> Result<Manifest, String> 
                         exclude = patterns;
                     }
                 }
+                "instantiation-depth" => {
+                    let depth = value.parse().ok().filter(|&depth: &usize| depth > 0);
+                    instantiation_depth = Some(depth.ok_or_else(|| {
+                        format!("{}: `instantiation-depth` needs a positive number, got `{value}`", where_())
+                    })?);
+                }
                 "description" => {
                     description = Some(parse_string(value).map_err(|e| format!("{}: `description`: {e}", where_()))?);
                 }
@@ -2676,6 +2693,8 @@ pub fn parse_manifest_text(text: &str, path: &Path) -> Result<Manifest, String> 
                         "name",
                         "version",
                         "edition",
+                        "carrot-version",
+                        "instantiation-depth",
                         "license",
                         "authors",
                         "description",
@@ -2956,6 +2975,7 @@ pub fn parse_manifest_text(text: &str, path: &Path) -> Result<Manifest, String> 
             Some(Slot::Set(version, line)) => Some((version, line)),
             _ => None,
         },
+        instantiation_depth,
         profiles,
         include,
         exclude,
@@ -3908,6 +3928,19 @@ license = "local/WGPU.txt"
             let error = read(malformed).unwrap_err();
             assert!(error.contains("carrot.toml:3"), "{error}");
         }
+    }
+
+    #[test]
+    fn the_instantiation_depth_of_a_manifest() {
+        let read = |value: &str| manifest(&format!("[package]\nname = \"app\"\ninstantiation-depth = {value}\n"));
+        assert_eq!(read("256").unwrap().instantiation_depth, Some(256));
+        assert_eq!(manifest("[package]\nname = \"app\"\n").unwrap().instantiation_depth, None);
+        for bad in ["0", "-1", "\"256\"", "deep"] {
+            let error = read(bad).unwrap_err();
+            assert!(error.contains("carrot.toml:3: `instantiation-depth` needs a positive number"), "{error}");
+        }
+        let error = read("{ workspace = true }").unwrap_err();
+        assert!(error.contains("carrot.toml:3: `instantiation-depth` cannot be inherited"), "{error}");
     }
 
     #[test]

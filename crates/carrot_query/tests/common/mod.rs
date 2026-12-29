@@ -41,6 +41,7 @@ pub fn standalone(files: &[(&str, &str)]) -> Db {
             deps: Vec::new(),
             build_allow: Vec::new(),
             link_libs: Vec::new(),
+            instantiation_depth: None,
             executable: Default::default(),
             lib: Vec::new(),
             root_module: Some(entry),

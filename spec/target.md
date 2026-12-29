@@ -82,7 +82,7 @@ Tests: `carrot_test_driver check_target` (the fingerprint's shape and lines; a r
 share an entry); the unit test `publishing_moves_the_staged_program_and_records_it`.
 
 **TG4. Freshness.** Before running the front end for a cacheable `build` or `run` of a package directory (without
-`--locked`, `--const-steps`, `--emit-deps`, or non-default diagnostic formats when warnings were recorded), the driver
+`--locked`, `--const-steps`, `--instantiation-depth`, `--emit-deps`, or non-default diagnostic formats when warnings were recorded), the driver
 reads the existing fingerprint and re-verifies every recorded line on disk: compiler identity, host, profile, settings,
 options, features, manifests, `src/` directory listings, source files, build inputs, Rust libraries, warnings file, and
 the executable's `artifact` hash (issue #1122). When every line matches, the driver skips the front end, code

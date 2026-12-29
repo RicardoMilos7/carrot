@@ -296,7 +296,7 @@ impl Code {
     pub const INVALID_FUZZ: Code = Code("E0173");
     /// Type arguments given to a type that declares no type parameters.
     pub const NOT_A_GENERIC_TYPE: Code = Code("E0180");
-    /// Generic instantiation recursion limit or instance budget reached.
+    /// Generic instantiation recursion limit reached.
     pub const INSTANTIATION_LIMIT: Code = Code("E0181");
     /// A format specifier that is malformed or does not apply to the formatted type.
     pub const BAD_FORMAT_SPEC: Code = Code("E0190");

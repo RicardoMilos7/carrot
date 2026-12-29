@@ -149,14 +149,12 @@ impl FnCx<'_> {
                 self.expr(&a.expr, None);
             }
             let iface_args = vec![item];
-            if self.check_instantiation_depth(&iface_args, Some(&recv_ty), span, "method", &name.name, None) {
-                self.globals.requests.borrow_mut().push(Request::BuiltinMethodTemplate {
-                    iface,
-                    method,
-                    self_ty: recv_ty,
-                    iface_args,
-                });
-            }
+            self.globals.requests.borrow_mut().push(Request::BuiltinMethodTemplate {
+                iface,
+                method,
+                self_ty: recv_ty,
+                iface_args,
+            });
             return Some(error_expr(span));
         }
         let item = self.globals.iterator_item(&recv_ty, &self.bounds)?;
@@ -174,14 +172,12 @@ impl FnCx<'_> {
             self.expr(&a.expr, None);
         }
         let iface_args = vec![item];
-        if self.check_instantiation_depth(&iface_args, Some(&recv_ty), span, "method", &name.name, None) {
-            self.globals.requests.borrow_mut().push(Request::BuiltinMethodTemplate {
-                iface,
-                method,
-                self_ty: recv_ty,
-                iface_args,
-            });
-        }
+        self.globals.requests.borrow_mut().push(Request::BuiltinMethodTemplate {
+            iface,
+            method,
+            self_ty: recv_ty,
+            iface_args,
+        });
         Some(error_expr(span))
     }
 

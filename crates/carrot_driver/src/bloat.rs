@@ -19,6 +19,7 @@ struct BloatArgs {
     top: usize,
     json: bool,
     const_steps: Option<u64>,
+    instantiation_depth: Option<usize>,
     jobs: Option<usize>,
     diagnostics: DiagnosticOptions,
 }
@@ -30,6 +31,7 @@ fn parse(argv: &[String]) -> Result<BloatArgs, String> {
         top: 20,
         json: false,
         const_steps: None,
+        instantiation_depth: None,
         jobs: None,
         diagnostics: DiagnosticOptions::default(),
     };
@@ -71,6 +73,10 @@ fn parse(argv: &[String]) -> Result<BloatArgs, String> {
                     .ok_or_else(|| format!("`--const-steps` needs a positive number of steps, got `{value}`"))?;
                 args.const_steps = Some(steps);
             }
+            "--instantiation-depth" => {
+                let value = option_value(&mut it, inline, a, "a depth")?;
+                args.instantiation_depth = Some(crate::cli::parse_instantiation_depth(&value)?);
+            }
             _ if a.starts_with('-') => return Err(format!("unknown option `{a}`")),
             _ if target.is_none() => target = Some(PathBuf::from(a)),
             _ => return Err(format!("unexpected argument `{a}`")),
@@ -104,6 +110,7 @@ pub(crate) fn run(argv: &[String]) -> ExitCode {
         mode: EntryMode::Build,
         diagnostics: &args.diagnostics,
         const_steps: args.const_steps,
+        instantiation_depth: args.instantiation_depth,
         emit_deps: None,
         report_clean: false,
         run_build_scripts: true,

@@ -154,6 +154,7 @@ pub(crate) fn run(argv: &[String]) -> ExitCode {
         mode: EntryMode::Build,
         diagnostics: &diagnostics,
         const_steps: None,
+        instantiation_depth: None,
         emit_deps: None,
         report_clean: false,
         run_build_scripts: true,

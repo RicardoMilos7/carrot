@@ -15,6 +15,7 @@ use std::process::{Command, ExitCode};
 struct ReplArgs {
     release: bool,
     const_steps: Option<u64>,
+    instantiation_depth: Option<usize>,
     jobs: Option<usize>,
     diagnostics: DiagnosticOptions,
 }
@@ -42,6 +43,10 @@ fn parse(argv: &[String]) -> Result<ReplArgs, String> {
                     .filter(|n| *n > 0)
                     .ok_or_else(|| format!("`--const-steps` needs a positive number of steps, got `{value}`"))?;
                 args.const_steps = Some(steps);
+            }
+            "--instantiation-depth" => {
+                let value = option_value(&mut it, inline, a, "a depth")?;
+                args.instantiation_depth = Some(crate::cli::parse_instantiation_depth(&value)?);
             }
             _ if a.starts_with('-') => return Err(format!("unknown option `{a}`")),
             _ => return Err(format!("unexpected argument `{a}`: `carrot repl` reads its session from standard input")),
@@ -71,6 +76,7 @@ fn session_options<'a>(args: &'a ReplArgs, jobs: usize, emit_ir: Option<&'a Path
         mode: crate::EntryMode::Build,
         diagnostics: &args.diagnostics,
         const_steps: args.const_steps,
+        instantiation_depth: args.instantiation_depth,
         emit_deps: None,
         report_clean: false,
         // A one-file target has no package directory, so there is no build script to run.
@@ -122,6 +128,7 @@ pub(crate) fn run(argv: &[String]) -> ExitCode {
     let mut config = carrot_repl::Config {
         release: args.release,
         steps: args.const_steps,
+        instantiation_depth: args.instantiation_depth,
         jobs,
         render: render_options(&args.diagnostics, std::io::stderr().is_terminal()),
         native,

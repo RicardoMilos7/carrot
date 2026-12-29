@@ -260,7 +260,7 @@ impl Globals {
     }
 
     /// Like [`Self::adt_instance_ty`], recording the source `span` that requested the generic type instantiation
-    /// so monomorphization budget diagnostics point at the offending type use site.
+    /// so the instantiation limit's diagnostic points at the offending type use site.
     pub(crate) fn adt_instance_ty_at(&self, template: usize, args: Vec<Ty>, span: Span) -> Ty {
         self.adt_instance_ty_with_span(template, args, Some(span))
     }
@@ -478,219 +478,9 @@ impl Globals {
         }
     }
 
-    /// Maximum nesting depth of type constructors across `args`, memoized over generic ADT instances and `Rc<FnSig>`.
-    pub(crate) fn max_type_depth(&self, args: &[Ty]) -> usize {
-        let mut adt_memo = std::collections::HashMap::new();
-        let mut sig_memo = std::collections::HashMap::new();
-        args.iter().map(|t| self.ty_depth_with(t, &mut adt_memo, &mut sig_memo)).max().unwrap_or(0)
-    }
-
-    /// Nesting depth of `ty`: `0` for leaf types, `1 + max(child)` for compound types and instantiated ADTs.
-    pub(crate) fn ty_depth(&self, ty: &Ty) -> usize {
-        let mut adt_memo = std::collections::HashMap::new();
-        let mut sig_memo = std::collections::HashMap::new();
-        self.ty_depth_with(ty, &mut adt_memo, &mut sig_memo)
-    }
-
-    fn ty_depth_with(
-        &self,
-        ty: &Ty,
-        adt_memo: &mut std::collections::HashMap<(bool, usize), usize>,
-        sig_memo: &mut std::collections::HashMap<usize, usize>,
-    ) -> usize {
-        match ty {
-            Ty::Ref { inner, .. } | Ty::Slice(inner) | Ty::Array(inner, _) | Ty::CPtr(inner) => {
-                1 + self.ty_depth_with(inner, adt_memo, sig_memo)
-            }
-            Ty::Heap(inner, alloc) => {
-                let inner_d = self.ty_depth_with(inner, adt_memo, sig_memo);
-                let alloc_d = alloc.allocator_ty().map_or(0, |a| self.ty_depth_with(a, adt_memo, sig_memo));
-                1 + inner_d.max(alloc_d)
-            }
-            Ty::Tuple(ts) => 1 + ts.iter().map(|t| self.ty_depth_with(t, adt_memo, sig_memo)).max().unwrap_or(0),
-            Ty::Fn { sig, .. } => {
-                let key = std::sync::Arc::as_ptr(sig) as usize;
-                if let Some(&cached) = sig_memo.get(&key) {
-                    return cached;
-                }
-                let params_d = sig.params.iter().map(|t| self.ty_depth_with(t, adt_memo, sig_memo)).max().unwrap_or(0);
-                let ret_d = self.ty_depth_with(&sig.ret, adt_memo, sig_memo);
-                let d = 1 + params_d.max(ret_d);
-                sig_memo.insert(key, d);
-                d
-            }
-            Ty::Any(a) => 1 + a.args.iter().map(|t| self.ty_depth_with(t, adt_memo, sig_memo)).max().unwrap_or(0),
-            Ty::Projection { self_ty, args, .. } => {
-                let s = self.ty_depth_with(self_ty, adt_memo, sig_memo);
-                let a = args.iter().map(|t| self.ty_depth_with(t, adt_memo, sig_memo)).max().unwrap_or(0);
-                1 + s.max(a)
-            }
-            Ty::TryFromError { self_ty: a, source: b } | Ty::FieldOf { base: a, name: b } => {
-                let s = self.ty_depth_with(a, adt_memo, sig_memo);
-                let src = self.ty_depth_with(b, adt_memo, sig_memo);
-                1 + s.max(src)
-            }
-            Ty::Struct(_) | Ty::Enum(_) => {
-                let Some(key) = adt_key(ty) else { return 0 };
-                if let Some(&cached) = adt_memo.get(&key) {
-                    return cached;
-                }
-                let d = match self.adt_origin.get(&key) {
-                    Some((_, args)) => {
-                        1 + args.iter().map(|a| self.ty_depth_with(a, adt_memo, sig_memo)).max().unwrap_or(0)
-                    }
-                    None => 0,
-                };
-                adt_memo.insert(key, d);
-                d
-            }
-            _ => 0,
-        }
-    }
-
-    /// The structs and enums nested in the deepest of `args`, the smallest first: how an ever larger type was
-    /// built up, one instantiation at a time.
-    fn instantiation_chain(&self, args: &[Ty]) -> Vec<Ty> {
-        let mut chain = Vec::new();
-        let mut next = args.iter().max_by_key(|a| self.ty_depth(a)).cloned();
-        while let Some(ty) = next {
-            let parts: Vec<Ty> = match &ty {
-                Ty::Struct(_) | Ty::Enum(_) => {
-                    chain.push(ty.clone());
-                    let origin = adt_key(&ty).and_then(|key| self.adt_origin.get(&key));
-                    origin.map(|(_, args)| args.clone()).unwrap_or_default()
-                }
-                Ty::Ref { inner, .. } | Ty::Slice(inner) | Ty::Array(inner, _) | Ty::CPtr(inner) => {
-                    vec![(**inner).clone()]
-                }
-                Ty::Heap(inner, _) => vec![(**inner).clone()],
-                Ty::Tuple(ts) => ts.clone(),
-                _ => Vec::new(),
-            };
-            next = parts.into_iter().max_by_key(|a| self.ty_depth(a));
-        }
-        chain.reverse();
-        chain
-    }
-
     /// Whether `span` lies in a file belonging to one of the program's root packages (not `std` or a dependency).
     pub(crate) fn is_root_span(&self, span: Span) -> bool {
         self.modules.iter().find(|m| m.file == span.file).is_some_and(|m| self.packages[m.package].is_root)
-    }
-
-    /// Where the first type of `chain` that the program's own packages declare is declared: an error there names
-    /// code its reader can change, which a type of `std` in the same chain does not.
-    fn own_declaration(&self, chain: &[Ty]) -> Option<Span> {
-        chain.iter().find_map(|ty| {
-            let (template, _) = self.adt_origin.get(&adt_key(ty)?)?;
-            let span = self.generic_adts[*template].decl_span;
-            let module = self.modules.iter().find(|m| m.file == span.file)?;
-            self.packages[module.package].is_root.then_some(span)
-        })
-    }
-
-    /// Reports `E0181` when instantiating `name` with `args` exceeds `MAX_TYPE_DEPTH`, naming both the generic and
-    /// the site, and listing the types the instantiation went through. Without a site (`span` is `None`), the error
-    /// is at the program's own declaration among them, or at the generic's.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn report_depth_limit(
-        &self,
-        diags: &mut Diagnostics,
-        span: Option<Span>,
-        what: &str,
-        name: &str,
-        decl_span: Span,
-        args: &[Ty],
-        depth: usize,
-    ) {
-        let limit = crate::instances::MAX_TYPE_DEPTH;
-        let chain = self.instantiation_chain(args);
-        let span = span.or_else(|| self.own_declaration(&chain)).unwrap_or(decl_span);
-        let d = diags.error(
-            Code::INSTANTIATION_LIMIT,
-            span,
-            format!(
-                "recursion limit reached while instantiating `{name}`: type argument nests {depth} levels deep (limit is {limit})"
-            ),
-        );
-        d.label(span, format!("instantiates `{name}` past the depth limit of {limit}"));
-        if decl_span != span {
-            d.label(decl_span, format!("generic {what} `{name}` declared here"));
-        }
-        const SHOWN: usize = 4;
-        if !chain.is_empty() {
-            let mut shown: Vec<String> = chain.iter().take(SHOWN).map(|ty| format!("`{ty}`")).collect();
-            if chain.len() > SHOWN {
-                shown.push(format!("and {} larger ones", chain.len() - SHOWN));
-            }
-            d.help(format!("instantiation chain, each type made from the one before: {}", shown.join(", ")));
-        }
-        d.help("a generic function or type may be instantiating itself with an ever larger type");
-    }
-
-    /// Reports `E0181` when a single generic template trips the per-item expanding monomorphization budget
-    /// (`MAX_EXPANDING_INSTANCES_PER_ITEM` instances across `EXPANDING_DEPTH_LEVELS` distinct nesting depths,
-    /// issue #1916). Names the responsible template, its causal instantiation chain, and why it was distinguished
-    /// from a wide finite specialization set.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn report_expanding_budget(
-        &self,
-        diags: &mut Diagnostics,
-        span: Option<Span>,
-        first_call: Option<Span>,
-        what: &str,
-        name: &str,
-        decl_span: Span,
-        args: &[Ty],
-        count: usize,
-        max_depth: usize,
-        distinct_levels: u32,
-    ) {
-        let budget = crate::instances::MAX_EXPANDING_INSTANCES_PER_ITEM;
-        let chain = self.instantiation_chain(args);
-        let primary = span.or_else(|| self.own_declaration(&chain)).unwrap_or(decl_span);
-        let d = diags.error(
-            Code::INSTANTIATION_LIMIT,
-            primary,
-            format!(
-                "monomorphization budget exceeded while expanding generic {what} `{name}`: {count} instantiations reached nesting depth {max_depth} across {distinct_levels} depth levels (expanding budget is {budget})"
-            ),
-        );
-        d.label(primary, format!("expands `{name}` past the per-item budget of {budget}"));
-        if decl_span != primary {
-            d.label(decl_span, format!("generic {what} `{name}` declared here"));
-        }
-        if let Some(start) = first_call
-            && start != primary
-            && start != decl_span
-        {
-            d.note(start, format!("expanding instantiation chain of `{name}` started here"));
-        }
-        let mut noted_decls: Vec<Span> = vec![primary, decl_span];
-        for ty in &chain {
-            if let Some(key) = adt_key(ty)
-                && let Some((tpl, _)) = self.adt_origin.get(&key)
-            {
-                let g = &self.generic_adts[*tpl];
-                let module = self.modules.iter().find(|m| m.file == g.decl_span.file);
-                if module.is_some_and(|m| self.packages[m.package].is_root) && !noted_decls.contains(&g.decl_span) {
-                    noted_decls.push(g.decl_span);
-                    d.note(g.decl_span, format!("generic type `{}` participates in the expanding chain", g.name));
-                }
-            }
-        }
-        const SHOWN: usize = 5;
-        if !chain.is_empty() {
-            let mut shown: Vec<String> = chain.iter().take(SHOWN).map(|ty| format!("`{ty}`")).collect();
-            if chain.len() > SHOWN {
-                shown.push(format!("and {} deeper instantiations", chain.len() - SHOWN));
-            }
-            d.help(format!("causal instantiation chain: {}", shown.join(" -> ")));
-        }
-        d.help(
-            "wide finite specialization sets with bounded type depth are permitted; break the recursive type growth \
-             using indirection (`any Interface`) or a non-growing concrete type",
-        );
     }
 
     /// Matches a type written with type parameters (`pat`) against an actual type, recording what each parameter
@@ -1898,11 +1688,6 @@ pub(crate) fn ast_kind(kind: ast::FnKind) -> FnKind {
     }
 }
 
-/// The position of the span used for diagnostics that have no better place (the whole program).
-pub(crate) fn nowhere(file: carrot_diag::FileId) -> Span {
-    Span::new(file, 0, 0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2114,15 +1899,15 @@ mod tests {
     }
 
     #[test]
-    fn ty_depth_counts_nested_constructors_and_adt_instances() {
+    fn type_size_counts_nested_constructors_and_adt_instances() {
         let mut g = lang_globals();
-        assert_eq!(g.ty_depth(&i32_()), 0);
-        assert_eq!(g.ty_depth(&Ty::Str), 0);
-        assert_eq!(g.ty_depth(&param("T")), 0);
-        assert_eq!(g.ty_depth(&Ty::Tuple(vec![i32_(), bool_()])), 1);
+        assert_eq!(g.type_size([&i32_()]).nesting, 0);
+        assert_eq!(g.type_size([&Ty::Str]).nesting, 0);
+        assert_eq!(g.type_size([&param("T")]).nesting, 0);
+        assert_eq!(g.type_size([&Ty::Tuple(vec![i32_(), bool_()])]).nesting, 1);
 
         let opt1 = g.test_option(i32_());
-        assert_eq!(g.ty_depth(&opt1), 1);
+        assert_eq!(g.type_size([&opt1]).nesting, 1);
 
         // Nested generic ADT instances accumulate depth through `adt_origin`.
         let mut cur = i32_();
@@ -2130,13 +1915,13 @@ mod tests {
             let id = expected + 100;
             g.adt_origin.insert((false, id), (7, vec![cur]));
             cur = Ty::Struct(AdtRef { id, name: std::sync::Arc::from("W"), second_class: false });
-            assert_eq!(g.ty_depth(&cur), expected);
+            assert_eq!(g.type_size([&cur]).nesting, expected);
         }
-        assert_eq!(g.max_type_depth(&[i32_(), cur.clone()]), 10);
+        assert_eq!(g.type_size([&i32_(), &cur]).nesting, 10);
 
         // A DAG that duplicates a deep subtree in two tuple fields still computes the exact depth quickly.
         let dag = Ty::Tuple(vec![cur.clone(), cur]);
-        assert_eq!(g.ty_depth(&dag), 11);
+        assert_eq!(g.type_size([&dag]).nesting, 11);
     }
 
     #[test]

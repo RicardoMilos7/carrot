@@ -33,6 +33,7 @@ struct DocArgs {
     deny_warnings: bool,
     diagnostics: DiagnosticOptions,
     const_steps: Option<u64>,
+    instantiation_depth: Option<usize>,
     /// `-j`: the most parser threads.
     jobs: Option<usize>,
     /// `-p`, `--workspace`, and `--exclude`: which members of the workspace to document (`spec/workspaces.md`, WS12).
@@ -58,6 +59,7 @@ fn parse(argv: &[String]) -> Result<DocArgs, String> {
         deny_warnings: false,
         diagnostics: DiagnosticOptions::default(),
         const_steps: None,
+        instantiation_depth: None,
         jobs: None,
         packages: Vec::new(),
         workspace: false,
@@ -126,6 +128,10 @@ fn parse(argv: &[String]) -> Result<DocArgs, String> {
                     .filter(|n| *n > 0)
                     .ok_or_else(|| format!("`--const-steps` needs a positive number of steps, got `{value}`"))?;
                 args.const_steps = Some(steps);
+            }
+            "--instantiation-depth" => {
+                let value = option_value(&mut it, inline, a, "a depth")?;
+                args.instantiation_depth = Some(crate::cli::parse_instantiation_depth(&value)?);
             }
             _ if a.starts_with('-') => return Err(format!("unknown option `{a}`")),
             _ if target.is_none() => target = Some(PathBuf::from(a)),
@@ -227,6 +233,7 @@ fn document(target: &Path, args: &DocArgs) -> ExitCode {
         mode: EntryMode::Lint,
         diagnostics: &args.diagnostics,
         const_steps: args.const_steps,
+        instantiation_depth: args.instantiation_depth,
         emit_deps: None,
         report_clean: false,
         run_build_scripts: true,

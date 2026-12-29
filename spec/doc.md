@@ -263,7 +263,8 @@ Tests: `tests/lint/docs/`, `carrot_test_driver check_lint`.
 
 ```
 carrot doc <file.ct | package directory> [-o <dir | file>] [--output-format html|json] [--private]
-           [--coverage] [--deny-warnings] [--const-steps <n>] [diagnostics]
+           [--coverage] [--deny-warnings] [--const-steps <n>]
+           [--instantiation-depth <n>] [diagnostics]
 carrot doc <workspace> -p <member>... | --workspace [--exclude <member>]... [the same options]
 carrot doc --std [the same options]
 carrot doc [<target> | --std] --serve [--port <n>] [--open] [the same options]

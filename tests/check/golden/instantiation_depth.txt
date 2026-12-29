@@ -1,0 +1,2 @@
+instantiation_depth.ct:88:9: error[E0181]: recursion limit reached while instantiating `countdown`: the generic function instantiates itself with ever larger arguments, more than 8 levels deep
+error: could not check instantiation_depth.ct (1 error)

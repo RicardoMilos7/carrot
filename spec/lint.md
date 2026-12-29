@@ -20,8 +20,8 @@ command line, the exit status, and the text the output must contain. The Rust un
 
 ```
 carrot lint <file.ct | package directory> [-A <lint>]... [-W <lint>]... [-D <lint>]... [--deny-warnings]
-            [--fix [--dry-run]] [--const-steps <n>] [--target <triple>] [--features <list>]
-            [--no-default-features] [--all-features] [diagnostics]
+            [--fix [--dry-run]] [--const-steps <n>] [--instantiation-depth <n>]
+            [--target <triple>] [--features <list>] [--no-default-features] [--all-features] [diagnostics]
 carrot lint --list
 carrot lint --explain <lint>
 ```
@@ -435,7 +435,7 @@ checks, and `carrot_test_driver check_lint` for the built-in suite.
 
 **LN54. Incremental linting (issue #783).** `carrot lint` and `carrot lint --fix` use the front end's incremental memo
 (`spec/query.md`, QL13) and a lint cache beside it at `<target>/carrot/incremental/<name>-lint-<hash>.ctlints`, where
-the hash covers the lint options (feature selection, `--const-steps`, the debug assertion and overflow flags, and the
+the hash covers the lint options (feature selection, `--const-steps`, `--instantiation-depth`, the debug assertion and overflow flags, and the
 target triple). The cache keeps, for each module of the entry package, a hash of its text, its root flag, the names it
 mentions and declares, and the raw findings of the built-in lints (`L0001`-`L0027`). A run re-lints only the modules
 that changed and the modules whose findings can depend on them: modules whose declarations they mention, modules whose

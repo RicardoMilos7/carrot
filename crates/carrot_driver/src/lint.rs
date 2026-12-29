@@ -24,6 +24,7 @@ struct LintArgs {
     explain: Option<String>,
     diagnostics: DiagnosticOptions,
     const_steps: Option<u64>,
+    instantiation_depth: Option<usize>,
     /// `-j`: the most parser threads.
     jobs: Option<usize>,
     /// `--target <triple>`: lint the program as it is for that platform (`spec/lint.md`, LN55).
@@ -42,6 +43,7 @@ fn parse(argv: &[String]) -> Result<LintArgs, String> {
         explain: None,
         diagnostics: DiagnosticOptions::default(),
         const_steps: None,
+        instantiation_depth: None,
         jobs: None,
         cross: None,
         features: Default::default(),
@@ -104,6 +106,10 @@ fn parse(argv: &[String]) -> Result<LintArgs, String> {
                     .ok_or_else(|| format!("`--const-steps` needs a positive number of steps, got `{value}`"))?;
                 args.const_steps = Some(steps);
             }
+            "--instantiation-depth" => {
+                let value = option_value(&mut it, inline, a, "a depth")?;
+                args.instantiation_depth = Some(crate::cli::parse_instantiation_depth(&value)?);
+            }
             _ if a.starts_with('-') => return Err(format!("unknown option `{a}`")),
             _ if target.is_none() => target = Some(PathBuf::from(a)),
             _ => return Err(format!("unexpected argument `{a}`")),
@@ -151,6 +157,7 @@ pub(crate) fn run(argv: &[String]) -> ExitCode {
         mode: EntryMode::Lint,
         diagnostics: &args.diagnostics,
         const_steps: args.const_steps,
+        instantiation_depth: args.instantiation_depth,
         emit_deps: None,
         report_clean: false,
         run_build_scripts: true,
@@ -296,8 +303,12 @@ fn lint_cache_file(target: &Path, front: &FrontEnd, options: &CompileOptions) ->
     let triple = carrot_tir::target::current().triple();
     let way = carrot_sha256::hex(
         format!(
-            "lint\n{}:{}\n{:?}\n{:?}\n{triple}",
-            options.profile.debug_assertions, options.profile.overflow_checks, options.features, options.const_steps
+            "lint\n{}:{}\n{:?}\n{:?}\n{:?}\n{triple}",
+            options.profile.debug_assertions,
+            options.profile.overflow_checks,
+            options.features,
+            options.const_steps,
+            options.instantiation_depth
         )
         .as_bytes(),
     );

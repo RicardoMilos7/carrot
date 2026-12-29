@@ -14,7 +14,8 @@ output of every failing fixture. The Rust unit tests in `crates/carrot_driver/sr
 ## The command
 
 ```
-carrot check <file.ct | package directory> [--release | --profile <name>] [--tests] [--const-steps <n>] [diagnostics]
+carrot check <file.ct | package directory> [--release | --profile <name>] [--tests] [--const-steps <n>]
+      [--instantiation-depth <n>] [diagnostics]
       [--explain-ownership [--fn <name>] [--format <text|json>]] [--explain]
 carrot check <workspace root or member> -p <member>... | --workspace [--exclude <member>]... [--tests] [options]
 ```
@@ -87,6 +88,10 @@ Tests: `--release on a clean program`, the `release-only` conformance tests.
 **CK7. `--const-steps <n>`.** Sets the step budget of each compile-time evaluation, as for a build
 (`spec/const-eval.md`, CE8). `0` and non-numbers are usage errors.
 Tests: `budget.ct` (fine with the default budget, E0225 with 1000 steps), the usage-error checks.
+
+**CK7a. `--instantiation-depth <n>`.** Sets how deep a generic may instantiate itself with larger arguments, as for a
+build (`spec/monomorphization.md`, MI3). `0` and non-numbers are usage errors.
+Tests: `instantiation_depth.ct` (fine with the default limit, E0181 with 8), the usage-error checks.
 
 **CK8. Exit statuses.** 0: no errors (warnings allowed). 1: the front end reported errors, or the package could not be
 loaded or read (a missing target, an unreadable file, a missing `main.ct`, a failing build script). 2: a usage error (a

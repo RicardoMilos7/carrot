@@ -137,6 +137,7 @@ pub(crate) fn check_fixture(fixture: &Path) -> Result<FixtureOutcome, String> {
         mode: EntryMode::Build,
         diagnostics: &diag_opts,
         const_steps: None,
+        instantiation_depth: None,
         emit_deps: None,
         report_clean: false,
         run_build_scripts: false,

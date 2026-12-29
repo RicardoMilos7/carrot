@@ -352,6 +352,7 @@ pub(crate) fn explain_fast_hit_bin(
         || options.emit_deps.is_some()
         || options.pgo_use.is_some()
         || options.const_steps.is_some()
+        || options.instantiation_depth.is_some()
         || options.locked
         || crate::library::dir_is_library(target)
     {
@@ -545,6 +546,7 @@ pub(crate) fn try_fast_hit_bin(
         || options.emit_deps.is_some()
         || options.pgo_use.is_some()
         || options.const_steps.is_some()
+        || options.instantiation_depth.is_some()
         || options.locked
         || crate::library::dir_is_library(target)
     {

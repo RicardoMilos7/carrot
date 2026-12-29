@@ -193,8 +193,8 @@ dedicated array and `Range` sources remain deferred. Implicit parallelization of
 The default methods of `ParallelIterator<T>`, `ParallelValues<T>`, and `IndexedParallelIterator<T>` are instantiated
 on demand at each call, as the `Iterator<T>` defaults are (`spec/iterators.md`, IT9), and an impl block does not
 register them. A source whose impl is written in `std` (`ParRange`) would otherwise instantiate every consumer's body,
-with its `chunks` helper and its `Mutex` per output type, in every program that names `std`, and that count counts
-against the instance limit (`spec/inspect.md`, INS12). The behavior is the same: a call finds the default by name on
+with its `chunks` helper and its `Mutex` per output type, in every program that names `std`, and each instance
+costs compile time (`spec/inspect.md`, INS12). The behavior is the same: a call finds the default by name on
 the receiver's interface, and the arguments are checked the same way.
 
 Tests: `std/src/parallel.ct` (the calls), and `tests/inspect/golden/print_instances.golden`

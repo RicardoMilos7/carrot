@@ -61,6 +61,7 @@ struct CheckArgs {
     /// `--print-instances`: print the monomorphization report after a clean check.
     print_instances: bool,
     const_steps: Option<u64>,
+    instantiation_depth: Option<usize>,
     jobs: Option<usize>,
     diagnostics: DiagnosticOptions,
     explain_ownership: bool,
@@ -160,6 +161,10 @@ fn parse(argv: &[String]) -> Result<CheckArgs, String> {
                     .filter(|n| *n > 0)
                     .ok_or_else(|| format!("`--const-steps` needs a positive number of steps, got `{value}`"))?;
                 args.const_steps = Some(steps);
+            }
+            "--instantiation-depth" => {
+                let value = option_value(&mut it, inline, a, "a depth")?;
+                args.instantiation_depth = Some(crate::cli::parse_instantiation_depth(&value)?);
             }
             "--emit-index" => {
                 let value = option_value(&mut it, inline, "--emit-index", "a path")?;
@@ -267,6 +272,7 @@ pub(crate) fn run(argv: &[String]) -> ExitCode {
         mode: if args.tests || args.lib_only { EntryMode::Test } else { EntryMode::Build },
         diagnostics: &args.diagnostics,
         const_steps: args.const_steps,
+        instantiation_depth: args.instantiation_depth,
         emit_deps: None,
         // A CI gate gets a log even when the package is clean, like `carrot build` (`spec/diagnostics.md`, DG11).
         report_clean: true,
@@ -1263,6 +1269,7 @@ mod tests {
         assert_eq!(args.target, PathBuf::from("app"));
         assert!(!args.release && !args.tests);
         assert_eq!(args.const_steps, None);
+        assert_eq!(args.instantiation_depth, None);
         assert!(!args.explain_ownership && !args.explain);
         assert_eq!(args.format, None);
     }
@@ -1272,6 +1279,7 @@ mod tests {
         let args = parse(&argv(&["--tests", "app", "--release", "--const-steps=50", "--error-limit", "3"])).unwrap();
         assert!(args.release && args.tests);
         assert_eq!(args.const_steps, Some(50));
+        assert_eq!(parse(&argv(&["app", "--instantiation-depth", "9"])).unwrap().instantiation_depth, Some(9));
         assert_eq!(args.diagnostics.error_limit, Some(3));
     }
 
@@ -1305,6 +1313,8 @@ mod tests {
         assert!(parse(&argv(&["a", "--bogus"])).unwrap_err().contains("unknown option `--bogus`"));
         assert!(parse(&argv(&["a", "--release=yes"])).unwrap_err().contains("takes no value"));
         assert!(parse(&argv(&["a", "--const-steps", "0"])).unwrap_err().contains("positive number"));
+        assert!(parse(&argv(&["a", "--instantiation-depth", "0"])).unwrap_err().contains("positive number"));
+        assert!(parse(&argv(&["a", "--instantiation-depth=x"])).unwrap_err().contains("positive number"));
         assert!(parse(&argv(&["a", "--diagnostic-format", "xml"])).unwrap_err().contains("unknown diagnostic format"));
         assert!(
             parse(&argv(&["a", "--format", "xml", "--explain-ownership"]))

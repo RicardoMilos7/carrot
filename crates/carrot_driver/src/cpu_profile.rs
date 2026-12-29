@@ -1112,6 +1112,7 @@ pub(crate) fn run(rest: &[String]) -> ExitCode {
         mode,
         diagnostics: &diagnostics,
         const_steps: None,
+        instantiation_depth: None,
         emit_deps: None,
         report_clean: false,
         run_build_scripts: true,

@@ -404,7 +404,7 @@ nothing reaches warns at sync time instead of being silently kept.
 ## The manifest and the lockfile
 
 `carrot.toml` has a fixed schema: an unknown section or key is an error at its line, naming the closest known
-name. `[package]` carries `name`, `version`, `license`, `authors`, `description`, `repository`,
+name. `[package]` carries `name`, `version`, `instantiation-depth`, `license`, `authors`, `description`, `repository`,
 `homepage`, `readme`, `keywords`, `categories`, `include`, and `exclude`. Arrays and inline tables may span
 lines. There is no language edition to choose: an old `edition = "2027"` line is accepted and does nothing, and any other
 value is an error that says how to move the package.

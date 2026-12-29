@@ -189,7 +189,10 @@ impl Sema<'_> {
         if !item.check_body {
             return Vec::new();
         }
-        crate::fncx::infer_return(self, fi, diags)
+        self.globals.claim_requests(None);
+        let candidates = crate::fncx::infer_return(self, fi, diags);
+        self.globals.claim_requests(self.link_of_fn(fi));
+        candidates
     }
 
     /// A return type for a diagnostic: an `impl` type names its concrete type, which is what tells two apart.
