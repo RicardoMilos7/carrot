@@ -1,0 +1,60 @@
+use std.env
+use std.process.Command
+
+use harness.{find_carrot, is_file, join_path, parent_dir, repo_root}
+
+// Compatibility for toolchain managers installed before release packaging moved out of the test
+// driver (issue #2181): they build this driver and run `carrot_test_driver build_release ...`.
+// Forward that entry point to the new compiler's `release` command so `carrot toolchain update main`
+// still crosses the change, using the release compiler the manager built beside this driver.
+fn legacy_build_release(args: &List<String>): i32 {
+    let compiler = legacy_release_compiler()
+    if compiler.len() == 0 {
+        eprintln("error: cannot find the compiler for the legacy build_release command")
+        return 1
+    }
+    let mut command = Command.new(compiler.as_str())
+    command.arg("release")
+    let mut index: usize = 1
+    while index < args.len() {
+        command.arg(args[index].as_str())
+        index = index + 1
+    }
+    match command.status() {
+        Result.Ok(status) => {
+            if status.success() {
+                return 0
+            }
+            match status.code() {
+                Option.Some(code) => {
+                    if code <= 0 {
+                        1
+                    } else {
+                        code as i32
+                    }
+                }
+                Option.None => 1,
+            }
+        }
+        Result.Err(_) => {
+            eprintln("error: cannot run {} release", compiler)
+            1
+        }
+    }
+}
+
+fn legacy_release_compiler(): String {
+    match env.current_exe() {
+        Result.Ok(exe) => {
+            let release_dir = join_path(parent_dir(exe.as_str()).as_str(), "release")
+            for name in ["carrot", "carrot.exe"] {
+                let candidate = join_path(release_dir.as_str(), name)
+                if is_file(candidate.as_str()) {
+                    return candidate
+                }
+            }
+        }
+        Result.Err(_) => {}
+    }
+    find_carrot(repo_root().as_str())
+}

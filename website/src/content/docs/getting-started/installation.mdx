@@ -84,9 +84,10 @@ standard library, and every official package are compiled, smoke-tested, and ins
 `carrot +main build`, `run`, `test`, and `component add` work like a release. Building needs the same tools as
 building from source (listed below): the pinned Rust toolchain, LLVM 23 with its development files, a C compiler
 driver, and Python 3. `carrot toolchain update` without a name updates every installed channel, including `main`;
-when the branch has not moved it prints the installed version and builds nothing. After a successful or failed build,
-the downloaded source archive, unpacked source, and Cargo build directories are removed; only the local release root
-that `component add` reads is kept. Select it with `carrot +main ...` or make it the default with
+when the branch has not moved it prints the installed version and builds nothing. A manager installed before the
+current release pipeline still updates `main`: the new source forwards its legacy packaging step to `carrot release`
+and replaces the manager. After a successful or failed build, the downloaded source archive, unpacked source, and
+Cargo build directories are removed; only the local release root that `component add` reads is kept. Select it with `carrot +main ...` or make it the default with
 `carrot toolchain default main`. `carrot toolchain remove main` removes the toolchain and its local release root.
 While the build compiles the official packages, it prints a `compiling package` line naming each package as it
 starts, then prints lines for packaging, compressing, and checksumming each archive, so the long build shows its

@@ -158,8 +158,11 @@ packages (`spec/ctlib.md`, CL17), the optional components, and the archive layou
   `docs/releasing.md`): the release compiler, manager, and language server, smoke tests of build/run/test, the
   compiled `std` and official package bundle in `lib/carrot`, the official packages, and all four component archives
   with checksums into a local release root. That root is `dist/`, laid out as a release root, so installing the
-  toolchain checksums and verifies the archive, and `component add` later reads the component archives from it. After
-  a successful or failed install or update, the source archive, unpacked source (`src/`), Cargo build directory
+  toolchain checksums and verifies the archive, and `component add` later reads the component archives from it. A
+  manager installed before `carrot release` existed runs the source's test driver with its historical
+  `build_release` subcommand instead; the test driver's `build_release` forwards its arguments to the new compiler's
+  `release` command, so such a manager updates `main` and replaces itself with the new manager. After a successful or
+  failed install or update, the source archive, unpacked source (`src/`), Cargo build directory
   (`target/`), build home (`home/`), `archives/`, and staging directories are removed; only `dist/` remains (and
   after a failed update the previous `dist/` stays). `carrot release` needs what any release build needs: the pinned
   Rust toolchain, LLVM 23, a C compiler driver, and Python 3 for the pinned wgpu-native library. `CARROT_STATIC_LLVM`,
@@ -186,8 +189,9 @@ and their removal, targets, `install.sh` (or `install.ps1` on Windows) bootstrap
 fixture source archive, component add from the local release root, up-to-date and updated revisions keeping
 components, a failed update leaving the old toolchain, and remove/uninstall removing the build tree. The check uses a
 fixture builder named by the internal `CARROT_MAIN_BUILDER` environment variable in place of the real source build.
-`carrot_test_driver check_release` checks the release packaging: the manager in the compiler archive and the four
-component archives in `SHA256SUMS.<target>`.
+`carrot_test_driver check_release` checks the release packaging: the manager in the compiler archive, the four
+component archives in `SHA256SUMS.<target>`, and the test driver's historical `build_release` entry point forwarding
+to `carrot release`.
 
 ## Manual checklist
 

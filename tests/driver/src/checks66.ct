@@ -498,6 +498,39 @@ fn check_release(_args: &List<String>): i32 {
             checker.problems.push(format("Cargo.toml: '{}' is not a MAJOR.MINOR.PATCH version", manifest))
         }
 
+        // Managers installed before `carrot release` existed run the test driver's legacy
+        // `build_release` entry point; it must forward to the compiler's `release` command.
+        checker.bump()
+        match env.current_exe() {
+            Result.Ok(driver_exe) => {
+                let legacy_env = List<String>.from([format("CARROT={}", carrot)])
+                let legacy = run_command(
+                    driver_exe.as_str(),
+                    &List<String>.from(["build_release".to_string(), "--print-version".to_string()]),
+                    "",
+                    &legacy_env,
+                    "",
+                    300,
+                )
+                let legacy_version = strip_cr(legacy.stdout.as_str()).trim().to_string()
+                if legacy.code != Option.Some(0) || legacy_version.as_str() != manifest.as_str() {
+                    checker.problems.push(
+                        format(
+                            "carrot_test_driver build_release --print-version: '{}' (expected '{}'): {}",
+                            legacy_version,
+                            manifest,
+                            rstrip_nl66(strip_cr(legacy.stderr.as_str()).as_str()),
+                        ),
+                    )
+                }
+            }
+            Result.Err(_) => {
+                checker.problems.push(
+                    "carrot_test_driver build_release: cannot locate the test driver executable".to_string(),
+                )
+            }
+        }
+
         let fake = format("{}/fake-carrot", work)
         write_text(fake.as_str(), fake_carrot_text66(target.as_str()).as_str())
         let _ = set_permissions(fake.as_str(), 493)

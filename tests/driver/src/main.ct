@@ -17,6 +17,7 @@ fn is_runner_filter(first: str): bool {
     }
     for name in [
         "bench_regression",
+        "build_release",
         "fuzz",
         "gen_int_std",
         "gen_atomic_std",
