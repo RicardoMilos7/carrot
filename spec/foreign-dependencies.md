@@ -157,3 +157,8 @@ is terminated and reaped, and a timed-out live session cannot be reused or repla
 Report unsupported targets, incompatible selector/types, unavailable releases or matching artifacts, offline cache
 misses, lock drift, and invalid or unsupported generated bindings before running application code (E0316). Native
 Rust build grants remain E0260. Manifest syntax errors retain the ordinary manifest's file and line diagnostics.
+
+
+### Native npm and PyPI distribution bundles
+
+With an explicit host executable, `carrot build --bundle-foreign --locked -o <binary>` emits verified npm and PyPI runtime assets under `carrot.foreign/` next to that binary. `--offline` additionally requires cached, already pinned artifacts. The provider materializes only its known archive files and compiler-generated adapters; conflicting files in the destination fail closed. A generated runtime resolves asset keys from the actual executable path, never from the working directory or a fallback registry. Shipping compatible external runtimes, the executable and its intact resource directory is the distributor's responsibility. This mode does not change ordinary local builds or browser/WASI output.

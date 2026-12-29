@@ -93,6 +93,7 @@ export async function mountRadish({
     let backend = null;
     let app, observer, raf, previous, lastSize, eventText = "", size, frames = 0;
     let stopped = false, started = false, inGuest = false;
+    let nextTimer, parked = false, hinted = false, lossNotifies = false, detached;
     const intrinsic = new Map();
     const life = new win.AbortController();
     const access = createAccessibility(document, dispatch, label);
@@ -122,15 +123,40 @@ export async function mountRadish({
         if (result !== 0) throw new Error(`Radish browser ${operation} failed (status ${result})`);
     }
 
+    function clearTimer() {
+        if (nextTimer !== undefined) win.clearTimeout(nextTimer);
+        nextTimer = undefined;
+    }
     function schedule() {
+        clearTimer();
+        if (parked) { previous = undefined; parked = false; }
         if (raf === undefined && !stopped && document.visibilityState !== "hidden") {
             raf = win.requestAnimationFrame(frame);
         }
     }
 
+    function planFrame(status) {
+        if (!hinted || status === 3) { schedule(); return; }
+        let delay = call("radish_web_next_frame_ms");
+        if (!Number.isInteger(delay) || delay < -1) throw new Error("Invalid Radish wake deadline");
+        // Older generated GPU loaders have no device.lost notification.
+        if (backend === "webgpu" && !lossNotifies) delay = delay < 0 ? 250 : Math.min(delay, 250);
+        if (raf !== undefined) return; // A synchronous external callback asked for another frame.
+        if (delay < 0) { parked = true; return; }
+        if (delay < 17) { schedule(); return; }
+        nextTimer = win.setTimeout(() => { nextTimer = undefined; schedule(); }, delay);
+    }
+
     function dispatch(kind, x = 0, y = 0, a = 0, b = 0, payload = "") {
         if (stopped || !started || inGuest) return false;
         try {
+            // Apply old elapsed time before new input can install a timer. An
+            // indefinitely parked app has no clocks to advance.
+            if (nextTimer !== undefined && document.visibilityState !== "hidden") {
+                clearTimer();
+                frame(win.performance.now());
+                if (stopped) return false;
+            }
             eventText = payload;
             const result = call("radish_web_event", kind, x, y, a, b);
             if (kind !== 4 || result !== 1) expect(result, "event");
@@ -217,7 +243,7 @@ export async function mountRadish({
             }
             if (access.apply()) input.synchronize(active);
             announcements.publish();
-            schedule();
+            planFrame(status);
         } catch (error) { report(error); }
     }
 
@@ -225,6 +251,8 @@ export async function mountRadish({
         if (stopped) return;
         stopped = true;
         if (raf !== undefined) win.cancelAnimationFrame(raf);
+        clearTimer();
+        detached?.disconnect();
         observer?.disconnect();
         life.abort();
         input.close();
@@ -273,7 +301,10 @@ export async function mountRadish({
         if (typeof loader?.instantiate !== "function") throw new TypeError("Expected a generated Carrot browser loader");
         app = await loader.instantiate(source, {
             functions: callbacks,
-            webgpu: webgpu ? {gpu: gpu === undefined ? win.navigator.gpu : gpu, canvases: {radish: gpuCanvas}} : false,
+            webgpu: webgpu ? {gpu: gpu === undefined ? win.navigator.gpu : gpu, canvases: {radish: gpuCanvas},
+                onDeviceLossWatch() { lossNotifies = true; },
+                onDeviceLost() { if (hinted) dispatch(20); else schedule(); },
+            } : false,
         });
         if (stopped) {
             app.dispose();
@@ -324,6 +355,7 @@ export async function mountRadish({
         size = sizeFor(canvas, win);
         expect(call("radish_web_start", Math.max(1, size.width), Math.max(1, size.height), size.scale, flags), "mount");
         lastSize = size;
+        hinted = Boolean(app.hasExport?.("radish_web_next_frame_ms"));
         started = true;
         const ownedSignal = life.signal;
         if (win.ResizeObserver) {
@@ -331,7 +363,18 @@ export async function mountRadish({
             observer.observe(active);
         }
         win.addEventListener("resize", schedule, {signal: ownedSignal});
+        if (hinted) {
+            // Moving to a different display can change DPR without changing CSS size.
+            const watchScale = () => win.matchMedia?.(`(resolution: ${win.devicePixelRatio || 1}dppx)`)
+                ?.addEventListener("change", () => { watchScale(); schedule(); }, {once: true, signal: ownedSignal});
+            watchScale();
+            if (win.MutationObserver) {
+                detached = new win.MutationObserver(() => { if (!active.isConnected) dispose(); });
+                detached.observe(document, {subtree: true, childList: true});
+            }
+        }
         document.addEventListener("visibilitychange", () => {
+            clearTimer();
             previous = undefined;
             if (document.hidden) announcements.reset();
             dispatch(18, 0, 0, document.visibilityState === "hidden" ? 0 : 1);

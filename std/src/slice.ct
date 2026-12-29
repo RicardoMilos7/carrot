@@ -71,6 +71,18 @@ fn [T].starts_with(self, prefix: [T]): bool where T: Eq {
     true
 }
 
+/// Compares elements in order with `Eq`, without copying elements or allocating.
+/// The slice lengths must also match.
+/// ```
+/// let left = [1, 2, 3]
+/// let right = [1, 2, 3]
+/// assert(left[0..3].content_eq(right[0..3]))
+/// assert(!left[0..2].content_eq(right[0..3]))
+/// ```
+fn [T].content_eq(self, other: [T]): bool where T: Eq {
+    self.len() == other.len() && self.starts_with(other)
+}
+
 /// Whether the slice ends with the elements of `suffix`.
 ///
 /// ```
@@ -851,6 +863,17 @@ priv fn show_slice_arrays(xs: [i32]) {
         i = i + 1
     }
     testout.line(format("{}", out))
+}
+
+test "slice content equality" {
+    let a = [String.from("a"), String.from("b")]
+    let b = [String.from("a"), String.from("b")]
+    let c = [String.from("a"), String.from("c")]
+    assert(a[0..2].content_eq(b[0..2]))?
+    assert(!a[0..2].content_eq(c[0..2]))?
+    assert(!a[0..1].content_eq(b[0..2]))?
+    assert(a[0..0].content_eq(c[0..0]))?
+    assert_eq(a[0].as_str(), "a")?
 }
 
 test "slice arrays" {

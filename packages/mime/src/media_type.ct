@@ -205,6 +205,12 @@ priv fn parse_params(text: str, start: usize): Result<List<MediaParam>, MimeErro
 
 /// A MIME disposition token and its parameters. Only names are folded to lowercase.
 /// Quoted values retain case and UTF-8; a quoted-pair contributes its escaped byte.
+///
+/// ```
+/// # use mime
+/// let form = mime.Disposition.parse("FORM-DATA; name=notes").unwrap()
+/// assert_eq(form.kind.as_str(), "form-data")
+/// ```
 struct Disposition : Clone, Eq, Debug {
     kind: String,
     params: List<MediaParam>,
@@ -231,6 +237,13 @@ Disposition {
     }
 
     /// Looks up a disposition parameter without interpreting its value as a local filename.
+    ///
+    /// ```
+    /// # use mime
+    /// let form = mime.Disposition.parse("form-data; NAME=Notes").unwrap()
+    /// assert_eq(form.param("name").unwrap().as_str(), "Notes")
+    /// assert(form.param("filename").is_none())
+    /// ```
     fn param(&self, name: str): Option<String> {
         for p in self.params.iter() {
             if p.name.eq_ignore_ascii_case(name) {

@@ -172,9 +172,12 @@ export function createWebGpuHost(options = {}) {
             if (state.errors.length === 16) state.errors.shift();
             state.errors.push(message(event.error));
         });
-        // The lost promise is informational; never re-enter guest code.
+        // Hosts can sleep indefinitely instead of polling the guest for device loss.
+        // Settle state first and notify from the promise microtask, never inside a Wasm call.
+        options.onDeviceLossWatch?.();
         void device.lost.then(info => {
             state.lost = info.message || `WebGPU device lost: ${info.reason}`;
+            if (!closed) options.onDeviceLost?.();
         });
         return state;
     }

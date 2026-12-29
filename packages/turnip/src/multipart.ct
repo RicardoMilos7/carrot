@@ -392,8 +392,12 @@ priv fn part_from(headers: str): Result<Part, Error> {
         let field = line[0..colon].trim()
         let value = line[colon + 1..line.len()].trim()
         if field.eq_ignore_ascii_case("Content-Disposition") {
-            let Result.Ok(disposition) = mime.Disposition.parse(value) else {
-                return Result.Err(bad("invalid Content-Disposition parameters"))
+            let disposition = match mime.Disposition.parse(value) {
+                Result.Ok(parsed) => parsed,
+                Result.Err(reason) => {
+                    drop(reason)
+                    return Result.Err(bad("invalid Content-Disposition parameters"))
+                }
             }
             if disposition.kind.as_str() != "form-data" {
                 return Result.Err(bad("a part needs a form-data disposition"))
@@ -422,19 +426,23 @@ Multipart : FromRequest {
         let kind = req.content_type() orelse ""
         let is_form =
             req.media_type().map(|t: str|: bool { t.eq_ignore_ascii_case("multipart/form-data") }) orelse false
-        let Result.Ok(boundary) = mime.parse_boundary(kind) else {
-            return Result.Err(
-                Error
-                    .new(Status.UNSUPPORTED_MEDIA_TYPE, "unsupported_media_type", "Unsupported Media Type")
-                    .with_detail("the body must be multipart/form-data"),
-            )
-        }
         if !is_form {
             return Result.Err(
                 Error
                     .new(Status.UNSUPPORTED_MEDIA_TYPE, "unsupported_media_type", "Unsupported Media Type")
                     .with_detail("the body must be multipart/form-data"),
             )
+        }
+        let boundary = match mime.parse_boundary(kind) {
+            Result.Ok(parsed) => parsed,
+            Result.Err(reason) => {
+                drop(reason)
+                return Result.Err(
+                    Error
+                        .new(Status.UNSUPPORTED_MEDIA_TYPE, "unsupported_media_type", "Unsupported Media Type")
+                        .with_detail("the body must be multipart/form-data"),
+                )
+            }
         }
         if let Option.Some(read) = req.get<ReadParts>() {
             if let Option.Some(form) = read.cell.get().lock(|m|: Option<Multipart> { m.take() }) {

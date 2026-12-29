@@ -55,3 +55,5 @@ export function ordered(row) {
   if (row === 3) return "mistyped";
   return counter;
 }
+// A callable can carry library metadata named "apply"; batching still uses its actual call operation.
+ordered.apply = false;

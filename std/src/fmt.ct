@@ -1126,6 +1126,29 @@ priv fn debug_result<T: Debug, E: Debug>(r: &Result<T, E>, f: &mut Formatter) {
     }
 }
 
+// Each sequence borrows its elements, including non-Copy values, without constructing a List.
+priv fn debug_array<T: Debug, const N: usize>(value: &[T; N], f: &mut Formatter) {
+    f.write_str("[")
+    for i in 0..N {
+        if i != 0 {
+            f.write_str(", ")
+        }
+        value[i].debug(f)
+    }
+    f.write_str("]")
+}
+
+priv fn debug_slice<T: Debug>(value: [T], f: &mut Formatter) {
+    f.write_str("[")
+    for i in 0..value.len() {
+        if i != 0 {
+            f.write_str(", ")
+        }
+        value[i].debug(f)
+    }
+    f.write_str("]")
+}
+
 priv fn debug_heap<T: Debug>(h: &Heap<T>, f: &mut Formatter) {
     (**h).debug(f)
 }

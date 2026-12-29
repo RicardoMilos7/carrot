@@ -1,7 +1,7 @@
 //! Explicit, one-shot calls to trusted local JavaScript modules on Node or Bun.
 use std.fs
 use std.io.IoErrorKind
-use std.path.Path
+use std.path.{Path, executable_resource}
 use std.rw.Read
 use std.time.Duration
 
@@ -15,6 +15,7 @@ const LIMIT: usize = 1048576
 
 error enum JavascriptError {
     Configuration "use absolute paths to the Node/Bun executable and the local JavaScript module",
+    Asset { path: String } "cannot locate the verified JavaScript asset: {path}",
     InputLimit "JavaScript input is larger than 1 MiB",
     Export "the local module does not export the requested function",
     ResultType "the JavaScript function must return Uint8Array",
@@ -38,13 +39,21 @@ struct LocalModule {
 
 LocalModule {
     fn new(executable: str, module_path: str, function: str): Result<LocalModule, JavascriptError> {
-        if !Path.new(executable).is_absolute() || !Path.new(module_path).is_absolute() || function.len() == 0 {
+        let resolved = if module_path.starts_with("carrot.foreign/npm-") {
+            match executable_resource(module_path) {
+                Result.Ok(asset) => asset,
+                Result.Err(_) => return Result.Err(JavascriptError.Asset { path: module_path.to_string() }),
+            }
+        } else {
+            Path.new(module_path)
+        }
+        if !Path.new(executable).is_absolute() || !resolved.is_absolute() || function.len() == 0 {
             return Result.Err(JavascriptError.Configuration)
         }
         Result.Ok(
             LocalModule {
                 executable: executable.to_string(),
-                module_path: module_path.to_string(),
+                module_path: resolved.as_str().to_string(),
                 function: function.to_string(),
             },
         )

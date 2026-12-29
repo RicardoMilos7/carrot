@@ -46,8 +46,13 @@ impl Sema<'_> {
     fn use_ready(&self, module: usize, u: &ast::UseDecl) -> bool {
         let names: Vec<String> = u.path.iter().map(|i| i.name.clone()).collect();
         if !u.items.is_empty() {
-            let Some(target) = self.globals.resolve_module_path(module, &names) else { return false };
-            return u.items.iter().all(|item| self.item_exported(target, &item.name));
+            let target = self.globals.resolve_module_path(module, &names);
+            return u.items.iter().all(|item| {
+                let mut path = names.clone();
+                path.push(item.name.clone());
+                self.globals.resolve_module_path(module, &path).is_some()
+                    || target.is_some_and(|target| self.item_exported(target, &item.name))
+            });
         }
         if self.globals.resolve_module_path(module, &names).is_some() {
             return true;
@@ -74,14 +79,37 @@ impl Sema<'_> {
         // A package's root module re-exports what it imports, unless the import is `priv use` (issue #79).
         let reexport = !u.is_priv && self.globals.packages[self.globals.package_of(module)].root_module == Some(module);
 
-        // `use path.{a, b}`: every listed name is an item of the module.
+        // `use path.{a, b}`: resolve each entry as its corresponding individual import.
+        // This also allows grouping submodules of rootless packages such as std.
         if !u.items.is_empty() {
-            let Some(target) = self.globals.resolve_module_path(module, &names) else {
+            let target = self.globals.resolve_module_path(module, &names);
+            // Retain the single actionable package-loading diagnostic for an unavailable dependency.
+            if target.is_none()
+                && !self.globals.packages[self.globals.package_of(module)].deps.contains_key(&names[0])
+                && !u.items.iter().any(|item| {
+                    let mut path = names.clone();
+                    path.push(item.name.clone());
+                    self.globals.resolve_module_path(module, &path).is_some()
+                })
+            {
                 self.unknown_module(module, &names, u.span, diags);
                 return;
-            };
+            }
             for item in &u.items {
-                self.import_item(module, target, item, reexport, diags);
+                let mut path = names.clone();
+                path.push(item.name.clone());
+                // Preserve grouped item lookup, even when a sibling module has the same name.
+                if let Some(target) = target
+                    && self.item_exported(target, &item.name)
+                {
+                    self.import_item(module, target, item, reexport, diags);
+                } else if let Some(submodule) = self.globals.resolve_module_path(module, &path) {
+                    self.bind_module(module, item.clone(), submodule, reexport, item.span, diags);
+                } else if let Some(target) = target {
+                    self.import_item(module, target, item, reexport, diags);
+                } else {
+                    self.unknown_module(module, &path, item.span, diags);
+                }
             }
             return;
         }

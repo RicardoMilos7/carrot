@@ -181,6 +181,7 @@ crate::codec_enum!(Builtin {
     120 => Crc32Blocks,
     121 => Crc32cBlocks,
     122 => PackageVersion,
+    130 => ReadDirBytes,
 });
 crate::codec_enum!(BrowserOp {
     0 => Call,
@@ -197,7 +198,7 @@ crate::codec_enum!(SimdOp {
     20 => Sum, 21 => Product, 22 => MinReduce, 23 => MaxReduce, 24 => AndReduce,
     25 => OrReduce, 26 => XorReduce, 27 => Min, 28 => Max, 29 => Abs,
     30 => SaturatingAdd, 31 => SaturatingSub, 32 => Sqrt, 33 => MulAdd, 34 => Floor,
-    35 => Ceil, 36 => Round, 37 => Trunc, 38 => Reverse, 39 => Cast,
+    35 => Ceil, 36 => Round, 37 => Trunc, 38 => Reverse, 39 => Cast, 40 => CountOnes,
 });
 crate::codec_enum!(AtomicWidth {
     0 => W32,

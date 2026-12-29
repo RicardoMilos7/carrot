@@ -8,7 +8,7 @@
 
 use cstring.{CString, WideCString, full_path_name}
 use encoding.from_utf16
-use env.current_dir
+use env.{current_dir, current_exe}
 use fmt.{Debug, Display, Formatter}
 use io.{IoError, IoErrorKind, write_file}
 use target.{Os, os}
@@ -592,6 +592,49 @@ fn absolute(path: str): Result<Path, IoError> {
         Result.Ok(dir) => Result.Ok(Path { text: absolute_unix(dir.as_str(), path), is_windows: false }),
         Result.Err(_) => Result.Err(failure(IoErrorKind.NotFound)),
     }
+}
+
+/// Locate a plain relative resource name next to the running native executable, independent of the working directory.
+/// The result must exist. Absolute paths, empty components, backslashes, drive names and parent traversal are rejected.
+/// This is resource discovery, not a sandbox: install an application and its resources in a trusted directory.
+///
+/// ```
+/// assert(executable_resource("../not-an-app-resource").is_err())
+/// assert(executable_resource("/etc").is_err())
+/// ```
+fn executable_resource(relative: str): Result<Path, IoError> {
+    let bad = |kind: IoErrorKind|: IoError { IoError.Read { path: relative.to_string(), kind, os_code: Option.None } }
+    if relative.len() == 0
+        || relative.find('\0').is_some()
+        || relative.find('\\').is_some()
+        || relative.find(':').is_some() {
+        return Result.Err(bad(IoErrorKind.InvalidInput))
+    }
+    let mut start: usize = 0
+    for end in 0..=relative.len() {
+        if end == relative.len() || relative.as_bytes()[end] == SLASH {
+            let part = relative[start..end]
+            if part.len() == 0 || part == "." || part == ".." {
+                return Result.Err(bad(IoErrorKind.InvalidInput))
+            }
+            start = end + 1
+        }
+    }
+    let exe = match current_exe() {
+        Result.Ok(exe) => exe,
+        Result.Err(_) => return Result.Err(bad(IoErrorKind.NotFound)),
+    }
+    let parent = match Path.new(exe.as_str()).parent() {
+        Option.Some(parent) => parent,
+        Option.None => return Result.Err(bad(IoErrorKind.NotFound)),
+    }
+    let path = parent.join(relative)
+    if !path.exists() {
+        return Result.Err(
+            IoError.Read { path: path.as_str().to_string(), kind: IoErrorKind.NotFound, os_code: Option.None },
+        )
+    }
+    Result.Ok(path)
 }
 
 /// `path` below the absolute `base`, by Unix rules: one separator between names, no `.`, and every `..` kept. A

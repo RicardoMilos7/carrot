@@ -7,7 +7,7 @@ enum LayoutDirection : Copy, Clone, Eq, Debug {
     Rtl,
 }
 
-/// Built-in text for notices, command palettes and spin boxes. Spin-box
+/// Built-in text for notices, command palettes and numeric editors. Spin-box
 /// labels are templates that the widget fills with the caller's name or
 /// range; plain labels are used as provided.
 ///
@@ -33,18 +33,42 @@ enum UiText : Copy, Clone, Eq, Debug {
     SpinInvalid,
     /// Invalid-draft hint. Include `{min}` and `{max}` once each.
     SpinRangeHint,
+    TimePlaceholder,
+    TimeRangeHint,
+    TimeInvalid,
+    TimeOutside,
+    TimeApply,
+    TimeCancel,
+    TimeMinusHour,
+    TimeMinusMinute,
+    TimePlusMinute,
+    TimePlusHour,
+    TimeApplyName,
+    TimeCancelName,
+    TimeMinusHourName,
+    TimeMinusMinuteName,
+    TimePlusMinuteName,
+    TimePlusHourName,
 }
 
 UiText {
     priv fn valid_template(&self, label: str): bool {
         let slots: usize = match *self {
-            UiText.SpinDecrease | UiText.SpinIncrease | UiText.SpinInvalid => {
+            UiText.SpinDecrease
+                | UiText.SpinIncrease
+                | UiText.SpinInvalid
+                | UiText.TimeApplyName
+                | UiText.TimeCancelName
+                | UiText.TimeMinusHourName
+                | UiText.TimeMinusMinuteName
+                | UiText.TimePlusMinuteName
+                | UiText.TimePlusHourName => {
                 if label.find_all(r"{title}").count() != 1 {
                     return false
                 }
                 1
             }
-            UiText.SpinRangeHint => {
+            UiText.SpinRangeHint | UiText.TimeRangeHint => {
                 if label.find_all(r"{min}").count() != 1 || label.find_all(r"{max}").count() != 1 {
                     return false
                 }
@@ -69,6 +93,22 @@ UiText {
             UiText.SpinIncrease => 9,
             UiText.SpinInvalid => 10,
             UiText.SpinRangeHint => 11,
+            UiText.TimePlaceholder => 12,
+            UiText.TimeRangeHint => 13,
+            UiText.TimeInvalid => 14,
+            UiText.TimeOutside => 15,
+            UiText.TimeApply => 16,
+            UiText.TimeCancel => 17,
+            UiText.TimeMinusHour => 18,
+            UiText.TimeMinusMinute => 19,
+            UiText.TimePlusMinute => 20,
+            UiText.TimePlusHour => 21,
+            UiText.TimeApplyName => 22,
+            UiText.TimeCancelName => 23,
+            UiText.TimeMinusHourName => 24,
+            UiText.TimeMinusMinuteName => 25,
+            UiText.TimePlusMinuteName => 26,
+            UiText.TimePlusHourName => 27,
         }
     }
 
@@ -86,6 +126,22 @@ UiText {
             UiText.SpinIncrease => r"Increase {title}",
             UiText.SpinInvalid => r"Invalid {title}",
             UiText.SpinRangeHint => r"Enter a whole number from {min} to {max}, or Escape to cancel",
+            UiText.TimePlaceholder => "HH:MM",
+            UiText.TimeRangeHint => r"24-hour time, {min} to {max}. Up and Down adjust one minute. Page keys adjust one hour.",
+            UiText.TimeInvalid => "Enter a time as HH:MM.",
+            UiText.TimeOutside => "Outside the allowed times.",
+            UiText.TimeApply => "Apply",
+            UiText.TimeCancel => "Cancel",
+            UiText.TimeMinusHour => "-1 h",
+            UiText.TimeMinusMinute => "-1 m",
+            UiText.TimePlusMinute => "+1 m",
+            UiText.TimePlusHour => "+1 h",
+            UiText.TimeApplyName => r"Apply {title}",
+            UiText.TimeCancelName => r"Cancel {title} edit",
+            UiText.TimeMinusHourName => r"Subtract one hour for {title}",
+            UiText.TimeMinusMinuteName => r"Subtract one minute for {title}",
+            UiText.TimePlusMinuteName => r"Add one minute for {title}",
+            UiText.TimePlusHourName => r"Add one hour for {title}",
         }
     }
 }
@@ -107,7 +163,7 @@ UiLocale {
     }
 
     /// Reject blank, multiline, NUL-containing or oversized labels without
-    /// changing the previous entry. Spin-box templates must include the
+    /// changing the previous entry. Action-name and range templates must include the
     /// documented placeholders exactly once, in any order, with no other
     /// braces. Use `clear` to return to the default.
     ///

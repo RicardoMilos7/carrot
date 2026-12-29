@@ -129,7 +129,7 @@ def verify(carrot, root):
     env = {**os.environ, "CARROT_JOBS": "1", "CARROT_FOREIGN_TEST_MARKER": os.fspath(marker)}
     env.setdefault("CARROT_PACKAGES", os.fspath(ROOT / "packages"))
     decl = f'\n[foreign.npm]\nhello = {{ package = "carrot-probe", version = "^1.2", registry = "{mirror.as_uri()}/" }}\n'
-    native = project(root / "native", 'use hello.greeting\nfn main() { println("{}", greeting("café".to_string()).unwrap()) }\n', decl)
+    native = project(root / "native", 'use hello.greeting\nfn main(): Result<()> { println("{}", greeting("café".to_string())?); Result.Ok(()) }\n', decl)
     manifest = (native / "carrot.toml").read_bytes()
     lock = native / "carrot.foreign.lock"
 
@@ -187,6 +187,29 @@ def verify(carrot, root):
     assert not marker.exists(), "build executed the package"
     assert "Hello, café" in run([carrot, "run", ".", "--locked", "--offline"], native, env)
     assert marker.read_text(encoding="utf-8") == "runtime only"
+    # Ship only the binary and locked sidecars. Neither the old project nor its registry is in the
+    # launch CWD; a missing resource must be named, not silently taken from the remaining cache.
+    suffix = ".exe" if os.name == "nt" else ""
+    bundle = root / "install a"
+    app = bundle / ("greet" + suffix)
+    command = [carrot, "build", ".", "--bundle-foreign", "--locked", "--offline", "-o", app]
+    marker.unlink()
+    run(command, native, env)
+    run(command, native, env)
+    assert not marker.exists(), "staging executed package code"
+    gone = native.rename(root / "old source")
+    relocated = bundle.rename(root / "install b")
+    try:
+        assert "Hello, café" in run([relocated / app.name], root, env)
+        payload, = (relocated / "carrot.foreign").glob("npm-hello-*")
+        (payload / "adapter.mjs").rename(payload / "missing.mjs")
+        assert payload.name in run([relocated / app.name], root, env, fails=True)
+        (payload / "missing.mjs").rename(payload / "adapter.mjs")
+    finally:
+        gone.rename(native)
+        relocated.rename(bundle)
+    (bundle / "carrot.foreign" / payload.name / "extra.js").write_text("extra", encoding="utf-8")
+    assert "unexpected foreign bundle file" in run(command, native, env, fails=True)
     archives = list((native / "target").rglob(digest + ".tgz"))
     assert len(archives) == 1
     archives[0].write_bytes(archives[0].read_bytes() + b"changed")

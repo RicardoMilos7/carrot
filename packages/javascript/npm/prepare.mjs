@@ -430,9 +430,15 @@ export async function prepare(request, out) {
       await checkTree(runtime, copy);
     }
   } else if (browser) { browserModules(entry, source); }
+  const bundle = !!(request.bundle && !browser && request.build);
+  const files = [];
+  if (bundle) for (const [slot, record] of graph)
+    for (const [path, bytes] of record.files) files.push({path: "modules/" + slot + "/" + path, sha256: hash(bytes)});
   const adapter = join(dest, "adapter.mjs");
   if (!browser && bindings.items.length && request.build) {
-    await ensureExact(join(dest, "runtime.mjs"), await readFile(new URL("adapter.mjs", import.meta.url)));
+    const runtime = await readFile(new URL("adapter.mjs", import.meta.url));
+    await ensureExact(join(dest, "runtime.mjs"), runtime);
+    if (bundle) files.push({path:"runtime.mjs",sha256:hash(runtime)});
     const commonJs = entry.endsWith(".cjs") || entry.endsWith(".js") && source.manifest.type !== "module";
     let js = `import * as module from ${JSON.stringify("./modules/node_modules/" + archiveSpecifier(name + "/" + entry))};\n`
       + `import {checkedOperations} from "./runtime.mjs";\n`
@@ -441,11 +447,12 @@ export async function prepare(request, out) {
       js += `const f${i}=ops[${JSON.stringify(op.name)}]; export {f${i} as ${JSON.stringify(op.name)}};\n`;
     }
     await ensureExact(adapter, js);
+    if (bundle) files.push({path:"adapter.mjs",sha256:hash(js)});
   }
   const generatedNames = new Set([
     ...bindings.items.map(item => item.name),
     ...bindings.records.map(record => declarationName(record.name)),
-    "NpmPending","npm_entry_path","npm_module",
+    "NpmPending","npm_entry_path","npm_module","npm_runtime_entry_path",
   ]);
   const declarations = [
     ...bindings.items.map(item => [item.name,item.origin]),
@@ -477,11 +484,15 @@ export async function prepare(request, out) {
   const origin = definitions.get(dts) ?? null;
   const entryPath = !browser ? join(dest, "modules", "node_modules", name, entry) : null;
   const expressFacade = !browser && name === "express" && sub === "." && semver(source.manifest.version)?.core[0] === 5;
-  const generated = carrotBindings(bindings, {alias, browser, adapter, node: process.execPath, entryPath, expressFacade});
+  const id = "npm-" + alias + "-" + stamp;
+  const bundlePrefix = bundle ? "carrot.foreign/" + id + "/" : null;
+  const generated = carrotBindings(bindings, {alias, browser, adapter, node: process.execPath, entryPath, expressFacade,
+    bundlePrefix, entryKey: bundle ? "modules/node_modules/" + name + "/" + entry : null});
   const inputs = lock.map(x => join(cache, x.sha256 + ".tgz"));
   inputs.push(...definitions.values());
   return {source: generated, artifacts: lock, origin, inputs, browser: browserAdapter,
     runtime: !browser && request.build ? join(dest, "modules") : null, entry,
+    bundle: bundle ? {stamp, files} : null,
     origins: declarations.map(([item,source]) => ({item,file:definitions.get(source.file),line:source.line,column:source.column}))};
 }
 

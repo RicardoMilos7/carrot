@@ -466,6 +466,8 @@ impl FnCx<'_> {
             // A value of type `!` never exists, so there is nothing to write; the expression itself diverges.
             Ty::Never => e,
             Ty::Heap(_, _) => self.generic_format("debug_heap", e, f_name, span),
+            Ty::Array(..) => self.generic_format("debug_array", e, f_name, span),
+            Ty::Slice(..) => self.generic_format("debug_slice", e, f_name, span),
             Ty::Tuple(ts) => {
                 let name = format!("debug_tuple{}", ts.len());
                 self.generic_format(&name, e, f_name, span)

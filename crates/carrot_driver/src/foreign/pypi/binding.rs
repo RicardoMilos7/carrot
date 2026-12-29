@@ -288,7 +288,7 @@ fn signature(text: &str, known: &BTreeSet<String>) -> Result<Function, String> {
     let name = name.trim();
     if !identifier(name)
         || TokenKind::keyword(name).is_some()
-        || matches!(name, "call" | "distribution" | "python_import_path")
+        || matches!(name, "call" | "distribution" | "python_import_path" | "python_runtime_import_path")
     {
         return Err("private, reserved or nonportable function name".into());
     }
@@ -662,6 +662,7 @@ fn select<'a>(module: &str, sampled: &'a BTreeMap<String, Vec<u8>>) -> Result<Op
 }
 
 pub(super) struct Generated {
+    pub bundle: Option<String>,
     pub source: String,
     pub adapter: String,
     pub origin: Option<String>,
@@ -675,6 +676,7 @@ pub(super) fn generate(
     adapter: &Path,
     interpreter: &str,
     python: &str,
+    bundle: Option<(&str, &str)>,
 ) -> Result<Generated, String> {
     let chosen = select(module, sampled)?;
     let (records, mut skipped) =
@@ -728,19 +730,7 @@ pub(super) fn generate(
         let reason = reason.chars().filter(|c| !c.is_control()).take(240).collect::<String>();
         let _ = writeln!(ct, "// Skipped {reason}");
     }
-    let _ = writeln!(
-        ct,
-        "\n/// Open the exact pinned CPython runtime with the isolated dependency wheels.\nfn distribution(): Result<Module> {{\n    Module.open_distribution({}, {}, {}, {})\n}}",
-        carrot_literal(interpreter),
-        carrot_literal(adapter),
-        carrot_literal(site),
-        carrot_literal(python)
-    );
-    let _ = writeln!(
-        ct,
-        "\n/// Directory containing the verified, isolated wheel import root.\nfn python_import_path(): str {{ {} }}",
-        carrot_literal(site)
-    );
+    let header_at = ct.len();
     ct.push_str(
         "\npriv struct CarrotPythonCall<T>: Serialize {\n    name: String,\n    arguments: T,\n}\n\n\
         /// Call a public module function with an explicit input and output schema.\n\
@@ -850,7 +840,45 @@ pub(super) fn generate(
         let _ = writeln!(py, "    return convert({}, output, True)", f.output.py());
     }
     handles::emit(&classes, &mut ct, &mut py);
-    Ok(Generated { source: ct, adapter: py, origin, origins })
+    let mut header = String::new();
+    let bundle = bundle.map(|(alias, graph)| {
+        format!("pypi-{alias}-{}", super::digest(format!("{graph}:{}", super::digest(py.as_bytes())).as_bytes()))
+    });
+    if let Some(id) = bundle.as_ref() {
+        let adapter_key = carrot_literal(&format!("carrot.foreign/{id}/adapter.py"));
+        let site_key = carrot_literal(&format!("carrot.foreign/{id}/site"));
+        let _ = writeln!(
+            header,
+            "\nuse std.path.executable_resource\n\n/// Executable-relative resource key for the pinned, isolated wheel import root.\nfn python_import_path(): str {{ {site_key} }}"
+        );
+        let _ = writeln!(
+            header,
+            "\n/// Absolute path of this application's isolated wheel payload.\nfn python_runtime_import_path(): Result<String> {{ Result.Ok(executable_resource(python_import_path())?.as_str().to_string()) }}"
+        );
+        let _ = writeln!(
+            header,
+            "\n/// Open the exact pinned CPython runtime with the executable's isolated dependency wheels.\nfn distribution(): Result<Module> {{\n    let adapter = executable_resource({adapter_key})?\n    let site = python_runtime_import_path()?\n    Module.open_distribution({}, adapter.as_str(), site.as_str(), {})\n}}",
+            carrot_literal(interpreter),
+            carrot_literal(python)
+        );
+    } else {
+        let _ = writeln!(
+            header,
+            "\n/// Open the exact pinned CPython runtime with the isolated dependency wheels.\nfn distribution(): Result<Module> {{\n    Module.open_distribution({}, {}, {}, {})\n}}",
+            carrot_literal(interpreter),
+            carrot_literal(adapter),
+            carrot_literal(site),
+            carrot_literal(python)
+        );
+        let _ = writeln!(
+            header,
+            "\n/// Directory containing the verified, isolated wheel import root.\nfn python_import_path(): str {{ {} }}",
+            carrot_literal(site)
+        );
+        header.push_str("\n/// Absolute path to the locked wheel import root.\nfn python_runtime_import_path(): Result<String> { Result.Ok(python_import_path().to_string()) }\n");
+    }
+    ct.insert_str(header_at, &header);
+    Ok(Generated { source: ct, adapter: py, origin, origins, bundle })
 }
 
 #[cfg(test)]
@@ -938,7 +966,7 @@ mod tests {
         let path = format!(r"\\?\C:\agent\{{work}}\{}\site", "x".repeat(252));
         let adapter = format!("{path}\\adapter.py");
         let generated =
-            generate("demo", &BTreeMap::new(), Path::new(&path), Path::new(&adapter), "", "3.12.16").unwrap();
+            generate("demo", &BTreeMap::new(), Path::new(&path), Path::new(&adapter), "", "3.12.16", None).unwrap();
         assert!(path.len() > 260);
         let escaped_site = literal(&path).replace("{work}", "{{work}}");
         assert!(generated.source.contains(&escaped_site));

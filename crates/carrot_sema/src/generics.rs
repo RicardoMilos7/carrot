@@ -1386,6 +1386,7 @@ impl Globals {
             Ty::Unit => debug,
             Ty::Heap(t, _) => debug && part(t),
             Ty::Tuple(ts) => debug && (2..=4).contains(&ts.len()) && ts.iter().all(part),
+            Ty::Array(t, _) | Ty::Slice(t) => debug && part(t),
             Ty::Struct(_) | Ty::Enum(_) => return None,
             _ => false,
         })

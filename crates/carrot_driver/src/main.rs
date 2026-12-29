@@ -157,6 +157,7 @@ pub(crate) struct Args {
     /// Use a profile (`*.profraw` or `*.profdata`) for profile-guided optimization.
     pub(crate) pgo_use: Option<PathBuf>,
     pub(crate) output: Option<PathBuf>,
+    pub(crate) bundle_foreign: bool,
     pub(crate) emit_ir: Option<PathBuf>,
     /// `--emit <kinds>`: the artifacts to write next to the output (`carrot build` only).
     pub(crate) emit: Vec<emit::EmitKind>,
@@ -357,6 +358,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
             _ => (raw.as_str(), None),
         };
         match a {
+            "--bundle-foreign" => args.bundle_foreign = flag_without_value(a, inline)?,
             "--release" => args.release = flag_without_value(a, inline)?,
             "--backend" if matches!(args.command.as_str(), "build" | "run" | "test") => {
                 let name = option_value(&mut it, inline, a, "a backend name")?;
@@ -664,6 +666,18 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
             _ if args.command == "fuzz" && args.fuzz_name.is_none() => args.fuzz_name = Some(a.to_string()),
             _ => return Err(format!("unexpected argument `{a}`")),
         }
+    }
+    if args.bundle_foreign
+        && (args.command != "build"
+            || !args.locked
+            || args.output.is_none()
+            || args.lib_only
+            || args.all_targets
+            || args.bins
+            || args.examples
+            || args.cross.is_some())
+    {
+        return Err("--bundle-foreign requires a native host executable build with --locked and -o <executable>".into());
     }
     if args.release {
         match &args.profile_name {
@@ -1405,6 +1419,12 @@ fn code_list() -> String {
 /// package outside a workspace is built as before, into the working directory. A member's executable goes under its
 /// own `target/carrot/<profile>/`. The first build that fails stops the command.
 fn build(args: &Args, options: &CompileOptions) -> ExitCode {
+    if args.bundle_foreign
+        && let Err(why) = foreign::bundle::configure(args.output.as_deref().unwrap())
+    {
+        eprintln!("error: {why}");
+        return ExitCode::from(1);
+    }
     if let Some(format) = args.timings {
         let out_path = args.timings_out.clone().unwrap_or_else(|| timings::default_output_path(&args.target, format));
         timings::begin(format, out_path, options.profile.name.clone());

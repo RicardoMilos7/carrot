@@ -83,6 +83,8 @@ with the same records, order, and serial error line, column, record index, and f
 
 The `netcdf` reader recognizes both classic and 64-bit-offset NetCDF-3 datasets. A sole record variable is packed between records, unlike multiple interleaved record variables. Raw numeric hyperslabs preserve NaNs. An unpacked hyperslab returns `None` if and only if a sample matches its declared fill value, including a declared NaN.
 
+To read a slice of a large or sparse file, open it with `let mut grid = netcdf.Dataset.open(path)?`. Call `grid.read_f64_hyperslab("sensor", start, count)?` with one coordinate per dimension. The seekable reader keeps metadata and decodes only the requested rows; a small slice does not allocate the whole file. Header memory (16 MiB cap by default) and returned samples (default limit 16,777,216) are independently bounded. Use `Dataset.from_bytes` only when you want an owned copy of an existing byte buffer. See the [NetCDF API](/api/netcdf/index.html).
+
 ## Inspect Excel worksheets
 
 `xlsx.Workbook.open(path)` reads sparse cells without filling every missing row or column. `sheet.cell("F7")` uses standard A1 addresses even when the file omits a reference after an explicit cell. Contradictory or backward coordinates are rejected. Shared, inline, and rich text decode OOXML escaped UTF-16 units exactly once: an escaped underscore does not turn literal text into a control character.

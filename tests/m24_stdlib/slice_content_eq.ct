@@ -1,0 +1,8 @@
+//@ run
+//> true false false true
+fn main() {
+    let a = [String.from("a"), String.from("b")]
+    let b = [String.from("a"), String.from("b")]
+    let c = [String.from("a"), String.from("c")]
+    println("{} {} {} {}", a[0..2].content_eq(b[0..2]), a[0..2].content_eq(c[0..2]), a[0..1].content_eq(b[0..2]), a[0..0].content_eq(c[0..0]))
+}

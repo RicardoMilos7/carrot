@@ -86,6 +86,7 @@ priv fn entry_wrapper(entry: &AppEntry, target_name: str, defaults: Option<&Proj
     generated.push_str(
         "js fn radish_web_event(kind: i32, x: f64, y: f64, a: i32, b: i32): i32 {{\n    __radish_entry.browser_event(kind, x, y, a, b)\n}}\n",
     )
+    generated.push_str("js fn radish_web_next_frame_ms(): i32 {{\n    __radish_entry.browser_next_frame_ms()\n}}\n")
     generated.push_str("js fn radish_web_stop(): i32 {{\n    __radish_entry.browser_stop()\n}}\n")
     let packed = match defaults {
         Option.Some(cfg) =>

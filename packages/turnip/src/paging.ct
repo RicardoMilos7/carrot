@@ -6,12 +6,13 @@ use std.serialize.Serialize
 
 use json
 
+use appconfig.AppConfig
 use errors.Error
 use extract.FromRequest
 use request.Request
 use response.{IntoResponse, Response, push_json_string}
-use route_meta.ResponseMeta
-use shapes.{Schema, SchemaKind}
+use route_meta.{ParamMeta, ParamSource, ResponseMeta}
+use shapes.{Schema, SchemaKind, response_schema_of}
 use statuses.Status
 
 priv const DEFAULT_PER_PAGE: u64 = 20
@@ -42,11 +43,54 @@ priv fn number(req: &Request, name: str): Result<Option<u64>, Error> {
 
 // The size asked for, from `per_page`, `paging.default_per_page` (20) and at most `paging.max_per_page` (100).
 priv fn size(req: &Request): Result<u64, Error> {
-    let set = req.config().get_as<u64>("paging.max_per_page", MAX_PER_PAGE) orelse MAX_PER_PAGE
-    let most = clamp<u64>(set, 1, PER_PAGE_CEILING)
-    let usual = req.config().get_as<u64>("paging.default_per_page", DEFAULT_PER_PAGE) orelse DEFAULT_PER_PAGE
+    let (usual, most) = policy(req.config())
     let asked = number(req, "per_page")? orelse usual
     Result.Ok(clamp<u64>(asked, 1, most))
+}
+
+priv fn policy(config: &AppConfig): (u64, u64) {
+    let set = config.get_as<u64>("paging.max_per_page", MAX_PER_PAGE) orelse MAX_PER_PAGE
+    let most = clamp<u64>(set, 1, PER_PAGE_CEILING)
+    let usual = config.get_as<u64>("paging.default_per_page", DEFAULT_PER_PAGE) orelse DEFAULT_PER_PAGE
+    (clamp<u64>(usual, 1, most), most)
+}
+
+priv fn bounded(usual: u64, most: u64): Schema {
+    let mut schema = response_schema_of<u64>()
+    schema.keyword("minimum", "1")
+    schema.keyword("maximum", format("{}", most).as_str())
+    schema.keyword("default", format("{}", usual).as_str())
+    schema
+}
+
+priv fn paging_query(cursor: bool, usual: u64, most: u64): Schema {
+    let mut schema = Schema.of(SchemaKind.Object)
+    // Synthetic identity, not a reflected user type; expanded to distinct, optional query parameters.
+    schema.path = if cursor { "turnip:paging:cursor".to_string() } else { "turnip:paging:page".to_string() }
+    if cursor {
+        let mut after = Schema.string()
+        after.keyword("maxLength", "2048")
+        after.description = "Opaque base64url cursor from the previous page.".to_string()
+        schema.fields.push(("after".to_string(), after))
+    } else {
+        schema.fields.push(("page".to_string(), bounded(1, MAX_PAGE)))
+    }
+    let mut size = bounded(usual, most)
+    size.description = "Page size. Larger positive requests are clamped to the configured maximum.".to_string()
+    schema.fields.push(("per_page".to_string(), size))
+    schema
+}
+
+// Run only at app construction, when the config used by the real extractor is known.
+priv fn __configure(param: &mut ParamMeta, config: &AppConfig) {
+    if param.source != ParamSource.Query {
+        return
+    }
+    let cursor = param.schema.path.as_str() == "turnip:paging:cursor"
+    if cursor || param.schema.path.as_str() == "turnip:paging:page" {
+        let (usual, most) = policy(config)
+        param.schema = paging_query(cursor, usual, most)
+    }
 }
 
 // The request's path and query without the parameters of `skip`, ready for one more `name=value`.
@@ -85,6 +129,11 @@ struct PageQuery {
 }
 
 PageQuery : FromRequest {
+    fn describe_param(param: &mut ParamMeta) {
+        param.source = ParamSource.Query
+        param.schema = paging_query(false, DEFAULT_PER_PAGE, MAX_PER_PAGE)
+    }
+
     fn from_request(req: &Request, _name: str): Result<PageQuery, Error> {
         let page = number(req, "page")? orelse 1
         if page > MAX_PAGE {
@@ -183,8 +232,20 @@ Page<T> {
     }
 }
 
-priv fn page_schema(): Schema {
-    Schema.of(SchemaKind.Object)
+priv fn page_schema<T>(cursor: bool): Schema {
+    let mut schema = Schema.of(SchemaKind.Object)
+    schema.fields.push(("items".to_string(), response_schema_of<List<T>>()))
+    schema.required.push("items".to_string())
+    if cursor {
+        schema.fields.push(("next".to_string(), response_schema_of<Option<String>>()))
+        schema.required.push("next".to_string())
+    } else {
+        for name in ["total", "page", "per_page", "pages"] {
+            schema.fields.push((name.to_string(), response_schema_of<u64>()))
+            schema.required.push(name.to_string())
+        }
+    }
+    schema
 }
 
 Page<T> : IntoResponse where T: Serialize {
@@ -205,7 +266,8 @@ Page<T> : IntoResponse where T: Serialize {
     }
 
     fn describe_response(meta: &mut ResponseMeta) {
-        meta.set("application/json", page_schema())
+        meta.set("application/json", page_schema<T>(false))
+        meta.header("Link", "Pagination links: first and last, plus prev or next when available.", Schema.string())
     }
 }
 
@@ -230,6 +292,11 @@ struct CursorQuery {
 }
 
 CursorQuery : FromRequest {
+    fn describe_param(param: &mut ParamMeta) {
+        param.source = ParamSource.Query
+        param.schema = paging_query(true, DEFAULT_PER_PAGE, MAX_PER_PAGE)
+    }
+
     fn from_request(req: &Request, _name: str): Result<CursorQuery, Error> {
         let after = match req.query("after") {
             Option.Some(text) => {
@@ -323,6 +390,7 @@ CursorPage<T> : IntoResponse where T: Serialize {
     }
 
     fn describe_response(meta: &mut ResponseMeta) {
-        meta.set("application/json", page_schema())
+        meta.set("application/json", page_schema<T>(true))
+        meta.header("Link", "Present when there is a next cursor page.", Schema.string())
     }
 }

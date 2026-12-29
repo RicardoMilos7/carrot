@@ -194,3 +194,61 @@ resize_heap:
 done:
   ret void
 }
+
+; Native services must not construct an owned String from unverified OS bytes.
+; Locale-independent RFC 3629 validation. Read exactly n bytes; each lead sets
+; the remaining continuation count and the bounds of the *first* continuation.
+define i1 @carrot.sso.valid_utf8(ptr %data, @I@ %n) nounwind readonly {
+entry:
+  br label %scan
+scan:
+  %i = phi @I@ [ 0, %entry ], [ %j, %ascii ], [ %j, %lead ], [ %j, %cont ]
+  %remaining = phi i8 [ 0, %entry ], [ 0, %ascii ], [ %count, %lead ], [ %dec, %cont ]
+  %min = phi i8 [ 128, %entry ], [ 128, %ascii ], [ %lo, %lead ], [ 128, %cont ]
+  %max = phi i8 [ 191, %entry ], [ 191, %ascii ], [ %hi, %lead ], [ 191, %cont ]
+  %done = icmp eq @I@ %i, %n
+  br i1 %done, label %end, label %read
+read:
+  %at = getelementptr inbounds i8, ptr %data, @I@ %i
+  %b = load i8, ptr %at, align 1
+  %j = add nuw @I@ %i, 1
+  %start = icmp eq i8 %remaining, 0
+  br i1 %start, label %first, label %continuation
+first:
+  %plain = icmp ult i8 %b, 128
+  br i1 %plain, label %ascii, label %multibyte
+ascii:
+  br label %scan
+multibyte:
+  %validlo = icmp uge i8 %b, 194
+  %validhi = icmp ule i8 %b, 244
+  %valid = and i1 %validlo, %validhi
+  br i1 %valid, label %lead, label %bad
+lead:
+  %two = icmp ult i8 %b, 224
+  %four = icmp uge i8 %b, 240
+  %long = select i1 %four, i8 3, i8 2
+  %count = select i1 %two, i8 1, i8 %long
+  %e0 = icmp eq i8 %b, 224
+  %f0 = icmp eq i8 %b, 240
+  %ed = icmp eq i8 %b, 237
+  %f4 = icmp eq i8 %b, 244
+  %lo3 = select i1 %e0, i8 160, i8 128
+  %lo = select i1 %f0, i8 144, i8 %lo3
+  %hi3 = select i1 %ed, i8 159, i8 191
+  %hi = select i1 %f4, i8 143, i8 %hi3
+  br label %scan
+continuation:
+  %above = icmp uge i8 %b, %min
+  %below = icmp ule i8 %b, %max
+  %ok = and i1 %above, %below
+  br i1 %ok, label %cont, label %bad
+cont:
+  %dec = sub nuw i8 %remaining, 1
+  br label %scan
+end:
+  %complete = icmp eq i8 %remaining, 0
+  ret i1 %complete
+bad:
+  ret i1 false
+}

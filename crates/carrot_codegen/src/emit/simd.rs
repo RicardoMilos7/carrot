@@ -90,6 +90,8 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         }
         let result: BasicValueEnum<'ctx> = match op {
             Validate => a.into(),
+            // LLVM legalizes ctpop for the selected target CPU; no unsupported instruction is assumed.
+            CountOnes => intrinsic(self, "llvm.ctpop", &[a.into()])?,
             // Browser Wasm has neither a strict fused multiply-add nor ties-away round,
             // even with simd128. LLVM would emit unresolved fma[f]/round[f] libc
             // calls. Reuse scalar browser math per lane: never split a fused result

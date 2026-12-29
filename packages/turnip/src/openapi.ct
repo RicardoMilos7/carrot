@@ -647,6 +647,19 @@ priv fn write_operation(
     out.key(format("{}", success).as_str())
     out.open_object()
     out.field_string("description", status_text(success))
+    if def.meta.response.headers.len() > 0 {
+        out.key("headers")
+        out.open_object()
+        for (name, description, schema) in def.meta.response.headers.iter() {
+            out.key(name.as_str())
+            out.open_object()
+            out.field_string("description", description.as_str())
+            out.key("schema")
+            write_schema(out, components, &schema)
+            out.close_object()
+        }
+        out.close_object()
+    }
     if !unit && def.meta.response.content_type.len() > 0 {
         out.key("content")
         out.open_object()

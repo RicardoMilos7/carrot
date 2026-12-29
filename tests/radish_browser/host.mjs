@@ -152,6 +152,29 @@ export async function verify(){
  try { await mountRadish({canvas: configuredCanvas, module: configFixture, gpu: {}}); }
  catch (error) { badConfig = error instanceof RangeError; }
  if (!badConfig || configuredCanvas.style.height) throw Error("invalid guest config was not refused");
+ // A finite deadline must fire even without DOM input. Subsequent static
+ // frames park, and an external resize wakes exactly one new turn.
+ const clockCanvas=document.createElement("canvas");
+ document.body.append(clockCanvas);
+ let startedAt=0, fired=0, turns=0, need=120, stops=0;
+ const clockGuest={async instantiate(){return {
+     run(){return 0;},dispose(){},hasExport:n=>n==="radish_web_next_frame_ms",
+     callExport(n,d){
+         if(n==="radish_web_start"){startedAt=performance.now();return 0;}
+         if(n==="radish_web_frame"){turns++;need-=d;if(need<=0&&!fired)fired=performance.now();return 0;}
+         if(n==="radish_web_next_frame_ms")return fired?-1:Math.ceil(need);
+         if(n==="radish_web_stop")stops++;
+         return 0;
+     }
+ };}};
+ const clockApp=await mountRadish({canvas:clockCanvas,module:clockGuest,renderer:"canvas2d"});
+ await until(()=>!!fired);
+ if(fired-startedAt<95 || turns>8)throw Error("deadline fired early or polled every frame");
+ const settled=turns;await new Promise(r=>setTimeout(r,150));
+ if(turns!==settled)throw Error("deadline did not park");
+ clockCanvas.style.width="89px";await until(()=>turns>settled);
+ clockCanvas.remove();await until(()=>clockApp.closed);
+ if(stops!==1)throw Error("parked app teardown");
  css.remove();
  configuredCanvas.remove();
  return "Radish browser host lifecycle passed";

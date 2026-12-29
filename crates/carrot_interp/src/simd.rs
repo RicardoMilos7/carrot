@@ -96,6 +96,7 @@ fn lane(op: SimdOp, x: &Value, y: &Value, z: &Value, ty: &Ty, span: Span) -> R<V
             Min => a.min(b),
             Max => a.max(b),
             Abs => a.abs(),
+            CountOnes => i128::from((a & ((1i128 << t.bits()) - 1)).count_ones()),
             SaturatingAdd => (a + b).clamp(t.min(), t.max()),
             SaturatingSub => (a - b).clamp(t.min(), t.max()),
             _ => return Err(Fault::Internal(format!("invalid integer SIMD {op:?}"), span).into()),

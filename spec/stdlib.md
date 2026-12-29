@@ -1253,6 +1253,7 @@ fn [T].get(&self, i: usize): Option<&T>             // checked indexing; `None` 
 fn [T].get(&self, range): Option<[T]>               // checked slicing; `None` when out of bounds or reversed
 fn [T].contains(&self, value: &T): bool              // needs `Eq`
 fn [T].starts_with(&self, prefix: [T]): bool        // needs `Eq`
+fn [T].content_eq(self, other: [T]): bool           // equal lengths and pairwise Eq
 fn [T].ends_with(self, suffix: [T]): bool          // needs `Eq`
 fn [T].split_at(&self, mid: usize): ([T], [T])      // panics when `mid > len`
 fn [T].split_at_mut(&mut self, mid: usize): ([T], [T])
@@ -1690,6 +1691,7 @@ struct Metadata: Clone, Copy, Eq, Debug {
 Metadata { fn is_file(&self): bool    fn is_dir(&self): bool    fn is_symlink(&self): bool }
 
 fn read_dir(path: str): Result<List<String>, IoError>
+fn read_dir_bytes(path: [u8]): Result<List<List<u8>>, IoError>
 fn read_dir_iter(path: str): Result<ReadDir, IoError>
 struct ReadDir                // Iterator<Result<String, IoError>>; dropping it closes the directory
 ReadDir { fn next_batch(&mut self, max: usize): List<Result<String, IoError>> }
@@ -1741,6 +1743,11 @@ in the error. `remove_dir_all` on a path that is not a directory has kind `NotAD
   file whatever the active code page is (issue #2060, `m24_stdlib/dir_unicode_names`). A name with an unpaired
   surrogate has no UTF-8 form: the listing that meets it fails with `InvalidData` and the system's code 1113, as no
   replacement text could name that file and one could name another (`m24_stdlib/dir_unpaired_surrogate_windows`).
+- On POSIX a file name can contain arbitrary bytes; all text-based listings, iterators and walks report
+  `InvalidData` (EILSEQ) before exposing any invalid string. Names are never silently skipped or replaced.
+  `read_dir_bytes` accepts a byte path and returns independent owned byte names. Join the parent, slash, and
+  child name as bytes to list descendants without a text round trip. Embedded NUL in a byte path is
+  `InvalidInput`; Windows byte paths/names use UTF-8, and an unpaired UTF-16 surrogate is still `InvalidData`.
 - `read_dir_iter` is `read_dir` read lazily (issue #1021): the same names in the same order, one per `next`, so a
   caller that stops early does not read the rest. Opening a missing path or a file is an error at once; a failure
   later in the listing is an `Err` item, after which the iterator yields nothing. Dropping the `ReadDir` closes the

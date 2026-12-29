@@ -626,6 +626,7 @@ fn build() -> Command {
             .arg(target_or_here())
             .arg(option("backend", "llvm|cranelift", "Select the code generator (Cranelift is experimental)"))
             .arg(Arg::new("output").short('o').value_name("output").help("Where to write the executable"))
+            .arg(flag("bundle-foreign", "Stage verified native npm and PyPI payloads next to -o; requires --locked"))
             .arg(option("example", "name", "Build the named example under examples/"))
             .arg(flag("examples", "Build all examples under examples/"))
             .args([

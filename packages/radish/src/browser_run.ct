@@ -26,6 +26,11 @@ fn browser_frame(delta_ms: f64): i32 {
     -1
 }
 
+/// Milliseconds to the next timed/visual/source turn; -1 parks the browser host.
+fn browser_next_frame_ms(): i32 {
+    -1
+}
+
 /// Forward a typed host input packet for the mounted browser instance.
 /// Returns -1 on unsupported targets.
 fn browser_event(kind: i32, x: f64, y: f64, a: i32, b: i32): i32 {

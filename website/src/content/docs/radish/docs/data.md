@@ -659,6 +659,10 @@ over 4096 cells or one MiB returns an error without a partial result.
 
 Once your app has obtained text for an explicit Paste action, call
 `table.plan_paste_tsv(anchor, text)` with the live top-left `TableCell`.
+For clipboard text from spreadsheets or a CSV writer using tabs, use
+`table.plan_paste_tsv_records(anchor, text)`: it treats one final LF or CRLF
+as a record terminator. It preserves empty last fields, quoted multiline cells,
+and intentionally empty rows. The strict method treats a final newline as a new row.
 It returns a `TablePastePlan` containing the shape and ordered edits, each
 with a stable destination source ID, column and proposed text. The method
 does not read the clipboard or change selection, committed values, or drafts.

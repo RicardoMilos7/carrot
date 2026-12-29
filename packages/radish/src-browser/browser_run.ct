@@ -384,6 +384,7 @@ priv struct BrowserRunner<A: App<M>, M: Clone> {
 priv interface BrowserApplication {
     fn resize(&mut self, width: f64, height: f64, scale: f64): i32
     fn frame(&mut self, delta_ms: f64): i32
+    fn delay(&self): i32
     fn event(&mut self, kind: i32, x: f64, y: f64, a: i32, b: i32): i32
 }
 
@@ -562,6 +563,19 @@ where
         0
     }
 
+    fn delay(&self): i32 {
+        if self.closed || !self.page_visible || !self.viewport.visible() {
+            return -1
+        }
+        if self.dirty || self.resize_pending || self.first_frame {
+            return 0
+        }
+        match self.driver.host_wake_delay() {
+            Option.Some(ms) => ms.min(i32.MAX as u64) as i32,
+            Option.None => -1,
+        }
+    }
+
     fn frame(&mut self, delta_ms: f64): i32 {
         if self.closed {
             return -1
@@ -626,6 +640,10 @@ where
     fn event(&mut self, kind: i32, x: f64, y: f64, a: i32, b: i32): i32 {
         if self.closed {
             return -1
+        }
+        if kind == 20 {
+            self.gpu_health_ms = 250.0
+            return 0
         }
         if kind == 4 {
             if !x.is_finite() || !y.is_finite() {
@@ -734,6 +752,16 @@ fn browser_frame(delta_ms: f64): i32 {
             return -1
         }
         (*(BROWSER_SLOT as CPtr<BrowserSlot>)).app.frame(delta_ms)
+    }
+}
+
+/// Milliseconds to the next timed/visual/source turn. -1 parks until an external event.
+fn browser_next_frame_ms(): i32 {
+    unsafe {
+        if os != Os.Browser || BROWSER_SLOT == 0 {
+            return -1
+        }
+        (*(BROWSER_SLOT as CPtr<BrowserSlot>)).app.delay()
     }
 }
 

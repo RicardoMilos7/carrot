@@ -107,3 +107,9 @@ is restricted to inert formatting, with no attributes or resource loading.
 Unsupported and denied operations fail without a plain-text fallback. As
 with other browser capabilities, this adapter does not grant clipboard access
 to a guest on its own.
+
+Generated apps report their next visual or effect deadline to the host. A
+static app parks instead of polling Wasm on every animation frame. Input,
+resize, changes to display scale/visibility, timers, subscriptions and device
+loss wake it; disposing a mount removes its pending callbacks. Older guests
+without a deadline export retain the previous continuous frame loop.

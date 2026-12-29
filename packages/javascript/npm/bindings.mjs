@@ -405,7 +405,7 @@ export function declarations(text, {path = "index.d.ts", resolveTypes = () => ({
       [exportedAssignments.get(f.local[0]) ?? f.local[0], ...f.local.slice(1)];
     const base = declarationName(f.defaultExport || path.length === 1 && f.local[0] === exportEqual ? f.name : path.join("_"));
     const count = overloads.get(f.local.join("."));
-    if (!base || ["npm_entry_path", "npm_module", "NpmPending", "poll_npm_ticket"].includes(base) || !f.choices) {
+    if (!base || ["npm_entry_path", "npm_module", "npm_runtime_entry_path", "NpmPending", "poll_npm_ticket"].includes(base) || !f.choices) {
       note(f.line, f.local.join("."), f.reason);
       continue;
     }
@@ -451,7 +451,7 @@ export function declarations(text, {path = "index.d.ts", resolveTypes = () => ({
     const selected = exportedAssignments.get(candidate.name);
     const name = declarationName(selected === "default" ? candidate.name : selected ?? candidate.name);
     const slot = candidate.defaultExport || exportEqual === candidate.name ? "default" : exportedAssignments.get(candidate.name) ?? candidate.name;
-    if (!name || name.length > 72 || ["NpmPending","npm_entry_path","npm_module"].includes(name) || occupied.has(name)
+    if (!name || name.length > 72 || ["NpmPending","npm_entry_path","npm_module","npm_runtime_entry_path"].includes(name) || occupied.has(name)
         || occupied.has(name + "Pending") || occupied.has(name + "Handle") || records.has(candidate.name) || classes.length >= 32) {
       note(candidate.origin.line,candidate.name,"unsupported or colliding browser class declaration");
       continue;
@@ -612,21 +612,31 @@ function browserClass(out, alias, cls) {
     "    fn drop(&mut self) { if self.valid { let _ = self.dispose() } }", "}", "");
 }
 
-export function carrotBindings(bindings, {alias, browser, adapter, node, entryPath, expressFacade = false}) {
+export function carrotBindings(bindings, {alias, browser, adapter, node, entryPath, expressFacade = false, bundlePrefix = null, entryKey = null}) {
   const out = ["//! Generated from locked npm declarations. Do not edit."];
   for (const note of bindings.notes) out.push("// " + note.replace(/[\r\n]/g, " "));
-  if (entryPath) out.push("", "/// Entry of the locked npm dependency in the local build cache.",
+  if (bundlePrefix) out.push("use std.path.executable_resource");
+  if (entryPath) out.push("", "/// Entry path in the cache (or an executable-relative resource key on --bundle-foreign).",
     "/// Use a Node/Bun host adapter for APIs needing objects, callbacks or persistent state.",
-    `fn npm_entry_path(): str { ${ctLiteral(entryPath)} }`, "");
+    `fn npm_entry_path(): str { ${ctLiteral(bundlePrefix ? bundlePrefix + entryKey : entryPath)} }`,
+    "/// Absolute path of this application's verified JS entry. Use this with custom native bridges.",
+    bundlePrefix ? "fn npm_runtime_entry_path(): Result<String> { Result.Ok(executable_resource(npm_entry_path())?.as_str().to_string()) }" :
+      "fn npm_runtime_entry_path(): Result<String> { Result.Ok(npm_entry_path().to_string()) }", "");
   if (expressFacade) out.push(
     "use javascript.express as js_express",
     ...["Application","ExpressError","Method","NameValue","Request","Response","Server"].map(t =>
       "type " + t + " = js_express." + t),
     "",
     "/// Create a native Express 5 app using this locked package. Carrot owns callbacks and the listener lifecycle.",
-    `fn application(): Result<Application, ExpressError> { Application.new(${ctLiteral(node)}, npm_entry_path()) }`,
+    `fn application(): Result<Application, ExpressError> { application_with(${ctLiteral(node)}) }`,
     "/// Run the same verified Express package with an explicit absolute Node or Bun executable.",
-    "fn application_with(executable: str): Result<Application, ExpressError> { Application.new(executable, npm_entry_path()) }",
+    "fn application_with(executable: str): Result<Application, ExpressError> {",
+    "    let entry = match npm_runtime_entry_path() {",
+    "        Result.Ok(entry) => entry,",
+    "        Result.Err(_) => return Result.Err(ExpressError.Asset { path: npm_entry_path().to_string() }),",
+    "    }",
+    "    Application.new(executable, entry.as_str())",
+    "}",
     ""
   );
   const classes = browser ? bindings.classes ?? [] : [];
@@ -637,7 +647,9 @@ export function carrotBindings(bindings, {alias, browser, adapter, node, entryPa
       if (classes.length) out.push("use browser.{JsError, request_bytes}");
     } else out.push("use javascript.{Arguments, Module}",
       "/// Open the same checked npm adapter for explicit bounded Module.call_many batches.",
-      `fn npm_module(): Result<Module> { Result.Ok(Module.new(${ctLiteral(node)}, ${ctLiteral(adapter)})?) }`);
+      bundlePrefix ?
+        `fn npm_module(): Result<Module> { let path = executable_resource(${ctLiteral(bundlePrefix+"adapter.mjs")})?; Result.Ok(Module.new(${ctLiteral(node)}, path.as_str())?) }` :
+        `fn npm_module(): Result<Module> { Result.Ok(Module.new(${ctLiteral(node)}, ${ctLiteral(adapter)})?) }`);
   }
   out.push("");
   for (const r of bindings.records) {
@@ -653,7 +665,7 @@ export function carrotBindings(bindings, {alias, browser, adapter, node, entryPa
   for (const [published,type] of bindings.types ?? []) {
     const name = declarationName(published);
     if (!name || published === "default" || declared.has(name) ||
-        bindings.items.some(item => item.name === name) || ["NpmPending","npm_entry_path","npm_module"].includes(name)) continue;
+        bindings.items.some(item => item.name === name) || ["NpmPending","npm_entry_path","npm_module","npm_runtime_entry_path"].includes(name)) continue;
     if (type.kind === "void" || type.kind === "promise") continue;
     const label = ctType(type);
     if (label !== name) out.push("type " + name + " = " + label, "");
@@ -712,7 +724,7 @@ export function carrotBindings(bindings, {alias, browser, adapter, node, entryPa
     } else {
       out.push("    let mut args = Arguments.new()");
       for (const a of i.args) out.push(`    args.push(&${declarationName(a.name)})?`);
-      out.push(`    Module.new(${ctLiteral(node)}, ${ctLiteral(adapter)})?.call<${result}>(${ctLiteral(i.name)}, &args)`);
+      out.push(`    npm_module()?.call<${result}>(${ctLiteral(i.name)}, &args)`);
     }
     out.push("}", "");
   }

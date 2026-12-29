@@ -300,7 +300,7 @@ or `src/lib.ct`) re-exports what it imports, so another package names it through
 `priv use` imports without re-exporting. A `use` in any other module is private to that module. `use <package>` names
 a dependency's root module, and every other module of the dependency is reachable by its path (`use util.inner.extra`,
 `util.inner.extra()`). A re-export never widens a package-private item: the root may import a `priv` item of its
-package, and it is not re-exported. A public signature or field naming a package-private type is E0150.
+package, and it is not re-exported. Grouped imports such as `use std.{encoding, env, fs}` can name exported items or submodules, including submodules of rootless packages. An existing exported item takes precedence over a same-named submodule in grouped imports; aliases remain available with individual imports. A public signature or field naming a package-private type is E0150.
 
 **Extension methods.** `fn Type.name(&self, ...)` declares an extension method: the receiver is the type path before
 the last dot, including the type arguments that declare its type parameters (`fn List<T>.sum(&self)`), and a

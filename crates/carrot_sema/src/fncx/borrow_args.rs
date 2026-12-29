@@ -263,8 +263,14 @@ impl FnCx<'_> {
                     expr.span,
                     format!("this parameter of `{name}` borrows its argument: expected `&{}`, found `{found}`", p.ty),
                 );
-                d.label(expr.span, "write `&` to borrow it");
-                d.suggest_edits("borrow the argument", borrow_edits(expr), Applicability::MachineApplicable);
+                // Only propose the edit when the checked operand agrees with the parameter's pointee.
+                // A failed or still-unresolved generic match is not proof that adding a borrow fixes the call.
+                if found == &p.ty || hint == Some(found) {
+                    d.label(expr.span, "write `&` to borrow it");
+                    d.suggest_edits("borrow the argument", borrow_edits(expr), Applicability::MachineApplicable);
+                } else {
+                    d.label(expr.span, "the argument does not match the borrowed parameter type");
+                }
                 e
             }
         }
@@ -316,16 +322,24 @@ impl FnCx<'_> {
                 let d = self.diags.error(
                     Code::TYPE_MISMATCH,
                     expr.span,
-                    format!("this parameter of `{name}` borrows its argument exclusively: expected `&mut {found}`, found `{found}`"),
+                    format!(
+                        "this parameter of `{name}` borrows its argument exclusively: expected `&mut {}`, found `{found}`",
+                        p.ty
+                    ),
                 );
-                d.label(expr.span, "write `&mut` to borrow it");
-                if prefix_safe(expr) {
+                if (found == &p.ty || hint == Some(found) || p.ty == Ty::Error)
+                    && is_place_expr(&e)
+                    && prefix_safe(expr)
+                {
+                    d.label(expr.span, "write `&mut` to borrow it");
                     d.suggest_with(
                         Span::new(expr.span.file, expr.span.lo, expr.span.lo),
                         "borrow the argument exclusively",
                         "&mut ",
                         Applicability::MachineApplicable,
                     );
+                } else {
+                    d.label(expr.span, "the argument must be a mutable place of the borrowed parameter type");
                 }
                 if is_place_expr(&e) { e } else { error_expr(expr.span) }
             }

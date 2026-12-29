@@ -1,4 +1,4 @@
-//@ carrot-test passed=37 failed=0
+//@ carrot-test passed=38 failed=0
 use simd
 use simd.Mask
 

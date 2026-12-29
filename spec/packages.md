@@ -227,6 +227,8 @@ reach it instead:
 error: carrot.toml:4: dependency `json`: official packages are not declared in `carrot.toml`; `use json` loads it
 ```
 
+The official package import name is its manifest `[package].name`, including when its installed directory has a different spelling (such as `vector-pdf`). Duplicate manifest import names are rejected rather than selected by directory order.
+
 **Implicit official dependencies.** A package that writes `use json` reaches the official `json` with no
 `[dependencies]` line; the same holds with `use json.{Value}`, `use json as j`, and `priv use json`. The compiler
 reads every `.ct` file under each loaded package's `src/` and keeps the first name of every `use` declaration that is

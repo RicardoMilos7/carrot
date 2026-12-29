@@ -114,6 +114,7 @@ test "compressed siblings are chosen by the client's q values" {
         ("*", "br", "BR"),
         ("br;q=0, gzip;q=0", "", "0123456789"),
         ("identity", "", "0123456789"),
+        ("identity;q=1, br;q=0.1", "", "0123456789"),
     ] {
         let got = client.get("/s/a.txt").header("Accept-Encoding", accept).send()
         assert_eq(got.text().as_str(), body)?
@@ -121,11 +122,13 @@ test "compressed siblings are chosen by the client's q values" {
         assert_eq(got.header("Vary"), Option.Some("Accept-Encoding"))?
         assert_eq(got.header("Content-Type"), Option.Some("text/plain; charset=utf-8"))?
     }
+    client.get("/s/a.txt").header("Accept-Encoding", "*;q=0").send().expect_status(406)
+    client.get("/s/app.3f9a1c2b.js").header("Accept-Encoding", "identity;q=0").send().expect_status(406)
     let ranged = client.get("/s/a.txt").header("Accept-Encoding", "br").header("Range", "bytes=0-1").send()
     assert_eq(ranged.status, 206)?
     assert_eq(ranged.text().as_str(), "01")?
     assert(ranged.header("Content-Encoding").is_none())?
-    assert(client.get("/s/app.3f9a1c2b.js").send().header("Vary").is_none())?
+    client.get("/s/app.3f9a1c2b.js").send().expect_header("Vary", "Accept-Encoding")
 }
 
 test "directories answer with their index, and add the slash" {
@@ -201,6 +204,11 @@ test "a large file is streamed whole and in ranges" {
     assert_eq(all.status, 200)?
     assert_eq(all.body.len(), 200000)?
     assert_eq(all.body[199999], (199999 % 251) as u8)?
+    let tag = all.header("ETag").unwrap().to_string()
+    assert(tag.starts_with("W/"))?
+    client.get("/b.bin").header("If-None-Match", tag.as_str()).send().expect_status(304)
+    client.get("/b.bin").header("If-Match", tag.as_str()).send().expect_status(412)
+    client.get("/b.bin").header("Range", "bytes=0-9").header("If-Range", tag.as_str()).send().expect_status(200)
     let tail = client.get("/b.bin").header("Range", "bytes=100000-199999").send()
     assert_eq(tail.status, 206)?
     assert_eq(tail.body.len(), 100000)?
@@ -372,4 +380,35 @@ test "a name with a date is not a content hash, and hashed names are opt-in" {
         plain.get("/s/app.3f9a1c2b.js").send().header("Cache-Control"),
         Option.Some("public, max-age=0, must-revalidate"),
     )?
+}
+
+test "equal length rewrites with restored timestamps change strong validators and versioned URLs" {
+    let dir = "kept-equal-length"
+    fs.create_dir_all(dir).unwrap()
+    let path = "kept-equal-length/a.txt"
+    let write = |bytes: str, nanos: i64| {
+        let mut f = fs.File.create(path).unwrap()
+        f.write(bytes.as_bytes()).unwrap()
+        f.set_modified(SystemTime.from_unix_nanos(nanos)).unwrap()
+        f.close().unwrap()
+    }
+    let nanos: i64 = 1700000000000000000
+    write("012345", nanos)
+    let files = StaticFiles.dir(dir).revalidate_after(Duration.from_secs(0))
+    let url = files.url_of("/s", "a.txt").unwrap()
+    let client = TestClient.new(App.bare().assets("/s", files.clone()))
+    let first = client.get("/s/a.txt").send().expect_text("012345")
+    let tag = first.header("ETag").unwrap().to_string()
+    assert(!tag.starts_with("W/"))?
+    for (bytes, mtime) in [("654321", nanos + 200000000), ("654320", nanos)] {
+        write(bytes, mtime)
+        let changed = client.get("/s/a.txt").header("If-None-Match", tag.as_str()).send().expect_status(200)
+        assert_eq(changed.text().as_str(), bytes)?
+        let current = changed.header("ETag").unwrap().to_string()
+        assert(current != tag)?
+        assert(files.url_of("/s", "a.txt").unwrap() != url)?
+        client.get("/s/a.txt").header("If-None-Match", current.as_str()).send().expect_status(304)
+        let cold = TestClient.new(App.bare().assets("/s", StaticFiles.dir(dir)))
+        cold.get("/s/a.txt").send().expect_text(bytes).expect_header("ETag", current.as_str())
+    }
 }

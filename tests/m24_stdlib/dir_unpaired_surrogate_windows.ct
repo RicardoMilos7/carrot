@@ -31,6 +31,9 @@ fn main() {
     assert(handle != -1)
     unsafe { CloseHandle(handle) }
 
+    let raw = fs.read_dir_bytes("d".as_bytes()).unwrap_err()
+    assert_eq(raw.kind(), IoErrorKind.InvalidData)
+    assert_eq(raw.os_code(), Option.Some(1113))
     let eager = fs.read_dir("d").unwrap_err()
     println("eager {eager.kind():?} {eager.os_code():?}")
     for item in fs.read_dir_iter("d").unwrap() {

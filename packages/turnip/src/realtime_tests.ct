@@ -39,7 +39,7 @@ test "events keep their fields, their lines, and a comment keeps a quiet stream 
 test "ETag never substitutes an empty buffer for an event stream" {
     let app = App.bare().layer(layer_etag.ETag {}).get("/events", |last: LastEventId| {
             let from = last.value orelse "0".to_string()
-            Sse.iter([SseEvent.new("resumed").with_id(from.as_str())].to_list().into_iter())
+            Sse.iter([SseEvent.new("resumed").with_id(from.as_str())].into_iter())
         })
     let mut got = TestClient
         .new(app)

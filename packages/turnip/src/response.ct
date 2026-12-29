@@ -683,7 +683,7 @@ Negotiated<T> : IntoResponse where T: Serialize {
 }
 
 // A qvalue in thousandths (RFC 9110 §12.4.2). Malformed values are never a positive preference.
-fn __weight(text: str): i32 {
+priv fn __weight(text: str): i32 {
     let b = text.as_bytes()
     if b.len() == 0 || b.len() > 5 || (b[0] != 48 && b[0] != 49) {
         return 0
@@ -707,8 +707,12 @@ fn __weight(text: str): i32 {
 
 // A matching range's specificity and quality. JSON has no media-type parameters here.
 priv fn json_preference(text: str): (i32, i32) {
-    let Result.Ok(media) = mime.MediaType.parse(text) else {
-        return (-1, 0)
+    let media = match mime.MediaType.parse(text) {
+        Result.Ok(parsed) => parsed,
+        Result.Err(reason) => {
+            drop(reason)
+            return (-1, 0)
+        }
     }
     let mut q = 1000
     for p in media.params.iter() {

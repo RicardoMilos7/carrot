@@ -282,7 +282,7 @@ test "BMP 32bit BI_RGB uses no alpha; masked channels retain real alpha" {
     let img = decode_bmp(source.as_slice(), Limits.default()).unwrap()
     assert_eq(img.get_pixel(0, 0).unwrap(), color.Rgba.rgb(255, 0, 0))?
     assert_eq(img.get_pixel(1, 0).unwrap(), color.Rgba.rgb(0, 0, 255))?
-    let mut noisy = source.clone()
+    let mut noisy = source
     noisy[57] = 123
     assert_eq(decode_bmp(noisy.as_slice(), Limits.default()).unwrap(), img)?
     let partial = Image.filled(1, 1, color.Rgba.new(32, 64, 96, 123)).unwrap()

@@ -471,3 +471,37 @@ test "negotiated JSON honors ranges quality and caches both outcomes by Accept" 
     }
     c.get("/").send().expect_status(200).expect_header("Vary", "Accept")
 }
+
+test "compression negotiates identity and never sends an excluded representation" {
+    let client = TestClient.new(
+        hello()
+            .layer(Compress.new())
+            .get("/encoded", || {
+                Response
+                    .bytes("application/octet-stream", [1 as u8].to_list())
+                    .with_header("Content-Encoding", "custom")
+            })
+            .get("/raw", || {
+                Response.text("abc").with_header("Cache-Control", "no-transform").with_header("Vary", "Origin")
+            }),
+    )
+    let plain = client.get("/big").header("Accept-Encoding", "identity;q=1, gzip;q=0.1").send().expect_status(200)
+    assert(plain.header("Content-Encoding").is_none())?
+    assert_eq(plain.body.len(), big().len())?
+    for path in ["/", "/big", "/raw"] {
+        let none = client.get(path).header("Accept-Encoding", "identity;q=0, *;q=0").send().expect_status(406)
+        assert(none.headers.get_all("Vary").join(",").contains("Accept-Encoding"))?
+        assert_eq(none.body.len(), 0)?
+    }
+    client.get("/encoded").send().expect_status(200)
+    client.get("/encoded").header("Accept-Encoding", "").send().expect_status(406)
+    let small = client.get("/").header("Accept-Encoding", "identity;q=0, gzip").send().expect_status(200)
+    small.expect_header("Content-Encoding", "gzip")
+    client.get("/raw").header("Accept-Encoding", "identity;q=0, gzip").send().expect_status(406)
+}
+
+test "invalid JSON negotiation media types do not leak parser diagnostics" {
+    for invalid in ["not-a-media-type", "application/json;", "application/json;q=;x=y"] {
+        assert(!response.accepts_json(invalid))?
+    }
+}

@@ -2,10 +2,12 @@
 priv use std.sync.Shared
 
 priv use datetime.Time
+priv use i18n.NumberingSystem
 
 priv use editor_widget.text_input
 priv use events.{Input, Key}
 priv use tree.{Element, button, column, row, text}
+priv use ui_locale.{UiLocale, UiText}
 
 /// Invalid configuration, external value or time draft.
 enum TimePickerError : Copy, Clone, Eq, Debug {
@@ -37,15 +39,16 @@ priv fn minute_of_day(value: Time): i64 {
     (value.hour as i64) * 60 + value.minute as i64
 }
 
-priv fn clock_text(value: Time): String {
-    format("{:02}:{:02}", value.hour, value.minute)
+priv fn clock_text(value: Time, numbering: NumberingSystem): String {
+    numbering.translate_digits(format("{:02}:{:02}", value.hour, value.minute).as_str())
 }
 
-priv fn read_two(a: u8, b: u8): Option<u8> {
-    if a < 48 || a > 57 || b < 48 || b > 57 {
-        return Option.None
+priv fn digit(c: char, zero: u32): Result<u8, TimePickerError> {
+    let code = c as u32
+    if code < zero || code > zero + 9 {
+        return Result.Err(TimePickerError.InvalidText)
     }
-    Option.Some((a - 48) * 10 + b - 48)
+    Result.Ok((code - zero) as u8)
 }
 
 /// A minute-precision `datetime.Time`, with typed or button-based draft edits.
@@ -65,6 +68,9 @@ struct TimePicker {
     enabled: bool,
     priv label: String,
     priv hint: String,
+    priv locale: UiLocale,
+    priv numbering: NumberingSystem,
+    priv zero: u32,
     priv minimum: Time,
     priv maximum: Time,
     priv committed: Time,
@@ -81,6 +87,19 @@ TimePicker {
         minimum: Time = Time.midnight(),
         maximum: Time = end_of_day(),
     ): Result<TimePicker, TimePickerError> {
+        TimePicker.new_localized(label, value, UiLocale.english(), NumberingSystem.Latn, minimum, maximum)
+    }
+
+    /// Keep a private copy of the action labels and the chosen 24-hour digit system.
+    /// The rendered digits are also accepted in typed drafts; the stored value stays a Time.
+    fn new_localized(
+        label: str,
+        value: Time,
+        locale: UiLocale,
+        numbering: NumberingSystem = NumberingSystem.Latn,
+        minimum: Time = Time.midnight(),
+        maximum: Time = end_of_day(),
+    ): Result<TimePicker, TimePickerError> {
         if label.trim().is_empty() {
             return Result.Err(TimePickerError.EmptyLabel)
         }
@@ -93,16 +112,23 @@ TimePicker {
         if value < minimum || value > maximum {
             return Result.Err(TimePickerError.OutOfRange)
         }
-        let low = clock_text(minimum)
-        let high = clock_text(maximum)
+        let low = clock_text(minimum, numbering)
+        let high = clock_text(maximum, numbering)
+        let first = locale.text(UiText.TimeRangeHint).replace(r"{min}", low.as_str())
+        let hint = first.as_str().replace(r"{max}", high.as_str())
+        let zero = numbering.translate_digits("0")
+        let zero_code = zero.as_str().chars().next().unwrap() as u32
         Result.Ok(TimePicker {
             enabled: true,
             label: label.to_string(),
-            hint: format("24-hour time, {low} to {high}. Up and Down adjust one minute. Page keys adjust one hour."),
+            hint,
+            locale,
+            numbering,
+            zero: zero_code,
             minimum,
             maximum,
             committed: value,
-            draft: clock_text(value),
+            draft: clock_text(value, numbering),
             parsed: Result.Ok(value),
         })
     }
@@ -142,17 +168,21 @@ TimePicker {
     }
 
     priv fn stage(&mut self, value: Time) {
-        self.draft = clock_text(value)
+        self.draft = clock_text(value, self.numbering)
         self.parsed = Result.Ok(value)
     }
 
     priv fn parse(&self, draft: str): Result<Time, TimePickerError> {
-        let bytes = draft.trim().as_bytes()
-        if bytes.len() != 5 || bytes[2] != 58 {
-            return Result.Err(TimePickerError.InvalidText)
+        let mut chars = draft.trim().chars()
+        let err = TimePickerError.InvalidText
+        let hour = digit(chars.next().ok_or(err)?, self.zero)? * 10 + digit(chars.next().ok_or(err)?, self.zero)?
+        if chars.next() != Option.Some(':') {
+            return Result.Err(err)
         }
-        let hour = read_two(bytes[0], bytes[1]) orelse return Result.Err(TimePickerError.InvalidText)
-        let minute = read_two(bytes[3], bytes[4]) orelse return Result.Err(TimePickerError.InvalidText)
+        let minute = digit(chars.next().ok_or(err)?, self.zero)? * 10 + digit(chars.next().ok_or(err)?, self.zero)?
+        if chars.next().is_some() {
+            return Result.Err(err)
+        }
         if let Result.Ok(value) = Time.hms(hour, minute, 0) {
             return self.in_range(value)
         }
@@ -175,8 +205,8 @@ TimePicker {
     /// A short, visible explanation; invalid data never becomes the time value.
     fn validation_message(&self): str {
         match self.parsed {
-            Result.Err(TimePickerError.InvalidText) => "Enter a time as HH:MM.",
-            Result.Err(TimePickerError.OutOfRange) => "Outside the allowed times.",
+            Result.Err(TimePickerError.InvalidText) => self.locale.text(UiText.TimeInvalid),
+            Result.Err(TimePickerError.OutOfRange) => self.locale.text(UiText.TimeOutside),
             _ => "",
         }
     }
@@ -231,7 +261,7 @@ TimePicker {
         let edits = route.clone()
         let keys = route.clone()
         let dispatch = route.get()
-        let mut field = text_input<M>(self.draft.as_str(), "HH:MM")
+        let mut field = text_input<M>(self.draft.as_str(), self.locale.text(UiText.TimePlaceholder))
             .key("value")
             .named(title)
             .tooltip(self.hint.as_str())
@@ -264,35 +294,35 @@ TimePicker {
             })
         let controls = row([
             entry,
-            button("Apply")
+            button(self.locale.text(UiText.TimeApply))
                 .on_press(dispatch(TimeEvent.Commit))
                 .key("apply")
-                .named("Apply {title}")
+                .named(self.locale.text(UiText.TimeApplyName).replace(r"{title}", title).as_str())
                 .width(64.0)
                 .height(32.0),
-            button("Cancel")
+            button(self.locale.text(UiText.TimeCancel))
                 .on_press(dispatch(TimeEvent.Cancel))
                 .key("cancel")
-                .named("Cancel {title} edit")
+                .named(self.locale.text(UiText.TimeCancelName).replace(r"{title}", title).as_str())
                 .width(64.0)
                 .height(32.0),
         ]).key("controls").spacing(6.0)
         let step_width = (w - 18.0) / 4.0
-        let step = |caption: str, name: str, key: str, amount: i32|: Element<M> {
-            button(caption)
+        let step = |caption: UiText, name: UiText, key: str, amount: i32|: Element<M> {
+            button(self.numbering.translate_digits(self.locale.text(caption)).as_str())
                 .on_press(dispatch(TimeEvent.AdjustMinutes(amount)))
                 .key(key)
-                .named("{name} for {title}")
+                .named(self.locale.text(name).replace(r"{title}", title).as_str())
                 .tab_stop(false)
                 .disabled(self.adjusted(amount).is_none())
                 .width(step_width)
                 .height(32.0)
         }
         let arrows = row([
-            step("-1 h", "Subtract one hour", "minus-hour", -60),
-            step("-1 m", "Subtract one minute", "minus-minute", -1),
-            step("+1 m", "Add one minute", "plus-minute", 1),
-            step("+1 h", "Add one hour", "plus-hour", 60),
+            step(UiText.TimeMinusHour, UiText.TimeMinusHourName, "minus-hour", -60),
+            step(UiText.TimeMinusMinute, UiText.TimeMinusMinuteName, "minus-minute", -1),
+            step(UiText.TimePlusMinute, UiText.TimePlusMinuteName, "plus-minute", 1),
+            step(UiText.TimePlusHour, UiText.TimePlusHourName, "plus-hour", 60),
         ]).key("adjustments").spacing(6.0)
         column([
             text<M>(title).key("label"),

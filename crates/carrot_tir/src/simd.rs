@@ -45,6 +45,7 @@ pub enum SimdOp {
     Trunc,
     Reverse,
     Cast,
+    CountOnes,
 }
 
 impl SimdOp {
@@ -91,6 +92,7 @@ impl SimdOp {
             "trunc" => Self::Trunc,
             "reverse" => Self::Reverse,
             "cast" => Self::Cast,
+            "count_ones" => Self::CountOnes,
             _ => return None,
         })
     }
@@ -135,7 +137,7 @@ impl SimdOp {
         );
         let float = matches!(elem, Ty::Float(_));
         match self {
-            Rem | Shl | Shr | AndReduce | OrReduce | XorReduce | SaturatingAdd | SaturatingSub => int,
+            Rem | Shl | Shr | AndReduce | OrReduce | XorReduce | SaturatingAdd | SaturatingSub | CountOnes => int,
             And | Or | Xor | Not => int || *elem == Ty::Bool,
             Sqrt | MulAdd | Floor | Ceil | Round | Trunc => float,
             Reverse => int || float || *elem == Ty::Bool,

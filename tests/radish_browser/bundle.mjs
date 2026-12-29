@@ -23,6 +23,44 @@ export async function verify() {
                 clientX:box.left+x+w/2,clientY:box.top+y+h/2}));
         }
         await button("Count: 1");
+        await checkIdle();
         return "Standalone counter bundle incremented";
     } finally { frame.remove(); }
+}
+
+async function checkIdle() {
+    const {mountRadish} = await import("./site/packages/radish/browser/host.mjs");
+    const loader = await import("./site/app.mjs");
+    const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+    const canvas = document.createElement("canvas");
+    document.body.append(canvas);
+    let calls = 0, sizeCalls = 0;
+    const wrapped = {async instantiate(...args) {
+        const instance = await loader.instantiate(...args);
+        return {...instance, callExport(name, ...args) {
+            if (name === "radish_web_frame") ++calls;
+            if (name === "radish_web_resize") ++sizeCalls;
+            return instance.callExport(name, ...args);
+        }};
+    }};
+    const handle = await mountRadish({canvas, module:wrapped, renderer:"canvas2d"});
+    try {
+        await wait(200);
+        const initial = calls;
+        await wait(350);
+        if (!initial || calls !== initial) throw Error("static Wasm app did not park: " + initial + " -> " + calls);
+        const button = document.querySelector('[role="button"][aria-label="Count: 0"]');
+        if (!button) throw Error("no idle counter");
+        button.click();
+        await wait(120);
+        if (!document.querySelector('[role="button"][aria-label="Count: 1"]') || calls <= initial)
+            throw Error("parked app did not process accessibility input");
+        const sizes = sizeCalls;
+        canvas.style.width = "275px";
+        await wait(120);
+        if (sizeCalls <= sizes) throw Error("parked app did not wake for resize");
+        canvas.remove();
+        await wait(30);
+        if (!handle.closed) throw Error("parked, detached app was not cleaned up");
+    } finally { handle.dispose(); canvas.remove(); }
 }

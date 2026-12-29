@@ -381,3 +381,31 @@ test "Catalog fallback, file/dir loading, and trimming" {
     let custom_bundle = Bundle.from_ftl(Locale.root(), "hi = Hi").unwrap().with_data(base)
     assert_eq(custom_bundle.format_plain("hi").unwrap().as_str(), "Hi")?
 }
+
+test "compact counts use CLDR regional scales, spacing, rounded boundaries and plural suffixes" {
+    for (tag, expected) in [
+        ("en-US", "12K"),
+        ("es", "12 mil"),
+        ("fr", "12 k"),
+        ("de", "12.000"),
+        ("ja", "1.2万"),
+        ("ko", "1.2만"),
+        ("zh-Hant-TW", "1.2萬"),
+        ("es-MX", "12 k"),
+        ("zz", "12K"),
+    ] {
+        assert_eq(NumberFormat.for_locale(&Locale.parse(tag)?).format_compact(12000.0).as_str(), expected)?
+    }
+    let jp = NumberFormat.for_locale(&Locale.parse("ja")?)
+    assert_eq(jp.format_compact(9999.0).as_str(), "9,999")?
+    assert_eq(jp.format_compact(10000.0).as_str(), "1万")?
+    assert_eq(jp.format_compact(99999999.0).as_str(), "1億")?
+    let en = NumberFormat.for_locale(&Locale.parse("en-US")?)
+    assert_eq(en.format_compact(-999999.0).as_str(), "-1M")?
+    assert_eq(en.format_compact(999499.0).as_str(), "999K")?
+    assert_eq(NumberFormat.for_locale(&Locale.parse("en-IN")?).format_compact(100000.0).as_str(), "1L")?
+    let arabic = NumberFormat.for_locale(&Locale.parse("ar")?).numbering(NumberingSystem.Latn)
+    assert_eq(arabic.format_compact(2999.0).as_str(), "3 آلاف")?
+    assert_eq(arabic.format_compact(3000.0).as_str(), "3 آلاف")?
+    assert_eq(arabic.format_compact(2500.0).as_str(), "2٫5 ألف")?
+}

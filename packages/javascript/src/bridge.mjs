@@ -12,7 +12,7 @@ async function batch(fn, receiver, rows) {
   for (const row of rows) {
     let code = 0, body = "";
     let value;
-    try { value = await fn.apply(receiver, row); } catch { code = 1; }
+    try { value = await Reflect.apply(fn, receiver, row); } catch { code = 1; }
     if (!code) {
       try { body = JSON.stringify(jsonValue(value)); }
       catch (err) { code = err instanceof PayloadLimit ? 3 : 2; }

@@ -170,7 +170,7 @@ See [closures and iterators](/guide/closures-and-iterators/).
   hard links (`hard_link`), and file handles that read and write text and bytes and can set the modification time
   (`File.set_modified`). `Path.starts_with` compares whole names, and
   `path.absolute` makes a path absolute without needing it to exist. Windows paths longer than 260 characters work. Paths and listed names are UTF-8 on every system;
-  a Windows name with an unpaired surrogate is reported as `InvalidData`.
+  a Windows unpaired surrogate or a malformed POSIX name is reported as `InvalidData`. For archives or manifests that must preserve arbitrary Unix names, use `fs.read_dir_bytes(path.as_bytes())`; the byte path and the returned names need not round-trip through text. Encode those bytes (for example with `hex_encode`) before writing a JSON manifest.
 - **Environment and processes.** `env.get`, `env.set`, the working directory, and the running program's path
   (`env.current_exe`), `process.exit`, and child processes: `Child.try_wait` checks without waiting, `Child.kill`
   ends one, and `Command.creation_flags(process.CREATE_NO_WINDOW)` keeps a console window from opening on Windows.
