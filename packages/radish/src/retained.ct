@@ -14,6 +14,7 @@ priv use paragraph.ParagraphLayout
 priv use pen.PenStroke
 priv use reconcile_trace.{DuplicateKey, PlanReasons, ReconcileOutcome, ReconcileReason, ReconcileTrace}
 priv use render_fonts.TextFace
+priv use render_style.Theme
 priv use reveal.RevealSetting
 priv use startup_font.StartupFace
 priv use tooltip_hover.TooltipBox
@@ -179,6 +180,55 @@ priv fn same_measure<M>(a: &Element<M>, b: &Element<M>): bool {
         && a.same_extra_measure(b)
 }
 
+priv fn theme_node_index<M>(nodes: &List<Node<M>>, id: usize): Option<usize> {
+    if id != 0 {
+        for i in 0..nodes.len() {
+            if nodes[i].id == id {
+                return Option.Some(i)
+            }
+        }
+    }
+    Option.None
+}
+
+// The nearest explicit `.themed(...)` on this node's ancestry, then the
+// theme of the anchor of an enclosing popover panel.
+priv fn theme_override_at<M>(nodes: &List<Node<M>>, index: usize): Option<Theme> {
+    let mut at = index
+    let mut panel = usize.MAX
+    loop {
+        if let Option.Some(theme) = nodes[at].element.local_theme() {
+            return Option.Some(theme)
+        }
+        if panel == usize.MAX && nodes[at].element.popover.is_some() {
+            panel = at
+        }
+        if at == 0 {
+            break
+        }
+        at = nodes[at].parent
+    }
+    if panel != usize.MAX && nodes[panel].popover_anchor != 0 {
+        if let Option.Some(anchor) = theme_node_index(nodes, nodes[panel].popover_anchor) {
+            let mut up = anchor
+            loop {
+                if let Option.Some(theme) = nodes[up].element.local_theme() {
+                    return Option.Some(theme)
+                }
+                if up == 0 {
+                    break
+                }
+                up = nodes[up].parent
+            }
+        }
+    }
+    Option.None
+}
+
+priv fn resolve_theme<M>(nodes: &List<Node<M>>, index: usize, base: Theme): Theme {
+    theme_override_at(nodes, index) orelse base
+}
+
 /// Preorder arena, viewport and input state. ID zero means "no widget".
 struct Tree<M> {
     nodes: List<Node<M>>,
@@ -245,6 +295,7 @@ priv struct Plan {
     adopt: Map<String, usize>,
     claimed: Set<usize>,
     reasons: Option<Heap<PlanReasons>>,
+    theme_changed: bool,
 }
 
 priv fn fresh_plan(capacity: usize): Plan {
@@ -260,6 +311,7 @@ priv fn fresh_plan(capacity: usize): Plan {
         adopt: Map<String, usize>.new(),
         claimed: Set<usize>.new(),
         reasons: Option.None,
+        theme_changed: false,
     }
 }
 
@@ -320,6 +372,9 @@ priv fn prepare<M>(old: &List<Node<M>>, candidate: usize, element: &mut Element<
     }
     if !plan.whole_spans && previous < absent {
         plan.claimed.insert(previous)
+    }
+    if previous < absent && element.local_theme() != old[previous].element.local_theme() {
+        plan.theme_changed = true
     }
     plan.slots.push(previous)
     if plan.reasons.is_some() {
@@ -460,6 +515,15 @@ Tree<M> {
         }
     }
 
+    /// The effective palette for one node: its nearest explicit `.themed`
+    /// override, an enclosing popover's anchor theme, or `base`. The tree's
+    /// reduced-motion preference always applies.
+    fn theme_at(&self, index: usize, base: Theme): Theme {
+        let mut theme = resolve_theme(&self.nodes, index, base)
+        theme.reduced_motion = theme.reduced_motion || self.reduced_motion
+        theme
+    }
+
     /// Look up a live ID in the current arena.
     fn index_of(&self, id: usize): Option<usize> {
         if id != 0 {
@@ -542,6 +606,11 @@ Tree<M> {
         self.has_adaptive = false
         self.trace_commit()
         self.append(&mut old, view, &mut plan, 0, 0)
+        if plan.theme_changed {
+            for i in 0..self.nodes.len() {
+                self.nodes[i].layout_dirty = true
+            }
+        }
         self.trace_retired(&old, 0, count)
         let mut index = count
         while index > 0 {

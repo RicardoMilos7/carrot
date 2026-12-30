@@ -402,7 +402,8 @@ Element<M> {
     }
 }
 
-priv use retained.Tree
+priv use render_style.Theme
+priv use retained.{Tree, resolve_theme}
 priv use tree.{Kind, Semantic}
 
 // Keep preferred alignment if the shaped caret fits. Otherwise reveal it
@@ -707,7 +708,8 @@ Tree<M> {
             self.nodes[index].focused = true
             let system = self.text_face
             let startup = self.startup_font.clone()
-            self.nodes[index].configure_editor(system, &startup)
+            let local_theme = resolve_theme(&self.nodes, index, Theme.light())
+            self.nodes[index].configure_editor(system, &startup, &local_theme)
             self.dirty = true
             let mut parent = self.nodes[index].parent
             loop {

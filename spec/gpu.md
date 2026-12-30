@@ -187,6 +187,22 @@ uploads, readback, native surfaces and `QuadBatch` drawing refuse the format,
 in the package where the host can check it. The browser host allocates
 `rgba16float` under the same rules.
 
+**GPU5d.** `TextureFormat.R32Uint` and `TextureFormat.R32Float` are single-channel
+32-bit sampled formats for exact integer lookups and unfilterable floats. Each
+texel is one 32-bit value in little-endian byte order (four bytes per texel).
+They allow only texture-binding and copy-source/copy-destination usage; render
+attachments, storage, multisampling, mip chains and RGBA readback refuse them.
+`Device.texture` grants sampling and both copy usages. `Queue.write_texture`
+uploads a complete level of an RGBA8, BGRA8, R32Uint or R32Float copy
+destination from tightly packed top-first rows (the level defaults to zero) and
+rejects wrong sizes or missing copy-destination usage before the provider.
+`copy_texture_to_buffer` and `copy_buffer_to_texture` move raw four-byte texels
+for these formats. Explicit group layouts declare `BindingType.UintTexture` for
+`texture_2d<u32>` and `BindingType.UnfilterableFloatTexture` for unfilterable
+`texture_2d<f32>` slots; the filtering `BindingType.Texture` is rejected for
+R32Float. The browser WebGPU host applies the same format, upload and layout
+rules.
+
 **GPU5c.** `Device.multisampled_depth(width, height, format)` creates a
 four-sample depth or depth/stencil attachment for `Depth24Plus` or
 `Depth24PlusStencil8`, with no sampling or copy capability.

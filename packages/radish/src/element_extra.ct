@@ -3,6 +3,7 @@
 priv use window.CursorIcon
 
 priv use layout_spacing.ViewportFit
+priv use render_style.Theme
 priv use spatial_focus.Direction
 priv use tree.Element
 
@@ -18,6 +19,7 @@ priv struct ElementExtra<M> {
     cursor: Option<CursorIcon>,
     // Announced instead of the tooltip text; empty means none.
     description: String,
+    theme: Option<Theme>,
 }
 
 ElementExtra<M> {
@@ -32,6 +34,7 @@ ElementExtra<M> {
             branches: Option.None,
             cursor: Option.None,
             description: String.new(),
+            theme: Option.None,
         }
     }
 }
@@ -46,6 +49,36 @@ Element<M> {
         edit(&mut *extra)
         out.extra = Option.Some(extra)
         out
+    }
+
+    /// Paint and measure this element and all its descendants with `theme`.
+    ///
+    /// The window's `Renderer.theme` is still the default everywhere else.
+    /// Built-in controls, text, fonts, shadows and custom canvas painting
+    /// inside this subtree take their colors and sizes from `theme`. A
+    /// descendant's own `.themed(...)` wins for its subtree, and an anchored
+    /// popover and tooltip follow the theme of the subtree they belong to.
+    /// Contrast audits use the theme of each audited element.
+    ///
+    /// ```carrot
+    /// # use radish.{Renderer, Theme, Tree, button}
+    /// # use graphics.Rgba
+    /// let mut tree = Tree<i32>.new(120.0, 40.0)
+    /// tree.rebuild(button("Dark").on_press(1).themed(Theme.dark()))
+    /// let mut renderer = Renderer.new()
+    /// renderer.paint(&tree, 120, 40, 1.0)
+    /// let image = renderer.image().unwrap()
+    /// assert_eq(image.get_pixel(8, 20).unwrap(), Rgba.rgb(0xfa, 0xfa, 0xfa))
+    /// ```
+    fn themed(self, theme: Theme): Element<M> {
+        self.edit_extra(|extra: &mut ElementExtra<M>| { extra.theme = Option.Some(theme) })
+    }
+
+    priv fn local_theme(&self): Option<Theme> {
+        if let Option.Some(extra) = self.extra {
+            return (*extra).theme
+        }
+        Option.None
     }
 
     /// Reserve a box whose width divided by its height is `ratio`.
@@ -224,6 +257,7 @@ Element<M> {
             self.ratio() == other.ratio()
             && self.is_sticky() == other.is_sticky()
             && self.viewport_fit() == other.viewport_fit()
+            && self.local_theme() == other.local_theme()
         sizing && self.is_adaptive() == other.is_adaptive()
     }
 }

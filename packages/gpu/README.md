@@ -178,6 +178,19 @@ fn hdr_frame(device: &Device): Result<List<u8>, GpuError> {
 The format has one mip and supports only those two usages. It also works as a
 four-sample color attachment (`Device.multisampled_color`) resolved into a
 single-sample half-float texture, optionally with `Device.multisampled_depth`.
+
+## Sample exact integers or unfilterable floats
+
+`TextureFormat.R32Uint` stores one exact 32-bit unsigned integer per texel and
+`TextureFormat.R32Float` one 32-bit float. Both allow only texture-binding and
+copy usages, with one mip and one sample. Create one with `Device.texture` or
+`Device.texture_with_usage`, upload a complete level with
+`Queue.write_texture(&texture, bytes)` (four little-endian bytes per texel,
+top row first, with an optional level argument), and bind a view using an
+explicit layout: `BindingType.UintTexture` matches `texture_2d<u32>` and
+`BindingType.UnfilterableFloatTexture` matches unfilterable `texture_2d<f32>`.
+`BindingType.Texture` is filterable and rejects `R32Float`. Raw copies use the
+same four-byte row pitch and little-endian bytes.
 Copies, uploads, readback, storage, surfaces and `QuadBatch` refuse it, so
 tone-map into an 8-bit target before you present or read a frame.
 

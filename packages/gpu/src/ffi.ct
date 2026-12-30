@@ -125,12 +125,17 @@ priv const FEATURES: [i32; 28] = [
     wb.WGPUNativeFeature_MemoryDecorationVolatile,
 ]
 
-priv const FORMATS: [i32; 5] = [
+priv const FORMATS: [i32; 10] = [
     wb.WGPUTextureFormat_RGBA8Unorm,
     wb.WGPUTextureFormat_RGBA16Float,
     wb.WGPUTextureFormat_BGRA8Unorm,
     wb.WGPUTextureFormat_Depth24Plus,
     wb.WGPUTextureFormat_Depth24PlusStencil8,
+    wb.WGPUTextureFormat_R8Unorm,
+    wb.WGPUTextureFormat_RG8Unorm,
+    wb.WGPUTextureFormat_BC1RGBAUnorm,
+    wb.WGPUTextureFormat_R32Uint,
+    wb.WGPUTextureFormat_R32Float,
 ]
 
 priv const SURFACE_FORMATS: [i32; 5] = [
@@ -2232,6 +2237,15 @@ priv unsafe fn color_format(format: i32): bool {
     format == wb.WGPUTextureFormat_RGBA8Unorm || format == wb.WGPUTextureFormat_RGBA8UnormSrgb || bgra_format(format)
 }
 
+// Single-channel 32-bit formats. Each texel occupies four bytes in copies and uploads.
+priv unsafe fn r32_format(format: i32): bool {
+    format == wb.WGPUTextureFormat_R32Uint || format == wb.WGPUTextureFormat_R32Float
+}
+
+priv unsafe fn copyable_format(format: i32): bool {
+    color_format(format) || r32_format(format)
+}
+
 // Everything a color attachment can be, including the half-float format that has no copies.
 priv unsafe fn attachment_format(format: i32): bool {
     format == wb.WGPUTextureFormat_RGBA16Float || color_format(format)
@@ -2309,7 +2323,7 @@ priv unsafe fn texture_levels(
             return CPtr.null()
         }
         let max = (*ctx).limits.maxTextureDimension2D
-        if width == 0 || height == 0 || width > max || height > max || format >= 5 {
+        if width == 0 || height == 0 || width > max || height > max || format >= 10 || (format >= 5 && format <= 7) {
             return fail("invalid format, empty texture, or texture dimensions exceed device limits")
         }
         let supported: u32 = 1 | 2 | 4 | 8 | 16
@@ -2337,6 +2351,10 @@ priv unsafe fn texture_levels(
             if (usage & !(16 | 4)) != 0
                 || (samples > 1 && (samples != COLOR_MSAA_SAMPLES || usage != 16 || levels != 1)) {
                 return fail("RGBA16Float supports render attachment, texture binding and four-sample color only")
+            }
+        } else if r32_format(FORMATS[format as usize]) {
+            if (usage & !(1 | 2 | 4)) != 0 || samples != 1 || levels != 1 {
+                return fail("R32Uint and R32Float support only texture binding and copy usages")
             }
         } else if !color_format(FORMATS[format as usize]) {
             let mut mask: u32 = 16
@@ -2979,6 +2997,104 @@ priv unsafe fn native_cgp_upload_region(
     stride: u32,
 ): i32 {
     upload_level_region(device, texture, 0, x, y, width, height, bytes, count, stride)
+}
+
+priv unsafe fn write_texture_region(
+    queue: CPtr<CVoid>,
+    texture: CPtr<CVoid>,
+    level: u32,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    bytes: CPtr<u8>,
+    count: usize,
+    stride_in: u32,
+): i32 {
+    unsafe {
+        let q = queue as CPtr<Object>
+        let tex = texture as CPtr<Object>
+        if q.is_null()
+            || (*q).kind != KIND_QUEUE
+            || (*q).ctx.is_null()
+            || tex.is_null()
+            || (*tex).kind != KIND_TEXTURE {
+            let _ = fail("expected a GPU queue and a texture")
+            return 0
+        }
+        let ctx = (*q).ctx
+        if !same_device(ctx, tex) {
+            return 0
+        }
+        if level >= (*tex).mip_count {
+            let _ = fail("mip level is outside this texture")
+            return 0
+        }
+        let level_width = mip_axis((*tex).width, level)
+        let level_height = mip_axis((*tex).height, level)
+        if !copyable_format((*tex).format)
+            || ((*tex).usage & wb.WGPUTextureUsage_CopyDst) == 0
+            || (*tex).sample_count != 1
+            || width == 0
+            || height == 0
+            || x > level_width
+            || y > level_height
+            || width > level_width - x
+            || height > level_height - y
+            || width > u32.MAX / 4 {
+            let _ = fail(
+                "expected a nonempty region within a copy-destination 8-bit color, R32Uint or R32Float texture",
+            )
+            return 0
+        }
+        let row = width * 4
+        let stride: u32 = if stride_in == 0 { row } else { stride_in }
+        let required: u64 = (height as u64 - 1) * stride as u64 + row as u64
+        if stride < row || (stride % 4) != 0 || required > count as u64 || (bytes.is_null() && count != 0) {
+            let _ = fail("texture upload needs a complete source region and a word-aligned byte stride")
+            return 0
+        }
+        let p = procs_ptr()
+        let dst = calloc(1, wb.WGPUTexelCopyTextureInfo.size()) as CPtr<wb.WGPUTexelCopyTextureInfo>
+        (*dst).texture = (*tex).raw as wb.WGPUTexture
+        (*dst).mipLevel = level
+        (*dst).origin.x = x
+        (*dst).origin.y = y
+        let layout = calloc(1, wb.WGPUTexelCopyBufferLayout.size()) as CPtr<wb.WGPUTexelCopyBufferLayout>
+        (*layout).bytesPerRow = stride
+        (*layout).rowsPerImage = height
+        let size = wb.WGPUExtent3D { width: width, height: height, depthOrArrayLayers: 1 }
+        (*p).QueueWriteTexture(
+            (*ctx).queue,
+            dst,
+            bytes as CPtr<CVoid>,
+            required,
+            layout,
+            (&size) as CPtr<wb.WGPUExtent3D>,
+        )
+        free(dst as CPtr<u8>)
+        free(layout as CPtr<u8>)
+        if healthy(ctx) {
+            1
+        } else {
+            0
+        }
+    }
+}
+
+priv unsafe fn native_cgp_write_texture(
+    queue: CPtr<CVoid>,
+    texture: CPtr<CVoid>,
+    level: u32,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    bytes: CPtr<u8>,
+    count: usize,
+    stride: u32,
+): i32 {
+    write_texture_region(queue, texture, level, x, y, width, height, bytes, count, stride)
 }
 
 priv unsafe fn native_cgp_upload_mip(
@@ -5337,12 +5453,12 @@ priv unsafe fn native_cgp_copy_pixels(
         let bytes: u64 = ((*tex).height as u64 - 1) * row as u64 + (*tex).width as u64 * 4
         let tex_usage = if upload != 0 { wb.WGPUTextureUsage_CopyDst } else { wb.WGPUTextureUsage_CopySrc }
         let buf_usage = if upload != 0 { wb.WGPUBufferUsage_CopySrc } else { wb.WGPUBufferUsage_CopyDst }
-        if !color_format((*tex).format)
+        if !copyable_format((*tex).format)
             || ((*tex).usage & tex_usage) == 0
             || ((*buf).usage & buf_usage) == 0
             || (offset % 4) != 0
             || !range_ok(buf, offset, bytes) {
-            let _ = fail("texture copy requires a color texture, compatible usage, and enough room for aligned rows")
+            let _ = fail("texture copy requires a copyable texture, compatible usage, and enough room for aligned rows")
             return 0
         }
         if !stage(cmd, buf) {
@@ -5394,11 +5510,11 @@ priv unsafe fn native_cgp_copy_texture(encoder: CPtr<CVoid>, src: CPtr<CVoid>, d
             || (*a).format != (*b).format
             || (*a).width != (*b).width
             || (*a).height != (*b).height
-            || !color_format((*a).format)
+            || !copyable_format((*a).format)
             || ((*a).usage & wb.WGPUTextureUsage_CopySrc) == 0
             || ((*b).usage & wb.WGPUTextureUsage_CopyDst) == 0 {
             let _ = fail(
-                "texture copy needs distinct matching-size color textures with the same format and compatible copy usage",
+                "texture copy needs distinct matching-size copyable textures with the same format and compatible copy usage",
             )
             return 0
         }
@@ -5817,6 +5933,12 @@ priv unsafe fn native_cgp_layout(device: CPtr<CVoid>, bindings: CPtr<CVoid>, cou
                 (*extra).chain.sType = wb.WGPUSType_BindGroupLayoutEntryAccelerationStructure
                 (*extra).vertexReturn = 0
                 (*e).nextInChain = (&mut (*extra).chain) as CPtr<wb.WGPUChainedStruct>
+            } else if kind == 12 {
+                (*e).texture.sampleType = wb.WGPUTextureSampleType_Uint
+                (*e).texture.viewDimension = wb.WGPUTextureViewDimension_2D
+            } else if kind == 13 {
+                (*e).texture.sampleType = wb.WGPUTextureSampleType_UnfilterableFloat
+                (*e).texture.viewDimension = wb.WGPUTextureViewDimension_2D
             } else {
                 free(accel as CPtr<u8>)
                 free(entries as CPtr<u8>)
@@ -8397,6 +8519,25 @@ priv unsafe fn cgp_upload_region(
         web_render.cgp_upload_region(device, texture, x, y, width, height, bytes, count, stride)
     } else {
         native_cgp_upload_region(device, texture, x, y, width, height, bytes, count, stride)
+    }
+}
+
+priv unsafe fn cgp_write_texture(
+    queue: CPtr<CVoid>,
+    texture: CPtr<CVoid>,
+    level: u32,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    bytes: CPtr<u8>,
+    count: usize,
+    stride: u32,
+): i32 {
+    if web.WEBGPU {
+        web_render.cgp_write_texture(queue, texture, level, x, y, width, height, bytes, count, stride)
+    } else {
+        native_cgp_write_texture(queue, texture, level, x, y, width, height, bytes, count, stride)
     }
 }
 

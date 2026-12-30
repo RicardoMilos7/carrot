@@ -147,6 +147,10 @@ enum BindingType : Copy, Clone, Eq, Debug {
     DynamicStorage,
     /// A top-level acceleration structure read by a ray query shader.
     AccelerationStructure,
+    /// An unsigned-integer sampled texture such as `texture_2d<u32>`.
+    UintTexture,
+    /// A sampled float texture that cannot be filtered, such as `R32Float`.
+    UnfilterableFloatTexture,
 }
 
 /// Stages which may access a binding.
@@ -196,6 +200,8 @@ Binding {
             BindingType.WriteOnlyRgba8StorageTexture => 9,
             BindingType.DynamicStorage => 10,
             BindingType.AccelerationStructure => 11,
+            BindingType.UintTexture => 12,
+            BindingType.UnfilterableFloatTexture => 13,
         }
         let visible: u32 = match stage {
             ShaderStage.Vertex => 1,

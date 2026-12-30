@@ -5,6 +5,7 @@ priv use unicode
 
 priv use fonts.Font
 
+priv use render_style.Theme
 priv use retained.{Node, Tree}
 priv use tree.{Element, Kind, text}
 
@@ -50,11 +51,11 @@ Element<M> {
         }
     }
 
-    priv fn paragraph_size(&self): f64 {
+    priv fn paragraph_size(&self, theme: &Theme): f64 {
         if self.style.font_size > 0.0 && self.style.font_size.is_finite() {
             self.style.font_size
         } else {
-            16.0
+            theme.body
         }
     }
 }

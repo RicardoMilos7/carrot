@@ -8,7 +8,8 @@ priv use button_recipe.ButtonSize
 priv use layout_spacing.{Insets, ViewportFit, ViewportInsets}
 priv use paragraph.ParagraphLayout
 priv use render_fonts.TextFace
-priv use retained.{Node, Tree}
+priv use render_style.Theme
+priv use retained.{Node, Tree, resolve_theme}
 priv use startup_font.{AppFont, StartupFace, same_startup_face}
 priv use text_overflow.first_line_end
 priv use tree.{Align, Element, Justify, Kind, Limits, Rect, Track}
@@ -98,11 +99,12 @@ priv fn size_with_face<M>(element: &Element<M>, face: &Font): (f64, f64) {
 
 priv fn leaf_size<M>(
     element: &Element<M>,
+    theme: &Theme,
     face: TextFace,
     startup: &Option<Shared<StartupFace>>,
     cache: &mut List<(f64, SansWeight, Font)>,
 ): (f64, f64) {
-    let font = element.style.layout_size(element.kind)
+    let font = element.style.text_size_for(element.kind, theme)
     let weight = element.style.text_weight(element.kind)
     if let Option.Some(face) = (*startup).clone() {
         if face.get().matches(font) {
@@ -166,7 +168,8 @@ priv fn natural<M>(
     let item = &nodes[index].element
     let kind = item.kind
     let pad = 2.0 * item.inset
-    let (initial_w, initial_h) = leaf_size(item, face, startup, cache)
+    let local_theme = resolve_theme(nodes, index, Theme.light())
+    let (initial_w, initial_h) = leaf_size(item, &local_theme, face, startup, cache)
     let mut width = initial_w
     let mut height = initial_h
     let mut responsive = kind == Kind.Wrap || item.paragraph_options().is_some()
@@ -991,7 +994,8 @@ priv fn place<M>(tree: &mut Tree<M>, index: usize, requested: Rect, ancestor: Re
     tree.nodes[index].layout_dirty = false
     let face = tree.text_face
     let startup = tree.startup_font.clone()
-    tree.nodes[index].configure_editor(face, &startup)
+    let local_theme = resolve_theme(&tree.nodes, index, Theme.light())
+    tree.nodes[index].configure_editor(face, &startup, &local_theme)
     let end = tree.nodes[index].end
     let kind = tree.nodes[index].element.kind
     if kind == Kind.Menu && (end == index + 1 || !tree.nodes[index].modal_menu()) {
@@ -1380,11 +1384,16 @@ Tree<M> {
         if !measure || !self.nodes[0].layout_dirty {
             i = 0
         }
+        for slot in 0..self.popovers.len() {
+            let panel = self.popovers[slot]
+            self.bind_anchor_before_measure(panel)
+        }
         while i > 0 {
             i -= 1
             if self.nodes[i].layout_dirty {
                 if self.nodes[i].element.paragraph_options().is_some() {
-                    let size = self.nodes[i].element.paragraph_size()
+                    let local_theme = resolve_theme(&self.nodes, i, Theme.light())
+                    let size = self.nodes[i].element.paragraph_size(&local_theme)
                     let font = self.paragraph_font(size)
                     self.nodes[i].paragraph_layout = Option.Some(Shared.new(ParagraphLayout.new(font, self.scale)))
                 } else {

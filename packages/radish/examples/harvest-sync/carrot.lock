@@ -69,7 +69,7 @@ dependencies = ["collections", "unicode"]
 name = "gpu"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:2bfc7c9c193af50f766bebb37f7f1f8d4efc23ae5eb5e84428d33e272b549859"
+checksum = "sha256:a2963dbd37638fcc7c6b3e3bc40252a491e4bb43a88fa746c3f489b6e0908d48"
 dependencies = ["window_handles"]
 
 [[package]]
@@ -177,7 +177,7 @@ dependencies = ["crypto"]
 name = "radish"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:874bede4dcde960254073b336189e4e155ec9b82fb88ac59083090aa98f56030"
+checksum = "sha256:45b8122cdf2febfb1730c28dccf5958761a37c2c5149230d712fa82671f375ff"
 dependencies = ["appdirs", "audio", "collections", "datetime", "filelock", "fonts", "gpu", "graphics", "html", "i18n", "images", "javascript", "json", "markdown", "semver", "subprocess", "tempfile", "toml", "unicode", "url", "window", "windows"]
 
 [[package]]

@@ -220,6 +220,74 @@ texture, with optional multisampled depth. Copies, uploads, readback, storage,
 surfaces and `QuadBatch` refuse it, so tone-map into an 8-bit target before you
 present or read a frame.
 
+## Store exact integers and unfilterable floats
+
+`TextureFormat.R32Uint` holds one exact 32-bit unsigned integer per texel and
+`TextureFormat.R32Float` one 32-bit float, useful for tile ids, region ids or
+lookup values that must never be filtered. They allow texture binding and copy
+usages only: not render attachments, storage images, multisampling or mips.
+Create one with `texture` or `texture_with_usage`, upload a complete level with
+`Queue.write_texture` (four little-endian bytes per texel, top row first), and
+bind it with an explicit layout kind: `BindingType.UintTexture` for
+`texture_2d<u32>` or `BindingType.UnfilterableFloatTexture` for
+`texture_2d<f32>`. The filtering `BindingType.Texture` accepts ordinary float
+textures, not `R32Float`.
+
+```carrot
+use gpu.{
+    Backend,
+    Binding,
+    BindingType,
+    Device,
+    GpuError,
+    RenderConfig,
+    ShaderStage,
+    TextureFormat,
+    TextureUsage,
+}
+
+fn sample_ids(device: &Device): Result<List<u8>, GpuError> {
+    let usage = TextureUsage.texture_binding().combine(TextureUsage.copy_dst())
+    let ids = device.texture_with_usage(2, 1, TextureFormat.R32Uint, usage)?
+    let values: [u32; 2] = [42, 7]
+    let first = values[0].to_le_bytes()
+    let second = values[1].to_le_bytes()
+    let bytes: [u8; 8] = [first[0], first[1], first[2], first[3], second[0], second[1], second[2], second[3]]
+    device.queue()?.write_texture(&ids, bytes[0..8])?
+
+    let shader = device.shader(r#"
+        @group(0) @binding(0) var ids: texture_2d<u32>;
+        @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+            return vec4f(array<vec2f, 3>(vec2f(-1, -1), vec2f(3, -1), vec2f(-1, 3))[i], 0, 1);
+        }
+        @fragment fn fs(@builtin(position) p: vec4f) -> @location(0) vec4f {
+            let id = textureLoad(ids, vec2i(p.xy), 0);
+            return vec4f(f32(id) / 255.0, 0.0, 0.0, 1.0);
+        }
+    "#)?
+    let slots = [Binding.new(0, BindingType.UintTexture, ShaderStage.Fragment)]
+    let layouts = [device.bind_group_layout(slots[0..1])?]
+    let layout = device.pipeline_layout(layouts[0..1])?
+    let pipeline = device.render_pipeline_with_layout(&shader, &RenderConfig.new(), &layout)?
+    let mut bindings = pipeline.bind_group_layout(0)?.bindings()?
+    bindings.texture(0, &ids.view()?)?
+    let group = bindings.finish()?
+    let target = device.render_target(2, 1)?
+    let mut pass = device.command_encoder()?.begin_render(&target)?
+    pass.set_pipeline(&pipeline)?
+    pass.set_bind_group(0, &group)?
+    pass.draw(3)?
+    device.queue()?.submit(pass.end()?.finish()?)?
+    device.read_rgba_raw(&target)
+}
+
+fn main() {
+    if let Result.Ok(device) = Device.open(Backend.Auto) {
+        let _ = sample_ids(&device)
+    }
+}
+```
+
 ## Multisampled rendering and memory readiness
 
 `Device.multisampled_color` accepts `Rgba8Unorm`, `Bgra8Unorm` and

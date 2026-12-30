@@ -18,7 +18,7 @@ dependencies = ["images", "video"]
 name = "gpu"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:2bfc7c9c193af50f766bebb37f7f1f8d4efc23ae5eb5e84428d33e272b549859"
+checksum = "sha256:a2963dbd37638fcc7c6b3e3bc40252a491e4bb43a88fa746c3f489b6e0908d48"
 dependencies = ["window_handles"]
 
 [[package]]
