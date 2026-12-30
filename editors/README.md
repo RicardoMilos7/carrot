@@ -66,7 +66,7 @@ extension` from the command palette and pick `editors/zed`.
 
 The icon theme is the Catppuccin Mocha icon set from
 [`catppuccin/zed-icons`](https://github.com/catppuccin/zed-icons) (MIT; see `icons/carrot/LICENSE`), plus the Carrot icon
-for `.ct` files: `icon_themes/carrot.json` maps `ct` to `icons/carrot/carrot.svg`. After installing the extension, choose
+for `.ct` files: `icon_themes/carrot.json` maps `ct` to `icons/carrot/carrot-outline.svg`. After installing the extension, choose
 **Carrot** in the icon theme selector, or set `"icon_theme": "Carrot"` in Zed's `settings.json`.
 
 `carrot` must be on `PATH`; the extension finds it there and starts `carrot lsp`. To use another `carrot`, or to change

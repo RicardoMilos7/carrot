@@ -4727,7 +4727,7 @@
           "path": "./icons/carrot/config.svg"
         },
         "carrot": {
-          "path": "./icons/carrot/carrot.svg"
+          "path": "./icons/carrot/carrot-outline.svg"
         }
       }
     }
