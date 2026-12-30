@@ -3,6 +3,7 @@
 #![allow(clippy::missing_safety_doc)]
 
 use std::ffi::c_void;
+use std::sync::Mutex;
 
 use wgpu as w;
 
@@ -114,7 +115,29 @@ pub unsafe extern "C" fn wgpuQueueGetTimestampPeriod(queue: b::WGPUQueue) -> f32
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn wgpuQueueSetLabel(_queue: b::WGPUQueue, _label: b::WGPUStringView) {}
+pub unsafe extern "C" fn wgpuQueueSetLabel(queue: b::WGPUQueue, label: b::WGPUStringView) {
+    unsafe { set_label(queue, label) };
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wgpuQueueCompactBlas(queue: b::WGPUQueue, blas: b::WGPUBlas) -> b::WGPUBlas {
+    let (Some(queue), Some(blas)) = (unsafe { as_queue(queue) }, unsafe { as_blas_data(blas) }) else {
+        return std::ptr::null_mut();
+    };
+    if !blas.ready_for_compaction.load(std::sync::atomic::Ordering::Relaxed) {
+        return std::ptr::null_mut();
+    }
+    let compacted = queue.compact_blas(&blas.blas);
+    new_handle::<b::WGPUBlasImpl>(Object {
+        label: Mutex::new(String::new()),
+        inner: Inner::Blas(BlasData {
+            blas: compacted,
+            sizes: blas.sizes.clone(),
+            flags: blas.flags & !w::AccelerationStructureFlags::ALLOW_COMPACTION,
+            ready_for_compaction: std::sync::atomic::AtomicBool::new(false),
+        }),
+    })
+}
 
 // ---------------------------------------------------------------------------
 // Surface
@@ -286,13 +309,19 @@ pub unsafe extern "C" fn wgpuSurfaceGetCurrentTexture(
     let _ = lock(&surface.frame).take();
     match surface.surface.get_current_texture() {
         w::CurrentSurfaceTexture::Success(frame) => {
-            let handle = new_handle::<b::WGPUTextureImpl>(Object { inner: Inner::Texture(frame.texture.clone()) });
+            let handle = new_handle::<b::WGPUTextureImpl>(Object {
+                label: Mutex::new(String::new()),
+                inner: Inner::Texture(TextureData { texture: frame.texture.clone(), binding_view_dimension: None }),
+            });
             *lock(&surface.frame) = Some(frame);
             out.texture = handle;
             out.status = b::WGPUSurfaceGetCurrentTextureStatus_SuccessOptimal;
         }
         w::CurrentSurfaceTexture::Suboptimal(frame) => {
-            let handle = new_handle::<b::WGPUTextureImpl>(Object { inner: Inner::Texture(frame.texture.clone()) });
+            let handle = new_handle::<b::WGPUTextureImpl>(Object {
+                label: Mutex::new(String::new()),
+                inner: Inner::Texture(TextureData { texture: frame.texture.clone(), binding_view_dimension: None }),
+            });
             *lock(&surface.frame) = Some(frame);
             out.texture = handle;
             out.status = b::WGPUSurfaceGetCurrentTextureStatus_SuccessSuboptimal;
@@ -331,6 +360,6 @@ pub unsafe extern "C" fn wgpuSurfacePresent(surface: b::WGPUSurface) -> b::WGPUS
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn wgpuSurfaceSetLabel(surface: b::WGPUSurface, _label: b::WGPUStringView) {
-    let _ = surface;
+pub unsafe extern "C" fn wgpuSurfaceSetLabel(surface: b::WGPUSurface, label: b::WGPUStringView) {
+    unsafe { set_label(surface, label) };
 }

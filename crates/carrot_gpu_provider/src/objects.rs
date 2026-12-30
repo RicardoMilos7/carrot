@@ -3,7 +3,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
 use wgpu as w;
@@ -11,6 +11,7 @@ use wgpu as w;
 use crate::bindings as b;
 
 pub struct Object {
+    pub label: Mutex<String>,
     pub inner: Inner,
 }
 
@@ -21,7 +22,7 @@ pub enum Inner {
     Device(DeviceData),
     Queue(w::Queue),
     Buffer(BufferData),
-    Texture(w::Texture),
+    Texture(TextureData),
     TextureView(w::TextureView),
     Sampler(w::Sampler),
     ShaderModule(w::ShaderModule),
@@ -30,16 +31,23 @@ pub enum Inner {
     PipelineLayout(w::PipelineLayout),
     ComputePipeline(w::ComputePipeline),
     RenderPipeline(w::RenderPipeline),
+    RayTracingPipeline(w::RayTracingPipeline),
     CommandEncoder(Mutex<Option<w::CommandEncoder>>),
     ComputePass(Mutex<Option<w::ComputePass<'static>>>),
     RenderPass(Mutex<Option<w::RenderPass<'static>>>),
+    RayTracingPass(Mutex<Option<w::RayTracingPass<'static>>>),
+    RenderBundleEncoder(Mutex<Option<w::RenderBundleEncoder<'static>>>),
+    RenderBundle(w::RenderBundle),
     CommandBuffer(Mutex<Option<w::CommandBuffer>>),
     QuerySet(QuerySetData),
     Surface(SurfaceData),
     Blas(BlasData),
     Tlas(TlasData),
+    #[allow(dead_code)]
+    ExternalTexture,
 }
 
+#[derive(Clone)]
 pub enum BlasGeometrySizes {
     Triangles(Vec<w::BlasTriangleGeometrySizeDescriptor>),
     Aabbs(Vec<w::BlasAABBGeometrySizeDescriptor>),
@@ -48,6 +56,8 @@ pub enum BlasGeometrySizes {
 pub struct BlasData {
     pub blas: w::Blas,
     pub sizes: BlasGeometrySizes,
+    pub flags: w::AccelerationStructureFlags,
+    pub ready_for_compaction: AtomicBool,
 }
 
 pub struct TlasData {
@@ -78,9 +88,25 @@ impl MappedView {
     }
 }
 
+pub struct TextureData {
+    pub texture: w::Texture,
+    /// The explicit textureBindingViewDimension passed at creation, if any.
+    pub binding_view_dimension: Option<w::TextureViewDimension>,
+}
+
 pub struct BufferData {
     pub buffer: w::Buffer,
     pub view: Mutex<Option<MappedView>>,
+    /// `WGPUBufferMapState` value shared with the map callback.
+    pub map_state: Arc<AtomicU8>,
+}
+
+impl BufferData {
+    pub fn new(buffer: w::Buffer, mapped_at_creation: bool) -> Self {
+        let state =
+            if mapped_at_creation { b::WGPUBufferMapState_Mapped as u8 } else { b::WGPUBufferMapState_Unmapped as u8 };
+        BufferData { buffer, view: Mutex::new(None), map_state: Arc::new(AtomicU8::new(state)) }
+    }
 }
 
 pub struct QuerySetData {
@@ -128,6 +154,7 @@ pub unsafe fn object<'a, T>(ptr: *mut T) -> Option<&'a Object> {
     if ptr.is_null() { None } else { Some(unsafe { &*(ptr as *const Object) }) }
 }
 
+#[allow(clippy::arc_with_non_send_sync)]
 pub fn new_handle<T>(object: Object) -> *mut T {
     Arc::into_raw(Arc::new(object)) as *mut T
 }
@@ -191,11 +218,15 @@ pub unsafe fn as_buffer<'a>(ptr: b::WGPUBuffer) -> Option<&'a w::Buffer> {
     unsafe { as_buffer_data(ptr) }.map(|data| &data.buffer)
 }
 
-pub unsafe fn as_texture<'a>(ptr: b::WGPUTexture) -> Option<&'a w::Texture> {
+pub unsafe fn as_texture_data<'a>(ptr: b::WGPUTexture) -> Option<&'a TextureData> {
     match unsafe { inner(ptr) } {
         Some(Inner::Texture(t)) => Some(t),
         _ => None,
     }
+}
+
+pub unsafe fn as_texture<'a>(ptr: b::WGPUTexture) -> Option<&'a w::Texture> {
+    unsafe { as_texture_data(ptr) }.map(|data| &data.texture)
 }
 
 pub unsafe fn as_texture_view<'a>(ptr: b::WGPUTextureView) -> Option<&'a w::TextureView> {
@@ -252,6 +283,49 @@ pub unsafe fn as_render_pipeline<'a>(ptr: b::WGPURenderPipeline) -> Option<&'a w
         Some(Inner::RenderPipeline(p)) => Some(p),
         _ => None,
     }
+}
+
+pub unsafe fn as_ray_tracing_pipeline<'a>(ptr: b::WGPURayTracingPipeline) -> Option<&'a w::RayTracingPipeline> {
+    match unsafe { inner(ptr) } {
+        Some(Inner::RayTracingPipeline(p)) => Some(p),
+        _ => None,
+    }
+}
+
+pub unsafe fn as_ray_tracing_pass<'a>(
+    ptr: b::WGPURayTracingPassEncoder,
+) -> Option<&'a Mutex<Option<w::RayTracingPass<'static>>>> {
+    match unsafe { inner(ptr) } {
+        Some(Inner::RayTracingPass(p)) => Some(p),
+        _ => None,
+    }
+}
+
+pub unsafe fn as_render_bundle_encoder<'a>(
+    ptr: b::WGPURenderBundleEncoder,
+) -> Option<&'a Mutex<Option<w::RenderBundleEncoder<'static>>>> {
+    match unsafe { inner(ptr) } {
+        Some(Inner::RenderBundleEncoder(e)) => Some(e),
+        _ => None,
+    }
+}
+
+pub unsafe fn as_render_bundle<'a>(ptr: b::WGPURenderBundle) -> Option<&'a w::RenderBundle> {
+    match unsafe { inner(ptr) } {
+        Some(Inner::RenderBundle(b)) => Some(b),
+        _ => None,
+    }
+}
+
+pub unsafe fn set_label<T>(ptr: *mut T, label: b::WGPUStringView) {
+    if let Some(object) = unsafe { object(ptr) } {
+        *lock(&object.label) = unsafe { crate::conv::str_view(label) };
+    }
+}
+
+#[cfg(test)]
+pub fn stored_label<T>(ptr: *mut T) -> Option<String> {
+    unsafe { object(ptr) }.map(|object| lock(&object.label).clone())
 }
 
 pub unsafe fn as_encoder<'a>(ptr: b::WGPUCommandEncoder) -> Option<&'a Mutex<Option<w::CommandEncoder>>> {

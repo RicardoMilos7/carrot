@@ -592,8 +592,12 @@ typedef enum WGPUNativeFeature
      * This is a native only feature.
      */
     WGPUNativeFeature_TextureFormatP010 = 0x00030029,
-    // TODO: requires wgpu.h api change
-    // WGPUNativeFeature_ExternalTexture = 0x0003002A,
+    /**
+     * Allows the creation and binding of external textures.
+     *
+     * This is a native only feature.
+     */
+    WGPUNativeFeature_ExternalTexture = 0x0003002A,
     /**
      * Allows the use of pipeline cache objects
      * 
@@ -640,14 +644,18 @@ typedef enum WGPUNativeFeature
      * This is a native only feature.
      */
     WGPUNativeFeature_TextureInt64Atomic = 0x00030030,
-    // TODO: not implemented yet, see https://github.com/gfx-rs/wgpu/issues/7149
-    // WGPUNativeFeature_UniformBufferBindingArrays = 0x00030031,
-    // TODO: requires wgpu.h api change
-    // WGPUNativeFeature_MeshShader = 0x00030032,
-    // WGPUNativeFeature_RayHitVertexReturn = 0x00030033,
-    // WGPUNativeFeature_MeshShaderMultiview = 0x00030034,
-    // WGPUNativeFeature_ExtendedAccelerationStructureVertexFormats = 0x00030035,
-    // WGPUNativeFeature_PassthroughShaders = 0x00030036,
+    /** Allows uniform buffers inside binding arrays. */
+    WGPUNativeFeature_UniformBufferBindingArrays = 0x00030031,
+    /** Enables mesh shaders. Experimental. */
+    WGPUNativeFeature_MeshShader = 0x00030032,
+    /** Enables hit vertex return from ray tracing pipelines. Experimental. */
+    WGPUNativeFeature_RayHitVertexReturn = 0x00030033,
+    /** Enables mesh shaders in multiview render passes. Experimental. */
+    WGPUNativeFeature_MeshShaderMultiview = 0x00030034,
+    /** Enables extended vertex formats for acceleration structures. */
+    WGPUNativeFeature_ExtendedAccelerationStructureVertexFormats = 0x00030035,
+    /** Enables passthrough shader stages. */
+    WGPUNativeFeature_PassthroughShaders = 0x00030036,
     /**
      * Enables shader barycentric coordinates.
      * 
@@ -670,8 +678,8 @@ typedef enum WGPUNativeFeature
      * While metal supports this in theory, the behavior of `view_index` differs from vulkan and dx12 so the feature isn't exposed.
      */
     WGPUNativeFeature_SelectiveMultiview = 0x00030038,
-    // TODO: requires wgpu.h api change
-    // WGPUNativeFeature_MeshShaderPoints = 0x00030039,
+    /** Enables mesh shader point output. Experimental. */
+    WGPUNativeFeature_MeshShaderPoints = 0x00030039,
     WGPUNativeFeature_MultisampleArray = 0x0003003A,
     /**
      * Enables cooperative matrix operations (also known as tensor cores on NVIDIA GPUs
@@ -756,6 +764,12 @@ typedef enum WGPUNativeFeature
      * This is a native only feature.
      */
     WGPUNativeFeature_MemoryDecorationVolatile = 0x00030040,
+    /** Enables ray tracing pipelines. Experimental. */
+    WGPUNativeFeature_RayTracingPipelines = 0x00030041,
+    /** Enables invocation reordering in ray tracing pipelines. Experimental. */
+    WGPUNativeFeature_RayTracingInvocationReorder = 0x00030042,
+    /** Enables indirect ray tracing pipeline dispatches. Experimental. */
+    WGPUNativeFeature_RayTracingPipelinesIndirect = 0x00030043,
 
     WGPUNativeFeature_Force32 = 0x7FFFFFFF
 } WGPUNativeFeature;
@@ -1616,6 +1630,77 @@ typedef struct WGPUBlasBuildEntry {
     uint32_t aabbCount;
 } WGPUBlasBuildEntry WGPU_STRUCTURE_ATTRIBUTE;
 
+/** Bit flags for TLAS instances. */
+typedef WGPUFlags WGPUAccelerationStructureInstanceFlags;
+/** Instance front faces are counter-clockwise. */
+static const WGPUAccelerationStructureInstanceFlags WGPUAccelerationStructureInstanceFlags_FrontFaceCcw = 0x00000001;
+/** Force the instance opaque for ray tracing pipelines. */
+static const WGPUAccelerationStructureInstanceFlags WGPUAccelerationStructureInstanceFlags_ForceOpaque = 0x00000002;
+/** Force the instance non-opaque for ray tracing pipelines. */
+static const WGPUAccelerationStructureInstanceFlags WGPUAccelerationStructureInstanceFlags_ForceNoOpaque = 0x00000004;
+
+typedef enum WGPUBlasCompactionStatus
+{
+    WGPUBlasCompactionStatus_Success = 1,
+    WGPUBlasCompactionStatus_Error = 2,
+    WGPUBlasCompactionStatus_CallbackCancelled = 3,
+    WGPUBlasCompactionStatus_Force32 = 0x7FFFFFFF
+} WGPUBlasCompactionStatus;
+
+typedef void (*WGPUBlasCompactionCallback)(WGPUBlasCompactionStatus status, WGPUStringView message, void *userdata1, void *userdata2);
+
+/** Completion information for an asynchronous BLAS compaction request. */
+typedef struct WGPUBlasCompactionCallbackInfo {
+    WGPUChainedStruct *nextInChain;
+    WGPUCallbackMode mode;
+    WGPUBlasCompactionCallback callback;
+    void *userdata1;
+    void *userdata2;
+} WGPUBlasCompactionCallbackInfo WGPU_STRUCTURE_ATTRIBUTE;
+
+typedef struct WGPURayTracingPipelineImpl* WGPURayTracingPipeline;
+typedef struct WGPURayTracingPassEncoderImpl* WGPURayTracingPassEncoder;
+
+/** One shader stage in a ray tracing pipeline. */
+typedef struct WGPURayTracingStage {
+    WGPUChainedStruct *nextInChain;
+    WGPUShaderModule module;
+    WGPUStringView entryPoint;
+    size_t constantCount;
+    WGPUConstantEntry const *constants;
+} WGPURayTracingStage WGPU_STRUCTURE_ATTRIBUTE;
+
+/** One shader binding table entry for triangle intersections. */
+typedef struct WGPURayTracingIntersectionDescriptor {
+    /** Closest-hit stage for triangle geometry. */
+    WGPURayTracingStage closestHit;
+    /** Optional any-hit stage for triangle geometry. */
+    WGPURayTracingStage anyHit;
+    /** Non-zero when anyHit is present. */
+    WGPUBool hasAnyHit;
+} WGPURayTracingIntersectionDescriptor WGPU_STRUCTURE_ATTRIBUTE;
+
+/** Shader binding table entries, indexed by TLAS instance intersectionIndex. */
+typedef struct WGPURayTracingShaderBindingTableDescriptor {
+    WGPURayTracingIntersectionDescriptor const *entries;
+    size_t entryCount;
+} WGPURayTracingShaderBindingTableDescriptor WGPU_STRUCTURE_ATTRIBUTE;
+
+typedef struct WGPURayTracingPipelineDescriptor {
+    WGPUChainedStruct *nextInChain;
+    WGPUStringView label;
+    WGPUPipelineLayout layout;
+    WGPURayTracingStage rayGeneration;
+    WGPURayTracingStage miss;
+    WGPURayTracingShaderBindingTableDescriptor shaderBindingTable;
+    uint32_t maxRecursionDepth;
+} WGPURayTracingPipelineDescriptor WGPU_STRUCTURE_ATTRIBUTE;
+
+typedef struct WGPURayTracingPassDescriptor {
+    WGPUChainedStruct *nextInChain;
+    WGPUStringView label;
+} WGPURayTracingPassDescriptor WGPU_STRUCTURE_ATTRIBUTE;
+
 #ifdef __cplusplus
 extern "C"
 {
@@ -1686,16 +1771,44 @@ extern "C"
 
     WGPUShaderModule wgpuDeviceCreateShaderModuleTrusted(WGPUDevice device, WGPUShaderModuleDescriptor const * descriptor, WGPUShaderRuntimeChecks runtimeChecks);
 
+    /* Carrot provider extension: message of the last call that returned a null handle (thread-local). */
+    const char *wgpuInstanceGetLastError(void);
+
     /* Carrot provider acceleration-structure extensions (additive). */
     WGPUBlas wgpuDeviceCreateBlas(WGPUDevice device, WGPUBlasDescriptor const *descriptor, WGPUBlasTriangleGeometrySize const *triangles, uint32_t triangleCount, WGPUBlasAABBGeometrySize const *aabbs, uint32_t aabbCount);
     WGPUTlas wgpuDeviceCreateTlas(WGPUDevice device, WGPUTlasDescriptor const *descriptor);
     WGPUStatus wgpuTlasSetInstance(WGPUTlas tlas, uint32_t index, WGPUBlas blas, float const *transform, uint32_t customData, uint32_t mask);
+    WGPUStatus wgpuTlasSetInstanceEx(WGPUTlas tlas, uint32_t index, WGPUBlas blas, float const *transform, uint32_t customData, uint32_t mask, uint32_t intersectionIndex, WGPUAccelerationStructureInstanceFlags flags);
     void wgpuTlasClearInstance(WGPUTlas tlas, uint32_t index);
     void wgpuCommandEncoderBuildAccelerationStructures(WGPUCommandEncoder encoder, WGPUBlasBuildEntry const *blasEntries, size_t blasEntryCount, WGPUTlas const *tlas, size_t tlasCount);
     void wgpuBlasAddRef(WGPUBlas blas);
     void wgpuBlasRelease(WGPUBlas blas);
     void wgpuTlasAddRef(WGPUTlas tlas);
     void wgpuTlasRelease(WGPUTlas tlas);
+
+    WGPUFuture wgpuBlasPrepareCompaction(WGPUBlas blas, WGPUBlasCompactionCallbackInfo callbackInfo);
+    WGPUBool wgpuBlasIsReadyForCompaction(WGPUBlas blas);
+    WGPUBlas wgpuQueueCompactBlas(WGPUQueue queue, WGPUBlas blas);
+
+    WGPURayTracingPipeline wgpuDeviceCreateRayTracingPipeline(WGPUDevice device, WGPURayTracingPipelineDescriptor const *descriptor);
+    WGPUBindGroupLayout wgpuRayTracingPipelineGetBindGroupLayout(WGPURayTracingPipeline pipeline, uint32_t groupIndex);
+    void wgpuRayTracingPipelineSetLabel(WGPURayTracingPipeline pipeline, WGPUStringView label);
+    void wgpuRayTracingPipelineAddRef(WGPURayTracingPipeline pipeline);
+    void wgpuRayTracingPipelineRelease(WGPURayTracingPipeline pipeline);
+
+    WGPURayTracingPassEncoder wgpuCommandEncoderBeginRayTracingPass(WGPUCommandEncoder encoder, WGPURayTracingPassDescriptor const *descriptor);
+    void wgpuRayTracingPassEncoderSetPipeline(WGPURayTracingPassEncoder pass, WGPURayTracingPipeline pipeline);
+    void wgpuRayTracingPassEncoderSetBindGroup(WGPURayTracingPassEncoder pass, uint32_t groupIndex, WGPU_NULLABLE WGPUBindGroup group, size_t dynamicOffsetCount, uint32_t const *dynamicOffsets);
+    void wgpuRayTracingPassEncoderTraceRays(WGPURayTracingPassEncoder pass, uint32_t x, uint32_t y, uint32_t z);
+    void wgpuRayTracingPassEncoderTraceRaysIndirect(WGPURayTracingPassEncoder pass, WGPUBuffer indirectBuffer, uint64_t indirectOffset);
+    void wgpuRayTracingPassEncoderSetImmediates(WGPURayTracingPassEncoder pass, uint32_t offset, void const *data, size_t size);
+    void wgpuRayTracingPassEncoderInsertDebugMarker(WGPURayTracingPassEncoder pass, WGPUStringView markerLabel);
+    void wgpuRayTracingPassEncoderPushDebugGroup(WGPURayTracingPassEncoder pass, WGPUStringView groupLabel);
+    void wgpuRayTracingPassEncoderPopDebugGroup(WGPURayTracingPassEncoder pass);
+    void wgpuRayTracingPassEncoderEnd(WGPURayTracingPassEncoder pass);
+    void wgpuRayTracingPassEncoderSetLabel(WGPURayTracingPassEncoder pass, WGPUStringView label);
+    void wgpuRayTracingPassEncoderAddRef(WGPURayTracingPassEncoder pass);
+    void wgpuRayTracingPassEncoderRelease(WGPURayTracingPassEncoder pass);
 
 #ifdef __cplusplus
 } // extern "C"

@@ -16,6 +16,7 @@ type WGPUProcInstanceEnumerateAdapters = c fn(
     CPtr<wb.WGPUInstanceEnumerateAdapterOptions>,
     CPtr<wb.WGPUAdapter>,
 ): usize
+type WGPUProcInstanceGetLastError = c fn(): CPtr<u8>
 type WGPUProcDevicePoll = c fn(wb.WGPUDevice, wb.WGPUBool, CPtr<wb.WGPUSubmissionIndex>): wb.WGPUBool
 type WGPUProcQueueGetTimestampPeriod = c fn(wb.WGPUQueue): f32
 type WGPUProcSetLogCallback = c fn(wb.WGPULogCallback, CPtr<CVoid>): ()
@@ -30,6 +31,16 @@ type WGPUProcDeviceCreateBlas = c fn(
 ): wb.WGPUBlas
 type WGPUProcDeviceCreateTlas = c fn(wb.WGPUDevice, CPtr<wb.WGPUTlasDescriptor>): wb.WGPUTlas
 type WGPUProcTlasSetInstance = c fn(wb.WGPUTlas, u32, wb.WGPUBlas, CPtr<f32>, u32, u32): wb.WGPUStatus
+type WGPUProcTlasSetInstanceEx = c fn(
+    wb.WGPUTlas,
+    u32,
+    wb.WGPUBlas,
+    CPtr<f32>,
+    u32,
+    u32,
+    u32,
+    wb.WGPUAccelerationStructureInstanceFlags,
+): wb.WGPUStatus
 type WGPUProcTlasClearInstance = c fn(wb.WGPUTlas, u32): ()
 type WGPUProcCommandEncoderBuildAccelerationStructures = c fn(
     wb.WGPUCommandEncoder,
@@ -42,6 +53,39 @@ type WGPUProcBlasAddRef = c fn(wb.WGPUBlas): ()
 type WGPUProcBlasRelease = c fn(wb.WGPUBlas): ()
 type WGPUProcTlasAddRef = c fn(wb.WGPUTlas): ()
 type WGPUProcTlasRelease = c fn(wb.WGPUTlas): ()
+type WGPUProcBlasPrepareCompaction = c fn(wb.WGPUBlas, wb.WGPUBlasCompactionCallbackInfo): wb.WGPUFuture
+type WGPUProcBlasIsReadyForCompaction = c fn(wb.WGPUBlas): wb.WGPUBool
+type WGPUProcQueueCompactBlas = c fn(wb.WGPUQueue, wb.WGPUBlas): wb.WGPUBlas
+type WGPUProcDeviceCreateRayTracingPipeline = c fn(
+    wb.WGPUDevice,
+    CPtr<wb.WGPURayTracingPipelineDescriptor>,
+): wb.WGPURayTracingPipeline
+type WGPUProcRayTracingPipelineGetBindGroupLayout = c fn(wb.WGPURayTracingPipeline, u32): wb.WGPUBindGroupLayout
+type WGPUProcRayTracingPipelineSetLabel = c fn(wb.WGPURayTracingPipeline, wb.WGPUStringView): ()
+type WGPUProcRayTracingPipelineAddRef = c fn(wb.WGPURayTracingPipeline): ()
+type WGPUProcRayTracingPipelineRelease = c fn(wb.WGPURayTracingPipeline): ()
+type WGPUProcCommandEncoderBeginRayTracingPass = c fn(
+    wb.WGPUCommandEncoder,
+    CPtr<wb.WGPURayTracingPassDescriptor>,
+): wb.WGPURayTracingPassEncoder
+type WGPUProcRayTracingPassEncoderSetPipeline = c fn(wb.WGPURayTracingPassEncoder, wb.WGPURayTracingPipeline): ()
+type WGPUProcRayTracingPassEncoderSetBindGroup = c fn(
+    wb.WGPURayTracingPassEncoder,
+    u32,
+    wb.WGPUBindGroup,
+    usize,
+    CPtr<u32>,
+): ()
+type WGPUProcRayTracingPassEncoderTraceRays = c fn(wb.WGPURayTracingPassEncoder, u32, u32, u32): ()
+type WGPUProcRayTracingPassEncoderTraceRaysIndirect = c fn(wb.WGPURayTracingPassEncoder, wb.WGPUBuffer, u64): ()
+type WGPUProcRayTracingPassEncoderSetImmediates = c fn(wb.WGPURayTracingPassEncoder, u32, CPtr<u8>, usize): ()
+type WGPUProcRayTracingPassEncoderInsertDebugMarker = c fn(wb.WGPURayTracingPassEncoder, wb.WGPUStringView): ()
+type WGPUProcRayTracingPassEncoderPushDebugGroup = c fn(wb.WGPURayTracingPassEncoder, wb.WGPUStringView): ()
+type WGPUProcRayTracingPassEncoderPopDebugGroup = c fn(wb.WGPURayTracingPassEncoder): ()
+type WGPUProcRayTracingPassEncoderEnd = c fn(wb.WGPURayTracingPassEncoder): ()
+type WGPUProcRayTracingPassEncoderSetLabel = c fn(wb.WGPURayTracingPassEncoder, wb.WGPUStringView): ()
+type WGPUProcRayTracingPassEncoderAddRef = c fn(wb.WGPURayTracingPassEncoder): ()
+type WGPUProcRayTracingPassEncoderRelease = c fn(wb.WGPURayTracingPassEncoder): ()
 
 priv struct WgpuProcs : C {
     CreateInstance: wb.WGPUProcCreateInstance,
@@ -248,6 +292,7 @@ priv struct WgpuProcs : C {
     TextureViewRelease: wb.WGPUProcTextureViewRelease,
     GetVersion: WGPUProcGetVersion,
     InstanceEnumerateAdapters: WGPUProcInstanceEnumerateAdapters,
+    InstanceGetLastError: WGPUProcInstanceGetLastError,
     DevicePoll: WGPUProcDevicePoll,
     QueueGetTimestampPeriod: WGPUProcQueueGetTimestampPeriod,
     SetLogCallback: WGPUProcSetLogCallback,
@@ -255,12 +300,34 @@ priv struct WgpuProcs : C {
     DeviceCreateBlas: WGPUProcDeviceCreateBlas,
     DeviceCreateTlas: WGPUProcDeviceCreateTlas,
     TlasSetInstance: WGPUProcTlasSetInstance,
+    TlasSetInstanceEx: WGPUProcTlasSetInstanceEx,
     TlasClearInstance: WGPUProcTlasClearInstance,
     CommandEncoderBuildAccelerationStructures: WGPUProcCommandEncoderBuildAccelerationStructures,
     BlasAddRef: WGPUProcBlasAddRef,
     BlasRelease: WGPUProcBlasRelease,
     TlasAddRef: WGPUProcTlasAddRef,
     TlasRelease: WGPUProcTlasRelease,
+    BlasPrepareCompaction: WGPUProcBlasPrepareCompaction,
+    BlasIsReadyForCompaction: WGPUProcBlasIsReadyForCompaction,
+    QueueCompactBlas: WGPUProcQueueCompactBlas,
+    DeviceCreateRayTracingPipeline: WGPUProcDeviceCreateRayTracingPipeline,
+    RayTracingPipelineGetBindGroupLayout: WGPUProcRayTracingPipelineGetBindGroupLayout,
+    RayTracingPipelineSetLabel: WGPUProcRayTracingPipelineSetLabel,
+    RayTracingPipelineAddRef: WGPUProcRayTracingPipelineAddRef,
+    RayTracingPipelineRelease: WGPUProcRayTracingPipelineRelease,
+    CommandEncoderBeginRayTracingPass: WGPUProcCommandEncoderBeginRayTracingPass,
+    RayTracingPassEncoderSetPipeline: WGPUProcRayTracingPassEncoderSetPipeline,
+    RayTracingPassEncoderSetBindGroup: WGPUProcRayTracingPassEncoderSetBindGroup,
+    RayTracingPassEncoderTraceRays: WGPUProcRayTracingPassEncoderTraceRays,
+    RayTracingPassEncoderTraceRaysIndirect: WGPUProcRayTracingPassEncoderTraceRaysIndirect,
+    RayTracingPassEncoderSetImmediates: WGPUProcRayTracingPassEncoderSetImmediates,
+    RayTracingPassEncoderInsertDebugMarker: WGPUProcRayTracingPassEncoderInsertDebugMarker,
+    RayTracingPassEncoderPushDebugGroup: WGPUProcRayTracingPassEncoderPushDebugGroup,
+    RayTracingPassEncoderPopDebugGroup: WGPUProcRayTracingPassEncoderPopDebugGroup,
+    RayTracingPassEncoderEnd: WGPUProcRayTracingPassEncoderEnd,
+    RayTracingPassEncoderSetLabel: WGPUProcRayTracingPassEncoderSetLabel,
+    RayTracingPassEncoderAddRef: WGPUProcRayTracingPassEncoderAddRef,
+    RayTracingPassEncoderRelease: WGPUProcRayTracingPassEncoderRelease,
 }
 
 priv unsafe fn lookup_proc(lib: CPtr<CVoid>, name: str): CPtr<CVoid> {
@@ -1396,6 +1463,11 @@ priv fn wgpu_procs_load(procs: CPtr<WgpuProcs>, lib: CPtr<CVoid>): Option<String
             return Option.Some(String.from("missing wgpuInstanceEnumerateAdapters"))
         }
         (*p).InstanceEnumerateAdapters = sInstanceEnumerateAdapters as WGPUProcInstanceEnumerateAdapters
+        let sInstanceGetLastError = lookup_proc(lib, "wgpuInstanceGetLastError")
+        if sInstanceGetLastError.is_null() {
+            return Option.Some(String.from("missing wgpuInstanceGetLastError"))
+        }
+        (*p).InstanceGetLastError = sInstanceGetLastError as WGPUProcInstanceGetLastError
         let sDevicePoll = lookup_proc(lib, "wgpuDevicePoll")
         if sDevicePoll.is_null() {
             return Option.Some(String.from("missing wgpuDevicePoll"))
@@ -1431,6 +1503,11 @@ priv fn wgpu_procs_load(procs: CPtr<WgpuProcs>, lib: CPtr<CVoid>): Option<String
             return Option.Some(String.from("missing wgpuTlasSetInstance"))
         }
         (*p).TlasSetInstance = sTlasSetInstance as WGPUProcTlasSetInstance
+        let sTlasSetInstanceEx = lookup_proc(lib, "wgpuTlasSetInstanceEx")
+        if sTlasSetInstanceEx.is_null() {
+            return Option.Some(String.from("missing wgpuTlasSetInstanceEx"))
+        }
+        (*p).TlasSetInstanceEx = sTlasSetInstanceEx as WGPUProcTlasSetInstanceEx
         let sTlasClearInstance = lookup_proc(lib, "wgpuTlasClearInstance")
         if sTlasClearInstance.is_null() {
             return Option.Some(String.from("missing wgpuTlasClearInstance"))
@@ -1466,6 +1543,129 @@ priv fn wgpu_procs_load(procs: CPtr<WgpuProcs>, lib: CPtr<CVoid>): Option<String
             return Option.Some(String.from("missing wgpuTlasRelease"))
         }
         (*p).TlasRelease = sTlasRelease as WGPUProcTlasRelease
+        let sBlasPrepareCompaction = lookup_proc(lib, "wgpuBlasPrepareCompaction")
+        if sBlasPrepareCompaction.is_null() {
+            return Option.Some(String.from("missing wgpuBlasPrepareCompaction"))
+        }
+        (*p).BlasPrepareCompaction = sBlasPrepareCompaction as WGPUProcBlasPrepareCompaction
+        let sBlasIsReadyForCompaction = lookup_proc(lib, "wgpuBlasIsReadyForCompaction")
+        if sBlasIsReadyForCompaction.is_null() {
+            return Option.Some(String.from("missing wgpuBlasIsReadyForCompaction"))
+        }
+        (*p).BlasIsReadyForCompaction = sBlasIsReadyForCompaction as WGPUProcBlasIsReadyForCompaction
+        let sQueueCompactBlas = lookup_proc(lib, "wgpuQueueCompactBlas")
+        if sQueueCompactBlas.is_null() {
+            return Option.Some(String.from("missing wgpuQueueCompactBlas"))
+        }
+        (*p).QueueCompactBlas = sQueueCompactBlas as WGPUProcQueueCompactBlas
+        let sDeviceCreateRayTracingPipeline = lookup_proc(lib, "wgpuDeviceCreateRayTracingPipeline")
+        if sDeviceCreateRayTracingPipeline.is_null() {
+            return Option.Some(String.from("missing wgpuDeviceCreateRayTracingPipeline"))
+        }
+        (*p).DeviceCreateRayTracingPipeline = sDeviceCreateRayTracingPipeline as WGPUProcDeviceCreateRayTracingPipeline
+        let sRayTracingPipelineGetBindGroupLayout = lookup_proc(lib, "wgpuRayTracingPipelineGetBindGroupLayout")
+        if sRayTracingPipelineGetBindGroupLayout.is_null() {
+            return Option.Some(String.from("missing wgpuRayTracingPipelineGetBindGroupLayout"))
+        }
+        (
+            *p
+        ).RayTracingPipelineGetBindGroupLayout = sRayTracingPipelineGetBindGroupLayout as WGPUProcRayTracingPipelineGetBindGroupLayout
+        let sRayTracingPipelineSetLabel = lookup_proc(lib, "wgpuRayTracingPipelineSetLabel")
+        if sRayTracingPipelineSetLabel.is_null() {
+            return Option.Some(String.from("missing wgpuRayTracingPipelineSetLabel"))
+        }
+        (*p).RayTracingPipelineSetLabel = sRayTracingPipelineSetLabel as WGPUProcRayTracingPipelineSetLabel
+        let sRayTracingPipelineAddRef = lookup_proc(lib, "wgpuRayTracingPipelineAddRef")
+        if sRayTracingPipelineAddRef.is_null() {
+            return Option.Some(String.from("missing wgpuRayTracingPipelineAddRef"))
+        }
+        (*p).RayTracingPipelineAddRef = sRayTracingPipelineAddRef as WGPUProcRayTracingPipelineAddRef
+        let sRayTracingPipelineRelease = lookup_proc(lib, "wgpuRayTracingPipelineRelease")
+        if sRayTracingPipelineRelease.is_null() {
+            return Option.Some(String.from("missing wgpuRayTracingPipelineRelease"))
+        }
+        (*p).RayTracingPipelineRelease = sRayTracingPipelineRelease as WGPUProcRayTracingPipelineRelease
+        let sCommandEncoderBeginRayTracingPass = lookup_proc(lib, "wgpuCommandEncoderBeginRayTracingPass")
+        if sCommandEncoderBeginRayTracingPass.is_null() {
+            return Option.Some(String.from("missing wgpuCommandEncoderBeginRayTracingPass"))
+        }
+        (
+            *p
+        ).CommandEncoderBeginRayTracingPass = sCommandEncoderBeginRayTracingPass as WGPUProcCommandEncoderBeginRayTracingPass
+        let sRayTracingPassEncoderSetPipeline = lookup_proc(lib, "wgpuRayTracingPassEncoderSetPipeline")
+        if sRayTracingPassEncoderSetPipeline.is_null() {
+            return Option.Some(String.from("missing wgpuRayTracingPassEncoderSetPipeline"))
+        }
+        (
+            *p
+        ).RayTracingPassEncoderSetPipeline = sRayTracingPassEncoderSetPipeline as WGPUProcRayTracingPassEncoderSetPipeline
+        let sRayTracingPassEncoderSetBindGroup = lookup_proc(lib, "wgpuRayTracingPassEncoderSetBindGroup")
+        if sRayTracingPassEncoderSetBindGroup.is_null() {
+            return Option.Some(String.from("missing wgpuRayTracingPassEncoderSetBindGroup"))
+        }
+        (
+            *p
+        ).RayTracingPassEncoderSetBindGroup = sRayTracingPassEncoderSetBindGroup as WGPUProcRayTracingPassEncoderSetBindGroup
+        let sRayTracingPassEncoderTraceRays = lookup_proc(lib, "wgpuRayTracingPassEncoderTraceRays")
+        if sRayTracingPassEncoderTraceRays.is_null() {
+            return Option.Some(String.from("missing wgpuRayTracingPassEncoderTraceRays"))
+        }
+        (*p).RayTracingPassEncoderTraceRays = sRayTracingPassEncoderTraceRays as WGPUProcRayTracingPassEncoderTraceRays
+        let sRayTracingPassEncoderTraceRaysIndirect = lookup_proc(lib, "wgpuRayTracingPassEncoderTraceRaysIndirect")
+        if sRayTracingPassEncoderTraceRaysIndirect.is_null() {
+            return Option.Some(String.from("missing wgpuRayTracingPassEncoderTraceRaysIndirect"))
+        }
+        (
+            *p
+        ).RayTracingPassEncoderTraceRaysIndirect = sRayTracingPassEncoderTraceRaysIndirect as WGPUProcRayTracingPassEncoderTraceRaysIndirect
+        let sRayTracingPassEncoderSetImmediates = lookup_proc(lib, "wgpuRayTracingPassEncoderSetImmediates")
+        if sRayTracingPassEncoderSetImmediates.is_null() {
+            return Option.Some(String.from("missing wgpuRayTracingPassEncoderSetImmediates"))
+        }
+        (
+            *p
+        ).RayTracingPassEncoderSetImmediates = sRayTracingPassEncoderSetImmediates as WGPUProcRayTracingPassEncoderSetImmediates
+        let sRayTracingPassEncoderInsertDebugMarker = lookup_proc(lib, "wgpuRayTracingPassEncoderInsertDebugMarker")
+        if sRayTracingPassEncoderInsertDebugMarker.is_null() {
+            return Option.Some(String.from("missing wgpuRayTracingPassEncoderInsertDebugMarker"))
+        }
+        (
+            *p
+        ).RayTracingPassEncoderInsertDebugMarker = sRayTracingPassEncoderInsertDebugMarker as WGPUProcRayTracingPassEncoderInsertDebugMarker
+        let sRayTracingPassEncoderPushDebugGroup = lookup_proc(lib, "wgpuRayTracingPassEncoderPushDebugGroup")
+        if sRayTracingPassEncoderPushDebugGroup.is_null() {
+            return Option.Some(String.from("missing wgpuRayTracingPassEncoderPushDebugGroup"))
+        }
+        (
+            *p
+        ).RayTracingPassEncoderPushDebugGroup = sRayTracingPassEncoderPushDebugGroup as WGPUProcRayTracingPassEncoderPushDebugGroup
+        let sRayTracingPassEncoderPopDebugGroup = lookup_proc(lib, "wgpuRayTracingPassEncoderPopDebugGroup")
+        if sRayTracingPassEncoderPopDebugGroup.is_null() {
+            return Option.Some(String.from("missing wgpuRayTracingPassEncoderPopDebugGroup"))
+        }
+        (
+            *p
+        ).RayTracingPassEncoderPopDebugGroup = sRayTracingPassEncoderPopDebugGroup as WGPUProcRayTracingPassEncoderPopDebugGroup
+        let sRayTracingPassEncoderEnd = lookup_proc(lib, "wgpuRayTracingPassEncoderEnd")
+        if sRayTracingPassEncoderEnd.is_null() {
+            return Option.Some(String.from("missing wgpuRayTracingPassEncoderEnd"))
+        }
+        (*p).RayTracingPassEncoderEnd = sRayTracingPassEncoderEnd as WGPUProcRayTracingPassEncoderEnd
+        let sRayTracingPassEncoderSetLabel = lookup_proc(lib, "wgpuRayTracingPassEncoderSetLabel")
+        if sRayTracingPassEncoderSetLabel.is_null() {
+            return Option.Some(String.from("missing wgpuRayTracingPassEncoderSetLabel"))
+        }
+        (*p).RayTracingPassEncoderSetLabel = sRayTracingPassEncoderSetLabel as WGPUProcRayTracingPassEncoderSetLabel
+        let sRayTracingPassEncoderAddRef = lookup_proc(lib, "wgpuRayTracingPassEncoderAddRef")
+        if sRayTracingPassEncoderAddRef.is_null() {
+            return Option.Some(String.from("missing wgpuRayTracingPassEncoderAddRef"))
+        }
+        (*p).RayTracingPassEncoderAddRef = sRayTracingPassEncoderAddRef as WGPUProcRayTracingPassEncoderAddRef
+        let sRayTracingPassEncoderRelease = lookup_proc(lib, "wgpuRayTracingPassEncoderRelease")
+        if sRayTracingPassEncoderRelease.is_null() {
+            return Option.Some(String.from("missing wgpuRayTracingPassEncoderRelease"))
+        }
+        (*p).RayTracingPassEncoderRelease = sRayTracingPassEncoderRelease as WGPUProcRayTracingPassEncoderRelease
         Option.None
     }
 }

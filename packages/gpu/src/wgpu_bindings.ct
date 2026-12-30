@@ -3,49 +3,49 @@
 // bindgen: the macro `_wgpu_STRUCT_ZERO_INIT` at webgpu.h:79 was skipped: its value is not a constant expression Carrot can evaluate
 // bindgen: the macro `WGPU_TRUE` at webgpu.h:100 was skipped: its value is not a constant expression Carrot can evaluate
 // bindgen: the macro `WGPU_FALSE` at webgpu.h:107 was skipped: its value is not a constant expression Carrot can evaluate
-// bindgen: the macro `WGPU_ADAPTER_INFO_INIT` at webgpu.h:1826 was skipped: its value is not a constant expression Carrot can evaluate
-// bindgen: the macro `WGPU_BUFFER_BINDING_LAYOUT_INIT` at webgpu.h:1901 was skipped: its value is not a constant expression Carrot can evaluate
-// bindgen: the macro `WGPU_BUFFER_DESCRIPTOR_INIT` at webgpu.h:1940 was skipped: its value is not a constant expression Carrot can evaluate
-// bindgen: the macro `WGPU_COLOR_INIT` at webgpu.h:1977 was skipped: its value is not a constant expression Carrot can evaluate
-// bindgen: the macro `WGPU_COMPILATION_MESSAGE_INIT` at webgpu.h:2118 was skipped: its value is not a constant expression Carrot can evaluate
-// bindgen: the macro `WGPU_CONSTANT_ENTRY_INIT` at webgpu.h:2152 was skipped: its value is not a constant expression Carrot can evaluate
-// bindgen: the macro `WGPU_EXTENT_3D_INIT` at webgpu.h:2179 was skipped: its value is not a constant expression Carrot can evaluate
-// bindgen: the macro `WGPU_FUTURE_INIT` at webgpu.h:2245 was skipped: its value is not a constant expression Carrot can evaluate
-// bindgen: the macro `WGPU_INSTANCE_LIMITS_INIT` at webgpu.h:2265 was skipped: its value is not a constant expression Carrot can evaluate
-// bindgen: the macro `WGPU_MULTISAMPLE_STATE_INIT` at webgpu.h:2292 was skipped: its value is not a constant expression Carrot can evaluate
-// bindgen: the macro `WGPU_ORIGIN_3D_INIT` at webgpu.h:2320 was skipped: its value is not a constant expression Carrot can evaluate
-// bindgen: the macro `WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT` at webgpu.h:2385 was skipped: its value is not a constant expression Carrot can evaluate
-// bindgen: the macro `WGPU_QUERY_SET_DESCRIPTOR_INIT` at webgpu.h:2465 was skipped: its value is not a constant expression Carrot can evaluate
-// bindgen: the macro `WGPU_RENDER_BUNDLE_ENCODER_DESCRIPTOR_INIT` at webgpu.h:2554 was skipped: its value is not a constant expression Carrot can evaluate
-// bindgen: the macro `WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT` at webgpu.h:2618 was skipped: its value is not a constant expression Carrot can evaluate
-// bindgen: the macro `WGPU_RENDER_PASS_MAX_DRAW_COUNT_INIT` at webgpu.h:2645 was skipped: its value is not a constant expression Carrot can evaluate
-// bindgen: the macro `WGPU_SAMPLER_DESCRIPTOR_INIT` at webgpu.h:2783 was skipped: its value is not a constant expression Carrot can evaluate
-// bindgen: the macro `WGPU_SHADER_SOURCE_SPIRV_INIT` at webgpu.h:2816 was skipped: its value is not a constant expression Carrot can evaluate
-// bindgen: the macro `WGPU_SUPPORTED_FEATURES_INIT` at webgpu.h:2945 was skipped: its value is not a constant expression Carrot can evaluate
-// bindgen: the macro `WGPU_SUPPORTED_INSTANCE_FEATURES_INIT` at webgpu.h:2967 was skipped: its value is not a constant expression Carrot can evaluate
-// bindgen: the macro `WGPU_SUPPORTED_WGSL_LANGUAGE_FEATURES_INIT` at webgpu.h:2989 was skipped: its value is not a constant expression Carrot can evaluate
-// bindgen: the macro `WGPU_SURFACE_CAPABILITIES_INIT` at webgpu.h:3045 was skipped: its value is not a constant expression Carrot can evaluate
-// bindgen: the macro `WGPU_SURFACE_CONFIGURATION_INIT` at webgpu.h:3157 was skipped: its value is not a constant expression Carrot can evaluate
-// bindgen: the macro `WGPU_SURFACE_SOURCE_XCB_WINDOW_INIT` at webgpu.h:3313 was skipped: its value is not a constant expression Carrot can evaluate
-// bindgen: the macro `WGPU_SURFACE_SOURCE_XLIB_WINDOW_INIT` at webgpu.h:3346 was skipped: its value is not a constant expression Carrot can evaluate
-// bindgen: the macro `WGPU_TEXEL_COPY_BUFFER_LAYOUT_INIT` at webgpu.h:3408 was skipped: its value is not a constant expression Carrot can evaluate
-// bindgen: the macro `WGPU_VERTEX_ATTRIBUTE_INIT` at webgpu.h:3554 was skipped: its value is not a constant expression Carrot can evaluate
-// bindgen: the macro `WGPU_BIND_GROUP_ENTRY_INIT` at webgpu.h:3613 was skipped: its value is not a constant expression Carrot can evaluate
-// bindgen: the macro `WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT` at webgpu.h:3663 was skipped: its value is not a constant expression Carrot can evaluate
-// bindgen: the macro `WGPU_COMPILATION_INFO_INIT` at webgpu.h:3717 was skipped: its value is not a constant expression Carrot can evaluate
-// bindgen: the macro `WGPU_COMPUTE_STATE_INIT` at webgpu.h:3777 was skipped: its value is not a constant expression Carrot can evaluate
-// bindgen: the macro `WGPU_DEPTH_STENCIL_STATE_INIT` at webgpu.h:3843 was skipped: its value is not a constant expression Carrot can evaluate
-// bindgen: the macro `WGPU_INSTANCE_DESCRIPTOR_INIT` at webgpu.h:3907 was skipped: its value is not a constant expression Carrot can evaluate
-// bindgen: the macro `WGPU_TEXEL_COPY_TEXTURE_INFO_INIT` at webgpu.h:4288 was skipped: its value is not a constant expression Carrot can evaluate
-// bindgen: the macro `WGPU_TEXTURE_DESCRIPTOR_INIT` at webgpu.h:4368 was skipped: its value is not a constant expression Carrot can evaluate
-// bindgen: the macro `WGPU_VERTEX_BUFFER_LAYOUT_INIT` at webgpu.h:4420 was skipped: its value is not a constant expression Carrot can evaluate
-// bindgen: the macro `WGPU_BIND_GROUP_DESCRIPTOR_INIT` at webgpu.h:4456 was skipped: its value is not a constant expression Carrot can evaluate
-// bindgen: the macro `WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT` at webgpu.h:4488 was skipped: its value is not a constant expression Carrot can evaluate
-// bindgen: the macro `WGPU_DEVICE_DESCRIPTOR_INIT` at webgpu.h:4604 was skipped: its value is not a constant expression Carrot can evaluate
-// bindgen: the macro `WGPU_RENDER_PASS_DESCRIPTOR_INIT` at webgpu.h:4651 was skipped: its value is not a constant expression Carrot can evaluate
-// bindgen: the macro `WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT` at webgpu.h:4712 was skipped: its value is not a constant expression Carrot can evaluate
-// bindgen: the macro `WGPU_VERTEX_STATE_INIT` at webgpu.h:4761 was skipped: its value is not a constant expression Carrot can evaluate
-// bindgen: the macro `WGPU_FRAGMENT_STATE_INIT` at webgpu.h:4807 was skipped: its value is not a constant expression Carrot can evaluate
+// bindgen: the macro `WGPU_ADAPTER_INFO_INIT` at webgpu.h:1828 was skipped: its value is not a constant expression Carrot can evaluate
+// bindgen: the macro `WGPU_BUFFER_BINDING_LAYOUT_INIT` at webgpu.h:1903 was skipped: its value is not a constant expression Carrot can evaluate
+// bindgen: the macro `WGPU_BUFFER_DESCRIPTOR_INIT` at webgpu.h:1942 was skipped: its value is not a constant expression Carrot can evaluate
+// bindgen: the macro `WGPU_COLOR_INIT` at webgpu.h:1979 was skipped: its value is not a constant expression Carrot can evaluate
+// bindgen: the macro `WGPU_COMPILATION_MESSAGE_INIT` at webgpu.h:2120 was skipped: its value is not a constant expression Carrot can evaluate
+// bindgen: the macro `WGPU_CONSTANT_ENTRY_INIT` at webgpu.h:2154 was skipped: its value is not a constant expression Carrot can evaluate
+// bindgen: the macro `WGPU_EXTENT_3D_INIT` at webgpu.h:2181 was skipped: its value is not a constant expression Carrot can evaluate
+// bindgen: the macro `WGPU_FUTURE_INIT` at webgpu.h:2247 was skipped: its value is not a constant expression Carrot can evaluate
+// bindgen: the macro `WGPU_INSTANCE_LIMITS_INIT` at webgpu.h:2267 was skipped: its value is not a constant expression Carrot can evaluate
+// bindgen: the macro `WGPU_MULTISAMPLE_STATE_INIT` at webgpu.h:2294 was skipped: its value is not a constant expression Carrot can evaluate
+// bindgen: the macro `WGPU_ORIGIN_3D_INIT` at webgpu.h:2322 was skipped: its value is not a constant expression Carrot can evaluate
+// bindgen: the macro `WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT` at webgpu.h:2387 was skipped: its value is not a constant expression Carrot can evaluate
+// bindgen: the macro `WGPU_QUERY_SET_DESCRIPTOR_INIT` at webgpu.h:2467 was skipped: its value is not a constant expression Carrot can evaluate
+// bindgen: the macro `WGPU_RENDER_BUNDLE_ENCODER_DESCRIPTOR_INIT` at webgpu.h:2556 was skipped: its value is not a constant expression Carrot can evaluate
+// bindgen: the macro `WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT` at webgpu.h:2620 was skipped: its value is not a constant expression Carrot can evaluate
+// bindgen: the macro `WGPU_RENDER_PASS_MAX_DRAW_COUNT_INIT` at webgpu.h:2647 was skipped: its value is not a constant expression Carrot can evaluate
+// bindgen: the macro `WGPU_SAMPLER_DESCRIPTOR_INIT` at webgpu.h:2785 was skipped: its value is not a constant expression Carrot can evaluate
+// bindgen: the macro `WGPU_SHADER_SOURCE_SPIRV_INIT` at webgpu.h:2818 was skipped: its value is not a constant expression Carrot can evaluate
+// bindgen: the macro `WGPU_SUPPORTED_FEATURES_INIT` at webgpu.h:2947 was skipped: its value is not a constant expression Carrot can evaluate
+// bindgen: the macro `WGPU_SUPPORTED_INSTANCE_FEATURES_INIT` at webgpu.h:2969 was skipped: its value is not a constant expression Carrot can evaluate
+// bindgen: the macro `WGPU_SUPPORTED_WGSL_LANGUAGE_FEATURES_INIT` at webgpu.h:2991 was skipped: its value is not a constant expression Carrot can evaluate
+// bindgen: the macro `WGPU_SURFACE_CAPABILITIES_INIT` at webgpu.h:3047 was skipped: its value is not a constant expression Carrot can evaluate
+// bindgen: the macro `WGPU_SURFACE_CONFIGURATION_INIT` at webgpu.h:3159 was skipped: its value is not a constant expression Carrot can evaluate
+// bindgen: the macro `WGPU_SURFACE_SOURCE_XCB_WINDOW_INIT` at webgpu.h:3315 was skipped: its value is not a constant expression Carrot can evaluate
+// bindgen: the macro `WGPU_SURFACE_SOURCE_XLIB_WINDOW_INIT` at webgpu.h:3348 was skipped: its value is not a constant expression Carrot can evaluate
+// bindgen: the macro `WGPU_TEXEL_COPY_BUFFER_LAYOUT_INIT` at webgpu.h:3410 was skipped: its value is not a constant expression Carrot can evaluate
+// bindgen: the macro `WGPU_VERTEX_ATTRIBUTE_INIT` at webgpu.h:3556 was skipped: its value is not a constant expression Carrot can evaluate
+// bindgen: the macro `WGPU_BIND_GROUP_ENTRY_INIT` at webgpu.h:3615 was skipped: its value is not a constant expression Carrot can evaluate
+// bindgen: the macro `WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT` at webgpu.h:3665 was skipped: its value is not a constant expression Carrot can evaluate
+// bindgen: the macro `WGPU_COMPILATION_INFO_INIT` at webgpu.h:3719 was skipped: its value is not a constant expression Carrot can evaluate
+// bindgen: the macro `WGPU_COMPUTE_STATE_INIT` at webgpu.h:3779 was skipped: its value is not a constant expression Carrot can evaluate
+// bindgen: the macro `WGPU_DEPTH_STENCIL_STATE_INIT` at webgpu.h:3845 was skipped: its value is not a constant expression Carrot can evaluate
+// bindgen: the macro `WGPU_INSTANCE_DESCRIPTOR_INIT` at webgpu.h:3909 was skipped: its value is not a constant expression Carrot can evaluate
+// bindgen: the macro `WGPU_TEXEL_COPY_TEXTURE_INFO_INIT` at webgpu.h:4290 was skipped: its value is not a constant expression Carrot can evaluate
+// bindgen: the macro `WGPU_TEXTURE_DESCRIPTOR_INIT` at webgpu.h:4370 was skipped: its value is not a constant expression Carrot can evaluate
+// bindgen: the macro `WGPU_VERTEX_BUFFER_LAYOUT_INIT` at webgpu.h:4422 was skipped: its value is not a constant expression Carrot can evaluate
+// bindgen: the macro `WGPU_BIND_GROUP_DESCRIPTOR_INIT` at webgpu.h:4458 was skipped: its value is not a constant expression Carrot can evaluate
+// bindgen: the macro `WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT` at webgpu.h:4490 was skipped: its value is not a constant expression Carrot can evaluate
+// bindgen: the macro `WGPU_DEVICE_DESCRIPTOR_INIT` at webgpu.h:4606 was skipped: its value is not a constant expression Carrot can evaluate
+// bindgen: the macro `WGPU_RENDER_PASS_DESCRIPTOR_INIT` at webgpu.h:4653 was skipped: its value is not a constant expression Carrot can evaluate
+// bindgen: the macro `WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT` at webgpu.h:4714 was skipped: its value is not a constant expression Carrot can evaluate
+// bindgen: the macro `WGPU_VERTEX_STATE_INIT` at webgpu.h:4763 was skipped: its value is not a constant expression Carrot can evaluate
+// bindgen: the macro `WGPU_FRAGMENT_STATE_INIT` at webgpu.h:4809 was skipped: its value is not a constant expression Carrot can evaluate
 // bindgen: 2 function-like macros were skipped: a macro that takes arguments is not a constant
 
 priv use std.target.{Arch, arch}
@@ -895,6 +895,7 @@ const WGPUWGSLLanguageFeatureName_TextureAndSamplerLet: i32 = 7
 const WGPUWGSLLanguageFeatureName_SubgroupUniformity: i32 = 8
 const WGPUWGSLLanguageFeatureName_TextureFormatsTier1: i32 = 9
 const WGPUWGSLLanguageFeatureName_LinearIndexing: i32 = 10
+const WGPUWGSLLanguageFeatureName_ImmediateAddressSpace: i32 = 11
 const WGPUWGSLLanguageFeatureName_Force32: i32 = 2147483647
 struct WGPUSupportedWGSLLanguageFeatures : C, Copy, Clone {
     featureCount: usize,
@@ -2377,12 +2378,20 @@ const WGPUNativeFeature_ShaderInt64: i32 = 196646
 const WGPUNativeFeature_ShaderFloat32Atomic: i32 = 196647
 const WGPUNativeFeature_TextureAtomic: i32 = 196648
 const WGPUNativeFeature_TextureFormatP010: i32 = 196649
+const WGPUNativeFeature_ExternalTexture: i32 = 196650
 const WGPUNativeFeature_PipelineCache: i32 = 196651
 const WGPUNativeFeature_ShaderInt64AtomicMinMax: i32 = 196652
 const WGPUNativeFeature_ShaderInt64AtomicAllOps: i32 = 196653
 const WGPUNativeFeature_TextureInt64Atomic: i32 = 196656
+const WGPUNativeFeature_UniformBufferBindingArrays: i32 = 196657
+const WGPUNativeFeature_MeshShader: i32 = 196658
+const WGPUNativeFeature_RayHitVertexReturn: i32 = 196659
+const WGPUNativeFeature_MeshShaderMultiview: i32 = 196660
+const WGPUNativeFeature_ExtendedAccelerationStructureVertexFormats: i32 = 196661
+const WGPUNativeFeature_PassthroughShaders: i32 = 196662
 const WGPUNativeFeature_ShaderBarycentrics: i32 = 196663
 const WGPUNativeFeature_SelectiveMultiview: i32 = 196664
+const WGPUNativeFeature_MeshShaderPoints: i32 = 196665
 const WGPUNativeFeature_MultisampleArray: i32 = 196666
 const WGPUNativeFeature_CooperativeMatrix: i32 = 196667
 const WGPUNativeFeature_ShaderPerVertex: i32 = 196668
@@ -2390,6 +2399,9 @@ const WGPUNativeFeature_ShaderDrawIndex: i32 = 196669
 const WGPUNativeFeature_AccelerationStructureBindingArray: i32 = 196670
 const WGPUNativeFeature_MemoryDecorationCoherent: i32 = 196671
 const WGPUNativeFeature_MemoryDecorationVolatile: i32 = 196672
+const WGPUNativeFeature_RayTracingPipelines: i32 = 196673
+const WGPUNativeFeature_RayTracingInvocationReorder: i32 = 196674
+const WGPUNativeFeature_RayTracingPipelinesIndirect: i32 = 196675
 const WGPUNativeFeature_Force32: i32 = 2147483647
 type WGPULogLevel = i32
 const WGPULogLevel_Off: i32 = 0
@@ -2944,6 +2956,102 @@ priv const WGPUBLAS_BUILD_ENTRY_SIZE_CHECK: () = if WASM_TARGET || WGPUBlasBuild
 priv const WGPUBLAS_BUILD_ENTRY_ALIGN_CHECK: () = if WASM_TARGET || WGPUBlasBuildEntry.align() == 8 {} else {
     panic("`WGPUBlasBuildEntry` must have alignment 8, as in the C header")
 }
+type WGPUAccelerationStructureInstanceFlags = WGPUFlags
+const WGPUAccelerationStructureInstanceFlags_FrontFaceCcw: u64 = 1
+const WGPUAccelerationStructureInstanceFlags_ForceOpaque: u64 = 2
+const WGPUAccelerationStructureInstanceFlags_ForceNoOpaque: u64 = 4
+type WGPUBlasCompactionStatus = i32
+const WGPUBlasCompactionStatus_Success: i32 = 1
+const WGPUBlasCompactionStatus_Error: i32 = 2
+const WGPUBlasCompactionStatus_CallbackCancelled: i32 = 3
+const WGPUBlasCompactionStatus_Force32: i32 = 2147483647
+type WGPUBlasCompactionCallback = c fn(WGPUBlasCompactionStatus, WGPUStringView, CPtr<CVoid>, CPtr<CVoid>): ()
+struct WGPUBlasCompactionCallbackInfo : C, Copy, Clone {
+    nextInChain: CPtr<WGPUChainedStruct>,
+    mode: WGPUCallbackMode,
+    callback: WGPUBlasCompactionCallback,
+    userdata1: CPtr<CVoid>,
+    userdata2: CPtr<CVoid>,
+}
+priv const WGPUBLAS_COMPACTION_CALLBACK_INFO_SIZE_CHECK: () = if WASM_TARGET
+    || WGPUBlasCompactionCallbackInfo.size() == 40 {} else {
+    panic("`WGPUBlasCompactionCallbackInfo` must have size 40, as in the C header")
+}
+priv const WGPUBLAS_COMPACTION_CALLBACK_INFO_ALIGN_CHECK: () = if WASM_TARGET
+    || WGPUBlasCompactionCallbackInfo.align() == 8 {} else {
+    panic("`WGPUBlasCompactionCallbackInfo` must have alignment 8, as in the C header")
+}
+struct WGPURayTracingPipelineImpl : C {}
+type WGPURayTracingPipeline = CPtr<WGPURayTracingPipelineImpl>
+struct WGPURayTracingPassEncoderImpl : C {}
+type WGPURayTracingPassEncoder = CPtr<WGPURayTracingPassEncoderImpl>
+struct WGPURayTracingStage : C, Copy, Clone {
+    nextInChain: CPtr<WGPUChainedStruct>,
+    module: WGPUShaderModule,
+    entryPoint: WGPUStringView,
+    constantCount: usize,
+    constants: CPtr<WGPUConstantEntry>,
+}
+priv const WGPURAY_TRACING_STAGE_SIZE_CHECK: () = if WASM_TARGET || WGPURayTracingStage.size() == 48 {} else {
+    panic("`WGPURayTracingStage` must have size 48, as in the C header")
+}
+priv const WGPURAY_TRACING_STAGE_ALIGN_CHECK: () = if WASM_TARGET || WGPURayTracingStage.align() == 8 {} else {
+    panic("`WGPURayTracingStage` must have alignment 8, as in the C header")
+}
+struct WGPURayTracingIntersectionDescriptor : C, Copy, Clone {
+    closestHit: WGPURayTracingStage,
+    anyHit: WGPURayTracingStage,
+    hasAnyHit: WGPUBool,
+}
+priv const WGPURAY_TRACING_INTERSECTION_DESCRIPTOR_SIZE_CHECK: () = if WASM_TARGET
+    || WGPURayTracingIntersectionDescriptor.size() == 104 {} else {
+    panic("`WGPURayTracingIntersectionDescriptor` must have size 104, as in the C header")
+}
+priv const WGPURAY_TRACING_INTERSECTION_DESCRIPTOR_ALIGN_CHECK: () = if WASM_TARGET
+    || WGPURayTracingIntersectionDescriptor.align() == 8 {} else {
+    panic("`WGPURayTracingIntersectionDescriptor` must have alignment 8, as in the C header")
+}
+struct WGPURayTracingShaderBindingTableDescriptor : C, Copy, Clone {
+    entries: CPtr<WGPURayTracingIntersectionDescriptor>,
+    entryCount: usize,
+}
+priv const WGPURAY_TRACING_SHADER_BINDING_TABLE_DESCRIPTOR_SIZE_CHECK: () = if WASM_TARGET
+    || WGPURayTracingShaderBindingTableDescriptor.size() == 16 {} else {
+    panic("`WGPURayTracingShaderBindingTableDescriptor` must have size 16, as in the C header")
+}
+priv const WGPURAY_TRACING_SHADER_BINDING_TABLE_DESCRIPTOR_ALIGN_CHECK: () = if WASM_TARGET
+    || WGPURayTracingShaderBindingTableDescriptor.align() == 8 {} else {
+    panic("`WGPURayTracingShaderBindingTableDescriptor` must have alignment 8, as in the C header")
+}
+struct WGPURayTracingPipelineDescriptor : C, Copy, Clone {
+    nextInChain: CPtr<WGPUChainedStruct>,
+    label: WGPUStringView,
+    layout: WGPUPipelineLayout,
+    rayGeneration: WGPURayTracingStage,
+    miss: WGPURayTracingStage,
+    shaderBindingTable: WGPURayTracingShaderBindingTableDescriptor,
+    maxRecursionDepth: u32,
+}
+priv const WGPURAY_TRACING_PIPELINE_DESCRIPTOR_SIZE_CHECK: () = if WASM_TARGET
+    || WGPURayTracingPipelineDescriptor.size() == 152 {} else {
+    panic("`WGPURayTracingPipelineDescriptor` must have size 152, as in the C header")
+}
+priv const WGPURAY_TRACING_PIPELINE_DESCRIPTOR_ALIGN_CHECK: () = if WASM_TARGET
+    || WGPURayTracingPipelineDescriptor.align() == 8 {} else {
+    panic("`WGPURayTracingPipelineDescriptor` must have alignment 8, as in the C header")
+}
+struct WGPURayTracingPassDescriptor : C, Copy, Clone {
+    nextInChain: CPtr<WGPUChainedStruct>,
+    label: WGPUStringView,
+}
+priv const WGPURAY_TRACING_PASS_DESCRIPTOR_SIZE_CHECK: () = if WASM_TARGET
+    || WGPURayTracingPassDescriptor.size() == 24 {} else {
+    panic("`WGPURayTracingPassDescriptor` must have size 24, as in the C header")
+}
+priv const WGPURAY_TRACING_PASS_DESCRIPTOR_ALIGN_CHECK: () = if WASM_TARGET
+    || WGPURayTracingPassDescriptor.align() == 8 {} else {
+    panic("`WGPURayTracingPassDescriptor` must have alignment 8, as in the C header")
+}
 c {
     fn wgpuCreateInstance(descriptor: CPtr<WGPUInstanceDescriptor>): WGPUInstance
     fn wgpuGetInstanceFeatures(features: CPtr<WGPUSupportedInstanceFeatures>)
@@ -3461,6 +3569,7 @@ c {
         descriptor: CPtr<WGPUShaderModuleDescriptor>,
         runtimeChecks: WGPUShaderRuntimeChecks,
     ): WGPUShaderModule
+    fn wgpuInstanceGetLastError(): CPtr<CChar>
     fn wgpuDeviceCreateBlas(
         device: WGPUDevice,
         descriptor: CPtr<WGPUBlasDescriptor>,
@@ -3478,6 +3587,16 @@ c {
         customData: u32,
         mask: u32,
     ): WGPUStatus
+    fn wgpuTlasSetInstanceEx(
+        tlas: WGPUTlas,
+        index: u32,
+        blas: WGPUBlas,
+        transform: CPtr<f32>,
+        customData: u32,
+        mask: u32,
+        intersectionIndex: u32,
+        flags: WGPUAccelerationStructureInstanceFlags,
+    ): WGPUStatus
     fn wgpuTlasClearInstance(tlas: WGPUTlas, index: u32)
     fn wgpuCommandEncoderBuildAccelerationStructures(
         encoder: WGPUCommandEncoder,
@@ -3490,4 +3609,46 @@ c {
     fn wgpuBlasRelease(blas: WGPUBlas)
     fn wgpuTlasAddRef(tlas: WGPUTlas)
     fn wgpuTlasRelease(tlas: WGPUTlas)
+    fn wgpuBlasPrepareCompaction(blas: WGPUBlas, callbackInfo: WGPUBlasCompactionCallbackInfo): WGPUFuture
+    fn wgpuBlasIsReadyForCompaction(blas: WGPUBlas): WGPUBool
+    fn wgpuQueueCompactBlas(queue: WGPUQueue, blas: WGPUBlas): WGPUBlas
+    fn wgpuDeviceCreateRayTracingPipeline(
+        device: WGPUDevice,
+        descriptor: CPtr<WGPURayTracingPipelineDescriptor>,
+    ): WGPURayTracingPipeline
+    fn wgpuRayTracingPipelineGetBindGroupLayout(pipeline: WGPURayTracingPipeline, groupIndex: u32): WGPUBindGroupLayout
+    fn wgpuRayTracingPipelineSetLabel(pipeline: WGPURayTracingPipeline, label: WGPUStringView)
+    fn wgpuRayTracingPipelineAddRef(pipeline: WGPURayTracingPipeline)
+    fn wgpuRayTracingPipelineRelease(pipeline: WGPURayTracingPipeline)
+    fn wgpuCommandEncoderBeginRayTracingPass(
+        encoder: WGPUCommandEncoder,
+        descriptor: CPtr<WGPURayTracingPassDescriptor>,
+    ): WGPURayTracingPassEncoder
+    fn wgpuRayTracingPassEncoderSetPipeline(pass: WGPURayTracingPassEncoder, pipeline: WGPURayTracingPipeline)
+    fn wgpuRayTracingPassEncoderSetBindGroup(
+        pass: WGPURayTracingPassEncoder,
+        groupIndex: u32,
+        group: WGPUBindGroup,
+        dynamicOffsetCount: usize,
+        dynamicOffsets: CPtr<u32>,
+    )
+    fn wgpuRayTracingPassEncoderTraceRays(pass: WGPURayTracingPassEncoder, x: u32, y: u32, z: u32)
+    fn wgpuRayTracingPassEncoderTraceRaysIndirect(
+        pass: WGPURayTracingPassEncoder,
+        indirectBuffer: WGPUBuffer,
+        indirectOffset: u64,
+    )
+    fn wgpuRayTracingPassEncoderSetImmediates(
+        pass: WGPURayTracingPassEncoder,
+        offset: u32,
+        data: CPtr<CVoid>,
+        size: usize,
+    )
+    fn wgpuRayTracingPassEncoderInsertDebugMarker(pass: WGPURayTracingPassEncoder, markerLabel: WGPUStringView)
+    fn wgpuRayTracingPassEncoderPushDebugGroup(pass: WGPURayTracingPassEncoder, groupLabel: WGPUStringView)
+    fn wgpuRayTracingPassEncoderPopDebugGroup(pass: WGPURayTracingPassEncoder)
+    fn wgpuRayTracingPassEncoderEnd(pass: WGPURayTracingPassEncoder)
+    fn wgpuRayTracingPassEncoderSetLabel(pass: WGPURayTracingPassEncoder, label: WGPUStringView)
+    fn wgpuRayTracingPassEncoderAddRef(pass: WGPURayTracingPassEncoder)
+    fn wgpuRayTracingPassEncoderRelease(pass: WGPURayTracingPassEncoder)
 }

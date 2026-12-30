@@ -6,9 +6,19 @@
 `wgpu-linux-x86_64-release.zip`, `include/webgpu/`. See adjacent license
 files. Existing declarations and their numeric values are unchanged.
 `wgpu.h` appends Carrot provider extensions for runtime memory hints,
-acceleration structures (BLAS/TLAS and acceleration-structure bindings), and
-BLAS/TLAS input buffer usage bits; they are additive so existing callers and
-programs compile and run unchanged.
+acceleration structures (BLAS/TLAS, build entries and acceleration-structure
+bindings), BLAS compaction and readiness queries, TLAS instance flags and an
+additive `wgpuTlasSetInstanceEx` with `intersection_index`, ray tracing
+pipelines with shader binding tables and trace commands, texture view component
+swizzles and binding view dimensions, runtime DXC selection fields on
+`WGPUInstanceExtras`, a thread-local `wgpuInstanceGetLastError` for surface
+creation failures, and BLAS/TLAS input buffer usage bits. They are additive so
+existing callers and programs compile and run unchanged. The remaining v29 C
+entry points have implementations or documented unsupported status: async
+pipeline requests complete inline with future id 0, render bundles execute,
+instance/proc/feature/WGSL queries read the real instance, labels are stored on
+handles, external textures are reference counted, buffer map state tracks
+Unmapped/Pending/Mapped, and the C logging hooks are no-ops on wgpu 31.
 
 The runtime library is no longer the prebuilt upstream archive. The
 `crates/carrot_gpu_provider` crate implements the same C ABI directly on the
@@ -19,9 +29,15 @@ value. The provider generates its Rust bindings from these headers.
 
 Build and install it with the optional runtime installer, which runs
 `cargo rustc --release -p carrot_gpu_provider` and copies the library (or
-cross-builds `--target <triple>` into the mobile output form):
+cross-builds any supported host/mobile `--target <triple>` output form):
 
     python3 packages/gpu/tools/provider.py target/wgpu
+
+`tests/mobile_native/test_smoke.py` covers target triple resolution, crate type
+and artifact names, failed/missing builds and refused overwrites.
+`tests/check_provider.py --library <file>` smoke-loads a built host library and
+creates and releases an instance; the WebGPU workflow runs it on Linux, macOS
+and Windows.
 
 No network download is performed by the installer and nothing is built when
 Carrot compiles an ordinary program. Building the provider requires Cargo and

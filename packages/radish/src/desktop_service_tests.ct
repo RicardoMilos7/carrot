@@ -52,6 +52,19 @@ c {
     priv fn carrot_ui_free(data: CPtr<u8>)
 }
 
+priv struct LiveApp {
+    drawn: List<i32>,
+    value: i32,
+}
+
+LiveApp {
+    fn draw(&mut self): bool {
+        self.drawn.push(1)
+        self.value += 5
+        true
+    }
+}
+
 // These tests speak for the desktop, so they need the headless backend.
 priv fn headless(): bool {
     (env.get("CARROT_WINDOW_BACKEND") orelse String.new()) == "headless"
@@ -414,12 +427,32 @@ test "an own loop draws each resize size through next_event_live" {
     resize_drag(id, [320, 180, 240, 120][0..4])
     let drawn = Shared.new(atomic.AtomicI32.new(0))
     let count = drawn.clone()
-    let mut draw: FnMut(WindowId): bool = |_window: WindowId| {
+    let draw: FnMut(WindowId): bool = |_window: WindowId| {
         let _ = count.get().fetch_add(1)
         true
     }
-    assert(next_event_live(0, &mut draw).is_none())?
+    assert(next_event_live(0, draw).is_none())?
     assert_eq(drawn.get().load(), 2)?
+}
+
+#[
+    only_if(env: "CARROT_UI_TEST_DESKTOP"),
+    pass_env("CARROT_WINDOW_BACKEND"),
+    pass_env("LD_LIBRARY_PATH"),
+    pass_env("XDG_CACHE_HOME"),
+]
+test "an own-loop callback may borrow local state" {
+    if !headless() {
+        return Result.Ok(())
+    }
+    let host = Desktop.open("Live", 400, 200).unwrap()
+    let id = host.id().raw as u32
+    drain()
+    resize_drag(id, [320, 180, 240, 120][0..4])
+    let mut app = LiveApp { drawn: List<i32>.new(), value: 7 }
+    assert(next_event_live(0, |_window: WindowId|: bool { app.draw() }).is_none())?
+    assert_eq(app.drawn.len(), 2)?
+    assert_eq(app.value, 17)?
 }
 
 #[

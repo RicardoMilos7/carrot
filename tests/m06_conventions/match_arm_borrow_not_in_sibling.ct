@@ -1,0 +1,53 @@
+//@ run
+//@ keep-run: The exact nested-match repro and sibling-arm borrowing need an end-to-end native run.
+//> 1 0 xz 1
+
+enum K : Copy, Clone {
+    A,
+    B,
+}
+struct O {
+    k: K,
+    s: String,
+}
+
+// The inner match's borrow of `value` is confined to the "k" arm, so the sibling "s" arm can move it.
+fn rep(name: str, value: String): Result<O, String> {
+    let mut o = O { k: .A, s: .new() }
+    match name {
+        "k" => match value.as_str() {
+            "a" => o.k = .A,
+            "b" => o.k = .B,
+            _ => return Result.Err("no".to_string()),
+        }
+        "s" => o.s = value,
+        _ => {}
+    }
+    Result.Ok(o)
+}
+
+// A borrow stored in an outer holder in one arm is not live in the sibling arm either.
+fn sibling_holder(name: str, value: &mut String): usize {
+    let mut retained: str = ""
+    match name {
+        "k" => { retained = value.as_str() }
+        "s" => { value.push_str("z") }
+        _ => {}
+    }
+    retained.len()
+}
+
+fn accepted(name: str, value: String): i32 {
+    match rep(name, value) {
+        Result.Ok(_) => 1,
+        Result.Err(_) => 0,
+    }
+}
+
+fn main() {
+    let mut text = String.from("x")
+    let kept = sibling_holder("k", &mut text)
+    let mutated = sibling_holder("s", &mut text)
+    let moved = accepted("s", String.from("value"))
+    println("{kept} {mutated} {text.as_str()} {moved}")
+}

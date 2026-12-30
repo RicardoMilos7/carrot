@@ -1,0 +1,16 @@
+//@ compile-fail
+
+fn after_match_named(value: &mut String, flag: bool): usize {
+    let mut retained: str = ""
+    match flag {
+        true => { retained = value.as_str() }
+        false => {}
+    }
+    value.push_str("z") //~ E0111
+    retained.len()
+}
+
+fn main() {
+    let mut text = String.from("x")
+    let _ = after_match_named(&mut text, true)
+}

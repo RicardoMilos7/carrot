@@ -897,10 +897,10 @@ priv c fn runner_live_draw(context: CPtr<CVoid>, window: u32): i32 {
 
 // Windows and macOS follow the drag of a window's edge inside a poll, which returns when the user lets go. `draw` lays
 // out and presents the window at each size meanwhile, and says whether it did; a size it presented is not an event.
-priv fn next_live_signal(
+priv fn next_live_signal<F: FnMut(WindowId): bool>(
     wait_ms: i32,
     with_preview: bool,
-    draw: &mut FnMut(WindowId): bool,
+    draw: &mut F,
 ): Option<RoutedSignal> {
     unsafe { carrot_ui_live(runner_live_draw as CPtr<CVoid>, draw as CPtr<FnMut(WindowId): bool> as CPtr<CVoid>) }
     let signal = next_routed_signal(wait_ms, with_preview)
@@ -945,12 +945,13 @@ fn next_event(wait_ms: i32 = 0): Option<DesktopEvent> {
 /// ```
 /// use radish.{DesktopEvent, next_event_live}
 /// use window.WindowId
-/// fn wait(draw: &mut FnMut(WindowId): bool): Option<DesktopEvent> {
+/// fn wait(draw: FnMut(WindowId): bool): Option<DesktopEvent> {
 ///     next_event_live(0, draw)
 /// }
 /// ```
-fn next_event_live(wait_ms: i32, draw: &mut FnMut(WindowId): bool): Option<DesktopEvent> {
-    let signal = next_live_signal(wait_ms, false, draw) orelse return Option.None
+fn next_event_live<F: FnMut(WindowId): bool>(wait_ms: i32, draw: F): Option<DesktopEvent> {
+    let mut draw = draw
+    let signal = next_live_signal(wait_ms, false, &mut draw) orelse return Option.None
     match signal {
         RoutedSignal.Destroyed(window_id) => { Option.Some(DesktopEvent { window_id, action: DesktopAction.Close }) }
         RoutedSignal.Live(window_id, action, _) => {

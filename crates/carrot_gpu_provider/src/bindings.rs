@@ -999,6 +999,7 @@ pub const WGPUWGSLLanguageFeatureName_TextureAndSamplerLet: WGPUWGSLLanguageFeat
 pub const WGPUWGSLLanguageFeatureName_SubgroupUniformity: WGPUWGSLLanguageFeatureName = 8;
 pub const WGPUWGSLLanguageFeatureName_TextureFormatsTier1: WGPUWGSLLanguageFeatureName = 9;
 pub const WGPUWGSLLanguageFeatureName_LinearIndexing: WGPUWGSLLanguageFeatureName = 10;
+pub const WGPUWGSLLanguageFeatureName_ImmediateAddressSpace: WGPUWGSLLanguageFeatureName = 11;
 pub const WGPUWGSLLanguageFeatureName_Force32: WGPUWGSLLanguageFeatureName = 2147483647;
 pub type WGPUWGSLLanguageFeatureName = ::std::os::raw::c_int;
 #[doc = " For reserved non-standard bitflag values, see @ref BitflagRegistry."]
@@ -3850,4 +3851,104 @@ pub struct WGPUBlasBuildEntry {
     pub triangleCount: u32,
     pub aabbs: *const WGPUBlasAABBGeometry,
     pub aabbCount: u32,
+}
+
+pub const WGPUNativeFeature_ExternalTexture: WGPUNativeFeature = 196650;
+pub const WGPUNativeFeature_UniformBufferBindingArrays: WGPUNativeFeature = 196657;
+pub const WGPUNativeFeature_MeshShader: WGPUNativeFeature = 196658;
+pub const WGPUNativeFeature_RayHitVertexReturn: WGPUNativeFeature = 196659;
+pub const WGPUNativeFeature_MeshShaderMultiview: WGPUNativeFeature = 196660;
+pub const WGPUNativeFeature_ExtendedAccelerationStructureVertexFormats: WGPUNativeFeature = 196661;
+pub const WGPUNativeFeature_PassthroughShaders: WGPUNativeFeature = 196662;
+pub const WGPUNativeFeature_MeshShaderPoints: WGPUNativeFeature = 196665;
+pub const WGPUNativeFeature_RayTracingPipelines: WGPUNativeFeature = 196673;
+pub const WGPUNativeFeature_RayTracingInvocationReorder: WGPUNativeFeature = 196674;
+pub const WGPUNativeFeature_RayTracingPipelinesIndirect: WGPUNativeFeature = 196675;
+pub const WGPUNativeWGSLLanguageFeatureName_ImmediateAddressSpace: WGPUWGSLLanguageFeatureName = 11;
+
+pub type WGPUAccelerationStructureInstanceFlags = WGPUFlags;
+pub const WGPUAccelerationStructureInstanceFlags_FrontFaceCcw: WGPUAccelerationStructureInstanceFlags = 1;
+pub const WGPUAccelerationStructureInstanceFlags_ForceOpaque: WGPUAccelerationStructureInstanceFlags = 2;
+pub const WGPUAccelerationStructureInstanceFlags_ForceNoOpaque: WGPUAccelerationStructureInstanceFlags = 4;
+
+pub const WGPUBlasCompactionStatus_Success: WGPUBlasCompactionStatus = 1;
+pub const WGPUBlasCompactionStatus_Error: WGPUBlasCompactionStatus = 2;
+pub const WGPUBlasCompactionStatus_CallbackCancelled: WGPUBlasCompactionStatus = 3;
+pub const WGPUBlasCompactionStatus_Force32: WGPUBlasCompactionStatus = 2147483647;
+pub type WGPUBlasCompactionStatus = ::std::os::raw::c_int;
+
+pub type WGPUBlasCompactionCallback = ::std::option::Option<
+    unsafe extern "C" fn(
+        status: WGPUBlasCompactionStatus,
+        message: WGPUStringView,
+        userdata1: *mut ::std::os::raw::c_void,
+        userdata2: *mut ::std::os::raw::c_void,
+    ),
+>;
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct WGPUBlasCompactionCallbackInfo {
+    pub nextInChain: *mut WGPUChainedStruct,
+    pub mode: WGPUCallbackMode,
+    pub callback: WGPUBlasCompactionCallback,
+    pub userdata1: *mut ::std::os::raw::c_void,
+    pub userdata2: *mut ::std::os::raw::c_void,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct WGPURayTracingPipelineImpl {
+    _unused: [u8; 0],
+}
+pub type WGPURayTracingPipeline = *mut WGPURayTracingPipelineImpl;
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct WGPURayTracingPassEncoderImpl {
+    _unused: [u8; 0],
+}
+pub type WGPURayTracingPassEncoder = *mut WGPURayTracingPassEncoderImpl;
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct WGPURayTracingStage {
+    pub nextInChain: *mut WGPUChainedStruct,
+    pub module: WGPUShaderModule,
+    pub entryPoint: WGPUStringView,
+    pub constantCount: usize,
+    pub constants: *const WGPUConstantEntry,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct WGPURayTracingIntersectionDescriptor {
+    pub closestHit: WGPURayTracingStage,
+    pub anyHit: WGPURayTracingStage,
+    pub hasAnyHit: WGPUBool,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct WGPURayTracingShaderBindingTableDescriptor {
+    pub entries: *const WGPURayTracingIntersectionDescriptor,
+    pub entryCount: usize,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct WGPURayTracingPipelineDescriptor {
+    pub nextInChain: *mut WGPUChainedStruct,
+    pub label: WGPUStringView,
+    pub layout: WGPUPipelineLayout,
+    pub rayGeneration: WGPURayTracingStage,
+    pub miss: WGPURayTracingStage,
+    pub shaderBindingTable: WGPURayTracingShaderBindingTableDescriptor,
+    pub maxRecursionDepth: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct WGPURayTracingPassDescriptor {
+    pub nextInChain: *mut WGPUChainedStruct,
+    pub label: WGPUStringView,
 }

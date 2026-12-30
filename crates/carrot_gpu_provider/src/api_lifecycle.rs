@@ -40,3 +40,5 @@ addref_release!(wgpuQuerySetAddRef, wgpuQuerySetRelease, b::WGPUQuerySet);
 addref_release!(wgpuSurfaceAddRef, wgpuSurfaceRelease, b::WGPUSurface);
 addref_release!(wgpuBlasAddRef, wgpuBlasRelease, b::WGPUBlas);
 addref_release!(wgpuTlasAddRef, wgpuTlasRelease, b::WGPUTlas);
+addref_release!(wgpuRayTracingPipelineAddRef, wgpuRayTracingPipelineRelease, b::WGPURayTracingPipeline);
+addref_release!(wgpuRayTracingPassEncoderAddRef, wgpuRayTracingPassEncoderRelease, b::WGPURayTracingPassEncoder);

@@ -20,6 +20,13 @@ CARROT = os.getenv("CARROT") or next(
      if (path := ROOT / "target" / profile / ("carrot" + EXE)).is_file()), "carrot")
 
 
+def backend_choice(value):
+    for name in BACKENDS[1:]:
+        if value.lower() == name.lower():
+            return name
+    raise argparse.ArgumentTypeError(f"invalid backend {value!r} (choose from {', '.join(BACKENDS[1:])})")
+
+
 def options(description):
     parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--carrot", default=CARROT)
@@ -30,7 +37,7 @@ def options(description):
                           help="build and install the workspace wgpu provider into this directory")
     parser.add_argument("--require-software", action="store_true",
                         help="fail if explicit fallback-adapter selection never works")
-    parser.add_argument("--require-backend", choices=BACKENDS[1:], action="append", default=[])
+    parser.add_argument("--require-backend", type=backend_choice, choices=BACKENDS[1:], action="append", default=[])
     parser.add_argument("--allow-no-adapter", action="store_true",
                         help="allow a host with a working provider but no usable adapters")
     return parser.parse_args()
@@ -149,6 +156,7 @@ def package_tests(args, env, tmp):
     env = dict(env)
     if args.require_backend:
         env.setdefault("CARROT_GPU_BC1_ORACLE", args.require_backend[0].lower())
+        env.setdefault("CARROT_GPU_RAY_BACKEND", args.require_backend[0].lower())
     exe = tmp / ("library_tests" + EXE)
     run([args.carrot, "build", "--tests", PACKAGE, "-o", exe, *mode], env)
     ran = 0
@@ -156,7 +164,15 @@ def package_tests(args, env, tmp):
         if name == BC1_TEST and "CARROT_GPU_BC1_ORACLE" not in env:
             print(f"SKIP {name}: set CARROT_GPU_BC1_ORACLE or pass --require-backend")
             continue
-        run([exe, i], env, timeout=90)
+        result = subprocess.run([str(exe), str(i)], cwd=ROOT, env=env, text=True,
+                                encoding="utf-8", errors="replace", capture_output=True, timeout=90)
+        text = result.stdout + result.stderr
+        if result.returncode == 10:
+            reason = text.strip().removeprefix("SKIP:").strip() or "no reason reported"
+            print(f"SKIP {name}: {reason}")
+            continue
+        if result.returncode != 0:
+            raise AssertionError(f"{name}: direct test exited {result.returncode}\n{text}")
         ran += 1
     print(f"PASS {ran} library tests with provider environment")
 

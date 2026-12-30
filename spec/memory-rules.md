@@ -262,6 +262,14 @@ reference binding in the arm's block, used only to copy out primitive scalars di
 borrow ends after the final such copy statement completes, not between copies, and does not affect sibling arms.
 Loans from outside the arm or its pattern, references used in other expressions or in nested blocks, and captured
 or exported views keep the ordinary rules.
+
+A match evaluates only one arm, so each arm starts from the scrutinee's loans and merges its changes after the arm:
+a loan created while evaluating one arm is not live in its sibling arms (including a scrutinee borrow of a nested
+match, or a borrow stored in an outer holder in that arm). When the match result is first-class, arm-local temporary
+loans that carry no holder, escape or task pin end with the arm. Loans that can survive the match (views stored into
+outer holders, escaping/captured views, pinned tasks, and a second-class match result) still merge into the state
+after the match, so later conflicting accesses are reported as before. Tests:
+`m06_conventions/match_arm_borrow_not_in_sibling` and `m06_conventions/match_arm_borrow_after_match_conflict`.
 Inside a loop, a Bool initializer block with one new, immutable shared reference and a closed built-in read as
 its tail can end that reference's loan at the closing brace. This applies to a direct shared borrow or a shared
 receiver view obtained via `getter(index).unwrap()` with a single checked receiver origin. Only the new loan held

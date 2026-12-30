@@ -82,7 +82,10 @@ pub unsafe extern "C" fn wgpuCommandEncoderBeginComputePass(
                 return std::ptr::null_mut();
             };
             let pass = enc.begin_compute_pass(&desc).forget_lifetime();
-            new_handle::<b::WGPUComputePassEncoderImpl>(Object { inner: Inner::ComputePass(Mutex::new(Some(pass))) })
+            new_handle::<b::WGPUComputePassEncoderImpl>(Object {
+                label: Mutex::new(String::new()),
+                inner: Inner::ComputePass(Mutex::new(Some(pass))),
+            })
         };
     };
     let mut guard = lock(encoder);
@@ -90,7 +93,10 @@ pub unsafe extern "C" fn wgpuCommandEncoderBeginComputePass(
         return std::ptr::null_mut();
     };
     let pass = enc.begin_compute_pass(&desc).forget_lifetime();
-    new_handle::<b::WGPUComputePassEncoderImpl>(Object { inner: Inner::ComputePass(Mutex::new(Some(pass))) })
+    new_handle::<b::WGPUComputePassEncoderImpl>(Object {
+        label: Mutex::new(String::new()),
+        inner: Inner::ComputePass(Mutex::new(Some(pass))),
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -224,7 +230,10 @@ pub unsafe extern "C" fn wgpuCommandEncoderBeginRenderPass(
         return std::ptr::null_mut();
     };
     let pass = enc.begin_render_pass(&desc).forget_lifetime();
-    new_handle::<b::WGPURenderPassEncoderImpl>(Object { inner: Inner::RenderPass(Mutex::new(Some(pass))) })
+    new_handle::<b::WGPURenderPassEncoderImpl>(Object {
+        label: Mutex::new(String::new()),
+        inner: Inner::RenderPass(Mutex::new(Some(pass))),
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -399,7 +408,10 @@ pub unsafe extern "C" fn wgpuCommandEncoderFinish(
     let label = if descriptor.is_null() { None } else { unsafe { conv::opt_str_view((*descriptor).label) } };
     let command_buffer = encoder.finish();
     let _ = label;
-    new_handle::<b::WGPUCommandBufferImpl>(Object { inner: Inner::CommandBuffer(Mutex::new(Some(command_buffer))) })
+    new_handle::<b::WGPUCommandBufferImpl>(Object {
+        label: Mutex::new(String::new()),
+        inner: Inner::CommandBuffer(Mutex::new(Some(command_buffer))),
+    })
 }
 
 #[unsafe(no_mangle)]

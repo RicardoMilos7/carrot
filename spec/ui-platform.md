@@ -149,7 +149,9 @@ size the system reports (WIN19), in software and on the GPU. Timers, messages an
 which itself draws nothing more; neither does a move that keeps the size and the scale. A program with its own
 `radish.Desktop` loop gets the same behavior through the public `radish.next_event_live(wait_ms, draw)` with the
 callback contract of `poll_events_live`; a size the callback presents is not also returned as a `Resize` event.
-Tests: the resize drags in `packages/radish/src/desktop_service_tests.ct`.
+The callback is taken by value (`draw: F: FnMut(WindowId): bool`) and never outlives the call, so a closure in an
+own-loop app can borrow local state such as its device, surface and widgets; passing a named closure works too.
+Tests: the resize drags and the borrowing callback in `packages/radish/src/desktop_service_tests.ct`.
 
 The pure-Carrot transport tests in `packages/window/src/native_transport_tests.ct` and the headless backend
 test API cover lifetime contracts, not actual platform window manager policies.

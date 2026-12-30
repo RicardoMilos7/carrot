@@ -25,6 +25,7 @@ enum Access {
     Move,
 }
 
+#[derive(Clone)]
 struct Loan {
     root: LocalId,
     path: Vec<usize>,
@@ -81,6 +82,33 @@ impl Loan {
             self.holders.retain(|id| *id != holder);
         }
     }
+}
+
+/// Folds one arm's loan changes into the state after the whole match: base loans keep their
+/// slots and gain the union of arm effects, while loans created in the arm are appended.
+fn merge_match_arm_loans(merged: &mut Vec<Loan>, arm: &[Loan], base_len: usize) {
+    for (i, loan) in arm.iter().take(base_len).enumerate() {
+        let target = &mut merged[i];
+        for &holder in &loan.holders {
+            if !target.holders.contains(&holder) {
+                target.holders.push(holder);
+            }
+        }
+        for (holder, path) in &loan.holder_paths {
+            if !target.holder_paths.iter().any(|(id, p)| id == holder && p == path) {
+                target.holder_paths.push((*holder, path.clone()));
+            }
+        }
+        for &escape in &loan.escapes {
+            if !target.escapes.contains(&escape) {
+                target.escapes.push(escape);
+            }
+        }
+        target.pinned |= loan.pinned;
+        target.shared_map_result |= loan.shared_map_result;
+        target.through_view |= loan.through_view;
+    }
+    merged.extend_from_slice(&arm[base_len..]);
 }
 
 struct Checker<'a> {
@@ -1259,8 +1287,21 @@ impl<'a> Checker<'a> {
                 let lookup = self.lookup_loan(scrutinee, start).filter(|_| unguarded);
                 let shared_lookup = self.shared_map_lookup_loan(scrutinee, arms, &e.ty);
                 let isolate_local = unguarded && lookup.is_none() && self.loop_depth == 0 && !self.in_while_condition;
+                // Only one arm runs. In an unguarded match each arm starts from the scrutinee's
+                // effective loans and its own new borrows do not leak into sibling arms; earlier
+                // arm effects on base loans still show through. Guarded matches keep the
+                // sequential conservative state because a failed guard can already have copied
+                // a view out of the pattern.
+                let base = self.loans.clone();
+                let base_len = base.len();
+                let mut merged = base.clone();
                 self.conditional_depth += 1;
                 for (arm_index, arm) in arms.iter().enumerate() {
+                    if unguarded {
+                        self.loans = merged[..base_len].to_vec();
+                    } else {
+                        self.loans = merged.clone();
+                    }
                     // A view binding holds the loans of the scrutinee, so a view copied out of the arm keeps the
                     // collection borrowed (`held = x`).
                     let mut holders = Vec::new();
@@ -1295,6 +1336,19 @@ impl<'a> Checker<'a> {
                     if let Some((i, loan)) = suspended {
                         self.loans.insert(i, loan);
                     }
+                    // A first-class arm result cannot carry a temporary borrow out of the arm.
+                    if !e.ty.is_second_class() {
+                        self.end_unheld_loans(base_len);
+                    }
+                    if unguarded {
+                        merge_match_arm_loans(&mut merged, &self.loans, base_len);
+                    } else {
+                        merged = self.loans.clone();
+                    }
+                }
+                self.loans = merged;
+                if !e.ty.is_second_class() {
+                    self.end_unheld_loans(start);
                 }
                 self.conditional_depth -= 1;
             }

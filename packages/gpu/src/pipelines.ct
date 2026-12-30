@@ -3,7 +3,15 @@ use commands.{Buffer, BufferUsage, CommandEncoder, MapMode}
 use drawing.{Sampler, TextureView}
 use ffi
 use gpu.{Device, GpuError, Handle, checked, failed, handle, invalid}
-use ray_tracing.Tlas
+use ray_tracing.{
+    RayTracingIntersection,
+    RayTracingStage,
+    RtIntersectionWire,
+    RtStageWire,
+    Tlas,
+    rt_intersection_wire,
+    rt_stage_wire,
+}
 
 priv use timing.TimestampQueries
 
@@ -88,6 +96,31 @@ struct ComputePipeline {
 /// }
 /// ```
 struct ComputePass {
+    priv handle: Handle,
+    priv encoder: CommandEncoder,
+}
+
+/// A compiled ray tracing pipeline with a shader binding table.
+///
+/// ```
+/// use gpu.RayTracingPipeline
+/// fn example(pipeline: &RayTracingPipeline) {
+///     let _ = pipeline.bind_group_layout(0)
+/// }
+/// ```
+struct RayTracingPipeline {
+    priv handle: Handle,
+}
+
+/// A ray tracing pass that temporarily owns its command encoder.
+///
+/// ```
+/// use gpu.RayTracingPass
+/// fn example(pass: &mut RayTracingPass) {
+///     let _ = pass.trace_rays(1, 1, 1)
+/// }
+/// ```
+struct RayTracingPass {
     priv handle: Handle,
     priv encoder: CommandEncoder,
 }
@@ -342,6 +375,100 @@ Device {
     > {
         unsafe { self.compute(shader, entry, layout.handle.ptr) }
     }
+
+    #[track_caller]
+    priv unsafe fn ray_tracing_pipeline_inner(
+        &self,
+        ray_generation: &RayTracingStage,
+        miss: &RayTracingStage,
+        intersections: [RayTracingIntersection],
+        layout: CPtr<CVoid>,
+        max_recursion_depth: u32,
+    ): Result<RayTracingPipeline, GpuError> {
+        if max_recursion_depth == 0 {
+            return Result.Err(invalid("Device.ray_tracing_pipeline", "max_recursion_depth must be at least 1"))
+        }
+        let ray = rt_stage_wire(ray_generation)
+        let miss_wire = rt_stage_wire(miss)
+        let mut wires = List<RtIntersectionWire>.with_capacity(intersections.len())
+        for i in 0..intersections.len() {
+            wires.push(rt_intersection_wire(&intersections[i]))
+        }
+        let entries: CPtr<CVoid> = if wires.len() == 0 {
+            CPtr.null()
+        } else {
+            (&wires[0] as CPtr<RtIntersectionWire>) as CPtr<CVoid>
+        }
+        let owner = unsafe {
+            handle(
+                ffi.cgp_rt_pipeline(
+                    self.handle.ptr,
+                    layout,
+                    (&ray as CPtr<RtStageWire>) as CPtr<CVoid>,
+                    (&miss_wire as CPtr<RtStageWire>) as CPtr<CVoid>,
+                    entries,
+                    wires.len(),
+                    max_recursion_depth,
+                ),
+                "Device.ray_tracing_pipeline",
+            )
+        }?
+        Result.Ok(RayTracingPipeline { handle: owner })
+    }
+
+    /// Create a ray tracing pipeline with an inferred bind group layout.
+    /// Requires `Features.ray_tracing_pipelines`; the stage shader modules
+    /// must outlive this call.
+    #[track_caller]
+    fn ray_tracing_pipeline(
+        &self,
+        ray_generation: RayTracingStage,
+        miss: RayTracingStage,
+        intersections: [RayTracingIntersection],
+        max_recursion_depth: u32 = 1,
+    ): Result<RayTracingPipeline, GpuError> {
+        unsafe {
+            self.ray_tracing_pipeline_inner(
+                &ray_generation,
+                &miss,
+                intersections,
+                CPtr.null(),
+                max_recursion_depth,
+            )
+        }
+    }
+
+    /// Create a ray tracing pipeline with explicit shared bind group layouts.
+    #[track_caller]
+    fn ray_tracing_pipeline_with_layout(
+        &self,
+        ray_generation: RayTracingStage,
+        miss: RayTracingStage,
+        intersections: [RayTracingIntersection],
+        layout: &PipelineLayout,
+        max_recursion_depth: u32 = 1,
+    ): Result<RayTracingPipeline, GpuError> {
+        unsafe {
+            self.ray_tracing_pipeline_inner(
+                &ray_generation,
+                &miss,
+                intersections,
+                layout.handle.ptr,
+                max_recursion_depth,
+            )
+        }
+    }
+}
+
+RayTracingPipeline {
+    /// Look up the explicit or inferred layout for one group.
+    #[track_caller]
+    fn bind_group_layout(&self, index: u32): Result<BindGroupLayout, GpuError> {
+        let owner = unsafe {
+            handle(ffi.cgp_pipeline_group(self.handle.ptr, index), "RayTracingPipeline.bind_group_layout")
+        }?
+        Result.Ok(BindGroupLayout { handle: owner })
+    }
 }
 
 BindGroupLayout {
@@ -475,7 +602,64 @@ ComputePipeline {
     }
 }
 
+RayTracingPass {
+    /// Select the ray tracing pipeline used by subsequent trace calls.
+    #[track_caller]
+    fn set_pipeline(&mut self, pipeline: &RayTracingPipeline): Result<(), GpuError> {
+        checked(unsafe { ffi.cgp_rt_set_pipeline(self.handle.ptr, pipeline.handle.ptr) }, "RayTracingPass.set_pipeline")
+    }
+
+    /// Bind a resource group at the given slot.
+    #[track_caller]
+    fn set_bind_group(&mut self, index: u32, group: &BindGroup): Result<(), GpuError> {
+        checked(unsafe { ffi.cgp_group(self.handle.ptr, index, group.handle.ptr) }, "RayTracingPass.set_bind_group")
+    }
+
+    /// Bind a group with one dynamic byte offset per dynamic buffer.
+    #[track_caller]
+    fn set_bind_group_offsets(&mut self, index: u32, group: &BindGroup, offsets: [u32]): Result<(), GpuError> {
+        if offsets.is_empty() {
+            return self.set_bind_group(index, group)
+        }
+        let status = unsafe {
+            ffi.cgp_group_offsets(self.handle.ptr, index, group.handle.ptr, (&offsets[0]) as CPtr<u32>, offsets.len())
+        }
+        checked(status, "RayTracingPass.set_bind_group_offsets")
+    }
+
+    /// Dispatch a grid of rays using the active pipeline.
+    #[track_caller]
+    fn trace_rays(&mut self, x: u32, y: u32 = 1, z: u32 = 1): Result<(), GpuError> {
+        checked(unsafe { ffi.cgp_rt_trace(self.handle.ptr, x, y, z) }, "RayTracingPass.trace_rays")
+    }
+
+    /// Read ray dispatch counts from an indirect buffer. Requires
+    /// `Features.ray_tracing_pipelines_indirect`.
+    #[track_caller]
+    fn trace_rays_indirect(&mut self, arguments: &Buffer, offset: u64 = 0): Result<(), GpuError> {
+        checked(
+            unsafe { ffi.cgp_rt_trace_indirect(self.handle.ptr, arguments.handle.ptr, offset) },
+            "RayTracingPass.trace_rays_indirect",
+        )
+    }
+
+    /// Finish the pass and return the encoder.
+    #[track_caller]
+    fn end(self): Result<CommandEncoder, GpuError> {
+        checked(unsafe { ffi.cgp_end(self.handle.ptr) }, "RayTracingPass.end")?
+        Result.Ok(self.encoder)
+    }
+}
+
 CommandEncoder {
+    /// Begin a ray tracing pass. This moves the encoder, preventing
+    /// overlapping recording.
+    #[track_caller]
+    fn begin_ray_tracing(self): Result<RayTracingPass, GpuError> {
+        let owner = unsafe { handle(ffi.cgp_rt_pass(self.handle.ptr), "CommandEncoder.begin_ray_tracing") }?
+        Result.Ok(RayTracingPass { handle: owner, encoder: self })
+    }
+
     /// Begin a compute pass. This moves the encoder, preventing overlapping recording.
     ///
     /// ```

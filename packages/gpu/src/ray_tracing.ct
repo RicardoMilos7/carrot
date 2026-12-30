@@ -1,7 +1,8 @@
 //! Hardware ray queries, bottom/top-level acceleration structures (native extension).
 use commands.{Buffer, CommandEncoder}
 use ffi
-use gpu.{Device, GpuError, Handle, checked, handle, invalid}
+use gpu.{Device, GpuError, Handle, Queue, checked, handle, invalid}
+use pipelines.ShaderModule
 
 /// Whether an acceleration-structure build is a full build or prefers an update.
 ///
@@ -27,6 +28,8 @@ struct AccelerationStructureOptions : Copy, Clone, Eq, Debug {
     prefer_fast_trace: bool,
     prefer_fast_build: bool,
     low_memory: bool,
+    use_transform: bool,
+    allow_ray_hit_vertex_return: bool,
     update: AccelerationStructureUpdate,
 }
 
@@ -39,6 +42,8 @@ AccelerationStructureOptions {
             prefer_fast_trace: true,
             prefer_fast_build: false,
             low_memory: false,
+            use_transform: false,
+            allow_ray_hit_vertex_return: false,
             update: AccelerationStructureUpdate.Build,
         }
     }
@@ -59,6 +64,12 @@ AccelerationStructureOptions {
         }
         if self.low_memory {
             flags = flags | 16
+        }
+        if self.use_transform {
+            flags = flags | 32
+        }
+        if self.allow_ray_hit_vertex_return {
+            flags = flags | 64
         }
         flags
     }
@@ -253,8 +264,44 @@ Device {
     }
 }
 
+/// Optional per-instance TLAS flags.
+///
+/// ```
+/// use gpu.AccelerationStructureInstanceFlags
+/// let flags = AccelerationStructureInstanceFlags.new()
+/// assert(!flags.force_opaque)
+/// ```
+struct AccelerationStructureInstanceFlags : Copy, Clone, Eq, Debug {
+    front_face_ccw: bool,
+    force_opaque: bool,
+    force_no_opaque: bool,
+}
+
+AccelerationStructureInstanceFlags {
+    /// Default instance flags.
+    fn new(): AccelerationStructureInstanceFlags {
+        AccelerationStructureInstanceFlags { front_face_ccw: false, force_opaque: false, force_no_opaque: false }
+    }
+
+    priv fn bits(self): u64 {
+        let mut value: u64 = 0
+        if self.front_face_ccw {
+            value = value | 1
+        }
+        if self.force_opaque {
+            value = value | 2
+        }
+        if self.force_no_opaque {
+            value = value | 4
+        }
+        value
+    }
+}
+
 Blas {
     /// Start describing the geometry buffers used to build this BLAS.
+    /// Builds are recorded through `CommandEncoder.build_blas`; wgpu has no
+    /// separate direct device build entry point.
     ///
     /// ```
     /// use gpu.Blas
@@ -266,6 +313,32 @@ Blas {
     fn geometry(&self): Result<BlasGeometry, GpuError> {
         let owner = unsafe { handle(ffi.cgp_blas_geometry(self.handle.ptr), "Blas.geometry") }?
         Result.Ok(BlasGeometry { handle: owner })
+    }
+
+    /// Request compaction readiness from the provider. The BLAS must have
+    /// been created with `allow_compaction`. Poll the device until
+    /// `is_ready_for_compaction()` becomes true.
+    #[track_caller]
+    fn request_compaction(&self): Result<(), GpuError> {
+        checked(unsafe { ffi.cgp_blas_prepare_compaction(self.handle.ptr) }, "Blas.request_compaction")
+    }
+
+    /// Whether the last compaction request has completed and the BLAS can be
+    /// compacted with `Queue.compact_blas`.
+    fn is_ready_for_compaction(&self): bool {
+        unsafe { ffi.cgp_blas_ready(self.handle.ptr) != 0 }
+    }
+}
+
+Queue {
+    /// Produce a compacted BLAS from a ready source BLAS. The compacted BLAS
+    /// may be bound to a TLAS but cannot be rebuilt or compacted again.
+    #[track_caller]
+    fn compact_blas(&self, blas: &Blas): Result<Blas, GpuError> {
+        let owner = unsafe {
+            handle(ffi.cgp_queue_compact_blas(self.handle.ptr, blas.handle.ptr), "Queue.compact_blas")
+        }?
+        Result.Ok(Blas { handle: owner })
     }
 }
 
@@ -382,6 +455,48 @@ Tlas {
         )
     }
 
+    /// Set one TLAS instance with an explicit shader binding table
+    /// intersection group and per-instance ray tracing flags.
+    #[track_caller]
+    fn set_instance_with_flags(
+        &mut self,
+        index: u32,
+        blas: &Blas,
+        transform: [f32; 12],
+        custom_data: u32 = 0,
+        mask: u32 = 255,
+        intersection_index: u32 = 0,
+        flags: AccelerationStructureInstanceFlags = AccelerationStructureInstanceFlags.new(),
+    ): Result<(), GpuError> {
+        if custom_data >= 16777216 {
+            return Result.Err(invalid("Tlas.set_instance_with_flags", "custom_data must fit in 24 bits"))
+        }
+        if intersection_index >= 16777216 {
+            return Result.Err(invalid("Tlas.set_instance_with_flags", "intersection_index must fit in 24 bits"))
+        }
+        if flags.force_opaque && flags.force_no_opaque {
+            return Result.Err(
+                invalid("Tlas.set_instance_with_flags", "force_opaque and force_no_opaque are mutually exclusive"),
+            )
+        }
+        checked(
+            unsafe {
+                let ptr = &transform[0] as CPtr<f32>
+                ffi.cgp_tlas_set_instance_ex(
+                    self.handle.ptr,
+                    index,
+                    blas.handle.ptr,
+                    ptr,
+                    custom_data,
+                    mask,
+                    intersection_index,
+                    flags.bits(),
+                )
+            },
+            "Tlas.set_instance_with_flags",
+        )
+    }
+
     /// Remove one instance from this TLAS before the next build.
     ///
     /// ```
@@ -393,6 +508,97 @@ Tlas {
     #[track_caller]
     fn clear_instance(&mut self, index: u32): Result<(), GpuError> {
         checked(unsafe { ffi.cgp_tlas_clear_instance(self.handle.ptr, index) }, "Tlas.clear_instance")
+    }
+}
+
+/// One shader stage in a ray tracing pipeline (a shader module and entry point).
+///
+/// ```
+/// use gpu.{RayTracingStage, ShaderModule}
+/// fn stage(shader: &ShaderModule) {
+///     let _ = RayTracingStage.new(shader, "raygen")
+/// }
+/// ```
+struct RayTracingStage {
+    priv module: CPtr<CVoid>,
+    priv entry: String,
+}
+
+RayTracingStage {
+    /// Reference a shader module entry point. The module must outlive the
+    /// pipeline creation call.
+    fn new(shader: &ShaderModule, entry: str = "main"): RayTracingStage {
+        RayTracingStage { module: unsafe { shader.handle.ptr }, entry: entry.to_string() }
+    }
+}
+
+/// One shader binding table entry for triangle intersections.
+///
+/// ```
+/// use gpu.{RayTracingIntersection, ShaderModule}
+/// fn entry(closest: &ShaderModule) {
+///     let _ = RayTracingIntersection.new(closest, "closesthit")
+/// }
+/// ```
+struct RayTracingIntersection {
+    priv closest: RayTracingStage,
+    priv any_hit: RayTracingStage,
+    priv has_any: bool,
+}
+
+RayTracingIntersection {
+    /// A triangle intersection group with only a closest-hit shader.
+    fn new(closest_hit: &ShaderModule, entry: str = "main"): RayTracingIntersection {
+        let fallback = RayTracingStage.new(closest_hit, entry)
+        RayTracingIntersection {
+            closest: RayTracingStage.new(closest_hit, entry),
+            any_hit: fallback,
+            has_any: false,
+        }
+    }
+
+    /// A triangle intersection group with closest-hit and any-hit shaders.
+    fn with_any_hit(
+        closest_hit: &ShaderModule,
+        closest_entry: str,
+        any_hit: &ShaderModule,
+        any_entry: str = "main",
+    ): RayTracingIntersection {
+        RayTracingIntersection {
+            closest: RayTracingStage.new(closest_hit, closest_entry),
+            any_hit: RayTracingStage.new(any_hit, any_entry),
+            has_any: true,
+        }
+    }
+}
+
+priv struct RtStageWire : C, Copy {
+    module: CPtr<CVoid>,
+    entry: CPtr<u8>,
+    entry_len: usize,
+}
+
+priv struct RtIntersectionWire : C, Copy {
+    closest: RtStageWire,
+    any_hit: RtStageWire,
+    has_any: u32,
+    pad: u32,
+}
+
+priv fn rt_stage_wire(stage: &RayTracingStage): RtStageWire {
+    let bytes = stage.entry.as_bytes()
+    if bytes.len() == 0 {
+        return unsafe { RtStageWire { module: stage.module, entry: CPtr.null(), entry_len: 0 } }
+    }
+    unsafe { RtStageWire { module: stage.module, entry: (&bytes[0]) as CPtr<u8>, entry_len: bytes.len() } }
+}
+
+priv fn rt_intersection_wire(item: &RayTracingIntersection): RtIntersectionWire {
+    RtIntersectionWire {
+        closest: rt_stage_wire(&item.closest),
+        any_hit: rt_stage_wire(&item.any_hit),
+        has_any: if item.has_any { 1 } else { 0 },
+        pad: 0,
     }
 }
 
