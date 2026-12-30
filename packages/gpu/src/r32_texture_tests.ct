@@ -101,21 +101,21 @@ test "R32 textures upload through the queue, copy back and sample by explicit bi
             return vec4f(vertices[n], 0, 1);
         }}
         fn expected_id(c: vec2i) -> u32 {{
-            if c == vec2i(0, 0) {{ return 0x12345678u; }}
-            if c == vec2i(1, 0) {{ return 0u; }}
-            if c == vec2i(0, 1) {{ return 7u; }}
+            if c.x == 0 && c.y == 0 {{ return 0x12345678u; }}
+            if c.x == 1 && c.y == 0 {{ return 0u; }}
+            if c.x == 0 && c.y == 1 {{ return 7u; }}
             return 0xffffffffu;
         }}
         fn expected_bits(c: vec2i) -> u32 {{
-            if c == vec2i(0, 0) {{ return 0x00000000u; }}
-            if c == vec2i(1, 0) {{ return 0xbfc00000u; }}
-            if c == vec2i(0, 1) {{ return 0x42f78000u; }}
+            if c.x == 0 && c.y == 0 {{ return 0x00000000u; }}
+            if c.x == 1 && c.y == 0 {{ return 0xbfc00000u; }}
+            if c.x == 0 && c.y == 1 {{ return 0x42f78000u; }}
             return 0x3e800000u;
         }}
         @fragment fn fs(@builtin(position) at: vec4f) -> @location(0) vec4f {{
             let c = vec2i(at.xy);
-            let id = textureLoad(ids, c, 0);
-            let value = textureLoad(values, c, 0);
+            let id = textureLoad(ids, c, 0).x;
+            let value = textureLoad(values, c, 0).x;
             let id_ok = id == expected_id(c);
             let float_ok = bitcast<u32>(value) == expected_bits(c);
             return vec4f(select(0.0, 1.0, id_ok), select(0.0, 1.0, float_ok), 0.0, 1.0);
