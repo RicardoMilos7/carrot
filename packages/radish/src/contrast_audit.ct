@@ -405,11 +405,11 @@ Renderer {
         state: ContrastState,
         out: &mut List<ContrastFinding>,
     ) {
-        let theme = &self.theme
+        let theme = tree.theme_at(span.node, self.theme)
         let node = &tree.nodes[span.node]
         let el = &node.element
         let enabled = tree.enabled_at(span.node)
-        let size = el.style.text_size(theme)
+        let size = el.style.text_size_for(el.kind, &theme)
         let mut worst: [Option<ContrastFinding>; 3] = [Option.None, Option.None, Option.None]
         let mut lowest = [f64.INFINITY, f64.INFINITY, f64.INFINITY]
         let ring = el.style.focus orelse theme.focus
@@ -460,8 +460,8 @@ Renderer {
                     finding.ink = ink
                     finding.backdrop = below
                     finding.ratio = contrast_ratio(ink, below)
-                    finding.ink_token = token(theme, quad.color).to_string()
-                    finding.backdrop_token = token(theme, below).to_string()
+                    finding.ink_token = token(&theme, quad.color).to_string()
+                    finding.backdrop_token = token(&theme, below).to_string()
                     finding.status = if !enabled {
                         ContrastStatus.Exempt
                     } else if finding.ratio >= required {

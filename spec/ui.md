@@ -647,6 +647,13 @@ Issues #2000, #2001 and #2002.
   dialogs, menus and cards take their colors, label size and radius from the
   theme, so a `ThemeFile` or `parse_theme` overlay restyles them all; tokens it
   leaves out are inherited (`theme_defaults_tests.ct`).
+- **Local themes (#2270).** `Element.themed(theme)` paints and measures that
+  element and every descendant with a local `Theme`, including built-in
+  control chrome, scroll bars, text and font sizes, editors, shadows and custom
+  canvas `paint_theme()`. A descendant's own `.themed(...)` overrides its
+  ancestor. Anchored popovers and tooltips inherit the theme of the subtree
+  they belong to, and contrast audits judge each element with its effective
+  theme (`local_theme_tests.ct`).
 - **Focus.** A focused control has a one-pixel edge in `focus` and a
   three-pixel halo of `focus` at half opacity outside it (opaque in high
   contrast). The halo may extend into the parent up to the nearest scrolling or

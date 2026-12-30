@@ -6,6 +6,7 @@ priv use unicode
 priv use editor.Editor
 priv use events.{Input, Key, Modifiers}
 priv use render_fonts.TextFace
+priv use render_style.Theme
 priv use retained.{Node, Tree}
 priv use startup_font.StartupFace
 priv use tree.{Element, Kind, Rect, Semantic}
@@ -190,11 +191,11 @@ Node<M> {
         Option.None
     }
 
-    priv fn configure_editor(&mut self, face: TextFace, startup: &Option<Shared<StartupFace>>) {
+    priv fn configure_editor(&mut self, face: TextFace, startup: &Option<Shared<StartupFace>>, theme: &Theme) {
         if self.editing.is_empty() {
             return
         }
-        let size = self.element.style.layout_size(self.element.kind)
+        let size = self.element.style.text_size_for(self.element.kind, theme)
         self.editing[0].configure_font_source(face, size, startup)
         if self.focused {
             let area = self.editor_area()

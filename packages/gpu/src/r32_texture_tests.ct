@@ -1,0 +1,149 @@
+//! Sampled R32Uint and R32Float textures: exact texels, upload and bind types.
+priv use commands.{BufferUsage, MapMode}
+priv use drawing.{TextureFormat, TextureUsage}
+priv use gpu.{Backend, Device}
+priv use pipelines.{Binding, BindingType, ShaderStage}
+priv use render.RenderConfig
+
+test "R32 formats and sample binding kinds keep their bridge identities" {
+    assert(TextureFormat.R32Uint != TextureFormat.R32Float)?
+    assert(TextureFormat.R32Uint != TextureFormat.Rgba8Unorm)?
+    let uint = Binding.new(2, BindingType.UintTexture, ShaderStage.Fragment)
+    assert_eq(uint.index, 2)?
+    assert_eq(uint.kind, 12)?
+    assert_eq(uint.visibility, 2)?
+    let float = Binding.new(3, BindingType.UnfilterableFloatTexture, ShaderStage.Fragment)
+    assert_eq(float.index, 3)?
+    assert_eq(float.kind, 13)?
+    assert_eq(float.visibility, 2)?
+}
+
+priv fn r32_device(): Device {
+    match Device.open(Backend.Auto) {
+        Result.Ok(value) => value,
+        Result.Err(reason) => skip(format("No GPU adapter for R32 textures: {reason}").as_str()),
+    }
+}
+
+priv fn u32_bytes(values: [u32]): List<u8> {
+    let mut out = List<u8>.new()
+    for value in values {
+        let bytes = value.to_le_bytes()
+        out.extend_from_slice(bytes[0..4])
+    }
+    out
+}
+
+priv fn f32_bytes(values: [f32]): List<u8> {
+    let mut out = List<u8>.new()
+    for value in values {
+        let bytes = value.to_bits().to_le_bytes()
+        out.extend_from_slice(bytes[0..4])
+    }
+    out
+}
+
+#[
+    pass_env("CARROT_WGPU_LIBRARY"),
+    pass_env("XDG_RUNTIME_DIR"),
+    pass_env("VK_DRIVER_FILES"),
+    pass_env("MESA_SHADER_CACHE_DIR"),
+    pass_env("LD_LIBRARY_PATH"),
+    pass_env("LP_NUM_THREADS"),
+]
+test "R32 textures upload through the queue, copy back and sample by explicit binding kinds" {
+    let device = r32_device()
+    let queue = device.queue()?
+    let usage = TextureUsage.texture_binding().combine(TextureUsage.copy_dst()).combine(TextureUsage.copy_src())
+    let ids = device.texture_with_usage(2, 2, TextureFormat.R32Uint, usage)?
+    let values = device.texture_with_usage(2, 2, TextureFormat.R32Float, usage)?
+    assert_eq(ids.format(), TextureFormat.R32Uint)?
+    assert_eq(values.format(), TextureFormat.R32Float)?
+    assert(device.texture_with_usage(1, 1, TextureFormat.R32Uint, TextureUsage.render_attachment()).is_err())?
+    assert(device.texture_with_usage(1, 1, TextureFormat.R32Float, TextureUsage.storage_binding()).is_err())?
+    assert(device.multisampled_color(1, 1, TextureFormat.R32Uint).is_err())?
+
+    let id_values: [u32; 4] = [0x12345678, 0, 7, 0xffffffff]
+    let float_values: [f32; 4] = [0.0, -1.5, 123.75, 0.25]
+    let id_data = u32_bytes(id_values[0..4])
+    let float_data = f32_bytes(float_values[0..4])
+    queue.write_texture(&ids, id_data.as_slice())?
+    queue.write_texture(&values, float_data.as_slice())?
+    assert(queue.write_texture(&ids, id_data[0..4]).is_err())?
+    assert(queue.write_texture(&ids, id_data[0..3]).is_err())?
+    assert(queue.write_texture(&ids, id_data.as_slice(), 1).is_err())?
+
+    // The copy path returns the exact uploaded bytes in row-pitch layout.
+    let pitch = ids.row_pitch() as usize
+    let mut readback = device.buffer((pitch * 2) as u64, BufferUsage.readback())?
+    let mut encoder = device.command_encoder()?
+    encoder.copy_texture_to_buffer(&ids, &readback)?
+    queue.submit(encoder.finish()?)?
+    readback.map_async(MapMode.Read)?
+    let mapped = readback.mapped_range()
+    for y in 0..2 as usize {
+        for x in 0..2 as usize {
+            let at = y * pitch + x * 4
+            let value = id_values[y * 2 + x].to_le_bytes()
+            for b in 0..4 as usize {
+                assert_eq(mapped[at + b], value[b])?
+            }
+        }
+    }
+    readback.unmap()?
+
+    let shader = device.shader(
+        "
+        @group(0) @binding(0) var ids: texture_2d<u32>;
+        @group(0) @binding(1) var values: texture_2d<f32>;
+        @vertex fn vs(@builtin(vertex_index) n: u32) -> @builtin(position) vec4f {{
+            let vertices = array<vec2f,3>(vec2f(-1,-1), vec2f(3,-1), vec2f(-1,3));
+            return vec4f(vertices[n], 0, 1);
+        }}
+        fn expected_id(c: vec2i) -> u32 {{
+            if c.x == 0 && c.y == 0 {{ return 0x12345678u; }}
+            if c.x == 1 && c.y == 0 {{ return 0u; }}
+            if c.x == 0 && c.y == 1 {{ return 7u; }}
+            return 0xffffffffu;
+        }}
+        fn expected_bits(c: vec2i) -> u32 {{
+            if c.x == 0 && c.y == 0 {{ return 0x00000000u; }}
+            if c.x == 1 && c.y == 0 {{ return 0xbfc00000u; }}
+            if c.x == 0 && c.y == 1 {{ return 0x42f78000u; }}
+            return 0x3e800000u;
+        }}
+        @fragment fn fs(@builtin(position) at: vec4f) -> @location(0) vec4f {{
+            let c = vec2i(at.xy);
+            let id = textureLoad(ids, c, 0).x;
+            let value = textureLoad(values, c, 0).x;
+            let id_ok = id == expected_id(c);
+            let float_ok = bitcast<u32>(value) == expected_bits(c);
+            return vec4f(select(0.0, 1.0, id_ok), select(0.0, 1.0, float_ok), 0.0, 1.0);
+        }}",
+    )?
+    let slots = [
+        Binding.new(0, BindingType.UintTexture, ShaderStage.Fragment),
+        Binding.new(1, BindingType.UnfilterableFloatTexture, ShaderStage.Fragment),
+    ]
+    let layouts = [device.bind_group_layout(slots[0..2])?]
+    let layout = device.pipeline_layout(layouts[0..1])?
+    let pipeline = device.render_pipeline_with_layout(&shader, &RenderConfig.new(), &layout)?
+    let mut binding = pipeline.bind_group_layout(0)?.bindings()?
+    binding.texture(0, &ids.view()?)?
+    binding.texture(1, &values.view()?)?
+    let group = binding.finish()?
+    let output = device.render_target(2, 2)?
+    let mut pass = device.command_encoder()?.begin_render(&output)?
+    pass.set_pipeline(&pipeline)?
+    pass.set_bind_group(0, &group)?
+    pass.draw(3)?
+    queue.submit(pass.end()?.finish()?)?
+    let pixels = device.read_rgba_raw(&output)?
+    assert_eq(pixels.len(), 16)?
+    for i in 0..4 as usize {
+        assert_eq(pixels[i * 4], 255)?
+        assert_eq(pixels[i * 4 + 1], 255)?
+        assert_eq(pixels[i * 4 + 2], 0)?
+        assert_eq(pixels[i * 4 + 3], 255)?
+    }
+}

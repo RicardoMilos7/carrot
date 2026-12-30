@@ -834,7 +834,7 @@ priv fn paint_control<M>(
                 ParagraphAlign.End => if el.rtl { 0.0 } else { 1.0 }
             }
             let mut y = area.y
-            let size = el.paragraph_size()
+            let size = el.style.text_size(theme)
             for i in 0..layout.lines.len() {
                 if y >= node.clip.y + node.clip.height || y >= area.y + area.height {
                     break

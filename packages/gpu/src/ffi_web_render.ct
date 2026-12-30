@@ -152,8 +152,9 @@ priv unsafe fn cgp_sampler_config(
 // Copy uploads as complete row groups. Leave headroom for the header before
 // the browser protocol cap, including for large packed mask/atlas textures.
 #[track_caller]
-priv unsafe fn web_write_rows(
-    device: CPtr<CVoid>,
+priv unsafe fn write_rows(
+    from_queue: bool,
+    transport: CPtr<CVoid>,
     texture: CPtr<CVoid>,
     level: u32,
     x: u32,
@@ -180,15 +181,69 @@ priv unsafe fn web_write_rows(
         let start = (done as u64 * pitch) as usize
         let end = start + ((count - 1) * pitch + row) as usize
         let web_y = y + done
+        let owner = if from_queue { "queue" } else { "device" }
         let header = format(
-            "{{\"op\":\"write_texture\",\"device\":{},\"texture\":{},\"level\":{level},\"x\":{x},\"y\":{web_y},\"width\":{width},\"height\":{count},\"bytesPerRow\":{pitch}}}",
-            web_id(device),
+            "{{\"op\":\"write_texture\",\"{owner}\":{},\"texture\":{},\"level\":{level},\"x\":{x},\"y\":{web_y},\"width\":{width},\"height\":{count},\"bytesPerRow\":{pitch}}}",
+            web_id(transport),
             web_id(texture),
         )
         checked(web_status_data(header.as_str(), bytes[start..end]), operation)?
         done += count as u32
     }
     Result.Ok(())
+}
+
+#[track_caller]
+priv unsafe fn web_write_rows(
+    device: CPtr<CVoid>,
+    texture: CPtr<CVoid>,
+    level: u32,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    bytes: [u8],
+    pitch: u64,
+    row: u64,
+    operation: str,
+): Result<(), GpuError> {
+    write_rows(false, device, texture, level, x, y, width, height, bytes, pitch, row, operation)
+}
+
+priv unsafe fn cgp_write_texture(
+    queue: CPtr<CVoid>,
+    texture: CPtr<CVoid>,
+    level: u32,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    bytes: CPtr<u8>,
+    count: usize,
+    stride: u32,
+): i32 {
+    let row = width as u64 * 4
+    let pitch = if stride == 0 { row } else { stride as u64 }
+    match write_rows(
+        true,
+        queue,
+        texture,
+        level,
+        x,
+        y,
+        width,
+        height,
+        __slice_raw(bytes, count),
+        pitch,
+        row,
+        "Queue.write_texture",
+    ) {
+        Result.Ok(()) => 1,
+        Result.Err(problem) => {
+            web_fail(problem.message.as_str())
+            0
+        }
+    }
 }
 
 priv unsafe fn cgp_upload_mip(

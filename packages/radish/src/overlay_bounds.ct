@@ -84,6 +84,7 @@ priv fn shadow_clip<M>(tree: &Tree<M>, index: usize): Rect {
 
 priv fn surface<M>(theme: &Theme, tree: &Tree<M>, index: usize, scale: f64, out: &mut List<PaintedOverlay>) {
     let node = &tree.nodes[index]
+    let theme = tree.theme_at(index, *theme)
     let bounds = node.bounds.intersection(node.clip)
     let mut painted = bounds
     if node.focused {
@@ -91,7 +92,7 @@ priv fn surface<M>(theme: &Theme, tree: &Tree<M>, index: usize, scale: f64, out:
         let ring = Rect.new(node.clip.x - 4.0, node.clip.y - 4.0, node.clip.width + 8.0, node.clip.height + 8.0)
         painted = join(painted, ring.intersection(tree.nodes[node.parent].clip))
     }
-    if let Option.Some(depth) = shadow_depth(theme, tree, index) {
+    if let Option.Some(depth) = shadow_depth(&theme, tree, index) {
         if (theme.shadow & 255) != 0 {
             let r = node.bounds
             // The blur is rounded up to whole pixels and capped at 128 of them.

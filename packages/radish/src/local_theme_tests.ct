@@ -1,0 +1,213 @@
+//! Element.themed: a subtree with its own palette, measurement and audit theme.
+priv use graphics.Rgba
+
+priv use app.App
+priv use contrast_audit.{ContrastPart, ContrastState, ContrastStatus}
+priv use driver.Driver
+priv use editor_widget.text_input
+priv use overlay_bounds.OverlayKind
+priv use popover.popover
+priv use render.Renderer
+priv use render_canvas.canvas
+priv use render_list.DisplayList
+priv use render_style.{Style, Theme}
+priv use retained.Tree
+priv use tree.{Element, Rect, button, checkbox, column, progress, scroll, slider, stack, text}
+
+priv fn rgb(color: u32): Rgba {
+    Rgba.rgb((color >> 24) as u8, (color >> 16) as u8, (color >> 8) as u8)
+}
+
+test "themed paints built-in controls and nested overrides keep the outer scope" {
+    let dark = Theme.dark()
+    let mut scene = Tree<i32>.new(220.0, 140.0)
+    let dark_controls = stack([
+        checkbox("Done", true).on_press(1).key("check").width(120.0).height(24.0).at(4.0, 44.0),
+        text_input<i32>("Plus").key("input").width(120.0).height(36.0).at(4.0, 74.0),
+        slider<i32>("Amount", 0.5).key("slider").width(120.0).height(24.0).at(4.0, 4.0),
+        progress<i32>(0.5).key("bar").width(120.0).height(24.0).at(4.0, 116.0),
+    ]).themed(dark).width(120.0).height(140.0)
+    let light_child = button("Light")
+        .on_press(2)
+        .key("light")
+        .width(80.0)
+        .height(36.0)
+        .at(130.0, 4.0)
+        .themed(Theme.light())
+    let plain = button("Plain").on_press(3).key("plain").width(80.0).height(36.0).at(130.0, 60.0)
+    scene.rebuild(
+        stack([dark_controls, stack([light_child]).themed(dark).width(220.0).height(140.0), plain])
+            .width(220.0)
+            .height(140.0),
+    )
+    let mut renderer = Renderer.new()
+    renderer.paint(&scene, 220, 140, 1.0)
+    let image = renderer.image().unwrap()
+    // A checked dark checkbox draws its face in dark.accent.
+    assert_eq(image.get_pixel(6, 62).unwrap(), rgb(dark.accent))?
+    // The dark slider's filled half uses dark.accent.
+    assert_eq(image.get_pixel(12, 16).unwrap(), rgb(dark.accent))?
+    // The nested light button overrides the dark scope, while the plain button
+    // keeps the window's light theme.
+    assert_eq(image.get_pixel(140, 22).unwrap(), rgb(Theme.light().accent))?
+    assert_eq(image.get_pixel(140, 78).unwrap(), rgb(Theme.light().accent))?
+
+    let mut nested = Tree<i32>.new(140.0, 64.0)
+    nested.rebuild(
+        stack([
+            button("Light").on_press(1).key("nested").width(80.0).height(36.0).at(4.0, 4.0).themed(Theme.light()),
+        ]).themed(Theme.dark()),
+    )
+    let mut nested_renderer = Renderer.new()
+    nested_renderer.paint(&nested, 140, 64, 1.0)
+    assert_eq(nested_renderer.image().unwrap().get_pixel(20, 22).unwrap(), rgb(Theme.light().accent))?
+}
+
+test "themed scrollbar uses the subtree palette" {
+    let dark = Theme.dark()
+    let mut scene = Tree<i32>.new(100.0, 80.0)
+    scene.rebuild(
+        scroll(
+            column([button("Action").on_press(1).height(32.0).key("action"), text<i32>("More").height(240.0)]).width(
+                300.0,
+            ),
+        ).themed(dark),
+    )
+    let focus = scene.nodes[scene.find_key("action").unwrap()].id
+    assert(scene.focus(focus))?
+    let mut renderer = Renderer.new()
+    renderer.paint(&scene, 100, 80, 1.0)
+    assert_eq(renderer.image().unwrap().get_pixel(94, 6).unwrap(), rgb(dark.text))?
+}
+
+test "themed custom canvas receives the effective paint theme" {
+    let dark = Theme.dark()
+    let mut scene = Tree<i32>.new(60.0, 40.0)
+    scene.rebuild(
+        canvas<i32>(40.0, 24.0, |frame: &mut DisplayList, area: Rect| {
+            let theme = frame.paint_theme()
+            frame.rect(0.0, 0.0, area.width, area.height, 0.0, theme.accent)
+        }).key("chart").themed(dark),
+    )
+    let mut renderer = Renderer.new()
+    renderer.paint(&scene, 60, 40, 1.0)
+    assert_eq(renderer.image().unwrap().get_pixel(10, 10).unwrap(), rgb(dark.accent))?
+}
+
+test "themed subtree measures text and editors with its own sizes" {
+    let mut custom = Theme.light()
+    custom.control = 24.0
+    custom.body = 28.0
+    let mut scene = Tree<i32>.new(260.0, 120.0)
+    scene.rebuild(column([
+            text<i32>("Small").key("small"),
+            text<i32>("Big").key("big").themed(custom),
+            text_input<i32>("Field").key("field").themed(custom),
+        ]))
+    let small = scene.nodes[scene.find_key("small").unwrap()].bounds
+    let big = scene.nodes[scene.find_key("big").unwrap()].bounds
+    assert(big.height > small.height)?
+    assert(big.width > small.width)?
+    let field = scene.find_key("field").unwrap()
+    assert_eq(scene.nodes[field].editor().unwrap().font_size, custom.control)?
+}
+
+priv struct AuditPage {
+    theme: Theme,
+}
+
+AuditPage : App<i32> {
+    fn view(&self): Element<i32> {
+        stack([
+            button("Save").on_press(1).key("save"),
+        ]).padding(8.0).themed(self.theme).styled(Style.new().background(self.theme.background))
+    }
+
+    fn update(&mut self, _value: i32) {}
+}
+
+test "contrast audits use the element theme for colors, size and focus" {
+    let mut dark = Theme.dark()
+    dark.control = 24.0
+    let mut driver = Driver<AuditPage, i32>.new(AuditPage { theme: dark }, 180.0, 80.0)
+    let report = driver.contrast_audit(["save"])
+    assert(report.failures().is_empty())?
+    let mut found = false
+    for item in report.findings {
+        if item.key.as_str() == "save" && item.part == ContrastPart.Text && item.state == ContrastState.Resting {
+            found = true
+            assert_eq(item.status, ContrastStatus.Pass)?
+            assert_eq(item.required, 3.0)?
+            assert_eq(item.ink, dark.on_accent)?
+            assert_eq(item.ink_token.as_str(), "on_accent")?
+        }
+        if item.key.as_str() == "save" && item.part == ContrastPart.Focus && item.state == ContrastState.Focused {
+            assert_eq(item.status, ContrastStatus.Pass)?
+        }
+    }
+    assert(found)?
+}
+
+test "anchored popover follows the anchor subtree theme" {
+    let mut dark = Theme.dark()
+    dark.text = 0x112233ff
+    dark.background = 0x445566ff
+    dark.surface = 0x778899ff
+    let mut scene = Tree<i32>.new(240.0, 160.0)
+    let anchor = button("Open").on_press(1).key("anchor").width(80.0).height(30.0).at(10.0, 10.0)
+    let panel = popover("anchor", button("Apply").on_press(2).key("apply").width(100.0).height(28.0), 0).key("panel")
+    scene.rebuild(stack([stack([anchor]).themed(dark).width(120.0).height(60.0), panel]))
+    let mut renderer = Renderer.new()
+    renderer.paint(&scene, 240, 160, 1.0)
+    let panel_index = scene.find_key("panel").unwrap()
+    let bounds = scene.nodes[panel_index].bounds
+    let panel_pixel = renderer
+        .image()
+        .unwrap()
+        .get_pixel((bounds.x + bounds.width * 0.5) as u32, (bounds.y + 4.0) as u32)
+        .unwrap()
+    assert_eq(panel_pixel, rgb(dark.surface))?
+    let apply_index = scene.find_key("apply").unwrap()
+    let apply = scene.nodes[apply_index].bounds
+    assert_eq(
+        renderer.image().unwrap().get_pixel((apply.x + 8.0) as u32, (apply.y + apply.height * 0.5) as u32).unwrap(),
+        rgb(dark.accent),
+    )?
+}
+
+test "tooltip follows the anchor subtree theme" {
+    let mut dark = Theme.dark()
+    dark.text = 0x112233ff
+    dark.background = 0x445566ff
+    let mut scene = Tree<i32>.new(240.0, 120.0)
+    let anchor = button("Open").on_press(1).key("anchor").width(80.0).height(30.0).at(10.0, 10.0).tooltip("Help")
+    scene.rebuild(stack([stack([anchor]).themed(dark).width(120.0).height(60.0)]))
+    let anchor_id = scene.nodes[scene.find_key("anchor").unwrap()].id
+    assert(scene.focus(anchor_id))?
+    scene.advance_visual(500)
+    let mut renderer = Renderer.new()
+    renderer.paint(&scene, 240, 120, 1.0)
+    let overlays = renderer.painted_overlays(&scene).unwrap()
+    let mut tooltip: Option<Rect> = Option.None
+    for item in overlays {
+        if item.kind == OverlayKind.Tooltip {
+            tooltip = Option.Some(item.bounds)
+        }
+    }
+    let tip = tooltip.unwrap()
+    assert_eq(
+        renderer.image().unwrap().get_pixel((tip.x + tip.width * 0.5) as u32, (tip.y + 2.0) as u32).unwrap(),
+        rgb(dark.text),
+    )?
+}
+
+test "changing an element theme rebuilds pixels" {
+    let mut scene = Tree<i32>.new(120.0, 60.0)
+    scene.rebuild(button("Themed").on_press(1).key("themed").width(100.0).height(40.0).themed(Theme.light()))
+    let mut renderer = Renderer.new()
+    renderer.paint(&scene, 120, 60, 1.0)
+    assert_eq(renderer.image().unwrap().get_pixel(20, 20).unwrap(), rgb(Theme.light().accent))?
+    scene.rebuild(button("Themed").on_press(1).key("themed").width(100.0).height(40.0).themed(Theme.dark()))
+    renderer.paint(&scene, 120, 60, 1.0)
+    assert_eq(renderer.image().unwrap().get_pixel(20, 20).unwrap(), rgb(Theme.dark().accent))?
+}

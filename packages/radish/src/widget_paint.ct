@@ -127,6 +127,7 @@ fn paint_overlay<M>(frame: &mut DisplayList, atlas: &mut TextAtlas, theme: &Them
         if anchor.width <= 0.0 || anchor.height <= 0.0 {
             return Option.None
         }
+        let theme = tree.theme_at(index, *theme)
         let text = tree.nodes[index].element.hint.as_str()
         let size = theme.caption
         let scale = frame.device_scale()

@@ -12,6 +12,7 @@ new set of colors.
 | --- | --- | --- |
 | See and change the default look | `Theme.light()`, `.variant(...)`, `badge(...)` | [Start from the default look](#start-from-the-default-look) |
 | Change one control's colors or shape | `.styled(Style.new()...)` | [Customize one control](#customize-one-control) |
+| Give a part of the tree its own theme | `.themed(theme)` | [Give a subtree its own theme](#give-a-subtree-its-own-theme) |
 | Add asymmetric space around a widget | `.padding_each(...)` or `.margin_each(...)` | [Space and align a layout box](#space-and-align-a-layout-box) |
 | Add a hint or short description | `.tooltip(...)` | [Add a hint](#add-a-hint) |
 | Animate a property change | `.transition(Motion...)` | [Animate a change in the model](#animate-a-change-in-the-model) |
@@ -130,6 +131,42 @@ the theme's original palette had sufficient contrast.
 
 > **Keep state readable without color.** Keep a distinct focus indicator and
 > don't use color as the only signal for a selected value.
+
+## Give a subtree its own theme
+
+Use `.themed(theme)` when one part of a tree must use a different palette from
+the window around it, such as a light editor hosting a dark running program.
+The element and all its descendants take their colors, control chrome, text and
+font sizes, shadows and custom canvas `paint_theme()` from the new theme. A
+descendant's own `.themed(...)` overrides its ancestor's scope; the window's
+`Renderer.theme` remains the default everywhere else. Anchored popovers and
+tooltips follow the theme of the subtree they belong to, and contrast audits
+measure each element with its effective theme.
+
+```carrot
+use radish.{Element, Style, Theme, column, progress, scroll, slider, text_input}
+
+fn dark_program(): Element<i32> {
+    column([
+        slider<i32>("Amount", 0.4).key("amount"),
+        progress<i32>(0.6, "Building").key("build"),
+        text_input<i32>("", "Search files").key("search"),
+        scroll(column([text_input<i32>("").key("entry")])).key("results").height(120.0),
+    ])
+        .spacing(8.0)
+        .padding(12.0)
+        .themed(Theme.dark())
+        .styled(Style.new().background(Theme.dark().background))
+}
+
+fn main() {
+    let _ = dark_program()
+}
+```
+
+Set the scope's background with `.styled(Style.new().background(theme.background))`
+when the surrounding window uses a different surface; `.themed` changes the
+tokens that elements read, not the pixels painted behind them.
 
 ## Space and align a layout box
 

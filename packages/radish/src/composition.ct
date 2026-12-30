@@ -184,5 +184,6 @@ priv fn map_extra<M, N>(extra: Option<Heap<ElementExtra<M>>>, route: &Shared<Fn(
             branches,
             cursor: item.cursor,
             description: item.description,
+            theme: item.theme,
         }))
 }

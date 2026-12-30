@@ -41,7 +41,7 @@ export function createWebGpuHost(options = {}) {
     ];
     const formats = [
         "rgba8unorm", "rgba16float", "bgra8unorm", "depth24plus", "depth24plus-stencil8",
-        "r8unorm", "rg8unorm", "bc1-rgba-unorm",
+        "r8unorm", "rg8unorm", "bc1-rgba-unorm", "r32uint", "r32float",
     ];
     const compares = [
         undefined, "never", "less", "equal", "less-equal", "greater", "not-equal", "greater-equal", "always",
@@ -205,6 +205,12 @@ export function createWebGpuHost(options = {}) {
                 break;
             case 3: case 7:
                 entry.texture = {sampleType: item.kind === 7 ? "depth" : "float"};
+                break;
+            case 12:
+                entry.texture = {sampleType: "uint"};
+                break;
+            case 13:
+                entry.texture = {sampleType: "unfilterable-float"};
                 break;
             case 4: case 5: case 6:
                 entry.sampler = {type: ["filtering", "non-filtering", "comparison"][item.kind - 4]};
@@ -645,8 +651,9 @@ export function createWebGpuHost(options = {}) {
     function texelBytes(format) {
         if (format === "r8unorm") return 1;
         if (format === "rg8unorm") return 2;
-        if (format === "rgba8unorm" || format === "bgra8unorm") return 4;
-        throw new TypeError("Color copy requires an uncompressed 8-bit color texture");
+        if (format === "rgba8unorm" || format === "bgra8unorm"
+            || format === "r32uint" || format === "r32float") return 4;
+        throw new TypeError("Copy requires an uncompressed 8-bit color, R32Uint or R32Float texture");
     }
     function textureExtent(req, texture) {
         const level = uint(req.level ?? 0, "mip level");
@@ -894,6 +901,10 @@ export function createWebGpuHost(options = {}) {
                 if (format === "rgba16float" && ((usage & ~(4 | 16)) || mipLevelCount !== 1
                     || (sampleCount !== 1 && !(sampleCount === 4 && !(usage & 4))))) {
                     throw new TypeError("rgba16float supports render attachment, texture binding and four-sample color only");
+                }
+                if ((format === "r32uint" || format === "r32float")
+                    && ((usage & ~(1 | 2 | 4)) || mipLevelCount !== 1 || sampleCount !== 1)) {
+                    throw new TypeError("r32uint and r32float support only texture binding, copy source and copy destination usage");
                 }
                 const value = device.value.createTexture({size: {width, height}, format, usage, mipLevelCount, sampleCount});
                 return add("texture", value, device, {straight: req.alpha === 1 || req.alpha === "straight"}, context);

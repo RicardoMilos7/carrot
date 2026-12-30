@@ -4,10 +4,6 @@ priv use fonts.SansWeight
 
 priv use tree.Kind
 
-/// The default label size of controls in logical pixels (shadcn/ui's `text-sm`); other text uses 16.
-priv const CONTROL_TEXT: f64 = 14.0
-priv const BODY_TEXT: f64 = 16.0
-
 // Buttons, fields, choices and tabs share the control text size.
 priv fn control_kind(kind: Kind): bool {
     match kind {
@@ -386,17 +382,6 @@ Style {
             theme.control
         } else {
             theme.body
-        }
-    }
-
-    // Layout and editors measure before a theme is known: the default theme's sizes.
-    priv fn layout_size(&self, kind: Kind): f64 {
-        if self.font_size > 0.0 {
-            self.font_size
-        } else if control_kind(kind) {
-            CONTROL_TEXT
-        } else {
-            BODY_TEXT
         }
     }
 

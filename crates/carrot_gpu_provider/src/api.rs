@@ -149,6 +149,13 @@ pub extern "C" fn wgpuCreateInstance(descriptor: *const b::WGPUInstanceDescripto
     // wgpu validation is always active; backend validation layers are opt-in
     // through the environment, so keep the provider's defaults.
     flags |= w::InstanceFlags::from_build_config();
+    // wgpu 31's Metal ICB probe calls newIndirectCommandBuffer on the iOS
+    // Simulator, where MTLSimDevice aborts instead of returning nil. Strict
+    // compliance disables that optional lowering on simulator builds.
+    #[cfg(all(target_os = "ios", target_abi = "sim"))]
+    {
+        flags |= w::InstanceFlags::STRICT_WEBGPU_COMPLIANCE;
+    }
     let mut backend_options = w::BackendOptions::default();
     let discovered = discover_dxc();
     let compiler = match requested_compiler.map(|c| c as u32) {

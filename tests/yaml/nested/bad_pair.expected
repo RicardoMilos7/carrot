@@ -1,1 +1,1 @@
-line 3, column 7: the sequence has too few elements at pair[1]
+expected 2 elements in a tuple at pair

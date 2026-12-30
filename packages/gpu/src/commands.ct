@@ -1,4 +1,4 @@
-use drawing.Texture
+use drawing.{Texture, TextureFormat, TextureUsage}
 use ffi
 priv use ffi_web.WEBGPU
 use gpu.{Device, GpuError, Handle, Queue, checked, handle, invalid, wait}
@@ -413,6 +413,72 @@ Queue {
             ffi.cgp_write(self.handle.ptr, buffer.handle.ptr, offset, ptr, values.len() * 4)
         }
         checked(status, "Queue.write_u32")
+    }
+
+    /// Upload a complete level of an RGBA8, BGRA8, R32Uint or R32Float copy
+    /// destination. Bytes are tightly packed in top-first rows with four bytes
+    /// per texel. The level defaults to the base image. The upload preserves
+    /// the texture's channels and does not change alpha encoding or invalidate
+    /// existing views and bind groups.
+    ///
+    /// ```
+    /// use gpu.{Device, GpuError, Queue, TextureFormat}
+    /// fn upload(device: &Device, queue: &Queue): Result<(), GpuError> {
+    ///     let ids = device.texture(2, 1, TextureFormat.R32Uint)?
+    ///     let values: [u32; 2] = [7, 42]
+    ///     let a = values[0].to_le_bytes()
+    ///     let b = values[1].to_le_bytes()
+    ///     let bytes: [u8; 8] = [a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]]
+    ///     queue.write_texture(&ids, bytes[0..8])
+    /// }
+    /// ```
+    #[track_caller]
+    fn write_texture(&self, texture: &Texture, bytes: [u8], level: u32 = 0): Result<(), GpuError> {
+        let operation = "Queue.write_texture"
+        match texture.format() {
+            TextureFormat.Rgba8Unorm | TextureFormat.Bgra8Unorm | TextureFormat.R32Uint | TextureFormat.R32Float => {}
+            _ => {
+                return Result.Err(
+                    invalid(operation, "write_texture requires an RGBA8, BGRA8, R32Uint or R32Float texture"),
+                )
+            }
+        }
+        if !texture.usage().contains(TextureUsage.copy_dst()) {
+            return Result.Err(invalid(operation, "write_texture requires copy-destination usage"))
+        }
+        if level >= texture.mip_count() {
+            return Result.Err(invalid(operation, "mip level is outside this texture"))
+        }
+        if bytes.is_empty() {
+            return Result.Err(invalid(operation, "empty texture upload"))
+        }
+        let mut width = texture.width()
+        let mut height = texture.height()
+        let mut current: u32 = 0
+        while current < level {
+            width = (width >> 1).max(1)
+            height = (height >> 1).max(1)
+            current += 1
+        }
+        let expected = width as u64 * height as u64 * 4
+        if bytes.len() as u64 != expected {
+            return Result.Err(invalid(operation, "upload requires exactly four bytes per texel"))
+        }
+        let status = unsafe {
+            ffi.cgp_write_texture(
+                self.handle.ptr,
+                texture.handle.ptr,
+                level,
+                0,
+                0,
+                width,
+                height,
+                &bytes[0] as CPtr<u8>,
+                bytes.len(),
+                0,
+            )
+        }
+        checked(status, operation)
     }
 
     /// Submit finished commands once. This does not wait for GPU completion.

@@ -315,6 +315,20 @@ Tree<M> {
         found
     }
 
+    // Resolve a newly mounted panel's anchor before intrinsic measurement so
+    // its inherited theme and font sizes match the subtree it belongs to.
+    priv fn bind_anchor_before_measure(&mut self, panel: usize) {
+        if self.nodes[panel].popover_anchor != 0 || self.nodes[panel].popover_closed {
+            return
+        }
+        if let Option.Some(config) = self.nodes[panel].element.popover.clone() {
+            let options = config.get()
+            if let Option.Some(anchor) = self.anchor_for(panel, options) {
+                self.nodes[panel].popover_anchor = self.nodes[anchor].id
+            }
+        }
+    }
+
     priv fn panel_rect(&mut self, panel: usize, viewport: Rect): Rect {
         let empty = Rect.new(0.0, 0.0, 0.0, 0.0)
         if panel == 0
