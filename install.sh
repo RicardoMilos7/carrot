@@ -187,7 +187,8 @@ actual=$(sha256_of "$tmp/$archive")
 
 mkdir -p "$tmp/unpacked"
 tar -xzf "$tmp/$archive" -C "$tmp/unpacked" || die "cannot unpack $archive"
-source=$tmp/unpacked/carrot-$version-$target/carrot$exe
+release_root=$tmp/unpacked/carrot-$version-$target
+source=$release_root/carrot$exe
 [ -f "$source" ] || die "the archive does not contain carrot-$version-$target/carrot$exe"
 
 dir=${CARROT_INSTALL_DIR:-"$HOME/.local/bin"}
@@ -195,28 +196,31 @@ mkdir -p "$dir" || die "cannot create $dir"
 # The official packages go in packages/ beside the compiler, where it looks for them (spec/packages.md, PKG16). An
 # upgrade replaces the folder; one that is not Carrot's (its README.md has no "# Official packages" heading) is left
 # alone and refused before anything is installed. An archive without the folder (an old release) installs none.
-packages_source=$tmp/unpacked/carrot-$version-$target/packages
+packages_source=$release_root/packages
 packages_dir=$dir/packages
 if [ -d "$packages_source" ] && [ -e "$packages_dir" ] && ! grep -qs '^# Official packages' "$packages_dir/README.md"; then
     die "$packages_dir exists and is not Carrot's official packages folder; move it away and run the installer again"
 fi
 
-manager=$tmp/unpacked/carrot-$version-$target/carrot-toolchain$exe
+manager=$release_root/carrot-toolchain$exe
 if [ -f "$manager" ]; then
     # The toolchain manager installs the release as a toolchain and puts its proxies in $dir (spec/toolchain.md TC13).
     # It copies the archive whole, so the toolchain's own directory keeps packages/ beside the compiler it runs.
     if [ -n "${CARROT_VERSION:-}" ]; then name=$version; else name=$channel; fi
     chmod 755 "$manager" 2>/dev/null || true
-    "$manager" toolchain self install --from "$tmp/unpacked/carrot-$version-$target" --name "$name" \
+    "$manager" toolchain self install --from "$release_root" --name "$name" \
         --bin-dir "$dir" --default || die "the toolchain manager could not install carrot $version"
     managed=1
 else
-    # A release without the manager: install the compiler alone.
+    # A release without the manager: install the compiler directly.
     managed=0
     if command -v install >/dev/null 2>&1; then
         install -m 755 "$source" "$dir/carrot$exe" || die "cannot install into $dir"
     else
         cp "$source" "$dir/carrot$exe" && chmod 755 "$dir/carrot$exe" || die "cannot install into $dir"
+    fi
+    if [ -f "$release_root/LICENSE" ]; then
+        cp "$release_root/LICENSE" "$dir/LICENSE" || die "cannot install LICENSE into $dir"
     fi
 fi
 

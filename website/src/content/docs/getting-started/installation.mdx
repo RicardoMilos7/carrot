@@ -70,6 +70,12 @@ Check the installation:
 $ carrot --version
 ```
 
+## Distribute a compiled program
+
+Programs compiled with Carrot include parts of its standard library. Include the Carrot `LICENSE` with each
+program you distribute. Run `carrot toolchain which` to find the installed compiler and copy `LICENSE` from the
+same folder. If you built Carrot from source, use `LICENSE` from the source checkout.
+
 ## Use the development version
 
 To track the latest commit of `main` (the development channel), use the toolchain manager from an installed Carrot:

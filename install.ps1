@@ -150,7 +150,8 @@ try {
     if (-not (Test-Path $tar)) { $tar = 'tar.exe' }
     & $tar -xzf $downloaded -C $unpacked
     if ($LASTEXITCODE -ne 0) { Fail "cannot unpack $archive" }
-    $source = Join-Path $unpacked "carrot-$Version-$Target/carrot.exe"
+    $releaseRoot = Join-Path $unpacked "carrot-$Version-$Target"
+    $source = Join-Path $releaseRoot 'carrot.exe'
     if (-not (Test-Path $source)) { Fail "the archive does not contain carrot-$Version-$Target/carrot.exe" }
 
     if (-not $InstallDir) {
@@ -160,7 +161,7 @@ try {
     # The official packages go in packages/ beside the compiler, where it looks for them (spec/packages.md, PKG16). An
     # upgrade replaces the folder; one that is not Carrot's (its README.md has no "# Official packages" heading) is
     # left alone and refused before anything is installed. An archive without the folder (an old release) installs none.
-    $packagesSource = Join-Path (Split-Path -Parent $source) 'packages'
+    $packagesSource = Join-Path $releaseRoot 'packages'
     $packagesDir = Join-Path $InstallDir 'packages'
     $hasPackages = Test-Path $packagesSource
     if ($hasPackages -and (Test-Path $packagesDir)) {
@@ -170,7 +171,6 @@ try {
         }
     }
     $destination = Join-Path $InstallDir 'carrot.exe'
-    $releaseRoot = Join-Path $unpacked "carrot-$Version-$Target"
     $manager = Join-Path $releaseRoot 'carrot-toolchain.exe'
     $managed = Test-Path $manager
     if ($managed) {
@@ -180,12 +180,16 @@ try {
         & $manager toolchain self install --from $releaseRoot --name $name --bin-dir $InstallDir --default
         if ($LASTEXITCODE -ne 0) { Fail "the toolchain manager could not install carrot $Version" }
     } else {
-        # A release without the manager: install the compiler alone.
+        # A release without the manager: install the compiler directly.
         Copy-Item -LiteralPath $source -Destination $destination -Force
         # The runtime library travels with the compiler: Windows finds a DLL next to the executable first.
-        $dll = Join-Path (Split-Path -Parent $source) 'LLVM-C.dll'
+        $dll = Join-Path $releaseRoot 'LLVM-C.dll'
         if (Test-Path $dll) {
             Copy-Item -LiteralPath $dll -Destination (Join-Path $InstallDir 'LLVM-C.dll') -Force
+        }
+        $license = Join-Path $releaseRoot 'LICENSE'
+        if (Test-Path -LiteralPath $license -PathType Leaf) {
+            Copy-Item -LiteralPath $license -Destination (Join-Path $InstallDir 'LICENSE') -Force
         }
     }
 
