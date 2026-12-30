@@ -365,9 +365,26 @@ fn create_buffer(
     unsafe { wgpuDeviceCreateBuffer(device, &desc) }
 }
 
+// The callback writes through a raw FFI pointer while the polling closure
+// reads the same state, so both fields are atomics rather than aliased plain
+// values that an optimized build may cache across the poll call.
 struct MapCbState {
-    status: b::WGPUMapAsyncStatus,
-    calls: i32,
+    status: std::sync::atomic::AtomicI32,
+    calls: std::sync::atomic::AtomicI32,
+}
+
+impl MapCbState {
+    fn new() -> Self {
+        Self { status: std::sync::atomic::AtomicI32::new(0), calls: std::sync::atomic::AtomicI32::new(0) }
+    }
+
+    fn status(&self) -> b::WGPUMapAsyncStatus {
+        self.status.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn called(&self) -> bool {
+        self.calls.load(std::sync::atomic::Ordering::Acquire) > 0
+    }
 }
 
 unsafe extern "C" fn map_cb(
@@ -376,17 +393,17 @@ unsafe extern "C" fn map_cb(
     userdata1: *mut c_void,
     _userdata2: *mut c_void,
 ) {
-    let state = unsafe { &mut *(userdata1 as *mut MapCbState) };
-    state.status = status;
-    state.calls += 1;
+    let state = unsafe { &*(userdata1 as *const MapCbState) };
+    state.status.store(status, std::sync::atomic::Ordering::Release);
+    state.calls.fetch_add(1, std::sync::atomic::Ordering::Release);
 }
 
-fn map_info(state: &mut MapCbState) -> b::WGPUBufferMapCallbackInfo {
+fn map_info(state: &MapCbState) -> b::WGPUBufferMapCallbackInfo {
     b::WGPUBufferMapCallbackInfo {
         nextInChain: std::ptr::null_mut(),
         mode: b::WGPUCallbackMode_AllowProcessEvents,
         callback: Some(map_cb),
-        userdata1: (state as *mut MapCbState).cast(),
+        userdata1: (state as *const MapCbState as *mut MapCbState).cast(),
         userdata2: std::ptr::null_mut(),
     }
 }
@@ -425,16 +442,16 @@ fn buffer_map_state_follows_read_write_and_failure_lifecycles() {
     let read = create_buffer(dev.device, 16, b::WGPUBufferUsage_MapRead | b::WGPUBufferUsage_CopyDst, false);
     assert_eq!(unsafe { wgpuBufferGetMapState(read) }, b::WGPUBufferMapState_Unmapped);
     for round in 0..2 {
-        let mut state = MapCbState { status: b::WGPUMapAsyncStatus_Error, calls: 0 };
-        let info = map_info(&mut state);
+        let state = MapCbState::new();
+        let info = map_info(&state);
         unsafe { wgpuBufferMapAsync(read, b::WGPUMapMode_Read, 0, 16, info) };
         assert_eq!(
             unsafe { wgpuBufferGetMapState(read) },
             b::WGPUBufferMapState_Pending,
             "round {round} should be Pending before polling"
         );
-        assert!(poll_until(dev.device, || state.calls > 0), "round {round} map callback did not run");
-        assert_eq!(state.status, b::WGPUMapAsyncStatus_Success, "round {round} map status");
+        assert!(poll_until(dev.device, || state.called()), "round {round} map callback did not run");
+        assert_eq!(state.status(), b::WGPUMapAsyncStatus_Success, "round {round} map status");
         assert_eq!(unsafe { wgpuBufferGetMapState(read) }, b::WGPUBufferMapState_Mapped);
         assert!(!unsafe { wgpuBufferGetConstMappedRange(read, 0, 16) }.is_null());
         unsafe { wgpuBufferUnmap(read) };
@@ -443,35 +460,35 @@ fn buffer_map_state_follows_read_write_and_failure_lifecycles() {
 
     // Write mapping.
     let write = create_buffer(dev.device, 16, b::WGPUBufferUsage_MapWrite | b::WGPUBufferUsage_CopySrc, false);
-    let mut state = MapCbState { status: b::WGPUMapAsyncStatus_Error, calls: 0 };
-    let info = map_info(&mut state);
+    let state = MapCbState::new();
+    let info = map_info(&state);
     unsafe { wgpuBufferMapAsync(write, b::WGPUMapMode_Write, 0, 16, info) };
     assert_eq!(unsafe { wgpuBufferGetMapState(write) }, b::WGPUBufferMapState_Pending);
-    assert!(poll_until(dev.device, || state.calls > 0));
-    assert_eq!(state.status, b::WGPUMapAsyncStatus_Success);
+    assert!(poll_until(dev.device, || state.called()));
+    assert_eq!(state.status(), b::WGPUMapAsyncStatus_Success);
     assert_eq!(unsafe { wgpuBufferGetMapState(write) }, b::WGPUBufferMapState_Mapped);
     unsafe { wgpuBufferUnmap(write) };
     assert_eq!(unsafe { wgpuBufferGetMapState(write) }, b::WGPUBufferMapState_Unmapped);
 
     // Synchronous failures leave the buffer Unmapped and report an error.
     let no_map = create_buffer(dev.device, 16, b::WGPUBufferUsage_CopyDst | b::WGPUBufferUsage_CopySrc, false);
-    let mut state = MapCbState { status: 0, calls: 0 };
-    let info = map_info(&mut state);
+    let state = MapCbState::new();
+    let info = map_info(&state);
     unsafe { wgpuBufferMapAsync(no_map, b::WGPUMapMode_Read, 0, 16, info) };
-    assert_eq!(state.status, b::WGPUMapAsyncStatus_Error);
+    assert_eq!(state.status(), b::WGPUMapAsyncStatus_Error);
     assert_eq!(unsafe { wgpuBufferGetMapState(no_map) }, b::WGPUBufferMapState_Unmapped);
-    let mut state = MapCbState { status: 0, calls: 0 };
-    let info = map_info(&mut state);
+    let state = MapCbState::new();
+    let info = map_info(&state);
     unsafe { wgpuBufferMapAsync(read, b::WGPUMapMode_Read, 0, 0, info) };
-    assert_eq!(state.status, b::WGPUMapAsyncStatus_Error);
+    assert_eq!(state.status(), b::WGPUMapAsyncStatus_Error);
     assert_eq!(unsafe { wgpuBufferGetMapState(read) }, b::WGPUBufferMapState_Unmapped);
 
     // A synchronous failure while Mapped keeps Mapped.
     let mapped = create_buffer(dev.device, 16, b::WGPUBufferUsage_MapWrite | b::WGPUBufferUsage_CopySrc, true);
-    let mut state = MapCbState { status: 0, calls: 0 };
-    let info = map_info(&mut state);
+    let state = MapCbState::new();
+    let info = map_info(&state);
     unsafe { wgpuBufferMapAsync(mapped, b::WGPUMapMode_Read, 0, 16, info) };
-    assert_eq!(state.status, b::WGPUMapAsyncStatus_Error);
+    assert_eq!(state.status(), b::WGPUMapAsyncStatus_Error);
     assert_eq!(unsafe { wgpuBufferGetMapState(mapped) }, b::WGPUBufferMapState_Mapped);
     unsafe { wgpuBufferUnmap(mapped) };
     assert_eq!(unsafe { wgpuBufferGetMapState(mapped) }, b::WGPUBufferMapState_Unmapped);
@@ -936,8 +953,21 @@ fn tlas_instance_flags_and_compaction_validate_arguments() {
     assert_eq!(unsafe { wgpuBlasIsReadyForCompaction(std::ptr::null_mut()) }, 0);
     assert!(unsafe { wgpuQueueCompactBlas(std::ptr::null_mut(), std::ptr::null_mut()) }.is_null());
     struct CompactCb {
-        status: b::WGPUBlasCompactionStatus,
-        calls: i32,
+        status: std::sync::atomic::AtomicI32,
+        calls: std::sync::atomic::AtomicI32,
+    }
+    impl CompactCb {
+        fn new() -> Self {
+            Self { status: std::sync::atomic::AtomicI32::new(0), calls: std::sync::atomic::AtomicI32::new(0) }
+        }
+
+        fn calls(&self) -> i32 {
+            self.calls.load(std::sync::atomic::Ordering::Acquire)
+        }
+
+        fn status(&self) -> b::WGPUBlasCompactionStatus {
+            self.status.load(std::sync::atomic::Ordering::Acquire)
+        }
     }
     unsafe extern "C" fn compact_cb(
         status: b::WGPUBlasCompactionStatus,
@@ -945,21 +975,21 @@ fn tlas_instance_flags_and_compaction_validate_arguments() {
         userdata1: *mut c_void,
         _userdata2: *mut c_void,
     ) {
-        let state = unsafe { &mut *(userdata1 as *mut CompactCb) };
-        state.status = status;
-        state.calls += 1;
+        let state = unsafe { &*(userdata1 as *const CompactCb) };
+        state.status.store(status, std::sync::atomic::Ordering::Release);
+        state.calls.fetch_add(1, std::sync::atomic::Ordering::Release);
     }
-    let mut state = CompactCb { status: 0, calls: 0 };
+    let state = CompactCb::new();
     let info = b::WGPUBlasCompactionCallbackInfo {
         nextInChain: std::ptr::null_mut(),
         mode: b::WGPUCallbackMode_AllowProcessEvents,
         callback: Some(compact_cb),
-        userdata1: (&mut state as *mut CompactCb).cast(),
+        userdata1: (&state as *const CompactCb as *mut CompactCb).cast(),
         userdata2: std::ptr::null_mut(),
     };
     unsafe { wgpuBlasPrepareCompaction(std::ptr::null_mut(), info) };
-    assert_eq!(state.calls, 1);
-    assert_eq!(state.status, b::WGPUBlasCompactionStatus_Error);
+    assert_eq!(state.calls(), 1);
+    assert_eq!(state.status(), b::WGPUBlasCompactionStatus_Error);
 
     let Some(dev) = test_device_list(&[b::WGPUNativeFeature_RayQuery, b::WGPUNativeFeature_RayTracingPipelines]) else {
         eprintln!("skipping acceleration structure test: ray query unavailable");
@@ -1035,17 +1065,17 @@ fn tlas_instance_flags_and_compaction_validate_arguments() {
     // Compaction must be prepared and polled before producing a compacted BLAS.
     assert_eq!(unsafe { wgpuBlasIsReadyForCompaction(blas) }, 0);
     assert!(unsafe { wgpuQueueCompactBlas(dev.queue, blas) }.is_null());
-    let mut state = CompactCb { status: 0, calls: 0 };
+    let state = CompactCb::new();
     let info = b::WGPUBlasCompactionCallbackInfo {
         nextInChain: std::ptr::null_mut(),
         mode: b::WGPUCallbackMode_AllowProcessEvents,
         callback: Some(compact_cb),
-        userdata1: (&mut state as *mut CompactCb).cast(),
+        userdata1: (&state as *const CompactCb as *mut CompactCb).cast(),
         userdata2: std::ptr::null_mut(),
     };
     unsafe { wgpuBlasPrepareCompaction(blas, info) };
-    assert!(poll_until(dev.device, || state.calls > 0 && unsafe { wgpuBlasIsReadyForCompaction(blas) != 0 }));
-    assert_eq!(state.status, b::WGPUBlasCompactionStatus_Success);
+    assert!(poll_until(dev.device, || state.calls() > 0 && unsafe { wgpuBlasIsReadyForCompaction(blas) != 0 }));
+    assert_eq!(state.status(), b::WGPUBlasCompactionStatus_Success);
     assert_eq!(unsafe { wgpuBlasIsReadyForCompaction(blas) }, 1);
     let compacted = unsafe { wgpuQueueCompactBlas(dev.queue, blas) };
     assert!(!compacted.is_null());
