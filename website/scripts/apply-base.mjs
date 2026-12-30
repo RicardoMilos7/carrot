@@ -4,7 +4,7 @@
 // This is the last pass: it only touches the files `astro build` wrote, and with the default base of `/` it does
 // nothing.
 //
-// Usage: node scripts/apply-base.mjs [base]   (or CARROT_SITE_BASE)
+// Usage: bun scripts/apply-base.mjs [base]   (or CARROT_SITE_BASE)
 
 import { readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';

@@ -178,6 +178,8 @@ same on every host (invoke it with `python3` on Unix and `python` on Windows); t
 - **Document every public item in `std` and official packages with runnable examples.** Every public item (functions,
   types, enums, methods, interfaces) added or modified in `std/` or `packages/*/` must have a `///` doc comment and
   at least one runnable ``` doc example so `target/carrot_test_driver check_std_docs` and `carrot doc` stay green.
+- **Use Bun, not Node, for the website.** The website in `website/` uses Bun for everything — installing, building,
+  checking, linting, formatting, and testing. Run its commands with `bun`, never `node`, `npm`, or `npx`.
 - **Every change needs website documentation.** The website in `website/` (Astro, published to GitHub
   Pages) is the user-facing documentation: the guides, the reference, and the examples in `website/src/content/docs/`.
   Every user-visible change (new syntax, semantics, standard-library APIs, CLI commands/flags, diagnostics, package

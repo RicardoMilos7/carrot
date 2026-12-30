@@ -83,7 +83,8 @@ cargo test
 For a focused behavior check, run the relevant milestone with `python3 tests/run_tests.py <milestone> -v` (for example,
 `m05`). The full conformance suite is `python3 tests/run_tests.py`; it runs debug tests by default, and
 `python3 tests/run_tests.py --release` checks the release profile. The exact focused test depends on the change. Before
-finishing a website edit, run `bun run check:examples` and `bun run check:links` from `website/`. See `AGENTS.md` for
+finishing a website edit, use Bun (not Node.js or npm) for all website tooling — checking, linting, formatting, and
+building — and run `bun run check:examples` and `bun run check:links` from `website/`. See `AGENTS.md` for
 the area-specific checks and the definition of done.
 
 ## Further reading

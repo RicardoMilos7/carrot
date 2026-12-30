@@ -2,7 +2,7 @@
 // file, and each `#fragment` that names an id on the page must find it. Used after a build to catch a broken link
 // before it is published.
 //
-// Usage: node scripts/check-links.mjs [base]
+// Usage: bun scripts/check-links.mjs [base]
 
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';

@@ -13,7 +13,7 @@
 //   5. Embedded Radish sources are checked; the headless Architecture program also runs.
 //
 // The compiler is `carrot` on the PATH, or the path in the CARROT environment variable.
-// Usage: node scripts/check-examples.mjs [--filter source-label]
+// Usage: bun scripts/check-examples.mjs [--filter source-label]
 
 import { spawnSync } from 'node:child_process';
 import './check-site-example-sources.mjs';
@@ -32,7 +32,7 @@ const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const carrot = process.env.CARROT || 'carrot';
 const args = process.argv.slice(2);
 if (args.length && (args.length !== 2 || args[0] !== '--filter' || !args[1])) {
-    throw new Error('Usage: node scripts/check-examples.mjs [--filter source-label]');
+    throw new Error('Usage: bun scripts/check-examples.mjs [--filter source-label]');
 }
 const filter = args[1];
 const selected = (label) => !filter || label.includes(filter);

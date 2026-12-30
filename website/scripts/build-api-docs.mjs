@@ -4,7 +4,7 @@
 // the source; the website only links to them (src/pages/api/index.astro).
 //
 // The compiler is `carrot` on the PATH, or the path in the CARROT environment variable.
-// Usage: node scripts/build-api-docs.mjs
+// Usage: bun scripts/build-api-docs.mjs
 
 import { spawnSync } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync } from 'node:fs';

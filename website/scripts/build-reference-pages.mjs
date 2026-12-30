@@ -7,7 +7,7 @@
 // The slug keeps the code's capital letter, so the address ends in `E0003`, exactly as the compiler writes it.
 // Code blocks become `carrot fragment` blocks: they are checked by the tests above, not by check-examples.
 //
-// Usage: node scripts/build-reference-pages.mjs
+// Usage: bun scripts/build-reference-pages.mjs
 
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';

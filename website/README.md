@@ -6,8 +6,14 @@ Rust workspace at the repository root and is not touched by it.
 
 ## Running it
 
-The site uses [Bun](https://bun.sh) as its package manager and script runner. Have a
-Carrot compiler built from this checkout and a WebAssembly linker available
+**Use [Bun](https://bun.sh), not Node.js or npm.** Bun is the required runtime, package
+manager, and script runner for everything in this folder: installing, developing,
+building, previewing, checking, linting, formatting, and testing. Do not run these
+scripts or tools with `node`, `npm`, or `npx`; the commands below use `bun`, the package
+scripts invoke scripts with `bun`, and `bunfig.toml` makes Astro, Pagefind, and every other
+package binary run on Bun instead of Node. `package.json` pins the Bun version.
+
+Have a Carrot compiler built from this checkout and a WebAssembly linker available
 (`cargo build --profile ci` at the repository root; `wasm-ld` on `PATH` or
 `CARROT_WASM_LD` pointing to it). Set `CARROT` if using a compiler outside
 the checkout. Set `CARROT_HOME` to an external cache directory to reuse the
@@ -63,7 +69,8 @@ The checker uses `carrot` from the `PATH`, or the binary named by the `CARROT` e
 $ CARROT=/path/to/carrot bun run check:examples
 ```
 
-The checker is plain Node-compatible JavaScript that uses only built-in modules, so it runs under Bun as above.
+The checker runs directly under Bun (`bun scripts/check-examples.mjs`) and uses only
+built-in modules supported by Bun.
 
 It runs five kinds of check:
 
@@ -146,6 +153,7 @@ A compiler without that option is skipped with a note, and `/api/` links the sta
 
 ```
 astro.config.mjs        Astro, MDX and the Carrot syntax grammar
+bunfig.toml             runs package binaries (Astro, Pagefind, ...) with Bun, not Node
 src/content/docs/       the pages: getting-started, guide, coming-from, examples, reference
 src/pages/index.astro   the landing page
 src/pages/api/          the API reference index (the generated sites are in public/api/)

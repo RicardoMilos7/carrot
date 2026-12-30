@@ -1,0 +1,4 @@
+# Run every package script and package binary (Astro, Pagefind, ...) with Bun,
+# never Node.
+[run]
+bun = true
