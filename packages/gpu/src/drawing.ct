@@ -222,6 +222,99 @@ MultisampledDepth {
     }
 }
 
+/// One texture channel source for a texture component swizzle.
+///
+/// ```
+/// use gpu.ComponentSwizzle
+/// assert(ComponentSwizzle.R != ComponentSwizzle.Zero)
+/// ```
+enum ComponentSwizzle : Copy, Clone, Eq, Debug {
+    Zero,
+    One,
+    R,
+    G,
+    B,
+    A,
+}
+
+/// Per-channel swizzle applied when a texture view is sampled.
+///
+/// ```
+/// use gpu.{ComponentSwizzle, TextureSwizzle}
+/// let swizzle = TextureSwizzle.new()
+/// assert_eq(swizzle.r, ComponentSwizzle.R)
+/// ```
+struct TextureSwizzle : Copy, Clone, Eq, Debug {
+    r: ComponentSwizzle,
+    g: ComponentSwizzle,
+    b: ComponentSwizzle,
+    a: ComponentSwizzle,
+}
+
+TextureSwizzle {
+    /// The identity swizzle: sample R, G, B and A unchanged.
+    fn new(): TextureSwizzle {
+        TextureSwizzle {
+            r: ComponentSwizzle.R,
+            g: ComponentSwizzle.G,
+            b: ComponentSwizzle.B,
+            a: ComponentSwizzle.A,
+        }
+    }
+
+    /// Build a swizzle from four explicit channel sources.
+    fn from_components(
+        r: ComponentSwizzle,
+        g: ComponentSwizzle,
+        b: ComponentSwizzle,
+        a: ComponentSwizzle,
+    ): TextureSwizzle {
+        TextureSwizzle { r: r, g: g, b: b, a: a }
+    }
+
+    /// Replace every output channel with one source.
+    fn constant(component: ComponentSwizzle): TextureSwizzle {
+        TextureSwizzle { r: component, g: component, b: component, a: component }
+    }
+}
+
+priv fn swizzle_component_id(component: ComponentSwizzle): i32 {
+    match component {
+        ComponentSwizzle.Zero => 1,
+        ComponentSwizzle.One => 2,
+        ComponentSwizzle.R => 3,
+        ComponentSwizzle.G => 4,
+        ComponentSwizzle.B => 5,
+        ComponentSwizzle.A => 6,
+    }
+}
+
+/// The dimension exposed when a texture is bound to a shader sampling slot.
+///
+/// ```
+/// use gpu.TextureViewDimension
+/// assert(TextureViewDimension.D2 != TextureViewDimension.D2Array)
+/// ```
+enum TextureViewDimension : Copy, Clone, Eq, Debug {
+    D1,
+    D2,
+    D2Array,
+    Cube,
+    CubeArray,
+    D3,
+}
+
+priv fn view_dimension_id(dimension: TextureViewDimension): i32 {
+    match dimension {
+        TextureViewDimension.D1 => 1,
+        TextureViewDimension.D2 => 2,
+        TextureViewDimension.D2Array => 3,
+        TextureViewDimension.Cube => 4,
+        TextureViewDimension.CubeArray => 5,
+        TextureViewDimension.D3 => 6,
+    }
+}
+
 /// An independently owned whole-texture view spanning all mip levels.
 /// Sampling or write-only compute access requires the matching texture usage.
 ///
@@ -427,6 +520,61 @@ Texture {
     fn view(&self): Result<TextureView, GpuError> {
         Result.Ok(TextureView { handle: handle(unsafe { ffi.cgp_view(self.handle.ptr) }, "Texture.view")? })
     }
+
+    /// The dimension declared for shader bindings when this texture was created.
+    /// A texture created with Device.texture_with_binding_view_dimension reports
+    /// that declared dimension; otherwise it is inferred from the texture shape.
+    ///
+    /// ```
+    /// use gpu.{Device, TextureFormat, TextureUsage, TextureViewDimension}
+    /// if let Result.Ok(device) = Device.open() {
+    ///     let usage = TextureUsage.texture_binding().combine(TextureUsage.copy_dst())
+    ///     if let Result.Ok(tex) = device.texture_with_binding_view_dimension(
+    ///         8, 8, TextureFormat.Rgba8Unorm, usage, TextureViewDimension.D2Array) {
+    ///         assert_eq(tex.binding_view_dimension(), TextureViewDimension.D2Array)
+    ///     }
+    /// }
+    /// ```
+    fn binding_view_dimension(&self): TextureViewDimension {
+        match unsafe { ffi.cgp_texture_binding_view_dimension(self.handle.ptr) } {
+            1 => TextureViewDimension.D1,
+            3 => TextureViewDimension.D2Array,
+            4 => TextureViewDimension.Cube,
+            5 => TextureViewDimension.CubeArray,
+            6 => TextureViewDimension.D3,
+            _ => TextureViewDimension.D2,
+        }
+    }
+
+    /// Create a view that swizzles texture channels when sampled. Requires
+    /// `Features.texture_component_swizzle` on the device.
+    ///
+    /// ```
+    /// use gpu.{ComponentSwizzle, Device, TextureSwizzle}
+    /// if let Result.Ok(mut device) = Device.open() {
+    ///     if let Result.Ok(tex) = device.render_target(8, 8) {
+    ///         let swizzle = TextureSwizzle.from_components(
+    ///             ComponentSwizzle.B, ComponentSwizzle.G, ComponentSwizzle.R, ComponentSwizzle.One)
+    ///         let _ = tex.view_with_swizzle(swizzle)
+    ///     }
+    /// }
+    /// ```
+    #[track_caller]
+    fn view_with_swizzle(&self, swizzle: TextureSwizzle): Result<TextureView, GpuError> {
+        let view = unsafe {
+            handle(
+                ffi.cgp_view_swizzle(
+                    self.handle.ptr,
+                    swizzle_component_id(swizzle.r),
+                    swizzle_component_id(swizzle.g),
+                    swizzle_component_id(swizzle.b),
+                    swizzle_component_id(swizzle.a),
+                ),
+                "Texture.view_with_swizzle",
+            )
+        }?
+        Result.Ok(TextureView { handle: view })
+    }
 }
 
 Device {
@@ -452,6 +600,20 @@ Device {
         alpha: TextureAlpha,
         operation: str,
     ): Result<Texture, GpuError> {
+        self.allocate_texture_dimension(width, height, format, usage, alpha, 0, operation)
+    }
+
+    #[track_caller]
+    priv fn allocate_texture_dimension(
+        &self,
+        width: u32,
+        height: u32,
+        format: TextureFormat,
+        usage: TextureUsage,
+        alpha: TextureAlpha,
+        binding_dimension: i32,
+        operation: str,
+    ): Result<Texture, GpuError> {
         let float_usage = TextureUsage.render_attachment().combine(TextureUsage.texture_binding())
         if format == TextureFormat.Rgba16Float && !float_usage.contains(usage) {
             return Result.Err(
@@ -464,14 +626,26 @@ Device {
         }
         let native = unsafe {
             handle(
-                ffi.cgp_texture_config(
-                    self.handle.ptr,
-                    width,
-                    height,
-                    texture_format_id(format),
-                    usage.flags,
-                    encoding,
-                ),
+                if binding_dimension == 0 {
+                    ffi.cgp_texture_config(
+                        self.handle.ptr,
+                        width,
+                        height,
+                        texture_format_id(format),
+                        usage.flags,
+                        encoding,
+                    )
+                } else {
+                    ffi.cgp_texture_config_view(
+                        self.handle.ptr,
+                        width,
+                        height,
+                        texture_format_id(format),
+                        usage.flags,
+                        encoding,
+                        binding_dimension,
+                    )
+                },
                 operation,
             )
         }?
@@ -485,6 +659,40 @@ Device {
                 usages: usage,
                 encoding: alpha,
             },
+        )
+    }
+
+    /// Create a sampled texture with an explicit binding view dimension.
+    /// For example, a 2D array texture bound as a 2D view declares
+    /// `TextureViewDimension.D2`, and a cube map declares
+    /// `TextureViewDimension.Cube`.
+    ///
+    /// ```
+    /// use gpu.{Device, TextureFormat, TextureUsage, TextureViewDimension}
+    /// if let Result.Ok(device) = Device.open() {
+    ///     let usage = TextureUsage.texture_binding().combine(TextureUsage.copy_dst())
+    ///     let _ = device.texture_with_binding_view_dimension(
+    ///         8, 8, TextureFormat.Rgba8Unorm, usage, TextureViewDimension.D2)
+    /// }
+    /// ```
+    #[track_caller]
+    fn texture_with_binding_view_dimension(
+        &self,
+        width: u32,
+        height: u32,
+        format: TextureFormat,
+        usage: TextureUsage,
+        dimension: TextureViewDimension,
+        alpha: TextureAlpha = TextureAlpha.Premultiplied,
+    ): Result<Texture, GpuError> {
+        self.allocate_texture_dimension(
+            width,
+            height,
+            format,
+            usage,
+            alpha,
+            view_dimension_id(dimension),
+            "Device.texture_with_binding_view_dimension",
         )
     }
 

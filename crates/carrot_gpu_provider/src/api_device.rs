@@ -43,7 +43,7 @@ pub unsafe extern "C" fn wgpuDeviceGetQueue(device: b::WGPUDevice) -> b::WGPUQue
     let Some(d) = (unsafe { as_device(device) }) else {
         return std::ptr::null_mut();
     };
-    new_handle::<b::WGPUQueueImpl>(Object { inner: Inner::Queue(d.queue.clone()) })
+    new_handle::<b::WGPUQueueImpl>(Object { label: Mutex::new(String::new()), inner: Inner::Queue(d.queue.clone()) })
 }
 
 #[unsafe(no_mangle)]
@@ -234,7 +234,10 @@ pub unsafe extern "C" fn wgpuDeviceCreateShaderModule(
             unsafe { call_uncaptured_message(d.callbacks, handle, kind, &message) };
         }
     }
-    new_handle::<b::WGPUShaderModuleImpl>(Object { inner: Inner::ShaderModule(module) })
+    new_handle::<b::WGPUShaderModuleImpl>(Object {
+        label: Mutex::new(String::new()),
+        inner: Inner::ShaderModule(module),
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -301,13 +304,17 @@ pub unsafe extern "C" fn wgpuDeviceCreateBuffer(
     }
     let desc = unsafe { &*descriptor };
     let label = unsafe { conv::opt_str_view(desc.label) };
+    let mapped_at_creation = desc.mappedAtCreation != 0;
     let buffer = d.device.create_buffer(&w::BufferDescriptor {
         label: label.as_deref(),
         size: desc.size,
         usage: conv::buffer_usage_from_c(desc.usage),
-        mapped_at_creation: desc.mappedAtCreation != 0,
+        mapped_at_creation,
     });
-    new_handle::<b::WGPUBufferImpl>(Object { inner: Inner::Buffer(BufferData { buffer, view: Mutex::new(None) }) })
+    new_handle::<b::WGPUBufferImpl>(Object {
+        label: Mutex::new(String::new()),
+        inner: Inner::Buffer(BufferData::new(buffer, mapped_at_creation)),
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -360,7 +367,10 @@ pub unsafe extern "C" fn wgpuDeviceCreateTexture(
         view_formats: &view_formats,
         texture_binding_view_dimension,
     });
-    new_handle::<b::WGPUTextureImpl>(Object { inner: Inner::Texture(texture) })
+    new_handle::<b::WGPUTextureImpl>(Object {
+        label: Mutex::new(String::new()),
+        inner: Inner::Texture(TextureData { texture, binding_view_dimension: texture_binding_view_dimension }),
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -400,7 +410,7 @@ pub unsafe extern "C" fn wgpuTextureCreateView(
         }
     };
     let view = texture.create_view(&desc);
-    new_handle::<b::WGPUTextureViewImpl>(Object { inner: Inner::TextureView(view) })
+    new_handle::<b::WGPUTextureViewImpl>(Object { label: Mutex::new(String::new()), inner: Inner::TextureView(view) })
 }
 
 #[unsafe(no_mangle)]
@@ -447,7 +457,7 @@ pub unsafe extern "C" fn wgpuDeviceCreateSampler(
         anisotropy_clamp: desc.maxAnisotropy.max(1),
         border_color,
     });
-    new_handle::<b::WGPUSamplerImpl>(Object { inner: Inner::Sampler(sampler) })
+    new_handle::<b::WGPUSamplerImpl>(Object { label: Mutex::new(String::new()), inner: Inner::Sampler(sampler) })
 }
 
 #[unsafe(no_mangle)]
@@ -471,7 +481,10 @@ pub unsafe extern "C" fn wgpuDeviceCreateBindGroupLayout(
     let entries: Vec<w::BindGroupLayoutEntry> = c_entries.iter().map(bind_group_layout_entry_from_c).collect();
     let layout =
         d.device.create_bind_group_layout(&w::BindGroupLayoutDescriptor { label: label.as_deref(), entries: &entries });
-    new_handle::<b::WGPUBindGroupLayoutImpl>(Object { inner: Inner::BindGroupLayout(layout) })
+    new_handle::<b::WGPUBindGroupLayoutImpl>(Object {
+        label: Mutex::new(String::new()),
+        inner: Inner::BindGroupLayout(layout),
+    })
 }
 
 fn bind_group_layout_entry_from_c(e: &b::WGPUBindGroupLayoutEntry) -> w::BindGroupLayoutEntry {
@@ -629,7 +642,7 @@ pub unsafe extern "C" fn wgpuDeviceCreateBindGroup(
     }
     let group =
         d.device.create_bind_group(&w::BindGroupDescriptor { label: label.as_deref(), layout, entries: &entries });
-    new_handle::<b::WGPUBindGroupImpl>(Object { inner: Inner::BindGroup(group) })
+    new_handle::<b::WGPUBindGroupImpl>(Object { label: Mutex::new(String::new()), inner: Inner::BindGroup(group) })
 }
 
 #[unsafe(no_mangle)]
@@ -666,7 +679,10 @@ pub unsafe extern "C" fn wgpuDeviceCreatePipelineLayout(
         bind_group_layouts: &layouts,
         immediate_size: desc.immediateSize,
     });
-    new_handle::<b::WGPUPipelineLayoutImpl>(Object { inner: Inner::PipelineLayout(layout) })
+    new_handle::<b::WGPUPipelineLayoutImpl>(Object {
+        label: Mutex::new(String::new()),
+        inner: Inner::PipelineLayout(layout),
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -689,6 +705,7 @@ pub unsafe extern "C" fn wgpuDeviceCreateQuerySet(
     let query_set =
         d.device.create_query_set(&w::QuerySetDescriptor { label: label.as_deref(), ty, count: desc.count });
     new_handle::<b::WGPUQuerySetImpl>(Object {
+        label: Mutex::new(String::new()),
         inner: Inner::QuerySet(QuerySetData { query_set, query_type: ty, count: desc.count }),
     })
 }
@@ -703,7 +720,10 @@ pub unsafe extern "C" fn wgpuDeviceCreateCommandEncoder(
     };
     let label = if descriptor.is_null() { None } else { unsafe { conv::opt_str_view((*descriptor).label) } };
     let encoder = d.device.create_command_encoder(&w::CommandEncoderDescriptor { label: label.as_deref() });
-    new_handle::<b::WGPUCommandEncoderImpl>(Object { inner: Inner::CommandEncoder(Mutex::new(Some(encoder))) })
+    new_handle::<b::WGPUCommandEncoderImpl>(Object {
+        label: Mutex::new(String::new()),
+        inner: Inner::CommandEncoder(Mutex::new(Some(encoder))),
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -753,7 +773,10 @@ pub unsafe extern "C" fn wgpuDeviceCreateComputePipeline(
         },
         cache: None,
     });
-    new_handle::<b::WGPUComputePipelineImpl>(Object { inner: Inner::ComputePipeline(pipeline) })
+    new_handle::<b::WGPUComputePipelineImpl>(Object {
+        label: Mutex::new(String::new()),
+        inner: Inner::ComputePipeline(pipeline),
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -923,7 +946,10 @@ pub unsafe extern "C" fn wgpuDeviceCreateRenderPipeline(
             cache: None,
         })
     };
-    new_handle::<b::WGPURenderPipelineImpl>(Object { inner: Inner::RenderPipeline(pipeline) })
+    new_handle::<b::WGPURenderPipelineImpl>(Object {
+        label: Mutex::new(String::new()),
+        inner: Inner::RenderPipeline(pipeline),
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -935,7 +961,10 @@ pub unsafe extern "C" fn wgpuComputePipelineGetBindGroupLayout(
         return std::ptr::null_mut();
     };
     let layout = pipeline.get_bind_group_layout(index);
-    new_handle::<b::WGPUBindGroupLayoutImpl>(Object { inner: Inner::BindGroupLayout(layout) })
+    new_handle::<b::WGPUBindGroupLayoutImpl>(Object {
+        label: Mutex::new(String::new()),
+        inner: Inner::BindGroupLayout(layout),
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -947,7 +976,10 @@ pub unsafe extern "C" fn wgpuRenderPipelineGetBindGroupLayout(
         return std::ptr::null_mut();
     };
     let layout = pipeline.get_bind_group_layout(index);
-    new_handle::<b::WGPUBindGroupLayoutImpl>(Object { inner: Inner::BindGroupLayout(layout) })
+    new_handle::<b::WGPUBindGroupLayoutImpl>(Object {
+        label: Mutex::new(String::new()),
+        inner: Inner::BindGroupLayout(layout),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -965,10 +997,11 @@ pub unsafe extern "C" fn wgpuBufferGetUsage(buffer: b::WGPUBuffer) -> b::WGPUBuf
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn wgpuBufferGetMapState(_buffer: b::WGPUBuffer) -> b::WGPUBufferMapState {
-    // wgpu does not expose a map-state query. The Carrot package tracks
-    // mappedness itself; this compatibility entry reports the resting state.
-    b::WGPUBufferMapState_Unmapped
+pub unsafe extern "C" fn wgpuBufferGetMapState(buffer: b::WGPUBuffer) -> b::WGPUBufferMapState {
+    let Some(data) = (unsafe { as_buffer_data(buffer) }) else {
+        return b::WGPUBufferMapState_Unmapped;
+    };
+    data.map_state.load(std::sync::atomic::Ordering::Relaxed) as b::WGPUBufferMapState
 }
 
 #[unsafe(no_mangle)]
@@ -979,21 +1012,47 @@ pub unsafe extern "C" fn wgpuBufferMapAsync(
     size: usize,
     callback_info: b::WGPUBufferMapCallbackInfo,
 ) -> b::WGPUFuture {
-    let Some(buffer) = (unsafe { as_buffer(buffer) }) else {
+    let Some(data) = (unsafe { as_buffer_data(buffer) }) else {
         call_map_callback(callback_info, b::WGPUMapAsyncStatus_Error, "invalid buffer");
         return b::WGPUFuture { id: 0 };
     };
+    let state = std::sync::Arc::clone(&data.map_state);
+    if state.load(std::sync::atomic::Ordering::Relaxed) != b::WGPUBufferMapState_Unmapped as u8 {
+        call_map_callback(callback_info, b::WGPUMapAsyncStatus_Error, "buffer is already mapped or pending");
+        return b::WGPUFuture { id: 0 };
+    }
+    let write = mode & b::WGPUMapMode_Write != 0;
+    let read = mode & b::WGPUMapMode_Read != 0;
+    let usage = data.buffer.usage();
+    if (write && !usage.contains(w::BufferUsages::MAP_WRITE))
+        || (!write && !read)
+        || (!write && !usage.contains(w::BufferUsages::MAP_READ))
+    {
+        call_map_callback(callback_info, b::WGPUMapAsyncStatus_Error, "buffer mapping usage does not match mode");
+        return b::WGPUFuture { id: 0 };
+    }
+    let size = if size == usize::MAX { data.buffer.size().saturating_sub(offset as u64) } else { size as u64 };
+    let end = (offset as u64).saturating_add(size);
+    if !offset.is_multiple_of(4) || size == 0 || size % 4 != 0 || end < offset as u64 || end > data.buffer.size() {
+        call_map_callback(callback_info, b::WGPUMapAsyncStatus_Error, "buffer mapping range is invalid");
+        return b::WGPUFuture { id: 0 };
+    }
     let callback = callback_info.callback;
     let u1 = callback_info.userdata1 as usize;
     let u2 = callback_info.userdata2 as usize;
-    let size = if size == usize::MAX { buffer.size().saturating_sub(offset as u64) } else { size as u64 };
-    let end = (offset as u64).saturating_add(size);
-    buffer.map_async(conv::map_mode_from_c(mode), (offset as u64)..end, move |result| {
+    state.store(b::WGPUBufferMapState_Pending as u8, std::sync::atomic::Ordering::Relaxed);
+    data.buffer.map_async(conv::map_mode_from_c(mode), (offset as u64)..end, move |result| {
+        let (status, message) = match &result {
+            Ok(()) => {
+                state.store(b::WGPUBufferMapState_Mapped as u8, std::sync::atomic::Ordering::Relaxed);
+                (b::WGPUMapAsyncStatus_Success, String::new())
+            }
+            Err(error) => {
+                state.store(b::WGPUBufferMapState_Unmapped as u8, std::sync::atomic::Ordering::Relaxed);
+                (b::WGPUMapAsyncStatus_Error, error.to_string())
+            }
+        };
         if let Some(callback) = callback {
-            let (status, message) = match &result {
-                Ok(()) => (b::WGPUMapAsyncStatus_Success, String::new()),
-                Err(error) => (b::WGPUMapAsyncStatus_Error, error.to_string()),
-            };
             let view = conv::c_view(&message);
             unsafe {
                 callback(status, view, u1 as *mut c_void, u2 as *mut c_void);
@@ -1059,6 +1118,7 @@ pub unsafe extern "C" fn wgpuBufferUnmap(buffer: b::WGPUBuffer) {
         return;
     };
     let _ = lock(&data.view).take();
+    data.map_state.store(b::WGPUBufferMapState_Unmapped as u8, std::sync::atomic::Ordering::Relaxed);
     data.buffer.unmap();
 }
 
@@ -1068,6 +1128,7 @@ pub unsafe extern "C" fn wgpuBufferDestroy(buffer: b::WGPUBuffer) {
         return;
     };
     let _ = lock(&data.view).take();
+    data.map_state.store(b::WGPUBufferMapState_Unmapped as u8, std::sync::atomic::Ordering::Relaxed);
     data.buffer.destroy();
 }
 
@@ -1123,7 +1184,9 @@ pub unsafe extern "C" fn wgpuBufferWriteMappedRange(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn wgpuBufferSetLabel(_buffer: b::WGPUBuffer, _label: b::WGPUStringView) {}
+pub unsafe extern "C" fn wgpuBufferSetLabel(buffer: b::WGPUBuffer, label: b::WGPUStringView) {
+    unsafe { set_label(buffer, label) };
+}
 
 // ---------------------------------------------------------------------------
 // Texture getters
@@ -1175,9 +1238,13 @@ pub unsafe extern "C" fn wgpuTextureDestroy(texture: b::WGPUTexture) {
 pub unsafe extern "C" fn wgpuTextureGetTextureBindingViewDimension(
     texture: b::WGPUTexture,
 ) -> b::WGPUTextureViewDimension {
-    let Some(t) = (unsafe { as_texture(texture) }) else {
+    let Some(data) = (unsafe { as_texture_data(texture) }) else {
         return b::WGPUTextureViewDimension_Undefined;
     };
+    if let Some(dimension) = data.binding_view_dimension {
+        return conv::texture_view_dimension_to_c(dimension);
+    }
+    let t = &data.texture;
     if let Some(dimension) = t.texture_binding_view_dimension() {
         return conv::texture_view_dimension_to_c(dimension);
     }

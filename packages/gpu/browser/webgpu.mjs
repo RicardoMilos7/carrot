@@ -15,7 +15,15 @@ export function createWebGpuHost(options = {}) {
     const empty = new Uint8Array(0);
     const featureNames = [
         "timestamp-query", "shader-f16", "depth-clip-control", "texture-compression-bc",
-        "float32-filterable", "indirect-first-instance",
+        "float32-filterable", "indirect-first-instance", "wgpu-ray-query",
+        "texture-component-swizzle", "wgpu-ray-tracing-pipelines", "wgpu-ray-tracing-pipelines-indirect",
+        "wgpu-ray-tracing-invocation-reorder", "wgpu-ray-hit-vertex-return", "subgroups",
+        "wgpu-texture-binding-array", "wgpu-buffer-binding-array", "wgpu-pipeline-statistics-query",
+        "wgpu-polygon-mode-line", "wgpu-polygon-mode-point", "wgpu-conservative-rasterization",
+        "wgpu-clear-texture", "wgpu-multiview", "wgpu-shader-f64", "wgpu-shader-int64",
+        "wgpu-timestamp-query-inside-encoders", "wgpu-timestamp-query-inside-passes",
+        "wgpu-acceleration-structure-binding-array", "wgpu-memory-decoration-coherent",
+        "wgpu-memory-decoration-volatile",
     ];
     const limitNames = [
         "maxBufferSize", "maxTextureDimension2D", "maxBindGroups", "maxStorageBufferBindingSize",
@@ -255,7 +263,7 @@ export function createWebGpuHost(options = {}) {
             }
             case "request_device": {
                 const adapter = owner(req.adapter, "adapter");
-                const required = uint(req.required ?? 0, "feature flags", 63);
+                const required = uint(req.required ?? 0, "feature flags", 0xFFFFFFFF);
                 const requiredFeatures = featureNames.filter((_, i) => required & (1 << i));
                 const maxBufferSize = size(req.maxBufferSize ?? 0, "maximum buffer size");
                 if (maxBufferSize > limit(adapter.value, "maxBufferSize")) {

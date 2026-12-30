@@ -7,6 +7,7 @@ use bc1.Bc1Texture
 use commands.{Buffer, BufferUsage, CommandBuffer, CommandEncoder, MapMode}
 use drawing.{
     BrowserTextureReadback,
+    ComponentSwizzle,
     MultisampledColor,
     MultisampledDepth,
     QuadBatch,
@@ -19,8 +20,10 @@ use drawing.{
     Texture,
     TextureAlpha,
     TextureFormat,
+    TextureSwizzle,
     TextureUsage,
     TextureView,
+    TextureViewDimension,
 }
 use mask.{R8Mask, Rg8Texture}
 use pipelines.{
@@ -32,6 +35,8 @@ use pipelines.{
     ComputePass,
     ComputePipeline,
     PipelineLayout,
+    RayTracingPass,
+    RayTracingPipeline,
     ShaderModule,
     ShaderStage,
     timestamp_period,
@@ -47,10 +52,13 @@ use presentation.{
 }
 use ray_tracing.{
     AabbGeometry,
+    AccelerationStructureInstanceFlags,
     AccelerationStructureOptions,
     AccelerationStructureUpdate,
     Blas,
     BlasGeometry,
+    RayTracingIntersection,
+    RayTracingStage,
     Tlas,
     TriangleGeometry,
 }
@@ -311,6 +319,32 @@ struct Features : Copy, Clone, Eq, Debug {
     /// `Adapter.supports_ray_query()` before requesting it; requesting it on
     /// an adapter without support returns an error.
     ray_query: bool,
+    /// Per-channel texture view swizzles (`Texture.view_with_swizzle`).
+    texture_component_swizzle: bool,
+    /// Experimental ray tracing pipelines and shader binding tables.
+    ray_tracing_pipelines: bool,
+    /// Indirect `trace_rays_indirect` dispatches for ray tracing pipelines.
+    ray_tracing_pipelines_indirect: bool,
+    /// Invocation reordering in ray tracing pipelines.
+    ray_tracing_invocation_reorder: bool,
+    /// Ray tracing pipelines may request hit vertex positions.
+    ray_hit_vertex_return: bool,
+    subgroups: bool,
+    texture_binding_array: bool,
+    buffer_binding_array: bool,
+    pipeline_statistics_query: bool,
+    polygon_mode_line: bool,
+    polygon_mode_point: bool,
+    conservative_rasterization: bool,
+    clear_texture: bool,
+    multiview: bool,
+    shader_f64: bool,
+    shader_i64: bool,
+    timestamp_query_inside_encoders: bool,
+    timestamp_query_inside_passes: bool,
+    acceleration_structure_binding_array: bool,
+    memory_decoration_coherent: bool,
+    memory_decoration_volatile: bool,
 }
 
 Features {
@@ -349,6 +383,69 @@ Features {
         if self.ray_query {
             flags = flags | 64
         }
+        if self.texture_component_swizzle {
+            flags = flags | 128
+        }
+        if self.ray_tracing_pipelines {
+            flags = flags | 256
+        }
+        if self.ray_tracing_pipelines_indirect {
+            flags = flags | 512
+        }
+        if self.ray_tracing_invocation_reorder {
+            flags = flags | 1024
+        }
+        if self.ray_hit_vertex_return {
+            flags = flags | 2048
+        }
+        if self.subgroups {
+            flags = flags | 4096
+        }
+        if self.texture_binding_array {
+            flags = flags | 8192
+        }
+        if self.buffer_binding_array {
+            flags = flags | 16384
+        }
+        if self.pipeline_statistics_query {
+            flags = flags | 32768
+        }
+        if self.polygon_mode_line {
+            flags = flags | 65536
+        }
+        if self.polygon_mode_point {
+            flags = flags | 131072
+        }
+        if self.conservative_rasterization {
+            flags = flags | 262144
+        }
+        if self.clear_texture {
+            flags = flags | 524288
+        }
+        if self.multiview {
+            flags = flags | 1048576
+        }
+        if self.shader_f64 {
+            flags = flags | 2097152
+        }
+        if self.shader_i64 {
+            flags = flags | 4194304
+        }
+        if self.timestamp_query_inside_encoders {
+            flags = flags | 8388608
+        }
+        if self.timestamp_query_inside_passes {
+            flags = flags | 16777216
+        }
+        if self.acceleration_structure_binding_array {
+            flags = flags | 33554432
+        }
+        if self.memory_decoration_coherent {
+            flags = flags | 67108864
+        }
+        if self.memory_decoration_volatile {
+            flags = flags | 134217728
+        }
         flags
     }
 }
@@ -362,6 +459,27 @@ priv fn features(flags: u32): Features {
         float32_filterable: flags & 16 != 0,
         indirect_first_instance: flags & 32 != 0,
         ray_query: flags & 64 != 0,
+        texture_component_swizzle: flags & 128 != 0,
+        ray_tracing_pipelines: flags & 256 != 0,
+        ray_tracing_pipelines_indirect: flags & 512 != 0,
+        ray_tracing_invocation_reorder: flags & 1024 != 0,
+        ray_hit_vertex_return: flags & 2048 != 0,
+        subgroups: flags & 4096 != 0,
+        texture_binding_array: flags & 8192 != 0,
+        buffer_binding_array: flags & 16384 != 0,
+        pipeline_statistics_query: flags & 32768 != 0,
+        polygon_mode_line: flags & 65536 != 0,
+        polygon_mode_point: flags & 131072 != 0,
+        conservative_rasterization: flags & 262144 != 0,
+        clear_texture: flags & 524288 != 0,
+        multiview: flags & 1048576 != 0,
+        shader_f64: flags & 2097152 != 0,
+        shader_i64: flags & 4194304 != 0,
+        timestamp_query_inside_encoders: flags & 8388608 != 0,
+        timestamp_query_inside_passes: flags & 16777216 != 0,
+        acceleration_structure_binding_array: flags & 33554432 != 0,
+        memory_decoration_coherent: flags & 67108864 != 0,
+        memory_decoration_volatile: flags & 134217728 != 0,
     }
 }
 
@@ -844,6 +962,21 @@ Adapter {
         self.features().ray_query
     }
 
+    /// Whether texture views can apply per-channel component swizzles.
+    fn supports_texture_component_swizzle(&self): bool {
+        self.features().texture_component_swizzle
+    }
+
+    /// Whether experimental ray tracing pipelines are supported.
+    fn supports_ray_tracing_pipelines(&self): bool {
+        self.features().ray_tracing_pipelines
+    }
+
+    /// Whether indirect ray tracing pipeline dispatches are supported.
+    fn supports_ray_tracing_pipelines_indirect(&self): bool {
+        self.features().ray_tracing_pipelines_indirect
+    }
+
     /// Borrow the native handle. Do not release it or use it after its owner drops.
     ///
     /// ```
@@ -1028,6 +1161,21 @@ Device {
         self.features().ray_query
     }
 
+    /// Whether texture views can apply per-channel component swizzles.
+    fn supports_texture_component_swizzle(&self): bool {
+        self.features().texture_component_swizzle
+    }
+
+    /// Whether experimental ray tracing pipelines are supported.
+    fn supports_ray_tracing_pipelines(&self): bool {
+        self.features().ray_tracing_pipelines
+    }
+
+    /// Whether indirect ray tracing pipeline dispatches are supported.
+    fn supports_ray_tracing_pipelines_indirect(&self): bool {
+        self.features().ray_tracing_pipelines_indirect
+    }
+
     /// The runtime memory hints this device was requested with.
     ///
     /// ```
@@ -1070,6 +1218,38 @@ test "portable features do not implicitly enable optional capabilities" {
     assert(!features(63).ray_query)?
     assert_eq(features(64).flags(), 64)?
     assert_eq(features(64).ray_query, true)?
+    for bit in 0..28 {
+        let value: u32 = 1 << (bit as u32)
+        assert_eq(features(value).flags(), value)?
+    }
+    let all = features(0x0fffffff)
+    assert_eq(all.flags(), 0x0fffffff)?
+    assert(all.texture_component_swizzle)?
+    assert(all.ray_tracing_pipelines)?
+    assert(all.ray_tracing_pipelines_indirect)?
+    assert(all.ray_tracing_invocation_reorder)?
+    assert(all.ray_hit_vertex_return)?
+    assert(all.subgroups)?
+    assert(all.texture_binding_array)?
+    assert(all.buffer_binding_array)?
+    assert(all.pipeline_statistics_query)?
+    assert(all.polygon_mode_line)?
+    assert(all.polygon_mode_point)?
+    assert(all.conservative_rasterization)?
+    assert(all.clear_texture)?
+    assert(all.multiview)?
+    assert(all.shader_f64)?
+    assert(all.shader_i64)?
+    assert(all.timestamp_query_inside_encoders)?
+    assert(all.timestamp_query_inside_passes)?
+    assert(all.acceleration_structure_binding_array)?
+    assert(all.memory_decoration_coherent)?
+    assert(all.memory_decoration_volatile)?
+    let swizzle = features(128)
+    assert(swizzle.texture_component_swizzle)?
+    assert(!swizzle.ray_query)?
+    assert(!swizzle.ray_tracing_pipelines)?
+    assert_eq(swizzle.flags(), 128)?
 }
 
 test "memory hints validate and survive recreation" {

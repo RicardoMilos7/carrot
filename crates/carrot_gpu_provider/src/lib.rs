@@ -19,3 +19,5 @@ mod conv;
 mod helpers;
 mod objects;
 mod stubs;
+#[cfg(test)]
+mod tests;

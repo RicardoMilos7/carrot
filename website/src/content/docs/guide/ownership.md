@@ -209,7 +209,9 @@ fn main() {
 ```
 
 The temporary `str` does not keep the list borrowed after the condition. A named view used later, or a view bound
-by `if let`, still keeps its source borrowed.
+by `if let`, still keeps its source borrowed. A borrow made inside one arm of a `match` is likewise not live in its
+sibling arms, because only one arm runs; a view stored into an outer holder still keeps its source borrowed after
+the match where that holder can be used.
 
 ## One writer or many readers
 

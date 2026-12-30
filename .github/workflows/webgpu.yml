@@ -12,9 +12,11 @@ on:
       - 'packages/window_handles/**'
       - 'tests/check_wasm*.py'
       - 'tests/check_gpu_web.py'
+      - 'tests/check_provider.py'
       - 'tests/gpu_web_lifetimes.py'
       - 'tests/gpu_web/**'
       - 'tests/gpu/*.rgba.hex'
+      - 'tests/mobile_native/**'
   push:
     branches: [main]
     paths:
@@ -24,10 +26,42 @@ on:
       - 'packages/gpu/**'
       - 'packages/window_handles/**'
       - 'tests/check_gpu_web.py'
+      - 'tests/check_provider.py'
       - 'tests/gpu_web/**'
+      - 'tests/mobile_native/**'
 permissions:
   contents: read
 jobs:
+  provider:
+    name: Native provider (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            python: python3
+          - os: macos-latest
+            python: python3
+          - os: windows-latest
+            python: python
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Test the provider build and install tooling
+        run: ${{ matrix.python }} tests/mobile_native/test_smoke.py -v
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install
+      - name: Build the host provider library
+        shell: bash
+        run: |
+          provider="$(${{ matrix.python }} packages/gpu/tools/provider.py "$RUNNER_TEMP/wgpu-host")"
+          echo "WGPU_PROVIDER=$provider" >> "$GITHUB_ENV"
+      - name: Smoke-load the host provider
+        shell: bash
+        run: ${{ matrix.python }} tests/check_provider.py --library "$WGPU_PROVIDER"
   chromium:
     runs-on: ubuntu-24.04
     timeout-minutes: 30

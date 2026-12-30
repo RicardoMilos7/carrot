@@ -272,9 +272,12 @@ pub fn adapter_type_to_c(v: w::DeviceType) -> b::WGPUAdapterType {
     }
 }
 
+/// Map every feature name the v29 headers plus additive native extensions can represent to wgpu 31.
 pub fn feature_from_c(v: b::WGPUFeatureName) -> Option<w::Features> {
     let v = v as u32;
     Some(match v {
+        // WebGPU feature names.
+        x if x == b::WGPUFeatureName_CoreFeaturesAndLimits as u32 => w::Features::empty(),
         x if x == b::WGPUFeatureName_DepthClipControl as u32 => w::Features::DEPTH_CLIP_CONTROL,
         x if x == b::WGPUFeatureName_Depth32FloatStencil8 as u32 => w::Features::DEPTH32FLOAT_STENCIL8,
         x if x == b::WGPUFeatureName_TextureCompressionBC as u32 => w::Features::TEXTURE_COMPRESSION_BC,
@@ -295,16 +298,97 @@ pub fn feature_from_c(v: b::WGPUFeatureName) -> Option<w::Features> {
         x if x == b::WGPUFeatureName_Float32Blendable as u32 => w::Features::FLOAT32_BLENDABLE,
         x if x == b::WGPUFeatureName_ClipDistances as u32 => w::Features::CLIP_DISTANCES,
         x if x == b::WGPUFeatureName_DualSourceBlending as u32 => w::Features::DUAL_SOURCE_BLENDING,
+        x if x == b::WGPUFeatureName_Subgroups as u32 => w::Features::SUBGROUP,
         x if x == b::WGPUFeatureName_PrimitiveIndex as u32 => w::Features::PRIMITIVE_INDEX,
         x if x == b::WGPUFeatureName_TextureComponentSwizzle as u32 => w::Features::TEXTURE_COMPONENT_SWIZZLE,
+        // WebGPU feature names with no wgpu 31 bit are reported unsupported.
+        // WGPUNativeFeature extensions.
+        x if x == b::WGPUNativeFeature_Immediates as u32 => w::Features::IMMEDIATES,
+        x if x == b::WGPUNativeFeature_TextureAdapterSpecificFormatFeatures as u32 => {
+            w::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES
+        }
+        x if x == b::WGPUNativeFeature_MultiDrawIndirectCount as u32 => w::Features::MULTI_DRAW_INDIRECT_COUNT,
+        x if x == b::WGPUNativeFeature_VertexWritableStorage as u32 => w::Features::VERTEX_WRITABLE_STORAGE,
+        x if x == b::WGPUNativeFeature_TextureBindingArray as u32 => w::Features::TEXTURE_BINDING_ARRAY,
+        x if x == b::WGPUNativeFeature_SampledTextureAndStorageBufferArrayNonUniformIndexing as u32 => {
+            w::Features::SAMPLED_TEXTURE_AND_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING
+        }
+        x if x == b::WGPUNativeFeature_PipelineStatisticsQuery as u32 => w::Features::PIPELINE_STATISTICS_QUERY,
+        x if x == b::WGPUNativeFeature_StorageResourceBindingArray as u32 => {
+            w::Features::STORAGE_RESOURCE_BINDING_ARRAY
+        }
+        x if x == b::WGPUNativeFeature_PartiallyBoundBindingArray as u32 => w::Features::PARTIALLY_BOUND_BINDING_ARRAY,
+        x if x == b::WGPUNativeFeature_TextureFormat16bitNorm as u32 => w::Features::TEXTURE_FORMAT_16BIT_NORM,
+        x if x == b::WGPUNativeFeature_TextureCompressionAstcHdr as u32 => w::Features::TEXTURE_COMPRESSION_ASTC_HDR,
+        x if x == b::WGPUNativeFeature_MappablePrimaryBuffers as u32 => w::Features::MAPPABLE_PRIMARY_BUFFERS,
+        x if x == b::WGPUNativeFeature_BufferBindingArray as u32 => w::Features::BUFFER_BINDING_ARRAY,
+        x if x == b::WGPUNativeFeature_StorageTextureArrayNonUniformIndexing as u32 => {
+            w::Features::STORAGE_TEXTURE_ARRAY_NON_UNIFORM_INDEXING
+        }
+        x if x == b::WGPUNativeFeature_AddressModeClampToZero as u32 => w::Features::ADDRESS_MODE_CLAMP_TO_ZERO,
+        x if x == b::WGPUNativeFeature_AddressModeClampToBorder as u32 => w::Features::ADDRESS_MODE_CLAMP_TO_BORDER,
+        x if x == b::WGPUNativeFeature_PolygonModeLine as u32 => w::Features::POLYGON_MODE_LINE,
+        x if x == b::WGPUNativeFeature_PolygonModePoint as u32 => w::Features::POLYGON_MODE_POINT,
+        x if x == b::WGPUNativeFeature_ConservativeRasterization as u32 => w::Features::CONSERVATIVE_RASTERIZATION,
+        x if x == b::WGPUNativeFeature_ClearTexture as u32 => w::Features::CLEAR_TEXTURE,
+        x if x == b::WGPUNativeFeature_Multiview as u32 => w::Features::MULTIVIEW,
+        x if x == b::WGPUNativeFeature_VertexAttribute64bit as u32 => w::Features::VERTEX_ATTRIBUTE_64BIT,
+        x if x == b::WGPUNativeFeature_TextureFormatNv12 as u32 => w::Features::TEXTURE_FORMAT_NV12,
         x if x == b::WGPUNativeFeature_RayQuery as u32 => w::Features::EXPERIMENTAL_RAY_QUERY,
+        x if x == b::WGPUNativeFeature_ShaderF64 as u32 => w::Features::SHADER_F64,
+        x if x == b::WGPUNativeFeature_ShaderI16 as u32 => w::Features::SHADER_I16,
+        x if x == b::WGPUNativeFeature_ShaderEarlyDepthTest as u32 => w::Features::SHADER_EARLY_DEPTH_TEST,
+        x if x == b::WGPUNativeFeature_Subgroup as u32 => w::Features::SUBGROUP,
+        x if x == b::WGPUNativeFeature_SubgroupVertex as u32 => w::Features::SUBGROUP_VERTEX,
+        x if x == b::WGPUNativeFeature_SubgroupBarrier as u32 => w::Features::SUBGROUP_BARRIER,
+        x if x == b::WGPUNativeFeature_TimestampQueryInsideEncoders as u32 => {
+            w::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS
+        }
+        x if x == b::WGPUNativeFeature_TimestampQueryInsidePasses as u32 => w::Features::TIMESTAMP_QUERY_INSIDE_PASSES,
+        x if x == b::WGPUNativeFeature_ShaderInt64 as u32 => w::Features::SHADER_INT64,
+        x if x == b::WGPUNativeFeature_ShaderFloat32Atomic as u32 => w::Features::SHADER_FLOAT32_ATOMIC,
+        x if x == b::WGPUNativeFeature_TextureAtomic as u32 => w::Features::TEXTURE_ATOMIC,
+        x if x == b::WGPUNativeFeature_TextureFormatP010 as u32 => w::Features::TEXTURE_FORMAT_P010,
+        x if x == b::WGPUNativeFeature_ExternalTexture as u32 => w::Features::EXTERNAL_TEXTURE,
+        x if x == b::WGPUNativeFeature_PipelineCache as u32 => w::Features::PIPELINE_CACHE,
+        x if x == b::WGPUNativeFeature_ShaderInt64AtomicMinMax as u32 => w::Features::SHADER_INT64_ATOMIC_MIN_MAX,
+        x if x == b::WGPUNativeFeature_ShaderInt64AtomicAllOps as u32 => w::Features::SHADER_INT64_ATOMIC_ALL_OPS,
+        x if x == b::WGPUNativeFeature_TextureInt64Atomic as u32 => w::Features::TEXTURE_INT64_ATOMIC,
+        x if x == b::WGPUNativeFeature_UniformBufferBindingArrays as u32 => w::Features::UNIFORM_BUFFER_BINDING_ARRAYS,
+        x if x == b::WGPUNativeFeature_MeshShader as u32 => w::Features::EXPERIMENTAL_MESH_SHADER,
+        x if x == b::WGPUNativeFeature_RayHitVertexReturn as u32 => w::Features::EXPERIMENTAL_RAY_HIT_VERTEX_RETURN,
+        x if x == b::WGPUNativeFeature_MeshShaderMultiview as u32 => w::Features::EXPERIMENTAL_MESH_SHADER_MULTIVIEW,
+        x if x == b::WGPUNativeFeature_ExtendedAccelerationStructureVertexFormats as u32 => {
+            w::Features::EXTENDED_ACCELERATION_STRUCTURE_VERTEX_FORMATS
+        }
+        x if x == b::WGPUNativeFeature_PassthroughShaders as u32 => w::Features::PASSTHROUGH_SHADERS,
+        x if x == b::WGPUNativeFeature_ShaderBarycentrics as u32 => w::Features::SHADER_BARYCENTRICS,
+        x if x == b::WGPUNativeFeature_SelectiveMultiview as u32 => w::Features::SELECTIVE_MULTIVIEW,
+        x if x == b::WGPUNativeFeature_MeshShaderPoints as u32 => w::Features::EXPERIMENTAL_MESH_SHADER_POINTS,
+        x if x == b::WGPUNativeFeature_MultisampleArray as u32 => w::Features::MULTISAMPLE_ARRAY,
+        x if x == b::WGPUNativeFeature_CooperativeMatrix as u32 => w::Features::EXPERIMENTAL_COOPERATIVE_MATRIX,
+        x if x == b::WGPUNativeFeature_ShaderPerVertex as u32 => w::Features::SHADER_PER_VERTEX,
+        x if x == b::WGPUNativeFeature_ShaderDrawIndex as u32 => w::Features::SHADER_DRAW_INDEX,
+        x if x == b::WGPUNativeFeature_AccelerationStructureBindingArray as u32 => {
+            w::Features::ACCELERATION_STRUCTURE_BINDING_ARRAY
+        }
+        x if x == b::WGPUNativeFeature_MemoryDecorationCoherent as u32 => w::Features::MEMORY_DECORATION_COHERENT,
+        x if x == b::WGPUNativeFeature_MemoryDecorationVolatile as u32 => w::Features::MEMORY_DECORATION_VOLATILE,
+        x if x == b::WGPUNativeFeature_RayTracingPipelines as u32 => w::Features::EXPERIMENTAL_RAY_TRACING_PIPELINES,
+        x if x == b::WGPUNativeFeature_RayTracingInvocationReorder as u32 => {
+            w::Features::EXPERIMENTAL_RAY_TRACING_INVOCATION_REORDER
+        }
+        x if x == b::WGPUNativeFeature_RayTracingPipelinesIndirect as u32 => {
+            w::Features::EXPERIMENTAL_RAY_TRACING_PIPELINES_INDIRECT
+        }
         _ => return None,
     })
 }
 
 /// Enumerate all known WebGPU feature name values in the C ABI.
 pub fn all_feature_names() -> Vec<b::WGPUFeatureName> {
-    vec![
+    let mut names: Vec<b::WGPUFeatureName> = vec![
+        b::WGPUFeatureName_CoreFeaturesAndLimits,
         b::WGPUFeatureName_DepthClipControl,
         b::WGPUFeatureName_Depth32FloatStencil8,
         b::WGPUFeatureName_TextureCompressionBC,
@@ -321,10 +405,85 @@ pub fn all_feature_names() -> Vec<b::WGPUFeatureName> {
         b::WGPUFeatureName_Float32Blendable,
         b::WGPUFeatureName_ClipDistances,
         b::WGPUFeatureName_DualSourceBlending,
+        b::WGPUFeatureName_Subgroups,
         b::WGPUFeatureName_PrimitiveIndex,
         b::WGPUFeatureName_TextureComponentSwizzle,
+        b::WGPUNativeFeature_Immediates,
+        b::WGPUNativeFeature_TextureAdapterSpecificFormatFeatures,
+        b::WGPUNativeFeature_MultiDrawIndirectCount,
+        b::WGPUNativeFeature_VertexWritableStorage,
+        b::WGPUNativeFeature_TextureBindingArray,
+        b::WGPUNativeFeature_SampledTextureAndStorageBufferArrayNonUniformIndexing,
+        b::WGPUNativeFeature_PipelineStatisticsQuery,
+        b::WGPUNativeFeature_StorageResourceBindingArray,
+        b::WGPUNativeFeature_PartiallyBoundBindingArray,
+        b::WGPUNativeFeature_TextureFormat16bitNorm,
+        b::WGPUNativeFeature_TextureCompressionAstcHdr,
+        b::WGPUNativeFeature_MappablePrimaryBuffers,
+        b::WGPUNativeFeature_BufferBindingArray,
+        b::WGPUNativeFeature_StorageTextureArrayNonUniformIndexing,
+        b::WGPUNativeFeature_AddressModeClampToZero,
+        b::WGPUNativeFeature_AddressModeClampToBorder,
+        b::WGPUNativeFeature_PolygonModeLine,
+        b::WGPUNativeFeature_PolygonModePoint,
+        b::WGPUNativeFeature_ConservativeRasterization,
+        b::WGPUNativeFeature_ClearTexture,
+        b::WGPUNativeFeature_Multiview,
+        b::WGPUNativeFeature_VertexAttribute64bit,
+        b::WGPUNativeFeature_TextureFormatNv12,
         b::WGPUNativeFeature_RayQuery,
-    ]
+        b::WGPUNativeFeature_ShaderF64,
+        b::WGPUNativeFeature_ShaderI16,
+        b::WGPUNativeFeature_ShaderEarlyDepthTest,
+        b::WGPUNativeFeature_Subgroup,
+        b::WGPUNativeFeature_SubgroupVertex,
+        b::WGPUNativeFeature_SubgroupBarrier,
+        b::WGPUNativeFeature_TimestampQueryInsideEncoders,
+        b::WGPUNativeFeature_TimestampQueryInsidePasses,
+        b::WGPUNativeFeature_ShaderInt64,
+        b::WGPUNativeFeature_ShaderFloat32Atomic,
+        b::WGPUNativeFeature_TextureAtomic,
+        b::WGPUNativeFeature_TextureFormatP010,
+        b::WGPUNativeFeature_ExternalTexture,
+        b::WGPUNativeFeature_PipelineCache,
+        b::WGPUNativeFeature_ShaderInt64AtomicMinMax,
+        b::WGPUNativeFeature_ShaderInt64AtomicAllOps,
+        b::WGPUNativeFeature_TextureInt64Atomic,
+        b::WGPUNativeFeature_UniformBufferBindingArrays,
+        b::WGPUNativeFeature_MeshShader,
+        b::WGPUNativeFeature_RayHitVertexReturn,
+        b::WGPUNativeFeature_MeshShaderMultiview,
+        b::WGPUNativeFeature_ExtendedAccelerationStructureVertexFormats,
+        b::WGPUNativeFeature_PassthroughShaders,
+        b::WGPUNativeFeature_ShaderBarycentrics,
+        b::WGPUNativeFeature_SelectiveMultiview,
+        b::WGPUNativeFeature_MeshShaderPoints,
+        b::WGPUNativeFeature_MultisampleArray,
+        b::WGPUNativeFeature_CooperativeMatrix,
+        b::WGPUNativeFeature_ShaderPerVertex,
+        b::WGPUNativeFeature_ShaderDrawIndex,
+        b::WGPUNativeFeature_AccelerationStructureBindingArray,
+        b::WGPUNativeFeature_MemoryDecorationCoherent,
+        b::WGPUNativeFeature_MemoryDecorationVolatile,
+        b::WGPUNativeFeature_RayTracingPipelines,
+        b::WGPUNativeFeature_RayTracingInvocationReorder,
+        b::WGPUNativeFeature_RayTracingPipelinesIndirect,
+    ];
+    names.retain(|name| feature_from_c(*name).is_some());
+    names
+}
+
+/// Every experimental feature bit governed by wgpu's ExperimentalFeatures token.
+pub fn experimental_feature_mask() -> w::Features {
+    w::Features::EXPERIMENTAL_RAY_QUERY
+        | w::Features::EXPERIMENTAL_RAY_TRACING_PIPELINES
+        | w::Features::EXPERIMENTAL_RAY_TRACING_INVOCATION_REORDER
+        | w::Features::EXPERIMENTAL_RAY_TRACING_PIPELINES_INDIRECT
+        | w::Features::EXPERIMENTAL_RAY_HIT_VERTEX_RETURN
+        | w::Features::EXPERIMENTAL_MESH_SHADER
+        | w::Features::EXPERIMENTAL_MESH_SHADER_MULTIVIEW
+        | w::Features::EXPERIMENTAL_MESH_SHADER_POINTS
+        | w::Features::EXPERIMENTAL_COOPERATIVE_MATRIX
 }
 
 pub fn acceleration_structure_flags_from_c(v: b::WGPUAccelerationStructureFlags) -> w::AccelerationStructureFlags {
@@ -349,6 +508,22 @@ pub fn acceleration_structure_flags_from_c(v: b::WGPUAccelerationStructureFlags)
     }
     if v & b::WGPUAccelerationStructureFlags_AllowRayHitVertexReturn != 0 {
         out |= w::AccelerationStructureFlags::ALLOW_RAY_HIT_VERTEX_RETURN;
+    }
+    out
+}
+
+pub fn acceleration_structure_instance_flags_from_c(
+    v: b::WGPUAccelerationStructureInstanceFlags,
+) -> w::AccelerationStructureInstanceFlags {
+    let mut out = w::AccelerationStructureInstanceFlags::empty();
+    if v & b::WGPUAccelerationStructureInstanceFlags_FrontFaceCcw != 0 {
+        out |= w::AccelerationStructureInstanceFlags::FRONT_FACE_CCW;
+    }
+    if v & b::WGPUAccelerationStructureInstanceFlags_ForceOpaque != 0 {
+        out |= w::AccelerationStructureInstanceFlags::FORCE_OPAQUE;
+    }
+    if v & b::WGPUAccelerationStructureInstanceFlags_ForceNoOpaque != 0 {
+        out |= w::AccelerationStructureInstanceFlags::FORCE_NO_OPAQUE;
     }
     out
 }

@@ -20,6 +20,12 @@ export CARROT_WGPU_LIBRARY="$(python3 packages/gpu/tools/provider.py target/wgpu
 carrot run packages/gpu/examples/headless.ct -- Auto
 ```
 
+The installer maps each supported host and mobile triple to its library name
+(`wgpu_native.dll`, `libwgpu_native.so`, `libwgpu_native.dylib`, or the iOS
+static archive), selects cdylib or staticlib as needed, refuses to overwrite a
+different library, and reports a missing artifact. Mobile builds use it too;
+see [Run on Android and iOS](#run-on-android-and-ios).
+
 Use `Device.open(Backend.Auto)` for normal setup. Auto prefers hardware
 and falls back to software. To inspect the available adapters first:
 
@@ -254,11 +260,84 @@ enabled. Create a bottom-level structure with
 Create a top-level structure with `device.create_tlas(max_instances)`, call
 `tlas.set_instance(index, &blas, transform, custom_data, mask)` with a
 row-major 3x4 affine transform, then record `encoder.build_blas(&geometry)`
-before `encoder.build_tlas(&tlas)`. An explicit layout declares
+before `encoder.build_tlas(&tlas)`. Builds are always recorded on the command
+encoder; wgpu has no separate direct device build entry point. The additive
+`tlas.set_instance_with_flags(index, &blas, transform, custom_data, mask,
+intersection_index, flags)` adds a 24-bit shader binding table intersection
+group index and `AccelerationStructureInstanceFlags` (`front_face_ccw`,
+`force_opaque`, `force_no_opaque`; the two opaque flags are mutually
+exclusive). `AccelerationStructureOptions` also carries `use_transform` and
+`allow_ray_hit_vertex_return`. An explicit layout declares
 `BindingType.AccelerationStructure` and
 `builder.acceleration_structure(binding, &tlas)` binds the built TLAS. Shaders
 use the provider's `enable wgpu_ray_query;` WGSL extension with the
 `ray_query` type. The browser target does not expose this native extension.
+
+BLASes created with `AccelerationStructureOptions.allow_compaction` can be
+compacted after their build. Call `blas.request_compaction()`, poll the device
+and queue with `device.poll()` and `queue.on_submitted_work_done()`, then check
+`blas.is_ready_for_compaction()` before calling `queue.compact_blas(&blas)`.
+The resulting compacted `Blas` can be bound to a TLAS; it clears
+`allow_compaction` and cannot be rebuilt or compacted again. Requesting
+compaction without the option or before readiness returns an error. With
+`allow_update` and `AccelerationStructureUpdate.PreferUpdate`, an update-capable
+BLAS can be rebuilt after its first build.
+
+### Ray tracing pipelines
+
+`Features.ray_tracing_pipelines` enables experimental ray tracing pipelines
+with a shader binding table; `ray_tracing_pipelines_indirect`,
+`ray_tracing_invocation_reorder` and `ray_hit_vertex_return` expose the
+optional capabilities. A pipeline takes a ray-generation `RayTracingStage`, a
+miss `RayTracingStage`, a slice of `RayTracingIntersection` groups
+(`new` for closest-hit only, `with_any_hit` for closest-hit plus any-hit) and a
+positive `max_recursion_depth`:
+
+```carrot
+use gpu.{Adapter, Device, Features, RayTracingIntersection, RayTracingStage, ShaderModule}
+
+fn request(adapter: &Adapter) {
+    if adapter.supports_ray_tracing_pipelines() {
+        let mut required = Features.none()
+        required.ray_tracing_pipelines = true
+        let _ = adapter.request_device(required)
+    }
+}
+
+fn build(device: &Device, shader: &ShaderModule) {
+    let intersections = [RayTracingIntersection.new(shader, "closest")]
+    let _ = device.ray_tracing_pipeline(
+        RayTracingStage.new(shader, "raygen"),
+        RayTracingStage.new(shader, "miss"),
+        intersections[0..1],
+        1,
+    )
+}
+```
+
+`Device.ray_tracing_pipeline_with_layout` uses a shared `PipelineLayout`, and
+`pipeline.bind_group_layout(0)` retrieves a layout for `BindGroup`. Record a
+pass with `encoder.begin_ray_tracing()`, then `set_pipeline`,
+`set_bind_group`/`set_bind_group_offsets`, `trace_rays(x, y, z)` or
+`trace_rays_indirect(buffer, offset)` (using a `BufferUsage.indirect()` buffer
+and the indirect feature), and finally `end()` to get the encoder back. WGSL
+ray tracing shaders enable `wgpu_ray_tracing_pipeline`.
+
+On Windows, DX12 ray queries and pipelines need DXC (`dxcompiler.dll`) and
+Shader Model 6.5 or newer. The provider discovers DXC at runtime from
+`WGPU_DXC_PATH`/`CARROT_DXC_PATH`, `PATH`, Windows Kits or System32 instead of
+linking it into the library; the additive `WGPUInstanceExtras` fields
+`dx12ShaderCompiler`, `dxcPath` and `dxcMaxShaderModel` can select or override
+it. Without DXC the adapter reports ray-query support as unavailable and the
+ray tests report a clear skip/error naming DXC and SM6.5.
+
+`Features` maps the applicable WebGPU and `WGPUNativeFeature_*` bits, including
+subgroups, texture and buffer binding arrays, pipeline statistics queries,
+polygon line/point modes, conservative rasterization, clear texture, multiview,
+shader f64/i64, timestamp queries inside encoders and passes,
+acceleration-structure binding arrays and coherent/volatile memory decoration.
+Query the bits you need on the adapter before requesting a device. The provider
+also answers instance and WGSL language-feature queries through the C ABI.
 
 ```carrot
 use gpu.{BufferUsage, Features, Instance, MemoryHints, TriangleGeometry}
@@ -287,6 +366,32 @@ fn probe() {
 
 fn main() {
     probe()
+}
+```
+
+## Swizzle texture views and declare binding dimensions
+
+A texture reports `binding_view_dimension()`; pass an explicit
+`TextureViewDimension` to `Device.texture_with_binding_view_dimension` when a
+shader binding should see a different dimension. Request
+`Features.texture_component_swizzle` to make a view that remaps or replaces
+channels with `ComponentSwizzle.Zero`, `One`, `R`, `G`, `B` or `A` through
+`TextureSwizzle` and `Texture.view_with_swizzle`. Existing `Texture.view()`
+remains the identity view.
+
+```carrot
+use gpu.{ComponentSwizzle, Device, TextureFormat, TextureSwizzle, TextureUsage, TextureViewDimension}
+
+fn swizzled(device: &Device) {
+    let usage = TextureUsage.texture_binding().combine(TextureUsage.copy_dst())
+    if let Result.Ok(texture) = device.texture_with_binding_view_dimension(
+        8, 8, TextureFormat.Rgba8Unorm, usage, TextureViewDimension.D2) {
+        let swizzle = TextureSwizzle.from_components(
+            ComponentSwizzle.B, ComponentSwizzle.G, ComponentSwizzle.R, ComponentSwizzle.One)
+        if let Result.Ok(_view) = texture.view_with_swizzle(swizzle) {
+            assert_eq(texture.binding_view_dimension(), TextureViewDimension.D2)
+        }
+    }
 }
 ```
 
@@ -347,7 +452,9 @@ If setup fails, `Instance.new` and `Device.open` include the location where
 your Carrot code called them. `Device.open` names that operation and preserves
 the failing stage (runtime, adapter or device) in the message. For a missing
 runtime, check that `CARROT_WGPU_LIBRARY` names the provider library itself,
-not its directory.
+not its directory. A surface failure includes the provider's
+`CreateSurfaceError` text, such as a missing display or window handle, instead
+of an empty message.
 
 Invalid WGSL reports a shader source position alongside the Carrot call
 site. To inspect provider validation errors across several calls, pair
@@ -383,7 +490,10 @@ in the APK, and link the iOS archive with `-force_load` and
 
 Both calls are `unsafe`: you promise that the handle is real and that you are
 on the thread the platform asks for. The surface keeps its own reference to the
-object while it is alive.
+object while it is alive. Native surfaces now also supply the Win32 or Android
+display handle wgpu 31 requires, and `tests/mobile_native/test_smoke.py` checks
+the provider tool's artifact mapping, failed builds and refused overwrites for
+every supported mobile target.
 
 ## Run in a browser
 

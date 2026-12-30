@@ -105,15 +105,63 @@ a four-byte-aligned stride of at least 12 bytes, indexed geometries use
 eight-byte-aligned stride and offset. `Tlas.set_instance(index, blas,
 transform, custom_data, mask)` installs a row-major 3x4 affine transform
 with 24-bit custom data and an 8-bit mask; `Tlas.clear_instance(index)`
-removes it. `CommandEncoder.build_blas(&geometry)` and
+removes it. `Tlas.set_instance_with_flags(index, blas, transform, custom_data,
+mask, intersection_index, flags)` is the additive form: `intersection_index`
+is 24-bit and selects the pipeline's intersection shader binding table group,
+and `AccelerationStructureInstanceFlags` carries `front_face_ccw`,
+`force_opaque` and `force_no_opaque` (`force_opaque` and `force_no_opaque` are
+mutually exclusive). `AccelerationStructureOptions` adds `use_transform` and
+`allow_ray_hit_vertex_return`. `CommandEncoder.build_blas(&geometry)` and
 `CommandEncoder.build_tlas(&tlas)` record builds in submission order, with
-referenced BLASes built before the TLAS. Explicit layouts declare
-`BindingType.AccelerationStructure` for compute visibility, and
+referenced BLASes built before the TLAS; wgpu 31 has no separate direct
+device-level build entry point, so builds stay on the encoder. Explicit layouts
+declare `BindingType.AccelerationStructure` for compute visibility, and
 `BindGroupBuilder.acceleration_structure(binding, &tlas)` binds a built TLAS.
 WGSL ray-query shaders enable the provider's ray-query extension and read the
-acceleration structure through that binding. Invalid kinds, limits, strides,
-indices or unbuilt references return an operation error (or a provider
-validation error) rather than a partial structure.
+acceleration structure through that binding.
+
+A BLAS created with `AccelerationStructureOptions.allow_compaction` can be
+compacted after its build: `blas.request_compaction()` asks the device to
+prepare it, `device.poll()` and `queue.on_submitted_work_done()` advance the
+work, and `blas.is_ready_for_compaction()` reports readiness.
+`queue.compact_blas(&blas)` then produces a compacted `Blas` that can be bound
+to a TLAS. The compacted result clears `allow_compaction`: requesting or
+compacting it again fails, and it is not rebuilt or updated. Requesting
+compaction on a BLAS without `allow_compaction`, before its first build, or
+compacting a source that is not ready returns an error. With
+`AccelerationStructureUpdate.PreferUpdate` and `allow_update`, an encoder may
+rebuild an update-capable BLAS after its first build; the tests cover that
+apply lifecycle alongside prepare, ready, compact and use in a TLAS. Invalid
+kinds, limits, strides, indices, unbuilt references, or missing features return
+an operation error (or a provider validation error) rather than a partial
+structure.
+
+**GPU4c - ray tracing pipelines.** `Features.ray_tracing_pipelines` enables
+experimental ray tracing pipelines, with `Features.ray_tracing_pipelines_indirect`,
+`Features.ray_tracing_invocation_reorder` and `Features.ray_hit_vertex_return`
+for their optional capabilities; `Adapter`/`Device` expose matching
+`supports_ray_tracing_pipelines()` and `supports_ray_tracing_pipelines_indirect()`
+queries. A pipeline combines a ray-generation stage, a miss stage and a list of
+triangle intersection groups built from `RayTracingStage.new(shader, entry)`
+and `RayTracingIntersection.new(closest_hit, entry)` or
+`RayTracingIntersection.with_any_hit(closest_hit, closest_entry, any_hit,
+any_entry)`. `Device.ray_tracing_pipeline(ray_generation, miss, intersections,
+max_recursion_depth = 1)` infers bind group layouts and
+`ray_tracing_pipeline_with_layout` takes a shared `PipelineLayout`;
+`max_recursion_depth` must be at least one. `RayTracingPipeline.bind_group_layout`
+retrieves a layout for a `BindGroup`. `CommandEncoder.begin_ray_tracing()`
+moves the encoder into a `RayTracingPass`; `set_pipeline`,
+`set_bind_group`/`set_bind_group_offsets`, `trace_rays(x, y, z)` and
+`trace_rays_indirect(buffer, offset)` record dispatches, and `end()` returns
+the encoder. Indirect trace arguments use `BufferUsage.indirect()` and require
+`ray_tracing_pipelines_indirect`. Ray tracing shaders enable the provider's
+`wgpu_ray_tracing_pipeline` WGSL extension. On DX12, ray queries and pipelines require
+DXC (`dxcompiler.dll`) and Shader Model 6.5 or newer; the provider discovers
+DXC at runtime (`WGPU_DXC_PATH`, `CARROT_DXC_PATH`, `PATH`, Windows Kits and
+System32) instead of linking it. `WGPUInstanceExtras` accepts optional
+`dx12ShaderCompiler`, `dxcPath` and `dxcMaxShaderModel` overrides; when no
+compiler is available the backend reports the missing feature and the ray
+tests skip with a reason naming DXC and Shader Model 6.5.
 
 **GPU5.** Color textures support RGBA8, BGRA8 and RGBA16Float (GPU5b); depth
 attachments support Depth24Plus or Depth24PlusStencil8. Dimensions must be positive and within
@@ -176,6 +224,20 @@ linear and may be reduced by the adapter. Set `SamplerConfig.compare` to
 create a comparison sampler. Explicit group layouts distinguish filtering,
 nonfiltering and comparison samplers, and depth textures from color textures.
 LOD bias and border colors are not provided.
+
+Every texture has a binding view dimension, reported by
+`Texture.binding_view_dimension()` (`TextureViewDimension`: D1, D2, D2Array,
+Cube, CubeArray, D3). It defaults to the shape implied by the texture;
+`Device.texture_with_binding_view_dimension(width, height, format, usage,
+dimension, alpha)` creates a texture that declares another dimension for
+shader bindings. `Features.texture_component_swizzle` enables
+`Texture.view_with_swizzle(TextureSwizzle)`, where each output channel
+(`r`, `g`, `b`, `a`) is `ComponentSwizzle.Zero`, `One`, `R`, `G`, `B` or `A`;
+`TextureSwizzle.new()` is the identity and `from_components`/`constant` build
+others. Existing `Texture.view()` stays the identity default, and requesting
+the feature on an adapter without it fails. `Adapter.supports_texture_component_swizzle()`
+and `Device.supports_texture_component_swizzle()` report availability and
+enabled state.
 
 Use `Device.rgba_mip_chain` to allocate a sampleable, copyable RGBA8
 texture with an explicit positive level count, no greater than the full
@@ -373,13 +435,22 @@ swapchain is reconfigured once before returning an error. `try_present`
 distinguishes presented, suspended, occluded and timed-out frames without
 tearing down the device. Wait for exposure after occlusion. `present` treats
 suspension and occlusion as a skipped frame and retries a timeout once.
-A lost *device* requires recreation and new resources.
+A lost *device* requires recreation and new resources. The provider supplies
+the Win32 or Android display handle required by wgpu 31 and preserves the
+create-surface error text in the returned `GpuError`, so a failed surface names
+its cause instead of an empty message.
 
 ## Verification
 
 Run `python3 tests/check_gpu.py` with the provider configured (GB8). It
 compiles [both borrow conflicts](../tests/gpu/), executes the package and
 documentation tests, then reruns library tests with the provider environment.
+A library test's deliberate skip exits with status 10 and its `SKIP:` reason is
+reported; `--require-backend dx12` sets the ray and BC1 oracle selectors and
+fails when the requested backend is unavailable, while a DX12 ray test without
+DXC/SM6.5 reports that reason clearly. `tests/m06_conventions/` covers the
+match-arm borrow scope (`match_arm_borrow_not_in_sibling` and
+`match_arm_borrow_after_match_conflict`).
 The example checks WGSL matrix multiplication against `math.Matrix` (absolute
 tolerance 1e-5), shared-memory reduction, staging, an 8×8 triangle and a
 textured quad with a clipped overlay. Golden files store one row of eight

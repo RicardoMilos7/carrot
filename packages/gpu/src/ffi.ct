@@ -47,6 +47,8 @@ priv const KIND_QUERY_SET: u32 = 21
 priv const KIND_BLAS: u32 = 22
 priv const KIND_TLAS: u32 = 23
 priv const KIND_BLAS_GEOMETRY: u32 = 24
+priv const KIND_RT_PIPE: u32 = 25
+priv const KIND_RT_PASS: u32 = 26
 
 priv const ALPHA_PREMULTIPLIED: u32 = 0
 priv const ALPHA_STRAIGHT: u32 = 1
@@ -92,7 +94,7 @@ priv const BACKENDS: [i32; 5] = [
     wb.WGPUBackendType_OpenGLES,
 ]
 
-priv const FEATURES: [i32; 7] = [
+priv const FEATURES: [i32; 28] = [
     wb.WGPUFeatureName_TimestampQuery,
     wb.WGPUFeatureName_ShaderF16,
     wb.WGPUFeatureName_DepthClipControl,
@@ -100,6 +102,27 @@ priv const FEATURES: [i32; 7] = [
     wb.WGPUFeatureName_Float32Filterable,
     wb.WGPUFeatureName_IndirectFirstInstance,
     wb.WGPUNativeFeature_RayQuery,
+    wb.WGPUFeatureName_TextureComponentSwizzle,
+    wb.WGPUNativeFeature_RayTracingPipelines,
+    wb.WGPUNativeFeature_RayTracingPipelinesIndirect,
+    wb.WGPUNativeFeature_RayTracingInvocationReorder,
+    wb.WGPUNativeFeature_RayHitVertexReturn,
+    wb.WGPUFeatureName_Subgroups,
+    wb.WGPUNativeFeature_TextureBindingArray,
+    wb.WGPUNativeFeature_BufferBindingArray,
+    wb.WGPUNativeFeature_PipelineStatisticsQuery,
+    wb.WGPUNativeFeature_PolygonModeLine,
+    wb.WGPUNativeFeature_PolygonModePoint,
+    wb.WGPUNativeFeature_ConservativeRasterization,
+    wb.WGPUNativeFeature_ClearTexture,
+    wb.WGPUNativeFeature_Multiview,
+    wb.WGPUNativeFeature_ShaderF64,
+    wb.WGPUNativeFeature_ShaderInt64,
+    wb.WGPUNativeFeature_TimestampQueryInsideEncoders,
+    wb.WGPUNativeFeature_TimestampQueryInsidePasses,
+    wb.WGPUNativeFeature_AccelerationStructureBindingArray,
+    wb.WGPUNativeFeature_MemoryDecorationCoherent,
+    wb.WGPUNativeFeature_MemoryDecorationVolatile,
 ]
 
 priv const FORMATS: [i32; 5] = [
@@ -1053,6 +1076,10 @@ priv unsafe fn release_raw(kind: u32, raw: CPtr<CVoid>) {
         (*p).TlasRelease(raw as wb.WGPUTlas)
     } else if kind == KIND_BLAS_GEOMETRY {
         release_blas_geometry(raw)
+    } else if kind == KIND_RT_PIPE {
+        (*p).RayTracingPipelineRelease(raw as wb.WGPURayTracingPipeline)
+    } else if kind == KIND_RT_PASS {
+        (*p).RayTracingPassEncoderRelease(raw as wb.WGPURayTracingPassEncoder)
     }
 }
 
@@ -1367,7 +1394,7 @@ priv unsafe fn native_cgp_features(handle: CPtr<CVoid>): u32 {
         let obj = handle as CPtr<Object>
         let mut result: u32 = 0
         let mut i: usize = 0
-        while i < 7 {
+        while i < FEATURES.len() {
             let present = if !(*obj).ctx.is_null() {
                 (*p).DeviceHasFeature((*(*obj).ctx).device, FEATURES[i])
             } else {
@@ -1830,10 +1857,10 @@ priv unsafe fn open_device(job: CPtr<Job>) {
     (*ctx).adapter = (*adapter).raw as wb.WGPUAdapter
     (*p).InstanceAddRef((*ctx).instance)
     (*p).AdapterAddRef((*ctx).adapter)
-    let mut requested: [i32; 7] = [0; 7]
+    let mut requested: [i32; 28] = [0; 28]
     let mut required_count: usize = 0
     let mut i: usize = 0
-    while i < 7 {
+    while i < FEATURES.len() {
         if ((*job).required & (1 << (i as u32))) != 0 {
             requested[required_count] = FEATURES[i]
             required_count += 1
@@ -2274,6 +2301,7 @@ priv unsafe fn texture_levels(
     alpha: u32,
     levels: u32,
     samples: u32,
+    binding_dimension: i32,
 ): CPtr<CVoid> {
     unsafe {
         let ctx = (*(device as CPtr<Object>)).ctx
@@ -2331,6 +2359,16 @@ priv unsafe fn texture_levels(
         (*desc).mipLevelCount = levels
         (*desc).sampleCount = samples
         (*desc).usage = usage as wb.WGPUTextureUsage
+        let mut binding: wb.WGPUTextureBindingViewDimension = wb.WGPUTextureBindingViewDimension {
+            chain: wb.WGPUChainedStruct {
+                next: CPtr.null(),
+                sType: wb.WGPUSType_TextureBindingViewDimension,
+            },
+            textureBindingViewDimension: binding_dimension as wb.WGPUTextureViewDimension,
+        }
+        if binding_dimension != 0 {
+            (*desc).nextInChain = (&mut binding.chain) as CPtr<wb.WGPUChainedStruct>
+        }
         let tex = make_texture(ctx, desc, alpha)
         free(desc as CPtr<u8>)
         tex as CPtr<CVoid>
@@ -2345,7 +2383,22 @@ priv unsafe fn native_cgp_texture_config(
     usage: u32,
     alpha: u32,
 ): CPtr<CVoid> {
-    texture_levels(device, width, height, format, usage, alpha, 1, 1)
+    texture_levels(device, width, height, format, usage, alpha, 1, 1, 0)
+}
+
+priv unsafe fn native_cgp_texture_config_view(
+    device: CPtr<CVoid>,
+    width: u32,
+    height: u32,
+    format: u32,
+    usage: u32,
+    alpha: u32,
+    binding_dimension: i32,
+): CPtr<CVoid> {
+    if binding_dimension < wb.WGPUTextureViewDimension_1D || binding_dimension > wb.WGPUTextureViewDimension_3D {
+        return fail("unsupported texture binding view dimension")
+    }
+    texture_levels(device, width, height, format, usage, alpha, 1, 1, binding_dimension)
 }
 
 priv unsafe fn native_cgp_multisampled_color(
@@ -2367,6 +2420,7 @@ priv unsafe fn native_cgp_multisampled_color(
         alpha,
         1,
         COLOR_MSAA_SAMPLES,
+        0,
     )
 }
 
@@ -2388,6 +2442,7 @@ priv unsafe fn native_cgp_multisampled_depth(
         ALPHA_PREMULTIPLIED,
         1,
         COLOR_MSAA_SAMPLES,
+        0,
     )
 }
 
@@ -2401,7 +2456,7 @@ priv unsafe fn native_cgp_texture_mips(
     let usage: u32 = (
         wb.WGPUTextureUsage_TextureBinding | wb.WGPUTextureUsage_CopySrc | wb.WGPUTextureUsage_CopyDst
     ) as u32
-    texture_levels(device, width, height, 0, usage, alpha, levels, 1)
+    texture_levels(device, width, height, 0, usage, alpha, levels, 1, 0)
 }
 
 priv unsafe fn packed_sample_data_ok(
@@ -2637,6 +2692,70 @@ priv unsafe fn native_cgp_view(texture: CPtr<CVoid>): CPtr<CVoid> {
         let p = procs_ptr()
         (*p).TextureViewAddRef((*tex).view)
         let view = wrap(ctx, KIND_VIEW, (*tex).view as CPtr<CVoid>)
+        if !view.is_null() {
+            (*view).format = (*tex).format
+            (*view).usage = (*tex).usage
+            (*view).mip_count = (*tex).mip_count
+            (*view).sample_count = (*tex).sample_count
+        }
+        view as CPtr<CVoid>
+    }
+}
+
+priv unsafe fn native_cgp_texture_binding_view_dimension(texture: CPtr<CVoid>): i32 {
+    unsafe {
+        let tex = texture as CPtr<Object>
+        if !alive((*tex).ctx) {
+            return 0
+        }
+        let p = procs_ptr()
+        (*p).TextureGetTextureBindingViewDimension((*tex).raw as wb.WGPUTexture) as i32
+    }
+}
+
+priv unsafe fn native_cgp_view_swizzle(
+    texture: CPtr<CVoid>,
+    red: i32,
+    green: i32,
+    blue: i32,
+    alpha: i32,
+): CPtr<CVoid> {
+    unsafe {
+        let tex = texture as CPtr<Object>
+        let ctx = (*tex).ctx
+        if !alive(ctx) {
+            return CPtr.null()
+        }
+        if (*tex).view.is_null() || (*tex).sample_count != 1 {
+            return fail("copy-only or multisampled color texture has no public view")
+        }
+        if red < 1 || red > 6 || green < 1 || green > 6 || blue < 1 || blue > 6 || alpha < 1 || alpha > 6 {
+            return fail("swizzle components must select zero, one, R, G, B or A")
+        }
+        let p = procs_ptr()
+        if (*p).DeviceHasFeature((*(*tex).ctx).device, wb.WGPUFeatureName_TextureComponentSwizzle) == 0 {
+            return fail("texture_component_swizzle is not enabled on this device")
+        }
+        let desc = calloc(1, wb.WGPUTextureViewDescriptor.size()) as CPtr<wb.WGPUTextureViewDescriptor>
+        if desc.is_null() {
+            return fail("out of memory creating texture view")
+        }
+        let mut swizzle = wb.WGPUTextureComponentSwizzleDescriptor {
+            chain: wb.WGPUChainedStruct {
+                next: CPtr.null(),
+                sType: wb.WGPUSType_TextureComponentSwizzleDescriptor,
+            },
+            swizzle: wb.WGPUTextureComponentSwizzle {
+                r: red as wb.WGPUComponentSwizzle,
+                g: green as wb.WGPUComponentSwizzle,
+                b: blue as wb.WGPUComponentSwizzle,
+                a: alpha as wb.WGPUComponentSwizzle,
+            },
+        }
+        (*desc).nextInChain = (&mut swizzle.chain) as CPtr<wb.WGPUChainedStruct>
+        let raw = (*p).TextureCreateView((*tex).raw as wb.WGPUTexture, desc)
+        free(desc as CPtr<u8>)
+        let view = wrap(ctx, KIND_VIEW, raw as CPtr<CVoid>)
         if !view.is_null() {
             (*view).format = (*tex).format
             (*view).usage = (*tex).usage
@@ -3705,6 +3824,17 @@ priv unsafe fn native_cgp_draw(
     cgp_draw_filtered(device, target, atlas, instances, count, background, clear, 0)
 }
 
+priv unsafe fn surface_created(p: CPtr<wp.WgpuProcs>, raw: wb.WGPUSurface): CPtr<CVoid> {
+    if !raw.is_null() {
+        return raw as CPtr<CVoid>
+    }
+    let message = (*p).InstanceGetLastError()
+    if message.is_null() || *(message) == 0 {
+        return fail("surface creation failed")
+    }
+    fail_c(message)
+}
+
 priv unsafe fn native_surface(ctx: CPtr<Context>, platform: i32, display: u64, window: u64): CPtr<CVoid> {
     let p = procs_ptr()
     let desc = calloc(1, wb.WGPUSurfaceDescriptor.size()) as CPtr<wb.WGPUSurfaceDescriptor>
@@ -3721,7 +3851,7 @@ priv unsafe fn native_surface(ctx: CPtr<Context>, platform: i32, display: u64, w
         let raw = (*p).InstanceCreateSurface((*ctx).instance, desc)
         free(desc as CPtr<u8>)
         free(source as CPtr<u8>)
-        return raw as CPtr<CVoid>
+        return surface_created(p, raw)
     }
     if APPLE {
         if platform != METAL_LAYER {
@@ -3735,7 +3865,7 @@ priv unsafe fn native_surface(ctx: CPtr<Context>, platform: i32, display: u64, w
         let raw = (*p).InstanceCreateSurface((*ctx).instance, desc)
         free(desc as CPtr<u8>)
         free(source as CPtr<u8>)
-        return raw as CPtr<CVoid>
+        return surface_created(p, raw)
     }
     if os == Os.Android {
         if platform != ANDROID_WINDOW {
@@ -3752,7 +3882,7 @@ priv unsafe fn native_surface(ctx: CPtr<Context>, platform: i32, display: u64, w
         let raw = (*p).InstanceCreateSurface((*ctx).instance, desc)
         free(desc as CPtr<u8>)
         free(source as CPtr<u8>)
-        return raw as CPtr<CVoid>
+        return surface_created(p, raw)
     }
     if display == 0 {
         free(desc as CPtr<u8>)
@@ -3767,7 +3897,7 @@ priv unsafe fn native_surface(ctx: CPtr<Context>, platform: i32, display: u64, w
         let raw = (*p).InstanceCreateSurface((*ctx).instance, desc)
         free(desc as CPtr<u8>)
         free(source as CPtr<u8>)
-        return raw as CPtr<CVoid>
+        return surface_created(p, raw)
     }
     if platform == 4 {
         let source = calloc(1, wb.WGPUSurfaceSourceXCBWindow.size()) as CPtr<wb.WGPUSurfaceSourceXCBWindow>
@@ -3778,7 +3908,7 @@ priv unsafe fn native_surface(ctx: CPtr<Context>, platform: i32, display: u64, w
         let raw = (*p).InstanceCreateSurface((*ctx).instance, desc)
         free(desc as CPtr<u8>)
         free(source as CPtr<u8>)
-        return raw as CPtr<CVoid>
+        return surface_created(p, raw)
     }
     if platform == 5 {
         let source = calloc(1, wb.WGPUSurfaceSourceWaylandSurface.size()) as CPtr<wb.WGPUSurfaceSourceWaylandSurface>
@@ -3789,7 +3919,7 @@ priv unsafe fn native_surface(ctx: CPtr<Context>, platform: i32, display: u64, w
         let raw = (*p).InstanceCreateSurface((*ctx).instance, desc)
         free(desc as CPtr<u8>)
         free(source as CPtr<u8>)
-        return raw as CPtr<CVoid>
+        return surface_created(p, raw)
     }
     free(desc as CPtr<u8>)
     fail("expected an Xlib, XCB or Wayland window")
@@ -4507,6 +4637,7 @@ priv unsafe fn native_cgp_blas_triangles(
         if !out.is_null() {
             (*out).format = 1
             (*out).size = count as u64
+            (*out).usage = flags
         }
         out as CPtr<CVoid>
     }
@@ -4580,6 +4711,7 @@ priv unsafe fn native_cgp_blas_aabbs(
         if !out.is_null() {
             (*out).format = 2
             (*out).size = count as u64
+            (*out).usage = flags
         }
         out as CPtr<CVoid>
     }
@@ -4902,13 +5034,15 @@ priv unsafe fn native_cgp_build_tlas(encoder: CPtr<CVoid>, tlas: CPtr<CVoid>): i
     }
 }
 
-priv unsafe fn native_cgp_tlas_set_instance(
+priv unsafe fn native_cgp_tlas_set_instance_ex(
     tlas: CPtr<CVoid>,
     index: u32,
     blas: CPtr<CVoid>,
     transform: CPtr<f32>,
     custom_data: u32,
     mask: u32,
+    intersection_index: u32,
+    flags: u64,
 ): i32 {
     unsafe {
         let t = tlas as CPtr<Object>
@@ -4933,18 +5067,28 @@ priv unsafe fn native_cgp_tlas_set_instance(
             let _ = fail("TLAS instance custom data must fit in 24 bits")
             return 0
         }
+        if intersection_index >= 16777216 {
+            let _ = fail("TLAS instance intersection index must fit in 24 bits")
+            return 0
+        }
+        if (flags & !7) != 0 {
+            let _ = fail("unknown TLAS instance flag")
+            return 0
+        }
         if transform.is_null() {
             let _ = fail("TLAS instance transform is missing")
             return 0
         }
         let p = procs_ptr()
-        let status = (*p).TlasSetInstance(
+        let status = (*p).TlasSetInstanceEx(
             (*t).raw as wb.WGPUTlas,
             index,
             (*b).raw as wb.WGPUBlas,
             transform,
             custom_data,
             mask,
+            intersection_index,
+            flags,
         )
         if status != wb.WGPUStatus_Success {
             let _ = fail("provider rejected the acceleration structure instance")
@@ -4952,6 +5096,17 @@ priv unsafe fn native_cgp_tlas_set_instance(
         }
         1
     }
+}
+
+priv unsafe fn native_cgp_tlas_set_instance(
+    tlas: CPtr<CVoid>,
+    index: u32,
+    blas: CPtr<CVoid>,
+    transform: CPtr<f32>,
+    custom_data: u32,
+    mask: u32,
+): i32 {
+    native_cgp_tlas_set_instance_ex(tlas, index, blas, transform, custom_data, mask, 0, 0)
 }
 
 priv unsafe fn native_cgp_tlas_clear_instance(tlas: CPtr<CVoid>, index: u32): i32 {
@@ -6232,7 +6387,9 @@ priv unsafe fn native_cgp_pipeline_group(pipeline: CPtr<CVoid>, index: u32): CPt
             }
         }
         let p = procs_ptr()
-        let raw = if (*obj).kind == KIND_COMPUTE_PIPE {
+        let raw = if (*obj).kind == KIND_RT_PIPE {
+            (*p).RayTracingPipelineGetBindGroupLayout((*obj).raw as wb.WGPURayTracingPipeline, index)
+        } else if (*obj).kind == KIND_COMPUTE_PIPE {
             (*p).ComputePipelineGetBindGroupLayout((*obj).raw as wb.WGPUComputePipeline, index)
         } else {
             (*p).RenderPipelineGetBindGroupLayout((*obj).raw as wb.WGPURenderPipeline, index)
@@ -6322,7 +6479,9 @@ priv unsafe fn native_cgp_group_offsets(
             let _ = fail("write-only storage texture groups are compute-only")
             return 0
         }
-        if ((*obj).flags & HAS_DYNAMIC_STORAGE_BUFFER) != 0 && (*record).kind != KIND_COMPUTE_PASS {
+        if ((*obj).flags & HAS_DYNAMIC_STORAGE_BUFFER) != 0
+            && (*record).kind != KIND_COMPUTE_PASS
+            && (*record).kind != KIND_RT_PASS {
             let _ = fail("writable dynamic storage buffer groups are compute-only")
             return 0
         }
@@ -6365,6 +6524,14 @@ priv unsafe fn native_cgp_group_offsets(
                 index,
                 (*obj).raw as wb.WGPUBindGroup,
                 count as u64,
+                offsets,
+            )
+        } else if (*record).kind == KIND_RT_PASS {
+            (*p).RayTracingPassEncoderSetBindGroup(
+                (*record).raw as wb.WGPURayTracingPassEncoder,
+                index,
+                (*obj).raw as wb.WGPUBindGroup,
+                count,
                 offsets,
             )
         } else {
@@ -6424,6 +6591,8 @@ priv unsafe fn native_cgp_end(pass: CPtr<CVoid>): i32 {
         let p = procs_ptr()
         if (*record).kind == KIND_COMPUTE_PASS {
             (*p).ComputePassEncoderEnd((*record).raw as wb.WGPUComputePassEncoder)
+        } else if (*record).kind == KIND_RT_PASS {
+            (*p).RayTracingPassEncoderEnd((*record).raw as wb.WGPURayTracingPassEncoder)
         } else {
             (*p).RenderPassEncoderEnd((*record).raw as wb.WGPURenderPassEncoder)
         }
@@ -8066,6 +8235,33 @@ priv unsafe fn cgp_tlas_set_instance(
     }
 }
 
+priv unsafe fn cgp_tlas_set_instance_ex(
+    tlas: CPtr<CVoid>,
+    index: u32,
+    blas: CPtr<CVoid>,
+    transform: CPtr<f32>,
+    custom_data: u32,
+    mask: u32,
+    intersection_index: u32,
+    flags: u64,
+): i32 {
+    if web.WEBGPU {
+        web.web_fail("ray queries and acceleration structures are unavailable on wasm32-browser")
+        0
+    } else {
+        native_cgp_tlas_set_instance_ex(
+            tlas,
+            index,
+            blas,
+            transform,
+            custom_data,
+            mask,
+            intersection_index,
+            flags,
+        )
+    }
+}
+
 priv unsafe fn cgp_tlas_clear_instance(tlas: CPtr<CVoid>, index: u32): i32 {
     if web.WEBGPU {
         web.web_fail("ray queries and acceleration structures are unavailable on wasm32-browser")
@@ -9249,5 +9445,486 @@ priv unsafe fn cgp_indirect(pass: CPtr<CVoid>, buffer: CPtr<CVoid>, offset: u64,
         web_core.cgp_indirect(pass, buffer, offset, indexed)
     } else {
         native_cgp_indirect(pass, buffer, offset, indexed)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Texture swizzle, explicit binding view dimension and BLAS compaction.
+// ---------------------------------------------------------------------------
+
+priv unsafe fn cgp_texture_config_view(
+    device: CPtr<CVoid>,
+    width: u32,
+    height: u32,
+    format: u32,
+    usage: u32,
+    alpha: u32,
+    binding_dimension: i32,
+): CPtr<CVoid> {
+    if web.WEBGPU {
+        web.web_fail("explicit texture binding view dimensions are unavailable on wasm32-browser")
+        CPtr.null()
+    } else {
+        native_cgp_texture_config_view(device, width, height, format, usage, alpha, binding_dimension)
+    }
+}
+
+priv unsafe fn cgp_texture_binding_view_dimension(texture: CPtr<CVoid>): i32 {
+    if web.WEBGPU {
+        web.web_fail("texture binding view dimensions are unavailable on wasm32-browser")
+        0
+    } else {
+        native_cgp_texture_binding_view_dimension(texture)
+    }
+}
+
+priv unsafe fn cgp_view_swizzle(
+    texture: CPtr<CVoid>,
+    red: i32,
+    green: i32,
+    blue: i32,
+    alpha: i32,
+): CPtr<CVoid> {
+    if web.WEBGPU {
+        web.web_fail("texture component swizzle is unavailable on wasm32-browser")
+        CPtr.null()
+    } else {
+        native_cgp_view_swizzle(texture, red, green, blue, alpha)
+    }
+}
+
+priv c fn on_blas_compaction(
+    status: wb.WGPUBlasCompactionStatus,
+    message: wb.WGPUStringView,
+    userdata1: CPtr<CVoid>,
+    userdata2: CPtr<CVoid>,
+) {
+    unsafe {
+        let _ = status
+        let _ = message
+        let _ = userdata1
+        let _ = userdata2
+    }
+}
+
+priv unsafe fn native_cgp_blas_prepare_compaction(blas: CPtr<CVoid>): i32 {
+    unsafe {
+        let b = blas as CPtr<Object>
+        if b.is_null() || (*b).kind != KIND_BLAS || (*b).ctx.is_null() {
+            let _ = fail("expected a bottom-level acceleration structure")
+            return 0
+        }
+        let ctx = (*b).ctx
+        if !alive(ctx) {
+            return 0
+        }
+        if ((*b).usage & 2) == 0 {
+            let _ = fail("BLAS was created without allow_compaction")
+            return 0
+        }
+        let p = procs_ptr()
+        let info = wb.WGPUBlasCompactionCallbackInfo {
+            nextInChain: CPtr.null(),
+            mode: wb.WGPUCallbackMode_AllowProcessEvents,
+            callback: on_blas_compaction,
+            userdata1: CPtr.null(),
+            userdata2: CPtr.null(),
+        }
+        let _ = (*p).BlasPrepareCompaction((*b).raw as wb.WGPUBlas, info)
+        if healthy(ctx) {
+            1
+        } else {
+            0
+        }
+    }
+}
+
+priv unsafe fn native_cgp_blas_ready(blas: CPtr<CVoid>): i32 {
+    unsafe {
+        let b = blas as CPtr<Object>
+        if b.is_null() || (*b).kind != KIND_BLAS || (*b).ctx.is_null() {
+            let _ = fail("expected a bottom-level acceleration structure")
+            return 0
+        }
+        if !alive((*b).ctx) {
+            return 0
+        }
+        let p = procs_ptr()
+        if (*p).BlasIsReadyForCompaction((*b).raw as wb.WGPUBlas) != 0 {
+            1
+        } else {
+            0
+        }
+    }
+}
+
+priv unsafe fn native_cgp_queue_compact_blas(queue: CPtr<CVoid>, blas: CPtr<CVoid>): CPtr<CVoid> {
+    unsafe {
+        let q = queue as CPtr<Object>
+        let b = blas as CPtr<Object>
+        if q.is_null() || (*q).kind != KIND_QUEUE || b.is_null() || (*b).kind != KIND_BLAS || (*q).ctx.is_null() {
+            let _ = fail("expected a queue and bottom-level acceleration structure")
+            return CPtr.null()
+        }
+        let ctx = (*q).ctx
+        if !alive(ctx) || !same_device(ctx, b) {
+            return CPtr.null()
+        }
+        let p = procs_ptr()
+        if (*p).BlasIsReadyForCompaction((*b).raw as wb.WGPUBlas) == 0 {
+            let _ = fail("BLAS is not ready for compaction; prepare it and poll the device first")
+            return CPtr.null()
+        }
+        let raw = (*p).QueueCompactBlas((*q).raw as wb.WGPUQueue, (*b).raw as wb.WGPUBlas)
+        if raw.is_null() {
+            let _ = fail("provider could not compact the acceleration structure")
+            return CPtr.null()
+        }
+        let out = wrap(ctx, KIND_BLAS, raw as CPtr<CVoid>)
+        if !out.is_null() {
+            (*out).format = (*b).format
+            (*out).size = (*b).size
+            (*out).usage = if ((*b).usage & 2) != 0 { (*b).usage - 2 } else { (*b).usage }
+        }
+        out as CPtr<CVoid>
+    }
+}
+
+priv unsafe fn cgp_blas_prepare_compaction(blas: CPtr<CVoid>): i32 {
+    if web.WEBGPU {
+        web.web_fail("acceleration structure compaction is unavailable on wasm32-browser")
+        0
+    } else {
+        native_cgp_blas_prepare_compaction(blas)
+    }
+}
+
+priv unsafe fn cgp_blas_ready(blas: CPtr<CVoid>): i32 {
+    if web.WEBGPU {
+        web.web_fail("acceleration structure compaction is unavailable on wasm32-browser")
+        0
+    } else {
+        native_cgp_blas_ready(blas)
+    }
+}
+
+priv unsafe fn cgp_queue_compact_blas(queue: CPtr<CVoid>, blas: CPtr<CVoid>): CPtr<CVoid> {
+    if web.WEBGPU {
+        web.web_fail("acceleration structure compaction is unavailable on wasm32-browser")
+        CPtr.null()
+    } else {
+        native_cgp_queue_compact_blas(queue, blas)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Ray tracing pipelines and passes.
+// ---------------------------------------------------------------------------
+
+priv struct RtStageIn : C, Copy {
+    module: CPtr<CVoid>,
+    entry: CPtr<u8>,
+    entry_len: usize,
+}
+
+priv struct RtIntersectionIn : C, Copy {
+    closest: RtStageIn,
+    any_hit: RtStageIn,
+    has_any: u32,
+    pad: u32,
+}
+
+priv unsafe fn set_rt_stage(
+    out: CPtr<wb.WGPURayTracingStage>,
+    wire: RtStageIn,
+    ctx: CPtr<Context>,
+): bool {
+    unsafe {
+        if wire.module.is_null() || wire.entry.is_null() || wire.entry_len == 0 {
+            let _ = fail("ray tracing stage requires a shader module and entry point")
+            return false
+        }
+        let module = wire.module as CPtr<Object>
+        if module.is_null() || (*module).kind != KIND_SHADER || !same_device(ctx, module) {
+            let _ = fail("ray tracing stage shader must belong to the same device")
+            return false
+        }
+        (*out).nextInChain = CPtr.null()
+        (*out).module = (*module).raw as wb.WGPUShaderModule
+        (*out).entryPoint = wb.WGPUStringView {
+            data: wire.entry as CPtr<CChar>,
+            length: wire.entry_len,
+        }
+        (*out).constantCount = 0
+        (*out).constants = CPtr.null()
+        true
+    }
+}
+
+priv unsafe fn native_cgp_rt_pipeline(
+    device: CPtr<CVoid>,
+    layout: CPtr<CVoid>,
+    ray: CPtr<RtStageIn>,
+    miss: CPtr<RtStageIn>,
+    intersections: CPtr<RtIntersectionIn>,
+    count: usize,
+    max_depth: u32,
+): CPtr<CVoid> {
+    unsafe {
+        let dev = device as CPtr<Object>
+        if dev.is_null() || (*dev).kind != KIND_DEVICE || (*dev).ctx.is_null() {
+            return fail("expected a GPU device")
+        }
+        let ctx = (*dev).ctx
+        if !alive(ctx) {
+            return CPtr.null()
+        }
+        if ray.is_null() || miss.is_null() || count > 65536 || (count > 0 && intersections.is_null()) {
+            return fail("invalid ray tracing pipeline descriptor")
+        }
+        let mut layout_obj: CPtr<Object> = CPtr.null()
+        if !layout.is_null() {
+            layout_obj = layout as CPtr<Object>
+            if (*layout_obj).kind != KIND_PIPE_LAYOUT || !same_device(ctx, layout_obj) {
+                return fail("ray tracing pipeline layout must belong to the same device")
+            }
+        }
+        let desc = calloc(1, wb.WGPURayTracingPipelineDescriptor.size()) as CPtr<wb.WGPURayTracingPipelineDescriptor>
+        if desc.is_null() {
+            return fail("out of memory creating ray tracing pipeline")
+        }
+        (*desc).nextInChain = CPtr.null()
+        (*desc).layout = if layout_obj.is_null() { CPtr.null() } else { (*layout_obj).raw as wb.WGPUPipelineLayout }
+        if !set_rt_stage((&mut (*desc).rayGeneration) as CPtr<wb.WGPURayTracingStage>, *ray, ctx) {
+            free(desc as CPtr<u8>)
+            return CPtr.null()
+        }
+        if !set_rt_stage((&mut (*desc).miss) as CPtr<wb.WGPURayTracingStage>, *miss, ctx) {
+            free(desc as CPtr<u8>)
+            return CPtr.null()
+        }
+        let mut entries: CPtr<wb.WGPURayTracingIntersectionDescriptor> = CPtr.null()
+        if count > 0 {
+            entries = calloc(count, wb.WGPURayTracingIntersectionDescriptor.size()) as CPtr<
+                wb.WGPURayTracingIntersectionDescriptor,
+            >
+            if entries.is_null() {
+                free(desc as CPtr<u8>)
+                return fail("out of memory creating ray tracing shader binding table")
+            }
+            let mut i: usize = 0
+            while i < count {
+                let input = *(intersections + i)
+                let entry = entries + i
+                if !set_rt_stage((&mut (*entry).closestHit) as CPtr<wb.WGPURayTracingStage>, input.closest, ctx) {
+                    free(entries as CPtr<u8>)
+                    free(desc as CPtr<u8>)
+                    return CPtr.null()
+                }
+                if input.has_any != 0 {
+                    if !set_rt_stage((&mut (*entry).anyHit) as CPtr<wb.WGPURayTracingStage>, input.any_hit, ctx) {
+                        free(entries as CPtr<u8>)
+                        free(desc as CPtr<u8>)
+                        return CPtr.null()
+                    }
+                    (*entry).hasAnyHit = 1
+                } else {
+                    (*entry).hasAnyHit = 0
+                }
+                i += 1
+            }
+        }
+        (*desc).shaderBindingTable.entries = entries
+        (*desc).shaderBindingTable.entryCount = count
+        (*desc).maxRecursionDepth = max_depth
+        let p = procs_ptr()
+        let raw = (*p).DeviceCreateRayTracingPipeline((*ctx).device, desc)
+        free(entries as CPtr<u8>)
+        free(desc as CPtr<u8>)
+        if raw.is_null() {
+            let _ = fail("provider rejected the ray tracing pipeline (missing feature or shader entry point)")
+            return CPtr.null()
+        }
+        let out = wrap(ctx, KIND_RT_PIPE, raw as CPtr<CVoid>)
+        if !out.is_null() && !layout_obj.is_null() {
+            (*out).parent = retain(layout_obj)
+        }
+        out as CPtr<CVoid>
+    }
+}
+
+priv unsafe fn native_cgp_rt_pass(encoder: CPtr<CVoid>): CPtr<CVoid> {
+    unsafe {
+        let cmd = encoder as CPtr<Object>
+        if cmd.is_null() || (*cmd).kind != KIND_ENCODER || (*cmd).ctx.is_null() {
+            let _ = fail("expected a command encoder")
+            return CPtr.null()
+        }
+        let ctx = (*cmd).ctx
+        if !alive(ctx) {
+            return CPtr.null()
+        }
+        let desc = calloc(1, wb.WGPURayTracingPassDescriptor.size()) as CPtr<wb.WGPURayTracingPassDescriptor>
+        if desc.is_null() {
+            return fail("out of memory beginning ray tracing pass")
+        }
+        (*desc).nextInChain = CPtr.null()
+        let p = procs_ptr()
+        let raw = (*p).CommandEncoderBeginRayTracingPass((*cmd).raw as wb.WGPUCommandEncoder, desc)
+        free(desc as CPtr<u8>)
+        let pass = wrap(ctx, KIND_RT_PASS, raw as CPtr<CVoid>)
+        if !pass.is_null() {
+            (*pass).parent = retain(cmd)
+        }
+        pass as CPtr<CVoid>
+    }
+}
+
+priv unsafe fn native_cgp_rt_set_pipeline(pass: CPtr<CVoid>, pipeline: CPtr<CVoid>): i32 {
+    unsafe {
+        let record = pass as CPtr<Object>
+        let pipe = pipeline as CPtr<Object>
+        if record.is_null()
+            || (*record).kind != KIND_RT_PASS
+            || pipe.is_null()
+            || (*pipe).kind != KIND_RT_PIPE
+            || (*record).ctx.is_null() {
+            let _ = fail("expected a ray tracing pass and pipeline")
+            return 0
+        }
+        if !same_device((*record).ctx, pipe) || !alive((*record).ctx) {
+            return 0
+        }
+        let p = procs_ptr()
+        (*p).RayTracingPassEncoderSetPipeline(
+            (*record).raw as wb.WGPURayTracingPassEncoder,
+            (*pipe).raw as wb.WGPURayTracingPipeline,
+        )
+        (*record).flags = (*record).flags | HAS_PIPELINE
+        if healthy((*record).ctx) {
+            1
+        } else {
+            0
+        }
+    }
+}
+
+priv unsafe fn native_cgp_rt_trace(pass: CPtr<CVoid>, x: u32, y: u32, z: u32): i32 {
+    unsafe {
+        let record = pass as CPtr<Object>
+        if record.is_null() || (*record).kind != KIND_RT_PASS || (*record).ctx.is_null() {
+            let _ = fail("expected a ray tracing pass")
+            return 0
+        }
+        let ctx = (*record).ctx
+        if !alive(ctx) {
+            return 0
+        }
+        if ((*record).flags & HAS_PIPELINE) == 0 {
+            let _ = fail("set a ray tracing pipeline before tracing rays")
+            return 0
+        }
+        let p = procs_ptr()
+        (*p).RayTracingPassEncoderTraceRays((*record).raw as wb.WGPURayTracingPassEncoder, x, y, z)
+        if healthy(ctx) {
+            1
+        } else {
+            0
+        }
+    }
+}
+
+priv unsafe fn native_cgp_rt_trace_indirect(pass: CPtr<CVoid>, buffer: CPtr<CVoid>, offset: u64): i32 {
+    unsafe {
+        let record = pass as CPtr<Object>
+        let args = buffer as CPtr<Object>
+        if record.is_null() || (*record).kind != KIND_RT_PASS || args.is_null() || (*args).kind != KIND_BUFFER {
+            let _ = fail("expected a ray tracing pass and indirect buffer")
+            return 0
+        }
+        let ctx = (*record).ctx
+        if !alive(ctx) || !same_device(ctx, args) {
+            return 0
+        }
+        if ((*record).flags & HAS_PIPELINE) == 0 {
+            let _ = fail("set a ray tracing pipeline before tracing rays")
+            return 0
+        }
+        if ((*args).usage & wb.WGPUBufferUsage_Indirect) == 0 || (offset % 4) != 0 || !range_ok(args, offset, 12) {
+            let _ = fail("expected aligned 12-byte indirect arguments in an Indirect buffer")
+            return 0
+        }
+        let p = procs_ptr()
+        (*p).RayTracingPassEncoderTraceRaysIndirect(
+            (*record).raw as wb.WGPURayTracingPassEncoder,
+            (*args).raw as wb.WGPUBuffer,
+            offset,
+        )
+        if healthy(ctx) {
+            1
+        } else {
+            0
+        }
+    }
+}
+
+priv unsafe fn cgp_rt_pipeline(
+    device: CPtr<CVoid>,
+    layout: CPtr<CVoid>,
+    ray: CPtr<CVoid>,
+    miss: CPtr<CVoid>,
+    intersections: CPtr<CVoid>,
+    count: usize,
+    max_depth: u32,
+): CPtr<CVoid> {
+    if web.WEBGPU {
+        web.web_fail("ray tracing pipelines are unavailable on wasm32-browser")
+        CPtr.null()
+    } else {
+        native_cgp_rt_pipeline(
+            device,
+            layout,
+            ray as CPtr<RtStageIn>,
+            miss as CPtr<RtStageIn>,
+            intersections as CPtr<RtIntersectionIn>,
+            count,
+            max_depth,
+        )
+    }
+}
+
+priv unsafe fn cgp_rt_pass(encoder: CPtr<CVoid>): CPtr<CVoid> {
+    if web.WEBGPU {
+        web.web_fail("ray tracing pipelines are unavailable on wasm32-browser")
+        CPtr.null()
+    } else {
+        native_cgp_rt_pass(encoder)
+    }
+}
+
+priv unsafe fn cgp_rt_set_pipeline(pass: CPtr<CVoid>, pipeline: CPtr<CVoid>): i32 {
+    if web.WEBGPU {
+        web.web_fail("ray tracing pipelines are unavailable on wasm32-browser")
+        0
+    } else {
+        native_cgp_rt_set_pipeline(pass, pipeline)
+    }
+}
+
+priv unsafe fn cgp_rt_trace(pass: CPtr<CVoid>, x: u32, y: u32, z: u32): i32 {
+    if web.WEBGPU {
+        web.web_fail("ray tracing pipelines are unavailable on wasm32-browser")
+        0
+    } else {
+        native_cgp_rt_trace(pass, x, y, z)
+    }
+}
+
+priv unsafe fn cgp_rt_trace_indirect(pass: CPtr<CVoid>, buffer: CPtr<CVoid>, offset: u64): i32 {
+    if web.WEBGPU {
+        web.web_fail("ray tracing pipelines are unavailable on wasm32-browser")
+        0
+    } else {
+        native_cgp_rt_trace_indirect(pass, buffer, offset)
     }
 }

@@ -282,8 +282,11 @@ window also needs to draw while the user drags its edge. The callback runs from
 inside the platform's resize loop for each new size: query `metrics`, lay out and
 present the window there, and return `true` when it presented. That size is then
 not reported again as a `Resize` event. Return `false` when nothing was presented,
-and do not poll the queue or open or close a window from inside the callback. On
-X11 and Wayland a resize arrives as an ordinary event instead.
+and do not poll the queue or open or close a window from inside the callback. The
+callback is taken by value and never stored after the call, so a closure can
+borrow local state from your loop, such as `app.draw(id)`:
+`next_event_live(16, |id: WindowId|: bool { app.draw(id) })`. On X11 and Wayland a
+resize arrives as an ordinary event instead.
 
 - **Live geometry:** `geometry()` reports the client size, optional
   desktop position, and observed maximized, minimized, fullscreen, always-on-top and

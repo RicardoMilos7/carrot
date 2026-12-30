@@ -1,9 +1,13 @@
 """Host-side tests of smoke.py: they need neither an SDK nor a device."""
 
+import os
 from pathlib import Path
 import struct
 import sys
+import tempfile
+import types
 import unittest
+from unittest import mock
 import zlib
 
 HERE = Path(__file__).resolve().parent
@@ -107,6 +111,128 @@ class Provider(unittest.TestCase):
     def test_an_unknown_triple_is_refused(self):
         with self.assertRaises(SystemExit):
             provider.resolve_target("riscv64-unknown-linux-gnu")
+
+    def test_host_triples_pick_the_platform_artifact(self):
+        cases = [
+            ("win32", "AMD64", "windows-x86_64-msvc", "wgpu_native.dll"),
+            ("win32", "ARM64", "windows-aarch64-msvc", "wgpu_native.dll"),
+            ("linux", "x86_64", "linux-x86_64", "libwgpu_native.so"),
+            ("linux", "aarch64", "linux-aarch64", "libwgpu_native.so"),
+            ("darwin", "arm64", "macos-aarch64", "libwgpu_native.dylib"),
+            ("darwin", "x86_64", "macos-x86_64", "libwgpu_native.dylib"),
+        ]
+        for system, machine, target, library in cases:
+            with (self.subTest(system=system, machine=machine),
+                  mock.patch.object(provider, "platform", types.SimpleNamespace(machine=lambda machine=machine: machine)),
+                  mock.patch.object(provider, "sys", types.SimpleNamespace(platform=system))):
+                self.assertEqual(provider.resolve_target(), (target, library))
+        with (mock.patch.object(provider, "platform", types.SimpleNamespace(machine=lambda: "x86_64")),
+              mock.patch.object(provider, "sys", types.SimpleNamespace(platform="freebsd"))):
+            with self.assertRaises(SystemExit) as error:
+                provider.resolve_target()
+            self.assertIn("No wgpu provider build", str(error.exception))
+
+    def test_build_forwards_every_target_and_chooses_the_crate_type(self):
+        for triple, (_target, library) in provider.TRIPLE_TO_TARGET.items():
+            with self.subTest(triple=triple), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                calls = []
+
+                def fake_run(command, cwd=None, **options):
+                    calls.append((command, cwd, options))
+                    if "--target" in command:
+                        artifact = root / command[command.index("--target") + 1] / "release" / library
+                    else:
+                        artifact = root / "release" / library
+                    artifact.parent.mkdir(parents=True, exist_ok=True)
+                    artifact.write_bytes(b"provider:" + library.encode())
+                    return types.SimpleNamespace(returncode=0)
+
+                with (mock.patch.dict(os.environ, {"CARGO": "cargo-test", "CARGO_TARGET_DIR": str(root)}, clear=False),
+                      mock.patch.object(provider.subprocess, "run", side_effect=fake_run)):
+                    artifact = provider.build(triple, library)
+                self.assertEqual(len(calls), 1)
+                command, cwd, options = calls[0]
+                self.assertEqual(cwd, provider.ROOT)
+                self.assertEqual(options, {})
+                self.assertEqual(command[:7], [
+                    "cargo-test", "rustc", "--lib", "--release", "-p", "carrot_gpu_provider", "--crate-type",
+                ])
+                self.assertEqual(command[7], "staticlib" if library.endswith(".a") else "cdylib")
+                self.assertEqual(command[8:], ["--target", triple])
+                self.assertEqual(artifact, root / triple / "release" / library)
+                self.assertEqual(artifact.read_bytes(), b"provider:" + library.encode())
+
+    def test_host_build_has_no_target_flag(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            calls = []
+
+            def fake_run(command, cwd=None, **options):
+                calls.append(command)
+                artifact = root / "release" / "wgpu_native.dll"
+                artifact.parent.mkdir(parents=True, exist_ok=True)
+                artifact.write_bytes(b"host")
+                return types.SimpleNamespace(returncode=0)
+
+            with (mock.patch.dict(os.environ, {"CARGO_TARGET_DIR": str(root)}, clear=False),
+                  mock.patch.object(provider.subprocess, "run", side_effect=fake_run)):
+                artifact = provider.build(None, "wgpu_native.dll")
+            self.assertEqual(artifact, root / "release" / "wgpu_native.dll")
+            self.assertEqual(calls[0][:8], [
+                os.environ.get("CARGO", "cargo"), "rustc", "--lib", "--release", "-p",
+                "carrot_gpu_provider", "--crate-type", "cdylib",
+            ])
+            self.assertNotIn("--target", calls[0])
+
+    def test_build_failure_and_missing_artifact_are_errors(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with (mock.patch.dict(os.environ, {"CARGO_TARGET_DIR": str(root)}, clear=False),
+                  mock.patch.object(provider.subprocess, "run", return_value=types.SimpleNamespace(returncode=7))):
+                with self.assertRaises(SystemExit) as error:
+                    provider.build("aarch64-linux-android", "libwgpu_native.so")
+                self.assertIn("(7)", str(error.exception))
+            with (mock.patch.dict(os.environ, {"CARGO_TARGET_DIR": str(root)}, clear=False),
+                  mock.patch.object(provider.subprocess, "run", return_value=types.SimpleNamespace(returncode=0))):
+                with self.assertRaises(SystemExit) as error:
+                    provider.build("aarch64-linux-android", "libwgpu_native.so")
+                self.assertIn("cargo did not produce", str(error.exception))
+                self.assertIn(str(root / "aarch64-linux-android" / "release" / "libwgpu_native.so"),
+                              str(error.exception))
+
+    def test_install_writes_each_artifact_name_and_refuses_overwrite(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            artifact = root / "built"
+            artifact.write_bytes(b"provider bytes")
+            seen = []
+
+            def fake_build(triple, library):
+                seen.append((triple, library))
+                return artifact
+
+            for triple, (_target, library) in provider.TRIPLE_TO_TARGET.items():
+                with self.subTest(triple=triple):
+                    out = root / "out" / triple
+                    with mock.patch.object(provider, "build", side_effect=fake_build):
+                        installed = provider.install(out, triple)
+                    self.assertEqual(installed, (out / library).resolve())
+                    self.assertEqual(installed.read_bytes(), b"provider bytes")
+                    self.assertEqual(seen[-1], (triple, library))
+
+            out = root / "refused"
+            with mock.patch.object(provider, "build", return_value=artifact):
+                first = provider.install(out, "x86_64-pc-windows-msvc")
+            self.assertEqual(first.read_bytes(), b"provider bytes")
+            with mock.patch.object(provider, "build", return_value=artifact):
+                self.assertEqual(provider.install(out, "x86_64-pc-windows-msvc"), first)
+            artifact.write_bytes(b"different provider")
+            with mock.patch.object(provider, "build", return_value=artifact):
+                with self.assertRaises(SystemExit) as error:
+                    provider.install(out, "x86_64-pc-windows-msvc")
+            self.assertIn("Refusing to overwrite", str(error.exception))
+            self.assertEqual(first.read_bytes(), b"provider bytes")
 
 
 if __name__ == "__main__":

@@ -210,7 +210,7 @@ memory block sizes (`1 <= start <= end`). `device.memory_hints()` reports the
 hints and `device.recreate()` preserves them. Invalid manual ranges return an
 error before scheduling the device request.
 
-## Hardware ray queries
+## Hardware ray queries, pipelines and acceleration structures
 
 Request `Features.ray_query` after checking `adapter.supports_ray_query()`
 (`device.supports_ray_query()` reports whether it is enabled). Create
@@ -222,12 +222,57 @@ use `BufferUsage.blas_input()`; triangle vertices are `Float32x3` and indexed
 triangles use 32-bit indices. Create a top-level structure with
 `device.create_tlas(max_instances)?`, install instances with
 `tlas.set_instance(index, &blas, transform, custom_data, mask)`, and record
-`encoder.build_blas(&geometry)` before `encoder.build_tlas(&tlas)`.
-Explicit layouts declare `BindingType.AccelerationStructure` and
-`builder.acceleration_structure(slot, &tlas)` binds the built TLAS. Ray-query
-WGSL uses the provider's `enable wgpu_ray_query;` extension. See
-`spec/gpu.md` GPU4b for the exact validation rules; browsers do not expose
-this native extension.
+`encoder.build_blas(&geometry)` before `encoder.build_tlas(&tlas)`. The
+additive `tlas.set_instance_with_flags(..., intersection_index, flags)` adds a
+shader binding table intersection group and
+`AccelerationStructureInstanceFlags` (`front_face_ccw`, `force_opaque`,
+`force_no_opaque`, with the two opaque flags mutually exclusive). Builds are
+always recorded on the command encoder; wgpu has no separate device-level
+build entry point. Explicit layouts declare `BindingType.AccelerationStructure`
+and `builder.acceleration_structure(slot, &tlas)` binds the built TLAS.
+Ray-query WGSL uses the provider's `enable wgpu_ray_query;` extension.
+
+For BLAS compaction, set `AccelerationStructureOptions.allow_compaction` and
+optionally `allow_update`/`use_transform`/`allow_ray_hit_vertex_return`. After
+building, call `blas.request_compaction()`, poll the device and queue with
+`device.poll()`/`queue.on_submitted_work_done()`, then check
+`blas.is_ready_for_compaction()` and call `queue.compact_blas(&blas)` to get a
+compacted `Blas` for TLAS binding. A compacted BLAS clears `allow_compaction`
+and cannot be compacted again or rebuilt; requesting compaction on a BLAS
+without the option or before readiness is an error.
+
+Ray tracing pipelines need `Features.ray_tracing_pipelines` and use
+`device.ray_tracing_pipeline(RayTracingStage.new(...), RayTracingStage.new(...),
+intersections, max_recursion_depth)` (or `ray_tracing_pipeline_with_layout`).
+Build triangle groups with `RayTracingIntersection.new(closest_hit, entry)` or
+`with_any_hit(...)`, retrieve `pipeline.bind_group_layout(0)?.bindings()?`, and
+record `encoder.begin_ray_tracing()?`, `set_pipeline`, `set_bind_group`,
+`trace_rays(x, y, z)` or `trace_rays_indirect(buffer, offset)` (requires
+`Features.ray_tracing_pipelines_indirect`), then `end()`. The WGSL extension is
+`enable wgpu_ray_tracing_pipeline;`. `Features.ray_tracing_invocation_reorder`
+and `Features.ray_hit_vertex_return` advertise the other optional pipeline
+capabilities. On DX12, ray queries and pipelines require DXC
+(`dxcompiler.dll`) and Shader Model 6.5 or newer; the provider discovers DXC at
+runtime (`WGPU_DXC_PATH`/`CARROT_DXC_PATH`, `PATH`, Windows Kits, System32) or
+uses the additive `WGPUInstanceExtras` compiler/path/shader-model overrides
+instead of linking DXC statically. Missing support produces a clear error or
+skip reason naming DXC and SM6.5.
+
+`Features` also maps the applicable WebGPU and `WGPUNativeFeature_*` bits
+(subgroups, binding arrays, pipeline statistics, polygon modes, conservative
+rasterization, clear texture, multiview, shader f64/i64, timestamp queries in
+encoders/passes, cooperative matrix, acceleration-structure binding arrays,
+memory decoration and the experimental ray tracing/mesh shader flags). Query
+the needed bits on the adapter before requesting them. WGSL language features
+are available through the provider's C ABI instance queries.
+
+Textures expose `binding_view_dimension()` and
+`Device.texture_with_binding_view_dimension(...)`; `Features.texture_component_swizzle`
+enables `Texture.view_with_swizzle(TextureSwizzle)`, with per-channel
+`ComponentSwizzle` sources `Zero`, `One`, `R`, `G`, `B` and `A`. Existing
+`Texture.view()` keeps the identity swizzle, and requesting the feature where
+the adapter lacks it is an error. See `spec/gpu.md` GPU4b/GPU4c and GPU5 for
+exact validation rules; browsers do not expose these native extensions.
 
 ## Go lower level
 
@@ -656,7 +701,10 @@ that object. Drop the surface before Android's window-destroyed callback
 returns. On iOS, resize to zero when the app enters the background and
 back when it returns. Android tries Vulkan and then OpenGL ES; iOS uses Metal.
 
-`tests/mobile_native` is a complete app with both hosts. See
+`tests/mobile_native` is a complete app with both hosts, and its
+`test_smoke.py` checks the provider tool's triple mapping, build crate type,
+failed/missing artifacts, repeat installs and refused overwrite for every
+supported target. See
 [GB9](https://github.com/RicardoMilos7/carrot/blob/main/spec/gpu-backends.md)
 for what runs in an emulator and what still needs a physical device.
 
