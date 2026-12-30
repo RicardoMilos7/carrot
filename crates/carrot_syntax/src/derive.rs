@@ -643,22 +643,27 @@ fn read_value(t: &Type, target: &str, wrap: &str, indent: &str) -> String {
         Some(Container::Tuple2) | Some(Container::Tuple3) | Some(Container::Tuple4) => {
             let TypeKind::Tuple(items) = &t.kind else { unreachable!() };
             let ty = type_text(t);
+            let arity = items.len();
             let mut out = try_unit("d.begin_seq()", wrap, indent);
+            let mut parts = Vec::with_capacity(arity);
             for (i, item) in items.iter().enumerate() {
-                // A fixed-arity sequence still places a separator between its values: consume it before each
-                // part after the first (the list loop consumes it through `has_next_seq_element`).
-                if i > 0 {
-                    out.push_str(&format!(
-                        "{indent}let _ = match d.has_next_seq_element() {{\n\
-                         {indent}    Result.Ok(value) => value,\n\
-                         {indent}    Result.Err(e) => return Result.Err(e{wrap}),\n\
-                         {indent}}}\n"
-                    ));
-                }
-                out.push_str(&read_value(item, &format!("__p{i}"), &format!(".index({i}){wrap}"), indent));
+                // Call `has_next_seq_element` before every part: the call consumes the separator between two
+                // parts, and a sequence that ends early is reported as a missing part rather than as whatever
+                // the format would parse next (spec/serialization.md, SER7, SER14).
+                let more = format!("{target}_more{i}");
+                out.push_str(&try_value("d.has_next_seq_element()", &more, wrap, indent));
+                out.push_str(&format!(
+                    "{indent}if !{more} {{\n\
+                     {indent}    return Result.Err(DeError.new(\"expected {arity} elements in a tuple\"){wrap})\n\
+                     {indent}}}\n"
+                ));
+                // Part names are derived from the target so nested tuples at the same indent cannot shadow
+                // an outer part that is read before the nested tuple.
+                let part = format!("{target}_part{i}");
+                out.push_str(&read_value(item, &part, &format!(".index({i}){wrap}"), indent));
+                parts.push(part);
             }
             out.push_str(&try_unit("d.end_seq()", wrap, indent));
-            let parts: Vec<String> = (0..items.len()).map(|i| format!("__p{i}")).collect();
             out.push_str(&format!("{indent}let {target}: {ty} = ({})\n", parts.join(", ")));
             out
         }
@@ -1957,6 +1962,16 @@ mod tests {
              \x20   }\n\
              }\n"
         );
+    }
+
+    #[test]
+    fn tuple_reader_asks_for_every_part() {
+        let s = only_struct("struct Pair: Deserialize {\n pair: (i32, String)\n}\n");
+        let text = deserialize_struct_impl(&s);
+        assert_eq!(text.matches("d.has_next_seq_element()").count(), 4);
+        assert!(text.contains("let __value_more0 = match d.has_next_seq_element()"));
+        assert!(text.contains("let __value_more1 = match d.has_next_seq_element()"));
+        assert!(text.contains("expected 2 elements in a tuple"));
     }
 
     #[test]

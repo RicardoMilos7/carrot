@@ -1,0 +1,66 @@
+//@ run
+//> alone: ok
+//> direct: ok
+//> option: ok
+//> ints: ok
+//> mixed: ok
+//> strings: ok
+//> nested: ok
+//> longer: ok
+//> short: expected 2 elements in a tuple at one
+
+use json
+
+struct Direct : Debug, Serialize, Deserialize {
+    one: (String, String),
+}
+
+struct Wrapped : Debug, Serialize, Deserialize {
+    maybe: Option<(String, String)>,
+}
+
+struct Ints : Debug, Serialize, Deserialize {
+    all: List<(i32, i32)>,
+}
+
+struct Mixed : Debug, Serialize, Deserialize {
+    all: List<(i32, String)>,
+}
+
+struct Strings : Debug, Serialize, Deserialize {
+    all: List<(String, String)>,
+}
+
+struct Nested : Debug, Serialize, Deserialize {
+    pair: ((i32, i32), (i32, i32)),
+}
+
+struct Longer : Debug, Serialize, Deserialize {
+    triple: (i32, i32, i32),
+    quad: (i32, i32, i32, i32),
+}
+
+fn go<T: Serialize + Deserialize>(name: str, value: &T) {
+    let text = json.to_string(value).unwrap()
+    match json.from_str<T>(text.as_str()) {
+        Result.Ok(_) => println("{name}: ok"),
+        Result.Err(e) => println("{name}: {e} in {text}"),
+    }
+}
+
+fn main() {
+    go("alone", &("a".to_string(), "b".to_string()))
+    go("direct", &Direct { one: ("a".to_string(), "b".to_string()) })
+    go("option", &Wrapped { maybe: Option.Some(("a".to_string(), "b".to_string())) })
+    go("ints", &Ints { all: [(1, 2)].to_list() })
+    go("mixed", &Mixed { all: [(1, "x".to_string())].to_list() })
+    go("strings", &Strings { all: [("a".to_string(), "b".to_string())].to_list() })
+    go("nested", &Nested { pair: ((1, 2), (3, 4)) })
+    go("longer", &Longer { triple: (1, 2, 3), quad: (4, 5, 6, 7) })
+
+    let short = json.from_str<Direct>(r#"{"one":["a"]}"#)
+    match short {
+        Result.Ok(_) => println("short: ok"),
+        Result.Err(e) => println("short: {e}"),
+    }
+}

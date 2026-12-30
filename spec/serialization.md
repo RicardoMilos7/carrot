@@ -875,6 +875,7 @@ the byte/depth/node limits, and parser line/column errors. The doc examples in t
 | `derive_enum` | SER8, SER12: derived unit, tuple, and struct variants round-trip |
 | `arrays` | SER2, SER12, SER14: arrays of scalars, records, and arrays, empty arrays, a const-parameter length, the length errors, and the drops after one |
 | `derive_generic` | SER12, SER14: a generic derived type, nested derived user types, and every container shape |
+| `derive_tuple_fields` | SER7, SER12, SER14: tuples in struct fields, options, lists, and nested tuples round-trip through JSON, and a short tuple reports the missing part |
 | `derive_errors` | SER6, SER8, SER12: the derived unknown/missing/duplicate field messages and an unknown variant |
 | `derive_option_missing` | SER6: an absent `Option<T>` field is `None`, a `#[default]` wins, and a field with its own reader is still required |
 | `builtin_impls` | SER3, SER7, SER14: a manual impl delegates to `String` (the newtype of issue #853), the built-in types satisfy the bounds of `to_text`/`from_text`, and `List<i32>.deserialize(&mut d)` reads a list |
