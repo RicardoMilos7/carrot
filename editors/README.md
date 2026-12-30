@@ -59,10 +59,15 @@ for a `target`, the same `carrot` that runs the adapter.
 ## Zed
 
 `zed/` is the extension: the `Carrot` language for `.ct` files, highlighted by the tree-sitter grammar below (with
-brackets, indentation, and the outline of functions, types, and tests), and the `carrot lsp` language server. Zed builds
-its Rust part (`src/lib.rs`, against `zed_extension_api`, pinned in `Cargo.toml`) to WebAssembly, so Rust through rustup
-must be installed. To install it from this repository, run `zed: install dev extension` from the command palette and
-pick `editors/zed`.
+brackets, indentation, and the outline of functions, types, and tests), the `carrot lsp` language server, and the
+`Carrot` icon theme. Zed builds its Rust part (`src/lib.rs`, against `zed_extension_api`, pinned in `Cargo.toml`)
+to WebAssembly, so Rust through rustup must be installed. To install it from this repository, run `zed: install dev
+extension` from the command palette and pick `editors/zed`.
+
+The icon theme is the Catppuccin Mocha icon set from
+[`catppuccin/zed-icons`](https://github.com/catppuccin/zed-icons) (MIT; see `icons/carrot/LICENSE`), plus the Carrot icon
+for `.ct` files: `icon_themes/carrot.json` maps `ct` to `icons/carrot/carrot.svg`. After installing the extension, choose
+**Carrot** in the icon theme selector, or set `"icon_theme": "Carrot"` in Zed's `settings.json`.
 
 `carrot` must be on `PATH`; the extension finds it there and starts `carrot lsp`. To use another `carrot`, or to change
 the settings above, use the `lsp` table of Zed's `settings.json`:

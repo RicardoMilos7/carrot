@@ -813,10 +813,13 @@ parameters, where adding asks for `name: Type = default`; a module picked from t
 registers the `carrot` debug type against `carrot dap` (`spec/debug.md`, DBG12).
 `editors/zed` is a Zed extension: it registers the `Carrot` language for `.ct` files, highlighted by the tree-sitter
 grammar in `editors/tree-sitter-carrot`, and starts `carrot lsp` (`lsp.carrot.binary.path`, else `carrot` on `PATH`)
-with the `lsp.carrot.settings` object as the `carrot` settings. `editors/README.md` gives the Neovim and Helix
+with the `lsp.carrot.settings` object as the `carrot` settings. It also provides the `Carrot` icon theme
+(`icon_themes/carrot.json`): the Catppuccin Mocha icon set (`icons/carrot`, MIT) with the Carrot icon for `.ct`
+files mapped by `file_suffixes.ct`. `editors/README.md` gives the Neovim and Helix
 configuration. `carrot_test_driver check_lsp` checks what can be checked without an editor: the extension's manifest names the
 server command, the settings it declares are the ones LS5 lists, the grammar's keywords are exactly the lexer's, the Zed
-extension starts `carrot lsp` for a `.ct` language and pins its API crate, and the files parse. Installing and using the
+extension starts `carrot lsp` for a `.ct` language and pins its API crate, the icon theme maps `.ct` to a Carrot icon in
+the Catppuccin Mocha style and every icon path it references exists, and the files parse. Installing and using the
 extension in a real editor is the manual checklist below, recorded in the closing comment of each editor change.
 
 Manual checklist (VS Code; repeat the relevant items in Zed, Neovim, and Helix):

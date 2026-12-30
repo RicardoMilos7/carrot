@@ -1,11 +1,12 @@
-# The Carrot extension for Zed (spec/lsp.md, LS20): the `Carrot` language for `.ct` files and the `carrot lsp`
-# language server. `carrot` must be on PATH (or `lsp.carrot.binary.path` must name it); src/lib.rs finds it.
+# The Carrot extension for Zed (spec/lsp.md, LS20): the `Carrot` language for `.ct` files, the `carrot lsp`
+# language server, and the Carrot icon theme in icon_themes/ (Catppuccin Mocha with the Carrot icon for `.ct`).
+# `carrot` must be on PATH (or `lsp.carrot.binary.path` must name it); src/lib.rs finds it.
 id = "carrot"
 name = "Carrot"
 version = "0.1.0"
 schema_version = 1
 authors = ["The Carrot authors"]
-description = "Carrot language support through the carrot lsp language server."
+description = "Carrot language support through the carrot lsp language server, plus the Carrot icon theme (Catppuccin Mocha with the Carrot icon for .ct files)."
 repository = "https://github.com/RicardoMilos7/carrot"
 
 [language_servers.carrot]

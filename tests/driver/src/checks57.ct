@@ -934,6 +934,140 @@ fn check_lsp(_args: &List<String>): i32 {
                 read_text(format("{}/queries/highlights.scm", tree_sitter).as_str()).as_str(),
             "editors/zed/languages/carrot/highlights.scm is not a copy of editors/tree-sitter-carrot/queries/highlights.scm",
         )
+
+        // The icon theme (LS20): Catppuccin Mocha's icon set plus the Carrot icon for `.ct` files.
+        let icon_theme_path = format("{}/icon_themes/carrot.json", zed)
+        match load_json57(&mut checker, root.as_str(), icon_theme_path.as_str()) {
+            Option.Some(icon_theme) => {
+                checker.check(
+                    jstr57(&icon_theme, "$schema").as_str() == "https://zed.dev/schema/icon_themes/v0.3.0.json",
+                    "editors/zed/icon_themes/carrot.json: the schema is not icon_themes v0.3.0",
+                )
+                checker.check(
+                    jstr57(&icon_theme, "name").as_str() == "Carrot",
+                    "editors/zed/icon_themes/carrot.json: the icon theme family is not named `Carrot`",
+                )
+                let mut themes = List<Json>.new()
+                match jget57(&icon_theme, "themes").as_list() {
+                    Option.Some(items) => {
+                        for item in items.iter() {
+                            themes.push(item.clone())
+                        }
+                    }
+                    Option.None => {}
+                }
+                checker.check(
+                    themes.len() == 1,
+                    format(
+                        "editors/zed/icon_themes/carrot.json: expected one dark theme, found {}",
+                        themes.len(),
+                    ).as_str(),
+                )
+                for theme in themes.iter() {
+                    checker.check(
+                        jstr57(&theme, "name").as_str() == "Carrot",
+                        "editors/zed/icon_themes/carrot.json: the theme is not named `Carrot`",
+                    )
+                    checker.check(
+                        jstr57(&theme, "appearance").as_str() == "dark",
+                        "editors/zed/icon_themes/carrot.json: the theme is not dark",
+                    )
+                    let suffixes = jget57(&theme, "file_suffixes")
+                    checker.check(
+                        jstr57(&suffixes, "ct").as_str() == "carrot",
+                        "editors/zed/icon_themes/carrot.json: `.ct` is not mapped to `carrot`",
+                    )
+                    let icons = jget57(&theme, "file_icons")
+                    let carrot_icon = jget57(&icons, "carrot")
+                    let carrot_icon_path = jstr57(&carrot_icon, "path")
+                    let carrot_icon_exists =
+                        carrot_icon_path.len() > 0 && is_file(format("{}/{}", zed, carrot_icon_path).as_str())
+                    checker.check(
+                        carrot_icon_exists,
+                        "editors/zed/icon_themes/carrot.json: the `carrot` icon file is missing",
+                    )
+                    if carrot_icon_exists {
+                        let carrot_svg = read_text(format("{}/{}", zed, carrot_icon_path).as_str())
+                        for needle in [
+                            "viewBox=\"0 0 16 16\"",
+                            "fill=\"none\"",
+                            "stroke-linecap=\"round\"",
+                            "stroke-linejoin=\"round\"",
+                            "stroke=\"#a6e3a1\"",
+                            "stroke=\"#fab387\"",
+                        ] {
+                            checker.check(
+                                carrot_svg.contains(needle),
+                                format(
+                                    "editors/zed/{}: the Carrot icon is not Catppuccin Mocha style (missing {})",
+                                    carrot_icon_path,
+                                    needle,
+                                ).as_str(),
+                            )
+                        }
+                    }
+                    let icon_keys = jkeys57(&icons)
+                    let mut bad_targets = List<String>.new()
+                    for table in ["file_suffixes", "file_stems"] {
+                        for entry in jmembers57(&jget57(&theme, table)).iter() {
+                            match entry.value.as_str() {
+                                Option.Some(target) => {
+                                    if !icon_keys.contains(&target) {
+                                        bad_targets.push(format("{} -> {}", entry.key.as_str(), target.as_str()))
+                                    }
+                                }
+                                Option.None => bad_targets.push(format("{} -> (not a string)", entry.key.as_str())),
+                            }
+                        }
+                    }
+                    checker.check(
+                        bad_targets.is_empty(),
+                        format(
+                            "editors/zed/icon_themes/carrot.json: mappings name missing file icons: {:?}",
+                            bad_targets,
+                        ).as_str(),
+                    )
+                    let mut missing_icons = List<String>.new()
+                    for icon in jmembers57(&icons).iter() {
+                        let path = jstr57(&icon.value, "path")
+                        if path.len() == 0 || !is_file(format("{}/{}", zed, path).as_str()) {
+                            missing_icons.push(format("{} ({})", icon.key.as_str(), path.as_str()))
+                        }
+                    }
+                    checker.check(
+                        missing_icons.is_empty(),
+                        format(
+                            "editors/zed/icon_themes/carrot.json: missing icon files: {:?}",
+                            missing_icons,
+                        ).as_str(),
+                    )
+                    let mut missing_dirs = List<String>.new()
+                    let directory_icons = jget57(&theme, "directory_icons")
+                    for side in ["collapsed", "expanded"] {
+                        let path = jstr57(&directory_icons, side)
+                        if path.len() == 0 || !is_file(format("{}/{}", zed, path).as_str()) {
+                            missing_dirs.push(format("default {}", side))
+                        }
+                    }
+                    for dir in jmembers57(&jget57(&theme, "named_directory_icons")).iter() {
+                        for side in ["collapsed", "expanded"] {
+                            let path = jstr57(&dir.value, side)
+                            if path.len() == 0 || !is_file(format("{}/{}", zed, path).as_str()) {
+                                missing_dirs.push(format("{} {}", dir.key.as_str(), side))
+                            }
+                        }
+                    }
+                    checker.check(
+                        missing_dirs.is_empty(),
+                        format(
+                            "editors/zed/icon_themes/carrot.json: missing directory icons: {:?}",
+                            missing_dirs,
+                        ).as_str(),
+                    )
+                }
+            }
+            Option.None => {}
+        }
     }
 
     // --- The tree-sitter grammar ---
