@@ -772,7 +772,8 @@ fn package_component(
     let root = format!("carrot-{component}-{version}-{target}");
     let archive = dir_string(&Path::new(out).join(format!("{root}.tar.gz")));
     let mut dirs = Vec::new();
-    let mut pairs = Vec::new();
+    let mut pairs =
+        vec![(format!("{root}/share/licenses/{component}/LICENSE"), dir_string(&repo.join("LICENSE")), 420)];
     if component == "lsp" {
         let name = format!("{root}/carrot-lsp{}", exe_suffix(target));
         pairs.push((name, lsp.to_string(), 493));
@@ -848,6 +849,7 @@ fn package_binary(options: &PackageOptions<'_>) -> Result<String, String> {
     if !llvm_dll.is_empty() {
         pairs.push((format!("{root}/LLVM-C.dll"), llvm_dll.to_string(), 420));
     }
+    pairs.push((format!("{root}/LICENSE"), dir_string(&repo.join("LICENSE")), 420));
     pairs.push((format!("{root}/README.md"), dir_string(&repo.join("README.md")), 420));
     pairs.push((format!("{root}/docs/error-codes.md"), dir_string(&repo.join("docs/error-codes.md")), 420));
     pairs.push((format!("{root}/docs/lints.md"), dir_string(&repo.join("docs/lints.md")), 420));

@@ -402,6 +402,7 @@ fn make_release64(
         (format("carrot{}", ctx.exe), ctx.fake.clone()),
         ("VERSION".to_string(), format("{}\n", version).as_bytes().to_list()),
         ("README.md".to_string(), "fixture release\n".as_bytes().to_list()),
+        ("LICENSE".to_string(), format("fixture license for {}\n", version).as_bytes().to_list()),
         (format("carrot-toolchain{}", ctx.exe), (*manager_data).clone()),
     ])
     make_archive64(
@@ -1407,6 +1408,11 @@ fn check_toolchain(_args: &List<String>): i32 {
         0,
         &Option.Some(fake_line64("carrot", "0.4.1", "x", "stable")),
         &empty_needles,
+    )
+    checker.check(
+        read_bytes(format("{}/stable/LICENSE", toolchains).as_str()) ==
+            "fixture license for 0.4.1\n".as_bytes().to_list(),
+        "the update did not install the new release's LICENSE".to_string(),
     )
     expect64(
         &mut checker,
@@ -2535,6 +2541,11 @@ fn check_toolchain(_args: &List<String>): i32 {
     checker.check(
         install_log.contains("installed toolchain 0.4.1 0.4.1"),
         format("the installer did not run the manager:\n{}", install_log),
+    )
+    checker.check(
+        read_bytes(format("{}/toolchains/0.4.1/LICENSE", inst_home).as_str()) ==
+            "fixture license for 0.4.1\n".as_bytes().to_list(),
+        "the installer did not preserve LICENSE in the managed toolchain".to_string(),
     )
     checker.check(
         !is_file(format("{}/LLVM-C.dll", inst_bin).as_str()),

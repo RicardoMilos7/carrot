@@ -344,6 +344,7 @@ fn check_release(_args: &List<String>): i32 {
     let install_sh = format("{}/install.sh", root)
     let install_ps1 = format("{}/install.ps1", root)
     let policy_path = format("{}/docs/releasing.md", root)
+    let license = read_bytes(format("{}/LICENSE", root).as_str())
     let no_env = List<String>.new()
     let work_holder = temp_dir()
     let work = work_holder.path().to_string()
@@ -640,6 +641,7 @@ fn check_release(_args: &List<String>): i32 {
             for entry in [
                 format("carrot-9.9.9-{}", target),
                 format("carrot-9.9.9-{}/carrot", target),
+                format("carrot-9.9.9-{}/LICENSE", target),
                 format("carrot-9.9.9-{}/README.md", target),
                 format("carrot-9.9.9-{}/docs/error-codes.md", target),
                 format("carrot-9.9.9-{}/docs/lints.md", target),
@@ -758,6 +760,12 @@ fn check_release(_args: &List<String>): i32 {
                         &mut checker,
                         format("{} component layout", component).as_str(),
                         format("carrot-{}-9.9.9-{}/{}", component, target, entry).as_str(),
+                        cnames.join("\n").as_str(),
+                    )
+                    expect_contains66(
+                        &mut checker,
+                        format("{} component layout", component).as_str(),
+                        format("carrot-{}-9.9.9-{}/share/licenses/{}/LICENSE", component, target, component).as_str(),
                         cnames.join("\n").as_str(),
                     )
                 }
@@ -1042,6 +1050,10 @@ fn check_release(_args: &List<String>): i32 {
             checker.problems.push(format("install.sh (local release): {}", rstrip_nl66(installed_text.as_str())))
         } else {
             expect_file66(&mut checker, "install.sh installs the compiler", format("{}/install/carrot", work).as_str())
+            checker.bump()
+            if license.is_empty() || read_bytes(format("{}/install/LICENSE", work).as_str()) != license {
+                checker.problems.push("install.sh did not install the repository's LICENSE beside carrot".to_string())
+            }
             expect_file66(
                 &mut checker,
                 "install.sh installs the official packages",
@@ -1462,6 +1474,12 @@ fn check_release(_args: &List<String>): i32 {
                     checker.bump()
                     if !is_file(format("{}/install-win/carrot.exe", work).as_str()) {
                         checker.problems.push("install.ps1 did not install carrot.exe".to_string())
+                    }
+                    checker.bump()
+                    if license.is_empty() || read_bytes(format("{}/install-win/LICENSE", work).as_str()) != license {
+                        checker.problems.push(
+                            "install.ps1 did not install the repository's LICENSE beside carrot.exe".to_string(),
+                        )
                     }
                     checker.bump()
                     if !is_file(format("{}/install-win/LLVM-C.dll", work).as_str()) {

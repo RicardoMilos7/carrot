@@ -51,6 +51,8 @@ resumed file does not verify, it is discarded and fetched again from the start (
 again"). A file that still does not verify is deleted and is an error ("checksum mismatch for F: expected X, got Y").
 The archive is unpacked into a staging directory beside the toolchains and moved into place only when it is complete,
 so a failed install, update, or component leaves every installed toolchain as it was and nothing behind.
+Compiler archives carry the repository's `LICENSE` beside the binary. Install and update preserve that file
+with the rest of the archive. Older releases can omit it.
 
 **TC6. Commands.** Results go to standard output, progress (`info: ...`) and errors (`error: ...`) to standard
 error. Exit status 0 is success, 1 a failure, 2 a usage error.
@@ -99,6 +101,8 @@ holds paths relative to the toolchain:
 | `lsp` | `carrot-lsp`, the language server without the LLVM back end (what the `carrot-lsp` proxy runs) |
 | `std-src` | `lib/std/src/`: the standard library's sources |
 
+Current component archives also carry `share/licenses/<component>/LICENSE` as a component file.
+
 `component list` prints `<name> (installed|available): <description>`; `add` installs into the selected toolchain (or
 `--toolchain`), `remove` deletes exactly the files its list recorded and the directories it emptied. `update` reinstalls
 a toolchain's components at the new version. The language server opens a standard-library file from the toolchain's
@@ -121,8 +125,9 @@ When the archive carries `carrot-toolchain`, they run `carrot-toolchain toolchai
 release> --name <name> --bin-dir <install dir> --default`, which installs the release as the toolchain `<name>` (the
 version when `CARROT_VERSION`/`-Version` is given, else the channel), makes it the default, copies the manager into the
 install directory as the `carrot` and `carrot-lsp` proxies, and records them in the receipt. The LLVM runtime stays in
-the toolchain directory, beside its compiler. A release without the manager is installed as the compiler alone, as
-before. When an installer adds the install directory to `PATH`, it records that change with `carrot toolchain self
+the toolchain directory, beside its compiler. The archive's `LICENSE` stays beside the compiler in the managed
+toolchain or is copied into the install directory for a release without the manager. When an installer adds the
+install directory to `PATH`, it records that change with `carrot toolchain self
 record --startup-line <file> <line>` (`install.sh`) or `--user-path <dir>` (`install.ps1`).
 
 **TC14. `self uninstall`.** Removes exactly what the installers and the manager created: the recorded proxies (and a
@@ -187,13 +192,14 @@ arguments and exit status, the four selection sources and `show`, first-use inst
 component, bad files, update (kept components, exact versions, a failed verification leaving the old toolchain),
 resumed and re-fetched downloads, missing archives and releases, HTTP through `curl` with a range request, components
 and their removal, targets, `install.sh` (or `install.ps1` on Windows) bootstrapping from a release with the manager,
+the archive's `LICENSE` after bootstrap and update,
 `self show`, `self update`, and `self uninstall` leaving foreign files alone, and `main` (TC16): install from a
 fixture source archive, component add from the local release root, up-to-date and updated revisions keeping
 components, a failed update leaving the old toolchain, and remove/uninstall removing the build tree. The check uses a
 fixture builder named by the internal `CARROT_MAIN_BUILDER` environment variable in place of the real source build.
-`carrot_test_driver check_release` checks the release packaging: the manager in the compiler archive, the four
-component archives in `SHA256SUMS.<target>`, and the test driver's historical `build_release` entry point forwarding
-to `carrot release`.
+`carrot_test_driver check_release` checks the release packaging, including `LICENSE` in the compiler and component
+archives and direct installs, the manager in the compiler archive, the four component archives in
+`SHA256SUMS.<target>`, and the test driver's historical `build_release` entry point forwarding to `carrot release`.
 
 ## Manual checklist
 

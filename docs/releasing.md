@@ -136,6 +136,7 @@ carrot-<version>-<target>/
   carrot            (carrot.exe on Windows)
   carrot-toolchain  the toolchain manager, installed as the carrot proxy (spec/toolchain.md)
   LLVM-C.dll        (Windows only, beside carrot.exe)
+  LICENSE           the Carrot MIT license and copyright notice
   README.md
   docs/error-codes.md
   docs/lints.md
@@ -146,7 +147,11 @@ carrot-<version>-<target>/
 
 Each target also gets the optional components of `spec/toolchain.md` (TC10) as separate archives,
 `carrot-<component>-<version>-<target>.tar.gz` for `debuggers`, `docs`, `lsp`, and `std-src`, listed in the same
-`SHA256SUMS`. The release job requires all five compiler archives and every component archive.
+`SHA256SUMS`. Each component carries the notice at `share/licenses/<component>/LICENSE`. The release job requires
+all five compiler archives and every component archive.
+
+Programs compiled with Carrot include parts of its standard library. When distributing a compiled program, include
+the Carrot `LICENSE` from beside the installed compiler.
 
 **Runtime requirement.** Development builds link LLVM 23 as a shared library (the static Windows archives crash in a
 dynamic-CRT Rust binary). Release builds on Linux and macOS link it statically: `carrot release` sets
@@ -216,6 +221,8 @@ Both installers:
 - verify `SHA256SUMS` before unpacking;
 - install to `$HOME/.local/bin` (Unix) or `%LOCALAPPDATA%\Programs\carrot\bin` (Windows); `CARROT_INSTALL_DIR`
   overrides it;
+- preserve the archive's `LICENSE` beside the compiler, in the toolchain directory for managed installs or the
+  install directory for direct installs;
 - install the archive's `packages/` folder (the official packages) in the install directory, beside the compiler, where
   `carrot` looks for it; an upgrade replaces the folder, and a `packages/` folder that is not Carrot's (its `README.md`
   lacks the `# Official packages` heading) is refused before anything is installed;
