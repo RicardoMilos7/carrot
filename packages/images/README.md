@@ -180,7 +180,7 @@ fn smallest_mip(encoded: [u8]): Result<Image, ImageError> {
   instead of treating compressed bytes as pixels.
 - On `wasm32-browser` the byte-based raster and metadata paths work without a
   provider. For Basis, register `ktxBasisFunctions` from
-  [browser/basis.mjs](browser/basis.mjs) with an already initialized Khronos
+  `browser/basis.mjs` with an already initialized Khronos
   `libktx_read` browser module. The adapter processes input/output in bounded
   chunks and makes no network requests. Without it, provide a PNG/JPEG
   alternative when authoring optional KHR_texture_basisu assets for those

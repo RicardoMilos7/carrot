@@ -130,7 +130,7 @@ accepts a `mip:` index for prefiltered mip levels. No GPU objects are created.
 The portable KTX2 metadata checks and raw/Zlib/Zstandard raster paths need no
 provider. Basis transcoding requires the native KTX Software library
 (`CARROT_KTX_LIBRARY`) or an initialized local Khronos `libktx_read` browser
-module. Register the [images adapter](../images/browser/basis.mjs) before the
+module. Register the images adapter (`packages/images/browser/basis.mjs`) before the
 guest first loads a model, using the same host registry as the rest of the app:
 
 ```js
@@ -208,8 +208,8 @@ quantized attributes requiring `KHR_mesh_quantization` remain unsupported.
 ### Draco-compressed primitives
 
 Native releases include a locked, versioned Draco decode provider built from
-Apache-2.0 licensed `draco-core` 2.7.0 (see the provider's [license and source
-notice](../../crates/carrot_draco_provider/NOTICE.md)). There is no runtime
+Apache-2.0 licensed `draco-core` 2.7.0 (see the provider's license and source
+notice in `crates/carrot_draco_provider/NOTICE.md`). There is no runtime
 downloader. Required and optional `KHR_draco_mesh_compression` primitives in
 the loader's supported TRIANGLES mode preserve positions, normals, tangents,
 UV/color sets, index order and skin correspondence. All three loaders share the
