@@ -52,7 +52,7 @@ before allocating pixels or calling the optional native Khronos KTX provider.
 `decode_ktx2` returns the selected stored mip of a plain straight-alpha surface
 as RGBA8, applies orientation/swizzle, and leaves encoded transfer and alpha
 semantics intact. Portable channel decoders support raw, Zlib and Zstandard;
-native Basis ETC1S/UASTC requires libktx and returns `Unsupported` when absent.
+Basis ETC1S/UASTC requires native libktx or the optional browser libktx_read adapter and returns `Unsupported` when absent.
 Metadata can describe texture types that cannot be rasterized. No decoder
 silently generates missing mips or fetches a provider.
 

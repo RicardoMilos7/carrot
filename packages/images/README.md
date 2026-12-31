@@ -178,8 +178,11 @@ fn smallest_mip(encoded: [u8]): Result<Image, ImageError> {
   subprocess. `images.basis_available()` or `info.can_decode_rgba()` can guide
   source selection. A missing provider returns `ImageError.Unsupported`
   instead of treating compressed bytes as pixels.
-- On WebAssembly the byte-based raster and metadata paths work without a
-  library; native Basis transcoding is unavailable there. Provide a PNG/JPEG
+- On `wasm32-browser` the byte-based raster and metadata paths work without a
+  provider. For Basis, register `ktxBasisFunctions` from
+  [browser/basis.mjs](browser/basis.mjs) with an already initialized Khronos
+  `libktx_read` browser module. The adapter processes input/output in bounded
+  chunks and makes no network requests. Without it, provide a PNG/JPEG
   alternative when authoring optional KHR_texture_basisu assets for those
   clients. Browser calls to `images.open` and `images.save` need a host file
   picker/download path instead; call the byte-based codec functions.
@@ -187,6 +190,27 @@ fn smallest_mip(encoded: [u8]): Result<Image, ImageError> {
   decoded bytes. To require the provider rather than exercise the unavailable
   path, run `CARROT_TEST_KTX_PROVIDER=1 carrot test packages/images KTX2` with
   the native library configured.
+
+In a browser app, load the provider from your own local/bundled assets and
+register it before starting the Carrot guest:
+
+```js
+import { instantiate } from "./app.mjs";
+import { ktxBasisFunctions } from "./basis.mjs";
+
+// Load Khronos libktx_read.js as a classic script before this module.
+const ktx = await globalThis.createKtxReadModule({
+    wasmBinary: bundledKtxReadWasmBytes,
+});
+const app = await instantiate(undefined, { functions: ktxBasisFunctions(ktx) });
+app.run();
+```
+
+The helper accepts `{ maxBytes }`, default 128 MiB per encoded/expanded/RGBA
+budget. For a reproducible browser-Wasm smoke test with the official
+provider, build `packages/images/browser/check` for `wasm32-browser` and
+invoke `browser/check/verify.mjs` with the local JS module, provider .wasm
+and generated Carrot .mjs paths.
 
 ## Export explicit raster pages to PDF
 

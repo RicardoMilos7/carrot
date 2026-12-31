@@ -79,7 +79,9 @@ fn smallest_mip(encoded: [u8]): Result<Image, ImageError> {
 Raw and Zlib/Zstandard 8-bit KTX2 images run without a provider, including
 WebAssembly. To decode Basis Universal ETC1S or UASTC on native platforms,
 install [Khronos libktx](https://github.com/KhronosGroup/KTX-Software/releases)
-and set `CARROT_KTX_LIBRARY` to its absolute path before decoding. Applications
+and set `CARROT_KTX_LIBRARY` to its absolute path before decoding. For browser
+Basis textures, load your local libktx_read module and use the
+[Carrot host adapter](https://github.com/RicardoMilos7/carrot/blob/main/packages/images/browser/basis.mjs). Applications
 can use `info.can_decode_rgba()` to select an alternate image when needed.
 
 ## Create, resize, and encode an image

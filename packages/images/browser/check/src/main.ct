@@ -1,0 +1,53 @@
+use std.browser_host
+
+use images.{basis_available, decode_ktx2, ktx2_info}
+
+fn main() {}
+
+// Use the public guest APIs and the same host registry an application configures.
+js fn verify_basis(mip: i32): i32 {
+    if !basis_available() {
+        return 1
+    }
+    let mut source = List<u8>.new()
+    loop {
+        let offset = (source.len() as u32).to_le_bytes()
+        let mut call = browser_host.request_bytes("fixture.ktx2", offset[0..4]).unwrap()
+        let chunk = call.poll_bytes().unwrap().unwrap()
+        if chunk.is_empty() {
+            break
+        }
+        source.extend_from_slice(chunk.as_slice())
+    }
+    let info = ktx2_info(source.as_slice()).unwrap()
+    if mip < 0 || mip as usize >= info.levels.len() || !info.can_decode_rgba() {
+        return 2
+    }
+    let decoded = decode_ktx2(source.as_slice(), mip: mip as usize).unwrap()
+    let mut expected = List<u8>.new()
+    // Keep requests below the ABI message cap even for smoke fixtures over one MiB.
+    let mut cursor: usize = 0
+    while cursor < decoded.as_bytes().len() {
+        let mip_bytes = (mip as u32).to_le_bytes()
+        let offset_bytes = (cursor as u32).to_le_bytes()
+        let mut packet = List<u8>.with_capacity(8)
+        packet.extend_from_slice(mip_bytes[0..4])
+        packet.extend_from_slice(offset_bytes[0..4])
+        let mut expected_call = browser_host.request_bytes("fixture.rgba", packet.as_slice()).unwrap()
+        let chunk = expected_call.poll_bytes().unwrap().unwrap()
+        if chunk.is_empty() || chunk.len() > decoded.as_bytes().len() - cursor {
+            return 3
+        }
+        cursor = cursor + chunk.len()
+        expected.extend_from_slice(chunk.as_slice())
+    }
+    if expected.len() != decoded.as_bytes().len() {
+        return 4
+    }
+    for i in 0..expected.len() {
+        if expected[i] != decoded.as_bytes()[i] {
+            return 5
+        }
+    }
+    0
+}

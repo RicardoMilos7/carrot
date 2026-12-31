@@ -6,6 +6,7 @@ priv use std.dylib.Library
 priv use std.target.{Arch, Os, arch, os}
 use errors.ImageError
 use ktx2.Ktx2Encoding
+use ktx2_browser.{browser_basis_available, transcode_browser}
 
 priv type Create = c fn(CPtr<u8>, usize, u32, CPtr<CPtr<CVoid>>): i32
 priv type Destroy = c fn(CPtr<CVoid>)
@@ -136,12 +137,12 @@ priv unsafe fn transcode_texture(handle: CPtr<CVoid>, transcode: Transcode): i32
     status
 }
 
-/// True when a native KTX Software provider exports the required Basis decoding ABI.
+/// True when the native KTX Software ABI or a registered browser Basis provider is available.
 fn basis_available(): bool {
     if arch != Arch.Wasm32 {
         open_provider().is_ok()
     } else {
-        false
+        browser_basis_available()
     }
 }
 
@@ -166,6 +167,32 @@ fn transcode_basis_rgba(
     channel0: u8,
     channel1: u8,
 ): Result<List<u8>, ImageError> {
+    let mut bytes = if arch == Arch.Wasm32 {
+        transcode_browser(data, mip, expected)?
+    } else {
+        transcode_native(data, mip, expected)?
+    }
+    let gray =
+        (encoding == Ktx2Encoding.Etc1s && channel0 == 3)
+        || (encoding == Ktx2Encoding.Uastc && (channel0 == 4 || channel0 == 5))
+    let green_is_alpha =
+        (encoding == Ktx2Encoding.Etc1s && channel0 == 3 && channel1 == 4)
+        || (encoding == Ktx2Encoding.Uastc && channel0 == 5)
+    let red_green = encoding == Ktx2Encoding.Uastc && channel0 == 6
+    if gray || red_green {
+        for i in 0..expected / 4 {
+            let at = i * 4
+            if gray {
+                bytes[at + 1] = if green_is_alpha { bytes[at + 3] } else { 0 }
+            }
+            bytes[at + 2] = 0
+            bytes[at + 3] = 255
+        }
+    }
+    Result.Ok(bytes)
+}
+
+priv fn transcode_native(data: [u8], mip: u32, expected: usize): Result<List<u8>, ImageError> {
     if arch != Arch.Wasm32 {
         let provider = open_provider()?
         unsafe {
@@ -188,23 +215,9 @@ fn transcode_basis_rgba(
             if status != 0 || offset > size || expected > size - offset || pixels.is_null() {
                 return Result.Err(ImageError.InvalidData(String.from("libktx returned an invalid RGBA level")))
             }
-            let mut bytes =
+            let bytes =
                 copy_from_ptr(pixels + offset, expected)
                 orelse return Result.Err(ImageError.LimitExceeded(String.from("cannot address Basis RGBA raster")))
-            let rr =
-                (encoding == Ktx2Encoding.Etc1s && channel0 == 3)
-                || (encoding == Ktx2Encoding.Uastc && (channel0 == 4 || channel0 == 5))
-            let rg_from_ra =
-                (encoding == Ktx2Encoding.Etc1s && channel0 == 3 && channel1 == 4)
-                || (encoding == Ktx2Encoding.Uastc && channel0 == 5)
-            if rr {
-                for i in 0..expected / 4 {
-                    let at = i * 4
-                    bytes[at + 1] = if rg_from_ra { bytes[at + 3] } else { 0 }
-                    bytes[at + 2] = 0
-                    bytes[at + 3] = 255
-                }
-            }
             Result.Ok(bytes)
         }
     } else {

@@ -801,7 +801,7 @@ priv fn raster_bytes(info: &Ktx2Info, level: Ktx2Level, data: [u8], encoding: Kt
 /// Decode one stored mip of a non-array KTX2 raster to top-left, straight-alpha RGBA8.
 /// The transfer function is not converted; use ktx2_info to distinguish sRGB and linear textures.
 /// Portable 8-bit channel formats support raw, Zlib and Zstandard level payloads.
-/// Basis Universal needs the optional native Khronos KTX provider (CARROT_KTX_LIBRARY).
+/// Basis Universal needs the optional native Khronos KTX library or a registered browser libktx_read adapter.
 ///
 /// ```carrot
 /// use images.decode_ktx2
