@@ -13,6 +13,7 @@ on:
       - 'tests/check_wasm*.py'
       - 'tests/check_gpu_web.py'
       - 'tests/check_provider.py'
+      - 'tests/provider_symbols.py'
       - 'tests/gpu_web_lifetimes.py'
       - 'tests/gpu_web/**'
       - 'tests/gpu/*.rgba.hex'
@@ -27,6 +28,7 @@ on:
       - 'packages/window_handles/**'
       - 'tests/check_gpu_web.py'
       - 'tests/check_provider.py'
+      - 'tests/provider_symbols.py'
       - 'tests/gpu_web/**'
       - 'tests/mobile_native/**'
 permissions:
@@ -61,7 +63,7 @@ jobs:
           echo "WGPU_PROVIDER=$provider" >> "$GITHUB_ENV"
       - name: Smoke-load the host provider
         shell: bash
-        run: ${{ matrix.python }} tests/check_provider.py --library "$WGPU_PROVIDER"
+        run: ${{ matrix.python }} tests/check_provider.py --library "$WGPU_PROVIDER" --require-cache-extension
   chromium:
     runs-on: ubuntu-24.04
     timeout-minutes: 30

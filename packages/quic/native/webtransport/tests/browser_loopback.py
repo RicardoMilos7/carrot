@@ -110,10 +110,20 @@ JS = """async ({url, ticket, hash}) => {
   await wait(dwriter.write(enc.encode('latest state')), 'datagram write');
   const packet = dec.decode((await wait(dreader.read(), 'datagram read')).value);
   if (packet!=='latest state') throw Error('datagram differs');
+  const inboundBi = wt.incomingBidirectionalStreams.getReader();
+  await wait(dwriter.write(enc.encode('open-bidi')), 'server-initiated bidi request');
+  const serverBi = (await wait(inboundBi.read(), 'server bidi')).value;
+  const serverBiReply = gather(serverBi.readable);
+  const serverBiWriter = serverBi.writable.getWriter();
+  await wait(serverBiWriter.write(enc.encode('browser reply')), 'server bidi reply');
+  await wait(serverBiWriter.close(), 'server bidi FIN');
+  const serverBidi = dec.decode(await wait(serverBiReply, 'server bidi echo'));
+  if (serverBidi !== 'server ready:browser reply') throw Error('server-initiated bidi differs');
+  inboundBi.releaseLock();
   dwriter.releaseLock(); dreader.releaseLock();
   wt.close({closeCode:0,reason:'fixture done'});
   await wait(wt.closed, 'close');
-  return {orderedBytes:echoed.length, uniReply, datagram:packet, secureContext:isSecureContext};
+  return {orderedBytes:echoed.length, uniReply, serverBidi, datagram:packet, secureContext:isSecureContext};
 }"""
 REJECT = """async ({url,ticket,hash}) => {
   const wt=new WebTransport(url+'?ticket='+ticket,{serverCertificateHashes:[{algorithm:'sha-256',value:new Uint8Array(hash)}]});

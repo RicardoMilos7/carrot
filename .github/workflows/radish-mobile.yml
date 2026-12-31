@@ -155,7 +155,8 @@ jobs:
             --ndk-bin "$ndk_bin"
       - name: Package the GPU provider with the Radish CLI
         run: |
-          python3 tests/mobile_native/check_packaging.py android --radish "$RADISH" --providers "$RUNNER_TEMP/wgpu"
+          python3 tests/mobile_native/check_packaging.py android --radish "$RADISH" --providers "$RUNNER_TEMP/wgpu" \
+            --llvm-nm "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm"
       - name: Build and verify the ARM64 APK for physical Android
         run: |
           fixture=packages/radish/examples/mobile-counter

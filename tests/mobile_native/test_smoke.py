@@ -16,6 +16,8 @@ sys.dont_write_bytecode = True
 sys.path[:0] = [str(HERE), str(HERE.parents[1] / "packages/gpu/tools")]
 import provider
 import smoke
+sys.path.insert(0, str(HERE.parent))
+from provider_symbols import PIPELINE_CACHE_SYMBOLS, missing_exports
 
 BLUE, ORANGE = (16, 48, 96), (240, 161, 33)
 
@@ -96,6 +98,15 @@ class Reports(unittest.TestCase):
 
 
 class Provider(unittest.TestCase):
+    def test_mobile_cache_extension_checks_exact_export_names(self):
+        all_symbols = ("wgpuCreateInstance", *PIPELINE_CACHE_SYMBOLS)
+        for prefix in ("", "_"):
+            output = "\n".join(f"00000000 T {prefix}{sym}" for sym in all_symbols)
+            self.assertEqual(missing_exports(output, prefix), [])
+            target = PIPELINE_CACHE_SYMBOLS[0]
+            wrong = output.replace(prefix + target, prefix + target + "Legacy")
+            self.assertEqual(missing_exports(wrong, prefix), [target])
+
     def test_every_triple_maps_to_a_provider_artifact(self):
         for triple, (target, library) in provider.TRIPLE_TO_TARGET.items():
             self.assertEqual(provider.resolve_target(triple), (target, library))

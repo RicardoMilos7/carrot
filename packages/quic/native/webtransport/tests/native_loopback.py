@@ -2,6 +2,7 @@
 Separate processes; rejects an unknown CA, wrong origin, wrong path/ticket.
 The same temporary CA is reused by the real Chromium test."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import subprocess
 import tempfile
@@ -42,6 +43,36 @@ def main():
                 ]
                 for args in checks:
                     subprocess.run([client,*args],check=True,timeout=20)
+                # The example sets eight simultaneous sessions. Hold exactly
+                # eight real authenticated QUIC connections, then require a
+                # ninth attempt to be refused. No thread per admitted peer.
+                def threads():
+                    status = Path(f"/proc/{process.pid}/status")
+                    if not status.exists():
+                        return None
+                    return int(next(line.split()[1] for line in status.read_text().splitlines() if line.startswith("Threads:")))
+                # Rejected/half-negotiated handshakes deliberately occupy a
+                # permit until their bounded eight-second cleanup completes.
+                # Start the saturation check after that independent phase.
+                time.sleep(8.5)
+                idle = threads()
+                holders = []
+                try:
+                    for _ in range(8):
+                        holders.append(subprocess.Popen([client,ca,url+"/game?ticket=carrot-test",origin,"hold"],stdout=subprocess.PIPE,text=True))
+                    with ThreadPoolExecutor(max_workers=8) as pool:
+                        futures = [pool.submit(h.stdout.readline) for h in holders]
+                        for future in futures:
+                            assert "holding admitted session" in future.result(timeout=12)
+                    loaded = threads()
+                    if idle is not None and loaded is not None:
+                        assert loaded <= idle+2, (idle,loaded)
+                    subprocess.run([client,ca,url+"/game?ticket=carrot-test",origin,"reject"],check=True,timeout=10)
+                    print(f"eight authenticated connections held, ninth refused; threads idle={idle}, loaded={loaded}",flush=True)
+                finally:
+                    for h in holders:
+                        if h.poll() is None: h.terminate()
+                    for h in holders: h.wait(timeout=10)
             finally:
                 stop.touch()
                 try: code=process.wait(10)

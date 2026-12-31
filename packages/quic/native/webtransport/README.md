@@ -86,9 +86,12 @@ browser runs are not claimed as verified by the Linux fixture.
 
 Observed on Linux x86-64: native trusted-root TLS rejected an unknown CA,
 wrong route, wrong origin and wrong ticket; exchanged 100,000 ordered bytes,
-both client/server unidirectional directions and a datagram, then closed.
+both client/server bidirectional and unidirectional streams and a datagram,
+then closed. A separate saturation phase held eight independently
+authenticated connections together, refused the ninth, and observed three
+process threads both idle and loaded (Linux /proc sampling).
 Actual Chromium 156 independently rejected the wrong leaf hash, origin and
-ticket and exchanged the same 100,000 bytes, both uni directions and datagrams
-before clean closure. This does not claim internet deployment or multi-device
+ticket and exchanged the same 100,000 bytes, both bidi/uni initiation directions
+and datagrams before clean closure. This does not claim internet deployment or multi-device
 performance. Cargo unit tests verify configuration bounds, C ABI fail-closed
 input validation and bounded reliable queue backpressure.

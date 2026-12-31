@@ -5,8 +5,12 @@ import argparse
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import zipfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from provider_symbols import missing_exports
 
 FIXTURE = Path(__file__).resolve().parents[2] / "packages/radish/examples/mobile-counter"
 # `radish build --target`, the compiler's triple, and the Android ABI.
@@ -38,7 +42,10 @@ def main():
     parser.add_argument("platform", choices=TARGETS)
     parser.add_argument("--radish", required=True)
     parser.add_argument("--providers", required=True, type=Path, help="holds <triple>/libwgpu_native.{so,a}")
+    parser.add_argument("--llvm-nm", type=Path, help="Android NDK llvm-nm (for checking the packaged shared provider's exported ABI)")
     args = parser.parse_args()
+    if args.platform == "android" and args.llvm_nm is None:
+        parser.error("--llvm-nm is required for the Android provider symbol check")
     with tempfile.TemporaryDirectory(prefix="carrot-gpu-packaging-") as directory:
         root = Path(directory).resolve() / "app"
         root.mkdir()
@@ -49,13 +56,20 @@ def main():
             if abi:
                 with zipfile.ZipFile(output / "mobile-counter.apk") as apk:
                     packaged = apk.read(f"lib/{abi}/libwgpu_native.so")
-                if packaged != (root / "vendor/wgpu" / triple / "libwgpu_native.so").read_bytes():
+                provider = root / "vendor/wgpu" / triple / "libwgpu_native.so"
+                if packaged != provider.read_bytes():
                     raise SystemExit(f"{triple}: the APK's provider is not the installed one")
+                symbols = subprocess.run([args.llvm_nm, "--dynamic", "--defined-only", provider],
+                                         check=True, text=True, stdout=subprocess.PIPE).stdout
+                missing = missing_exports(symbols)
+                if missing:
+                    raise SystemExit(f"{triple}: the packaged provider is missing ABI symbols: {missing}")
             else:
                 symbols = subprocess.run(["xcrun", "nm", "-gU", output / "mobile-counter.app/mobile-counter"],
                                          check=True, text=True, stdout=subprocess.PIPE).stdout
-                if " _wgpuCreateInstance" not in symbols:
-                    raise SystemExit(f"{triple}: the app does not export the provider it was linked with")
+                missing = missing_exports(symbols, "_")
+                if missing:
+                    raise SystemExit(f"{triple}: static provider ABI symbols were lost linking the app: {missing}")
             print(f"PASS {triple}: radish packaged the pinned provider")
         # A project that asks for a provider it does not have must not build a broken app.
         target, triple, _ = TARGETS[args.platform][0]

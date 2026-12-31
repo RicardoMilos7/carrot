@@ -43,6 +43,13 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         return Ok(());
     }
     let connection = result?;
+    if args[4] == "hold" {
+        println!("holding admitted session");
+        tokio::time::sleep(Duration::from_secs(8)).await;
+        connection.close(0, b"hold done");
+        let _ = tokio::time::timeout(Duration::from_secs(3), connection.closed()).await;
+        return Ok(());
+    }
     let (mut send, read) = connection.open_bi().await?;
     let ordered: Vec<_> = (0..100_000u32).map(|i| ((i * 29 + 17) % 251) as u8).collect();
     let (sent, echoed) = tokio::join!(
@@ -65,7 +72,16 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     connection.send_datagram(Bytes::from_static(b"native datagram"))?;
     let packet = connection.read_datagram().await?;
     assert_eq!(&*packet, b"native datagram");
+    connection.send_datagram(Bytes::from_static(b"open-bidi"))?;
+    let (mut send, read) = connection.accept_bi().await?;
+    send.write_all(b"native reply").await?;
+    send.finish()?;
+    assert_eq!(collect(read).await?, b"server ready:native reply");
     connection.close(0, b"native probe done");
-    println!("normally trusted TLS, 100000 ordered bytes, client/server uni, datagram, close passed");
+    // The provider transfers graceful close to an async capsule task. Keep
+    // the client runtime alive until that close completes rather than exiting
+    // the entire process immediately and making the server wait idle timeout.
+    let _ = tokio::time::timeout(Duration::from_secs(3), connection.closed()).await;
+    println!("normally trusted TLS, 100000 ordered bytes, client/server bidi/uni, datagram, close passed");
     Ok(())
 }

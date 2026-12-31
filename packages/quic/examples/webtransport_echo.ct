@@ -46,6 +46,18 @@ fn main(): Result<()> {
                         sleep(Duration.from_millis(1))
                     }
                 }
+                WebTransportProviderEventKind.BidiStream => {
+                    if event.outgoing {
+                        loop {
+                            let status = server.write(event.session, event.stream, "server ready:".as_bytes())
+                            if status != WebTransportStatus.WouldBlock {
+                                check(status)
+                                break
+                            }
+                            sleep(Duration.from_millis(1))
+                        }
+                    }
+                }
                 WebTransportProviderEventKind.UniStream => {
                     if event.outgoing {
                         let data = pending.remove(&event.cookie).unwrap()
@@ -101,8 +113,25 @@ fn main(): Result<()> {
                     }
                 }
                 WebTransportProviderEventKind.Datagram => {
-                    let _ = server.datagram(event.session, event.bytes.as_slice())
+                    if encoding.from_utf8(event.bytes.as_slice()).is_ok_and(|words| words.as_str() == "open-bidi") {
+                        cookie += 1
+                        loop {
+                            let status = server.open_stream(event.session, cookie, true)
+                            if status != WebTransportStatus.WouldBlock {
+                                check(status)
+                                break
+                            }
+                            sleep(Duration.from_millis(1))
+                        }
+                    } else {
+                        let _ = server.datagram(event.session, event.bytes.as_slice())
+                    }
                 }
+                WebTransportProviderEventKind.SessionClosed => println(
+                    "Session {} closed; application code {}",
+                    event.session,
+                    event.cookie,
+                ),
                 WebTransportProviderEventKind.Error => println(
                     "Transport error on session {} stream {}",
                     event.session,

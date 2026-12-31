@@ -449,6 +449,18 @@ jobs:
           python3 tests/check_wasm_browser_compiler.py --carrot target/ci/carrot
           python3 tests/check_portable_archives.py --target wasm32-browser --carrot target/ci/carrot
 
+      - name: Verify secure WebTransport in the installed Chromium
+        if: matrix.part == 'tools-build' && runner.arch == 'X64'
+        timeout-minutes: 30
+        run: |
+          bash .github/scripts/retry.sh sudo apt-get install -y libnss3-tools python3-venv
+          python3 -m venv "$RUNNER_TEMP/carrot-webtransport-venv"
+          py="$RUNNER_TEMP/carrot-webtransport-venv/bin/python"
+          "$py" -m pip install 'playwright==1.62.0' 'greenlet==3.5.5' 'pyee==13.0.1'
+          # Chromium is the pinned real browser already installed above; no
+          # Playwright browser download or permanent trust store changes.
+          "$py" tests/check_webtransport_provider.py --carrot target/ci/carrot --chromium "$CHROMIUM"
+
       # `carrot bindgen` through libclang and `carrot bindgen --export` (issues #244-#248, #475, #476, #663):
       # the golden modules, the generated code compiled and run, the wrappers built with the system C compiler,
       # and the header a C library compiles and links against.
@@ -795,6 +807,13 @@ jobs:
       - name: Check quic package
         if: matrix.part == 'tools-pkg-net'
         run: target/carrot_test_driver check_quic
+      - name: Build the locked WebTransport provider and verify native TLS peers
+        if: matrix.part == 'tools-pkg-net'
+        timeout-minutes: 30
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then export PATH="$(brew --prefix openssl@3)/bin:$PATH"; fi
+          python3 tests/check_webtransport_provider.py --carrot target/ci/carrot
       - name: Check grpc package
         if: matrix.part == 'tools-pkg-net'
         run: target/carrot_test_driver check_grpc
@@ -1769,6 +1788,13 @@ jobs:
       - name: Check quic package
         if: matrix.part == 'tools-pkg-net'
         run: target/carrot_test_driver check_quic
+      - name: Build the locked WebTransport provider and verify native TLS peers
+        if: matrix.part == 'tools-pkg-net'
+        timeout-minutes: 30
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then export PATH="$(brew --prefix openssl@3)/bin:$PATH"; fi
+          python3 tests/check_webtransport_provider.py --carrot target/ci/carrot
       - name: Check grpc package
         if: matrix.part == 'tools-pkg-net'
         run: target/carrot_test_driver check_grpc
@@ -2730,6 +2756,10 @@ jobs:
       - name: Check quic package
         if: matrix.part == 'tools-pkg-net'
         run: target/carrot_test_driver check_quic
+      - name: Build the locked WebTransport provider and verify native TLS peers
+        if: matrix.part == 'tools-pkg-net'
+        timeout-minutes: 30
+        run: python tests/check_webtransport_provider.py --carrot target/ci/carrot.exe
       - name: Check grpc package
         if: matrix.part == 'tools-pkg-net'
         run: target/carrot_test_driver check_grpc
