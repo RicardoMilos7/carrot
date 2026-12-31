@@ -116,6 +116,7 @@ priv fn map_item<M, N>(item: Element<M>, route: &Shared<Fn(M): N>): Element<N> {
         validator: item.validator,
         enabled: item.enabled,
         focusable: item.focusable,
+        in_tab_order: item.in_tab_order,
         checked: item.checked,
         selectable: item.selectable,
         live: item.live,

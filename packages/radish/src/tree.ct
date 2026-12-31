@@ -302,6 +302,8 @@ struct Element<M> {
     validator: Option<Fn(str): bool>,
     enabled: bool,
     focusable: bool,
+    /// A focusable control can opt out of sequential Tab traversal.
+    in_tab_order: bool,
     checked: bool,
     selectable: bool,
     live: bool,
@@ -392,6 +394,7 @@ Element<M> {
             validator: Option.None,
             enabled: true,
             focusable,
+            in_tab_order: true,
             checked: false,
             selectable: false,
             live: false,
@@ -1133,9 +1136,35 @@ Element<M> {
     }
 
     /// Allow keyboard focus without making activation mandatory (custom controls).
+    /// Passing false disables all focus; use `tab_order(false)` for a control
+    /// that must remain focusable through arrows or a programmatic request.
+    ///
+    /// ```
+    /// # use radish.button
+    /// let control = button<i32>("Pointer only").tab_stop(false)
+    /// assert(!control.focusable)
+    /// ```
     fn tab_stop(self, enabled: bool = true): Element<M> {
         let mut out = self
         out.focusable = enabled
+        out.in_tab_order = enabled
+        out
+    }
+
+    /// Opt in or out of sequential Tab traversal without changing whether this
+    /// control can receive pointer, directional, programmatic or accessible focus.
+    /// Disabled or hidden controls still cannot be focused.
+    ///
+    /// ```
+    /// # use radish.{Tree, button, row}
+    /// let mut tree = Tree<i32>.new(240.0, 40.0)
+    /// tree.rebuild(row([button("First").on_press(1), button("Second").on_press(2).key("second").tab_order(false)]))
+    /// let id = tree.nodes[tree.find_key("second").unwrap()].id
+    /// assert(tree.focus(id))
+    /// ```
+    fn tab_order(self, enabled: bool = true): Element<M> {
+        let mut out = self
+        out.in_tab_order = enabled
         out
     }
 }

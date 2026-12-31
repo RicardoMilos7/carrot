@@ -699,7 +699,7 @@ Tree<M> {
             }
         }
         let modal = self.modal()
-        if index < modal || index >= self.nodes[modal].end {
+        if index < modal || index >= self.nodes[modal].end || !self.focus_target_visible(index, modal) {
             return false
         }
         if self.focus_id != id {
@@ -845,9 +845,14 @@ Tree<M> {
             } else {
                 cursor = if cursor + 1 == end { scope } else { cursor + 1 }
             }
-            if self.nodes[cursor].element.focusable && self.enabled_at(cursor) {
+            if self.nodes[cursor].element.focusable
+                && self.nodes[cursor].element.in_tab_order
+                && self.enabled_at(cursor)
+                && self.focus_target_visible(cursor, scope) {
                 let id = self.nodes[cursor].id
-                return self.focus(id)
+                if self.focus(id) {
+                    return true
+                }
             }
         }
         false
