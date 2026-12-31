@@ -5,8 +5,12 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import time
+
+# Direct execution must not dirty this official package's checksum.
+sys.dont_write_bytecode = True
 from browser_loopback import trust_fixture
 
 
@@ -57,22 +61,32 @@ def main():
                 time.sleep(8.5)
                 idle = threads()
                 holders = []
+                pool = ThreadPoolExecutor(max_workers=8)
                 try:
                     for _ in range(8):
                         holders.append(subprocess.Popen([client,ca,url+"/game?ticket=carrot-test",origin,"hold"],stdout=subprocess.PIPE,text=True))
-                    with ThreadPoolExecutor(max_workers=8) as pool:
-                        futures = [pool.submit(h.stdout.readline) for h in holders]
-                        for future in futures:
-                            assert "holding admitted session" in future.result(timeout=12)
+                    futures = [pool.submit(h.stdout.readline) for h in holders]
+                    for future in futures:
+                        assert "holding admitted session" in future.result(timeout=12)
                     loaded = threads()
                     if idle is not None and loaded is not None:
                         assert loaded <= idle+2, (idle,loaded)
                     subprocess.run([client,ca,url+"/game?ticket=carrot-test",origin,"reject"],check=True,timeout=10)
                     print(f"eight authenticated connections held, ninth refused; threads idle={idle}, loaded={loaded}",flush=True)
                 finally:
+                    # Stop every holder before joining blocked stdout readers.
+                    # A timed-out admission otherwise waits in the executor's
+                    # context manager before it ever reaches process cleanup.
                     for h in holders:
                         if h.poll() is None: h.terminate()
-                    for h in holders: h.wait(timeout=10)
+                    for h in holders:
+                        try: h.wait(timeout=10)
+                        except subprocess.TimeoutExpired:
+                            h.kill()
+                            h.wait()
+                    pool.shutdown(wait=True, cancel_futures=True)
+                    for h in holders:
+                        if h.stdout is not None: h.stdout.close()
             finally:
                 stop.touch()
                 try: code=process.wait(10)

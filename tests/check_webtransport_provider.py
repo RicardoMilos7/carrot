@@ -50,7 +50,7 @@ def main():
     run([cargo, "build", *base, "--lib", "--example", "native_probe"], timeout=900)
     library = (target / profile / extension).resolve(strict=True)
     client = (target / profile / "examples" / f"native_probe{suffix}").resolve(strict=True)
-    env = dict(os.environ, CARROT_PACKAGES=str(ROOT / "packages"))
+    env = dict(os.environ, CARROT_PACKAGES=str(ROOT / "packages"), PYTHONDONTWRITEBYTECODE="1")
     with tempfile.TemporaryDirectory(prefix="carrot-webtransport-ci-") as temp:
         server = Path(temp) / f"webtransport_echo{suffix}"
         run([carrot, "build", ROOT / "packages/quic/examples/webtransport_echo.ct", "--release", "--offline", "-j1", "-o", server], env=env)
