@@ -1,0 +1,160 @@
+//! Real Google Draco 1.5.7 golden streams and independently decoded uncompressed controls.
+priv use gltf.{Asset, GltfError, LoadLimits, load, load_animated, load_model}
+priv use model.Primitive
+
+priv fn native_provider() {
+    if target.os == target.Os.Linux || target.os == target.Os.MacOs || target.os == target.Os.Windows {
+        if draco.provider().is_none() {
+            if env.get("CARROT_GLTF_DRACO_LIBRARY").is_some() {
+                panic("explicit native Draco provider could not be opened")
+            }
+            skip("native Draco provider not installed")
+        }
+    } else {
+        skip("native Draco provider is not available on this target")
+    }
+}
+
+priv fn equal_rows<const N: usize>(actual: &List<[f32; N]>, expected: &List<[f32; N]>): Result<()> {
+    assert_eq(actual.len(), expected.len())?
+    for row in 0..actual.len() {
+        for col in 0..N {
+            assert((actual[row][col] - expected[row][col]).abs() < 0.00001)?
+        }
+    }
+    Result.Ok(())
+}
+
+priv fn equal_primitives(actual: &Primitive, expected: &Primitive): Result<()> {
+    equal_rows(&actual.positions, &expected.positions)?
+    assert_eq(actual.indices, expected.indices)?
+    assert_eq(actual.indexed, expected.indexed)?
+    assert_eq(actual.normals.is_some(), expected.normals.is_some())?
+    if let Option.Some(normals) = actual.normals.as_ref() {
+        equal_rows(normals, expected.normals.as_ref().unwrap())?
+    }
+    assert_eq(actual.colors.len(), expected.colors.len())?
+    for i in 0..actual.colors.len() {
+        equal_rows(&actual.colors[i], &expected.colors[i])?
+    }
+    assert_eq(actual.texcoords.len(), expected.texcoords.len())?
+    for i in 0..actual.texcoords.len() {
+        equal_rows(&actual.texcoords[i], &expected.texcoords[i])?
+    }
+    assert_eq(actual.joints, expected.joints)?
+    assert_eq(actual.joint_weights.is_some(), expected.joint_weights.is_some())?
+    if let Option.Some(weights) = actual.joint_weights.as_ref() {
+        equal_rows(weights, expected.joint_weights.as_ref().unwrap())?
+    }
+    Result.Ok(())
+}
+
+priv fn equal_model(compressed: [u8], plain: [u8]): Result<()> {
+    let a = load_model(compressed, &List<Asset>.new())?
+    let b = load_model(plain, &List<Asset>.new())?
+    equal_primitives(&a.meshes[0].primitives[0], &b.meshes[0].primitives[0])?
+    Result.Ok(())
+}
+
+priv fn u32le(bytes: [u8], at: usize): usize {
+    let mut value = bytes[at] as usize
+    value = value | ((bytes[at + 1] as usize) << 8)
+    value = value | ((bytes[at + 2] as usize) << 16)
+    value = value | ((bytes[at + 3] as usize) << 24)
+    value
+}
+
+priv fn external(data: [u8]): Result<(String, List<Asset>)> {
+    let size = u32le(data, 12)
+    let json = str.from_utf8(data[20..20 + size]).unwrap()
+    let bin = data[28 + size..data.len()].to_list()
+    let external = json.replace("\"buffers\":[{{", "\"buffers\":[{{\"uri\":\"mesh.drc\",")
+    assert(external != json)?
+    Result.Ok((external, List<Asset>.from([Asset { uri: "mesh.drc".to_string(), bytes: bin }])))
+}
+
+priv fn is_limit<T>(result: Result<T, GltfError>): bool {
+    match result {
+        Result.Err(GltfError.Limit { resource: _ }) => true,
+        _ => false,
+    }
+}
+
+#[pass_env("CARROT_GLTF_DRACO_LIBRARY")]
+test "Draco sequential geometry matches independent typed vertices and index oracle" {
+    native_provider()
+    equal_model(embed("fixtures/draco-sequential.glb"), embed("fixtures/draco-sequential-plain.glb"))?
+}
+
+#[pass_env("CARROT_GLTF_DRACO_LIBRARY")]
+test "Draco edge-breaker animation geometry preserves skin correspondence" {
+    native_provider()
+    let a = load_animated(embed("fixtures/draco-edge.glb"), &List<Asset>.new())?
+    let b = load_animated(embed("fixtures/draco-edge-plain.glb"), &List<Asset>.new())?
+    equal_primitives(&a.meshes[0].primitives[0], &b.meshes[0].primitives[0])?
+    assert_eq(a.skins[0].joints, b.skins[0].joints)?
+}
+
+#[pass_env("CARROT_GLTF_DRACO_LIBRARY")]
+test "Draco unindexed primitive preserves face draw order" {
+    native_provider()
+    equal_model(embed("fixtures/draco-unindexed.glb"), embed("fixtures/draco-unindexed-plain.glb"))?
+    let a = load_model(embed("fixtures/draco-unindexed.glb"), &List<Asset>.new())?
+    assert(!a.meshes[0].primitives[0].indexed)?
+    assert_eq(a.meshes[0].primitives[0].indices, List<u32>.from([0, 1, 2, 3, 4, 5]))?
+}
+
+#[pass_env("CARROT_GLTF_DRACO_LIBRARY")]
+test "Draco flat triangle reader matches independently decoded polygon" {
+    native_provider()
+    let a = load(embed("fixtures/draco-flat.glb"), &List<Asset>.new())?
+    let b = load(embed("fixtures/draco-flat-plain.glb"), &List<Asset>.new())?
+    assert_eq(a.triangles.len(), b.triangles.len())?
+    for i in 0..a.triangles.len() {
+        assert(a.triangles[i].a == b.triangles[i].a)?
+        assert(a.triangles[i].b == b.triangles[i].b)?
+        assert(a.triangles[i].c == b.triangles[i].c)?
+    }
+}
+
+#[pass_env("CARROT_GLTF_DRACO_LIBRARY")]
+test "Draco malformed source and unique attribute IDs fail closed" {
+    native_provider()
+    let (json, mut assets) = external(embed("fixtures/draco-sequential.glb"))?
+    let broken = json.replace("\"NORMAL\":1", "\"NORMAL\":999")
+    assert(broken != json)?
+    assert(load_model(broken.as_bytes(), &assets).is_err())?
+    let duplicate = json.replace("\"NORMAL\":1", "\"NORMAL\":0")
+    assert(load_model(duplicate.as_bytes(), &assets).is_err())?
+    assets[0].bytes[0] = 0
+    assert(load_model(json.as_bytes(), &assets).is_err())?
+}
+
+#[pass_env("CARROT_GLTF_DRACO_LIBRARY")]
+test "Draco expansion budgets are applied before allocation" {
+    native_provider()
+    let src: [u8] = embed("fixtures/draco-sequential.glb")
+    let mut limits = LoadLimits.new()
+    limits.vertices = 3
+    assert(is_limit(load_model(src, &List<Asset>.new(), limits)))?
+    limits.vertices = 4
+    limits.triangles = 1
+    assert(is_limit(load_model(src, &List<Asset>.new(), limits)))?
+    limits.triangles = 2
+    limits.decoded_bytes = 16
+    assert(is_limit(load_model(src, &List<Asset>.new(), limits)))?
+    limits.decoded_bytes = 1000000
+    limits.buffer_bytes = u32le(src, 20 + u32le(src, 12))
+    assert(is_limit(load_model(src, &List<Asset>.new(), limits)))?
+}
+
+test "Draco optional core fallback is identical and required unsupported decoder is explicit" {
+    equal_model(embed("fixtures/draco-optional.glb"), embed("fixtures/draco-sequential-plain.glb"))?
+    if target.os != target.Os.Linux && target.os != target.Os.MacOs && target.os != target.Os.Windows {
+        let result = load_model(embed("fixtures/draco-sequential.glb"), &List<Asset>.new())
+        match result {
+            Result.Err(problem) => assert("{problem}".contains("decoder unavailable"))?,
+            Result.Ok(_) => panic("required Draco decoded without a provider"),
+        }
+    }
+}
