@@ -133,5 +133,44 @@ async function main() {
         for(const obj of [status,geometry,stream,decoder]) D.destroy(obj);
         console.log(label,points,corners.length,compressed.length);
     }
+    // A compact large grid has >1 MiB decoded output, so the real browser reader crosses
+    // the bounded transport chunk boundary without checking in a giant plain reference.
+    const n=224, grid=new Float32Array(n*n*3), triangles=new Uint32Array((n-1)*(n-1)*6);
+    for(let i=0;i<n*n;i++) { grid[3*i]=i%n; grid[3*i+1]=Math.floor(i/n); }
+    let at=0;
+    for(let y=0;y<n-1;y++) for(let x=0;x<n-1;x++) {
+        const a=y*n+x,b=a+1,c=a+n,d=c+1;
+        triangles.set([a,b,c,c,b,d],at); at+=6;
+    }
+    const builder=new E.MeshBuilder(), mesh=new E.Mesh(), encoder=new E.Encoder(), encoded=new E.DracoInt8Array();
+    builder.AddFacesToMesh(mesh,triangles.length/3,triangles);
+    const id=builder.AddFloatAttributeToMesh(mesh,E.POSITION,n*n,3,grid);
+    encoder.SetEncodingMethod(E.MESH_EDGEBREAKER_ENCODING);
+    encoder.SetAttributeQuantization(E.POSITION,16);
+    const len=encoder.EncodeMeshToDracoBuffer(mesh,encoded);
+    assert(len>0);
+    const bytes=Buffer.from(Array.from({length:len},(_,i)=>encoded.GetValue(i)&255));
+    const decoder=new D.Decoder(), geom=new D.Mesh(), stream=new D.DecoderBuffer();
+    stream.Init(new Int8Array(bytes),bytes.length);
+    const status=decoder.DecodeBufferToMesh(stream,geom);
+    assert(status.ok(),status.error_msg());
+    const face=new D.DracoInt32Array(), attr=decoder.GetAttributeByUniqueId(geom,id), raw=new D.DracoFloat32Array();
+    assert(decoder.GetAttributeFloatForAllPoints(geom,attr,raw));
+    let sum=0, indices=0;
+    for(let i=0;i<raw.size();i++) sum+=Math.round(raw.GetValue(i));
+    for(let i=0;i<geom.num_faces();i++) {
+        assert(decoder.GetFaceFromMesh(geom,i,face));
+        for(let j=0;j<3;j++) indices+=face.GetValue(j);
+    }
+    const points=geom.num_points(), corners=geom.num_faces()*3;
+    const doc={asset:{version:"2.0"},scene:0,scenes:[{nodes:[0]}],nodes:[{mesh:0}],
+        meshes:[{primitives:[{attributes:{POSITION:0},indices:1,extensions:{KHR_draco_mesh_compression:{bufferView:0,attributes:{POSITION:id}}}}]}],
+        bufferViews:[{buffer:0,byteLength:bytes.length}],
+        accessors:[{componentType:5126,count:points,type:"VEC3"},{componentType:5123,count:corners,type:"SCALAR"}],
+        extensionsUsed:["KHR_draco_mesh_compression"],extensionsRequired:["KHR_draco_mesh_compression"]};
+    fs.writeFileSync(path.join(__dirname,"draco-large.glb"),glb(doc,[bytes]));
+    console.log("draco-large",JSON.stringify({points,corners,sum,indices,compressed:bytes.length,expanded:points*12+corners*2}));
+    for(const obj of [raw,face,status,geom,stream,decoder]) D.destroy(obj);
+    for(const obj of [encoded,encoder,mesh,builder]) E.destroy(obj);
 }
 main().catch(e=>{console.error(e);process.exitCode=1;});

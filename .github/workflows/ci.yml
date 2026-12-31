@@ -479,6 +479,15 @@ jobs:
           target/ci/carrot build packages/gltf/browser/check --locked --target wasm32-browser -o "$guest"
           node packages/gltf/browser/check/verify.mjs "$provider/libktx_read.js" "$provider/libktx_read.wasm" "${guest%.wasm}.mjs"
 
+      - name: Verify the offline browser Draco mesh decoder
+        if: matrix.part == 'tools-build' && runner.arch == 'X64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup target add wasm32-unknown-unknown
+          RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=--max-memory=536870912" cargo build --locked --release -p carrot_draco_provider --target wasm32-unknown-unknown
+          python3 tests/check_gltf_draco_browser.py --carrot target/ci/carrot --provider target/wasm32-unknown-unknown/release/carrot_draco.wasm
+
       # `carrot bindgen` through libclang and `carrot bindgen --export` (issues #244-#248, #475, #476, #663):
       # the golden modules, the generated code compiled and run, the wrappers built with the system C compiler,
       # and the header a C library compiles and links against.

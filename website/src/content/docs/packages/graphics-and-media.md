@@ -173,9 +173,43 @@ sequences, including octahedral, quaternion and exponential postfilters. Both
 required compressed-only buffers and optional core fallbacks are understood.
 Resolved compressed and expanded bytes share the caller's finite buffer
 budget, and malformed streams, invalid accessors and unsupported required
-extensions fail explicitly. `KHR_draco_mesh_compression`,
-`KHR_mesh_quantization`, and the separate `KHR_meshopt_compression` extension
-are not yet supported as required features.
+extensions fail explicitly. `KHR_mesh_quantization` and the separate
+experimental `KHR_meshopt_compression` extension are not yet supported as
+required features.
+
+## Decode Draco-compressed glTF geometry
+
+The three glTF loaders support `KHR_draco_mesh_compression` for their
+TRIANGLES primitives, including indexed and unindexed geometry, positions,
+normals, UV/color attributes and skin joints/weights. The locked Apache-2.0
+`draco-core` decoder is bundled as a native provider. It validates declared
+geometry and expansion limits; no runtime decoder downloads occur.
+
+Use `gltf.draco_available()` to check whether the provider is installed or
+registered. Browser builds can use the same decoder as a separate freestanding
+Wasm module, initialized from the app's own offline assets with the
+`gltf/browser/draco.mjs` adapter. Build it from a Carrot source checkout:
+
+```sh
+rustup target add wasm32-unknown-unknown
+RUSTFLAGS="-C link-arg=--max-memory=536870912" cargo build --locked --release \
+  -p carrot_draco_provider --target wasm32-unknown-unknown
+```
+
+Register the initialized provider before running the guest:
+
+```javascript
+import { instantiate } from "./app.mjs";
+import { dracoFunctions } from "./draco.mjs";
+const { instance } = await WebAssembly.instantiateStreaming(fetch("./carrot_draco.wasm"), {});
+const app = await instantiate(undefined, { functions: dracoFunctions(instance) });
+app.run();
+```
+
+The browser adapter enforces its own byte quotas and uses bounded chunks.
+When no provider is registered, or on WASI, an optional file with a valid
+uncompressed core representation works; required compressed-only geometry
+reports an unavailable-decoder error.
 
 ## Set a finite glTF load budget
 

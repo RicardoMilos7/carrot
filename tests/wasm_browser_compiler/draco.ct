@@ -48,6 +48,25 @@ fn check_registered(): Result<()> {
     for name in ["draco-sequential", "draco-edge", "draco-unindexed", "draco-flat"] {
         decoded(name)?
     }
+    // Independent Google decoder oracle: the 32.9 KiB grid expands beyond one host message.
+    let large = fixture("draco-large.glb")?
+    let model = load_model(large.as_slice(), &List<Asset>.new())?
+    let grid = &model.meshes[0].primitives[0]
+    assert_eq(grid.positions.len(), 50176)
+    assert_eq(grid.indices.len(), 298374)
+    let mut positions: u64 = 0
+    let mut indices: u64 = 0
+    for p in grid.positions.iter() {
+        for i in 0..3 {
+            positions += p[i as usize].round() as u64
+        }
+    }
+    for i in grid.indices.iter() {
+        indices += i as u64
+    }
+    assert_eq(positions, 11189248 as u64)
+    let expected_indices: u64 = 7441125997
+    assert_eq(indices, expected_indices)
     let flat = fixture("draco-flat.glb")?
     assert_eq(load(flat.as_slice(), &List<Asset>.new())?.triangles.len(), 2)
     let mut source = fixture("draco-sequential.glb")?
