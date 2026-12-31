@@ -159,3 +159,24 @@ These are synchronous seekable-file APIs, not real-time audio callbacks.
 Use the ring-buffer APIs to deliver decoded PCM to the device.
 Unsupported containers/codec variants return
 an error rather than invoking the unbounded whole-file decoder.
+
+The checked-in `examples/stream_file.ct` prints the source duration and reads
+eight 1,024-frame blocks. A Linux x86-64 Release smoke measurement used generated
+8 kHz mono silence (FFmpeg `anullsrc`, 60 s and 3,600 s), with the process peak
+resident set measured by `wait4`. These are single-run process RSS observations,
+not allocator or device playback benchmarks:
+
+| format | 60 s peak RSS (KiB) | 3,600 s peak RSS (KiB) |
+| --- | ---: | ---: |
+| FLAC | 1,032 | 1,028 |
+| MP3 | 1,160 | 1,288 |
+| Vorbis | 1,288 | 1,336 |
+
+All three reported 480,000 and 28,800,000 source frames respectively and
+read 8,192 frames. For reproduction, create local fixtures with
+`ffmpeg -f lavfi -i anullsrc=r=8000:cl=mono -t 60 -c:a flac short.flac`
+(and repeat with `-t 3600`, `libmp3lame`/MP3, or `libvorbis`/Ogg).
+Build the example with `carrot build --release packages/audio --example stream_file`
+and point the resulting executable at each fixture. Exact file sizes and timing
+depend on encoder settings. Real-time device and non-Linux behavior require
+their own validation.
