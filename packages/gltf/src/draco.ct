@@ -1,0 +1,475 @@
+//! Strict KHR_draco_mesh_compression materialization. The native decoder is resolved only for
+//! an explicitly compressed primitive. All other loader paths continue to use ordinary accessors.
+priv use std.dylib.Library
+priv use std.path.Path
+
+priv use document.{Accessor, Document, DracoPrimitive, Primitive, View}
+priv use gltf.{GltfError, invalid, limit}
+priv use limits.LoadLimits
+
+priv const EXTENSION: str = "KHR_draco_mesh_compression"
+priv const PROVIDER_ENV: str = "CARROT_GLTF_DRACO_LIBRARY"
+
+priv struct Entry {
+    semantic: Option<String>,
+    accessor_index: usize,
+    offset: usize,
+    stride: usize,
+    bytes: usize,
+}
+
+priv struct Plan {
+    entries: List<Entry>,
+    wire: List<u8>,
+    bytes: usize,
+    vertices: usize,
+    faces: usize,
+    indexed: bool,
+}
+
+priv fn accessor(doc: &Document, index: usize): Result<&Accessor, GltfError> {
+    if index >= doc.accessors.len() {
+        return Result.Err(invalid("Draco accessor index"))
+    }
+    Result.Ok(&doc.accessors[index])
+}
+
+priv fn width(component: usize): usize {
+    match component {
+        5121 => 1,
+        5123 => 2,
+        5125 | 5126 => 4,
+        _ => 0,
+    }
+}
+
+priv fn numbered(name: str, prefix: str): bool {
+    if !name.starts_with(prefix) || name.len() != prefix.len() + 1 {
+        return false
+    }
+    let byte = name.as_bytes()[prefix.len()]
+    byte >= 48 && byte <= 55
+}
+
+// Match the core reader's supported vertex semantics before admitting an output allocation.
+priv fn vertex_parts(name: str, value: &Accessor): Result<usize, GltfError> {
+    let c = value.component
+    let normalized = value.normalized
+    let kind = value.kind.as_str()
+    let parts: usize = if name == "POSITION" || name == "NORMAL" {
+        if kind == "VEC3" && c == 5126 && !normalized {
+            3
+        } else {
+            0
+        }
+    } else if name == "TANGENT" {
+        if kind == "VEC4" && c == 5126 && !normalized {
+            4
+        } else {
+            0
+        }
+    } else if numbered(name, "TEXCOORD_") {
+        if kind == "VEC2" && (c == 5121 || c == 5123 || c == 5126) && normalized == (c != 5126) {
+            2
+        } else {
+            0
+        }
+    } else if numbered(name, "COLOR_") {
+        if (c == 5121 || c == 5123 || c == 5126) && normalized == (c != 5126) {
+            if kind == "VEC3" {
+                3
+            } else if kind == "VEC4" {
+                4
+            } else {
+                0
+            }
+        } else {
+            0
+        }
+    } else if name == "JOINTS_0" {
+        if kind == "VEC4" && (c == 5121 || c == 5123) && !normalized {
+            4
+        } else {
+            0
+        }
+    } else if name == "WEIGHTS_0" {
+        if kind == "VEC4" && (c == 5121 || c == 5123 || c == 5126) && normalized == (c != 5126) {
+            4
+        } else {
+            0
+        }
+    } else {
+        0
+    }
+    if parts == 0 || width(c) == 0 {
+        return Result.Err(invalid("unsupported Draco vertex semantic, component type or normalization"))
+    }
+    Result.Ok(parts)
+}
+
+priv fn append_word(out: &mut List<u8>, value: u32) {
+    for byte in value.to_le_bytes() {
+        out.push(byte)
+    }
+}
+
+priv fn add_entry(
+    plan: &mut Plan,
+    semantic: Option<String>,
+    accessor_index: usize,
+    id: usize,
+    component: usize,
+    parts: usize,
+    count: usize,
+    ceiling: usize,
+): Result<(), GltfError> {
+    let size = width(component) * parts
+    let index = semantic.is_none()
+    let stride = if index { size } else { (size + 3) / 4 * 4 }
+    if stride == 0 || id > u32.MAX as usize || plan.bytes > ceiling || count > (ceiling - plan.bytes) / stride {
+        return Result.Err(limit("Draco expanded vertex/index bytes"))
+    }
+    let bytes = count * stride
+    for word in [
+        if index { 1 as u32 } else { 0 },
+        id as u32,
+        component as u32,
+        parts as u32,
+        count as u32,
+        plan.bytes as u32,
+        stride as u32,
+    ] {
+        append_word(&mut plan.wire, word)
+    }
+    plan.entries.push(Entry { semantic, accessor_index, offset: plan.bytes, stride, bytes })
+    plan.bytes += bytes
+    Result.Ok(())
+}
+
+priv fn plan_primitive(
+    doc: &Document,
+    primitive: &Primitive,
+    compressed: &DracoPrimitive,
+    vertices_left: usize,
+    faces_left: usize,
+    ceiling: usize,
+): Result<Plan, GltfError> {
+    if primitive.mode.unwrap_or(4) != 4 {
+        return Result.Err(invalid("Draco mesh must use the supported TRIANGLES mode"))
+    }
+    if compressed.attributes.is_empty() || compressed.attributes.len() > 32 {
+        return Result.Err(invalid("Draco attribute map count"))
+    }
+    let position_index =
+        primitive.attributes.get(&"POSITION".to_string())
+        orelse return Result.Err(invalid("Draco primitive needs POSITION"))
+    let position = accessor(doc, *position_index)?
+    let _ = vertex_parts("POSITION", position)?
+    let vertices = position.count
+    let corners = match primitive.indices {
+        Option.Some(i) => {
+            let a = accessor(doc, i)?
+            if a.kind.as_str() != "SCALAR"
+                || a.normalized
+                || !(a.component == 5121 || a.component == 5123 || a.component == 5125) {
+                return Result.Err(invalid("Draco index accessor layout"))
+            }
+            a.count
+        }
+        Option.None => vertices,
+    }
+    if vertices == 0 || corners == 0 || corners % 3 != 0 {
+        return Result.Err(invalid("Draco vertex or face count"))
+    }
+    let faces = corners / 3
+    if vertices > vertices_left || faces > faces_left {
+        return Result.Err(limit("Draco expanded vertex/face count"))
+    }
+    let mut plan = Plan {
+        entries: List.new(),
+        wire: List.new(),
+        bytes: 0,
+        vertices,
+        faces,
+        indexed: primitive.indices.is_some(),
+    }
+    let mut ids = List<usize>.new()
+    for (name, id) in compressed.attributes.iter() {
+        if ids.contains(id) {
+            return Result.Err(invalid("duplicate Draco unique attribute ID"))
+        }
+        ids.push(*id)
+        let at =
+            primitive.attributes.get(name)
+            orelse return Result.Err(invalid("Draco attribute is missing its glTF accessor"))
+        let a = accessor(doc, *at)?
+        let parts = vertex_parts(name.as_str(), a)?
+        if a.count != vertices {
+            return Result.Err(invalid("Draco attributes must agree on vertex count"))
+        }
+        add_entry(&mut plan, Option.Some((*name).clone()), *at, *id, a.component, parts, vertices, ceiling)?
+    }
+    if let Option.Some(i) = primitive.indices {
+        let a = accessor(doc, i)?
+        add_entry(&mut plan, Option.None, i, 0, a.component, 1, corners, ceiling)?
+    }
+    Result.Ok(plan)
+}
+
+priv fn open_in(base: str, relative: str, name: str): Option<Library> {
+    if base.is_empty() {
+        return Option.None
+    }
+    let file = Path.new(base).join(relative).join(name)
+    Library.open(file.as_str()).ok()
+}
+
+// Search only an explicit absolute override, executable-relative trusted release locations, or Carrot
+// installation directories. The OS loader's basename search is the final explicit system fallback.
+priv fn provider(): Option<Library> {
+    if let Option.Some(path) = env.get(PROVIDER_ENV) {
+        if !path.is_empty() {
+            return Library.open(path.as_str()).ok()
+        }
+    }
+    let name = if target.os == target.Os.Windows {
+        "carrot_draco.dll"
+    } else if target.os == target.Os.MacOs {
+        "libcarrot_draco.dylib"
+    } else {
+        "libcarrot_draco.so"
+    }
+    if let Result.Ok(exe) = env.current_exe() {
+        if let Option.Some(parent) = Path.new(exe.as_str()).parent() {
+            for relative in ["", "lib", "../lib", "providers"] {
+                if let Option.Some(lib) = open_in(parent.as_str(), relative, name) {
+                    return Option.Some(lib)
+                }
+            }
+        }
+    }
+    if let Option.Some(home) = env.get("CARROT_HOME") {
+        for relative in ["lib", "toolchains/stable/lib", "toolchains/nightly/lib"] {
+            if let Option.Some(lib) = open_in(home.as_str(), relative, name) {
+                return Option.Some(lib)
+            }
+        }
+    }
+    if target.os == target.Os.Windows {
+        if let Option.Some(home) = env.get("LOCALAPPDATA") {
+            for relative in ["carrot/lib", "carrot/toolchains/stable/lib", "carrot/toolchains/nightly/lib"] {
+                if let Option.Some(lib) = open_in(home.as_str(), relative, name) {
+                    return Option.Some(lib)
+                }
+            }
+        }
+    } else {
+        if let Option.Some(home) = env.get("XDG_STATE_HOME") {
+            for relative in ["carrot/lib", "carrot/toolchains/stable/lib", "carrot/toolchains/nightly/lib"] {
+                if let Option.Some(lib) = open_in(home.as_str(), relative, name) {
+                    return Option.Some(lib)
+                }
+            }
+        }
+        if let Option.Some(home) = env.get("HOME") {
+            for relative in [
+                ".local/state/carrot/lib",
+                ".local/state/carrot/toolchains/stable/lib",
+                ".local/state/carrot/toolchains/nightly/lib",
+            ] {
+                if let Option.Some(lib) = open_in(home.as_str(), relative, name) {
+                    return Option.Some(lib)
+                }
+            }
+        }
+    }
+    Library.open_system(name).ok()
+}
+
+priv fn decode(lib: &Library, source: [u8], plan: &Plan): Result<List<u8>, GltfError> {
+    if source.is_empty() || plan.bytes == 0 || plan.wire.is_empty() {
+        return Result.Err(invalid("empty Draco stream or output"))
+    }
+    let mut output = List<u8>.new()
+    unsafe {
+        // Resolve the versioned symbol while the owned library handle remains alive.
+        let ptr = lib.symbol("carrot_draco_decode_v1").map_err(|_| invalid("Draco decoder provider ABI mismatch"))?
+        let call = ptr as c fn(CPtr<u8>, usize, CPtr<u8>, usize, usize, usize, u32, CPtr<u8>, usize): i32
+        output.resize(plan.bytes, 0)
+        let status = call(
+            (&source[0]) as CPtr<u8>,
+            source.len(),
+            (&plan.wire[0]) as CPtr<u8>,
+            plan.wire.len(),
+            plan.vertices,
+            plan.faces,
+            if plan.indexed { 1 } else { 0 },
+            (&mut output[0]) as CPtr<u8>,
+            output.len(),
+        )
+        if status != 0 {
+            return Result.Err(
+                if status == 2 {
+                    limit("Draco decoder expansion budget")
+                } else {
+                    invalid("invalid Draco mesh or attribute mapping")
+                },
+            )
+        }
+    }
+    Result.Ok(output)
+}
+
+priv fn extension(primitive: &Primitive): Option<DracoPrimitive> {
+    match primitive.extensions.clone() {
+        Option.Some(ext) => ext.draco,
+        Option.None => Option.None,
+    }
+}
+
+priv fn has_extension(doc: &Document): bool {
+    for mesh in doc.meshes.iter() {
+        for primitive in mesh.primitives.iter() {
+            if let Option.Some(ext) = primitive.extensions.as_ref() {
+                if ext.draco.is_some() {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn fallback(doc: &Document, required: bool): Result<(), GltfError> {
+    if required {
+        return Result.Err(
+            invalid(
+                "required KHR_draco_mesh_compression decoder unavailable; install the native Carrot Draco provider or export uncompressed geometry",
+            ),
+        )
+    }
+    for mesh in doc.meshes.iter() {
+        for primitive in mesh.primitives.iter() {
+            if let Option.Some(compressed) = extension(&primitive) {
+                for (semantic, _) in compressed.attributes.iter() {
+                    let i =
+                        primitive.attributes.get(semantic)
+                        orelse return Result.Err(invalid("missing Draco fallback attribute"))
+                    if accessor(doc, *i)?.view >= doc.views.len() {
+                        return Result.Err(invalid("optional Draco mesh has no core attribute fallback"))
+                    }
+                }
+                if let Option.Some(i) = primitive.indices {
+                    if accessor(doc, i)?.view >= doc.views.len() {
+                        return Result.Err(invalid("optional Draco mesh has no core index fallback"))
+                    }
+                }
+            }
+        }
+    }
+    Result.Ok(())
+}
+
+priv fn install(doc: &mut Document, mesh: usize, primitive: usize, plan: Plan, buffer: usize) {
+    for entry in plan.entries {
+        let a = &doc.accessors[entry.accessor_index]
+        let index = entry.semantic.is_none()
+        let view = doc.views.len()
+        let accessor_index = doc.accessors.len()
+        // Only copy validated accessor metadata. The JSON's optional min/max/name are not needed by
+        // the core geometry reader and must not amplify allocation when many primitives share them.
+        let replacement = Accessor {
+            view,
+            offset: 0,
+            component: a.component,
+            count: a.count,
+            kind: a.kind.clone(),
+            normalized: a.normalized,
+            min: Option.None,
+            max: Option.None,
+            name: Option.None,
+        }
+        doc.views.push(View {
+            buffer,
+            length: entry.bytes,
+            offset: entry.offset,
+            stride: if index { Option.None } else { Option.Some(entry.stride) },
+            target: Option.None,
+            name: Option.None,
+            extensions: Option.None,
+        })
+        doc.accessors.push(replacement)
+        match entry.semantic {
+            Option.Some(semantic) => {
+                let _ = doc.meshes[mesh].primitives[primitive].attributes.insert(semantic.clone(), accessor_index)
+            }
+            Option.None => { doc.meshes[mesh].primitives[primitive].indices = Option.Some(accessor_index) }
+        }
+    }
+    doc.meshes[mesh].primitives[primitive].extensions = Option.None
+}
+
+priv fn native_expand(
+    doc: &mut Document,
+    buffers: &mut List<List<u8>>,
+    limits: LoadLimits,
+    total: &mut usize,
+    required: bool,
+): Result<(), GltfError> {
+    let lib = provider() orelse return fallback(&*doc, required)
+    let mut vertices_left = limits.vertices
+    let mut faces_left = limits.triangles
+    let mut decoded_left = limits.decoded_bytes
+    for m in 0..doc.meshes.len() {
+        for p in 0..doc.meshes[m].primitives.len() {
+            let compressed = extension(&doc.meshes[m].primitives[p]) orelse continue
+            if !doc.used.contains(&EXTENSION.to_string())
+                || compressed.view >= doc.views.len()
+                || *total > limits.buffer_bytes {
+                return Result.Err(invalid("Draco extension declaration or compressed buffer view"))
+            }
+            let ceiling = (limits.buffer_bytes - *total).min(decoded_left)
+            let plan = plan_primitive(
+                &*doc,
+                &doc.meshes[m].primitives[p],
+                &compressed,
+                vertices_left,
+                faces_left,
+                ceiling,
+            )?
+            let v = &doc.views[compressed.view]
+            if v.stride.is_some()
+                || v.buffer >= buffers.len()
+                || v.offset > buffers[v.buffer].len()
+                || v.length > buffers[v.buffer].len() - v.offset {
+                return Result.Err(invalid("Draco compressed buffer view range"))
+            }
+            let output = decode(&lib, buffers[v.buffer][v.offset..v.offset + v.length], &plan)?
+            *total += output.len()
+            decoded_left -= plan.bytes
+            vertices_left -= plan.vertices
+            faces_left -= plan.faces
+            let buffer = buffers.len()
+            buffers.push(output)
+            install(&mut *doc, m, p, plan, buffer)
+        }
+    }
+    Result.Ok(())
+}
+
+priv fn expand(doc: &mut Document, buffers: &mut List<List<u8>>, limits: LoadLimits, total: &mut usize): Result<
+    (),
+    GltfError,
+> {
+    let required = doc.required.contains(&EXTENSION.to_string())
+    if !has_extension(&*doc) {
+        return Result.Ok(())
+    }
+    // Browser/WASI cannot open a native shared library. Optional files may use genuine core data;
+    // a required compressed-only primitive produces a descriptive unsupported decoder error.
+    if target.os == target.Os.Linux || target.os == target.Os.Windows || target.os == target.Os.MacOs {
+        native_expand(&mut *doc, &mut *buffers, limits, &mut *total, required)
+    } else {
+        fallback(&*doc, required)
+    }
+}

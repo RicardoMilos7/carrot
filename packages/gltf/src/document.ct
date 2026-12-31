@@ -67,8 +67,13 @@ priv struct MeshoptView : Deserialize, Clone {
     #[default] filter: Option<String>,
 }
 
+// Draco-only accessors may omit a core buffer view. Ordinary accessors still fail span validation if absent.
+priv fn absent_accessor_view(): usize {
+    usize.MAX
+}
+
 priv struct Accessor : Deserialize {
-    #[rename("bufferView")] view: usize,
+    #[default("absent_accessor_view"), rename("bufferView")] view: usize,
     #[default, rename("byteOffset")] offset: usize,
     #[rename("componentType")] component: usize,
     count: usize,
@@ -91,6 +96,16 @@ priv struct Primitive : Deserialize {
     #[default] material: Option<usize>,
     #[default] mode: Option<usize>,
     #[default] targets: List<Map<String, usize>>,
+    #[default] extensions: Option<PrimitiveExtensions>,
+}
+
+priv struct PrimitiveExtensions : Clone, Deserialize {
+    #[default, rename("KHR_draco_mesh_compression")] draco: Option<DracoPrimitive>,
+}
+
+priv struct DracoPrimitive : Clone, Deserialize {
+    #[rename("bufferView")] view: usize,
+    attributes: Map<String, usize>,
 }
 
 priv struct Roots : Deserialize {
@@ -321,6 +336,7 @@ priv fn supported_extension(name: str): bool {
         || name == "KHR_materials_unlit"
         || name == "KHR_materials_emissive_strength"
         || name == "EXT_meshopt_compression"
+        || name == "KHR_draco_mesh_compression"
 }
 
 // The normal typed parser is fast and strict. Its fallback is used only when
@@ -581,5 +597,6 @@ priv fn open(data: [u8], assets: &List<Asset>, limits: LoadLimits): Result<Opene
         loaded.push(decoded)
         total += length
     }
+    draco.expand(&mut doc, &mut loaded, limits, &mut total)?
     Result.Ok(Opened { doc, buffers: loaded, limits })
 }
