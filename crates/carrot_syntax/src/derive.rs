@@ -320,7 +320,8 @@ enum Container {
 /// The container a type is written as, if any.
 fn container(t: &Type) -> Option<Container> {
     match &t.kind {
-        TypeKind::Path(segs) if segs.len() == 1 => {
+        // `Option<0>` is left for the checker to reject: taken apart here, its argument would be written as a type.
+        TypeKind::Path(segs) if segs.len() == 1 && !segs[0].args.iter().any(is_const) => {
             let seg = &segs[0];
             match (seg.name.name.as_str(), seg.args.len()) {
                 ("List", 1) => Some(Container::List),
@@ -338,6 +339,10 @@ fn container(t: &Type) -> Option<Container> {
         },
         _ => None,
     }
+}
+
+fn is_const(t: &Type) -> bool {
+    matches!(t.kind, TypeKind::Const(_))
 }
 
 /// Whether `t` is `List<u8>`, the bytes shape (spec/serialization.md, SER2).
@@ -692,6 +697,7 @@ fn map_value_type(ty: &Type) -> Option<&Type> {
         && segs.len() == 1
         && segs[0].name.name == "Map"
         && segs[0].args.len() >= 2
+        && !is_const(&segs[0].args[1])
     {
         return Some(&segs[0].args[1]);
     }
@@ -1808,6 +1814,14 @@ mod tests {
         assert_eq!(derived("enum E: Debug, Eq {\n A\n B(i32, i32)\n C { w: i32 }\n}\n"), 1);
         assert_eq!(derived("struct W<T>: Debug {\n v: T\n}\nstruct Q: Eq {\n a: i32\n}\n"), 1);
         assert_eq!(derived("struct E0: Debug {\n}\n"), 1);
+    }
+
+    /// A debug build asserts that generated code parses, also for a program the checker goes on to reject.
+    #[test]
+    fn a_const_argument_where_a_type_belongs_still_generates_code_that_parses() {
+        for ty in ["Option<0>", "List<0>", "Result<0, i32>", "Map<String, 0>"] {
+            derived(&format!("struct P: Serialize, Deserialize {{\n x: {ty}\n}}\n"));
+        }
     }
 
     #[test]

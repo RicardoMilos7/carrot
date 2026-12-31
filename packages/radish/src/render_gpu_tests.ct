@@ -637,7 +637,32 @@ priv fn check_clipped_replay(device: &mut Device) {
     assert_eq(painter.stats.submissions, 0)
 }
 
+priv fn checkerboard(): DisplayList {
+    let mut image = Image.filled(2, 2, Rgba.black()).unwrap()
+    image.set_pixel(1, 0, Rgba.white())
+    image.set_pixel(0, 1, Rgba.white())
+    let source = Shared.new(image)
+    let mut frame = DisplayList.new(2, 1, 0xffffffff)
+    frame.image(source.clone(), 0.0, 0.0, 1.0, 1.0, linear: true)
+    frame.image(source, 1.0, 0.0, 1.0, 1.0)
+    frame
+}
+
+test "bilinear downsampling averages the checkerboard beside a nearest image" {
+    let mut cpu = Software.new()
+    cpu.paint(checkerboard())
+    let pixels = cpu.image().unwrap()
+    assert_eq(pixels.get_pixel(0, 0).unwrap(), Rgba.rgb(128, 128, 128))?
+    assert_eq(pixels.get_pixel(1, 0).unwrap(), Rgba.black())?
+}
+
 priv fn verify_gpu(device: &mut Device) {
+    let small = device.render_target(2, 1).unwrap()
+    let mut filter = GpuPainter.new()
+    let mut cpu = Software.new()
+    cpu.paint(checkerboard())
+    filter.paint(checkerboard(), device, &small).unwrap()
+    compare_frame(&*device, &small, cpu.image().unwrap())
     println("device: {:?}", device.info())
     let target = device.render_target(64, 40).unwrap()
     check_rebinding(device, &target)

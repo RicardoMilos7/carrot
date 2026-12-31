@@ -92,3 +92,13 @@ limits, retry after reliable backpressure, datagram drops and session
 retirement. A separate browser-target wire fixture validates 32-bit narrowing
 and byte-exact associations under the actual Wasm loader. These are protocol
 tests, not real browser WebTransport network interoperability.
+
+## Native HTTP/3 server capacity (#2306, #2342)
+
+`WebTransportConfig.max_sessions` defaults to 32. Set it to a value from 1 through 200.
+Pending and admitted connections share this limit. A full server refuses new seats until
+one is released. Each session retains its independent limit of 16 application streams,
+eight queued opens and eight pending 16 KiB writes per stream. Drain the shared 128-event
+queue regularly. A connection limit does not guarantee a latency or throughput budget.
+
+The native provider uses authenticated QUIC/TLS and explicit application admission. See `tests/check_webtransport_provider.py` for the native fleet and Chromium interoperability probes.

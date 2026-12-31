@@ -144,6 +144,10 @@ enum BindingType : Copy, Clone, Eq, Debug {
     DynamicUniform,
     /// One `texture_storage_2d<rgba8unorm, write>` slot in an explicit compute layout.
     WriteOnlyRgba8StorageTexture,
+    /// Compute-only texture_storage_2d<r32uint, write>.
+    WriteOnlyR32UintStorageTexture,
+    /// Compute-only texture_storage_2d<r32float, write>.
+    WriteOnlyR32FloatStorageTexture,
     /// A writable storage buffer range with a dynamic byte offset, compute-only.
     DynamicStorage,
     /// A top-level acceleration structure read by a ray query shader.
@@ -203,6 +207,8 @@ Binding {
             BindingType.AccelerationStructure => 11,
             BindingType.UintTexture => 12,
             BindingType.UnfilterableFloatTexture => 13,
+            BindingType.WriteOnlyR32UintStorageTexture => 14,
+            BindingType.WriteOnlyR32FloatStorageTexture => 15,
         }
         let visible: u32 = match stage {
             ShaderStage.Vertex => 1,
@@ -557,7 +563,7 @@ BindGroupBuilder {
         checked(unsafe { ffi.cgp_bind(self.handle.ptr, binding, view.handle.ptr, 0, 0) }, "BindGroupBuilder.texture")
     }
 
-    /// Bind a write-only RGBA8Unorm image to the explicit storage slot of
+    /// Bind a write-only RGBA8Unorm, R32Uint or R32Float image to the explicit storage slot of
     /// a compute group. Use a single-mip texture with storage_binding usage.
     /// A temporary view can be dropped after this call; the builder retains it.
     ///

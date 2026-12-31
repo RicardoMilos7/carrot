@@ -163,6 +163,7 @@ impl OptLevel {
 /// whose directory is a prefix of a function's source file applies; a file no entry matches uses the profile's.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PackageFlags {
+    pub opt_level: Option<OptLevel>,
     pub dir: PathBuf,
     pub overflow_checks: bool,
     pub debug_assertions: bool,
@@ -529,6 +530,9 @@ pub fn emit_object_timed(
         return partition::emit(program, sources, module_name, object, opts, &plan);
     }
 
+    if opts.package_flags.iter().any(|p| p.opt_level.is_some()) {
+        return Err("package opt-level requires partitioned native LLVM codegen (no LTO, single-object output, instrumentation or whole-module emission)".into());
+    }
     match prepare_module(program, sources, module_name, object, opts)? {
         PreparedModule::Done(emitted) => Ok(emitted),
         PreparedModule::Split { mut emitted, bitcode, plan, paths, level, library_code } => {
@@ -631,7 +635,7 @@ pub(crate) fn prepare_module(
         });
         emit::DebugInfo::new(&module, opts.opt_level.optimized(), first)
     });
-    let mut cg = new_codegen(&context, &module, &machine, program, sources, opts, debug)?;
+    let mut cg = new_codegen(&context, &module, &machine, program, sources, opts, debug, opts.opt_level)?;
     if opts.profile_cpu && !opts.library {
         let triple_str = triple.as_str().to_string_lossy();
         profrt::link(&context, &module, &triple_str)?;
@@ -784,6 +788,7 @@ pub(crate) fn prepare_module(
 }
 
 /// The code generator for `program` in `module`, set up as `opts` asks.
+#[allow(clippy::too_many_arguments)]
 fn new_codegen<'ctx, 'a>(
     context: &'ctx Context,
     module: &'a inkwell::module::Module<'ctx>,
@@ -792,6 +797,7 @@ fn new_codegen<'ctx, 'a>(
     sources: &'a SourceMap,
     opts: &Options,
     debug: Option<emit::DebugInfo<'ctx>>,
+    level: OptLevel,
 ) -> Result<emit::Codegen<'ctx, 'a>, String> {
     let mut cg = emit::Codegen::new(
         context,
@@ -801,8 +807,8 @@ fn new_codegen<'ctx, 'a>(
         sources,
         emit::ProfileFlags {
             debug_assertions: opts.debug_assertions,
-            optimized: opts.opt_level.optimized(),
-            speed_versions: matches!(opts.opt_level, OptLevel::O2 | OptLevel::O3),
+            optimized: level.optimized(),
+            speed_versions: matches!(level, OptLevel::O2 | OptLevel::O3),
             overflow_checks: opts.overflow_checks,
             packages: opts.package_flags.clone(),
             library: opts.library,
@@ -823,7 +829,7 @@ fn new_codegen<'ctx, 'a>(
     cg.library_functions = opts.library_functions.clone();
     cg.test_sidecar = opts.test_sidecar.clone();
     cg.jit_test_dispatch = opts.jit_test_dispatch;
-    cg.import_library = opts.opt_level.optimized();
+    cg.import_library = level.optimized();
     cg.undefined_checks = opts.sanitize.undefined;
     cg.static_profile = opts.safety_report.is_some();
     cg.sanitized = opts.sanitize.needs_runtime();

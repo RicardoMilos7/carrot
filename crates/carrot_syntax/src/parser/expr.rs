@@ -738,6 +738,9 @@ impl Parser<'_> {
     /// Whether the `.` at the current position, which starts a line, begins a match arm's pattern: a `=>` follows
     /// on the same line outside any bracket. A member access never contains one.
     fn dot_starts_arm(&self) -> bool {
+        if self.guard_depth == Some(self.nl_stack.len()) {
+            return false;
+        }
         let mut depth = 0usize;
         for (i, t) in self.toks[self.pos..].iter().enumerate() {
             if i > 0 && t.nl_before && depth == 0 {
@@ -793,7 +796,14 @@ impl Parser<'_> {
             }
             let arm_start = self.span();
             let pattern = if self.eat(&TokenKind::Else) { None } else { Some(self.arm_pattern()?) };
-            let guard = if pattern.is_some() && self.eat(&TokenKind::If) { Some(self.expr()?) } else { None };
+            let guard = if pattern.is_some() && self.eat(&TokenKind::If) {
+                let outer = self.guard_depth.replace(self.nl_stack.len());
+                let guard = self.expr();
+                self.guard_depth = outer;
+                Some(guard?)
+            } else {
+                None
+            };
             self.expect(&TokenKind::FatArrow)?;
             let body = self.expr()?;
             let span = arm_start.to(body.span);

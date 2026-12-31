@@ -52,7 +52,7 @@ before allocating pixels or calling the optional native Khronos KTX provider.
 `decode_ktx2` returns the selected stored mip of a plain straight-alpha surface
 as RGBA8, applies orientation/swizzle, and leaves encoded transfer and alpha
 semantics intact. Portable channel decoders support raw, Zlib and Zstandard;
-Basis ETC1S/UASTC requires native libktx or the optional browser libktx_read adapter and returns `Unsupported` when absent.
+Basis ETC1S/UASTC requires the isolated native libktx worker or the optional browser libktx_read adapter and returns `Unsupported` when absent.
 Metadata can describe texture types that cannot be rasterized. No decoder
 silently generates missing mips or fetches a provider.
 
@@ -60,3 +60,15 @@ silently generates missing mips or fetches a provider.
 
 `packages/images/src/pipeline_tests.ct` has known answers for the operations, compares every operation on the GPU with
 the CPU (skipped, and reported so, without a GPU), and checks the parameter errors. `tests.ct` covers the functions.
+
+## Native Basis failures (#2340)
+
+Build the native decoder with `carrot build packages/images/examples/ktx_worker.ct -o ktx-worker`
+and set `CARROT_KTX_WORKER` to the absolute path of that trusted executable.
+Use a compatible Khronos KTX Software 4.4 library on the system search path or set
+`CARROT_KTX_LIBRARY` to its absolute path. A library alone is insufficient. A failed probe
+returns `Unsupported`. The worker reads one request and returns one bounded RGBA level.
+If the provider terminates, rejects the payload or returns a short or oversized level,
+the caller receives `ImageError.InvalidData`. Replace the previous asset only after a successful decode.
+
+The regression in `tests/check_asset_regressions.py` simulates a terminating provider. The reference mips live in `packages/images/src/fixtures/ktx2`.

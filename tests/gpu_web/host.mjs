@@ -110,6 +110,74 @@ export async function verify() {
             /WGSL 2:\d+: .+/);
         assert(decode.decode(await call("pop_scope", setup)).length > 0, "browser validation scope lost WGSL error");
 
+        // Odd-width numeric textures retain exact words across all three update paths.
+        for (const [format, kind, value, bits] of [
+            ["r32uint", 14, "vec4u(4294967295u)", 0xffffffff],
+            ["r32float", 15, "vec4f(-1.5)", 0xbfc00000],
+        ]) {
+            const texture = await id("texture", {device, width: 65, height: 3, format, usage: 15});
+            const resource = await id("view", {texture});
+            const buffer = await id("buffer", {device, size: 1536, usage: 9});
+            const upload = await id("buffer", {device, size: 260, usage: 12});
+            await call("write_buffer", {queue, buffer: upload}, floats([2]));
+            await call("write_buffer", {queue, buffer: upload, offset: 256}, floats([3]));
+            await call("write_texture", {queue, texture, x: 63, y: 1, width: 2, height: 1}, floats([-0, 1]));
+            const encoder = await id("encoder", setup);
+            await call("copy_buffer_to_texture", {encoder, texture, buffer: upload, width: 1, height: 2, bytesPerRow: 256});
+            const layout = await id("bind_group_layout", {device, bindings: [{index: 0, visibility: 4, kind}]});
+            const builder = await id("bindings", {layout});
+            await refuses(invoke("bind", {builder, binding: 0, resource}), /storage/);
+            await call("bind", {builder, binding: 0, resource, storage: true});
+            const group = await id("bind_group", {builder});
+            const shader = await id("shader_checked", setup, encode.encode(`
+                @group(0) @binding(0) var dst: texture_storage_2d<${format}, write>;
+                @compute @workgroup_size(1) fn main() {
+                    textureStore(dst, vec2i(1, 0), ${value});
+                    textureStore(dst, vec2i(64, 2), ${value});
+                }`));
+            const spec = await id("pipeline_layout", {device, layouts: [layout]});
+            const pipeline = await id("compute_pipeline_async", {device, shader, layout: spec});
+            const pass = await id("begin_compute", {encoder});
+            await call("set_pipeline", {pass, pipeline});
+            await call("set_group", {pass, index: 0, group});
+            await call("dispatch", {pass, x: 1});
+            await id("end_pass", {pass});
+            // Read the scattered value through a sampled view in a separate pass.
+            const sampled = await id("bind_group_layout", {device, bindings: [
+                {index: 0, visibility: 4, kind: kind - 2}, {index: 1, visibility: 4, kind: 1},
+            ]});
+            const readSpec = await id("pipeline_layout", {device, layouts: [sampled]});
+            const sampleShader = await id("shader_checked", setup, encode.encode(`
+                @group(0) @binding(0) var src: texture_2d<${kind === 14 ? "u32" : "f32"}>;
+                @group(0) @binding(1) var<storage, read_write> dst: array<u32>;
+                @compute @workgroup_size(1) fn main() {
+                    dst[0] = bitcast<u32>(textureLoad(src, vec2i(64, 2), 0).x);
+                }`));
+            const readPipeline = await id("compute_pipeline_async", {device, shader: sampleShader, layout: readSpec});
+            const output = await id("buffer", {device, size: 4, usage: 128 | 4});
+            const inputs = await id("bindings", {layout: sampled});
+            await call("bind", {builder: inputs, binding: 0, resource});
+            await call("bind", {builder: inputs, binding: 1, resource: output});
+            const reader = await id("begin_compute", {encoder});
+            await call("set_pipeline", {pass: reader, pipeline: readPipeline});
+            await call("set_group", {pass: reader, index: 0, group: await id("bind_group", {builder: inputs})});
+            await call("dispatch", {pass: reader, x: 1});
+            await id("end_pass", {pass: reader});
+            await call("copy_texture_to_buffer", {encoder, texture, buffer});
+            await call("copy_buffer", {encoder, source: output, destination: buffer, destinationOffset: 260, size: 4});
+            await call("submit", {queue, commands: await id("finish", {encoder})});
+            await call("map_buffer", {buffer});
+            const pixels = view(await call("read_mapped", {buffer}));
+            assert(pixels.getUint32(260, true) === bits, format + " sampled scatter");
+            const expected = new Map([[0, 0x40000000], [65, 0x40400000], [128, 0x80000000],
+                [129, 0x3f800000], [1, bits], [194, bits]]);
+            for (let i = 0; i < 195; ++i) {
+                const offset = Math.floor(i / 65) * 512 + (i % 65) * 4;
+                assert(pixels.getUint32(offset, true) === (expected.get(i) ?? 0), format + " texel " + i);
+            }
+            await call("unmap_buffer", {buffer});
+        }
+
         const shader = await id("shader_checked", setup, encode.encode(matrixShader));
         const messages = JSON.parse(decode.decode(await call("compilation_info", {shader})));
         assert(Array.isArray(messages) && !messages.some(item => item.type === "error"), "unexpected compilation error");

@@ -6,12 +6,12 @@
 //! text: one line in `[dependencies]` (or `[dev-dependencies]` / `[target.<platform>.<kind>]`) is added or replaced
 //! and every other line, comment, and blank line stays.
 
+use crate::edit::Edit;
 use crate::git;
 use crate::resolve;
 use carrot_query::lockfile::{self, GitRef, quote};
 use carrot_query::package::{self, is_ident, source_path_text};
 use carrot_query::platform::Platform;
-use carrot_query::workspace;
 use std::path::{Component, Path, PathBuf};
 
 /// Where the new dependency comes from, as the command line gave it.
@@ -97,9 +97,9 @@ pub fn add(request: &Request) -> Result<Added, String> {
         .canonicalize()
         .map_err(|e| format!("cannot open {}: {e}", request.manifest_dir.display()))?;
     let manifest_path = manifest_dir.join("carrot.toml");
-    let text = std::fs::read_to_string(&manifest_path)
-        .map_err(|e| format!("cannot read {}: {e}", source_path_text(&manifest_path)))?;
-    let manifest = package::parse_manifest_text(&text, &manifest_path)?;
+    let edit = Edit::capture(&manifest_dir)?;
+    let text = edit.text.as_str();
+    let manifest = package::parse_manifest_text(text, &manifest_path)?;
     if request.dev && request.optional {
         return Err("a dev-dependency cannot be optional: `--optional` and `--dev` do not combine".to_string());
     }
@@ -161,13 +161,12 @@ pub fn add(request: &Request) -> Result<Added, String> {
     }
 
     let section = dependency_section(request.target, request.dev);
-    let (new_text, replaced) = set_dependency_in(&text, &name, &value, &section);
+    let (new_text, replaced) = set_dependency_in(text, &name, &value, &section);
     // Resolve the whole graph against the new manifest before writing either file. Every commit the lockfile pins
     // stays, except the added dependency's: it builds the commit just resolved, so adding a branch again moves it
     // to the branch's head (PKG13).
     // A member's lockfile is the workspace's, beside the workspace root's manifest (WS14).
-    let lock_dir = workspace::lock_dir(&manifest_dir)?;
-    let mut existing = lockfile::read(&lock_dir)?;
+    let mut existing = edit.existing()?;
     if let (Source::Git { url, reference, .. }, Some(lock), Some((commit, subdir))) =
         (&request.source, existing.as_mut(), &fresh_commit)
     {
@@ -181,9 +180,7 @@ pub fn add(request: &Request) -> Result<Added, String> {
         }
     }
     let resolution = resolve::resolve(&manifest_dir, Some(&new_text), existing.as_ref(), false)?;
-    std::fs::write(&manifest_path, &new_text)
-        .map_err(|e| format!("cannot write {}: {e}", source_path_text(&manifest_path)))?;
-    resolve::write(&lock_dir, &resolution.lock)?;
+    edit.publish(Some(&new_text), Some(&resolution.lock))?;
     Ok(Added { name, replaced, source: shown })
 }
 
@@ -214,12 +211,12 @@ pub fn remove(request: &RemoveRequest) -> Result<Removed, String> {
         .canonicalize()
         .map_err(|e| format!("cannot open {}: {e}", request.manifest_dir.display()))?;
     let manifest_path = manifest_dir.join("carrot.toml");
-    let text = std::fs::read_to_string(&manifest_path)
-        .map_err(|e| format!("cannot read {}: {e}", source_path_text(&manifest_path)))?;
-    let manifest = package::parse_manifest_text(&text, &manifest_path)?;
+    let edit = Edit::capture(&manifest_dir)?;
+    let text = edit.text.as_str();
+    let manifest = package::parse_manifest_text(text, &manifest_path)?;
     let declared: Vec<&str> =
         manifest.deps.iter().chain(&manifest.dev_deps).chain(&manifest.patches).map(|dep| dep.name.as_str()).collect();
-    let Some((new_text, section)) = delete_dependency_line(&text, &request.name) else {
+    let Some((new_text, section)) = delete_dependency_line(text, &request.name) else {
         if package::official_names().iter().any(|official| official == &request.name) {
             return Err(format!(
                 "`{}` is an official package, loaded by `use {}`: it is not declared in `carrot.toml`, so there \
@@ -240,14 +237,9 @@ pub fn remove(request: &RemoveRequest) -> Result<Removed, String> {
         ));
     };
     // Resolve the whole graph against the manifest without the line before writing either file (PKG55).
-    let lock_dir = workspace::lock_dir(&manifest_dir)?;
-    let existing = lockfile::read(&lock_dir)?;
+    let existing = edit.existing()?;
     let resolution = resolve::resolve(&manifest_dir, Some(&new_text), existing.as_ref(), false)?;
-    std::fs::write(&manifest_path, &new_text)
-        .map_err(|e| format!("cannot write {}: {e}", source_path_text(&manifest_path)))?;
-    if resolution.has_pinned || existing.is_some() {
-        resolve::write(&lock_dir, &resolution.lock)?;
-    }
+    edit.publish(Some(&new_text), (resolution.has_pinned || existing.is_some()).then_some(&resolution.lock))?;
     Ok(Removed { name: request.name.clone(), section, warnings: resolution.warnings })
 }
 

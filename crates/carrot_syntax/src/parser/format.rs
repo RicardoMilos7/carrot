@@ -33,6 +33,7 @@ impl Parser<'_> {
                     toks: hole.tokens,
                     pos: 0,
                     diags: &mut *self.diags,
+                    guard_depth: None,
                     nl_stack: vec![false],
                     decl_types: false,
                     open_delims: Vec::new(),

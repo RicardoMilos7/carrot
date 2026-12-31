@@ -34,6 +34,7 @@ PROGRAMS = (
     "m01_hello/hello.ct",
     "m01_hello/hello_strings.ct",
     "m02_basics/hex_unicode_escapes.ct",
+    "m06_conventions/option_as_mut.ct",
     "m08_modules/multi_file/src/main.ct",
     "m09_stdlib/env_args.ct",
     "m09_stdlib/exit_code.ct",
@@ -392,7 +393,8 @@ def profile_matrix(carrot, wasmtime, label, profile, cwd, env):
     allocator_leak(carrot, profile, (), native_dir, env)
     if wasmtime:
         allocator_leak(carrot, profile, WASI_TARGET, guest_dir, env)
-        for i, case in enumerate((wasi_case("target_facts.ct", b"32-bit WASI\n"),
+        for i, case in enumerate((wasi_case("gpu_unavailable.ct", b""),
+                                  wasi_case("target_facts.ct", b"32-bit WASI\n"),
                                   wasi_case("no_preopen.ct", b"no implicit preopen\n"),
                                   wasi_case("dead_native_branch.ct", b"native branch omitted\n"))):
             artifact = guest_dir / f"wasi-only-{i}.wasm"

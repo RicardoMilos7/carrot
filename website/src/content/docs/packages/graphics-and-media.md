@@ -189,7 +189,7 @@ Call `images.decode` for level zero or `images.decode_ktx2` with `mip:` for
 a stored level as RGBA pixels. Color maps require sRGB descriptors; normal,
 occlusion and metallic-roughness textures use linear data descriptors.
 
-Use the native KTX Software library, or register the [browser Basis
+Use the isolated native KTX Software worker, or register the [browser Basis
 adapter](https://github.com/RicardoMilos7/carrot/blob/main/packages/images/browser/basis.mjs)
 with your local initialized Khronos `libktx_read` module before starting the
 browser guest. See [the image decoding example](/examples/images/) for the

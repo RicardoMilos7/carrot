@@ -247,3 +247,9 @@ to the sign and the padding as in decimal.
 `print` and `eprint` write through the same buffered stdout and unbuffered stderr as before
 (`spec/stdlib.md`, Output): the text is one write, and the flush points are unchanged. The `Stdout` and `Stderr`
 handles write into the same buffer and are subject to the same rules (`spec/stdlib.md`, Streams).
+
+## Iterator closures in match guards (#2341)
+
+A call such as `values.iter().any(|v| predicate(v))` in a guard ends at its closing parenthesis.
+The following arm arrow belongs to the match. Preserve that boundary when breaking lines,
+including nested calls. The fixture is `tests/fmt/guard.input` with `guard.golden`.

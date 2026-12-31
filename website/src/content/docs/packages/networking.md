@@ -582,3 +582,9 @@ sessions/streams/queues and no thread per player. Use an ordinary trusted
 public TLS certificate in production. For local Chromium tests, the standard
 WebTransport serverCertificateHashes option authenticates a short-lived
 leaf when the browser refuses local root additions for QUIC.
+
+`WebTransportConfig.max_sessions` defaults to 32. Set it to a value from 1 through 200.
+Pending and admitted connections share this limit. A full server refuses new seats until
+one is released. Each session retains its independent limit of 16 application streams,
+eight queued opens and eight pending 16 KiB writes per stream. Drain the shared 128-event
+queue regularly. A connection limit does not guarantee a latency or throughput budget.

@@ -16,7 +16,10 @@ Draws compose in painter's order with source-over, without sorting translucent
 objects by texture. Empty clips skip work, not just output.
 
 **RD2. Pixels.** Inputs are straight-alpha `0xRRGGBBAA` and top-down tightly packed
-RGBA8. Textures use nearest sampling. GPU attachments store premultiplied color;
+RGBA8. Textures use nearest sampling by default. `DisplayList.image(linear: true)` requests
+clamp-to-edge bilinear sampling for just that image on both renderers. Text and atlas
+sampling stay independent. Paragraph fitting allows one physical pixel for independently
+snapped edges at natural width (#2285, #2286). GPU attachments store premultiplied color;
 the GPU readback API returns straight color. Byte rounding on GPU is not exact,
 especially when unpremultiplying low-alpha pixels. Compare over a fixed opaque
 background for stable references. `Renderer.paint` retains the software image,

@@ -87,7 +87,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             entries.push(self.frame_entry(self.functions[i], f.name.as_bytes(), source.path.as_bytes(), line, false));
         }
         for (i, clos) in program.closures.iter().enumerate() {
-            if !reach.closures[i] {
+            if !reach.closures[i] || self.closure_funcs[i].count_basic_blocks() == 0 {
                 continue;
             }
             let source = self.sources.get(clos.func.span.file);
@@ -105,6 +105,10 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             .chain(self.taskrt_fns.iter().copied())
             .collect();
         for value in generated {
+            // A partition only defines the local closure destructors it uses.
+            if value.count_basic_blocks() == 0 {
+                continue;
+            }
             let name = value.get_name().to_bytes().to_vec();
             entries.push(self.frame_entry(value, &name, b"", 0, false));
         }

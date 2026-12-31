@@ -524,7 +524,7 @@ priv fn check_basis_pixels(image: &model.Image, reference: [u8]): Result<()> {
     Result.Ok(())
 }
 
-#[pass_env("CARROT_KTX_LIBRARY"), pass_env("CARROT_KTX_EXPECT")]
+#[pass_env("CARROT_KTX_WORKER"), pass_env("CARROT_KTX_LIBRARY"), pass_env("CARROT_KTX_EXPECT")]
 test "Basisu optional external assets preserve the alternative and use a real decoder or core fallback" {
     let loaded = load_model(basis_json().as_bytes(), &basis_assets())?
     let available = images.basis_available()
@@ -563,7 +563,7 @@ test "Basisu optional external assets preserve the alternative and use a real de
     }
 }
 
-#[pass_env("CARROT_KTX_LIBRARY")]
+#[pass_env("CARROT_KTX_WORKER"), pass_env("CARROT_KTX_LIBRARY")]
 test "Basisu required animated and static embedded GLB decode every reference mip or refuse missing provider" {
     let embedded: [u8] = embed("fixtures/basis-required.glb")
     let assets = List<Asset>.new()
@@ -598,7 +598,7 @@ priv fn refused_basis(json: str, assets: &List<Asset>, reason: str): Result<()> 
     Result.Ok(())
 }
 
-#[pass_env("CARROT_KTX_LIBRARY")]
+#[pass_env("CARROT_KTX_WORKER"), pass_env("CARROT_KTX_LIBRARY")]
 test "Basisu refuses invalid source, missing fallback, color/data mismatch and bounded malformed KTX2 before selecting fallback" {
     let json = basis_json()
     let mut assets = basis_assets()

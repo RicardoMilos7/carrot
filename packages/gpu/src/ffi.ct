@@ -1145,7 +1145,7 @@ priv unsafe fn release_raw(kind: u32, raw: CPtr<CVoid>) {
 }
 
 priv unsafe fn cgp_release(handle: CPtr<CVoid>) {
-    if web.WEBGPU {
+    if os == Os.Wasi {} else if web.WEBGPU {
         if !handle.is_null() {
             let header = format("{{\"op\":\"release\",\"id\":{}}}", web.web_id(handle))
             let _ = web.web_call(header.as_str())
@@ -2390,12 +2390,16 @@ priv unsafe fn texture_levels(
             return fail("expected supported texture usages and alpha encoding")
         }
         if (usage & 8) != 0 {
-            let storage: u32 = 8 | 1 | 2
-            if FORMATS[format as usize] != wb.WGPUTextureFormat_RGBA8Unorm
+            let numeric = r32_format(FORMATS[format as usize])
+            let storage: u32 = if numeric { 8 | 4 | 1 | 2 } else { 8 | 1 | 2 }
+            if (numeric && (usage & 4) == 0)
+                || (!numeric && FORMATS[format as usize] != wb.WGPUTextureFormat_RGBA8Unorm)
                 || levels != 1
                 || samples != 1
                 || (usage & !storage) != 0 {
-                return fail("storage textures require single-level, single-sample RGBA8 and optional copy usages only")
+                return fail(
+                    "storage textures require single-level, single-sample RGBA8 or sampleable R32 and optional copies",
+                )
             }
             if !supports_storage_texture(ctx) {
                 return fail("device has no usable storage texture slots")
@@ -2412,8 +2416,8 @@ priv unsafe fn texture_levels(
                 return fail("RGBA16Float supports render attachment, texture binding and four-sample color only")
             }
         } else if r32_format(FORMATS[format as usize]) {
-            if (usage & !(1 | 2 | 4)) != 0 || samples != 1 || levels != 1 {
-                return fail("R32Uint and R32Float support only texture binding and copy usages")
+            if (usage & !(1 | 2 | 4 | 8)) != 0 || samples != 1 || levels != 1 {
+                return fail("R32 textures require one level, one sample and no render attachment")
             }
         } else if !color_format(FORMATS[format as usize]) {
             let mut mask: u32 = 16
@@ -2770,6 +2774,7 @@ priv unsafe fn native_cgp_view(texture: CPtr<CVoid>): CPtr<CVoid> {
         (*p).TextureViewAddRef((*tex).view)
         let view = wrap(ctx, KIND_VIEW, (*tex).view as CPtr<CVoid>)
         if !view.is_null() {
+            (*view).parent = retain(tex)
             (*view).format = (*tex).format
             (*view).usage = (*tex).usage
             (*view).mip_count = (*tex).mip_count
@@ -2834,6 +2839,7 @@ priv unsafe fn native_cgp_view_swizzle(
         free(desc as CPtr<u8>)
         let view = wrap(ctx, KIND_VIEW, raw as CPtr<CVoid>)
         if !view.is_null() {
+            (*view).parent = retain(tex)
             (*view).format = (*tex).format
             (*view).usage = (*tex).usage
             (*view).mip_count = (*tex).mip_count
@@ -5500,6 +5506,12 @@ priv unsafe fn native_cgp_copy_pixels(
     buffer: CPtr<CVoid>,
     offset: u64,
     upload: i32,
+    x: u32 = 0,
+    y: u32 = 0,
+    width: u32 = 0,
+    height: u32 = 0,
+    level: u32 = 0,
+    stride: u32 = 0,
 ): i32 {
     unsafe {
         let cmd = encoder as CPtr<Object>
@@ -5508,8 +5520,10 @@ priv unsafe fn native_cgp_copy_pixels(
         if !same_device((*cmd).ctx, tex) || !same_device((*cmd).ctx, buf) {
             return 0
         }
-        let row = pitch((*tex).width)
-        let bytes: u64 = ((*tex).height as u64 - 1) * row as u64 + (*tex).width as u64 * 4
+        let w = if width == 0 { (*tex).width } else { width }
+        let h = if height == 0 { (*tex).height } else { height }
+        let row = if stride == 0 { pitch(w) } else { stride }
+        let bytes: u64 = (h as u64 - 1) * row as u64 + w as u64 * 4
         let tex_usage = if upload != 0 { wb.WGPUTextureUsage_CopyDst } else { wb.WGPUTextureUsage_CopySrc }
         let buf_usage = if upload != 0 { wb.WGPUBufferUsage_CopySrc } else { wb.WGPUBufferUsage_CopyDst }
         if !copyable_format((*tex).format)
@@ -5530,8 +5544,11 @@ priv unsafe fn native_cgp_copy_pixels(
         (*data).buffer = (*buf).raw as wb.WGPUBuffer
         (*data).layout.offset = offset
         (*data).layout.bytesPerRow = row
-        (*data).layout.rowsPerImage = (*tex).height
-        let size = extent(tex)
+        (*data).layout.rowsPerImage = h
+        (*image).origin.x = x
+        (*image).origin.y = y
+        (*image).mipLevel = level
+        let size = wb.WGPUExtent3D { width: w, height: h, depthOrArrayLayers: 1 }
         if upload != 0 {
             (*p).CommandEncoderCopyBufferToTexture(
                 (*cmd).raw as wb.WGPUCommandEncoder,
@@ -5926,6 +5943,7 @@ priv unsafe fn native_cgp_layout(device: CPtr<CVoid>, bindings: CPtr<CVoid>, cou
         let mut dynamic_storage_count: u32 = 0
         let mut has_storage_texture = false
         let mut storage_texture_binding: u32 = 0
+        let mut storage_format = wb.WGPUTextureFormat_RGBA8Unorm
         let mut i: usize = 0
         while i < count {
             let args = (bindings as CPtr<u32>) + i * 3
@@ -5958,16 +5976,23 @@ priv unsafe fn native_cgp_layout(device: CPtr<CVoid>, bindings: CPtr<CVoid>, cou
                 (*e).buffer.type_ = wb.WGPUBufferBindingType_Uniform
                 (*e).buffer.hasDynamicOffset = 1
                 dynamic_count += 1
-            } else if kind == 9 {
+            } else if kind == 9 || kind == 14 || kind == 15 {
                 if (*e).visibility != wb.WGPUShaderStage_Compute
                     || has_storage_texture
                     || !supports_storage_texture(ctx) {
                     free(accel as CPtr<u8>)
                     free(entries as CPtr<u8>)
-                    return fail("expected one RGBA8 storage texture slot visible only to compute on a supported device")
+                    return fail("expected one storage texture slot visible only to compute on a supported device")
                 }
                 (*e).storageTexture.access = wb.WGPUStorageTextureAccess_WriteOnly
-                (*e).storageTexture.format = wb.WGPUTextureFormat_RGBA8Unorm
+                storage_format = if kind == 14 {
+                    wb.WGPUTextureFormat_R32Uint
+                } else if kind == 15 {
+                    wb.WGPUTextureFormat_R32Float
+                } else {
+                    wb.WGPUTextureFormat_RGBA8Unorm
+                }
+                (*e).storageTexture.format = storage_format
                 (*e).storageTexture.viewDimension = wb.WGPUTextureViewDimension_2D
                 has_storage_texture = true
                 storage_texture_binding = binding_value
@@ -6075,6 +6100,7 @@ priv unsafe fn native_cgp_layout(device: CPtr<CVoid>, bindings: CPtr<CVoid>, cou
         if has_storage_texture {
             (*out).flags = (*out).flags | HAS_STORAGE_TEXTURE_SLOT
             (*out).storage_texture_binding = storage_texture_binding
+            (*out).format = storage_format
         }
         out as CPtr<CVoid>
     }
@@ -6281,7 +6307,7 @@ priv unsafe fn bind_resource(
             ((*layout).flags & HAS_STORAGE_TEXTURE_SLOT) != 0 && (*layout).storage_texture_binding == binding
         if storage != storage_slot {
             if storage {
-                let _ = fail("storage texture needs the explicit write-only RGBA8 slot")
+                let _ = fail("storage texture needs an explicit write-only slot")
             } else {
                 let _ = fail("write-only storage texture slot requires storage_texture")
             }
@@ -6296,15 +6322,28 @@ priv unsafe fn bind_resource(
             let _ = fail("duplicate binding index")
             return 0
         }
+        if (*obj).kind == KIND_VIEW && ((*layout).flags & HAS_STORAGE_TEXTURE_SLOT) != 0 {
+            let mut other = (*list).head
+            while !other.is_null() {
+                let prior = (*other).resource
+                if (*prior).kind == KIND_VIEW
+                    && (*prior).parent == (*obj).parent
+                    && (storage || (*other).entry.binding == (*layout).storage_texture_binding) {
+                    let _ = fail("a texture cannot be sampled and written in one group")
+                    return 0
+                }
+                other = (*other).next
+            }
+        }
         let uniform_slot = static_uniform_slot(layout, binding)
         let mut entry = blank_entry(binding)
         if storage {
             if (*obj).kind != KIND_VIEW
                 || ((*obj).usage & wb.WGPUTextureUsage_StorageBinding) == 0
-                || (*obj).format != wb.WGPUTextureFormat_RGBA8Unorm
+                || (*obj).format != (*layout).format
                 || (*obj).sample_count != 1
                 || (*obj).mip_count != 1 {
-                let _ = fail("expected a single-level RGBA8 storage texture view")
+                let _ = fail("expected a single-level storage view matching the slot format")
                 return 0
             }
             entry.textureView = (*obj).raw as wb.WGPUTextureView
@@ -6427,7 +6466,7 @@ priv unsafe fn native_cgp_bind_group(builder: CPtr<CVoid>): CPtr<CVoid> {
         }
         let layout = (*obj).parent
         if ((*layout).flags & HAS_STORAGE_TEXTURE_SLOT) != 0 && ((*obj).flags & HAS_STORAGE_TEXTURE_SLOT) == 0 {
-            return fail("missing write-only RGBA8 storage texture binding")
+            return fail("missing write-only storage texture binding")
         }
         let list = (*obj).raw as CPtr<Bindings>
         if (*list).static_uniform_count != (*layout).static_uniform_count {
@@ -9007,11 +9046,17 @@ priv unsafe fn cgp_copy_pixels(
     buffer: CPtr<CVoid>,
     offset: u64,
     upload: i32,
+    x: u32 = 0,
+    y: u32 = 0,
+    width: u32 = 0,
+    height: u32 = 0,
+    level: u32 = 0,
+    stride: u32 = 0,
 ): i32 {
     if web.WEBGPU {
-        web_render.cgp_copy_pixels(encoder, texture, buffer, offset, upload)
+        web_render.cgp_copy_pixels(encoder, texture, buffer, offset, upload, x, y, width, height, level, stride)
     } else {
-        native_cgp_copy_pixels(encoder, texture, buffer, offset, upload)
+        native_cgp_copy_pixels(encoder, texture, buffer, offset, upload, x, y, width, height, level, stride)
     }
 }
 

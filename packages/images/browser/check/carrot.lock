@@ -13,18 +13,25 @@ dependencies = []
 name = "gpu"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:d4f09be5dd2ade4d70778aec195286a54e292dc62c1b6ddeaefd48e91bdec866"
+checksum = "sha256:ef82ee80b81dfb40bbaa258fd064c77499355381d11ea185d3254ca45531dac5"
 dependencies = ["window_handles"]
 
 [[package]]
 name = "images"
 version = "0.1.0"
-dependencies = ["compress", "gpu"]
+dependencies = ["compress", "gpu", "subprocess"]
 
 [[package]]
 name = "ktx2_browser_check"
 version = "0.1.0"
 dependencies = ["images"]
+
+[[package]]
+name = "subprocess"
+version = "0.1.0"
+source = "official"
+checksum = "sha256:780c689a87573681a8dab049feae61a81cc6ca87b702c9cf9485773f9ea54edb"
+dependencies = []
 
 [[package]]
 name = "window_handles"

@@ -114,7 +114,9 @@ ParagraphLayout {
         let mut start: usize = 0
         for line in 0..max {
             let raw = label[start..label.len()]
-            let measured = font.fit_line(raw, pixels)
+            // Snapping the two edges independently can lose just under one
+            // physical pixel. Keep the final word on a measured line in that case.
+            let measured = font.fit_line(raw, pixels + 1.0)
             let end = start + measured.end
             let last = measured.next == raw.len() && !measured.hard_break
             let replace = line + 1 == max && !last && options.overflow == ParagraphOverflow.Ellipsis
@@ -201,6 +203,26 @@ Tree<M> {
         }
         self.paragraph_fonts.push((actual, use_startup, shared.clone()))
         shared
+    }
+}
+
+priv use render_fonts.TextFace
+
+test "natural paragraph width survives snapping at fractional origins" {
+    let mut scene = Tree<i32>.new(600.0, 200.0)
+    scene.use_text_face(TextFace.Sans)
+    for scale in [1.0, 1.25, 1.5, 2.0] {
+        scene.set_scale(scale)
+        for label in ["Land 5", "Belongs to Sand", "Belongs to Clay", "Drag a banner onto a land"] {
+            for left in [3.0, 3.37, 3.5, 3.74, 4.11] {
+                scene.rebuild(
+                    row([paragraph<i32>(label).key("p")]).padding_each(0.0, 0.0, 0.0, left).align_children(Align.Start),
+                )
+                let layout = scene.nodes[scene.find_key("p").unwrap()].paragraph_layout.clone().unwrap()
+                assert_eq(layout.get().lines.len(), 1)?
+                assert_eq(layout.get().lines[0].end, label.len())?
+            }
+        }
     }
 }
 

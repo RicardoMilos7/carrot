@@ -1,0 +1,30 @@
+//@ run
+//@ keep-run: The same standalone main is exercised by tests/check_asset_regressions.py in interpreted and browser builds.
+//> old
+//> new
+
+use std.serialize.default
+
+use json
+
+struct Pack : Deserialize {
+    #[default] mods: List<i32>,
+}
+
+fn empty<T: Default>(): T {
+    T.default()
+}
+
+fn main() {
+    let save = json.from_str<Pack>("{{}}").unwrap()
+    assert_eq(save.mods.as_slice().len(), 0)
+    let mut names = List<String>.default()
+    names.push("old".to_string())
+    for name in names.iter() {
+        println(name.as_str())
+    }
+    let mut m = Map<i32, String>.default()
+    m.insert(42, "new".to_string())
+    println(m.get(&42).unwrap().as_str())
+    assert_eq(empty<List<i32>>().as_slice().len(), 0)
+}

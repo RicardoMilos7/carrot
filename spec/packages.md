@@ -885,3 +885,15 @@ string for the *entry* package; these are distinct APIs.
 ## Foreign registry packages
 
 See [Foreign registry dependencies](foreign-dependencies.md) (FD1–FD6) for the separate npm, PyPI, crates.io, and Maven declarations, artifact lock, and editor cache.
+
+## Concurrent package edits (#2345)
+
+Add, remove and update snapshot the manifest and workspace lock before resolving Git.
+Stage each changed file beside its destination. Cooperating publishers take a short exclusive
+`.carrot-edit.lock` beside the lockfile, compare both snapshots byte for byte including absence,
+then replace the manifest and recheck the lock before replacing it. Report any conflict without
+retrying. On lock failure restore the original manifest only if it still contains the proposed bytes.
+Report rollback failure. Each rename is atomic on filesystems supporting atomic replacement.
+A crash between renames or a non-cooperating writer between comparison and rename can still leave
+an inconsistent pair. Review both files before removing a stale guard after a crash. This protocol
+does not cover editor approval before invocation. See `tests/check_package_edits.py`.

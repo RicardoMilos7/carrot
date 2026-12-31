@@ -174,8 +174,9 @@ fn smallest_mip(encoded: [u8]): Result<Image, ImageError> {
   [Khronos libktx](https://github.com/KhronosGroup/KTX-Software/releases) shared
   library (4.4 or newer with the compatible ABI). Install it in the normal
   system library location, or set `CARROT_KTX_LIBRARY` to its absolute path.
-  Neither decoding nor capability detection fetches anything or runs a
-  subprocess. `images.basis_available()` or `info.can_decode_rgba()` can guide
+  Build `packages/images/examples/ktx_worker.ct` with `carrot build` and set
+  `CARROT_KTX_WORKER` to its absolute executable path. The probe and each level
+  run in a separate process. A failed transcode returns `ImageError.InvalidData`. `images.basis_available()` or `info.can_decode_rgba()` can guide
   source selection. A missing provider returns `ImageError.Unsupported`
   instead of treating compressed bytes as pixels.
 - On `wasm32-browser` the byte-based raster and metadata paths work without a

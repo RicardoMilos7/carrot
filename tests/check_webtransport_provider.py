@@ -25,7 +25,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--carrot", type=Path, required=True)
     p.add_argument("--target-dir", type=Path, default=ROOT / "target/webtransport-provider")
-    p.add_argument("--chromium", type=Path, help="also run the actual Linux browser fixture")
+    p.add_argument("--chromium", type=Path, help="also run the real Chromium browser fixture")
     p.add_argument("--debug", action="store_true", help="reuse an existing debug provider build for local verification")
     a = p.parse_args()
     suffix = ".exe" if os.name == "nt" else ""
@@ -39,8 +39,6 @@ def main():
     extension = {"win32": "carrot_webtransport_provider.dll", "darwin": "libcarrot_webtransport_provider.dylib", "linux": "libcarrot_webtransport_provider.so"}.get(sys.platform)
     if extension is None:
         p.error(f"unsupported host {sys.platform}")
-    if a.chromium and sys.platform != "linux":
-        p.error("the browser fixture requires Linux's private NSS trust database")
     cargo = os.environ.get("CARGO", "cargo")
     base = ["--locked", "--manifest-path", PROVIDER / "Cargo.toml", "--target-dir", target]
     if not a.debug:

@@ -343,6 +343,38 @@ Buffer {
     }
 }
 
+priv fn upload_layout(
+    texture: &Texture,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    level: u32,
+    stride: u32,
+    buffered: bool,
+    op: str,
+): Result<(u32, u64), GpuError> {
+    match texture.format() {
+        TextureFormat.Rgba8Unorm | TextureFormat.Bgra8Unorm | TextureFormat.R32Uint | TextureFormat.R32Float => {}
+        _ => return Result.Err(invalid(op, "expected a four-byte color or numeric texture")),
+    }
+    if !texture.usage().contains(TextureUsage.copy_dst()) || level >= texture.mip_count() {
+        return Result.Err(invalid(op, "expected a copy destination and a valid mip level"))
+    }
+    let w = (texture.width() >> level).max(1)
+    let h = (texture.height() >> level).max(1)
+    if width == 0 || height == 0 || x >= w || y >= h || width > w - x || height > h - y || width > (u32.MAX - 255) / 4 {
+        return Result.Err(invalid(op, "rectangle is outside the selected mip level"))
+    }
+    let row = width * 4
+    let alignment: u32 = if buffered { 256 } else { 4 }
+    let pitch = if stride == 0 { (row + alignment - 1) / alignment * alignment } else { stride }
+    if pitch < row || pitch % alignment != 0 {
+        return Result.Err(invalid(op, "row pitch is too small or misaligned"))
+    }
+    Result.Ok((pitch, (height as u64 - 1) * pitch as u64 + row as u64))
+}
+
 Queue {
     #[track_caller]
     priv fn validate_browser_write(&self, buffer: &Buffer, offset: u64, count: u64, operation: str): Result<
@@ -481,6 +513,52 @@ Queue {
         checked(status, operation)
     }
 
+    /// Replace a rectangle of four-byte texels. The source ends after the final
+    /// texel and a zero pitch selects tightly packed rows.
+    ///
+    /// ```
+    /// use gpu.{Queue, Texture}
+    /// fn update(q: &Queue, t: &Texture) {
+    ///     let pixel: [u8; 4] = [1, 0, 0, 0]
+    ///     let _ = q.write_texture_region(t, 0, 0, 1, 1, pixel[0..4])
+    /// }
+    /// ```
+    #[track_caller]
+    fn write_texture_region(
+        &self,
+        texture: &Texture,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        bytes: [u8],
+        level: u32 = 0,
+        row_pitch: u32 = 0,
+    ): Result<(), GpuError> {
+        let op = "Queue.write_texture_region"
+        let (pitch, count) = upload_layout(texture, x, y, width, height, level, row_pitch, false, op)?
+        if count != bytes.len() as u64 {
+            return Result.Err(invalid(op, "upload must end after the last source texel"))
+        }
+        checked(
+            unsafe {
+                ffi.cgp_write_texture(
+                    self.handle.ptr,
+                    texture.handle.ptr,
+                    level,
+                    x,
+                    y,
+                    width,
+                    height,
+                    &bytes[0] as CPtr<u8>,
+                    bytes.len(),
+                    pitch,
+                )
+            },
+            op,
+        )
+    }
+
     /// Submit finished commands once. This does not wait for GPU completion.
     ///
     /// ```
@@ -588,6 +666,53 @@ CommandEncoder {
         checked(
             unsafe { ffi.cgp_copy_pixels(self.handle.ptr, texture.handle.ptr, buffer.handle.ptr, offset, 1) },
             "CommandEncoder.copy_buffer_to_texture",
+        )
+    }
+
+    /// Copy aligned buffer rows into a texture rectangle. A zero pitch uses
+    /// the smallest 256-byte pitch that holds a row of the rectangle.
+    ///
+    /// ```
+    /// use gpu.{Buffer, CommandEncoder, Texture}
+    /// fn upload(e: &mut CommandEncoder, b: &Buffer, t: &Texture) {
+    ///     let _ = e.copy_buffer_to_texture_region(b, t, 0, 0, 1, 1)
+    /// }
+    /// ```
+    #[track_caller]
+    fn copy_buffer_to_texture_region(
+        &mut self,
+        buffer: &Buffer,
+        texture: &Texture,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        offset: u64 = 0,
+        level: u32 = 0,
+        row_pitch: u32 = 0,
+    ): Result<(), GpuError> {
+        let op = "CommandEncoder.copy_buffer_to_texture_region"
+        let (pitch, count) = upload_layout(texture, x, y, width, height, level, row_pitch, true, op)?
+        if offset % 4 != 0 || offset > buffer.size() || count > buffer.size() - offset || buffer.is_mapped() {
+            return Result.Err(invalid(op, "expected aligned, unmapped source rows inside the buffer"))
+        }
+        checked(
+            unsafe {
+                ffi.cgp_copy_pixels(
+                    self.handle.ptr,
+                    texture.handle.ptr,
+                    buffer.handle.ptr,
+                    offset,
+                    1,
+                    x,
+                    y,
+                    width,
+                    height,
+                    level,
+                    pitch,
+                )
+            },
+            op,
         )
     }
 

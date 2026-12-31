@@ -291,7 +291,23 @@ priv unsafe fn cgp_copy_pixels(
     buffer: CPtr<CVoid>,
     offset: u64,
     upload: i32,
+    x: u32 = 0,
+    y: u32 = 0,
+    width: u32 = 0,
+    height: u32 = 0,
+    level: u32 = 0,
+    stride: u32 = 0,
 ): i32 {
+    if width != 0 {
+        return web_status(
+            format(
+                "{{\"op\":\"copy_buffer_to_texture\",\"encoder\":{},\"texture\":{},\"buffer\":{},\"offset\":{offset},\"level\":{level},\"x\":{x},\"y\":{y},\"width\":{width},\"height\":{height},\"bytesPerRow\":{stride}}}",
+                web_id(encoder),
+                web_id(texture),
+                web_id(buffer),
+            ).as_str(),
+        )
+    }
     let op = if upload != 0 { "copy_buffer_to_texture" } else { "copy_texture_to_buffer" }
     web_status(
         format(

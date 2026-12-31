@@ -236,7 +236,7 @@ fn compute(p: &Program, src: &SourceMap, name: &str, o: &Options, plan: &Plan) -
     let triple = crate::target_triple().ok()?;
     if plan.units > MAX_UNITS
         || matches!(o.library_code, LibraryCode::Build { .. })
-        || o.library
+        || o.debug
         || o.safety_report.is_some()
         || o.runtime_metrics
     {
@@ -247,6 +247,7 @@ fn compute(p: &Program, src: &SourceMap, name: &str, o: &Options, plan: &Plan) -
     let mut common = SourceReads::new(snippets);
     let mut private: Vec<_> = (0..plan.units).map(|_| (Sha256::new(), SourceReads::new(snippets))).collect();
     part(&mut shared, MAGIC);
+    part(&mut shared, &[u8::from(o.library)]);
     for s in [
         &c.identity[..],
         name,
@@ -265,6 +266,7 @@ fn compute(p: &Program, src: &SourceMap, name: &str, o: &Options, plan: &Plan) -
     typed(&mut shared, &o.package_flags.len());
     for f in &o.package_flags {
         part(&mut shared, f.dir.as_os_str().as_encoded_bytes());
+        part(&mut shared, f.opt_level.unwrap_or(o.opt_level).spelling().as_bytes());
         part(&mut shared, &[u8::from(f.debug_assertions), u8::from(f.overflow_checks)]);
     }
     part(&mut shared, &[u8::from(o.library_code == LibraryCode::Link)]);

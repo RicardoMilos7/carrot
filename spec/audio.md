@@ -126,6 +126,12 @@ successful short/zero read. Looping wraps at exact source-frame boundaries.
 Seeking to a frame (including EOF) is logical and performs no I/O itself;
 compressed history may be replayed on the next read.
 
+The MP3 duration scan records one validated file offset per 32 frames, up to 65,536
+offsets (512 KiB). A distant seek primes the bit reservoir from the preceding block and
+decodes at least two preroll frames before the target. It preserves the decoder’s sample
+timeline, including encoder delay. If the index or history is insufficient, decoding falls
+back to cancellable replay. Opening still scans the entire file.
+
 `open_cancellable(path, &CancellationToken)` and
 `read_cancellable(out, frames, &CancellationToken, looping)` cooperate with
 the standard shared signal at bounded I/O and metadata/packet/frame

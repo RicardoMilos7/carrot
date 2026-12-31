@@ -1173,7 +1173,11 @@ Mp3FrameDecoder {
             return Result.Err(AudioError.InvalidData("MP3 side data exceeds frame".to_string()))
         }
         let (main_data_begin, granules) = read_side_info(hdr, data, side_off)?
-        // Assemble main_data from bit reservoir tail + this frame's main_data slice.
+        let main_buf = self.main_data(data, main_off, frame_end, main_data_begin)
+        self.synthesize(hdr, granules, main_buf)
+    }
+
+    priv fn main_data(&self, data: [u8], main_off: usize, frame_end: usize, main_data_begin: usize): List<u8> {
         let keep_start = if self.reservoir.len() > main_data_begin { self.reservoir.len() - main_data_begin } else { 0 }
         let cur_len = frame_end - main_off
         let mut main_buf = List<u8>.with_capacity((self.reservoir.len() - keep_start) + cur_len)
@@ -1203,6 +1207,30 @@ Mp3FrameDecoder {
             mb_i = mb_i + 1
         }
 
+        main_buf
+    }
+
+    // Reconstruct the exact reservoir tail without running the synthesis filter.
+    // The caller starts at least 511 main-data bytes before the first full decode.
+    priv fn prime(&mut self, data: [u8], hdr: Mp3Header): Result<usize, AudioError> {
+        let side: usize = 4 + (if hdr.crc_absent { 0 } else { 2 })
+        let main = side + hdr.side_info_bytes
+        if main > data.len() || side + 2 > data.len() {
+            return Result.Err(AudioError.InvalidData("truncated MP3 side information".to_string()))
+        }
+        let back = if hdr.mpeg_version == 1 {
+            (data[side] as usize) * 2 + (data[side + 1] >> 7) as usize
+        } else {
+            data[side] as usize
+        }
+        self.reservoir = self.main_data(data, main, data.len(), back)
+        Result.Ok(data.len() - main)
+    }
+
+    priv fn synthesize(&mut self, hdr: Mp3Header, granules: List<List<Mp3Granule>>, main_buf: List<u8>): Result<
+        usize,
+        AudioError,
+    > {
         let mut br = BitReaderMsb.from_list(main_buf, 0)
         let gr_count = granules.len()
         let mut g: usize = 0

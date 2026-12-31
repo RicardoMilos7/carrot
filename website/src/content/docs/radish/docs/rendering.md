@@ -978,3 +978,10 @@ and cannot multiply surrounding UI. The lighting example writes a PNG:
 ```shell
 carrot run packages/radish/examples/night_layer.ct
 ```
+
+## Scaling photos and video
+
+Pass `linear: true` to `DisplayList.image` to blend neighboring texels on the CPU and GPU.
+The default nearest sampling keeps pixel art sharp. Each image chooses independently.
+Text uses its own sampling settings. A paragraph allocated its measured width keeps its
+last word on the line even when fractional positioning rounds the two edges differently.

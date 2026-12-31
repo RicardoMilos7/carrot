@@ -237,6 +237,9 @@ fn canonical_runtime_requested() -> bool {
 }
 
 pub(crate) fn dispatch(args: &Args, options: &CompileOptions, argv: &[String], child: bool) -> ExitCode {
+    if options.profile.packages.iter().any(|p| p.opt_level.is_some()) {
+        return cli::usage_error(&args.command, "package opt-level requires the LLVM backend");
+    }
     if options.profile.target_cpu != carrot_codegen::CpuBaseline::GENERIC {
         return cli::usage_error(
             &args.command,

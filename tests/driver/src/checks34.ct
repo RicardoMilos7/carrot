@@ -566,10 +566,20 @@ fn check_profiles(_args: &List<String>): i32 {
         overflow_main,
         "\n[profile.fast]\ninherits = \"dev\"\n\n[profile.fast.package.other]\nopt-level = 3\n",
     )
+    // The missing package is found at code generation, after the output path is checked: the default output would be
+    // the package's own directory where executables have no extension.
+    let narrowed_out = format("{}-out", narrowed)
     prof_expect_failure(
         &mut checker,
         &run34(
-            &List<String>.from(["build".to_string(), narrowed, "--profile".to_string(), "fast".to_string()]),
+            &List<String>.from([
+                "build".to_string(),
+                narrowed,
+                "--profile".to_string(),
+                "fast".to_string(),
+                "-o".to_string(),
+                narrowed_out,
+            ]),
         ),
         1,
         "setting of the whole build",

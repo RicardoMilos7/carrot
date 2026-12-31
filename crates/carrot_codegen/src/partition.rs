@@ -96,9 +96,10 @@ impl Plan {
 
 /// Whether a build with `opts` may be lowered one unit at a time: nothing in it reads the whole module.
 fn eligible(opts: &Options) -> bool {
+    let mixed = opts.package_flags.iter().any(|f| f.opt_level.is_some());
     let whole = opts.bitcode
-        || opts.debug
-        || opts.library
+        || ((opts.debug || opts.library) && !mixed)
+        || (mixed && (opts.units == Some(1) || opts.cold_units || carrot_tir::target::current().is_wasm() || opts.safety_report.is_some()))
         || opts.sanitize.instruments()
         || opts.sanitize.needs_runtime()
         || opts.instrument
@@ -357,7 +358,8 @@ pub(crate) fn plan(program: &Program, sources: &SourceMap, module: &str, opts: &
     } else {
         unit_count(instructions, defined.len(), opts.units)
     };
-    if units < 2 {
+    let mixed = opts.package_flags.iter().any(|f| f.opt_level.is_some());
+    if units < 2 && !mixed {
         return None;
     }
     // An archive's units keep the narrow rule: the program that links it imports again.
@@ -405,7 +407,32 @@ pub(crate) fn plan(program: &Program, sources: &SourceMap, module: &str, opts: &
     } else {
         vec![false; defined.len()]
     };
-    let (owners, levels) = owners_by_tier(&names, &cold, units, opts.opt_level);
+    let (owners, levels) = if mixed {
+        // Keep the runtime and synthetic definitions at the build level. A
+        // specialization belongs to its definition, independent of caller order.
+        // Never import a body from a different optimization unit for inlining.
+        plan.small.fill(false);
+        let mut levels = vec![opts.opt_level];
+        let owners = defined
+            .iter()
+            .map(|&i| {
+                let file = std::path::Path::new(&sources.get(program.functions[i].span.file).path);
+                let level = opts
+                    .package_flags
+                    .iter()
+                    .find(|f| file.starts_with(&f.dir))
+                    .and_then(|f| f.opt_level)
+                    .unwrap_or(opts.opt_level);
+                levels.iter().position(|l| *l == level).unwrap_or_else(|| {
+                    levels.push(level);
+                    levels.len() - 1
+                })
+            })
+            .collect();
+        (owners, levels)
+    } else {
+        owners_by_tier(&names, &cold, units, opts.opt_level)
+    };
     for (&i, c) in defined.iter().zip(cold) {
         if c {
             plan.small[i] = false;
@@ -415,7 +442,7 @@ pub(crate) fn plan(program: &Program, sources: &SourceMap, module: &str, opts: &
     for (&i, &unit) in defined.iter().zip(&owners) {
         plan.owner[i] = Some(unit);
     }
-    if tiered && std::env::var_os("CARROT_TRACE_UNIT_TIERS").is_some() {
+    if (tiered || mixed) && std::env::var_os("CARROT_TRACE_UNIT_TIERS").is_some() {
         for (symbol, &unit) in names.iter().zip(&owners) {
             eprintln!("unit-tier {} -O{} {symbol}", unit + 1, plan.unit_level(unit).spelling());
         }
@@ -703,9 +730,18 @@ fn lower<'ctx>(
     let module = context.create_module(module_name);
     module.set_triple(&machine.get_triple());
     module.set_data_layout(&machine.get_target_data().get_data_layout());
-    let mut cg = crate::new_codegen(context, &module, machine, program, sources, opts, None)?;
+    let level = plan.unit_level(index);
+    let debug = opts.debug.then(|| {
+        let first = sources.first().map(|(_, source)| match source.path.rfind(['/', '\\']) {
+            Some(i) => (source.path[i + 1..].to_string(), source.path[..i].to_string()),
+            None => (source.path.clone(), ".".to_string()),
+        });
+        crate::emit::DebugInfo::new(&module, level.optimized(), first)
+    });
+    let mut cg = crate::new_codegen(context, &module, machine, program, sources, opts, debug, level)?;
     cg.partition = Some((plan, index));
     cg.program()?;
+    cg.finish_debug();
     if opts.library_code != LibraryCode::Inline {
         info.compiled = cg.compiled_functions().to_vec();
         info.library_copies = cg.library_copies();
@@ -723,7 +759,7 @@ fn lower<'ctx>(
         program.functions.made().filter(|(_, f)| f.exported).map(|(_, f)| f.name.clone()).collect();
     let carrot: std::collections::HashSet<String> = program.functions.made().map(|(i, f)| plan.symbol(i, f)).collect();
     crate::legalize::legalize_large_aggregates(&module, &exported, &carrot, !plan.unit_level(index).optimized());
-    crate::add_unwind_tables(&module, false);
+    crate::add_unwind_tables(&module, opts.debug);
     crate::add_codegen_attributes(&module, plan.unit_level(index), opts.target_cpu);
     module
         .run_passes(

@@ -271,7 +271,10 @@ impl Fmt<'_> {
                     head.push(space());
                     head.push(self.tok_doc());
                     head.push(space());
-                    head.push(self.expr()?.doc);
+                    let outer = self.guard_depth.replace(self.nl_stack.len());
+                    let guard = self.expr();
+                    self.guard_depth = outer;
+                    head.push(guard?.doc);
                 }
             }
             let arm = self.arm_tail(concat(head))?;

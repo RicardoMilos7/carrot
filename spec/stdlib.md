@@ -2337,6 +2337,11 @@ becomes an error), `ok`/`err` (drop one side), and the `?` operator, which keeps
 without moving or cloning it, and returns `None` for `None`. The borrowed match projects the payload in its owner (MV8),
 not a temporary holding a copy. The result retains the owner loan until its last use (RT2), so it cannot outlive or
 overlap a conflicting mutation of the owner.
+`Option.as_mut(&mut self): Option<&mut T>` (#2336) projects the same payload exclusively.
+Reading, moving or replacing the owner conflicts while that borrow remains live.
+See `tests/m06_conventions/option_as_mut*.ct`. Default lists and maps are empty usable collections
+in both native and interpreted execution, including generic and deserialized defaults (#2338,
+`tests/m09_stdlib/default_collections.ct`).
 A closure whose result mentions a type parameter that only the closure fixes
 (`and_then(|x| Option.Some(x))`, `F: FnOnce(T): Option<U>`) is typed from its body; a body that cannot say every part of the
 type by itself (`or_else(|e| Result.Err(e.len()))`, which leaves the `Result.Ok` type open) needs a named function or a typed

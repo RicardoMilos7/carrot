@@ -12,6 +12,15 @@ fn format(src: &str) -> String {
 }
 
 #[test]
+fn iterator_guard() {
+    let source = include_str!("../../../tests/fmt/guard.input");
+    assert_eq!(
+        format(source).replace("\r\n", "\n"),
+        include_str!("../../../tests/fmt/guard.golden").replace("\r\n", "\n")
+    );
+}
+
+#[test]
 fn a_parenthesized_type_never_gains_a_comma() {
     // `(T)` is `T`; `(T,)` would be a tuple.
     let out = format("fn main() {\n    let d: (// comment\n((((i32))))) = a\n}\n");
