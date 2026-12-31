@@ -2,6 +2,7 @@
 //! textures, or a typed animated scene with channels, skins and morph targets.
 priv use document.{Document, open, safe_uri}
 priv use geometry.{Slot, Span, index_at, position, span, walk}
+priv use limits.DecodeBudget
 priv use model.has_animated
 use animated.{
     AnimatedModel,
@@ -21,6 +22,7 @@ use animated.{
     load_animated_model,
     load_scene,
 }
+use limits.LoadLimits
 use model.{
     AlphaMode,
     Filter,
@@ -57,12 +59,24 @@ struct Scene {
     triangles: List<Triangle>,
 }
 
+/// Malformed/unsupported model data is distinct from a caller-selected limit.
+/// ```
+/// use gltf.{Asset, GltfError, LoadLimits, load_model}
+/// let mut limits = LoadLimits.new()
+/// limits.json_bytes = 0
+/// assert(load_model("{{}}".as_bytes(), &List<Asset>.new(), limits).is_err())
+/// ```
 error enum GltfError {
     Invalid { message: String } "invalid or unsupported glTF: {message}",
+    Limit { resource: String } "glTF load limit: {resource}",
 }
 
 priv fn invalid(message: str): GltfError {
     GltfError.Invalid { message: message.to_string() }
+}
+
+priv fn limit(resource: str): GltfError {
+    GltfError.Limit { resource: resource.to_string() }
 }
 
 // The flattened result has no place for normals, texture coordinates or textures. Refuse
@@ -113,7 +127,9 @@ priv fn flat_only(doc: &Document): bool {
     true
 }
 
-/// Loads one static glTF or GLB scene, limited to 1 MiB JSON, 32 MiB resolved buffers and 100,000 triangles.
+/// Loads one static glTF or GLB scene, by default limited to 1 MiB JSON, 32 MiB
+/// resolved buffers and 100,000 flattened triangles. Pass custom finite `LoadLimits`
+/// to change the budget.
 /// URI slots only look up caller-supplied bytes by a checked, relative ASCII path.
 ///
 /// The result is world-space triangles with a base color. A file with normals, texture
@@ -122,17 +138,21 @@ priv fn flat_only(doc: &Document): bool {
 /// use gltf.{Asset, load}
 /// assert(load([0 as u8; 4][0..4], &List<Asset>.new()).is_err())
 /// ```
-fn load(data: [u8], assets: &List<Asset>): Result<Scene, GltfError> {
-    let opened = open(data, assets)?
+fn load(data: [u8], assets: &List<Asset>, limits: LoadLimits = LoadLimits.new()): Result<Scene, GltfError> {
+    let opened = open(data, assets, limits)?
     let doc = &opened.doc
     let buffers = &opened.buffers
     if has_animated(doc) {
         return Result.Err(invalid("animations, skins and morph targets need load_animated"))
     }
     if !flat_only(doc) {
-        return Result.Err(invalid("normals, texture coordinates, vertex colors and material textures need load_model"))
+        return Result.Err(
+            invalid("normals, texture coordinates, vertex colors, material textures or extensions need load_model"),
+        )
     }
     let mut out = Scene { triangles: List<Triangle>.new() }
+    let mut decoded = DecodeBudget.new(limits.decoded_bytes)
+    decoded.take(doc.nodes.len(), 80)?
     for placed in walk(doc)?.iter() {
         for primitive in doc.meshes[placed.mesh].primitives.iter() {
             if primitive.mode.unwrap_or(4) != 4 {
@@ -152,9 +172,13 @@ fn load(data: [u8], assets: &List<Asset>): Result<Scene, GltfError> {
                 Option.Some(s) => s.count,
                 Option.None => verts.count,
             }
-            if count % 3 != 0 || count / 3 > 100000 - out.triangles.len() {
-                return Result.Err(invalid("triangle count or scene budget"))
+            if count % 3 != 0 {
+                return Result.Err(invalid("triangle count"))
             }
+            if verts.count > limits.vertices || count / 3 > limits.triangles - out.triangles.len() {
+                return Result.Err(limit("vertex or triangle scene budget"))
+            }
+            decoded.take(count / 3, 52)?
             let color = paint(doc, primitive.material)?
             for n in 0..count / 3 {
                 let j = n * 3

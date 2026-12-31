@@ -1,14 +1,9 @@
 //! Typed animated glTF scenes: nodes, skinning, morph targets and sampled animation.
 priv use document.{Document, Opened, open}
 priv use geometry.{Slot, Span, basis, component, compose, identity, multiply, span}
-priv use gltf.{Asset, GltfError, invalid}
+priv use gltf.{Asset, GltfError, invalid, limit}
+priv use limits.{DecodeBudget, LoadLimits}
 priv use model.{Image, Material, Mesh, Sampler, Texture, load_parts}
-
-priv const MAX_ANIMATIONS: usize = 1024
-priv const MAX_ANIMATION_SAMPLERS: usize = 16384
-priv const MAX_ANIMATION_CHANNELS: usize = 16384
-priv const MAX_ANIMATION_KEYS: usize = 1000000
-priv const MAX_SKINS: usize = 1024
 
 /// One typed glTF node. `translation`, `rotation`, `scale`, `weights` and `matrix` are the file's
 /// values, with glTF's defaults when omitted. `matrix` is present only for a node that stores a matrix.
@@ -167,9 +162,9 @@ struct Pose {
 
 /// Loads a glTF or GLB scene with typed animation channels, skinning and morph targets.
 ///
-/// It uses the same bytes, assets and limits as `load_model`, plus at most 1,024 animations, 16,384
-/// samplers and channels per animation, 1,000,000 keyframes per sampler, 1,024 skins and 64 morph
-/// targets per mesh. The static loaders continue to refuse animated fields rather than dropping them.
+/// Uses the same bytes, assets and configurable `LoadLimits` as `load_model`. Animation
+/// samplers, channels, owned keyframe arrays and skin joints are counted across the whole file,
+/// not only per animation or unique input view. The static loaders refuse animated fields.
 ///
 /// ```
 /// use gltf.{Asset, load_animated}
@@ -184,33 +179,53 @@ struct Pose {
 /// assert_eq(scene.nodes.len(), 1)
 /// assert(scene.animations.is_empty())
 /// ```
-fn load_animated(data: [u8], assets: &List<Asset>): Result<AnimatedModel, GltfError> {
-    let opened = open(data, assets)?
+fn load_animated(data: [u8], assets: &List<Asset>, limits: LoadLimits = LoadLimits.new()): Result<
+    AnimatedModel,
+    GltfError,
+> {
+    let opened = open(data, assets, limits)?
     load_opened(&opened, assets)
 }
 
-/// A synonym for `load_animated`.
-fn load_animated_model(data: [u8], assets: &List<Asset>): Result<AnimatedModel, GltfError> {
-    load_animated(data, assets)
+/// A synonym for `load_animated`, accepting the same optional limits.
+/// ```
+/// use gltf.{Asset, load_animated_model}
+/// assert(load_animated_model("{{}}".as_bytes(), &List<Asset>.new()).is_err())
+/// ```
+fn load_animated_model(data: [u8], assets: &List<Asset>, limits: LoadLimits = LoadLimits.new()): Result<
+    AnimatedModel,
+    GltfError,
+> {
+    load_animated(data, assets, limits)
 }
 
-/// A synonym for `load_animated`.
-fn load_scene(data: [u8], assets: &List<Asset>): Result<AnimatedModel, GltfError> {
-    load_animated(data, assets)
+/// A synonym for `load_animated`, accepting the same optional limits.
+/// ```
+/// use gltf.{Asset, load_scene}
+/// assert(load_scene("{{}}".as_bytes(), &List<Asset>.new()).is_err())
+/// ```
+fn load_scene(data: [u8], assets: &List<Asset>, limits: LoadLimits = LoadLimits.new()): Result<
+    AnimatedModel,
+    GltfError,
+> {
+    load_animated(data, assets, limits)
 }
 
 priv fn load_opened(opened: &Opened, assets: &List<Asset>): Result<AnimatedModel, GltfError> {
     let doc = &opened.doc
-    if doc.animations.len() > MAX_ANIMATIONS || doc.skins.len() > MAX_SKINS {
-        return Result.Err(invalid("animation or skin count"))
+    if doc.animations.len() > opened.limits.animations || doc.skins.len() > opened.limits.skins {
+        return Result.Err(limit("animation or skin count"))
     }
-    let parts = load_parts(opened, assets, true)?
-    let nodes = read_nodes(doc, &parts.meshes, doc.skins.len())?
+    let mut decoded = DecodeBudget.new(opened.limits.decoded_bytes)
+    decoded.take(doc.nodes.len(), 128)?
+    decoded.take(doc.scenes[doc.scene].nodes.len(), 8)?
+    let parts = load_parts(opened, assets, true, &mut decoded)?
+    let nodes = read_nodes(doc, &parts.meshes, doc.skins.len(), &mut decoded)?
     let roots = scene_roots(doc, &nodes)?
     validate_hierarchy(&nodes, &roots)?
-    let skins = read_skins(opened, nodes.len())?
+    let skins = read_skins(opened, nodes.len(), &mut decoded)?
     validate_skins(&nodes, &parts.meshes, &skins)?
-    let animations = read_animations(opened, &nodes, &parts.meshes)?
+    let animations = read_animations(opened, &nodes, &parts.meshes, &mut decoded)?
     Result.Ok(
         AnimatedModel {
             meshes: parts.meshes,
@@ -233,12 +248,16 @@ priv fn mesh_target_count(mesh: &Mesh): usize {
     mesh.primitives[0].targets.len()
 }
 
-priv fn read_nodes(doc: &Document, meshes: &List<Mesh>, skins: usize): Result<List<SceneNode>, GltfError> {
+priv fn read_nodes(doc: &Document, meshes: &List<Mesh>, skins: usize, decoded: &mut DecodeBudget): Result<
+    List<SceneNode>,
+    GltfError,
+> {
     let count = doc.nodes.len()
     let mut out = List<SceneNode>.new()
     for i in 0..count {
         let source = &doc.nodes[i]
         let b = basis(source)?
+        decoded.take(source.children.len(), 8)?
         let mut children = List<usize>.new()
         for child in source.children.iter() {
             if child >= count {
@@ -268,6 +287,7 @@ priv fn read_nodes(doc: &Document, meshes: &List<Mesh>, skins: usize): Result<Li
             if source.mesh.is_none() || targets == 0 || values.len() != targets {
                 return Result.Err(invalid("node morph weight count"))
             }
+            decoded.take(values.len(), 4)?
             for value in values {
                 if !value.is_finite() {
                     return Result.Err(invalid("non-finite morph weight"))
@@ -365,14 +385,20 @@ priv fn read_flat(buffers: &List<List<u8>>, s: Span, width: usize): Result<List<
     Result.Ok(out)
 }
 
-priv fn read_skins(opened: &Opened, node_count: usize): Result<List<Skin>, GltfError> {
+priv fn read_skins(opened: &Opened, node_count: usize, decoded: &mut DecodeBudget): Result<List<Skin>, GltfError> {
     let doc = &opened.doc
     let buffers = &opened.buffers
     let mut out = List<Skin>.new()
+    let mut joints_left = opened.limits.skin_joints
     for source in doc.skins.iter() {
         if source.joints.is_empty() || source.joints.len() > node_count {
             return Result.Err(invalid("skin joint count"))
         }
+        if source.joints.len() > joints_left {
+            return Result.Err(limit("cumulative skin joint count"))
+        }
+        joints_left -= source.joints.len()
+        decoded.take(source.joints.len(), 72)?
         let mut seen = List<bool>.new()
         seen.resize(node_count, false)
         let mut joints = List<usize>.new()
@@ -522,17 +548,24 @@ priv fn read_animations(
     opened: &Opened,
     nodes: &List<SceneNode>,
     meshes: &List<Mesh>,
+    decoded: &mut DecodeBudget,
 ): Result<List<Animation>, GltfError> {
     let doc = &opened.doc
     let buffers = &opened.buffers
     let mut out = List<Animation>.new()
+    let mut channels_left = opened.limits.animation_channels
+    let mut samplers_left = opened.limits.animation_samplers
+    let mut keys_left = opened.limits.animation_keys
     for source in doc.animations.iter() {
         if source.channels.is_empty() || source.samplers.is_empty() {
             return Result.Err(invalid("animation needs channels and samplers"))
         }
-        if source.channels.len() > MAX_ANIMATION_CHANNELS || source.samplers.len() > MAX_ANIMATION_SAMPLERS {
-            return Result.Err(invalid("animation channel or sampler count"))
+        if source.channels.len() > channels_left || source.samplers.len() > samplers_left {
+            return Result.Err(limit("cumulative animation channel or sampler count"))
         }
+        channels_left -= source.channels.len()
+        samplers_left -= source.samplers.len()
+        decoded.take(source.channels.len(), 32)?
         let mut channels = List<AnimationChannel>.new()
         let mut targets = List<u8>.new()
         targets.resize(nodes.len(), 0)
@@ -601,9 +634,11 @@ priv fn read_animations(
             let width = sampler_width[index]
             let json = &source.samplers[index]
             let times_span = span(doc, json.input, Slot.Scalar)?
-            if times_span.count > MAX_ANIMATION_KEYS {
-                return Result.Err(invalid("animation keyframe count"))
+            if times_span.count > keys_left {
+                return Result.Err(limit("cumulative animation keyframe count"))
             }
+            keys_left -= times_span.count
+            decoded.take(times_span.count, 4)?
             let times = read_scalars(buffers, times_span)?
             for i in (1 as usize)..times.len() {
                 if !(times[i] > times[i - 1]) {
@@ -613,12 +648,16 @@ priv fn read_animations(
             let interpolation = read_interpolation(json.interpolation.clone())?
             let keys = times.len()
             let rows = if interpolation == Interpolation.CubicSpline { keys * 3 } else { keys }
+            if width == 0 || rows > usize.MAX / width {
+                return Result.Err(invalid("animation sampler output count overflow"))
+            }
             let mut values = List<f32>.new()
             if path == TargetPath.Weights {
                 let s = span(doc, json.output, Slot.Scalar)?
                 if s.count != rows * width {
                     return Result.Err(invalid("animation sampler output count"))
                 }
+                decoded.take(rows, width * 4)?
                 values = read_flat(buffers, s, 1)?
             } else {
                 let slot = if path == TargetPath.Rotation { Slot.Vec4Data } else { Slot.Vec3Data }
@@ -626,6 +665,7 @@ priv fn read_animations(
                 if s.count != rows {
                     return Result.Err(invalid("animation sampler output count"))
                 }
+                decoded.take(rows, width * 4)?
                 values = read_flat(buffers, s, width)?
             }
             if path == TargetPath.Rotation {

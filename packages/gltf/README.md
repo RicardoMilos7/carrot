@@ -91,9 +91,41 @@ Base color and emissive images are sRGB; the others are linear. A texture withou
 a sampler repeats, which is `Sampler.new()`. A material index of `None` means
 `Material.new()`.
 
-The limits are 1 MiB of JSON, 32 MiB of buffers, 4,096 nodes, 100,000 triangles,
-300,000 vertices, 128 images and 32 MiB of image bytes. They count each mesh
-once, so check `model.instances` before copying a mesh for every placement.
+### Set a caller's finite load budget
+
+`LoadLimits.new()` preserves the original 1 MiB JSON, 32 MiB resolved buffer,
+4,096 node, 100,000 triangle, 300,000 vertex, 128 image and 32 MiB image-copy
+limits by default. It also bounds cumulative owned decoded payload to 256 MiB,
+counts metadata resources, and caps per-primitive and cumulative morphs,
+animation channels/samplers/keyframes and skin joints. The animated budgets
+count separate copies of shared input views; the rich loaders count each mesh
+once, while `load` counts its expanded triangles. Depth remains capped at 64
+nodes regardless of the total node budget.
+
+```carrot
+use gltf.{Asset, LoadLimits, load_model}
+fn load_landscape(data: [u8], assets: &List<Asset>): Result<gltf.Model> {
+    let mut limits = LoadLimits.new()
+    limits.triangles = 1000000
+    limits.vertices = 500000
+    limits.buffer_bytes = 128 * 1024 * 1024
+    limits.glb_bytes = 130 * 1024 * 1024
+    Result.Ok(load_model(data, assets, limits)?)
+}
+```
+
+All three loaders (and animated aliases) receive a copy of the `LoadLimits`.
+`GltfError.Limit` distinguishes an exhausted caller budget or invalid options
+from `GltfError.Invalid` malformed/unsupported data. Hard ceilings reject
+unlimited settings (up to 16 MiB JSON, 530 MiB container, 512 MiB each of
+resolved buffers/encoded image copies/decoded numeric payload, 65,536 nodes,
+and 4 million vertices and triangles). Count limits are checked before the
+corresponding output allocations; the typed JSON metadata itself is bounded
+by the input byte and hard DOM limits. The decoded budget counts owned
+position, normal, tangent, UV, color, index, morph, skin and animation arrays,
+with conservative node/channel/joint charges. It is not a process peak or a
+promise of RAM availability: list capacity, parser metadata, transient input,
+and image-pixel decoding by `images` require their own memory budgeting.
 
 ## Sample animations, skinning and morph targets
 

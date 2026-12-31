@@ -1,0 +1,131 @@
+//! Explicit input/count limits and cumulative owned numeric-payload budgets.
+priv use gltf.{GltfError, limit}
+
+/// Opt-in limits for all three loaders. The loader receives a value snapshot;
+/// zero may disable an optional resource, but there is no unlimited mode.
+/// Encoded image copies and resolved buffer copies have separate byte budgets;
+/// `decoded_bytes` bounds numeric geometry, hierarchy, skin and animation
+/// payloads even when several accessors repeatedly refer to the same bytes.
+/// ```
+/// use gltf.LoadLimits
+/// let mut limits = LoadLimits.new()
+/// limits.triangles = 250000
+/// assert_eq(limits.vertices, 300000)
+/// ```
+struct LoadLimits : Copy, Clone, Eq, Debug {
+    json_bytes: usize,
+    glb_bytes: usize,
+    assets: usize,
+    buffers: usize,
+    buffer_bytes: usize,
+    nodes: usize,
+    meshes: usize,
+    primitives: usize,
+    materials: usize,
+    textures: usize,
+    samplers: usize,
+    vertices: usize,
+    triangles: usize,
+    images: usize,
+    image_bytes: usize,
+    decoded_bytes: usize,
+    morph_targets: usize,
+    morph_targets_total: usize,
+    animations: usize,
+    animation_samplers: usize,
+    animation_channels: usize,
+    animation_keys: usize,
+    skins: usize,
+    skin_joints: usize,
+}
+
+LoadLimits {
+    /// Existing per-input and scene limits, plus cumulative decoded payload
+    /// protection (256 MiB) and cumulative animation/skin counts.
+    /// ```
+    /// use gltf.LoadLimits
+    /// assert_eq(LoadLimits.new().triangles, 100000)
+    /// assert_eq(LoadLimits.new().buffer_bytes, 32 * 1024 * 1024)
+    /// ```
+    fn new(): LoadLimits {
+        LoadLimits {
+            json_bytes: 1024 * 1024,
+            glb_bytes: 34 * 1024 * 1024,
+            assets: 128,
+            buffers: 128,
+            buffer_bytes: 32 * 1024 * 1024,
+            nodes: 4096,
+            meshes: 65536,
+            primitives: 65536,
+            materials: 16384,
+            textures: 16384,
+            samplers: 16384,
+            vertices: 300000,
+            triangles: 100000,
+            images: 128,
+            image_bytes: 32 * 1024 * 1024,
+            decoded_bytes: 256 * 1024 * 1024,
+            morph_targets: 64,
+            morph_targets_total: 4096,
+            animations: 1024,
+            animation_samplers: 16384,
+            animation_channels: 16384,
+            animation_keys: 1000000,
+            skins: 1024,
+            skin_joints: 1000000,
+        }
+    }
+
+    // Hard ceilings make arithmetic and allocation bounds portable even on
+    // wasm32. These are input/payload limits, not promised available RAM.
+    priv fn validate(&self): Result<(), GltfError> {
+        if self.json_bytes > 16 * 1024 * 1024
+            || self.glb_bytes > 530 * 1024 * 1024
+            || self.assets > 4096
+            || self.buffers > 4096
+            || self.buffer_bytes > 512 * 1024 * 1024
+            || self.nodes > 65536
+            || self.meshes > 262144
+            || self.primitives > 262144
+            || self.materials > 65536
+            || self.textures > 65536
+            || self.samplers > 65536
+            || self.vertices > 4000000
+            || self.triangles > 4000000
+            || self.images > 2048
+            || self.image_bytes > 512 * 1024 * 1024
+            || self.decoded_bytes > 512 * 1024 * 1024
+            || self.morph_targets > 128
+            || self.morph_targets_total > 65536
+            || self.animations > 4096
+            || self.animation_samplers > 65536
+            || self.animation_channels > 65536
+            || self.animation_keys > 8000000
+            || self.skins > 4096
+            || self.skin_joints > 8000000 {
+            return Result.Err(limit("requested load options exceed hard ceilings"))
+        }
+        Result.Ok(())
+    }
+}
+
+priv struct DecodeBudget {
+    left: usize,
+}
+DecodeBudget {
+    priv fn new(limit_bytes: usize): DecodeBudget {
+        DecodeBudget { left: limit_bytes }
+    }
+    // Check division before multiplication. The budget counts actual owned
+    // payload rather than unique source spans, including repeated views.
+    priv fn take(&mut self, count: usize, stride: usize): Result<(), GltfError> {
+        if stride == 0 || count == 0 {
+            return Result.Ok(())
+        }
+        if count > self.left / stride {
+            return Result.Err(limit("decoded byte limit"))
+        }
+        self.left -= count * stride
+        Result.Ok(())
+    }
+}

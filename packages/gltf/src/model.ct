@@ -5,15 +5,11 @@ priv use document.Material as MaterialJson
 priv use document.Primitive as PrimitiveJson
 priv use document.Sampler as SamplerJson
 priv use geometry.{Slot, Span, component, index_at, joint, span, walk}
-priv use gltf.{Asset, GltfError, invalid}
+priv use gltf.{Asset, GltfError, invalid, limit}
+priv use limits.{DecodeBudget, LoadLimits}
 
-priv const MAX_TRIANGLES: usize = 100000
-priv const MAX_VERTICES: usize = 300000
-priv const MAX_IMAGES: usize = 128
-priv const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024
 priv const MAX_TEXCOORD_SETS: usize = 8
 priv const MAX_COLOR_SETS: usize = 8
-priv const MAX_MORPH_TARGETS: usize = 64
 
 /// A loaded glTF scene. The lists keep the file's order, so an index here is the index in the file.
 ///
@@ -441,16 +437,15 @@ priv fn unit(v: [f32; 3]): [f32; 3] {
     [x / length, y / length, z / length]
 }
 
-/// Loads a static glTF or GLB file with its normals, texture coordinates, materials and textures.
+/// Loads a static glTF or GLB file with its normals, texture coordinates, vertex colors,
+/// materials and textures. `LoadLimits.new()` gives the original input/scene limits and a
+/// cumulative decoded-payload budget; pass a finite custom `LoadLimits` for a larger scene.
+/// Mesh data is counted once even when many instances place it. Check `instances` before
+/// duplicating data for each placement.
 ///
-/// It takes the same bytes and assets as `load`, and has the same limits: 1 MiB of JSON, 32 MiB
-/// of buffers, 4096 nodes and 100,000 triangles. It also allows at most 300,000 vertices, eight
-/// texture coordinate sets, 128 images and 32 MiB of image bytes. The limits count each mesh once;
-/// a file can place one mesh many times, so check `instances` before you copy meshes into the scene.
-///
-/// An external image is looked up in `assets` like a buffer. Vertex colors, skins, morph targets,
-/// animations, cameras, sparse accessors, `data:` URIs, extensions and `extras` are errors. Use
-/// `load_animated` for a file with animations, skins or morph targets.
+/// An external image is looked up in `assets` like a buffer. Supported material extensions
+/// are retained; unknown required ones, cameras, sparse accessors, `data:` URIs and `extras`
+/// remain errors. Use `load_animated` for animations, skins or morph targets.
 ///
 /// ```
 /// use gltf.{Asset, load_model}
@@ -466,13 +461,15 @@ priv fn unit(v: [f32; 3]): [f32; 3] {
 /// assert_eq(shape.positions.len(), 3)
 /// assert(shape.normals.is_none())
 /// ```
-fn load_model(data: [u8], assets: &List<Asset>): Result<Model, GltfError> {
-    let opened = open(data, assets)?
+fn load_model(data: [u8], assets: &List<Asset>, limits: LoadLimits = LoadLimits.new()): Result<Model, GltfError> {
+    let opened = open(data, assets, limits)?
     let doc = &opened.doc
     if has_animated(doc) {
         return Result.Err(invalid("animations, skins and morph targets need load_animated"))
     }
-    let parts = load_parts(&opened, assets, false)?
+    let mut decoded = DecodeBudget.new(limits.decoded_bytes)
+    decoded.take(doc.nodes.len(), 80)?
+    let parts = load_parts(&opened, assets, false, &mut decoded)?
     Result.Ok(
         Model {
             meshes: parts.meshes,
@@ -519,7 +516,10 @@ priv struct Parts {
     images: List<Image>,
 }
 
-priv fn load_parts(opened: &Opened, assets: &List<Asset>, animated: bool): Result<Parts, GltfError> {
+priv fn load_parts(opened: &Opened, assets: &List<Asset>, animated: bool, decoded: &mut DecodeBudget): Result<
+    Parts,
+    GltfError,
+> {
     let doc = &opened.doc
     let mut out = Parts {
         meshes: List<Mesh>.new(),
@@ -540,12 +540,16 @@ priv fn load_parts(opened: &Opened, assets: &List<Asset>, animated: bool): Resul
     for material in doc.materials.iter() {
         out.materials.push(read_material(&material, out.textures.len())?)
     }
-    let mut budget = Budget { triangles: MAX_TRIANGLES, vertices: MAX_VERTICES }
+    let mut budget = Budget {
+        triangles: opened.limits.triangles,
+        vertices: opened.limits.vertices,
+        morphs: opened.limits.morph_targets_total,
+    }
     for mesh in doc.meshes.iter() {
         let mut primitives = List<Primitive>.new()
         let mut target_count: Option<usize> = Option.None
         for primitive in mesh.primitives.iter() {
-            let read = read_primitive(opened, &primitive, &out.materials, &mut budget, animated)?
+            let read = read_primitive(opened, &primitive, &out.materials, &mut budget, animated, decoded)?
             match target_count {
                 Option.Some(n) => {
                     if n != read.targets.len() {
@@ -565,6 +569,7 @@ priv fn load_parts(opened: &Opened, assets: &List<Asset>, animated: bool): Resul
             if values.len() != targets {
                 return Result.Err(invalid("mesh morph weight count"))
             }
+            decoded.take(values.len(), 4)?
             for value in values {
                 if !value.is_finite() {
                     return Result.Err(invalid("non-finite morph weight"))
@@ -581,6 +586,7 @@ priv fn load_parts(opened: &Opened, assets: &List<Asset>, animated: bool): Resul
 priv struct Budget {
     triangles: usize,
     vertices: usize,
+    morphs: usize,
 }
 
 priv fn attribute(opened: &Opened, index: Option<&usize>, slot: Slot, count: usize): Result<Option<Span>, GltfError> {
@@ -598,6 +604,7 @@ priv fn read_primitive(
     materials: &List<Material>,
     budget: &mut Budget,
     animated: bool,
+    decoded: &mut DecodeBudget,
 ): Result<Primitive, GltfError> {
     if source.mode.unwrap_or(4) != 4 {
         return Result.Err(invalid("only TRIANGLES mode is supported"))
@@ -615,9 +622,14 @@ priv fn read_primitive(
         Option.Some(s) => s.count,
         Option.None => verts.count,
     }
-    if verts.count > budget.vertices || corners % 3 != 0 || corners / 3 > budget.triangles {
-        return Result.Err(invalid("vertex count, triangle count or model budget"))
+    if corners % 3 != 0 {
+        return Result.Err(invalid("triangle count"))
     }
+    if verts.count > budget.vertices || corners / 3 > budget.triangles {
+        return Result.Err(limit("vertex count, triangle count or model budget"))
+    }
+    decoded.take(verts.count, 12)?
+    decoded.take(corners, 4)?
     budget.vertices -= verts.count
     budget.triangles -= corners / 3
 
@@ -636,16 +648,19 @@ priv fn read_primitive(
     }
     let mut known: usize = 1
     if let Option.Some(s) = attribute(opened, named.get(&"NORMAL".to_string()), Slot.Vec3, verts.count)? {
+        decoded.take(s.count, 12)?
         out.normals = Option.Some(read_vec3(buffers, s)?)
         known += 1
     }
     if let Option.Some(s) = attribute(opened, named.get(&"TANGENT".to_string()), Slot.Vec4, verts.count)? {
+        decoded.take(s.count, 16)?
         out.tangents = Option.Some(read_tangents(buffers, s)?)
         known += 1
     }
     for set in 0..MAX_TEXCOORD_SETS {
         let index = named.get(&"TEXCOORD_{set}")
         let s = attribute(opened, index, Slot.TexCoord, verts.count)? orelse break
+        decoded.take(s.count, 8)?
         let mut list = List<[f32; 2]>.with_capacity(s.count)
         for i in 0..s.count {
             list.push([component(buffers, s, i, 0)?, component(buffers, s, i, 1)?])
@@ -662,6 +677,7 @@ priv fn read_primitive(
             _ => 4,
         }
         let parts = s.size / width
+        decoded.take(s.count, 16)?
         let mut list = List<[f32; 4]>.with_capacity(s.count)
         for i in 0..s.count {
             let mut color: [f32; 4] = [1.0; 4]
@@ -688,6 +704,7 @@ priv fn read_primitive(
         let ws =
             attribute(opened, weights_index, Slot.Weights, verts.count)?
             orelse return Result.Err(invalid("JOINTS_0 and WEIGHTS_0 must be paired"))
+        decoded.take(s.count, 32)?
         let mut js = List<[u32; 4]>.with_capacity(s.count)
         let mut wl = List<[f32; 4]>.with_capacity(ws.count)
         for i in 0..s.count {
@@ -727,21 +744,25 @@ priv fn read_primitive(
         if !animated {
             return Result.Err(invalid("animations, skins and morph targets need load_animated"))
         }
-        if source.targets.len() > MAX_MORPH_TARGETS {
-            return Result.Err(invalid("morph target count"))
+        if source.targets.len() > opened.limits.morph_targets || source.targets.len() > budget.morphs {
+            return Result.Err(limit("morph target count"))
         }
+        budget.morphs -= source.targets.len()
         for target in source.targets.iter() {
             let mut morph = MorphTarget { positions: Option.None, normals: Option.None, tangents: Option.None }
             let mut used: usize = 0
             if let Option.Some(s) = attribute(opened, target.get(&"POSITION".to_string()), Slot.Vec3, verts.count)? {
+                decoded.take(s.count, 12)?
                 morph.positions = Option.Some(read_vec3(buffers, s)?)
                 used += 1
             }
             if let Option.Some(s) = attribute(opened, target.get(&"NORMAL".to_string()), Slot.Vec3, verts.count)? {
+                decoded.take(s.count, 12)?
                 morph.normals = Option.Some(read_vec3(buffers, s)?)
                 used += 1
             }
             if let Option.Some(s) = attribute(opened, target.get(&"TANGENT".to_string()), Slot.Vec3, verts.count)? {
+                decoded.take(s.count, 12)?
                 morph.tangents = Option.Some(read_vec3(buffers, s)?)
                 used += 1
             }
@@ -953,16 +974,16 @@ priv fn sniff(bytes: [u8]): Option<ImageFormat> {
 
 priv fn read_images(opened: &Opened, assets: &List<Asset>): Result<List<Image>, GltfError> {
     let doc = &opened.doc
-    if doc.images.len() > MAX_IMAGES {
-        return Result.Err(invalid("image count"))
+    if doc.images.len() > opened.limits.images {
+        return Result.Err(limit("image count"))
     }
     let mut out = List<Image>.new()
-    let mut room = MAX_IMAGE_BYTES
+    let mut room = opened.limits.image_bytes
     for source in doc.images.iter() {
         let bytes = image_bytes(opened, &source, assets)?
         // Several images can name the same bytes, so the copies need their own limit.
         if bytes.len() > room {
-            return Result.Err(invalid("image byte limit"))
+            return Result.Err(limit("image byte limit"))
         }
         room -= bytes.len()
         let format = sniff(bytes) orelse return Result.Err(invalid("an image must be PNG or JPEG"))

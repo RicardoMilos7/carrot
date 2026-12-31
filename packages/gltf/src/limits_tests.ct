@@ -1,0 +1,140 @@
+//! Caller limits, cumulative decoded payload and reusable-index stress inputs.
+priv use gltf.{Asset, GltfError, LoadLimits, load, load_animated, load_model}
+
+priv fn indexed_scene(triangles: usize, repeated: bool = false): (String, List<Asset>) {
+    let mut bytes = List<u8>.new()
+    bytes.resize(36, 0) // three coincident, finite POSITION vertices
+    for _ in 0..triangles {
+        bytes.push(0)
+        bytes.push(1)
+        bytes.push(2)
+    }
+    let count = triangles * 3
+    let size = bytes.len()
+    let primitive = r#"{"attributes":{"POSITION":0},"indices":1}"#
+    let items = if repeated { "{primitive},{primitive}" } else { primitive.to_string() }
+    let json = "{{\"asset\":{{\"version\":\"2.0\"}},\"scene\":0,\"scenes\":[{{\"nodes\":[0]}}],\"nodes\":[{{\"mesh\":0}}],\"meshes\":[{{\"primitives\":[{items}]}}],\"buffers\":[{{\"uri\":\"large.bin\",\"byteLength\":{size}}}],\"bufferViews\":[{{\"buffer\":0,\"byteLength\":36}},{{\"buffer\":0,\"byteOffset\":36,\"byteLength\":{count}}}],\"accessors\":[{{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"}},{{\"bufferView\":1,\"componentType\":5121,\"count\":{count},\"type\":\"SCALAR\"}}]}}"
+    (json, List<Asset>.from([Asset { uri: "large.bin".to_string(), bytes }]))
+}
+priv fn is_limit<T>(result: Result<T, GltfError>): bool {
+    match result {
+        Result.Err(GltfError.Limit { resource: _ }) => true,
+        _ => false,
+    }
+}
+
+test "large indexed geometry is refused by default and accepted by a caller's finite limits" {
+    let (at, asset) = indexed_scene(100000)
+    assert_eq(load_model(at.as_bytes(), &asset)?.meshes[0].primitives[0].indices.len(), 300000)?
+    let (over, assets) = indexed_scene(100001)
+    assert(is_limit(load_model(over.as_bytes(), &assets)))?
+    assert(is_limit(load(over.as_bytes(), &assets)))?
+    let mut limits = LoadLimits.new()
+    limits.triangles = 100001
+    limits.vertices = 3
+    limits.buffer_bytes = assets[0].bytes.len()
+    limits.json_bytes = over.len()
+    let rich = load_model(over.as_bytes(), &assets, limits)?
+    assert_eq(rich.meshes[0].primitives[0].positions.len(), 3)?
+    assert_eq(rich.meshes[0].primitives[0].indices.len(), 300003)?
+    assert_eq(rich.meshes[0].primitives[0].indices[300002], 2 as u32)?
+    assert_eq(load(over.as_bytes(), &assets, limits)?.triangles.len(), 100001)?
+    limits.vertices = 2
+    assert(is_limit(load_model(over.as_bytes(), &assets, limits)))?
+    limits.vertices = 3
+    limits.buffer_bytes -= 1
+    assert(is_limit(load_model(over.as_bytes(), &assets, limits)))?
+    limits.buffer_bytes += 1
+    limits.json_bytes -= 1
+    assert(is_limit(load_model(over.as_bytes(), &assets, limits)))?
+}
+
+test "repeated views charge decoded output and vertex and triangle counts cumulatively" {
+    let (json, assets) = indexed_scene(1, true)
+    let mut limits = LoadLimits.new()
+    limits.vertices = 6
+    limits.triangles = 2
+    // One static node (80) + twice three positions (36) and three indices (12).
+    limits.decoded_bytes = 176
+    assert_eq(load_model(json.as_bytes(), &assets, limits)?.meshes[0].primitives.len(), 2)?
+    limits.decoded_bytes -= 1
+    assert(is_limit(load_model(json.as_bytes(), &assets, limits)))?
+    limits.decoded_bytes += 1
+    limits.vertices -= 1
+    assert(is_limit(load_model(json.as_bytes(), &assets, limits)))?
+    limits.vertices += 1
+    limits.triangles -= 1
+    assert(is_limit(load_model(json.as_bytes(), &assets, limits)))?
+    limits.triangles = 2
+    limits.primitives = 1
+    assert(is_limit(load_model(json.as_bytes(), &assets, limits)))?
+    limits.primitives = 2
+    limits.triangles = usize.MAX
+    assert(is_limit(load_model(json.as_bytes(), &assets, limits)))?
+    // Malformed input is still reported as invalid, not a budget error.
+    let malformed = json.replace("\"componentType\":5121", "\"componentType\":5126")
+    match load_model(malformed.as_bytes(), &assets, LoadLimits.new()) {
+        Result.Err(GltfError.Invalid { message: _ }) => {}
+        _ => panic("malformed index type is not a limit"),
+    }
+}
+
+test "caller controls wide scene hierarchies without lifting recursive depth bounds" {
+    let mut nodes = String.new()
+    for i in 0..4097 {
+        if i != 0 {
+            nodes.push(',')
+        }
+        nodes.push_str("{{}}")
+    }
+    let scene = "{{\"asset\":{{\"version\":\"2.0\"}},\"scenes\":[{{\"nodes\":[]}}],\"nodes\":[{nodes}],\"meshes\":[],\"buffers\":[],\"bufferViews\":[],\"accessors\":[]}}"
+    let none = List<Asset>.new()
+    assert(is_limit(load_model(scene.as_bytes(), &none)))?
+    let mut limits = LoadLimits.new()
+    limits.nodes = 4097
+    assert(load_model(scene.as_bytes(), &none, limits)?.instances.is_empty())?
+    assert_eq(load_animated(scene.as_bytes(), &none, limits)?.nodes.len(), 4097)?
+    limits.nodes -= 1
+    assert(is_limit(load_animated(scene.as_bytes(), &none, limits)))?
+}
+
+test "images, morphs, skin joints and cumulative animation keys obey caller limits" {
+    let rich: [u8] = embed("fixtures/rich.glb")
+    let skin: [u8] = embed("fixtures/animated-skin-morph.glb")
+    let animated: [u8] = embed("fixtures/animated-translation.glb")
+    let none = List<Asset>.new()
+    let mut limits = LoadLimits.new()
+    limits.images = 1
+    limits.image_bytes = 76
+    assert_eq(load_model(rich, &none, limits)?.images.len(), 1)?
+    limits.image_bytes -= 1
+    assert(is_limit(load_model(rich, &none, limits)))?
+    limits = LoadLimits.new()
+    limits.glb_bytes = rich.len() - 1
+    assert(is_limit(load_model(rich, &none, limits)))?
+    limits = LoadLimits.new()
+    limits.animation_keys = 2
+    assert_eq(load_animated(animated, &none, limits)?.animations.len(), 1)?
+    // The skinned fixture has two samplers sharing the same two-key input.
+    // Each decoded times list is owned, so both count toward the budget.
+    assert(is_limit(load_animated(skin, &none, limits)))?
+    limits.animation_keys = 4
+    assert_eq(load_animated(skin, &none, limits)?.animations.len(), 1)?
+    limits.animation_samplers = 1
+    assert(is_limit(load_animated(skin, &none, limits)))?
+    limits.animation_samplers = 2
+    limits.animation_channels = 1
+    assert(is_limit(load_animated(skin, &none, limits)))?
+    limits.animation_channels = 2
+    limits.skin_joints = 0
+    assert(is_limit(load_animated(skin, &none, limits)))?
+    limits.skin_joints = 1
+    limits.morph_targets = 0
+    assert(is_limit(load_animated(skin, &none, limits)))?
+    limits.morph_targets = 1
+    limits.morph_targets_total = 0
+    assert(is_limit(load_animated(skin, &none, limits)))?
+    limits.morph_targets_total = 1
+    limits.decoded_bytes = 64
+    assert(is_limit(load_animated(skin, &none, limits)))?
+}

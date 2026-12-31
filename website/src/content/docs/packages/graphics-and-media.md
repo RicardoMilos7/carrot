@@ -148,6 +148,30 @@ fn example() {
 }
 ```
 
+## Set a finite glTF load budget
+
+All glTF loaders accept an optional `LoadLimits` value. The default retains
+100,000 triangles, 300,000 vertices and 32 MiB of resolved buffer bytes, with
+separate encoded image and cumulative decoded-payload limits. Explicitly
+larger finite limits support larger scenes; repeated source views still count
+the owned decoded copies. Limits distinguish `GltfError.Limit` from malformed
+`GltfError.Invalid` data and reject settings above hard portable ceilings.
+The decoded budget is not total process RSS or a substitute for image-pixel
+or renderer memory budgeting.
+
+```carrot
+use gltf.{Asset, LoadLimits, Model, load_model}
+
+fn load_landscape(data: [u8], assets: &List<Asset>): Result<Model> {
+    let mut limits = LoadLimits.new()
+    limits.triangles = 1000000
+    limits.vertices = 500000
+    limits.buffer_bytes = 128 * 1024 * 1024
+    limits.glb_bytes = 130 * 1024 * 1024
+    Result.Ok(load_model(data, assets, limits)?)
+}
+```
+
 ## Load and sample an animated glTF scene
 
 `gltf.load_animated` returns typed channels (`TargetPath.Translation`, `Rotation`, `Scale` or
