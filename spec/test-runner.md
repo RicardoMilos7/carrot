@@ -56,9 +56,9 @@ declared, so one bad attribute does not cascade into follow-on diagnostics.
   allocations live is reported with `test leak: <n> allocation(s) leaked, <bytes> byte(s)` and one
   `allocated at <path>:<line>:<column>` line per block, and fails. A test that already failed keeps its own
   verdict. `spec/allocators.md` AL9.
-- One test binary is built per selected package. It contains that package's tests in declaration order; the index on
-  the command line selects one. Only the selected package's tests are declared and checked, so a dependency's tests
-  never leak into the entry package's build.
+- One test binary is built per selected package. Its emitted test bodies remain in declaration order; the index on
+  the command line selects an emitted body. Filtered runs may use a compact dispatcher as described below, but all
+  tests of the selected package are still declared and checked. A dependency's tests never leak into its build.
 - Independent tests run concurrently. `-j N`/`--jobs N` sets the number of test processes at once, then the package's
   `[test]` settings, then `CARROT_JOBS`, then `[build].jobs` in `config.toml`; the default is the number of available
   CPUs. `-j 1` is sequential. A running test holds a slot of the pool the command shares with the processes around it

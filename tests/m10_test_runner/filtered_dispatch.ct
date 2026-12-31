@@ -1,0 +1,13 @@
+//@ carrot-test passed=1 failed=1
+//@ failed-test: excluded case fails
+
+// A projected executable must dispatch its selected test at compact index 0,
+// even though that test's discovery index is 1. This fixture also runs under
+// wasm32-wasi and wasm32-browser in the cross-target runner parity suite.
+test "excluded case fails" {
+    assert(false)?
+}
+
+test "projected selected case" {
+    assert_eq(7 * 9, 63)?
+}
