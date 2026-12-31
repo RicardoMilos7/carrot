@@ -41,6 +41,7 @@ mod iterators;
 #[cfg(test)]
 mod lazy_method_tests;
 pub mod library;
+mod library_test_helpers;
 mod markers;
 mod materialize;
 mod methods;

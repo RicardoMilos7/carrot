@@ -201,6 +201,10 @@ standard library, official packages, and path or git dependencies) are checked o
 package — through calls, method calls, function values, constants, default arguments, exported functions, `any`
 vtables, allocator hooks, `Drop`/`Eq`/`Ord`/`Clone` methods of types mentioned in checked bodies, or `blocking` extern
 shims. Checking or testing a package directly makes it the entry package, so all of its bodies are checked eagerly.
+A production-only library artifact may omit a private top-level helper named exclusively by stripped test, bench,
+or fuzz bodies from its initial roots (#2327). It is still checked with ordinary build assertions if a production
+reference demands it. Symbolic references conservatively preserve candidates, and unrelated private functions
+keep the normal eager check. No test assertion behavior is enabled in a production body.
 Code generation asserts that every reachable function it emits was body-checked (issue #1119).
 This says what a run reports. A dependency is first checked whole, once, as a library (`spec/ctlib.md`, CL11), and later
 runs reuse that; when the check reports anything, the dependency is checked on demand with the program, as above.
