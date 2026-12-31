@@ -1163,6 +1163,27 @@ test "bounded FLAC file decode, seek and looping match the in-memory decoder" {
 }
 
 #[skip_if(arch: "wasm32")]
+test "bounded FLAC read refuses truncated and corrupt final frames atomically" {
+    let encoded: [u8; 16888] = embed("fixtures/stream_stereo.flac")
+    let mut corrupted = encoded.to_list()
+    corrupted[corrupted.len() - 1] = corrupted[corrupted.len() - 1] ^ 1
+    for payload in [encoded.to_list().as_slice()[0..16885].to_list(), corrupted] {
+        std.fs.write("broken.flac", payload.as_slice())?
+        // The metadata can be intact despite damage to a later frame. Either
+        // reject at open, or return an error on the first read that reaches it.
+        if let Result.Ok(mut reader) = FileDecoder.open("broken.flac") {
+            let mut out = List<f32>.with_capacity(22050)
+            assert(reader.read(&mut out, 11025).is_err())?
+            assert(out.is_empty())?
+            assert_eq(reader.position(), 0)?
+            assert_eq(reader.read(&mut out, 16)?, 16)?
+            assert_eq(reader.position(), 16)?
+        }
+        std.fs.remove_file("broken.flac")?
+    }
+}
+
+#[skip_if(arch: "wasm32")]
 test "bounded MP3 file decode agrees on CBR and VBR delay, seek and loops" {
     let cbr: [u8; 7567] = embed("fixtures/tone_stereo.mp3")
     let mono: [u8; 5059] = embed("fixtures/tone_mono.mp3")

@@ -35,7 +35,13 @@ Persistent driver caches are optional, not part of portable WebGPU. Request
 wgpu-backed persistence is Vulkan-only where the driver and provider support
 it; DX12, Metal, GL, browser WebGPU and older providers without the private
 cache extension use normal uncached pipeline construction. DXC availability
-does not mean DX12 persistence is implemented.
+does not mean DX12 persistence is implemented. In the pinned wgpu-hal 31.0.1
+DX12 backend, `Device::create_pipeline_cache` returns the empty
+`PipelineCache` marker and ignores its descriptor; destruction is a no-op.
+Actual D3D12 pipeline-library or PSO blob persistence would require a backend
+implementation (with driver/adapter validation), not merely exposing this
+marker or changing the feature bit. Carrot therefore reports it unavailable
+and uses the regular validated pipeline path.
 
 ```carrot
 use gpu.{Instance, Features, Device, ShaderModule, GpuError, ComputePipeline}

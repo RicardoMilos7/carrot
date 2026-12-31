@@ -67,6 +67,7 @@ UNIT_TESTS = (
     ("m10_test_runner/all_pass.ct", "", 3),
     ("m10_test_runner/filtered_dispatch.ct", "projected selected case", 1),
     ("m12_closures/unit", "a zero-argument closure may return unit", 1),
+    ("m12_closures/callback_frame_records.ct", "", 5),
     ("m13_iterators/unit", "iter yields borrowed pairs", 1),
     ("m15_any/unit", "match on a box takes the value out by type", 1),
     ("m18_extension/unit", "an extension on a generic struct", 1),

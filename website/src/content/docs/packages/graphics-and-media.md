@@ -148,6 +148,18 @@ fn example() {
 }
 ```
 
+## Decode meshopt-compressed glTF geometry
+
+The loaders support the ratified `EXT_meshopt_compression` buffer-view
+extension with pure Carrot decoding for attributes, triangle lists and index
+sequences, including octahedral, quaternion and exponential postfilters. Both
+required compressed-only buffers and optional core fallbacks are understood.
+Resolved compressed and expanded bytes share the caller's finite buffer
+budget, and malformed streams, invalid accessors and unsupported required
+extensions fail explicitly. `KHR_draco_mesh_compression`,
+`KHR_mesh_quantization`, and the separate `KHR_meshopt_compression` extension
+are not yet supported as required features.
+
 ## Set a finite glTF load budget
 
 All glTF loaders accept an optional `LoadLimits` value. The default retains

@@ -394,3 +394,80 @@ test "material extensions retain defaults and reject invalid metadata or require
     bad_color(json.as_str(), &assets, "\"texCoord\":1", "\"texCoord\":2", "lacks")?
     bad_color(json.as_str(), &assets, "\"texCoord\":1", "\"texCoord\":8", "texture coordinate index")?
 }
+
+test "real meshopt compressed GLBs decode indexed attributes colors and skin data" {
+    let none = List<Asset>.new()
+    let triangles: [u8] = embed("fixtures/meshopt-triangles.glb")
+    let indices: [u8] = embed("fixtures/meshopt-indices.glb")
+    let fallback: [u8] = embed("fixtures/meshopt-fallback.bin")
+    let optional: [u8] = embed("fixtures/meshopt-optional.glb")
+    let assets = List<Asset>.from([Asset { uri: "meshopt-fallback.bin".to_string(), bytes: fallback.to_list() }])
+    let a = animated.load_animated(triangles, &none)?
+    let b = animated.load_animated(indices, &none)?
+    let c = animated.load_animated(optional, &assets)?
+    for model in [&a, &b, &c] {
+        let shape = &model.meshes[0].primitives[0]
+        color_shape(shape)?
+        assert_eq(model.skins[0].joints, List<usize>.from([1]))?
+        assert_eq(shape.joints.clone().unwrap()[0], [0 as u32; 4])?
+        assert(same(shape.joint_weights.clone().unwrap()[0], [1.0, 0.0, 0.0, 0.0]))?
+    }
+}
+priv fn meshopt_json(data: [u8]): (String, List<Asset>) {
+    let length = (data[12] as usize) | ((data[13] as usize) << 8)
+    let json = str
+        .from_utf8(data[20..20 + length])
+        .unwrap()
+        .replace("\"buffers\":[{{", "\"buffers\":[{{\"uri\":\"compressed.bin\",")
+    (
+        json,
+        List<Asset>.from([Asset { uri: "compressed.bin".to_string(), bytes: data[28 + length..data.len()].to_list() }]),
+    )
+}
+priv fn bad_meshopt(json: str, assets: &List<Asset>, from: str, to: str, reason: str): Result<()> {
+    assert(json.contains(from))?
+    match animated.load_animated(json.replace(from, to).as_bytes(), assets) {
+        Result.Ok(_) => panic("accepted: {to}"),
+        Result.Err(problem) => assert("{problem}".contains(reason))?,
+    }
+    Result.Ok(())
+}
+test "meshopt source ranges expansion budgets and virtual fallback buffers are checked" {
+    let data: [u8] = embed("fixtures/meshopt-triangles.glb")
+    let (json, mut assets) = meshopt_json(data)
+    let loaded = animated.load_animated(json.as_bytes(), &assets)?
+    color_shape(&loaded.meshes[0].primitives[0])?
+    bad_meshopt(
+        json.as_str(),
+        &assets,
+        "\"byteStride\":12,\"count\":4,\"mode\":\"ATTRIBUTES\"",
+        "\"byteStride\":12,\"count\":5,\"mode\":\"ATTRIBUTES\"",
+        "view size",
+    )?
+    bad_meshopt(json.as_str(), &assets, "\"mode\":\"TRIANGLES\"", "\"mode\":\"INDICES\"", "bitstream")?
+    bad_meshopt(
+        json.as_str(),
+        &assets,
+        "\"EXT_meshopt_compression\":{{\"buffer\":0,\"byteOffset\":0",
+        "\"EXT_meshopt_compression\":{{\"buffer\":0,\"byteOffset\":999999",
+        "source range",
+    )?
+    bad_meshopt(
+        json.as_str(),
+        &assets,
+        "\"EXT_meshopt_compression\":{{\"buffer\":0,\"byteOffset\":0",
+        "\"EXT_meshopt_compression\":{{\"buffer\":1,\"byteOffset\":0",
+        "fallback buffer",
+    )?
+    let raw: [u8] = embed("fixtures/meshopt-fallback.bin")
+    let mut limits = gltf.LoadLimits.new()
+    limits.buffer_bytes = assets[0].bytes.len() + raw.len()
+    color_shape(&animated.load_animated(json.as_bytes(), &assets, limits)?.meshes[0].primitives[0])?
+    limits.buffer_bytes -= 1
+    match animated.load_animated(json.as_bytes(), &assets, limits) {
+        Result.Err(gltf.GltfError.Limit { resource }) => assert(resource.contains("expanded buffer"))?,
+        _ => panic("compressed + expanded budget was not applied"),
+    }
+    assets[0].bytes[0] = 0xff
+    assert(animated.load_animated(json.as_bytes(), &assets).is_err())?
+}

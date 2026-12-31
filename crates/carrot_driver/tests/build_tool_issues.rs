@@ -1519,54 +1519,7 @@ fn library_artifact_cross_build_excludes_native_only_tests() {
 fn direct_iterator_callback_records_do_not_allocate_but_escaping_records_do() {
     let root = temp_dir("2313");
     let home = root.join("home");
-    let source = r#"
-priv fn predicate(fields: &List<String>, name: str): Option<usize> {
-    fields.iter().position(|field| field.as_str() == name)
-}
-priv fn direct(fields: &List<String>, name: str): Option<usize> {
-    for (i, field) in fields.iter().enumerate() {
-        if field.as_str() == name { return Option.Some(i) }
-    }
-    Option.None
-}
-priv fn keep(f: Fn(i32): i32): Fn(i32): i32 { f }
-priv fn escape(n: i32): Fn(i32): i32 { keep(|x| x + n) }
-priv fn forward<F: Fn(i32): bool>(f: F, n: i32): bool { f(n) }
-priv fn indirect<F: Fn(i32): bool>(f: F, n: i32): bool { forward(f, n) }
-
-test "capturing position" {
-    let fields = ["shell".to_string(), "speed".to_string()].to_list()
-    for i in 0..256 {
-        let name = if i % 2 == 0 { "shell" } else { "speed" }
-        assert_eq(predicate(&fields, name), Option.Some((i % 2) as usize))?
-    }
-}
-test "direct loop" {
-    let fields = ["shell".to_string(), "speed".to_string()].to_list()
-    for i in 0..256 {
-        let name = if i % 2 == 0 { "shell" } else { "speed" }
-        assert_eq(direct(&fields, name), Option.Some((i % 2) as usize))?
-    }
-}
-test "mutating position" {
-    let mut calls = 0
-    for _ in 0..256 {
-        assert_eq([3, 5].into_iter().position(|n| { calls += 1
-            n == 5 }), Option.Some(1 as usize))?
-    }
-    assert_eq(calls, 512)?
-}
-test "forwarded literal" {
-    let target: i32 = 7
-    assert(indirect(|x| x == target, 7))?
-}
-test "escaped closure" {
-    let add = escape(17)
-    let add2 = escape(31)
-    assert_eq(add(5), 22)?
-    assert_eq(add2(6), 37)?
-}
-"#;
+    let source = include_str!("../../../tests/m12_closures/callback_frame_records.ct");
     write_file(&root.join("position.ct"), source);
     for profile in [&[][..], &["--release"][..]] {
         let mut args = vec!["test", "position.ct", "--metrics", "--format", "json", "--offline", "-j1"];

@@ -1,0 +1,461 @@
+//! Independent bounded scalar decoder for the ratified EXT_meshopt_compression
+//! bitstream (Appendices A/B of the Khronos specification). No native library,
+//! runtime downloader, or unbounded allocation. Version tags are checked
+//! before decoding. See fixtures/meshopt.py for the reference-encoder oracle.
+priv use gltf.{GltfError, invalid}
+
+priv fn bad(): GltfError {
+    invalid("malformed EXT_meshopt_compression bitstream")
+}
+
+priv fn byte(data: [u8], pos: &mut usize, end: usize): Result<u8, GltfError> {
+    if *pos >= end {
+        return Result.Err(bad())
+    }
+    let value = data[*pos]
+    *pos += 1
+    Result.Ok(value)
+}
+priv fn varint(data: [u8], pos: &mut usize, end: usize): Result<u32, GltfError> {
+    let mut value: u32 = 0
+    for k in 0..5 as usize {
+        let b = byte(data, pos, end)?
+        if k == 4 && b > 15 {
+            return Result.Err(bad())
+        }
+        value |= (b as u32 & 127) << (k * 7) as u32
+        if b & 128 == 0 {
+            return Result.Ok(value)
+        }
+    }
+    Result.Err(bad())
+}
+priv fn zigzag(v: u32): u32 {
+    (v >> 1) ^ if v & 1 == 0 { 0 as u32 } else { u32.MAX }
+}
+
+// Read one byte lane in groups of 16. Header bits are little-endian pairs,
+// packed lane deltas are MSB-first, and sentinel bytes follow their group.
+priv fn attributes(data: [u8], count: usize, stride: usize): Result<List<u8>, GltfError> {
+    let tail = stride.max(32)
+    if data.len() < 1 + tail || data[0] != 0xa0 {
+        return Result.Err(bad())
+    }
+    let end = data.len() - tail
+    let mut last = data[data.len() - stride..data.len()].to_list()
+    let mut out = List<u8>.new()
+    out.resize(count * stride, 0)
+    let mut pos: usize = 1
+    let mut start: usize = 0
+    let block = ((8192 / stride) & (usize.MAX ^ 15)).min(256)
+    while start < count {
+        let n = (count - start).min(block)
+        let groups = (n + 15) / 16
+        let heads = (groups + 3) / 4
+        for lane in 0..stride {
+            if heads > end - pos {
+                return Result.Err(bad())
+            }
+            let head = pos
+            pos += heads
+            let mut prev = last[lane]
+            for group in 0..groups {
+                let mode = (data[head + group / 4] >> ((group % 4) * 2) as u32) & 3
+                let bits: usize = if mode == 1 { 2 } else if mode == 2 { 4 } else if mode == 3 { 8 } else { 0 }
+                let packed = pos
+                let packed_count = bits * 2
+                if packed_count > end - pos {
+                    return Result.Err(bad())
+                }
+                pos += packed_count
+                for k in 0..16 as usize {
+                    let mut delta: u8 = 0
+                    if bits != 0 {
+                        let mask = ((1 as u32) << bits as u32) - 1
+                        delta = ((data[packed + k * bits / 8] as u32 >> (8 - bits - k * bits % 8) as u32) & mask) as u8
+                        if bits < 8 && delta as u32 == mask {
+                            delta = byte(data, &mut pos, end)?
+                        }
+                    }
+                    let within = group * 16 + k
+                    if within < n {
+                        prev = prev.wrapping_add(zigzag(delta as u32) as u8)
+                        out[(start + within) * stride + lane] = prev
+                    }
+                }
+            }
+            last[lane] = prev
+        }
+        start += n
+    }
+    if pos != end {
+        return Result.Err(bad())
+    }
+    Result.Ok(out)
+}
+
+priv fn put_index(out: &mut List<u8>, value: u32, stride: usize): Result<(), GltfError> {
+    if stride == 2 && value > 65535 {
+        return Result.Err(bad())
+    }
+    let bytes = value.to_le_bytes()
+    out.extend_from_slice(bytes[0..stride])
+    Result.Ok(())
+}
+priv fn indices(data: [u8], count: usize, stride: usize): Result<List<u8>, GltfError> {
+    if data.len() < 5 || data[0] != 0xd1 {
+        return Result.Err(bad())
+    }
+    let end = data.len() - 4
+    if data[end..data.len()].iter().any(|b| b != 0) {
+        return Result.Err(bad())
+    }
+    let mut pos: usize = 1
+    let mut baselines: [u32; 2] = [0; 2]
+    let mut out = List<u8>.with_capacity(count * stride)
+    for _ in 0..count {
+        let code = varint(data, &mut pos, end)?
+        let lane = (code & 1) as usize
+        baselines[lane] = baselines[lane].wrapping_add(zigzag(code >> 1))
+        put_index(&mut out, baselines[lane], stride)?
+    }
+    if pos != end {
+        return Result.Err(bad())
+    }
+    Result.Ok(out)
+}
+
+// The codec's edge/vertex FIFOs use ring cursors. Undefined initial entries
+// remain None, so corrupt streams cannot acquire a fabricated index.
+priv struct Recent<T: Copy> {
+    slots: [Option<T>; 16],
+    next: usize,
+}
+Recent<T> {
+    priv fn new(): Recent<T> {
+        Recent<T> { slots: [Option.None; 16], next: 0 }
+    }
+    priv fn push(&mut self, value: T) {
+        self.slots[self.next] = Option.Some(value)
+        self.next = (self.next + 1) & 15
+    }
+    priv fn get(&self, distance: usize): Result<T, GltfError> {
+        if distance >= 16 {
+            return Result.Err(bad())
+        }
+        self.slots[(self.next + 15 - distance) & 15].ok_or(bad())
+    }
+}
+priv fn next_vertex(next: &mut u32): u32 {
+    let value = *next
+    *next = next.wrapping_add(1)
+    value
+}
+priv fn delta_vertex(data: [u8], pos: &mut usize, end: usize, last: &mut u32): Result<u32, GltfError> {
+    *last = last.wrapping_add(zigzag(varint(data, pos, end)?))
+    Result.Ok(*last)
+}
+priv fn vertex_code(
+    code: u8,
+    vertices: &Recent<u32>,
+    next: &mut u32,
+    last: &mut u32,
+    data: [u8],
+    pos: &mut usize,
+    end: usize,
+): Result<u32, GltfError> {
+    if code == 0 {
+        return Result.Ok(next_vertex(next))
+    }
+    if code == 15 {
+        return delta_vertex(data, pos, end, last)
+    }
+    vertices.get((code - 1) as usize)
+}
+priv fn triangles(data: [u8], count: usize, stride: usize): Result<List<u8>, GltfError> {
+    let faces = count / 3
+    if data.len() < 17 || faces > data.len() - 17 || data[0] != 0xe1 {
+        return Result.Err(bad())
+    }
+    let end = data.len() - 16
+    let aux = data[end..data.len()]
+    if aux[14] != 0 || aux[15] != 0 {
+        return Result.Err(bad())
+    }
+    for v in aux[0..14] {
+        if v & 15 == 15 || v >> 4 == 15 {
+            return Result.Err(bad())
+        }
+    }
+    let mut pos = 1 + faces
+    let mut next: u32 = 0
+    let mut last: u32 = 0
+    let mut edges = Recent<(u32, u32)>.new()
+    let mut vertices = Recent<u32>.new()
+    let mut out = List<u8>.with_capacity(count * stride)
+    for face in 0..faces {
+        let code = data[1 + face]
+        let hi = code >> 4
+        let lo = code & 15
+        let (a, b, c) = if hi < 15 {
+            let (a, b) = edges.get(hi as usize)?
+            let c = if lo == 0 {
+                next_vertex(&mut next)
+            } else if lo < 13 {
+                vertices.get(lo as usize)?
+            } else if lo == 13 {
+                last = last.wrapping_sub(1)
+                last
+            } else if lo == 14 {
+                last = last.wrapping_add(1)
+                last
+            } else {
+                delta_vertex(data, &mut pos, end, &mut last)?
+            }
+            edges.push((c, b))
+            edges.push((a, c))
+            if lo == 0 || lo >= 13 {
+                vertices.push(c)
+            }
+            (a, b, c)
+        } else {
+            let z = if lo < 14 { aux[lo as usize] } else { byte(data, &mut pos, end)? }
+            if lo >= 14 && z == 0 {
+                next = 0
+            }
+            let a = if lo == 15 { delta_vertex(data, &mut pos, end, &mut last)? } else { next_vertex(&mut next) }
+            let b_code = z >> 4
+            let c_code = z & 15
+            let b = vertex_code(b_code, &vertices, &mut next, &mut last, data, &mut pos, end)?
+            let c = vertex_code(c_code, &vertices, &mut next, &mut last, data, &mut pos, end)?
+            edges.push((b, a))
+            edges.push((c, b))
+            edges.push((a, c))
+            vertices.push(a)
+            if b_code == 0 || b_code == 15 {
+                vertices.push(b)
+            }
+            if c_code == 0 || c_code == 15 {
+                vertices.push(c)
+            }
+            (a, b, c)
+        }
+        for index in [a, b, c] {
+            put_index(&mut out, index, stride)?
+        }
+    }
+    if pos != end {
+        return Result.Err(bad())
+    }
+    Result.Ok(out)
+}
+
+priv fn signed(data: [u8], at: usize, width: usize): i32 {
+    if width == 1 {
+        let v = data[at] as i32
+        if v >= 128 {
+            v - 256
+        } else {
+            v
+        }
+    } else {
+        let v = data[at] as i32 | (data[at + 1] as i32 << 8)
+        if v >= 32768 {
+            v - 65536
+        } else {
+            v
+        }
+    }
+}
+priv fn write_signed(data: &mut List<u8>, at: usize, width: usize, value: i32) {
+    data[at] = (value & 255) as u8
+    if width == 2 {
+        data[at + 1] = ((value >> 8) & 255) as u8
+    }
+}
+priv fn valid_one(one: i32, min: i32, max: i32): bool {
+    one >= min && one <= max && one & (one + 1) == 0
+}
+priv fn filter_oct(out: &mut List<u8>, stride: usize): Result<(), GltfError> {
+    let width = stride / 4
+    let max: i32 = if width == 1 { 127 } else { 32767 }
+    for at in (0..out.len()).step_by(stride) {
+        let x = signed(out.as_slice(), at, width)
+        let y = signed(out.as_slice(), at + width, width)
+        let one = signed(out.as_slice(), at + width * 2, width)
+        if !valid_one(one, 1, max) || x.abs() > one || y.abs() > one {
+            return Result.Err(bad())
+        }
+        let mut u = x as f32 / one as f32
+        let mut v = y as f32 / one as f32
+        let w = 1.0 - u.abs() - v.abs()
+        let fold = (-w).max(0.0)
+        u += if u >= 0.0 { -fold } else { fold }
+        v += if v >= 0.0 { -fold } else { fold }
+        let length = (u * u + v * v + w * w).sqrt()
+        let scale = max as f32 / length
+        let direction = [u, v, w]
+        for (i, c) in direction.iter().enumerate() {
+            write_signed(out, at + i * width, width, (c * scale).round() as i32)
+        }
+    }
+    Result.Ok(())
+}
+priv fn filter_quat(out: &mut List<u8>): Result<(), GltfError> {
+    for at in (0..out.len()).step_by(8) {
+        let control = signed(out.as_slice(), at + 6, 2)
+        let one = control | 3
+        if !valid_one(one, 7, 32767) {
+            return Result.Err(bad())
+        }
+        let largest = (control & 3) as usize
+        let scale = 1.0 / (one as f32 * (2.0 as f32).sqrt())
+        let mut components: [f32; 4] = [0.0; 4]
+        let mut square: f32 = 0.0
+        for i in 0..3 as usize {
+            let v = signed(out.as_slice(), at + i * 2, 2)
+            if v.abs() > one {
+                return Result.Err(bad())
+            }
+            components[(largest + i + 1) & 3] = v as f32 * scale
+            square += (v as f32 * scale) * (v as f32 * scale)
+        }
+        components[largest] = (1.0 - square).max(0.0).sqrt()
+        for i in 0..4 as usize {
+            write_signed(out, at + i * 2, 2, (components[i] * 32767.0).round() as i32)
+        }
+    }
+    Result.Ok(())
+}
+priv fn filter_exp(out: &mut List<u8>): Result<(), GltfError> {
+    for at in (0..out.len()).step_by(4) {
+        let e = signed(out.as_slice(), at + 3, 1)
+        if e < -100 || e > 100 {
+            return Result.Err(bad())
+        }
+        let mut m = out[at] as i32 | (out[at + 1] as i32 << 8) | (out[at + 2] as i32 << 16)
+        if m >= 8388608 {
+            m -= 16777216
+        }
+        let power = f32.from_bits(((e + 127) as u32) << 23)
+        let value = power * m as f32
+        if !value.is_finite() {
+            return Result.Err(bad())
+        }
+        let bytes = value.to_bits().to_le_bytes()
+        for k in 0..4 as usize {
+            out[at + k] = bytes[k]
+        }
+    }
+    Result.Ok(())
+}
+
+// Counts and expected output length are independently bounded by document.open
+// before calling this internal decoder. Recheck arithmetic and mode here too.
+priv fn decode(data: [u8], count: usize, stride: usize, mode: str, filter: str): Result<List<u8>, GltfError> {
+    if count == 0 || stride == 0 || count > (512 * 1024 * 1024) / stride {
+        return Result.Err(bad())
+    }
+    if mode == "ATTRIBUTES" {
+        if stride > 256 || stride % 4 != 0 {
+            return Result.Err(bad())
+        }
+        if !(
+            filter == "NONE"
+                || filter == "OCTAHEDRAL" && (stride == 4 || stride == 8)
+                || filter == "QUATERNION" && stride == 8
+                || filter == "EXPONENTIAL"
+        ) {
+            return Result.Err(invalid("EXT_meshopt_compression filter or stride"))
+        }
+        let mut out = attributes(data, count, stride)?
+        if filter == "OCTAHEDRAL" {
+            filter_oct(&mut out, stride)?
+        }
+        if filter == "QUATERNION" {
+            filter_quat(&mut out)?
+        }
+        if filter == "EXPONENTIAL" {
+            filter_exp(&mut out)?
+        }
+        return Result.Ok(out)
+    }
+    if (stride != 2 && stride != 4) || filter != "NONE" {
+        return Result.Err(bad())
+    }
+    if mode == "INDICES" {
+        return indices(data, count, stride)
+    }
+    if mode == "TRIANGLES" && count % 3 == 0 {
+        return triangles(data, count, stride)
+    }
+    Result.Err(invalid("EXT_meshopt_compression mode or count"))
+}
+
+test "meshopt reference vertex, triangle and index sequences decode byte-exact" {
+    let source: [u8] = embed("fixtures/meshopt-attributes.encoded")
+    let expected: [u8] = embed("fixtures/meshopt-attributes.decoded")
+    assert_eq(decode(source, 619, 24, "ATTRIBUTES", "NONE")?, expected.to_list())?
+    let faces: [u8] = embed("fixtures/meshopt-triangles.encoded")
+    let expected_faces: [u8] = embed("fixtures/meshopt-triangles.decoded")
+    assert_eq(decode(faces, expected_faces.len() / 2, 2, "TRIANGLES", "NONE")?, expected_faces.to_list())?
+    let sequence: [u8] = embed("fixtures/meshopt-indices.encoded")
+    let expected_sequence: [u8] = embed("fixtures/meshopt-indices.decoded")
+    assert_eq(decode(sequence, expected_sequence.len() / 4, 4, "INDICES", "NONE")?, expected_sequence.to_list())?
+}
+priv fn filter_matches(data: [u8], expected: [u8], stride: usize, filter: str, width: usize): Result<()> {
+    let actual = decode(data, expected.len() / stride, stride, "ATTRIBUTES", filter)?
+    assert_eq(actual.len(), expected.len())?
+    for i in (0..actual.len()).step_by(width) {
+        let a = signed(actual.as_slice(), i, width)
+        let b = signed(expected, i, width)
+        assert((a - b).abs() <= 1)?
+    }
+    Result.Ok(())
+}
+test "meshopt reference octahedral quaternion and exponential filters match within the specified unit" {
+    filter_matches(embed("fixtures/meshopt-oct8.encoded"), embed("fixtures/meshopt-oct8.decoded"), 4, "OCTAHEDRAL", 1)?
+    filter_matches(
+        embed("fixtures/meshopt-oct16.encoded"),
+        embed("fixtures/meshopt-oct16.decoded"),
+        8,
+        "OCTAHEDRAL",
+        2,
+    )?
+    filter_matches(embed("fixtures/meshopt-quat.encoded"), embed("fixtures/meshopt-quat.decoded"), 8, "QUATERNION", 2)?
+    let exp: [u8] = embed("fixtures/meshopt-exp.encoded")
+    let expected: [u8] = embed("fixtures/meshopt-exp.decoded")
+    assert_eq(decode(exp, 67, 12, "ATTRIBUTES", "EXPONENTIAL")?, expected.to_list())?
+}
+test "meshopt rejects truncated invalid headers, varints, uninitialized caches and illegal filter strides" {
+    let source: [u8] = embed("fixtures/meshopt-attributes.encoded")
+    assert(decode(source[0..1], 619, 24, "ATTRIBUTES", "NONE").is_err())?
+    assert(decode(source[0..source.len() - 1], 619, 24, "ATTRIBUTES", "NONE").is_err())?
+    assert(decode(source, 619, 3, "ATTRIBUTES", "NONE").is_err())?
+    assert(decode(source, usize.MAX, 24, "ATTRIBUTES", "NONE").is_err())?
+    assert(decode(source, 619, 24, "ATTRIBUTES", "QUATERNION").is_err())?
+    let mut bad = source.to_list()
+    bad[0] = 0xa1
+    assert(decode(bad.as_slice(), 619, 24, "ATTRIBUTES", "NONE").is_err())?
+    let broken: [u8; 10] = [0xd1, 0x80, 0x80, 0x80, 0x80, 0xff, 0, 0, 0, 0]
+    assert(decode(broken[0..10], 1, 4, "INDICES", "NONE").is_err())?
+    let mut edge: [u8; 18] = [0; 18]
+    edge[0] = 0xe1
+    // First triangle tries to reuse an undefined cached edge.
+    assert(decode(edge[0..18], 3, 2, "TRIANGLES", "NONE").is_err())?
+}
+
+test "meshopt corrupt attributes cannot read beyond the compressed buffer" {
+    let source: [u8] = embed("fixtures/meshopt-oct8.encoded")
+    for n in 0..source.len() {
+        assert(decode(source[0..n], 67, 4, "ATTRIBUTES", "OCTAHEDRAL").is_err())?
+    }
+    for i in 1..source.len() {
+        let mut changed = source.to_list()
+        changed[i] ^= 0xff
+        let result = decode(changed.as_slice(), 67, 4, "ATTRIBUTES", "OCTAHEDRAL")
+        if let Result.Ok(decoded) = result {
+            assert_eq(decoded.len(), 67 * 4)?
+        }
+    }
+}

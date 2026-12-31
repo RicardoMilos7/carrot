@@ -135,7 +135,8 @@ def package_tests(args, env, tmp):
     # Name every required case: a removed or renamed fixture must not turn
     # a missing compile-fail test into an empty successful glob.
     for name in ("drop_while_mapped", "unmap_while_mapped", "unmap_typed_while_mapped",
-                 "write_while_mapped", "submit_twice", "finish_twice", "device_send", "unsafe_raw"):
+                 "write_while_mapped", "submit_twice", "finish_twice", "device_send", "unsafe_raw",
+                 "cache_import_requires_unsafe"):
         path = FIXTURES / f"{name}.ct"
         expected = re.match(r"// expect: (E\d+)\n", path.read_text(encoding="utf-8"))
         if not expected:

@@ -91,6 +91,25 @@ Base color and emissive images are sRGB; the others are linear. A texture withou
 a sampler repeats, which is `Sampler.new()`. A material index of `None` means
 `Material.new()`.
 
+### Meshopt-compressed views
+
+Both rich loaders and the flattened loader recognize the ratified
+`EXT_meshopt_compression` bufferView extension. The pure scalar Carrot decoder
+handles all three EXT bitstream modes (attribute v0, triangle/index-sequence
+v1) and the standard octahedral, quaternion and exponential postfilters.
+Required URI-less virtual fallback buffers are validated but never allocated;
+optional files can retain the original core data. Each compressed view is
+expanded into a checked owned buffer; its compressed source range and exact
+output size must match, and resolved plus expanded bytes share the caller's
+`buffer_bytes` budget. Repeated decoded views are charged separately. Invalid
+bitstreams are rejected, not silently replaced by unrelated geometry.
+
+The loader still rejects unsupported required `KHR_draco_mesh_compression`,
+`KHR_mesh_quantization` and the separate `KHR_meshopt_compression` extension.
+The decoder itself has no C/C++/JavaScript dependency; optional Draco files
+with a valid uncompressed core representation can use that fallback. Signed
+quantized attributes and Draco decoding remain explicit limitations.
+
 ### Set a caller's finite load budget
 
 `LoadLimits.new()` preserves the original 1 MiB JSON, 32 MiB resolved buffer,

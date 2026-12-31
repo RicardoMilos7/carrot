@@ -26,3 +26,14 @@ a bright emissive material, a separate masked unlit material, a plain material
 and ignored optional extension metadata. Required names are declared in
 `extensionsUsed`; the mutually exclusive unlit and emissive-strength extensions
 are on different materials.
+
+`meshopt.py` generates the `meshopt-*.encoded`, `.decoded`, and `.glb`
+fixtures from original CC0 geometry with the real [meshoptimizer v0.24](https://github.com/zeux/meshoptimizer/tree/v0.24)
+reference encoder and decoder (MIT, development-only). Pass a compiled reference
+shared library containing `vertexcodec.cpp`, `indexcodec.cpp`, `vertexfilter.cpp`,
+and `allocator.cpp` to the script. It forces the ratified EXT vertex v0/index v1
+formats. The scalar Carrot decoder uses no vendored reference code, dependency or
+runtime download. The corpus covers multiple attribute blocks with varied sentinel
+encodings, triangle edge reuse and free indices, sequence deltas, all three
+postfilters (including both octahedral widths), and required/optional real GLBs
+with colored, indexed, skinned four-vertex meshes and an external core fallback.

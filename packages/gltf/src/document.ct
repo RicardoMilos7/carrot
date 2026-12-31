@@ -37,8 +37,14 @@ priv struct Buffer : Deserialize {
     #[rename("byteLength")] length: usize,
     #[default] uri: Option<String>,
     #[default] name: Option<String>,
+    #[default] extensions: Option<BufferExtensions>,
 }
-
+priv struct BufferExtensions : Deserialize {
+    #[default, rename("EXT_meshopt_compression")] meshopt: Option<BufferFallback>,
+}
+priv struct BufferFallback : Deserialize {
+    #[default] fallback: bool,
+}
 priv struct View : Deserialize {
     buffer: usize,
     #[rename("byteLength")] length: usize,
@@ -46,6 +52,19 @@ priv struct View : Deserialize {
     #[default, rename("byteStride")] stride: Option<usize>,
     #[default] target: Option<usize>,
     #[default] name: Option<String>,
+    #[default] extensions: Option<ViewExtensions>,
+}
+priv struct ViewExtensions : Deserialize, Clone {
+    #[default, rename("EXT_meshopt_compression")] meshopt: Option<MeshoptView>,
+}
+priv struct MeshoptView : Deserialize, Clone {
+    buffer: usize,
+    #[rename("byteLength")] length: usize,
+    #[default, rename("byteOffset")] offset: usize,
+    #[rename("byteStride")] stride: usize,
+    count: usize,
+    mode: String,
+    #[default] filter: Option<String>,
 }
 
 priv struct Accessor : Deserialize {
@@ -298,7 +317,10 @@ priv struct Opened {
 // Supported names are shared by required-extension validation and optional
 // metadata filtering. Unknown required names are never removed from the list.
 priv fn supported_extension(name: str): bool {
-    name == "KHR_texture_transform" || name == "KHR_materials_unlit" || name == "KHR_materials_emissive_strength"
+    name == "KHR_texture_transform"
+        || name == "KHR_materials_unlit"
+        || name == "KHR_materials_emissive_strength"
+        || name == "EXT_meshopt_compression"
 }
 
 // The normal typed parser is fast and strict. Its fallback is used only when
@@ -413,7 +435,7 @@ priv fn open(data: [u8], assets: &List<Asset>, limits: LoadLimits): Result<Opene
     if json_bytes.len() > limits.json_bytes || assets.len() > limits.assets {
         return Result.Err(limit("JSON or asset limit"))
     }
-    let doc = match str.from_utf8(json_bytes) {
+    let mut doc = match str.from_utf8(json_bytes) {
         Result.Ok(value) => parse_document(value, limits)?,
         Result.Err(_) => return Result.Err(invalid("JSON is not UTF-8")),
     }
@@ -439,6 +461,44 @@ priv fn open(data: [u8], assets: &List<Asset>, limits: LoadLimits): Result<Opene
         }
         primitives_left -= mesh.primitives.len()
     }
+    // Validate all core ranges and compressed references against declared
+    // lengths before resolving copies. A required meshopt document may use
+    // a virtual (URI-less) fallback buffer for compressed views only.
+    let mut needed = List<bool>.new()
+    needed.resize(doc.buffers.len(), false)
+    let mut fallback = List<bool>.new()
+    fallback.resize(doc.buffers.len(), false)
+    for view in doc.views.iter() {
+        if view.buffer >= doc.buffers.len() || view.length == 0 {
+            return Result.Err(invalid("buffer view index or length"))
+        }
+        let declared = doc.buffers[view.buffer].length
+        if view.offset > declared || view.length > declared - view.offset {
+            return Result.Err(invalid("buffer view exceeds buffer"))
+        }
+        if let Option.Some(ext) = view.extensions {
+            if let Option.Some(compressed) = ext.meshopt {
+                if compressed.buffer >= doc.buffers.len()
+                    || compressed.length == 0
+                    || compressed.stride == 0
+                    || compressed.count == 0
+                    || compressed.count > usize.MAX / compressed.stride
+                    || compressed.count * compressed.stride != view.length
+                    || view.stride.unwrap_or(compressed.stride) != compressed.stride {
+                    return Result.Err(invalid("EXT_meshopt_compression view size or stride"))
+                }
+                let size = doc.buffers[compressed.buffer].length
+                if compressed.offset > size || compressed.length > size - compressed.offset {
+                    return Result.Err(invalid("EXT_meshopt_compression source range"))
+                }
+                needed[compressed.buffer] = true
+                fallback[view.buffer] = true
+                continue
+            }
+        }
+        needed[view.buffer] = true
+    }
+    let required = doc.required.contains(&"EXT_meshopt_compression".to_string())
     let mut loaded = List<List<u8>>.new()
     let mut total: usize = 0
     let mut used_bin = false
@@ -446,6 +506,22 @@ priv fn open(data: [u8], assets: &List<Asset>, limits: LoadLimits): Result<Opene
         let buffer = &doc.buffers[i]
         if buffer.length == 0 {
             return Result.Err(invalid("zero buffer length"))
+        }
+        if let Option.Some(extension) = buffer.extensions {
+            if let Option.Some(meshopt) = extension.meshopt {
+                if meshopt.fallback && needed[i] {
+                    return Result.Err(invalid("EXT_meshopt_compression fallback buffer has non-fallback references"))
+                }
+            }
+        }
+        if required && fallback[i] && !needed[i] && buffer.uri.is_none() && (i != 0 || bin.is_empty()) {
+            // No storage is created for the virtual core fallback. Its
+            // declaration still has to fit a finite caller byte limit.
+            if buffer.length > limits.buffer_bytes {
+                return Result.Err(limit("meshopt fallback declaration byte limit"))
+            }
+            loaded.push(List<u8>.new())
+            continue
         }
         if buffer.length > limits.buffer_bytes - total {
             return Result.Err(limit("buffer allocation limit"))
@@ -473,14 +549,37 @@ priv fn open(data: [u8], assets: &List<Asset>, limits: LoadLimits): Result<Opene
     if !bin.is_empty() && !used_bin {
         return Result.Err(invalid("unreferenced BIN chunk"))
     }
-    for view in doc.views.iter() {
-        if view.buffer >= loaded.len() || view.length == 0 {
-            return Result.Err(invalid("buffer view index or length"))
+    // Decompress each compressed bufferView independently, charging its
+    // expanded bytes in addition to the resolved compressed/core buffers.
+    // Accessors use the same validated relative offsets and strides, but
+    // consult the newly owned decoded buffer instead of the core fallback.
+    for i in 0..doc.views.len() {
+        let Option.Some(extension) = doc.views[i].extensions.clone() else {
+            continue
         }
-        let length = loaded[view.buffer].len()
-        if view.offset > length || view.length > length - view.offset {
-            return Result.Err(invalid("buffer view exceeds buffer"))
+        let Option.Some(compressed) = extension.meshopt else {
+            continue
         }
+        let length = doc.views[i].length
+        if length > limits.buffer_bytes - total {
+            return Result.Err(limit("meshopt expanded buffer byte limit"))
+        }
+        let bytes = loaded[compressed.buffer].as_slice()
+        let filter = compressed.filter.unwrap_or("NONE".to_string())
+        let decoded = meshopt.decode(
+            bytes[compressed.offset..compressed.offset + compressed.length],
+            compressed.count,
+            compressed.stride,
+            compressed.mode.as_str(),
+            filter.as_str(),
+        )?
+        if decoded.len() != length {
+            return Result.Err(invalid("EXT_meshopt_compression output length mismatch"))
+        }
+        doc.views[i].buffer = loaded.len()
+        doc.views[i].offset = 0
+        loaded.push(decoded)
+        total += length
     }
     Result.Ok(Opened { doc, buffers: loaded, limits })
 }
