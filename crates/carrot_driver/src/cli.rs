@@ -870,6 +870,7 @@ fn test() -> Command {
                     offline(),
                     sanitize(),
                     wasm_execution_target(),
+                    wasm_stack_size(),
                     jobs("Run at most n tests at once, and compile on at most n threads (default: the number of CPUs)"),
                     const_steps(),
                     instantiation_depth(),

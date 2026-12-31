@@ -173,8 +173,9 @@ from a 64-bit build of the same source. Function pointers are indexes of the
 module's own table.
 
 Memory is shared: C sees the program's linear memory, stack included. The stack defaults to 1 MiB
-when linking an object or archive or using the official WebGPU host, and 64 KiB otherwise.
-`carrot build` and `carrot run` accept `--wasm-stack-size <bytes>` only for `wasm32-browser`.
+when linking an object or archive, using the official WebGPU host, or compiling an unoptimized
+(`-O0`, including default dev/test) profile; optimized pure Carrot builds use 64 KiB.
+`carrot build`, `carrot run`, and `carrot test` accept `--wasm-stack-size <bytes>` only for `wasm32-browser`.
 The override is a positive 32-bit byte count divisible by 16 and takes precedence over either default.
 The rules of `unsafe` C calls hold as on a native target. In particular, a buffer
 passed to C must live for the call, C must not keep it unless both sides

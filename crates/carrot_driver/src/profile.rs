@@ -60,7 +60,7 @@ pub(crate) struct Profile {
     pub(crate) cold_units: bool,
     /// Split code generation into this many units instead of choosing by the program's size.
     pub(crate) codegen_units: Option<usize>,
-    /// CLI override for the browser link, included in the artifact key (WB10).
+    /// Effective browser stack override (including the unoptimized profile default), in the artifact key (WB10).
     pub(crate) wasm_stack_size: Option<u32>,
     /// Emit source-level debug information (`-g`) for this profile.
     pub(crate) debug: bool,
@@ -272,6 +272,22 @@ fn builtin(name: &str) -> Option<Profile> {
         panic: PanicStrategy::Abort,
         packages: Vec::new(),
     })
+}
+
+/// Unoptimized pure Carrot code can need much more stack than wasm-ld's 64 KiB default (#2332).
+/// Leave optimized freestanding builds and every non-browser target unchanged. Store the effective
+/// value in the resolved profile so linked artifacts and test verdicts cannot replay a smaller stack.
+pub(crate) fn wasm_stack_size(requested: Option<u32>, browser: bool, level: OptLevel) -> Option<u32> {
+    requested.or_else(|| (browser && level == OptLevel::None).then_some(1024 * 1024))
+}
+
+#[cfg(test)]
+#[test]
+fn browser_unoptimized_stack_is_larger_and_explicit_sizes_win() {
+    assert_eq!(wasm_stack_size(None, true, OptLevel::None), Some(1024 * 1024));
+    assert_eq!(wasm_stack_size(Some(131072), true, OptLevel::None), Some(131072));
+    assert_eq!(wasm_stack_size(None, true, OptLevel::O2), None);
+    assert_eq!(wasm_stack_size(None, false, OptLevel::None), None);
 }
 
 /// The directory under `target/carrot/` a profile writes to. `dev` and `test` share `debug`, `release` and

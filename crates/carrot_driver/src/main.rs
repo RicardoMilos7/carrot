@@ -426,7 +426,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
                 flag_without_value(a, inline)?;
                 args.asm_syntax = carrot_codegen::AsmSyntax::Att;
             }
-            "--wasm-stack-size" if matches!(args.command.as_str(), "build" | "run") => {
+            "--wasm-stack-size" if matches!(args.command.as_str(), "build" | "run" | "test") => {
                 let value = option_value(&mut it, inline, a, "a byte count")?;
                 let Some(size) = value.parse::<u32>().ok().filter(|n| *n > 0 && n.is_multiple_of(16)) else {
                     return Err(format!(
@@ -1305,7 +1305,11 @@ fn driver_main() -> ExitCode {
         Err(code) => return code,
     };
     args.profile = profile;
-    args.profile.wasm_stack_size = args.wasm_stack_size;
+    args.profile.wasm_stack_size = profile::wasm_stack_size(
+        args.wasm_stack_size,
+        args.cross.is_some_and(|target| target.is_browser()),
+        args.profile.opt_level,
+    );
     let verbose = args.verbose && matches!(args.command.as_str(), "build" | "run");
     let status = matches!(args.command.as_str(), "build" | "run")
         .then(|| progress::settings(&args.diagnostics, verbose))
@@ -4999,6 +5003,18 @@ mod tests {
     fn parse(words: &[&str]) -> Result<Args, String> {
         let argv: Vec<String> = words.iter().map(|word| word.to_string()).collect();
         parse_args(&argv)
+    }
+
+    #[test]
+    fn browser_tests_accept_the_validated_stack_override() {
+        let options = parse(&["test", "app", "--target", "wasm32-browser", "--wasm-stack-size", "2097152"]).unwrap();
+        assert_eq!(options.wasm_stack_size, Some(2097152));
+        for value in ["0", "65537", "4294967296", "-16"] {
+            let error = parse(&["test", "app", "--target", "wasm32-browser", "--wasm-stack-size", value]);
+            assert!(error.is_err(), "{value} must be rejected");
+        }
+        assert!(parse(&["test", "app", "--wasm-stack-size", "65536"]).is_err());
+        assert!(parse(&["test", "app", "--target", "wasm32-wasi", "--wasm-stack-size", "65536"]).is_err());
     }
 
     #[test]

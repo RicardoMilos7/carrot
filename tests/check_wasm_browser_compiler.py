@@ -271,6 +271,12 @@ def direct_cli_runs(carrot, profile, cwd, env):
         path = ROOT / "tests" / relative
         tests_summary(carrot, path, selection, count, profile, (), cwd, env)
         tests_summary(carrot, path, selection, count, profile, TARGET, cwd, env)
+    # Pure Carrot Debug GLB parsing needs more than 64 KiB even without a C library (#2332).
+    # Run an existing uncompressed model and the real optional Draco core fallback, including
+    # a second artifact with an explicit stack size so the test flag travels through linking.
+    gltf = ROOT / "packages" / "gltf"
+    tests_summary(carrot, gltf, "a rich GLB", 1, profile, TARGET, cwd, env)
+    tests_summary(carrot, gltf, "Draco optional", 1, profile, TARGET + ("--wasm-stack-size", "2097152"), cwd, env)
     runtime_skips(carrot, profile, cwd, env)
     allocator_leak(carrot, profile, (), cwd, env)
     allocator_leak(carrot, profile, TARGET, cwd, env)
@@ -414,6 +420,9 @@ def c_library_refusals(carrot, clang, ar, cwd, env):
     """Every C object the browser module cannot run is refused, and the message says what to change."""
     for target, size in ((TARGET, "0"), (TARGET, "65537"), (TARGET, "4294967296"), ((), "65536")):
         result = run([carrot, "build", *target, "--wasm-stack-size", size, C_ABI / "deep.ct"], cwd=cwd, env=env)
+        require(result.returncode != 0 and b"--wasm-stack-size" in result.stderr, describe(result))
+    for target, size in ((TARGET, "0"), (TARGET, "65537"), (TARGET, "4294967296"), ((), "65536")):
+        result = run([carrot, "test", *target, "--wasm-stack-size", size, ROOT / "packages" / "gltf"], cwd=cwd, env=env)
         require(result.returncode != 0 and b"--wasm-stack-size" in result.stderr, describe(result))
     scalar = C_ABI / "scalar.ct"
     twice = "int twice(int x) { return x * 2; }\n"
