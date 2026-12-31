@@ -64,7 +64,7 @@ fn requests(
     bytes: usize,
 ) -> Result<Vec<Request>, i32> {
     if descriptors.is_empty()
-        || descriptors.len() % REQUEST_BYTES != 0
+        || !descriptors.len().is_multiple_of(REQUEST_BYTES)
         || descriptors.len() / REQUEST_BYTES > MAX_ATTRIBUTES + 1
         || vertices == 0
         || faces == 0
@@ -82,7 +82,7 @@ fn requests(
     let mut requests = Vec::<Request>::new();
     let mut index_count = 0;
     let mut cursor = 0usize;
-    for raw in descriptors.chunks_exact(REQUEST_BYTES) {
+    for raw in descriptors.as_chunks::<REQUEST_BYTES>().0 {
         let r = Request::parse(raw)?;
         let ty = r.data_type()?;
         let width = ty.byte_length();
