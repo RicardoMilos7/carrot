@@ -225,7 +225,7 @@ bytes share the resolved buffer cap, with cumulative decoded output also
 subject to the geometry limit. Existing typed-reader checks still apply.
 
 `gltf.draco_available()` reports if a compatible native provider can be
-opened. For an application distributed outside the Carrot installation,
+opened or a compatible browser provider is registered. For an application distributed outside the Carrot installation,
 place the matching provider beside the executable or in its `lib/` directory.
 From a Carrot source checkout, run:
 
@@ -236,13 +236,44 @@ export CARROT_GLTF_DRACO_LIBRARY="$PWD/target/release/libcarrot_draco.so"
 carrot test packages/gltf --filter Draco
 ```
 
-Browser and WASI currently have no native provider: an optional Draco file
-with a genuine uncompressed core representation works on those targets;
-a compressed-only file requiring Draco returns an explicit unavailable-decoder
-error. Use a core or EXT_meshopt representation where a portable decoder is
-needed. The source fixture generator uses Google's independent Draco decoder,
-and the native tests compare indexed/unindexed, sequential and edge-breaker
-geometry, normalized colors and skin data to that independent output.
+For browser applications, build the same locked provider as a separate,
+freestanding Wasm module once, and serve it with your own application assets.
+The pinned decoder retains its point, face and decoded-byte ceilings; the
+Wasm linear memory is independently limited to 512 MiB by the build flag.
+
+```sh
+rustup target add wasm32-unknown-unknown
+RUSTFLAGS="-C link-arg=--max-memory=536870912" cargo build --locked --release \
+  -p carrot_draco_provider --target wasm32-unknown-unknown
+# Output: target/wasm32-unknown-unknown/release/carrot_draco.wasm
+```
+
+Copy that local module and `gltf/browser/draco.mjs` into the app's assets.
+Initialize the provider **before** the Carrot guest starts, and register it
+alongside the app's own host functions. There is no runtime downloader:
+
+```javascript
+import { instantiate } from "./app.mjs";
+import { dracoFunctions } from "./draco.mjs";
+const { instance } = await WebAssembly.instantiateStreaming(
+    fetch("./carrot_draco.wasm"), {}
+);
+const app = await instantiate(undefined, {
+    functions: { ...dracoFunctions(instance) },
+});
+app.run();
+```
+
+For a local/offline bundle, use `WebAssembly.instantiate(bytes, {})` instead
+of fetch. Each registry bounds input and output independently (32 MiB by
+default, configurable to 128 MiB), permits one active decode, and copies
+chunks smaller than the browser host's 1 MiB message limit. No decoder or
+registry is initialized implicitly. On WASI or an unconfigured browser, an
+optional Draco file with genuine uncompressed core geometry still works, while
+a compressed-only file returns an explicit unavailable-decoder error. The
+fixture generator uses Google's independent Draco decoder; the native and
+configured browser tests compare sequential and edge-breaker geometry,
+normalized colors, skin correspondence and index order to that oracle.
 
 ### Set a caller's finite load budget
 

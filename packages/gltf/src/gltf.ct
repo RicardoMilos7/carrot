@@ -59,8 +59,8 @@ struct Scene {
     triangles: List<Triangle>,
 }
 
-/// Reports whether the versioned native Draco mesh decoder is installed for this process.
-/// Uncompressed geometry and meshopt always work without a provider. Browser/WASI builds return false.
+/// Reports whether the versioned Draco mesh decoder is installed natively or registered in the browser.
+/// Uncompressed geometry and meshopt work without a provider. WASI builds return false.
 /// This probes only trusted installation paths, never a path stored in an asset.
 /// ```
 /// use gltf.draco_available
@@ -75,6 +75,8 @@ fn draco_available(): bool {
         } else {
             false
         }
+    } else if target.triple == "wasm32-unknown-unknown" {
+        draco_browser.available()
     } else {
         false
     }

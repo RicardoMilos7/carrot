@@ -231,3 +231,31 @@ pub unsafe extern "C" fn carrot_draco_decode_v1(
         Err(_) => PANIC,
     }
 }
+
+/// Guest allocations for the explicitly initialized browser provider. The caller must free
+/// exactly the returned non-null address and size after use, and never let ranges overlap.
+#[cfg(target_arch = "wasm32")]
+#[unsafe(no_mangle)]
+pub extern "C" fn carrot_draco_alloc_v1(size: usize) -> *mut u8 {
+    if size == 0 || size > MAX_BYTES {
+        return std::ptr::null_mut();
+    }
+    let Ok(layout) = std::alloc::Layout::from_size_align(size, 8) else {
+        return std::ptr::null_mut();
+    };
+    // SAFETY: size and alignment have been checked. Allocation failure returns null.
+    unsafe { std::alloc::alloc_zeroed(layout) }
+}
+
+/// # Safety
+/// The address must be a live allocation from carrot_draco_alloc_v1 with exactly this size.
+#[cfg(target_arch = "wasm32")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn carrot_draco_free_v1(address: *mut u8, size: usize) {
+    if !address.is_null() && size > 0 && size <= MAX_BYTES {
+        if let Ok(layout) = std::alloc::Layout::from_size_align(size, 8) {
+            // SAFETY: required by the versioned browser provider ABI.
+            unsafe { std::alloc::dealloc(address, layout) }
+        }
+    }
+}

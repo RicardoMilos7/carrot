@@ -344,7 +344,7 @@ priv fn fallback(doc: &Document, required: bool): Result<(), GltfError> {
     if required {
         return Result.Err(
             invalid(
-                "required KHR_draco_mesh_compression decoder unavailable; install the native Carrot Draco provider or export uncompressed geometry",
+                "required KHR_draco_mesh_compression decoder unavailable; install or register the Carrot Draco provider, or export uncompressed geometry",
             ),
         )
     }
@@ -409,14 +409,13 @@ priv fn install(doc: &mut Document, mesh: usize, primitive: usize, plan: Plan, b
     doc.meshes[mesh].primitives[primitive].extensions = Option.None
 }
 
-priv fn native_expand(
+priv fn materialize<F: Fn([u8], &Plan): Result<List<u8>, GltfError>>(
     doc: &mut Document,
     buffers: &mut List<List<u8>>,
     limits: LoadLimits,
     total: &mut usize,
-    required: bool,
+    decode_plan: F,
 ): Result<(), GltfError> {
-    let lib = provider() orelse return fallback(&*doc, required)
     let mut vertices_left = limits.vertices
     let mut faces_left = limits.triangles
     let mut decoded_left = limits.decoded_bytes
@@ -444,7 +443,8 @@ priv fn native_expand(
                 || v.length > buffers[v.buffer].len() - v.offset {
                 return Result.Err(invalid("Draco compressed buffer view range"))
             }
-            let output = decode(&lib, buffers[v.buffer][v.offset..v.offset + v.length], &plan)?
+            let source = buffers[v.buffer][v.offset..v.offset + v.length]
+            let output = decode_plan(source, &plan)?
             *total += output.len()
             decoded_left -= plan.bytes
             vertices_left -= plan.vertices
@@ -465,10 +465,32 @@ priv fn expand(doc: &mut Document, buffers: &mut List<List<u8>>, limits: LoadLim
     if !has_extension(&*doc) {
         return Result.Ok(())
     }
-    // Browser/WASI cannot open a native shared library. Optional files may use genuine core data;
-    // a required compressed-only primitive produces a descriptive unsupported decoder error.
+    // Browser decodes only via an explicitly initialized isolated wasm host provider. WASI has
+    // no such registry, and unconfigured targets may use genuine optional core representations.
     if target.os == target.Os.Linux || target.os == target.Os.Windows || target.os == target.Os.MacOs {
-        native_expand(&mut *doc, &mut *buffers, limits, &mut *total, required)
+        let lib = provider() orelse return fallback(&*doc, required)
+        materialize(
+            &mut *doc,
+            &mut *buffers,
+            limits,
+            &mut *total,
+            |source: [u8], plan: &Plan| decode(&lib, source, plan),
+        )
+    } else if target.triple == "wasm32-unknown-unknown" && draco_browser.available() {
+        materialize(
+            &mut *doc,
+            &mut *buffers,
+            limits,
+            &mut *total,
+            |source: [u8], plan: &Plan| draco_browser.decode(
+                source,
+                plan.wire.as_slice(),
+                plan.vertices,
+                plan.faces,
+                plan.indexed,
+                plan.bytes,
+            ),
+        )
     } else {
         fallback(&*doc, required)
     }
