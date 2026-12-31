@@ -1,0 +1,17 @@
+//@ compile-fail
+
+struct Command {}
+Command {
+    fn count(&self, options: config.Config = config.Config.empty()): usize { //~ E0221
+        options.items.len()
+    }
+}
+
+fn count(options: config.Config = config.Config.empty()): usize { //~ E0221
+    options.items.len()
+}
+
+fn main() {
+    let c = Command {}
+    println("{} {}", c.count(), count())
+}

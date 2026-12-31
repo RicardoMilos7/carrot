@@ -1,0 +1,20 @@
+struct Param: Clone, Serialize, Deserialize {
+    name: String,
+    value: String,
+}
+
+struct Picture: Clone, Serialize, Deserialize {
+    bytes: List<u8>,
+}
+
+struct Config: Clone, Serialize, Deserialize {
+    date: u64,
+    items: List<Param>,
+    picture: Option<Picture>,
+}
+
+Config {
+    fn empty(): Config {
+        Config { date: 0, items: .new(), picture: Option.None }
+    }
+}
