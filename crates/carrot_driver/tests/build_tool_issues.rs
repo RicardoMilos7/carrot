@@ -476,7 +476,10 @@ fn check_named_example_with_owning_library_and_path_dependency() {
     );
     write_file(&sibling.join("carrot.toml"), "[package]\nname = \"sibling\"\nversion = \"0.1.0\"\n");
     write_file(&sibling.join("src/lib.ct"), "fn answer(): i32 { 42 }\n");
-    write_file(&lib.join("src/lib.ct"), "use sibling.answer\nfn local(): i32 { answer() + 1 }\n");
+    write_file(
+        &lib.join("src/lib.ct"),
+        "use sibling.answer\nuse math.Vec3f\nfn local(): i32 { answer() + Vec3f.new(1.0, 0.0, 0.0).x as i32 }\n",
+    );
     write_file(
         &lib.join("examples/selected.ct"),
         "use sample.local\nuse sibling.answer\nfn main() { assert_eq(local(), answer() + 1)\n panic(\"must not execute the example\") }\n",
