@@ -17,6 +17,13 @@ checksum = "sha256:d37a92f63e65b55557a7e764329429119e0a10a43e3a74aad1c27d5ad81a2
 dependencies = ["proxy", "quic", "tls"]
 
 [[package]]
+name = "json"
+version = "0.1.0"
+source = "official"
+checksum = "sha256:c3fc1c9e3835e47be8a493149450ab38ae4f5d629c1723517a28838cc9aa16e5"
+dependencies = []
+
+[[package]]
 name = "openssl_link"
 version = "0.1.0"
 dependencies = []
@@ -32,8 +39,8 @@ dependencies = []
 name = "quic"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:142ff665b9e684ce5ff3babeb1b5e98e9dac4d5c76d4d95f154226fef019592c"
-dependencies = ["crypto"]
+checksum = "sha256:6bca11d92792eba7ea09761f4d02ad62735a86c8dd9756d8c74d285f3dab9777"
+dependencies = ["crypto", "json"]
 
 [[package]]
 name = "simd"

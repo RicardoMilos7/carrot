@@ -10,9 +10,16 @@ checksum = "sha256:1559ce2d62b455ab58b4127795c43e72f93d982898f3935dac9d7d90467b9
 dependencies = ["simd"]
 
 [[package]]
+name = "json"
+version = "0.1.0"
+source = "official"
+checksum = "sha256:c3fc1c9e3835e47be8a493149450ab38ae4f5d629c1723517a28838cc9aa16e5"
+dependencies = []
+
+[[package]]
 name = "quic"
 version = "0.1.0"
-dependencies = ["crypto"]
+dependencies = ["crypto", "json"]
 
 [[package]]
 name = "simd"
