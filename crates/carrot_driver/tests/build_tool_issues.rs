@@ -1531,7 +1531,7 @@ test "mutating position" {
     let mut calls = 0
     for _ in 0..256 {
         assert_eq([3, 5].into_iter().position(|n| { calls += 1
-            n == 5 }), Option.Some(1usize))?
+            n == 5 }), Option.Some(1 as usize))?
     }
     assert_eq(calls, 512)?
 }
