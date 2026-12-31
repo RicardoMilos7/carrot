@@ -17,9 +17,9 @@ mod structural;
 mod value;
 
 use carrot_diag::{Code, Diagnostics, FileId, Span};
-use carrot_tir::visit::{VisitMut, has_const_conds, walk_expr_mut};
+use carrot_tir::visit::{VisitMut, has_const_conds, is_const_condition, walk_expr_mut};
 use carrot_tir::{
-    Block, ConstId, ConstKind, Expr, ExprKind as K, FuncId, Function, Local, Program, Signature, Stmt, Ty,
+    BinOp, Block, ConstId, ConstKind, Expr, ExprKind as K, FuncId, Function, Local, Program, Signature, Stmt, Ty, UnOp,
 };
 use interp::{ConstState, Fault, Interp};
 pub use library::Evaluated;
@@ -494,16 +494,53 @@ impl BodyCx<'_, '_, '_, '_> {
             }
         }
     }
+
+    /// Evaluate only the actually reached prefix of a boolean condition. A runtime operand on the left
+    /// blocks further compile-time evaluation (it may have side effects or prevent RHS evaluation).
+    /// When a constant operand is neutral, remove it and reduce the newly reachable suffix.
+    fn reduce_condition(&mut self, e: &mut Expr) -> Option<bool> {
+        if is_const_condition(e) {
+            let value = self.eval(e)?.bool();
+            e.kind = K::Bool(value);
+            return Some(value);
+        }
+        let value = match &mut e.kind {
+            K::Binary(op @ (BinOp::And | BinOp::Or), left, right) => {
+                let lhs = self.reduce_condition(left)?;
+                if (*op == BinOp::And && !lhs) || (*op == BinOp::Or && lhs) {
+                    lhs
+                } else {
+                    let result = self.reduce_condition(right);
+                    // The pure left side is neutral; keep the original runtime RHS, if any.
+                    *e = (**right).clone();
+                    return result;
+                }
+            }
+            K::Unary(UnOp::Not, inner) => !self.reduce_condition(inner)?,
+            _ => return None,
+        };
+        e.kind = K::Bool(value);
+        Some(value)
+    }
+
 }
 
 impl VisitMut for BodyCx<'_, '_, '_, '_> {
     fn expr(&mut self, e: &mut Expr) {
         match &mut e.kind {
             K::If(cond, then, other) if matches!(cond.kind, K::ConstCond(_)) => {
-                let K::ConstCond(c) = &cond.kind else { unreachable!("matched above") };
-                let Some(v) = self.eval(c) else { return };
+                let K::ConstCond(mut c) = std::mem::replace(&mut cond.kind, K::Unit) else {
+                    unreachable!("matched above")
+                };
+                let Some(taken) = self.reduce_condition(&mut c) else {
+                    // A mixed condition may not have a known result on this target. It is an ordinary
+                    // runtime if with the evaluated prefix removed; rewrite both of its branches.
+                    *cond = c;
+                    walk_expr_mut(self, e);
+                    return;
+                };
                 // Only the selected branch is kept, and only it is rewritten (CE4).
-                if v.bool() {
+                if taken {
                     let then = std::mem::replace(
                         then,
                         Block { stmts: Vec::new(), tail: None, close: Span::new(FileId(0), 0, 0) },

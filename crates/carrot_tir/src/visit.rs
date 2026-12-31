@@ -340,6 +340,29 @@ pub fn free_locals(e: &Expr) -> Vec<(crate::LocalId, carrot_diag::Span)> {
     out
 }
 
+/// Expression forms that CE4 allows the interpreter to evaluate in a compile-time condition.
+pub fn is_const_condition(e: &Expr) -> bool {
+    use ExprKind as K;
+    match &e.kind {
+        K::Bool(_) | K::Int(_) | K::Float(_) | K::Char(_) | K::Str(_) | K::Unit | K::Const(_) => true,
+        K::Unary(_, x) | K::Cast(x) => is_const_condition(x),
+        K::Binary(_, a, b) => is_const_condition(a) && is_const_condition(b),
+        K::Variant(_, fields) => fields.iter().all(|(_, f)| is_const_condition(f)),
+        _ => false,
+    }
+}
+
+/// A mixed condition can still have an evaluated constant prefix, under left-to-right short-circuit semantics.
+/// Mark those conditions for the post-memory-check reducer without pretending that runtime operands are constants.
+pub fn has_const_condition_prefix(e: &Expr) -> bool {
+    use crate::{BinOp, UnOp};
+    match &e.kind {
+        ExprKind::Binary(BinOp::And | BinOp::Or, left, _) => has_const_condition_prefix(left),
+        ExprKind::Unary(UnOp::Not, inner) => has_const_condition_prefix(inner),
+        _ => is_const_condition(e),
+    }
+}
+
 /// Whether a block has any compile-time condition to evaluate.
 pub fn has_const_conds(b: &Block) -> bool {
     struct Find(bool);

@@ -59,6 +59,30 @@ fn main() {
     let found = check(portable);
     assert!(found.is_empty(), "{found:?}");
 
+    let mixed = r#"
+use std.thread
+use std.target.{Arch, arch}
+
+fn choose(background: bool): i32 {
+    if arch == Arch.Wasm32 || background {
+        1
+    } else {
+        let _ = thread.spawn(|| 1)
+        2
+    }
+}
+
+fn main() {
+    assert_eq(choose(false), 1)
+}
+"#;
+    let found = check(mixed);
+    assert!(found.is_empty(), "{found:?}");
+    // The target itself must not make a truly reachable unsupported call disappear.
+    let reachable = mixed.replace("arch == Arch.Wasm32 || background", "background || arch == Arch.Wasm32");
+    let found = check(&reachable);
+    assert!(found.iter().any(|d| d.0 == "E0310"), "{found:?}");
+
     let pointer_bytes = |bytes| {
         format!(
             r#"

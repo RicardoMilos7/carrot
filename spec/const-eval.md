@@ -97,9 +97,11 @@ if target.os == target.Os.Windows {
 
 Rules:
 
-- Any other `if` is an ordinary run-time `if`. `if let` is never a compile-time condition. A condition that mentions
-  a local, a parameter, `self`, or a call of any function is not one, and is not an error: the `if` runs at run
-  time.
+- A condition with a local, parameter, `self`, or function call normally runs at run time, but the compile-time
+  prefix of a logical `&&`, `||`, or `!` condition may decide the result. For example, on browser targets
+  `target.os == target.Os.Browser || background` keeps only the true branch without evaluating `background`.
+  When the pure prefix is neutral, evaluation continues with the remaining condition. A runtime operand is never
+  skipped merely because a later operand could determine the result. `if let` is never a compile-time condition.
 - Both branches are type-checked and memory-checked exactly as for an ordinary `if`, so the branches must have
   compatible types and every platform's branch must compile on every platform. Only code generation drops the branch
   that is not taken: sema marks the condition, the interpreter evaluates it (CE1), and the untaken branch is removed
