@@ -1483,13 +1483,17 @@ fn library_artifact_cross_build_excludes_native_only_tests() {
     assert!(consumer.status.success(), "{}", stderr(&consumer));
     assert!(app.join("app.wasm").is_file());
 
-    // The source-only path must never make a production filesystem use legal.
+    // Reachability rules are unchanged: a source library can contain a
+    // target-specific body that no consumer uses, but a consumer calling it
+    // must still fail at that production operation. A browser JS export is
+    // itself a reachable root even when there is no main.
     write_file(&lib.join("src/lib.ct"), "fn answer(): i32 { fs.write(\"proof.txt\", \"bad\".as_bytes()).unwrap()\n42 }\n");
-    let production = carrot(&["check", "--lib", "--no-tests", "--target", cross, "--offline"], &lib, &home);
+    let production = carrot(&["build", "--target", cross, "--offline", "-o", "invalid.wasm"], &app, &home);
     assert!(!production.status.success() && stderr(&production).contains("E0315"), "{}", stderr(&production));
-    let built_bad = carrot(&["build", "--lib", "--target", cross, "--offline", "-o", "invalid.ctlib"], &lib, &home);
-    assert!(!built_bad.status.success() && stderr(&built_bad).contains("E0315"), "{}", stderr(&built_bad));
-    assert!(!lib.join("invalid.ctlib").exists());
+    assert!(!app.join("invalid.wasm").exists());
+    write_file(&lib.join("src/lib.ct"), "js fn direct_bad(): i32 { fs.write(\"proof.txt\", \"bad\".as_bytes()).unwrap()\n42 }\n");
+    let exported = carrot(&["check", "--lib", "--no-tests", "--target", cross, "--offline"], &lib, &home);
+    assert!(!exported.status.success() && stderr(&exported).contains("E0315"), "{}", stderr(&exported));
     let _ = std::fs::remove_dir_all(&root);
 }
 

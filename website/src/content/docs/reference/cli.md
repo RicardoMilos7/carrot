@@ -660,4 +660,5 @@ its supported source-library artifact. Native static/shared library artifact kin
 unsupported by the browser target: convert a portable Carrot dependency to a source library
 and link it into the browser program instead. The last runs the library's tests on the host. A regular
 `carrot check --lib` still checks the test declarations as before; adding `--no-tests`
-does not permit native-only operations in production code.
+does not permit native-only operations reached from a browser export or from a consuming
+browser program. The ordinary reachability-based capability rules still apply.
