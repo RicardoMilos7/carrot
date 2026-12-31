@@ -23,7 +23,7 @@ dependencies = ["gltf", "graphics", "images"]
 name = "gpu"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:0bf942201be0caba5828f34dfd71a56d9a974d60ce308a3008b6a67faedec9cf"
+checksum = "sha256:ef82ee80b81dfb40bbaa258fd064c77499355381d11ea185d3254ca45531dac5"
 dependencies = ["window_handles"]
 
 [[package]]
@@ -37,7 +37,7 @@ dependencies = ["gpu", "images", "math", "xml"]
 name = "images"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:fbeb579480e26634fa87111963c1daeac1df430381efb2c0b6cf77f074af2cd2"
+checksum = "sha256:23e7aa1c8a9c64ecabe2fa8d5724f90e04ad6b5d61a7d549a8ea34ffe787b7bb"
 dependencies = ["compress", "gpu", "subprocess"]
 
 [[package]]
@@ -58,7 +58,7 @@ dependencies = []
 name = "subprocess"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:ae037d2fd07b1c56a041b446c3ecd2a1def29591c8d8b231c106cdaf170afacb"
+checksum = "sha256:780c689a87573681a8dab049feae61a81cc6ca87b702c9cf9485773f9ea54edb"
 dependencies = []
 
 [[package]]

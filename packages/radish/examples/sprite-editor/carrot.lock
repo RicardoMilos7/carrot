@@ -13,7 +13,7 @@ dependencies = ["tempfile"]
 name = "audio"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:21db1f5f7794ed323baf69c77edd85ec71162a8db482925de8da640c86b061ee"
+checksum = "sha256:fab88527ca81248de8919c8134581f63056a26146a5998d123392ae7903fce79"
 dependencies = ["linux", "macos", "windows"]
 
 [[package]]
@@ -55,7 +55,7 @@ dependencies = ["collections", "unicode"]
 name = "gpu"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:0bf942201be0caba5828f34dfd71a56d9a974d60ce308a3008b6a67faedec9cf"
+checksum = "sha256:ef82ee80b81dfb40bbaa258fd064c77499355381d11ea185d3254ca45531dac5"
 dependencies = ["window_handles"]
 
 [[package]]
@@ -83,7 +83,7 @@ dependencies = ["datetime", "unicode"]
 name = "images"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:fbeb579480e26634fa87111963c1daeac1df430381efb2c0b6cf77f074af2cd2"
+checksum = "sha256:23e7aa1c8a9c64ecabe2fa8d5724f90e04ad6b5d61a7d549a8ea34ffe787b7bb"
 dependencies = ["compress", "gpu", "subprocess"]
 
 [[package]]
@@ -132,7 +132,7 @@ dependencies = []
 name = "radish"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:36d8a91e3c5316a3fb30d4f48b696fe2fa27153755bfef2eb13f18c47e30e580"
+checksum = "sha256:0ee2f3843c8546d70e6d170d6315ca47a2fcfb1e228d85cf6c227017a2555fe7"
 dependencies = ["appdirs", "audio", "collections", "datetime", "filelock", "fonts", "gpu", "graphics", "html", "i18n", "images", "javascript", "json", "markdown", "semver", "subprocess", "tempfile", "toml", "unicode", "url", "window", "windows"]
 
 [[package]]
@@ -151,7 +151,7 @@ dependencies = ["images", "radish"]
 name = "subprocess"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:ae037d2fd07b1c56a041b446c3ecd2a1def29591c8d8b231c106cdaf170afacb"
+checksum = "sha256:780c689a87573681a8dab049feae61a81cc6ca87b702c9cf9485773f9ea54edb"
 dependencies = []
 
 [[package]]

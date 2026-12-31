@@ -41,7 +41,7 @@ dependencies = ["simd"]
 name = "gpu"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:f75613abb31363ca563c92d5ec72274a7395e76cdfcf0ec9bc73af7422bda00d"
+checksum = "sha256:ef82ee80b81dfb40bbaa258fd064c77499355381d11ea185d3254ca45531dac5"
 dependencies = ["window_handles"]
 
 [[package]]
@@ -55,7 +55,7 @@ dependencies = ["proxy", "quic", "tls"]
 name = "images"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:0494d7f948f33651e72764ddfc942f1fde475171a7b80f6892eed5e91fdf28fe"
+checksum = "sha256:23e7aa1c8a9c64ecabe2fa8d5724f90e04ad6b5d61a7d549a8ea34ffe787b7bb"
 dependencies = ["compress", "gpu", "subprocess"]
 
 [[package]]
@@ -95,7 +95,7 @@ dependencies = []
 name = "quic"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:697d038cb3b1cf7182812d7958e9dd57f958c2023f0e7cfb4c89b60efcadc58b"
+checksum = "sha256:132cee5e17cd7595debc3885d4fad02c7adc3aef212375e9a663783d0055e179"
 dependencies = ["crypto", "json"]
 
 [[package]]
@@ -128,7 +128,7 @@ dependencies = []
 name = "subprocess"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:ae037d2fd07b1c56a041b446c3ecd2a1def29591c8d8b231c106cdaf170afacb"
+checksum = "sha256:780c689a87573681a8dab049feae61a81cc6ca87b702c9cf9485773f9ea54edb"
 dependencies = []
 
 [[package]]
