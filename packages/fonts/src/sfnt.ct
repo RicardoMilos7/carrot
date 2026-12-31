@@ -191,10 +191,12 @@ priv fn system_candidates(scalar: u32): List<String> {
         }
     } else if os == Os.MacOs {
         if scalar >= 0x0900 && scalar < 0x0E00 {
-            out.push(String.from("/System/Library/Fonts/Supplemental/Kohinoor.ttc"))
-            out.push(String.from("/System/Library/Fonts/Supplemental/Devanagari Sangam MN.ttc"))
+            // Prefer the OpenType font first: several Apple display faces keep their Indic shaping in AAT `morx`,
+            // which the built-in sfnt shaper does not interpret.
             out.push(String.from("/System/Library/Fonts/Supplemental/Arial Unicode.ttf"))
             out.push(String.from("/Library/Fonts/Arial Unicode.ttf"))
+            out.push(String.from("/System/Library/Fonts/Supplemental/Kohinoor.ttc"))
+            out.push(String.from("/System/Library/Fonts/Supplemental/Devanagari Sangam MN.ttc"))
         } else if scalar >= 0x0E00 && scalar < 0x0F00 {
             out.push(String.from("/System/Library/Fonts/Thonburi.ttc"))
             out.push(String.from("/System/Library/Fonts/ThonburiUI.ttc"))
@@ -203,10 +205,11 @@ priv fn system_candidates(scalar: u32): List<String> {
             out.push(String.from("/System/Library/Fonts/Supplemental/Arial Unicode.ttf"))
             out.push(String.from("/Library/Fonts/Arial Unicode.ttf"))
         } else if scalar >= 0x0590 && scalar < 0x0900 {
-            out.push(String.from("/System/Library/Fonts/GeezaPro.ttc"))
-            out.push(String.from("/System/Library/Fonts/Supplemental/Arial.ttf"))
+            // Geeza Pro stores Arabic joining in AAT `morx`; prefer OpenType GSUB faces for the built-in shaper.
             out.push(String.from("/System/Library/Fonts/Supplemental/Arial Unicode.ttf"))
             out.push(String.from("/Library/Fonts/Arial Unicode.ttf"))
+            out.push(String.from("/System/Library/Fonts/Supplemental/Arial.ttf"))
+            out.push(String.from("/System/Library/Fonts/GeezaPro.ttc"))
         } else if scalar >= 0xAC00 && scalar <= 0xD7AF {
             out.push(String.from("/System/Library/Fonts/AppleSDGothicNeo.ttc"))
             out.push(String.from("/System/Library/Fonts/Supplemental/AppleGothic.ttf"))
