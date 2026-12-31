@@ -1,6 +1,9 @@
+priv use std.target.{Os, os}
+
 use ops.{Filter, crop, fill_rect, flip_horizontal, flip_vertical, overlay, resize, rotate180, rotate270, rotate90}
 
 use color.{ColorType, Rgba, linear_to_srgb, rgb_to_luma_bt601, rgb_to_luma_bt709, srgb_to_linear}
+use errors.ImageError
 use gif.{GifAnimation, GifFrame, decode_gif_animation, encode_gif_animation}
 use ico.{decode_ico_entries}
 use image.{Image, Limits}
@@ -286,13 +289,24 @@ test "limits enforcement" {
 
 test "file save and open roundtrip" {
     let img = make_test_rgba(6, 5)
-    save(&img, "roundtrip.png").unwrap()
-    let loaded_png = open("roundtrip.png").unwrap()
-    assert_eq(loaded_png, img)?
+    if os != Os.Browser {
+        save(&img, "roundtrip.png").unwrap()
+        let loaded_png = open("roundtrip.png").unwrap()
+        assert_eq(loaded_png, img)?
 
-    save(&img, "roundtrip.qoi").unwrap()
-    let loaded_qoi = open("roundtrip.qoi").unwrap()
-    assert_eq(loaded_qoi, img)?
+        save(&img, "roundtrip.qoi").unwrap()
+        let loaded_qoi = open("roundtrip.qoi").unwrap()
+        assert_eq(loaded_qoi, img)?
+    } else {
+        match save(&img, "roundtrip.png") {
+            Result.Err(ImageError.Unsupported(_)) => {}
+            other => panic("browser save should return Unsupported, got {other:?}"),
+        }
+        match open("roundtrip.png") {
+            Result.Err(ImageError.Unsupported(_)) => {}
+            other => panic("browser open should return Unsupported, got {other:?}"),
+        }
+    }
 }
 
 test "PNG encoding presets round trip all channel layouts and filter boundaries" {
@@ -324,26 +338,28 @@ test "PNG encoder validates inputs instead of panicking on malformed storage" {
 }
 
 test "Netpbm file extension controls binary subtype, alpha and row padding" {
-    let mut img = Image.filled(9, 2, Rgba.new(255, 255, 255, 0)).unwrap()
-    img.set_pixel(0, 0, Rgba.rgb(127, 127, 127))
-    img.set_pixel(1, 0, Rgba.rgb(128, 128, 128))
-    img.set_pixel(8, 0, Rgba.rgb(0, 0, 0))
-    img.set_pixel(1, 1, Rgba.rgb(0, 0, 0))
-    save(&img, "x.PBM").unwrap()
-    let pbm = fs.read("x.PBM").unwrap()
-    let n = pbm.len()
-    assert_eq(pbm.as_slice()[0..2].to_list(), "P4".as_bytes().to_list())?
-    let packed: [u8; 4] = [128, 128, 64, 0]
-    assert_eq(pbm.as_slice()[n - 4..n].to_list(), packed[0..4].to_list())?
-    save(&img, "x.pgm").unwrap()
-    save(&img, "x.ppm").unwrap()
-    save(&img.to_gray8(), "x.pam").unwrap()
-    assert_eq(fs.read("x.pgm").unwrap()[1], 53)?
-    assert_eq(fs.read("x.ppm").unwrap()[1], 54)?
-    assert_eq(fs.read("x.pam").unwrap()[1], 55)?
-    assert_eq(open("x.pgm").unwrap(), img.to_gray8())?
-    assert_eq(open("x.ppm").unwrap(), img.to_rgb8())?
-    assert_eq(open("x.pam").unwrap(), img.to_gray8())?
+    if os != Os.Browser {
+        let mut img = Image.filled(9, 2, Rgba.new(255, 255, 255, 0)).unwrap()
+        img.set_pixel(0, 0, Rgba.rgb(127, 127, 127))
+        img.set_pixel(1, 0, Rgba.rgb(128, 128, 128))
+        img.set_pixel(8, 0, Rgba.rgb(0, 0, 0))
+        img.set_pixel(1, 1, Rgba.rgb(0, 0, 0))
+        save(&img, "x.PBM").unwrap()
+        let pbm = fs.read("x.PBM").unwrap()
+        let n = pbm.len()
+        assert_eq(pbm.as_slice()[0..2].to_list(), "P4".as_bytes().to_list())?
+        let packed: [u8; 4] = [128, 128, 64, 0]
+        assert_eq(pbm.as_slice()[n - 4..n].to_list(), packed[0..4].to_list())?
+        save(&img, "x.pgm").unwrap()
+        save(&img, "x.ppm").unwrap()
+        save(&img.to_gray8(), "x.pam").unwrap()
+        assert_eq(fs.read("x.pgm").unwrap()[1], 53)?
+        assert_eq(fs.read("x.ppm").unwrap()[1], 54)?
+        assert_eq(fs.read("x.pam").unwrap()[1], 55)?
+        assert_eq(open("x.pgm").unwrap(), img.to_gray8())?
+        assert_eq(open("x.ppm").unwrap(), img.to_rgb8())?
+        assert_eq(open("x.pam").unwrap(), img.to_gray8())?
+    }
 }
 
 test "CUR writes Windows cursor directory, DIB, mask and checked hotspot" {
@@ -359,9 +375,11 @@ test "CUR writes Windows cursor directory, DIB, mask and checked hotspot" {
     assert_eq(cur[cur.len() - 7], 128)?
     assert(ico.encode_cur(&img, 9, 0).is_err())?
     assert(ico.encode_cur(&img, 0, 2).is_err())?
-    save(&img, "cursor.cur").unwrap()
-    assert_eq(fs.read("cursor.cur").unwrap()[2], 2)?
-    assert_eq(open("cursor.cur").unwrap(), img)?
-    save(&img, "icon.ico").unwrap()
-    assert_eq(fs.read("icon.ico").unwrap()[2], 1)?
+    if os != Os.Browser {
+        save(&img, "cursor.cur").unwrap()
+        assert_eq(fs.read("cursor.cur").unwrap()[2], 2)?
+        assert_eq(open("cursor.cur").unwrap(), img)?
+        save(&img, "icon.ico").unwrap()
+        assert_eq(fs.read("icon.ico").unwrap()[2], 1)?
+    }
 }

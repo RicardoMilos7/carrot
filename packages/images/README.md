@@ -141,9 +141,52 @@ blocks, not the padded row layout of a GPU copy buffer.
 
 These explicit functions do not add `Format.Dds` or change
 `detect_format`, `decode`, `open`, or `save`. DX10 headers, arrays, cube
-maps, volume textures, other codecs, and KTX2 remain unsupported.
+maps, volume textures and other DDS codecs remain unsupported.
 See Microsoft's [DDS texture layout](https://learn.microsoft.com/en-us/windows/win32/direct3ddds/dds-file-layout-for-textures)
 and [DXT1 block layout](https://learn.microsoft.com/en-us/windows/win32/direct3d9/opaque-and-1-bit-alpha-textures).
+
+## Read KTX2 textures and Basis Universal mips
+
+Read the texture's level ranges without allocating pixels, or request a
+specific stored mip as a top-left RGBA8 image:
+
+```carrot
+use images.{Image, ImageError, decode_ktx2, ktx2_info}
+
+fn smallest_mip(encoded: [u8]): Result<Image, ImageError> {
+    let info = ktx2_info(encoded)?
+    decode_ktx2(encoded, mip: info.levels.len() - 1)
+}
+```
+
+- `images.ktx2_info(bytes, Ktx2Limits.default())` validates header, descriptor,
+  metadata, level offsets/order/alignment, and BasisLZ slice tables. Each level
+  range addresses the original input. Defaults cap encoded bytes and each
+  cumulative expanded/RGBA mip budget at 256 MiB, metadata at 8 MiB, and
+  array lengths and volume depth at 256. Set lower limits for untrusted assets.
+- `images.decode` detects `Format.Ktx2` and returns level 0. `decode_ktx2`
+  decodes R8, RG8, RGB8, RGBA8 and BGRA8, raw or using Zlib/Zstandard, to
+  straight-alpha RGBA8. Read `info.transfer_function` for color space (1 linear,
+  2 sRGB); the conversion never applies gamma. Raster decoding does not flatten
+  arrays, volume textures, cube maps or premultiplied images. KTX2 encoding,
+  GPU block transcoding and automatic mip generation are not provided.
+- Native ETC1S and LDR UASTC use the published
+  [Khronos libktx](https://github.com/KhronosGroup/KTX-Software/releases) shared
+  library (4.4 or newer with the compatible ABI). Install it in the normal
+  system library location, or set `CARROT_KTX_LIBRARY` to its absolute path.
+  Neither decoding nor capability detection fetches anything or runs a
+  subprocess. `images.basis_available()` or `info.can_decode_rgba()` can guide
+  source selection. A missing provider returns `ImageError.Unsupported`
+  instead of treating compressed bytes as pixels.
+- On WebAssembly the byte-based raster and metadata paths work without a
+  library; native Basis transcoding is unavailable there. Provide a PNG/JPEG
+  alternative when authoring optional KHR_texture_basisu assets for those
+  clients. Browser calls to `images.open` and `images.save` need a host file
+  picker/download path instead; call the byte-based codec functions.
+- Real Khronos-generated ETC1S/UASTC fixtures cover mip offsets, alpha and
+  decoded bytes. To require the provider rather than exercise the unavailable
+  path, run `CARROT_TEST_KTX_PROVIDER=1 carrot test packages/images KTX2` with
+  the native library configured.
 
 ## Export explicit raster pages to PDF
 

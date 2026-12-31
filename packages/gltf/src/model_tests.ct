@@ -1,4 +1,8 @@
 //! Loading normals, texture coordinates, materials, textures and images (#2129).
+priv use std.target.{Arch, arch}
+
+priv use images
+
 priv use gltf.{Asset, load}
 priv use model.{AlphaMode, Filter, ImageFormat, Instance, Model, Wrap, load_model}
 
@@ -470,4 +474,169 @@ test "meshopt source ranges expansion budgets and virtual fallback buffers are c
     }
     assets[0].bytes[0] = 0xff
     assert(animated.load_animated(json.as_bytes(), &assets).is_err())?
+}
+
+// Original ETC1S color and UASTC data textures contain an independent three-mip
+// pixel oracle produced by Khronos KTX Software, not the Carrot decoder.
+priv fn basis_json(): str {
+    str.from_utf8(embed("fixtures/basis-optional.gltf")).unwrap()
+}
+
+priv fn basis_etc(): [u8] {
+    embed("fixtures/etc1s-color.ktx2")
+}
+priv fn basis_uastc(): [u8] {
+    embed("fixtures/uastc-data.ktx2")
+}
+priv fn basis_raw(): [u8] {
+    embed("fixtures/rgba-mips.ktx2")
+}
+
+priv fn basis_assets(): List<Asset> {
+    let mut assets = rich_assets()
+    assets.push(Asset {
+        uri: "etc1s-color.ktx2".to_string(),
+        bytes: basis_etc().to_list(),
+    })
+    assets.push(Asset {
+        uri: "uastc-data.ktx2".to_string(),
+        bytes: basis_uastc().to_list(),
+    })
+    assets
+}
+
+priv fn check_basis_pixels(image: &model.Image, reference: [u8]): Result<()> {
+    assert_eq(image.format, ImageFormat.Ktx2)?
+    let metadata = image.ktx2.clone().unwrap()
+    assert_eq((metadata.width, metadata.height), (4, 4))?
+    assert_eq(metadata.levels.len(), 3)?
+    assert(metadata.is_gltf_basis())?
+    assert(metadata.can_decode_rgba())?
+    let mut cursor: usize = 0
+    for mip in 0..metadata.levels.len() {
+        let decoded = images.decode_ktx2(image.bytes.as_slice(), mip: mip)?
+        let next = cursor + decoded.as_bytes().len()
+        assert(next <= reference.len())?
+        assert_eq(decoded.as_bytes().to_list(), reference[cursor..next].to_list())?
+        cursor = next
+    }
+    assert_eq(cursor, reference.len())?
+    Result.Ok(())
+}
+
+#[pass_env("CARROT_KTX_LIBRARY"), pass_env("CARROT_KTX_EXPECT")]
+test "Basisu optional external assets preserve the alternative and use a real decoder or core fallback" {
+    let loaded = load_model(basis_json().as_bytes(), &basis_assets())?
+    let available = images.basis_available()
+    if arch != Arch.Wasm32 {
+        if let Option.Some(expected) = env.get("CARROT_KTX_EXPECT") {
+            assert_eq(available, expected.as_str() == "1")?
+        }
+    }
+    assert_eq(loaded.images.len(), 3)?
+    assert_eq(loaded.textures.len(), 2)?
+    for i in 0 as usize..2 {
+        let texture = &loaded.textures[i]
+        assert_eq(texture.basisu_image, Option.Some(i + 1))?
+        assert_eq(texture.fallback_image, Option.Some(0))?
+        assert_eq(texture.sampler, Option.Some(0))?
+        assert_eq(loaded.images[i + 1].format, ImageFormat.Ktx2)?
+        let info = loaded.images[i + 1].ktx2.clone().unwrap()
+        assert_eq((info.width, info.height), (4, 4))?
+        assert_eq(info.levels.len(), 3)?
+        assert(info.is_gltf_basis())?
+        assert_eq(texture.image, if available { i + 1 } else { 0 })?
+        assert_eq(info.can_decode_rgba(), available)?
+    }
+    assert_eq(loaded.images[0].format, ImageFormat.Png)?
+    assert(loaded.images[0].ktx2.is_none())?
+    assert_eq(loaded.materials[0].base_color_texture.unwrap().texture, 0)?
+    assert_eq(loaded.materials[0].metallic_roughness_texture.unwrap().texture, 1)?
+    assert_eq(loaded.images[1].bytes, basis_etc().to_list())?
+    assert_eq(loaded.images[2].bytes, basis_uastc().to_list())?
+    if available {
+        check_basis_pixels(&loaded.images[loaded.textures[0].image], embed("fixtures/etc1s-color.rgba"))?
+        check_basis_pixels(&loaded.images[loaded.textures[1].image], embed("fixtures/uastc-data.rgba"))?
+    } else {
+        let decoded = images.decode(loaded.images[loaded.textures[0].image].bytes.as_slice())?
+        assert_eq((decoded.width(), decoded.height()), (2, 2))?
+    }
+}
+
+#[pass_env("CARROT_KTX_LIBRARY")]
+test "Basisu required animated and static embedded GLB decode every reference mip or refuse missing provider" {
+    let embedded: [u8] = embed("fixtures/basis-required.glb")
+    let assets = List<Asset>.new()
+    if images.basis_available() {
+        let loaded = load_model(embedded, &assets)?
+        let animated = gltf.load_animated(embedded, &assets)?
+        assert_eq(loaded.textures.len(), 2)?
+        assert_eq(animated.textures.len(), 2)?
+        for i in 0 as usize..2 {
+            assert_eq(loaded.textures[i].image, i + 1)?
+            assert_eq(animated.textures[i].image, i + 1)?
+            assert(loaded.textures[i].fallback_image.is_none())?
+            assert(loaded.images[i + 1].uri.is_none())?
+        }
+        check_basis_pixels(&loaded.images[1], embed("fixtures/etc1s-color.rgba"))?
+        check_basis_pixels(&animated.images[2], embed("fixtures/uastc-data.rgba"))?
+    } else {
+        match load_model(embedded, &assets) {
+            Result.Err(problem) => assert("{problem}".contains("decoder unavailable"))?,
+            Result.Ok(_) => panic("required Basis texture needs an actual decoder"),
+        }
+        assert(gltf.load_animated(embedded, &assets).is_err())?
+    }
+    assert(load(embedded, &assets).is_err())?
+}
+
+priv fn refused_basis(json: str, assets: &List<Asset>, reason: str): Result<()> {
+    match load_model(json.as_bytes(), assets) {
+        Result.Ok(_) => panic("accepted malformed Basis source: {reason}"),
+        Result.Err(problem) => assert("{problem}".contains(reason))?,
+    }
+    Result.Ok(())
+}
+
+#[pass_env("CARROT_KTX_LIBRARY")]
+test "Basisu refuses invalid source, missing fallback, color/data mismatch and bounded malformed KTX2 before selecting fallback" {
+    let json = basis_json()
+    let mut assets = basis_assets()
+    refused_basis(
+        json.replace("\"KHR_texture_basisu\":{{\"source\":1}}", "\"KHR_texture_basisu\":{{\"source\":42}}").as_str(),
+        &assets,
+        "image index",
+    )?
+    refused_basis(json.replace("\"source\":0,", "").as_str(), &assets, "must be required")?
+    refused_basis(
+        json
+            .replace("\"metallicRoughnessTexture\":{{\"index\":1}}", "\"metallicRoughnessTexture\":{{\"index\":0}}")
+            .as_str(),
+        &assets,
+        "color/data",
+    )?
+    refused_basis(
+        json.replace("\"KHR_texture_basisu\":{{\"source\":1}}", "\"KHR_texture_basisu\":{{\"source\":0}}").as_str(),
+        &assets,
+        "requires a KTX2 image",
+    )?
+    refused_basis(
+        json.replace("\"mimeType\":\"image/ktx2\"", "\"mimeType\":\"image/png\"").as_str(),
+        &assets,
+        "MIME type",
+    )?
+    assets[1].bytes = basis_raw().to_list()
+    refused_basis(json, &assets, "profile")?
+    assets[1].bytes = basis_etc()[0..100].to_list()
+    refused_basis(json, &assets, "KTX2 image")?
+    assets[1].bytes = basis_etc().to_list()
+    // KTX2 pixelWidth is a little-endian uint32 at offset 20.
+    assets[1].bytes[22] = 255
+    refused_basis(json, &assets, "KTX2 image")?
+    // Even structurally valid but semantically wrong color primaries must
+    // be rejected independently of availability of the installed decoder.
+    assets[1].bytes = basis_etc().to_list()
+    let dfd = (assets[1].bytes[48] as usize) + (assets[1].bytes[49] as usize) * 256
+    assets[1].bytes[dfd + 13] = 0
+    refused_basis(json, &assets, "color/data")?
 }

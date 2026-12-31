@@ -46,6 +46,16 @@ level 1 and no filter; level 0 stores the scanline data without compression. Sub
 channel modulo 256, resetting at each row. Neither the filter nor the compression level changes pixel values.
 Invalid levels, dimensions or mismatched pixel storage fail before scanning or compressing the input.
 
+**IP9. KTX2.** `ktx2_info` bounds encoded input, metadata, mip count, dimensions and
+both cumulative expanded and RGBA byte totals. It validates ranges and layout
+before allocating pixels or calling the optional native Khronos KTX provider.
+`decode_ktx2` returns the selected stored mip of a plain straight-alpha surface
+as RGBA8, applies orientation/swizzle, and leaves encoded transfer and alpha
+semantics intact. Portable channel decoders support raw, Zlib and Zstandard;
+native Basis ETC1S/UASTC requires libktx and returns `Unsupported` when absent.
+Metadata can describe texture types that cannot be rasterized. No decoder
+silently generates missing mips or fetches a provider.
+
 ## Verification
 
 `packages/images/src/pipeline_tests.ct` has known answers for the operations, compares every operation on the GPU with

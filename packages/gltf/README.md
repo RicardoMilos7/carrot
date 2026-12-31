@@ -91,6 +91,49 @@ Base color and emissive images are sRGB; the others are linear. A texture withou
 a sampler repeats, which is `Sampler.new()`. A material index of `None` means
 `Material.new()`.
 
+### KTX2 / Basis Universal material textures
+
+The rich loaders recognize `KHR_texture_basisu` on textures with external URI
+or embedded `image/ktx2` buffer views. Each `Image` holds the original encoded
+bytes. For KTX2, its `ktx2` field also holds validated dimensions, data format
+and color-space descriptors, compression encoding and all mip-level ranges.
+The loader checks the Khronos Basis profile (2D, block-aligned base dimensions,
+straight alpha, orientation, channel layouts and color primaries). Base-color
+and emissive maps require sRGB/BT.709 descriptors; non-color maps require
+linear/unspecified primaries. These checks also apply when using a fallback.
+
+```carrot
+use gltf.{Asset, load_model}
+use images
+
+fn texture_pixels(data: [u8], assets: &List<Asset>, index: usize): Result<images.Image> {
+    let model = load_model(data, assets)?
+    assert(index < model.textures.len())?
+    let tex = &model.textures[index]
+    let source = &model.images[tex.image]
+    Result.Ok(images.decode(source.bytes.as_slice())?)
+}
+```
+
+`Texture.image` is the effective image index. `basisu_image` preserves the
+compressed alternative, and `fallback_image` preserves the optional core
+PNG/JPEG index. On targets with the native KTX Software decoder installed
+(see the images package's KTX2 documentation), the effective index selects
+Basis. Without it, an optional Basis extension selects its valid core
+fallback; a required extension or an optional extension without its mandatory
+fallback is an explicit error. The loader never silently selects a fallback
+for malformed extension metadata or file ranges. Pixel bitstreams are
+transcoded only when the app calls `images.decode` or `images.decode_ktx2`;
+decoding returns its own error if the bitstream is invalid. The latter also
+accepts a `mip:` index for prefiltered mip levels. No GPU objects are created.
+
+The decoder's portable KTX2 metadata checks and uncompressed KTX2 raster
+path do not imply portable Basis transcoding. The current native provider
+may be selected with `CARROT_KTX_LIBRARY`; no automatic download occurs.
+On browser targets without a Basis provider, use optional Basis textures with
+core image fallbacks. This library supplies RGBA pixels, not automatic
+device-specific BC/ETC/ASTC transcodes or texture streaming.
+
 ### Meshopt-compressed views
 
 Both rich loaders and the flattened loader recognize the ratified
@@ -226,7 +269,7 @@ morph target attributes. It also limits animations to 1,024 per file, samplers
 and channels to 16,384 per animation, keys to 1,000,000 per sampler, skins to
 1,024, and morph targets to 64 per mesh.
 
-The package tests are portable and also run on the browser target: `carrot
+The package includes portable tests for the browser target (as well as native provider tests): `carrot
 test --offline --target wasm32-browser --release packages/gltf`.
 
 ## Run the offline example

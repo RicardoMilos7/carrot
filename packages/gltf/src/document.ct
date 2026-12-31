@@ -228,9 +228,16 @@ priv struct OcclusionInfo : Deserialize, Copy, Clone {
 }
 
 priv struct Texture : Deserialize {
-    source: usize,
+    #[default] source: Option<usize>,
     #[default] sampler: Option<usize>,
     #[default] name: Option<String>,
+    #[default] extensions: Option<TextureObjectExtensions>,
+}
+priv struct TextureObjectExtensions : Deserialize {
+    #[default, rename("KHR_texture_basisu")] basisu: Option<BasisSource>,
+}
+priv struct BasisSource : Deserialize, Copy, Clone {
+    source: usize,
 }
 
 priv struct Sampler : Deserialize {
@@ -337,6 +344,7 @@ priv fn supported_extension(name: str): bool {
         || name == "KHR_materials_emissive_strength"
         || name == "EXT_meshopt_compression"
         || name == "KHR_draco_mesh_compression"
+        || name == "KHR_texture_basisu"
 }
 
 // The normal typed parser is fast and strict. Its fallback is used only when

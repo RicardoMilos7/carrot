@@ -12,7 +12,7 @@ dependencies = []
 [[package]]
 name = "gltf"
 version = "0.1.0"
-dependencies = ["json"]
+dependencies = ["images", "json"]
 
 [[package]]
 name = "gltf_offscreen"
@@ -37,7 +37,7 @@ dependencies = ["gpu", "images", "math", "xml"]
 name = "images"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:e9897815a431ec960af8ea028700147049d62209117ceb1e048d72239c3075f0"
+checksum = "sha256:bd3f9a413bf9b1d83da3917b0955782d72ebbb8085d945c345c6abe8213dd033"
 dependencies = ["compress", "gpu"]
 
 [[package]]

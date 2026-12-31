@@ -1,3 +1,5 @@
+priv use std.target.{Os, os}
+
 use ops.{Filter, crop, fill_rect, flip_horizontal, flip_vertical, overlay, resize, rotate180, rotate270, rotate90}
 
 /// Image decoding, encoding, format detection, and processing in pure Carrot.
@@ -7,6 +9,7 @@ use ops.{Filter, crop, fill_rect, flip_horizontal, flip_vertical, overlay, resiz
 /// BMP, ICO/CUR, QOI, PNM (P1–P7), and baseline TIFF, plus resizing, cropping,
 /// geometric transforms, and color conversion. Opt-in DDS DXT1 inspection
 /// and CPU mip decoding leave the default image format dispatch unchanged.
+/// KTX2 dispatch supports bounded raster and optional Basis Universal mip decoding.
 
 use accelerator.{
     Accelerator,
@@ -42,6 +45,9 @@ use icc.{
 use ico.{IcoEntry, decode_ico, decode_ico_entries, encode_cur, encode_ico}
 use image.{Image, Limits}
 use jpeg.{decode_jpeg, encode_jpeg, encode_jpeg_with_icc, extract_jpeg_icc_bytes}
+use ktx2.{Ktx2Encoding, Ktx2Info, Ktx2Level, Ktx2Limits, Ktx2Supercompression, decode_ktx2, ktx2_info}
+priv use ktx2.ktx2_magic
+use ktx2_basis.basis_available
 use pdf.{RasterPdfOptions, encode_raster_pdf}
 use pipeline.{Blend, Pipeline}
 use png.{PngFilter, PngOptions, decode_png, encode_png, encode_png_with, encode_png_with_icc, extract_png_icc_bytes}
@@ -61,6 +67,7 @@ enum Format : Copy, Clone, Eq, Debug {
     Qoi,
     Pnm,
     Tiff,
+    Ktx2,
 }
 
 /// Detect the image format from magic bytes at the start of `data`.
@@ -118,6 +125,9 @@ fn detect_format(data: [u8]): Option<Format> {
         ) {
         return Option.Some(Format.Tiff)
     }
+    if ktx2_magic(data) {
+        return Option.Some(Format.Ktx2)
+    }
     Option.None
 }
 
@@ -146,6 +156,7 @@ fn decode_format(data: [u8], format: Format, limits: Limits): Result<Image, Imag
         Format.Qoi => decode_qoi(data, limits),
         Format.Pnm => decode_pnm(data, limits),
         Format.Tiff => decode_tiff(data, limits),
+        Format.Ktx2 => decode_ktx2(data, Ktx2Limits.with_image(limits)),
     }
 }
 
@@ -161,14 +172,19 @@ fn encode(img: &Image, format: Format): Result<List<u8>, ImageError> {
         Format.Qoi => encode_qoi(img),
         Format.Pnm => encode_pnm(img),
         Format.Tiff => encode_tiff(img),
+        Format.Ktx2 => Result.Err(ImageError.Unsupported(String.from("KTX2 encoding is not supported"))),
     }
 }
 
 /// Read an image file from disk and decode it using `Limits.default()`.
 fn open(path: str): Result<Image, ImageError> {
-    match fs.read(path) {
-        Result.Ok(bytes) => decode(bytes.as_slice()),
-        Result.Err(err) => Result.Err(ImageError.Io(format("failed to read '{}': {:?}", path, err))),
+    if os != Os.Browser {
+        match fs.read(path) {
+            Result.Ok(bytes) => decode(bytes.as_slice()),
+            Result.Err(err) => Result.Err(ImageError.Io(format("failed to read '{}': {:?}", path, err))),
+        }
+    } else {
+        Result.Err(ImageError.Unsupported(String.from("browser images must be decoded from supplied bytes")))
     }
 }
 
@@ -197,6 +213,8 @@ fn format_from_path(path: str): Option<Format> {
         Option.Some(Format.Pnm)
     } else if lower.ends_with(".tif") || lower.ends_with(".tiff") {
         Option.Some(Format.Tiff)
+    } else if lower.ends_with(".ktx2") {
+        Option.Some(Format.Ktx2)
     } else {
         Option.None
     }
@@ -204,28 +222,32 @@ fn format_from_path(path: str): Option<Format> {
 
 /// Encode `img` according to `path`'s extension and write it to disk.
 fn save(img: &Image, path: str): Result<(), ImageError> {
-    let fmt = match format_from_path(path) {
-        Option.Some(f) => f,
-        Option.None => {
-            return Result.Err(ImageError.InvalidParameter(format("cannot infer image format from '{}'", path)))
+    if os != Os.Browser {
+        let fmt = match format_from_path(path) {
+            Option.Some(f) => f,
+            Option.None => {
+                return Result.Err(ImageError.InvalidParameter(format("cannot infer image format from '{}'", path)))
+            }
         }
-    }
-    let ext = path.to_lowercase()
-    let bytes = if fmt == Format.Ico && ext.ends_with(".cur") {
-        encode_cur(img, 0, 0)?
-    } else if fmt == Format.Pnm && ext.ends_with(".pbm") {
-        encode_pbm(img)?
-    } else if fmt == Format.Pnm && ext.ends_with(".pgm") {
-        encode_pnm(&img.to_gray8())?
-    } else if fmt == Format.Pnm && ext.ends_with(".ppm") {
-        encode_pnm(&img.to_rgb8())?
-    } else if fmt == Format.Pnm && ext.ends_with(".pam") {
-        encode_pam(img)?
+        let ext = path.to_lowercase()
+        let bytes = if fmt == Format.Ico && ext.ends_with(".cur") {
+            encode_cur(img, 0, 0)?
+        } else if fmt == Format.Pnm && ext.ends_with(".pbm") {
+            encode_pbm(img)?
+        } else if fmt == Format.Pnm && ext.ends_with(".pgm") {
+            encode_pnm(&img.to_gray8())?
+        } else if fmt == Format.Pnm && ext.ends_with(".ppm") {
+            encode_pnm(&img.to_rgb8())?
+        } else if fmt == Format.Pnm && ext.ends_with(".pam") {
+            encode_pam(img)?
+        } else {
+            encode(img, fmt)?
+        }
+        match fs.write(path, bytes.as_slice()) {
+            Result.Ok(()) => Result.Ok(()),
+            Result.Err(err) => Result.Err(ImageError.Io(format("failed to write '{}': {:?}", path, err))),
+        }
     } else {
-        encode(img, fmt)?
-    }
-    match fs.write(path, bytes.as_slice()) {
-        Result.Ok(()) => Result.Ok(()),
-        Result.Err(err) => Result.Err(ImageError.Io(format("failed to write '{}': {:?}", path, err))),
+        Result.Err(ImageError.Unsupported(String.from("browser images must be encoded to memory")))
     }
 }

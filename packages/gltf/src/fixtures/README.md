@@ -37,3 +37,11 @@ runtime download. The corpus covers multiple attribute blocks with varied sentin
 encodings, triangle edge reuse and free indices, sequence deltas, all three
 postfilters (including both octahedral widths), and required/optional real GLBs
 with colored, indexed, skinned four-vertex meshes and an external core fallback.
+
+`basisu.py` combines the original CC0 rich fixture with the 4×4 ETC1S color
+and linear UASTC Zstandard reference textures from the official images
+package's fixtures; it copies the reference RGBA output from Khronos KTX
+Software 4.4.2 (not derived using the Carrot decoder). The optional external
+`.gltf` retains a core PNG fallback; the required embedded GLB omits both
+texture fallbacks. The raw `rgba-mips.ktx2` is a negative extension-profile
+fixture. The images package documents how its original KTX2 inputs were made.

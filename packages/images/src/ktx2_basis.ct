@@ -1,0 +1,213 @@
+//! Optional native Khronos KTX Software 4.4+ provider for actual Basis Universal decompression.
+
+priv use std.atomic.AtomicBool
+priv use std.bytes.copy_from_ptr
+priv use std.dylib.Library
+priv use std.target.{Arch, Os, arch, os}
+use errors.ImageError
+use ktx2.Ktx2Encoding
+
+priv type Create = c fn(CPtr<u8>, usize, u32, CPtr<CPtr<CVoid>>): i32
+priv type Destroy = c fn(CPtr<CVoid>)
+priv type Transcode = c fn(CPtr<CVoid>, i32, u32): i32
+priv type GetOffset = c fn(CPtr<CVoid>, u32, u32, u32, CPtr<usize>): i32
+priv type GetData = c fn(CPtr<CVoid>): CPtr<u8>
+priv type GetSize = c fn(CPtr<CVoid>): usize
+
+priv struct BasisProcs : Copy, Clone {
+    create: Create,
+    destroy: Destroy,
+    transcode: Transcode,
+    image_offset: GetOffset,
+    data: GetData,
+    size: GetSize,
+}
+
+priv fn unavailable(): ImageError {
+    ImageError.Unsupported(
+        String.from(
+            "KTX2 Basis Universal decoding needs Khronos libktx 4.4+; set CARROT_KTX_LIBRARY to its absolute path on this target",
+        ),
+    )
+}
+
+// The successful provider is process-wide. The library may not be unloaded while
+// its pointer table is published. Missing libraries are never cached.
+priv static ACTIVE: AtomicBool = AtomicBool.new(false)
+priv static WARM: AtomicBool = AtomicBool.new(false)
+priv static mut ADDRESSES: [usize; 6] = [0; 6]
+
+priv struct BasisLock {}
+
+BasisLock : Drop {
+    fn drop(&mut self) {
+        ACTIVE.store(false)
+    }
+}
+
+priv fn lock_basis(): BasisLock {
+    while ACTIVE.swap(true) {
+        if arch != Arch.Wasm32 {
+            task.yield()
+        }
+    }
+    BasisLock {}
+}
+
+priv fn open_provider(): Result<BasisProcs, ImageError> {
+    if arch != Arch.Wasm32 {
+        let _lock = lock_basis()
+        unsafe {
+            if ADDRESSES[0] != 0 {
+                return Result.Ok(
+                    basis_procs([ADDRESSES[0], ADDRESSES[1], ADDRESSES[2], ADDRESSES[3], ADDRESSES[4], ADDRESSES[5]]),
+                )
+            }
+        }
+        let mut library = match env.get("CARROT_KTX_LIBRARY") {
+            Option.Some(path) => Library.open(path.as_str()),
+            Option.None => {
+                if os == Os.MacOs {
+                    Library.open_system("libktx.4.dylib")
+                } else if os == Os.Windows {
+                    Library.open_system("ktx.dll")
+                } else if os == Os.Linux || os == Os.Android {
+                    Library.open_system("libktx.so.4")
+                } else {
+                    return Result.Err(unavailable())
+                }
+            }
+        }.map_err(|_| unavailable())?
+        unsafe {
+            let symbols: [str; 6] = [
+                "ktxTexture2_CreateFromMemory",
+                "ktxTexture2_Destroy",
+                "ktxTexture2_TranscodeBasis",
+                "ktxTexture2_GetImageOffset",
+                "ktxTexture_GetData",
+                "ktxTexture_GetDataSize",
+            ]
+            let mut addresses: [usize; 6] = [0; 6]
+            for i in 0..symbols.len() {
+                let address = library.symbol(symbols[i]).map_err(|_| unavailable())?
+                if address.is_null() {
+                    return Result.Err(unavailable())
+                }
+                addresses[i] = address as usize
+            }
+            library.keep_loaded()
+            ADDRESSES = addresses
+            Result.Ok(basis_procs(addresses))
+        }
+    } else {
+        Result.Err(unavailable())
+    }
+}
+
+// These casts are the public declarations of ktx.h, not implementation offsets.
+priv unsafe fn basis_procs(addresses: [usize; 6]): BasisProcs {
+    if arch != Arch.Wasm32 {
+        BasisProcs {
+            create: (addresses[0] as CPtr<CVoid>) as Create,
+            destroy: (addresses[1] as CPtr<CVoid>) as Destroy,
+            transcode: (addresses[2] as CPtr<CVoid>) as Transcode,
+            image_offset: (addresses[3] as CPtr<CVoid>) as GetOffset,
+            data: (addresses[4] as CPtr<CVoid>) as GetData,
+            size: (addresses[5] as CPtr<CVoid>) as GetSize,
+        }
+    } else {
+        unreachable()
+    }
+}
+
+// Khronos libktx 4.4.2 initializes its global Basis tables with a plain static
+// boolean. Serialize that first call before allowing simultaneous transcodes.
+// After successful initialization, each request only owns its own texture.
+priv unsafe fn transcode_texture(handle: CPtr<CVoid>, transcode: Transcode): i32 {
+    // KTX_TTF_RGBA32 = 13, four independent unsigned 8-bit channels.
+    if WARM.load() {
+        return transcode(handle, 13, 0)
+    }
+    let _lock = lock_basis()
+    let status = transcode(handle, 13, 0)
+    if status == 0 {
+        WARM.store(true)
+    }
+    status
+}
+
+/// True when a native KTX Software provider exports the required Basis decoding ABI.
+fn basis_available(): bool {
+    if arch != Arch.Wasm32 {
+        open_provider().is_ok()
+    } else {
+        false
+    }
+}
+
+priv struct Texture {
+    handle: CPtr<CVoid>,
+    destroy: Destroy,
+}
+
+Texture : Drop {
+    fn drop(&mut self) {
+        unsafe { (self.destroy)(self.handle) }
+    }
+}
+
+// Input has already passed the bounded Carrot header, DFD, level and Basis global-data checks.
+// Own the texture only for one call, then return an independent pixel copy.
+fn transcode_basis_rgba(
+    data: [u8],
+    mip: u32,
+    expected: usize,
+    encoding: Ktx2Encoding,
+    channel0: u8,
+    channel1: u8,
+): Result<List<u8>, ImageError> {
+    if arch != Arch.Wasm32 {
+        let provider = open_provider()?
+        unsafe {
+            let mut handle = CPtr<CVoid>.null()
+            let status = (provider.create)(&data[0] as CPtr<u8>, data.len(), 1, &mut handle as CPtr<CPtr<CVoid>>)
+            if status != 0 || handle.is_null() {
+                return Result.Err(ImageError.InvalidData(format("libktx rejected the KTX2 texture (error {})", status)))
+            }
+            let texture = Texture { handle: handle, destroy: provider.destroy }
+            let status = transcode_texture(texture.handle, provider.transcode)
+            if status != 0 {
+                return Result.Err(
+                    ImageError.InvalidData(format("libktx could not transcode the Basis payload (error {})", status)),
+                )
+            }
+            let mut offset: usize = 0
+            let status = (provider.image_offset)(texture.handle, mip, 0, 0, &mut offset as CPtr<usize>)
+            let size = (provider.size)(texture.handle)
+            let pixels = (provider.data)(texture.handle)
+            if status != 0 || offset > size || expected > size - offset || pixels.is_null() {
+                return Result.Err(ImageError.InvalidData(String.from("libktx returned an invalid RGBA level")))
+            }
+            let mut bytes =
+                copy_from_ptr(pixels + offset, expected)
+                orelse return Result.Err(ImageError.LimitExceeded(String.from("cannot address Basis RGBA raster")))
+            let rr =
+                (encoding == Ktx2Encoding.Etc1s && channel0 == 3)
+                || (encoding == Ktx2Encoding.Uastc && (channel0 == 4 || channel0 == 5))
+            let rg_from_ra =
+                (encoding == Ktx2Encoding.Etc1s && channel0 == 3 && channel1 == 4)
+                || (encoding == Ktx2Encoding.Uastc && channel0 == 5)
+            if rr {
+                for i in 0..expected / 4 {
+                    let at = i * 4
+                    bytes[at + 1] = if rg_from_ra { bytes[at + 3] } else { 0 }
+                    bytes[at + 2] = 0
+                    bytes[at + 3] = 255
+                }
+            }
+            Result.Ok(bytes)
+        }
+    } else {
+        Result.Err(unavailable())
+    }
+}

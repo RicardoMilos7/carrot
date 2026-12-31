@@ -1209,23 +1209,32 @@ priv const LCMS_TYPE_RGBA_8: u32 = 262297
 priv const LCMS_INTENT_RELATIVE_COLORIMETRIC: u32 = 1
 
 priv fn open_lcms2(): Result<Library, LibraryError> {
-    if os == Os.MacOs {
-        let brew = if arch == Arch.Aarch64 {
-            "/opt/homebrew/lib/liblcms2.2.dylib"
+    if arch != Arch.Wasm32 {
+        if os == Os.MacOs {
+            let brew = if arch == Arch.Aarch64 {
+                "/opt/homebrew/lib/liblcms2.2.dylib"
+            } else {
+                "/usr/local/lib/liblcms2.2.dylib"
+            }
+            match Library.open(brew) {
+                Result.Ok(lib) => Result.Ok(lib),
+                Result.Err(_) => Library.open_system("liblcms2.2.dylib"),
+            }
+        } else if os == Os.Windows {
+            match Library.open_system("lcms2.dll") {
+                Result.Ok(lib) => Result.Ok(lib),
+                Result.Err(_) => Library.open_system("liblcms2-2.dll"),
+            }
         } else {
-            "/usr/local/lib/liblcms2.2.dylib"
-        }
-        match Library.open(brew) {
-            Result.Ok(lib) => Result.Ok(lib),
-            Result.Err(_) => Library.open_system("liblcms2.2.dylib"),
-        }
-    } else if os == Os.Windows {
-        match Library.open_system("lcms2.dll") {
-            Result.Ok(lib) => Result.Ok(lib),
-            Result.Err(_) => Library.open_system("liblcms2-2.dll"),
+            Library.open_system("liblcms2.so.2")
         }
     } else {
-        Library.open_system("liblcms2.so.2")
+        Result.Err(
+            LibraryError.Open {
+                library: String.from("liblcms2"),
+                message: String.from("not available on WebAssembly"),
+            },
+        )
     }
 }
 
@@ -1236,102 +1245,112 @@ priv fn open_lcms2(): Result<Library, LibraryError> {
 /// let _avail: bool = littlecms_available()
 /// ```
 fn littlecms_available(): bool {
-    open_lcms2().is_ok()
+    if arch != Arch.Wasm32 {
+        open_lcms2().is_ok()
+    } else {
+        false
+    }
 }
 
 priv fn convert_via_littlecms(img: &Image, src: &IccProfile, dst: &IccProfile): Result<Image, ImageError> {
-    let lib = match open_lcms2() {
-        Result.Ok(l) => l,
-        Result.Err(_) => return Result.Err(
-            ImageError.Unsupported(
-                "Little CMS (liblcms2) is not installed on this host; use ColorProvider.BuiltIn or install lcms2".to_string(),
+    if arch != Arch.Wasm32 {
+        let lib = match open_lcms2() {
+            Result.Ok(l) => l,
+            Result.Err(_) => return Result.Err(
+                ImageError.Unsupported(
+                    "Little CMS (liblcms2) is not installed on this host; use ColorProvider.BuiltIn or install lcms2".to_string(),
+                ),
             ),
-        ),
-    }
-    unsafe {
-        let open_mem = lib
-            .symbol("cmsOpenProfileFromMem")
-            .map_err(|e| ImageError.Unsupported(format("lcms2 symbol error: {}", e)))? as c fn(
-            CPtr<u8>,
-            u32,
-        ): CPtr<CVoid>
-        let create_xform = lib
-            .symbol("cmsCreateTransform")
-            .map_err(|e| ImageError.Unsupported(format("lcms2 symbol error: {}", e)))? as c fn(
-            CPtr<CVoid>,
-            u32,
-            CPtr<CVoid>,
-            u32,
-            u32,
-            u32,
-        ): CPtr<CVoid>
-        let do_xform = lib
-            .symbol("cmsDoTransform")
-            .map_err(|e| ImageError.Unsupported(format("lcms2 symbol error: {}", e)))? as c fn(
-            CPtr<CVoid>,
-            CPtr<u8>,
-            CPtr<u8>,
-            u32,
-        )
-        let del_xform = lib
-            .symbol("cmsDeleteTransform")
-            .map_err(|e| ImageError.Unsupported(format("lcms2 symbol error: {}", e)))? as c fn(CPtr<CVoid>)
-        let close_prof = lib
-            .symbol("cmsCloseProfile")
-            .map_err(|e| ImageError.Unsupported(format("lcms2 symbol error: {}", e)))? as c fn(CPtr<CVoid>): i32
-
-        let src_h = open_mem((&src.raw[0]) as CPtr<u8>, src.raw.len() as u32)
-        if src_h.is_null() {
-            return Result.Err(ImageError.InvalidData("lcms2 rejected source ICC profile".to_string()))
         }
-        let dst_h = open_mem((&dst.raw[0]) as CPtr<u8>, dst.raw.len() as u32)
-        if dst_h.is_null() {
-            let _ = close_prof(src_h)
-            return Result.Err(ImageError.InvalidData("lcms2 rejected destination ICC profile".to_string()))
-        }
+        unsafe {
+            let open_mem = lib
+                .symbol("cmsOpenProfileFromMem")
+                .map_err(|e| ImageError.Unsupported(format("lcms2 symbol error: {}", e)))? as c fn(
+                CPtr<u8>,
+                u32,
+            ): CPtr<CVoid>
+            let create_xform = lib
+                .symbol("cmsCreateTransform")
+                .map_err(|e| ImageError.Unsupported(format("lcms2 symbol error: {}", e)))? as c fn(
+                CPtr<CVoid>,
+                u32,
+                CPtr<CVoid>,
+                u32,
+                u32,
+                u32,
+            ): CPtr<CVoid>
+            let do_xform = lib
+                .symbol("cmsDoTransform")
+                .map_err(|e| ImageError.Unsupported(format("lcms2 symbol error: {}", e)))? as c fn(
+                CPtr<CVoid>,
+                CPtr<u8>,
+                CPtr<u8>,
+                u32,
+            )
+            let del_xform = lib
+                .symbol("cmsDeleteTransform")
+                .map_err(|e| ImageError.Unsupported(format("lcms2 symbol error: {}", e)))? as c fn(CPtr<CVoid>)
+            let close_prof = lib
+                .symbol("cmsCloseProfile")
+                .map_err(|e| ImageError.Unsupported(format("lcms2 symbol error: {}", e)))? as c fn(CPtr<CVoid>): i32
 
-        let fmt: u32 = match img.color_type {
-            ColorType.Gray8 => LCMS_TYPE_GRAY_8,
-            ColorType.Rgb8 => LCMS_TYPE_RGB_8,
-            ColorType.Rgba8 => LCMS_TYPE_RGBA_8,
-            ColorType.GrayAlpha8 => LCMS_TYPE_GRAY_8,
-        }
-
-        let xform = create_xform(src_h, fmt, dst_h, fmt, LCMS_INTENT_RELATIVE_COLORIMETRIC, 0)
-        if xform.is_null() {
-            let _ = close_prof(dst_h)
-            let _ = close_prof(src_h)
-            return Result.Err(ImageError.Unsupported("lcms2 could not create color transform".to_string()))
-        }
-
-        let pixels = (img.width as usize) * (img.height as usize)
-        let mut out_data = img.data.clone()
-        if img.color_type == ColorType.GrayAlpha8 {
-            let mut gray_in = List<u8>.with_capacity(pixels)
-            let mut gray_out = List<u8>.with_capacity(pixels)
-            for p in 0..pixels {
-                gray_in.push(img.data[p * 2])
-                gray_out.push(0)
+            let src_h = open_mem((&src.raw[0]) as CPtr<u8>, src.raw.len() as u32)
+            if src_h.is_null() {
+                return Result.Err(ImageError.InvalidData("lcms2 rejected source ICC profile".to_string()))
             }
-            do_xform(xform, (&gray_in[0]) as CPtr<u8>, (&mut gray_out[0]) as CPtr<u8>, pixels as u32)
-            for p in 0..pixels {
-                out_data[p * 2] = gray_out[p]
-                out_data[p * 2 + 1] = img.data[p * 2 + 1]
+            let dst_h = open_mem((&dst.raw[0]) as CPtr<u8>, dst.raw.len() as u32)
+            if dst_h.is_null() {
+                let _ = close_prof(src_h)
+                return Result.Err(ImageError.InvalidData("lcms2 rejected destination ICC profile".to_string()))
             }
-        } else {
-            do_xform(xform, (&img.data[0]) as CPtr<u8>, (&mut out_data[0]) as CPtr<u8>, pixels as u32)
-            // Guarantee verbatim alpha preservation regardless of lcms2 flags.
-            if img.color_type == ColorType.Rgba8 {
+
+            let fmt: u32 = match img.color_type {
+                ColorType.Gray8 => LCMS_TYPE_GRAY_8,
+                ColorType.Rgb8 => LCMS_TYPE_RGB_8,
+                ColorType.Rgba8 => LCMS_TYPE_RGBA_8,
+                ColorType.GrayAlpha8 => LCMS_TYPE_GRAY_8,
+            }
+
+            let xform = create_xform(src_h, fmt, dst_h, fmt, LCMS_INTENT_RELATIVE_COLORIMETRIC, 0)
+            if xform.is_null() {
+                let _ = close_prof(dst_h)
+                let _ = close_prof(src_h)
+                return Result.Err(ImageError.Unsupported("lcms2 could not create color transform".to_string()))
+            }
+
+            let pixels = (img.width as usize) * (img.height as usize)
+            let mut out_data = img.data.clone()
+            if img.color_type == ColorType.GrayAlpha8 {
+                let mut gray_in = List<u8>.with_capacity(pixels)
+                let mut gray_out = List<u8>.with_capacity(pixels)
                 for p in 0..pixels {
-                    out_data[p * 4 + 3] = img.data[p * 4 + 3]
+                    gray_in.push(img.data[p * 2])
+                    gray_out.push(0)
+                }
+                do_xform(xform, (&gray_in[0]) as CPtr<u8>, (&mut gray_out[0]) as CPtr<u8>, pixels as u32)
+                for p in 0..pixels {
+                    out_data[p * 2] = gray_out[p]
+                    out_data[p * 2 + 1] = img.data[p * 2 + 1]
+                }
+            } else {
+                do_xform(xform, (&img.data[0]) as CPtr<u8>, (&mut out_data[0]) as CPtr<u8>, pixels as u32)
+                // Guarantee verbatim alpha preservation regardless of lcms2 flags.
+                if img.color_type == ColorType.Rgba8 {
+                    for p in 0..pixels {
+                        out_data[p * 4 + 3] = img.data[p * 4 + 3]
+                    }
                 }
             }
-        }
 
-        del_xform(xform)
-        let _ = close_prof(dst_h)
-        let _ = close_prof(src_h)
-        Result.Ok(Image { width: img.width, height: img.height, color_type: img.color_type, data: out_data })
+            del_xform(xform)
+            let _ = close_prof(dst_h)
+            let _ = close_prof(src_h)
+            Result.Ok(Image { width: img.width, height: img.height, color_type: img.color_type, data: out_data })
+        }
+    } else {
+        Result.Err(
+            ImageError.Unsupported(String.from("Little CMS is unavailable on WebAssembly; use ColorProvider.BuiltIn")),
+        )
     }
 }
 

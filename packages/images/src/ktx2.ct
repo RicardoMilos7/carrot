@@ -1,0 +1,851 @@
+//! Bounded KTX 2.0 texture inspection and explicit raster decoding.
+
+use compress.ZstdReader
+
+use color.ColorType
+use errors.ImageError
+use image.{Image, Limits}
+use ktx2_basis.{basis_available, transcode_basis_rgba}
+use zlib.zlib_decompress
+
+priv const HEADER_BYTES: usize = 80
+priv const LEVEL_BYTES: usize = 24
+priv const MAGIC: [u8; 12] = [171, 75, 84, 88, 32, 50, 48, 187, 13, 10, 26, 10]
+
+/// Independent bounds for encoded input, metadata and the decoded texture budget.
+/// The image budget covers the whole mip chain, including all layers and faces.
+struct Ktx2Limits : Copy, Clone, Eq, Debug {
+    /// Maximum dimensions and cumulative decoded/expanded byte counts.
+    image: Limits,
+    /// Maximum accepted serialized file size.
+    max_file_bytes: usize,
+    /// Maximum combined data descriptor, key/value and supercompression global bytes.
+    max_metadata_bytes: usize,
+    /// Maximum array length, with a non-array texture counting as one.
+    max_layers: u32,
+    /// Maximum depth, with a non-volume texture counting as one.
+    max_depth: u32,
+    /// Maximum number of mip levels stored in the file.
+    max_levels: u32,
+}
+
+Ktx2Limits {
+    /// Default limits: 256 MiB encoded/decoded, 8 MiB metadata, 256 layers/depth, 32 levels.
+    fn default(): Ktx2Limits {
+        Ktx2Limits {
+            image: Limits.default(),
+            max_file_bytes: 256 * 1024 * 1024,
+            max_metadata_bytes: 8 * 1024 * 1024,
+            max_layers: 256,
+            max_depth: 256,
+            max_levels: 32,
+        }
+    }
+
+    /// Keep the texture-specific defaults while applying a caller's image limits.
+    fn with_image(image: Limits): Ktx2Limits {
+        let mut limits = Ktx2Limits.default()
+        limits.image = image
+        limits
+    }
+}
+
+/// Pixel encoding according to the Vulkan format or Khronos data-format descriptor.
+enum Ktx2Encoding : Copy, Clone, Eq, Debug {
+    /// One normalized unsigned red channel.
+    R8,
+    /// Two normalized unsigned red/green channels.
+    Rg8,
+    /// Three 8-bit RGB channels, with the original transfer function.
+    Rgb8,
+    /// Four 8-bit RGBA channels, with the original transfer function.
+    Rgba8,
+    /// Four 8-bit BGRA channels, with the original transfer function.
+    Bgra8,
+    /// Basis Universal ETC1S / BasisLZ.
+    Etc1s,
+    /// Basis Universal LDR UASTC.
+    Uastc,
+    /// A format the metadata reader can describe but the raster decoder cannot interpret.
+    Other,
+}
+
+/// Supercompression used by the KTX2 level payloads.
+enum Ktx2Supercompression : Copy, Clone, Eq, Debug {
+    None,
+    BasisLz,
+    Zstandard,
+    Zlib,
+}
+
+/// One mip in base-to-smallest order, with a range into the original encoded input.
+struct Ktx2Level : Copy, Clone, Eq, Debug {
+    /// Logical width in texels.
+    width: u32,
+    /// Logical height in texels (one for a 1D surface).
+    height: u32,
+    /// Logical depth in slices (one for a non-volume texture).
+    depth: u32,
+    /// Byte offset from the beginning of the file.
+    offset: usize,
+    /// Serialized size, inclusive of all layer and face data at this level.
+    byte_length: usize,
+    /// Expanded level size; zero for ETC1S, whose BasisLZ slices are not a raster.
+    uncompressed_byte_length: usize,
+}
+
+/// Inspected KTX2 headers and level ranges. This does not transcode or allocate pixels.
+struct Ktx2Info : Clone, Eq, Debug {
+    /// Base width in texels.
+    width: u32,
+    /// Base height in texels (the header's zero means a 1D texture).
+    height: u32,
+    /// Base depth of a volume; zero means this is not a volume.
+    depth: u32,
+    /// An array's length; zero means this is not an array.
+    layers: u32,
+    /// One for ordinary textures or six for a cubemap.
+    faces: u32,
+    /// VK_FORMAT value; zero means the DFD describes the format.
+    vk_format: u32,
+    /// Khronos DFD color model.
+    color_model: u8,
+    /// Khronos DFD color primaries (for example 0 unspecified or 1 BT.709).
+    color_primaries: u8,
+    /// Khronos DFD transfer function (for example 1 linear or 2 sRGB).
+    transfer_function: u8,
+    /// The DFD says the RGB channels have already been multiplied by alpha.
+    premultiplied: bool,
+    /// Logical X axis points left according to KTXorientation.
+    right_to_left: bool,
+    /// Logical Y axis points up according to KTXorientation.
+    bottom_up: bool,
+    /// KTXswizzle is absent or exactly rgba.
+    identity_swizzle: bool,
+    /// Number of samples in the basic DFD.
+    samples: u32,
+    /// First DFD channel identifier (its meaning depends on color_model).
+    channel0: u8,
+    /// Second DFD channel identifier, or 255 when absent.
+    channel1: u8,
+    /// Parsed encoding, including the Basis Universal variant where applicable.
+    encoding: Ktx2Encoding,
+    /// Compression around the level representation.
+    supercompression: Ktx2Supercompression,
+    /// A zero levelCount asks the consumer to generate the unstored mip levels.
+    generate_mips: bool,
+    /// Stored levels; level zero is the largest.
+    levels: List<Ktx2Level>,
+    priv swizzle: [u8; 4],
+}
+
+Ktx2Info {
+    /// Whether this texture contains ETC1S or LDR UASTC Basis Universal data.
+    fn is_basis(&self): bool {
+        self.encoding == Ktx2Encoding.Etc1s || self.encoding == Ktx2Encoding.Uastc
+    }
+
+    /// Whether the texture meets the structural KHR_texture_basisu material profile.
+    /// A material loader must separately check its color usage against the DFD.
+    fn is_gltf_basis(&self): bool {
+        if !self.is_basis()
+            || self.width % 4 != 0
+            || self.height == 0
+            || self.height % 4 != 0
+            || self.depth != 0
+            || self.layers != 0
+            || self.faces != 1
+            || self.premultiplied
+            || self.right_to_left
+            || self.bottom_up
+            || !self.identity_swizzle {
+            return false
+        }
+        if self.encoding == Ktx2Encoding.Etc1s {
+            (self.samples == 1 && (self.channel0 == 0 || self.channel0 == 3))
+                || (
+                    self.samples == 2
+                        && ((self.channel0 == 0 && self.channel1 == 15) || (self.channel0 == 3 && self.channel1 == 4))
+                )
+        } else {
+            self.samples == 1 && (self.channel0 == 0 || self.channel0 == 3 || self.channel0 == 4 || self.channel0 == 6)
+        }
+    }
+
+    /// Whether the installed decoder can rasterize this encoding on this target.
+    /// This is a capability check, not a guarantee that malformed pixel bitstreams decode.
+    fn can_decode_rgba(&self): bool {
+        if self.layers != 0 || self.depth != 0 || self.faces != 1 || self.premultiplied {
+            return false
+        }
+        if self.is_basis() {
+            return basis_available()
+        }
+        raster_channels(self.encoding) != 0
+    }
+}
+
+priv struct ByteRange {
+    start: usize,
+    count: usize,
+}
+
+ByteRange {
+    priv fn end(&self): usize {
+        self.start + self.count
+    }
+}
+
+priv struct Descriptor {
+    color_model: u8,
+    primaries: u8,
+    transfer: u8,
+    premultiplied: bool,
+    block_width: u32,
+    block_height: u32,
+    block_depth: u32,
+    block_time: u32,
+    block_bytes: u32,
+    samples: u32,
+    channel0: u8,
+    channel1: u8,
+}
+
+priv struct KeyValues {
+    flip_x: bool,
+    flip_y: bool,
+    swizzle: [u8; 4],
+}
+
+fn ktx2_magic(data: [u8]): bool {
+    if data.len() < 12 {
+        return false
+    }
+    for i in (0 as usize)..12 {
+        if data[i] != MAGIC[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn invalid(message: str): ImageError {
+    ImageError.InvalidData(message.to_string())
+}
+
+priv fn limited(message: str): ImageError {
+    ImageError.LimitExceeded(message.to_string())
+}
+
+priv fn u16_at(data: [u8], at: usize): u16 {
+    (data[at] as u16) | ((data[at + 1] as u16) << 8)
+}
+
+priv fn u32_at(data: [u8], at: usize): u32 {
+    (u16_at(data, at) as u32) | ((u16_at(data, at + 2) as u32) << 16)
+}
+
+priv fn u64_at(data: [u8], at: usize): u64 {
+    (u32_at(data, at) as u64) | ((u32_at(data, at + 4) as u64) << 32)
+}
+
+priv fn checked_range(start: u64, count: u64, len: usize): Result<ByteRange, ImageError> {
+    let len64 = len as u64
+    if start > len64 || count > len64 - start {
+        return Result.Err(ImageError.UnexpectedEof(String.from("KTX2 range extends past the input")))
+    }
+    Result.Ok(ByteRange { start: start as usize, count: count as usize })
+}
+
+priv fn optional_range(start: u64, count: u64, len: usize): Result<ByteRange, ImageError> {
+    if count == 0 && start != 0 {
+        return Result.Err(invalid("nonzero KTX2 offset for an empty section"))
+    }
+    checked_range(start, count, len)
+}
+
+priv fn validate_descriptor(data: [u8]): Result<Descriptor, ImageError> {
+    if data.len() < 28 || data.len() % 4 != 0 || (u32_at(data, 0) as usize) != data.len() {
+        return Result.Err(invalid("malformed KTX2 data format descriptor size"))
+    }
+    let basic = u16_at(data, 10) as usize
+    if u32_at(data, 4) != 0 || u16_at(data, 8) != 2 || basic < 24 || basic > data.len() - 4 || (basic - 24) % 16 != 0 {
+        return Result.Err(invalid("malformed KTX2 basic data format block"))
+    }
+    let mut at = 4 + basic
+    while at < data.len() {
+        if data.len() - at < 8 {
+            return Result.Err(invalid("truncated KTX2 data format block"))
+        }
+        let count = u16_at(data, at + 6) as usize
+        if count < 8 || count % 4 != 0 || count > data.len() - at {
+            return Result.Err(invalid("malformed additional KTX2 data format block"))
+        }
+        at = at + count
+    }
+    let samples = ((basic - 24) / 16) as u32
+    Result.Ok(Descriptor {
+        color_model: data[12],
+        primaries: data[13],
+        transfer: data[14],
+        premultiplied: (data[15] & 1) != 0,
+        block_width: (data[16] as u32) + 1,
+        block_height: (data[17] as u32) + 1,
+        block_depth: (data[18] as u32) + 1,
+        block_time: (data[19] as u32) + 1,
+        block_bytes: data[20] as u32,
+        samples: samples,
+        channel0: if samples > 0 { data[31] & 15 } else { 255 },
+        channel1: if samples > 1 { data[47] & 15 } else { 255 },
+    })
+}
+
+priv fn bytes_before(a: [u8], b: [u8]): bool {
+    for i in 0..a.len().min(b.len()) {
+        if a[i] != b[i] {
+            return a[i] < b[i]
+        }
+    }
+    a.len() < b.len()
+}
+
+priv fn swizzle_channel(letter: u8): bool {
+    letter == 114 || letter == 103 || letter == 98 || letter == 97 || letter == 48 || letter == 49
+}
+
+priv fn key_values(data: [u8], dimensions: usize, faces: u32): Result<KeyValues, ImageError> {
+    let mut meta = KeyValues { flip_x: false, flip_y: false, swizzle: [114, 103, 98, 97] }
+    let mut cursor: usize = 0
+    let mut previous_start: usize = 0
+    let mut previous_end: usize = 0
+    while cursor < data.len() {
+        if data.len() - cursor < 4 {
+            return Result.Err(invalid("truncated KTX2 key/value size"))
+        }
+        let size = u32_at(data, cursor) as usize
+        cursor = cursor + 4
+        if size < 2 || size > data.len() - cursor {
+            return Result.Err(invalid("invalid KTX2 key/value size"))
+        }
+        let end = cursor + size
+        let mut delimiter = cursor
+        while delimiter < end && data[delimiter] != 0 {
+            delimiter = delimiter + 1
+        }
+        if delimiter == cursor || delimiter == end {
+            return Result.Err(invalid("missing or empty KTX2 metadata key"))
+        }
+        let key = data[cursor..delimiter]
+        if previous_end > previous_start && !bytes_before(data[previous_start..previous_end], key) {
+            return Result.Err(invalid("unsorted or duplicate KTX2 metadata key"))
+        }
+        previous_start = cursor
+        previous_end = delimiter
+        let value = data[delimiter + 1..end]
+        if eq_bytes(key, "KTXorientation".as_bytes()) {
+            if value.len() != dimensions + 1
+                || value[dimensions] != 0
+                || (value[0] != 114 && value[0] != 108)
+                || (dimensions >= 2 && value[1] != 100 && value[1] != 117)
+                || (dimensions == 3 && value[2] != 111 && value[2] != 105) {
+                return Result.Err(invalid("invalid KTX2 orientation"))
+            }
+            meta.flip_x = value[0] == 108
+            meta.flip_y = dimensions >= 2 && value[1] == 117
+            if faces == 6 && (meta.flip_x || meta.flip_y) {
+                return Result.Err(invalid("KTX2 cubemaps must use rd orientation"))
+            }
+        } else if eq_bytes(key, "KTXswizzle".as_bytes()) {
+            if value.len() != 5 || value[4] != 0 {
+                return Result.Err(invalid("invalid KTX2 swizzle"))
+            }
+            for i in (0 as usize)..4 {
+                if !swizzle_channel(value[i]) {
+                    return Result.Err(invalid("invalid KTX2 swizzle channel"))
+                }
+                meta.swizzle[i] = value[i]
+            }
+        }
+        let padding = (4 - (size % 4)) % 4
+        if padding > data.len() - end {
+            return Result.Err(invalid("truncated KTX2 metadata padding"))
+        }
+        for i in end..end + padding {
+            if data[i] != 0 {
+                return Result.Err(invalid("nonzero KTX2 metadata padding"))
+            }
+        }
+        cursor = end + padding
+    }
+    Result.Ok(meta)
+}
+
+priv fn eq_bytes(a: [u8], b: [u8]): bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn raster_channels(encoding: Ktx2Encoding): usize {
+    match encoding {
+        Ktx2Encoding.R8 => 1,
+        Ktx2Encoding.Rg8 => 2,
+        Ktx2Encoding.Rgb8 => 3,
+        Ktx2Encoding.Rgba8 | Ktx2Encoding.Bgra8 => 4,
+        _ => 0,
+    }
+}
+
+priv fn encoding_of(vk_format: u32, model: u8): Ktx2Encoding {
+    match vk_format {
+        0 => if model == 163 {
+            Ktx2Encoding.Etc1s
+        } else if model == 166 {
+            Ktx2Encoding.Uastc
+        } else {
+            Ktx2Encoding.Other
+        }
+        9 | 15 => Ktx2Encoding.R8,
+        16 | 22 => Ktx2Encoding.Rg8,
+        23 | 29 => Ktx2Encoding.Rgb8,
+        37 | 43 => Ktx2Encoding.Rgba8,
+        44 | 50 => Ktx2Encoding.Bgra8,
+        _ => Ktx2Encoding.Other,
+    }
+}
+
+priv fn budget_mul(a: u64, b: u64, limit: u64): Result<u64, ImageError> {
+    if b != 0 && a > limit / b {
+        return Result.Err(limited("KTX2 level exceeds the byte budget"))
+    }
+    Result.Ok(a * b)
+}
+
+priv fn blocks(extent: u32, block: u32): u64 {
+    ((extent as u64) + (block as u64) - 1) / (block as u64)
+}
+
+priv fn align_padding(at: usize, alignment: usize): usize {
+    (alignment - (at % alignment)) % alignment
+}
+
+priv fn mip_alignment(block: u32): usize {
+    let size = block.max(1) as usize
+    if size % 4 == 0 {
+        size
+    } else if size % 2 == 0 {
+        2 * size
+    } else {
+        4 * size
+    }
+}
+
+// ETC1S global metadata precedes entropy-coded slices. Check its image descriptors against
+// the correct mip, not the whole input, before a native library sees any bytes.
+priv fn verify_basis_global(
+    data: [u8],
+    levels: &List<Ktx2Level>,
+    layers: u32,
+    faces: u32,
+    has_second_slice: bool,
+): Result<(), ImageError> {
+    if data.len() < 20 || u16_at(data, 0) == 0 || u16_at(data, 2) == 0 {
+        return Result.Err(invalid("missing KTX2 BasisLZ codebooks"))
+    }
+    let mut at: usize = 20
+    for level in 0..levels.len() {
+        let image_count = (layers.max(1) as u64) * (faces as u64) * (levels[level].depth as u64)
+        if image_count > ((data.len() - at) / 20) as u64 {
+            return Result.Err(invalid("truncated KTX2 BasisLZ image descriptors"))
+        }
+        let size = levels[level].byte_length as u64
+        for _ in 0..(image_count as usize) {
+            let rgb = u32_at(data, at + 4) as u64
+            let rgb_len = u32_at(data, at + 8) as u64
+            let alpha = u32_at(data, at + 12) as u64
+            let alpha_len = u32_at(data, at + 16) as u64
+            if rgb_len == 0
+                || rgb > size
+                || rgb_len > size - rgb
+                || (has_second_slice && alpha_len == 0)
+                || (!has_second_slice && (alpha != 0 || alpha_len != 0))
+                || alpha > size
+                || alpha_len > size - alpha
+                || (alpha_len != 0 && rgb < alpha + alpha_len && alpha < rgb + rgb_len) {
+                return Result.Err(invalid("invalid KTX2 BasisLZ image slice"))
+            }
+            at = at + 20
+        }
+    }
+    let endpoints = u32_at(data, 4) as u64
+    let selectors = u32_at(data, 8) as u64
+    let tables = u32_at(data, 12) as u64
+    let extended = u32_at(data, 16) as u64
+    if endpoints == 0
+        || selectors == 0
+        || tables == 0
+        || (data.len() - at) as u64 != endpoints + selectors + tables + extended {
+        return Result.Err(invalid("KTX2 BasisLZ global section length disagrees with its codebooks"))
+    }
+    Result.Ok(())
+}
+
+/// Read a KTX2 texture header and its validated mip ranges without allocating texels.
+///
+/// ```carrot
+/// use images.ktx2_info
+/// assert(ktx2_info("not a KTX2 texture".as_bytes()).is_err())
+/// ```
+fn ktx2_info(data: [u8], limits: Ktx2Limits = Ktx2Limits.default()): Result<Ktx2Info, ImageError> {
+    if data.len() > limits.max_file_bytes {
+        return Result.Err(limited("KTX2 file exceeds the encoded byte limit"))
+    }
+    if data.len() < HEADER_BYTES {
+        return Result.Err(ImageError.UnexpectedEof(String.from("truncated KTX2 header")))
+    }
+    if !ktx2_magic(data) {
+        return Result.Err(invalid("invalid KTX2 signature"))
+    }
+    let vk_format = u32_at(data, 12)
+    let type_size = u32_at(data, 16)
+    let width = u32_at(data, 20)
+    let height = u32_at(data, 24)
+    let depth = u32_at(data, 28)
+    let layers = u32_at(data, 32)
+    let faces = u32_at(data, 36)
+    let declared_levels = u32_at(data, 40)
+    let count = declared_levels.max(1)
+    let scheme = match u32_at(data, 44) {
+        0 => Ktx2Supercompression.None,
+        1 => Ktx2Supercompression.BasisLz,
+        2 => Ktx2Supercompression.Zstandard,
+        3 => Ktx2Supercompression.Zlib,
+        _ => return Result.Err(ImageError.Unsupported(String.from("unknown KTX2 supercompression scheme"))),
+    }
+    if width == 0
+        || (height == 0 && depth != 0)
+        || (faces != 1 && faces != 6)
+        || (faces == 6 && (width != height || depth != 0))
+        || (type_size != 1 && type_size != 2 && type_size != 4 && type_size != 8) {
+        return Result.Err(invalid("invalid KTX2 dimensions, face count or type size"))
+    }
+    if width > limits.image.max_width
+        || height.max(1) > limits.image.max_height
+        || depth.max(1) > limits.max_depth
+        || layers.max(1) > limits.max_layers
+        || count > limits.max_levels {
+        return Result.Err(limited("KTX2 dimensions or level count exceed limits"))
+    }
+    // A u32 extent has at most 32 non-empty mip levels.
+    let mut max_extent = width.max(height).max(depth)
+    let mut max_levels: u32 = 1
+    while max_extent > 1 {
+        max_extent = max_extent / 2
+        max_levels = max_levels + 1
+    }
+    if count > max_levels {
+        return Result.Err(invalid("KTX2 mip chain extends past its last texel"))
+    }
+    let index_end = HEADER_BYTES + (count as usize) * LEVEL_BYTES
+    if index_end > data.len() {
+        return Result.Err(ImageError.UnexpectedEof(String.from("truncated KTX2 level index")))
+    }
+
+    let dfd = checked_range(u32_at(data, 48) as u64, u32_at(data, 52) as u64, data.len())?
+    let kvd = optional_range(u32_at(data, 56) as u64, u32_at(data, 60) as u64, data.len())?
+    let sgd = optional_range(u64_at(data, 64), u64_at(data, 72), data.len())?
+    let max_meta = limits.max_metadata_bytes
+    if dfd.count > max_meta || kvd.count > max_meta - dfd.count || sgd.count > max_meta - dfd.count - kvd.count {
+        return Result.Err(limited("KTX2 metadata exceeds the byte limit"))
+    }
+    if dfd.start != index_end || (kvd.count != 0 && kvd.start != dfd.end()) {
+        return Result.Err(invalid("misplaced KTX2 data format or key/value section"))
+    }
+    let meta_end = if kvd.count > 0 { kvd.end() } else { dfd.end() }
+    let mut payload_start = meta_end
+    if scheme == Ktx2Supercompression.BasisLz {
+        let pad = align_padding(meta_end, 8)
+        if sgd.count == 0 || pad > data.len() - meta_end || sgd.start != meta_end + pad {
+            return Result.Err(invalid("misplaced KTX2 BasisLZ global data"))
+        }
+        for i in meta_end..sgd.start {
+            if data[i] != 0 {
+                return Result.Err(invalid("nonzero KTX2 global data padding"))
+            }
+        }
+        payload_start = sgd.end()
+    } else if sgd.count != 0 {
+        return Result.Err(invalid("unexpected KTX2 supercompression global data"))
+    }
+
+    let descriptor = validate_descriptor(data[dfd.start..dfd.end()])?
+    let encoding = encoding_of(vk_format, descriptor.color_model)
+    let raw_channels = raster_channels(encoding)
+    if raw_channels != 0
+        && (
+            descriptor.color_model != 1
+                || descriptor.block_width != 1
+                || descriptor.block_height != 1
+                || descriptor.block_depth != 1
+                || descriptor.block_time != 1
+                || (
+                    descriptor.block_bytes != raw_channels as u32
+                        && !(scheme != Ktx2Supercompression.None && descriptor.block_bytes == 0)
+                )
+                || type_size != 1
+                || descriptor.samples as usize != raw_channels
+        ) {
+        return Result.Err(invalid("KTX2 Vulkan format and color descriptor disagree"))
+    }
+    let etc1s = encoding == Ktx2Encoding.Etc1s
+    let uastc = encoding == Ktx2Encoding.Uastc
+    let block_format = descriptor.block_width != 1 || descriptor.block_height != 1 || descriptor.block_depth != 1
+    if (block_format && (height == 0 || declared_levels == 0 || (descriptor.block_depth > 1 && depth == 0)))
+        || (scheme == Ktx2Supercompression.BasisLz && !etc1s)
+        || (etc1s && (scheme != Ktx2Supercompression.BasisLz || descriptor.samples < 1 || descriptor.samples > 2))
+        || (
+            uastc
+                && (
+                    (scheme != Ktx2Supercompression.None && scheme != Ktx2Supercompression.Zstandard)
+                        || descriptor.samples != 1
+                        || (
+                            descriptor.block_bytes != 16
+                                && !(scheme == Ktx2Supercompression.Zstandard && descriptor.block_bytes == 0)
+                        )
+                )
+        )
+        || (
+            (etc1s || uastc)
+                && (
+                    type_size != 1
+                        || descriptor.block_width != 4
+                        || descriptor.block_height != 4
+                        || descriptor.block_depth != 1
+                        || descriptor.block_time != 1
+                )
+        ) {
+        return Result.Err(invalid("inconsistent KTX2 block or Basis encoding"))
+    }
+    let dimensions: usize = if depth > 0 { 3 } else if height > 0 { 2 } else { 1 }
+    let metadata = if kvd.count == 0 {
+        KeyValues { flip_x: false, flip_y: false, swizzle: [114, 103, 98, 97] }
+    } else {
+        key_values(data[kvd.start..kvd.end()], dimensions, faces)?
+    }
+
+    let budget = (limits.image.max_decoded_bytes as u64).min(isize.MAX as u64)
+    let mut expanded_remaining = budget
+    let mut rgba_remaining = budget
+    let images = (layers.max(1) as u64) * (faces as u64)
+    let mut levels = List<Ktx2Level>.with_capacity(count as usize)
+    let mut w = width
+    let mut h = height.max(1)
+    let mut z = depth.max(1)
+    for i in 0..(count as usize) {
+        let at = HEADER_BYTES + i * LEVEL_BYTES
+        let r = checked_range(u64_at(data, at), u64_at(data, at + 8), data.len())?
+        let expanded = u64_at(data, at + 16)
+        if r.count == 0
+            || r.start < payload_start
+            || (scheme == Ktx2Supercompression.None && expanded != r.count as u64)
+            || (etc1s && expanded != 0)
+            || (!etc1s && (expanded == 0 || expanded % images != 0)) {
+            return Result.Err(invalid("invalid KTX2 level lengths or offsets"))
+        }
+        if expanded > expanded_remaining {
+            return Result.Err(limited("KTX2 expanded mip chain exceeds the byte budget"))
+        }
+        expanded_remaining = expanded_remaining - expanded
+        let pixels = budget_mul((w as u64) * (h as u64), z as u64, rgba_remaining)?
+        let volume_rgba = budget_mul(pixels, 4, rgba_remaining)?
+        rgba_remaining = rgba_remaining - budget_mul(volume_rgba, images, rgba_remaining)?
+        let known_block_bytes = if uastc { 16 as u64 } else { raw_channels as u64 }
+        if known_block_bytes != 0 {
+            let expected = budget_mul(
+                blocks(w, descriptor.block_width) * blocks(h, descriptor.block_height),
+                blocks(z, descriptor.block_depth),
+                budget,
+            )?
+            let per_image = budget_mul(expected, known_block_bytes, budget)?
+            if expanded != budget_mul(per_image, images, budget)? {
+                return Result.Err(invalid("KTX2 level size disagrees with the texel layout"))
+            }
+        }
+        levels.push(Ktx2Level {
+            width: w,
+            height: h,
+            depth: z,
+            offset: r.start,
+            byte_length: r.count,
+            uncompressed_byte_length: expanded as usize,
+        })
+        w = (w / 2).max(1)
+        h = (h / 2).max(1)
+        z = (z / 2).max(1)
+    }
+    let alignment = if scheme == Ktx2Supercompression.None { mip_alignment(descriptor.block_bytes) } else { 1 }
+    for i in 0..levels.len() {
+        let level = levels[levels.len() - 1 - i]
+        let pad = align_padding(payload_start, alignment)
+        if pad > data.len() - payload_start || level.offset != payload_start + pad {
+            return Result.Err(invalid("overlapping, misaligned or out-of-order KTX2 levels"))
+        }
+        for j in payload_start..level.offset {
+            if data[j] != 0 {
+                return Result.Err(invalid("nonzero KTX2 mip padding"))
+            }
+        }
+        payload_start = level.offset + level.byte_length
+    }
+    if payload_start != data.len() {
+        return Result.Err(invalid("trailing bytes after the KTX2 mip chain"))
+    }
+    if etc1s {
+        verify_basis_global(data[sgd.start..sgd.end()], &levels, layers, faces, descriptor.samples == 2)?
+    }
+
+    let sw = metadata.swizzle
+    Result.Ok(Ktx2Info {
+        width: width,
+        height: height,
+        depth: depth,
+        layers: layers,
+        faces: faces,
+        vk_format: vk_format,
+        color_model: descriptor.color_model,
+        color_primaries: descriptor.primaries,
+        transfer_function: descriptor.transfer,
+        premultiplied: descriptor.premultiplied,
+        right_to_left: metadata.flip_x,
+        bottom_up: metadata.flip_y,
+        identity_swizzle: sw[0] == 114 && sw[1] == 103 && sw[2] == 98 && sw[3] == 97,
+        samples: descriptor.samples,
+        channel0: descriptor.channel0,
+        channel1: descriptor.channel1,
+        encoding: encoding,
+        supercompression: scheme,
+        generate_mips: declared_levels == 0,
+        levels: levels,
+        swizzle: sw,
+    })
+}
+
+priv fn zstd_exact(data: [u8], expected: usize): Result<List<u8>, ImageError> {
+    let mut reader = ZstdReader.new(Cursor.new(data.to_list()))
+    let mut output = List<u8>.new()
+    loop {
+        let room = (expected - output.len() + 1).min(65536)
+        match reader.read(&mut output, room) {
+            Result.Ok(0) => break,
+            Result.Ok(_) => {
+                if output.len() > expected {
+                    return Result.Err(limited("KTX2 Zstandard payload exceeded its stated size"))
+                }
+            }
+            Result.Err(IoError.UnexpectedEof) => return Result.Err(
+                ImageError.UnexpectedEof(String.from("truncated KTX2 Zstandard frame")),
+            ),
+            Result.Err(failure) => return Result.Err(ImageError.InvalidData(failure.to_string())),
+        }
+    }
+    Result.Ok(output)
+}
+
+priv fn swizzled(pixel: [u8; 4], channel: u8): u8 {
+    match channel {
+        114 => pixel[0],
+        103 => pixel[1],
+        98 => pixel[2],
+        97 => pixel[3],
+        49 => 255,
+        _ => 0,
+    }
+}
+
+priv fn raster_bytes(info: &Ktx2Info, level: Ktx2Level, data: [u8], encoding: Ktx2Encoding): Result<Image, ImageError> {
+    let channels = raster_channels(encoding)
+    let width = level.width as usize
+    let height = level.height as usize
+    let size = width * height * 4
+    let mut bytes = List<u8>.try_with_capacity(size).map_err(|_| limited("cannot allocate KTX2 RGBA raster"))?
+    if encoding == Ktx2Encoding.Rgba8 && !info.bottom_up && !info.right_to_left && info.identity_swizzle {
+        bytes.extend_from_slice(data)
+    } else {
+        for y in 0..height {
+            let src_y = if info.bottom_up { height - 1 - y } else { y }
+            for x in 0..width {
+                let src_x = if info.right_to_left { width - 1 - x } else { x }
+                let index = (src_y * width + src_x) * channels
+                let pixel: [u8; 4] = match encoding {
+                    Ktx2Encoding.R8 => [data[index], 0, 0, 255],
+                    Ktx2Encoding.Rg8 => [data[index], data[index + 1], 0, 255],
+                    Ktx2Encoding.Rgb8 => [data[index], data[index + 1], data[index + 2], 255],
+                    Ktx2Encoding.Bgra8 => [data[index + 2], data[index + 1], data[index], data[index + 3]],
+                    _ => [data[index], data[index + 1], data[index + 2], data[index + 3]],
+                }
+                for c in (0 as usize)..4 {
+                    bytes.push(swizzled(pixel, info.swizzle[c]))
+                }
+            }
+        }
+    }
+    Image.from_raw(level.width, level.height, ColorType.Rgba8, bytes)
+}
+
+/// Decode one stored mip of a non-array KTX2 raster to top-left, straight-alpha RGBA8.
+/// The transfer function is not converted; use ktx2_info to distinguish sRGB and linear textures.
+/// Portable 8-bit channel formats support raw, Zlib and Zstandard level payloads.
+/// Basis Universal needs the optional native Khronos KTX provider (CARROT_KTX_LIBRARY).
+///
+/// ```carrot
+/// use images.decode_ktx2
+/// assert(decode_ktx2("not a texture".as_bytes()).is_err())
+/// ```
+fn decode_ktx2(data: [u8], limits: Ktx2Limits = Ktx2Limits.default(), mip: usize = 0): Result<Image, ImageError> {
+    let info = ktx2_info(data, limits)?
+    if mip >= info.levels.len() {
+        return Result.Err(ImageError.InvalidParameter(String.from("KTX2 mip is not present")))
+    }
+    if info.layers != 0 || info.depth != 0 || info.faces != 1 || info.premultiplied {
+        return Result.Err(
+            ImageError.Unsupported(String.from("KTX2 raster decoding requires a plain straight-alpha surface")),
+        )
+    }
+    let level = info.levels[mip]
+    if info.is_basis() {
+        let bytes = transcode_basis_rgba(
+            data,
+            mip as u32,
+            (level.width as usize) * (level.height as usize) * 4,
+            info.encoding,
+            info.channel0,
+            info.channel1,
+        )?
+        if !info.bottom_up && !info.right_to_left && info.identity_swizzle {
+            return Image.from_raw(level.width, level.height, ColorType.Rgba8, bytes)
+        }
+        return raster_bytes(&info, level, bytes.as_slice(), Ktx2Encoding.Rgba8)
+    }
+    if raster_channels(info.encoding) == 0 {
+        return Result.Err(ImageError.Unsupported(String.from("no RGBA8 decoder for this KTX2 texel format")))
+    }
+    let encoded = data[level.offset..level.offset + level.byte_length]
+    if info.supercompression == Ktx2Supercompression.None {
+        return raster_bytes(&info, level, encoded, info.encoding)
+    }
+    let expanded = if info.supercompression == Ktx2Supercompression.Zlib {
+        zlib_decompress(encoded, level.uncompressed_byte_length)?
+    } else {
+        zstd_exact(encoded, level.uncompressed_byte_length)?
+    }
+    if expanded.len() != level.uncompressed_byte_length {
+        return Result.Err(invalid("KTX2 inflated level length does not match the index"))
+    }
+    raster_bytes(&info, level, expanded.as_slice(), info.encoding)
+}

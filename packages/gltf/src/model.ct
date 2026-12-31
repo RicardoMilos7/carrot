@@ -1,9 +1,12 @@
 //! Meshes with normals and texture coordinates, materials, textures and images, all still in glTF's own terms.
+priv use images
+
 priv use document.{Document, Opened, TransformJson, find_asset, open}
 priv use document.Image as ImageJson
 priv use document.Material as MaterialJson
 priv use document.Primitive as PrimitiveJson
 priv use document.Sampler as SamplerJson
+priv use document.Texture as TextureJson
 priv use geometry.{Slot, Span, component, index_at, joint, span, walk}
 priv use gltf.{Asset, GltfError, invalid, limit}
 priv use limits.{DecodeBudget, LoadLimits}
@@ -193,11 +196,20 @@ struct Material : Clone {
     emissive_texture: Option<TextureRef>,
 }
 
-/// An image with a way to sample it.
+/// An image with a way to sample it. KHR_texture_basisu preserves both its
+/// alternate KTX2 source and the core PNG/JPEG fallback, if present.
+/// ```
+/// use gltf.Texture
+/// let t = Texture { name: Option.None, image: 0, fallback_image: Option.Some(0), basisu_image: Option.None, sampler: Option.None }
+/// assert_eq(t.image, 0)
+/// ```
 struct Texture : Clone, Debug {
     name: Option<String>,
-    /// An index into `Model.images`.
+    /// Effective index into `Model.images`. Use the Basis source when an RGBA
+    /// decoder is available; otherwise use the core fallback if allowed.
     image: usize,
+    fallback_image: Option<usize>,
+    basisu_image: Option<usize>,
     /// An index into `Model.samplers`. None means `Sampler.new()`.
     sampler: Option<usize>,
 }
@@ -226,17 +238,31 @@ struct Sampler : Copy, Clone, Eq, Debug {
 }
 
 /// The encoding of an image's bytes, found from the bytes themselves.
+/// ```
+/// use gltf.ImageFormat
+/// assert(ImageFormat.Ktx2 != ImageFormat.Png)
+/// ```
 enum ImageFormat : Copy, Clone, Eq, Debug {
     Png,
     Jpeg,
+    Ktx2,
 }
 
 /// An encoded image. The loader does not decode it: `images.decode(image.bytes.as_slice())` does.
+/// ```
+/// use gltf.Image
+/// fn encoded_bytes(image: &Image): usize {
+///     image.bytes.len()
+/// }
+/// ```
 struct Image : Clone, Debug {
     name: Option<String>,
     /// The asset path for an external image, or None for one stored in a buffer.
     uri: Option<String>,
     format: ImageFormat,
+    /// Parsed KTX2 dimensions, format, DFD and full mip-level descriptors.
+    /// No pixel data is allocated by the model loader.
+    ktx2: Option<images.Ktx2Info>,
     bytes: List<u8>,
 }
 
@@ -531,14 +557,21 @@ priv fn load_parts(opened: &Opened, assets: &List<Asset>, animated: bool, decode
     for sampler in doc.samplers.iter() {
         out.samplers.push(read_sampler(&sampler)?)
     }
+    let required_basis = doc.required.contains(&"KHR_texture_basisu".to_string())
     for texture in doc.textures.iter() {
-        if texture.source >= out.images.len() || texture.sampler.is_some_and(|i: &usize| *i >= doc.samplers.len()) {
-            return Result.Err(invalid("texture image or sampler index"))
-        }
-        out.textures.push(Texture { name: texture.name.clone(), image: texture.source, sampler: texture.sampler })
+        out.textures.push(read_texture(&texture, &out.images, doc.samplers.len(), required_basis)?)
     }
     for material in doc.materials.iter() {
-        out.materials.push(read_material(&material, out.textures.len())?)
+        let loaded = read_material(&material, out.textures.len())?
+        // Both the chosen image and a preserved alternate must be semantically
+        // valid. Color maps use sRGB transfer, non-color maps linear transfer.
+        for used in [loaded.base_color_texture, loaded.emissive_texture] {
+            check_basis_transfer(used, &out.textures, &out.images, 2)?
+        }
+        for used in [loaded.normal_texture, loaded.metallic_roughness_texture, loaded.occlusion_texture] {
+            check_basis_transfer(used, &out.textures, &out.images, 1)?
+        }
+        out.materials.push(loaded)
     }
     let mut budget = Budget {
         triangles: opened.limits.triangles,
@@ -960,6 +993,91 @@ priv fn read_sampler(source: &SamplerJson): Result<Sampler, GltfError> {
     Result.Ok(out)
 }
 
+priv fn read_texture(source: &TextureJson, images: &List<Image>, samplers: usize, required_basis: bool): Result<
+    Texture,
+    GltfError,
+> {
+    if source.sampler.is_some_and(|i: &usize| *i >= samplers) {
+        return Result.Err(invalid("texture image or sampler index"))
+    }
+    let fallback = source.source
+    if let Option.Some(i) = fallback {
+        if i >= images.len() {
+            return Result.Err(invalid("texture image or sampler index"))
+        }
+        if images[i].format == ImageFormat.Ktx2 {
+            return Result.Err(invalid("core texture fallback must be PNG or JPEG"))
+        }
+    }
+    let mut basis: Option<usize> = Option.None
+    if let Option.Some(ext) = source.extensions {
+        if let Option.Some(alternate) = ext.basisu {
+            basis = Option.Some(alternate.source)
+        }
+    }
+    let selected = if let Option.Some(i) = basis {
+        if i >= images.len() {
+            return Result.Err(invalid("KHR_texture_basisu image index"))
+        }
+        if let Option.Some(metadata) = images[i].ktx2 {
+            if !metadata.is_basis() || !metadata.is_gltf_basis() {
+                return Result.Err(invalid("KTX2 is not a valid KHR_texture_basisu profile"))
+            }
+            if fallback.is_none() && !required_basis {
+                return Result.Err(invalid("KHR_texture_basisu without a core fallback must be required"))
+            }
+            if metadata.can_decode_rgba() {
+                i
+            } else if required_basis {
+                return Result.Err(invalid("required KHR_texture_basisu RGBA decoder unavailable"))
+            } else {
+                fallback
+                    orelse return Result.Err(
+                        invalid("KHR_texture_basisu RGBA decoder unavailable and no core fallback"),
+                    )
+            }
+        } else {
+            return Result.Err(invalid("KHR_texture_basisu requires a KTX2 image"))
+        }
+    } else {
+        fallback orelse return Result.Err(invalid("texture image or sampler index"))
+    }
+    Result.Ok(
+        Texture {
+            name: source.name.clone(),
+            image: selected,
+            fallback_image: fallback,
+            basisu_image: basis,
+            sampler: source.sampler,
+        },
+    )
+}
+
+priv fn check_basis_transfer(
+    reference: Option<TextureRef>,
+    textures: &List<Texture>,
+    images: &List<Image>,
+    transfer: u32,
+): Result<(), GltfError> {
+    if let Option.Some(used) = reference {
+        if let Option.Some(i) = textures[used.texture].basisu_image {
+            if let Option.Some(metadata) = images[i].ktx2 {
+                let primaries: u8 = if transfer == 2 { 1 } else { 0 }
+                if metadata.transfer_function as u32 != transfer || metadata.color_primaries != primaries {
+                    return Result.Err(
+                        invalid(
+                            "KHR_texture_basisu transfer function or color primaries do not match color/data texture use",
+                        ),
+                    )
+                }
+            } else {
+                return Result.Err(invalid("KHR_texture_basisu requires a KTX2 image"))
+            }
+        }
+    }
+    Result.Ok(())
+}
+
 priv fn sniff(bytes: [u8]): Option<ImageFormat> {
     let png: [u8; 8] = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
     let jpeg: [u8; 3] = [0xff, 0xd8, 0xff]
@@ -967,6 +1085,8 @@ priv fn sniff(bytes: [u8]): Option<ImageFormat> {
         Option.Some(ImageFormat.Png)
     } else if bytes.starts_with(jpeg[0..3]) {
         Option.Some(ImageFormat.Jpeg)
+    } else if bytes.starts_with([0xab as u8, 0x4b, 0x54, 0x58, 0x20, 0x32, 0x30, 0xbb, 0x0d, 0x0a, 0x1a, 0x0a][0..12]) {
+        Option.Some(ImageFormat.Ktx2)
     } else {
         Option.None
     }
@@ -986,14 +1106,24 @@ priv fn read_images(opened: &Opened, assets: &List<Asset>): Result<List<Image>, 
             return Result.Err(limit("image byte limit"))
         }
         room -= bytes.len()
-        let format = sniff(bytes) orelse return Result.Err(invalid("an image must be PNG or JPEG"))
+        let format = sniff(bytes) orelse return Result.Err(invalid("an image must be PNG or JPEG or KTX2"))
         if let Option.Some(mime) = source.mime.clone() {
-            let expected = if format == ImageFormat.Png { "image/png" } else { "image/jpeg" }
+            let expected = match format {
+                ImageFormat.Png => "image/png",
+                ImageFormat.Jpeg => "image/jpeg",
+                ImageFormat.Ktx2 => "image/ktx2",
+            }
             if mime.as_str() != expected {
                 return Result.Err(invalid("image MIME type does not match its bytes"))
             }
         }
-        out.push(Image { name: source.name.clone(), uri: source.uri.clone(), format, bytes: bytes.to_list() })
+        let ktx2 = if format == ImageFormat.Ktx2 {
+            let info = images.ktx2_info(bytes).map_err(|why| invalid("KTX2 image: {why}".as_str()))?
+            Option.Some(info)
+        } else {
+            Option.None
+        }
+        out.push(Image { name: source.name.clone(), uri: source.uri.clone(), format, ktx2, bytes: bytes.to_list() })
     }
     Result.Ok(out)
 }
