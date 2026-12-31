@@ -83,7 +83,12 @@ def check():
         exe = build_example(args, tmp, env)
         missing = {**env, "CARROT_WGPU_LIBRARY": str(tmp / "does-not-exist")}
         output = run([exe, "Auto"], missing, expect=1)
-        if "wgpu-native not found" not in output or "CARROT_WGPU_LIBRARY" not in output:
+        required = (
+            "Carrot's wgpu provider (carrot_gpu_provider) not found",
+            "packages/gpu/tools/provider.py",
+            "CARROT_WGPU_LIBRARY",
+        )
+        if any(part not in output for part in required) or "wgpu-native v29.0.1.1" in output:
             raise AssertionError(f"expected actionable missing-provider diagnostic\n{output}")
         print("PASS missing runtime library is a recoverable error")
         setup = setup_callers(args, env, tmp, missing)

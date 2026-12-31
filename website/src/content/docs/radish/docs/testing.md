@@ -170,10 +170,11 @@ Bounds, `point`, clicks and `resize` always use logical units. Screenshots use
 can expose clipped controls. The theme also supplies the reduced-motion flag.
 Non-positive and non-finite scales use 1.
 
-`DriverOptions.desktop` asks for system fonts, which depend on installed
-HarfBuzz/FreeType and platform font data; when they are unavailable, text falls
-back to Carrot Sans. Keep portable pixel goldens on `DriverOptions.new()` (Carrot
-Mono) or `DriverOptions.native(scale, theme)` (Carrot Sans, as a native window
+`DriverOptions.desktop` asks for system fonts, which depend on platform font
+data and use HarfBuzz/FreeType when installed or the built-in sfnt engine
+otherwise; when no system face is available, text falls back to Carrot Sans.
+Keep portable pixel goldens on `DriverOptions.new()` (Carrot Mono) or
+`DriverOptions.native(scale, theme)` (Carrot Sans, as a native window
 draws), and use a fixed font/provider environment for desktop comparisons. This profile does not prove
 native window presentation, OS DPI-event delivery or provider availability.
 

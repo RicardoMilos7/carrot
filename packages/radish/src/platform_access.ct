@@ -46,6 +46,10 @@ enum Role : Copy, Clone, Eq, Debug {
     MenuItemRadio,
     /// A status bar or other area for advisory text. Add `live` to announce its changes.
     Status,
+    /// A hierarchical table whose rows can fold and carry a tree depth.
+    TreeGrid,
+    /// A draggable scroll bar or other scroll control.
+    ScrollBar,
 }
 
 priv fn role_for(kind: Kind): Role {
@@ -91,8 +95,12 @@ struct AccessNode : Clone, Debug {
     checked: Option<bool>,
     selected: Option<bool>,
     expanded: Option<bool>,
-    /// One-based depth for a tree item. None for other roles.
+    /// One-based depth for a tree item or tree-table row. None for other roles.
     level: Option<usize>,
+    /// Total displayed rows in a table, grid or tree table.
+    row_count: Option<usize>,
+    /// One-based displayed row position, also inherited by cells of that row.
+    row_index: Option<usize>,
     enabled: bool,
     focused: bool,
     live: bool,
@@ -212,6 +220,8 @@ priv struct Projection {
     selected: Option<bool>,
     expanded: Option<bool>,
     level: Option<usize>,
+    row_count: Option<usize>,
+    row_index: Option<usize>,
 }
 
 priv struct ActionCapabilities {
@@ -253,6 +263,8 @@ Element<M> {
                 selected: info.selected(),
                 expanded: Option.None,
                 level: Option.None,
+                row_count: Option.None,
+                row_index: Option.None,
             }
             if let Option.Some((low, high, step)) = info.range() {
                 projected.number = Option.Some(el.value.clamp(low, high))
@@ -286,6 +298,8 @@ Element<M> {
         let mut selected: Option<bool> = Option.None
         let mut expanded: Option<bool> = Option.None
         let mut level: Option<usize> = Option.None
+        let mut row_count: Option<usize> = Option.None
+        let mut row_index: Option<usize> = Option.None
         // A virtual row may be painted as a styled label, but the platform
         // needs its actual role and state. Hints never override privacy.
         let role = if el.secret {
@@ -351,9 +365,24 @@ Element<M> {
                     selected = active
                     role
                 }
+                Semantic.Table(count) => {
+                    row_count = Option.Some(count)
+                    Role.Table
+                }
+                Semantic.TreeTable(count) => {
+                    row_count = Option.Some(count)
+                    Role.TreeGrid
+                }
+                Semantic.TableRow(state) => {
+                    selected = Option.Some(state.selected)
+                    level = state.level
+                    expanded = state.expanded
+                    row_index = Option.Some(state.index)
+                    Role.Row
+                }
             }
         }
-        Projection { role, number, minimum, maximum, step, selected, expanded, level }
+        Projection { role, number, minimum, maximum, step, selected, expanded, level, row_count, row_index }
     }
 
     priv fn inspected_role(&self, owner: Kind): Role {
@@ -449,6 +478,10 @@ priv fn collect_accessibility<M>(tree: &Tree<M>, collect_invalid: bool): (Access
         }
         let projection = el.access_projection(tree.nodes[node.parent].element.kind)
         let role = projection.role
+        let mut row_index = projection.row_index
+        if !root && row_index.is_none() && role == Role.Cell {
+            row_index = result.nodes[parent].row_index
+        }
         let custom = el.widget_semantics()
         let mut value = match el.kind {
             Kind.Text | Kind.RichText | Kind.Input | Kind.TextArea => {
@@ -554,6 +587,8 @@ priv fn collect_accessibility<M>(tree: &Tree<M>, collect_invalid: bool): (Access
             selected: projection.selected,
             expanded: projection.expanded,
             level: projection.level,
+            row_count: projection.row_count,
+            row_index,
             enabled: active,
             focused,
             live: el.live && !el.secret,
@@ -719,6 +754,10 @@ fn access_action<M: Clone>(tree: &mut Tree<M>, id: usize, action: AccessAction):
                     }
                     let key = if open { Key.Right } else { Key.Left }
                     tree.dispatch(Input.KeyDown(key, Modifiers.none()))
+                }
+                Semantic.TableRow(state) => match state.expanded {
+                    Option.Some(current) if open != current => tree.nodes[index].element.message.clone(),
+                    _ => Option.None,
                 }
                 Semantic.ComboBox(current) => {
                     if open == current {

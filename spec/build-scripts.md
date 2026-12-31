@@ -92,6 +92,10 @@ package's source modules, and are visible to another package like any other modu
   package.
 - Moving generated files into the source tree is not supported and not tracked; a script writes only to its output
   directory.
+- The language server resolves the generated modules from a successful run's output directory (`spec/lsp.md`, LS4),
+  preferring valid debug output and falling back to release. It never runs `build.ct`; a failed, partial, or stale
+  output (one whose `build.key` or file hashes do not match) is ignored until the next build. Editing or rebuilding the
+  output refreshes the package database.
 
 ## BS5. Caching
 

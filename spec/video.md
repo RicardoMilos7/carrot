@@ -55,9 +55,28 @@ and at most 15 pictures a second unless asked otherwise. Sound keeps its rate an
 gaps are filled. Times, chapters included, start at `start`. `Track.Copy` starts at the last key frame before it. Covers
 are left out.
 
+**VI10. Playback.** `PlaybackSession` plays the pictures and sound of a local file without depending on Radish or an
+audio device. `open_async` opens on an OS thread and delivers one `Result` through a bounded channel; `poll` never waits
+and `wait` joins the opener. The session starts paused; `play`, `pause`, and `resume` control the clock, and
+`advance_ms` or `advance_frames` moves it (the caller drives it from its audio sink). `duration`, `duration_ms`,
+`position`, and `position_ms` report the timeline. The video and audio queues are bounded (`video_queue` pictures and
+`audio_queue` blocks of `audio_block_frames` frames); the video queue holds RGBA pictures at the requested size, and the
+audio queue holds interleaved `f32` blocks at `sample_rate` and `channels`. Each track is read from its own input, so a
+full queue of one track never starves the other. `take_frame` returns decoded pictures ahead of the clock and
+`take_due_frame` returns the next picture whose timestamp the clock reached; `take_audio` returns the next block for the
+sink, which calls `advance_frames(block.frames())` after consuming it. `PlaybackFrame` and `PlaybackAudio` carry the seek
+generation and milliseconds, so a picture can be offered to a Radish `VideoSurface` with its generation and timestamp.
+`seek` and `seek_ms` seek both inputs, reset both decoders and the resampler, flush both queues, and grow the generation;
+earlier frames and blocks are stale and rejected by `is_stale`. `take_event` reports `Ended` once the inputs and queues
+are drained and the clock reaches the media end, and `Error` (with `last_error` and `is_failed`) on a decode or seek
+failure; the session stops after an error. Files without an audio stream play silently, and audio-only files work the
+same way. No audio package, Radish package, or physical device is required for tests: a deterministic sink consumes
+blocks and advances the clock. Tests cover bounded queues, markers that match picture and sound after pause, resume, and
+seeks, stale generations, silent files, asynchronous open, and error events.
+
 ## Verification
 
 `packages/video/src/video_tests.ct` encodes and reads back every kind of stream, checks pictures by content, seeks,
-converts, filters, and reads damaged files. The tests are skipped, and reported so, without FFmpeg; CI installs the pinned
-build of `packages/video/tools/ffmpeg.py` for them on Linux and Windows. The examples of the documentation run only as
-far as they need no FFmpeg, unless it is in `PATH`.
+converts, filters, reads damaged files, and plays synthetic marker clips with a deterministic clock and sink. The tests
+are skipped, and reported so, without FFmpeg; CI installs the pinned build of `packages/video/tools/ffmpeg.py` for them
+on Linux and Windows. The examples of the documentation run only as far as they need no FFmpeg, unless it is in `PATH`.

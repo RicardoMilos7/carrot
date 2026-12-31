@@ -1,6 +1,7 @@
 //! Native hinting changes coverage, never shaped positions or immutable cache identity.
 
 use std.env
+use std.target.{Os, os}
 
 use fonts.{Bitmap, Font, FontError, Hinting}
 
@@ -94,7 +95,10 @@ priv fn check_hinting() {
                 native(size)
             }
         }
-        Result.Err(FontError.BackendUnavailable) => { assert(env.get("CARROT_FONTS_REQUIRE_NATIVE").is_none()) }
+        Result.Err(FontError.BackendUnavailable) => {
+            assert(env.get("CARROT_FONTS_REQUIRE_NATIVE").is_none())
+            assert_eq(os, Os.Browser)
+        }
         Result.Err(_) => panic("the committed font fixture must open when native libraries are available"),
     }
     let original = Font.fallback(24.0)

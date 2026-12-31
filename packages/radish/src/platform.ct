@@ -451,8 +451,31 @@ Desktop {
     }
 
     /// Set this window's pointer shape. Other windows keep their own shape.
+    /// Changing the shape keeps the current visibility, so a hidden pointer
+    /// stays hidden.
+    ///
+    /// ```
+    /// use radish.{CursorIcon, Desktop}
+    /// fn pointer(host: &Desktop): bool {
+    ///     host.set_cursor(CursorIcon.Pointer).is_ok()
+    /// }
+    /// ```
     fn set_cursor(&self, icon: CursorIcon): Result<(), WindowError> {
         self.control(WindowControl.Cursor(icon))
+    }
+
+    /// Show or hide this window's pointer while it is over the window. Hiding
+    /// keeps the selected shape and affects only this window. Visibility is
+    /// restored on pointer exit, focus loss and when the window closes.
+    ///
+    /// ```
+    /// use radish.{CursorIcon, Desktop}
+    /// fn idle(host: &Desktop, hidden: bool): bool {
+    ///     host.set_cursor(CursorIcon.Default).is_ok() && host.set_cursor_visible(!hidden).is_ok()
+    /// }
+    /// ```
+    fn set_cursor_visible(&self, visible: bool): Result<(), WindowError> {
+        self.control(WindowControl.CursorVisible(visible))
     }
 
     /// Show or hide OS title bar and frame decorations.

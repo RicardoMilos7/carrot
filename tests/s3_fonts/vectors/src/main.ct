@@ -3,6 +3,7 @@
 
 use std.env
 use std.fs
+use std.target.{Os, os}
 
 use fonts.{Font, FontError, GlyphCache}
 use tempfile.TempDir
@@ -215,6 +216,7 @@ fn main() {
             if let Option.Some(value) = env.get("CARROT_FONTS_REQUIRE_NATIVE") {
                 assert(value.as_str() != "1", "HarfBuzz and FreeType are required for native fixture coverage")
             }
+            assert_eq(os, Os.Browser, "desktop builds must open fonts without HarfBuzz and FreeType")
         }
         Result.Err(err) => panic("cannot open the Latin fixture: {err}"),
     }

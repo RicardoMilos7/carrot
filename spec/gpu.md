@@ -36,7 +36,10 @@ Setup and validation failures include the Carrot call site on tracked
 operations. `Instance.new` reports its own setup failure; `Device.open` names
 that convenience operation and preserves the failed inner setup stage in the
 diagnostic. `tests/gpu/setup_callers.ct` checks missing-provider and valid-open
-paths via `tests/check_gpu_backends.py`. Shader
+paths via `tests/check_gpu_backends.py`. Missing-provider and incompatible
+provider/ABI diagnostics name Carrot's provider (`carrot_gpu_provider`), point
+to `packages/gpu/tools/provider.py`, and mention `CARROT_WGPU_LIBRARY`;
+`packages/gpu/src/native_tests.ct` pins those messages without a GPU. Shader
 diagnostics include provider WGSL source positions when available. Nested
 `push_error_scope()` / `pop_error_scope()` pairs collect the first *provider*
 validation error in each scope without suppressing the immediate failure.

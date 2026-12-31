@@ -121,6 +121,53 @@ fn dxc_max_shader_model(value: b::WGPUDxcMaxShaderModel) -> w::DxcShaderModel {
     }
 }
 
+// wgpu 31's Metal ICB probe calls newIndirectCommandBuffer on the iOS Simulator, where MTLSimDevice
+// aborts instead of returning nil. Making that optional probe return nil keeps the simulator's only
+// adapter visible; strict WebGPU compliance would hide it as well. The upstream fix adds a
+// target_abi = "sim" guard in wgpu-hal 31.0.1;
+// see https://github.com/gfx-rs/wgpu/pull/11209.
+#[cfg(all(target_os = "ios", target_abi = "sim"))]
+fn install_simulator_icb_guard() {
+    type ObjcId = *mut c_void;
+    type Sel = *const c_void;
+    type Imp = *const c_void;
+
+    #[link(name = "objc")]
+    unsafe extern "C" {
+        fn objc_getClass(name: *const c_char) -> ObjcId;
+        fn sel_registerName(name: *const c_char) -> Sel;
+        fn class_getInstanceMethod(class: ObjcId, selector: Sel) -> *mut c_void;
+        fn method_setImplementation(method: *mut c_void, implementation: Imp) -> Imp;
+    }
+
+    extern "C" fn unsupported_icb(
+        _this: ObjcId,
+        _selector: Sel,
+        _descriptor: ObjcId,
+        _max_count: usize,
+        _options: usize,
+    ) -> ObjcId {
+        std::ptr::null_mut()
+    }
+
+    let class_name = c"MTLSimDevice";
+    let selector_name = c"newIndirectCommandBufferWithDescriptor:maxCommandCount:options:";
+    unsafe {
+        let class = objc_getClass(class_name.as_ptr());
+        if class.is_null() {
+            return;
+        }
+        let selector = sel_registerName(selector_name.as_ptr());
+        let method = class_getInstanceMethod(class, selector);
+        if !method.is_null() {
+            method_setImplementation(method, unsupported_icb as Imp);
+        }
+    }
+}
+
+#[cfg(not(all(target_os = "ios", target_abi = "sim")))]
+fn install_simulator_icb_guard() {}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn wgpuCreateInstance(descriptor: *const b::WGPUInstanceDescriptor) -> b::WGPUInstance {
     let mut backends = w::Backends::VULKAN | w::Backends::METAL | w::Backends::DX12 | w::Backends::GL;
@@ -149,13 +196,7 @@ pub extern "C" fn wgpuCreateInstance(descriptor: *const b::WGPUInstanceDescripto
     // wgpu validation is always active; backend validation layers are opt-in
     // through the environment, so keep the provider's defaults.
     flags |= w::InstanceFlags::from_build_config();
-    // wgpu 31's Metal ICB probe calls newIndirectCommandBuffer on the iOS
-    // Simulator, where MTLSimDevice aborts instead of returning nil. Strict
-    // compliance disables that optional lowering on simulator builds.
-    #[cfg(all(target_os = "ios", target_abi = "sim"))]
-    {
-        flags |= w::InstanceFlags::STRICT_WEBGPU_COMPLIANCE;
-    }
+    install_simulator_icb_guard();
     let mut backend_options = w::BackendOptions::default();
     let discovered = discover_dxc();
     let compiler = match requested_compiler.map(|c| c as u32) {

@@ -11,7 +11,7 @@ using it as a key can move focus or selection to the wrong item after sorting.
 | --- | --- | --- |
 | `VirtualList` | Many fixed- or variable-height rows | Items, IDs, and row data; pass visible indices to a view builder |
 | `ReorderList` | Reorder virtual rows by dragging or using the keyboard | Ordered item keys and a reverse index |
-| `DataTable` | Sortable columns, resize grips, selection and editing | Rows and columns; handle edits when the table emits them |
+| `DataTable` | Sortable columns, resize grips, hidden columns, row selection, tree rows, editing and scrolling | Rows and columns; handle edits and row-selection events when the table emits them |
 | `TreeView` | Hierarchies that load on expansion | Root IDs and child-loading results |
 | `ComboBox` | A searchable selection of typed options | The selected key, not the filtered row index |
 
@@ -216,6 +216,164 @@ fn main() {
 }
 ```
 
+
+### Hide columns while keeping widths and sorting
+
+Use `hide_column` to omit a configured column from the interactive table view
+without losing its width, sort criterion, formatter or stored cells. The header,
+cells and resize grip disappear, and keyboard navigation skips the column.
+`show_column` and `toggle_column` restore it at the same width. A draft in a
+hidden column is suspended and resumes with its text when the column returns.
+Hiding is a presentation choice, not redaction: range views with explicit
+columns, `export_range_tsv` and paste planning keep configured column indices.
+
+```carrot
+use radish.{DataTable, TableColumn, TableRow}
+
+fn main() {
+    let columns = List<TableColumn>.from([TableColumn.new("Name", 120.0), TableColumn.new("Bin", 80.0)])
+    let mut table = DataTable.new(columns, 80.0)
+    assert(table.push(TableRow.new("radish", ["Radish", "B4"])))
+    assert(table.sort(1, false))
+    assert(table.resize_column(1, 96.0))
+    assert(table.hide_column(1))
+    assert(table.is_column_hidden(1))
+    assert_eq(table.column_width(1), 96.0)
+    assert(table.show_column(1))
+    assert_eq(table.row(0).unwrap().key.as_str(), "radish")
+}
+```
+
+### Select multiple rows
+
+Plain clicks select one row. Shift+click extends from the anchor, Ctrl/Command+click
+toggles a row, Space toggles the focused row, and Shift+arrows, Shift+Space,
+Home, End and paging extend ranges. `TableEvent.RowSelection` carries the
+resulting keys and anchor; keep the event or query `selected_row_keys()` and
+`selected_row_count()`. Hidden rows keep their selected state, and
+`clear_row_selection()` clears the selection and anchor. Row checks in the
+next section remain independent.
+
+```carrot
+use radish.{App, DataTable, Driver, Element, Key, Modifiers, TableColumn, TableEvent, TableRow}
+
+enum Msg : Clone {
+    Table(TableEvent),
+}
+
+struct Rows {
+    table: DataTable,
+    keys: List<String>,
+}
+
+Rows : App<Msg> {
+    fn view(&self): Element<Msg> {
+        self.table.view(Msg.Table)
+    }
+
+    fn update(&mut self, message: Msg) {
+        match message {
+            Msg.Table(event) => {
+                if let TableEvent.RowSelection(selection, _) = event.clone() {
+                    self.keys = selection.keys.clone()
+                }
+                let _ = self.table.update(event)
+            }
+        }
+    }
+}
+
+fn main() {
+    let mut table = DataTable.new(List<TableColumn>.from([TableColumn.new("Name", 160.0)]), 132.0)
+    assert(table.push(TableRow.new("a", ["Alpha"])))
+    assert(table.push(TableRow.new("b", ["Beta"])))
+    let mut d = Driver<Rows, Msg>.new(Rows { table, keys: List<String>.new() }, 220.0, 180.0)
+    let first = d.find_key("cell:0:0").unwrap()
+    assert(d.click_id(first))
+    let second = d.find_key("cell:1:0").unwrap()
+    assert(d.focus_id(second))
+    assert(d.press(Key.Space, Modifiers.none()))
+    assert_eq(d.program.model.keys, List<String>.from(["a".to_string(), "b".to_string()]))
+    assert(d.program.model.table.is_row_selected("a"))
+    assert(d.program.model.table.is_row_selected("b"))
+}
+```
+
+### Show tree rows with columns
+
+Use `push_child` or `set_row_parent` to place rows under a parent, and
+`clear_row_parent` to make a row a root. Sorting orders siblings together and
+sorting roots separately; filtering keeps matching ancestors for context and
+folding hides descendants without discarding data or selection. Fold marks are
+drawn in the first visible column, and `row_level`, `row_has_children` and
+`is_row_expanded` describe the hierarchy. Tree tables expose the `TreeGrid` role,
+one-based levels and branch expansion; rows also report their displayed
+`row_index`.
+
+```carrot
+use radish.{DataTable, Role, TableColumn, TableEvent, TableRow, Tree, accessibility}
+
+fn main() {
+    let columns = List<TableColumn>.from([TableColumn.new("Crop", 140.0), TableColumn.new("Qty", 70.0)])
+    let mut table = DataTable.new(columns, 140.0)
+    assert(table.push(TableRow.new("garden", ["Garden", "4"])))
+    assert(table.push(TableRow.new("market", ["Market", "2"])))
+    assert(table.push_child("garden", TableRow.new("radish", ["Radish", "3"])))
+    assert(table.push_child("radish", TableRow.new("seed", ["Seed", "9"])))
+    assert(table.sort(0, false))
+    table.set_row_filter(|row: &TableRow| row.key.as_str() == "seed")
+    assert_eq(table.visible_len(), 3)
+    assert(table.clear_row_filter())
+    assert(table.collapse_row("radish"))
+    assert(!table.row_is_visible(table.source_id("seed").unwrap()))
+    assert(table.expand_row("radish"))
+    let mut tree = Tree<TableEvent>.new(240.0, 180.0)
+    tree.rebuild(table.view(|event: TableEvent| event))
+    let radish = tree.find_key("radish").unwrap()
+    let snapshot = accessibility(&tree)
+    let row = snapshot.get(tree.nodes[radish].id).unwrap()
+    assert_eq(row.role, Role.Row)
+    assert_eq(row.level, Option.Some(2 as usize))
+    assert_eq(row.expanded, Option.Some(true))
+}
+```
+
+### Scroll large tables and report virtual row counts
+
+When displayed rows exceed the viewport, the table paints a vertical scrollbar
+that shows the visible fraction. Drag its thumb with the pointer, or focus it
+and use Up/Down, PageUp/PageDown, Home and End. `scroll_offset()`,
+`max_scroll_offset()` and `scroll_to()` expose the same model. The table reports
+its total displayed rows as `row_count` and each mounted row and cell reports a
+one-based displayed `row_index`, even though only a small window is mounted.
+Browsers and mobile receive `aria-rowcount`/`aria-rowindex`; AccessKit receives
+`row_count` and zero-based grid `row_index` for UI Automation's grid patterns.
+
+```carrot
+use radish.{DataTable, Role, TableColumn, TableEvent, TableRow, Tree, accessibility}
+
+fn main() {
+    let mut table = DataTable.new(List<TableColumn>.from([TableColumn.new("Name", 180.0)]), 140.0)
+    for i in 0..10000 {
+        assert(table.push(TableRow.new("row-{i}", ["Record {i}"])))
+    }
+    assert(table.scroll_to(500.0 * 28.0))
+    let mut tree = Tree<TableEvent>.new(220.0, 220.0)
+    tree.rebuild(table.view(|event: TableEvent| event))
+    let row = tree.find_key("row-500").unwrap()
+    let snapshot = accessibility(&tree)
+    let record = snapshot.get(tree.nodes[row].id).unwrap()
+    assert_eq(record.row_index, Option.Some(501 as usize))
+    let mut total: usize = 0
+    for node in snapshot.nodes.iter() {
+        if node.role == Role.Table {
+            total = node.row_count.unwrap()
+        }
+    }
+    assert_eq(total, 10000)
+    assert(tree.find_key("table-scrollbar").is_some())
+}
+```
 
 ### Hide columns in a read-only view
 
@@ -466,8 +624,9 @@ Keep marked IDs consistent with the current table:
 
 Membership is borrowed while building the view, not copied. A checkbox
 is present when the center of its row is visible, even if the row is partly
-clipped. This feature marks individual records for batch work; it does
-not add Ctrl/Shift range selection, Select All, or a separate native protocol.
+clipped. Row checks mark individual records for batch work and stay independent
+of the table's row selection; they do not add Select All or a separate native
+protocol.
 
 ## Refresh a sorted table from a background effect
 

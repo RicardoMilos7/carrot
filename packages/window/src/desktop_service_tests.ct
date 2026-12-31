@@ -200,7 +200,7 @@ test "a retired window refuses every desktop service" {
     assert_eq(host.headless_hit_role(id, 0.0, 0.0), Option.None)?
 }
 
-test "a resize drag draws every size inside one poll and reports only what was not drawn" {
+test "a resize drag draws each size live or reports each as an ordinary event" {
     let (opened_host, id) = opened()
     let mut host = opened_host
     let sizes = [PhysicalSize.new(300, 200), PhysicalSize.new(260, 180), PhysicalSize.new(400, 250)]
@@ -223,11 +223,13 @@ test "a resize drag draws every size inside one poll and reports only what was n
     assert(events.is_empty())?
     assert_eq(host.headless_frames(id), Option.Some((3, PhysicalSize.new(400, 250))))?
 
-    // Without a drawing callback the drag ends in one ordinary event with the last size.
+    // Without a drawing callback every size is an ordinary event, in order, so an ordinary loop can draw each.
     host.headless_resize_drag(id, sizes[0..3]).unwrap()
     let after = host.poll_events().unwrap()
-    assert_eq(after.len(), 1)?
-    assert_eq(after[0].event, WindowEvent.Resized(PhysicalSize.new(400, 250)))?
+    assert_eq(after.len(), 3)?
+    assert_eq(after[0].event, WindowEvent.Resized(PhysicalSize.new(300, 200)))?
+    assert_eq(after[1].event, WindowEvent.Resized(PhysicalSize.new(260, 180)))?
+    assert_eq(after[2].event, WindowEvent.Resized(PhysicalSize.new(400, 250)))?
     assert_eq(host.headless_frames(id).unwrap().0, 3)?
 }
 

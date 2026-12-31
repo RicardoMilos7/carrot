@@ -43,6 +43,8 @@ enum WindowControl : Clone, Copy, Eq, Debug {
     Raise,
     AlwaysOnTop(bool),
     Cursor(CursorIcon),
+    /// Show or hide the window's pointer, keeping its selected shape.
+    CursorVisible(bool),
     Decorations(bool),
 }
 
@@ -190,6 +192,7 @@ fn control_args(command: WindowControl): (i32, i32, i32) {
         WindowControl.AlwaysOnTop(enabled) => (10, if enabled { 1 } else { 0 }, 0),
         WindowControl.Cursor(icon) => (11, cursor_code(icon), 0),
         WindowControl.Decorations(enabled) => (12, if enabled { 1 } else { 0 }, 0),
+        WindowControl.CursorVisible(visible) => (13, if visible { 1 } else { 0 }, 0),
     }
 }
 
@@ -218,6 +221,12 @@ priv fn cursor_code(icon: CursorIcon): i32 {
         CursorIcon.ZoomIn => 20,
         CursorIcon.ZoomOut => 21,
     }
+}
+
+test "window control keeps cursor shape and visibility separate" {
+    assert_eq(control_args(WindowControl.Cursor(CursorIcon.Pointer)), (11, 1, 0))?
+    assert_eq(control_args(WindowControl.CursorVisible(false)), (13, 0, 0))?
+    assert_eq(control_args(WindowControl.CursorVisible(true)), (13, 1, 0))?
 }
 
 test "window control placement upgrades v1 and round trips v2" {

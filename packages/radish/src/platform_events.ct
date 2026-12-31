@@ -921,6 +921,13 @@ fn next_signal(wait_ms: i32 = 0): Option<(WindowId, DesktopSignal)> {
     }
 }
 
+/// Wait for the next desktop event for at most `wait_ms` milliseconds. Zero is a non-blocking poll.
+///
+/// On Windows, each size of a drag of a window's edge or resize hit region arrives as a `Resize` event through this
+/// ordinary loop, so its metrics, layout and present path draws before release. Consecutive sizes may be coalesced,
+/// and the last size always arrives without another input event. X11 and Wayland also report each size as an event;
+/// macOS uses `next_event_live` for frames during the drag.
+///
 /// Compatibility queue for unguarded hosts: either kind of close ends the
 /// window. Use next_signal when a close request may be vetoed.
 fn next_event(wait_ms: i32 = 0): Option<DesktopEvent> {
@@ -934,10 +941,12 @@ fn next_event(wait_ms: i32 = 0): Option<DesktopEvent> {
 
 /// `next_event`, with a callback that draws a window while the user resizes it.
 ///
-/// Windows and macOS follow a drag of a window's edge in a loop of their own, and `next_event` returns only when
-/// the user lets go. At each new size `draw` is called from inside that loop: query `metrics`, lay out, present, and
-/// return true. The size is then not reported as an event as well. Return false when nothing was presented. On
-/// Windows the calls begin at least 16 ms apart, and the last size is always among them.
+/// While the poll follows a window's edge drag, `draw` is called for each new size: query `metrics`, lay out,
+/// present, and return true. The size is then not reported as an event as well. Return false when nothing was
+/// presented. On Windows the calls begin at least 16 ms apart, and the last size is always among them; the ordinary
+/// `next_event` also delivers each size as a `Resize` event through the loop, so this is the synchronous alternative
+/// there. On macOS the native resize loop blocks ordinary polling, so an own loop uses this function for live
+/// frames.
 ///
 /// The callback may query and present on this loop. It must not poll it, or open or close a window. Do not mix this
 /// and `next_event` on the same queue. X11 and Wayland have no such loop: there every size is an ordinary event.

@@ -130,7 +130,9 @@ an additional fullscreen flag; minimizes, cursors and OS policy are not persiste
 geometry deliberately has no absolute desktop position and the adapter doesn't expose an
 always-on-top role there. Requests cannot activate a blocked modal parent. No exclusive display
 mode is selected. A cursor shape belongs to its window and is selected by mouse focus, so it doesn't leak from one
-Radish window to another.
+Radish window to another. `Desktop.set_cursor_visible` hides or shows the pointer over one window without changing its
+selected shape or another window's pointer; pointer exit, focus loss and window teardown restore visibility. It uses
+the host's per-window cursor API, not a process-wide cursor call. Tests: `desktop_cursor_tests.ct` (headless and Win32).
 
 The optional square RGBA8 icon is copied before the call returns. Native
 custom frame hit regions are half-open client-space rectangles, first match wins, and an empty
@@ -145,13 +147,19 @@ Windows 11 supports them (`spec/window.md`, WIN20). Elsewhere the options are ig
 `UnsupportedPlatform`. `DesktopFeature.WindowFrame` reports it.
 
 While the user drags a window's edge, `Runner`, `WindowSet` and `NativeRunner` lay out and present the window at each
-size the system reports (WIN19), in software and on the GPU. Timers, messages and other windows wait until the drag ends,
-which itself draws nothing more; neither does a move that keeps the size and the scale. A program with its own
-`radish.Desktop` loop gets the same behavior through the public `radish.next_event_live(wait_ms, draw)` with the
-callback contract of `poll_events_live`; a size the callback presents is not also returned as a `Resize` event.
-The callback is taken by value (`draw: F: FnMut(WindowId): bool`) and never outlives the call, so a closure in an
-own-loop app can borrow local state such as its device, surface and widgets; passing a named closure works too.
-Tests: the resize drags and the borrowing callback in `packages/radish/src/desktop_service_tests.ct`.
+size the system reports (WIN19), in software and on the GPU. A move that keeps the size and the scale draws nothing
+more. On Windows a `radish.Desktop` loop that calls the ordinary `next_event(wait_ms)` gets the same live behavior by
+default: each edge or hit-region size is delivered through the loop as a `DesktopAction.Resize` event, coalesced
+when needed, so the app's normal metrics, layout and present path draws before release; the final size is always
+delivered without another input event. `radish.next_event_live(wait_ms, draw)` remains available for a loop that
+prefers drawing synchronously from inside the poll with the callback contract of `poll_events_live`; a size the
+callback presents is not also returned as a `Resize` event. The callback is taken by value
+(`draw: F: FnMut(WindowId): bool`) and never outlives the call, so a closure in an own-loop app can borrow local
+state such as its device, surface and widgets; passing a named closure works too. On macOS the AppKit resize loop is
+still native, so an own loop uses `next_event_live` for live frames; X11 and Wayland report every size as an
+ordinary event. Headless resize drags replay the same rules.
+Tests: the resize drags, the ordinary `next_event` loop and the borrowing callback in
+`packages/radish/src/desktop_service_tests.ct`.
 
 The pure-Carrot transport tests in `packages/window/src/native_transport_tests.ct` and the headless backend
 test API cover lifetime contracts, not actual platform window manager policies.
@@ -710,13 +718,23 @@ elements: one that the application gave no role, name, description, or value, an
 children belong to the nearest container that stays, or to the window. `accessibility(tree)` still lists every node,
 so a headless test can find it. The tests are in `packages/radish/src/accessible_role_tests.ct`.
 
+`Semantic.Table(count)` and `Semantic.TreeTable(count)` carry the total displayed row count;
+`Semantic.TableRow(TableRowState)` carries a one-based displayed row index, row selection, optional
+one-based tree level and branch expansion. The platform projection inherits the row index on cells. Browser
+and mobile nodes emit `aria-rowcount`, `aria-rowindex` and `aria-level`; roles include `treegrid` and
+`scrollbar`. AccessKit receives `row_count` and `row_index` (zero-based for UI Automation's grid index) and
+`level` on its nodes, alongside `table`, `treegrid`, `row` and `cell` roles. `AccessNode.row_count` and
+`row_index` expose the same state to headless tests. The work is covered by
+`packages/radish/src/data_table_advanced_tests.ct` and the existing bridge symbol checks.
+
 ## Native font diagnostics (#1725)
 
-Native `Runner` and `WindowSet` creation probe the optional system face once per window.
-Failure emits one clear bitmap-fallback/setup warning before presentation; it does not abort launch.
+Native `Runner` and `WindowSet` creation probe the system face once per window through the optional
+HarfBuzz/FreeType providers or, when they are absent, the built-in sfnt engine and platform font files.
+Failure emits one clear fallback/setup warning before presentation; it does not abort launch.
 Direct `Font.system` retains its compatible fallback, and strict callers use `Font.system_checked`.
 Default headless `Renderer`/`Driver` paths keep the embedded face and do not run this startup probe.
-Provider overrides and loader/dependency rules are defined in [fonts.md](fonts.md), FONT3.
+Provider overrides and loader/dependency rules are defined in [fonts.md](fonts.md), FONT3 and FONT10.
 Offline staging validates headers, declared metadata and notices, not provider authenticity or an actual
 font backend/window launch. Real native typography still requires validation on each shipping platform.
 

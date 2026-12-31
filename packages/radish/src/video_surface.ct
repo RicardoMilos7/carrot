@@ -7,25 +7,70 @@ priv use render_list.DisplayList
 priv use tree.{Element, Rect}
 
 /// Returned to the provider when it tries to queue a decoded frame.
-/// A full queue is backpressure, not a dropped or silently accepted frame.
+/// A full queue or resident pixel budget is backpressure, not a dropped or
+/// silently accepted frame.
+///
+/// ```
+/// # use radish.VideoOffer
+/// let reply = VideoOffer.Accepted
+/// assert(reply == VideoOffer.Accepted)
+/// ```
 enum VideoOffer : Copy, Clone, Eq, Debug {
+    /// The frame joined the queue.
     Accepted,
+    /// The queue is full or the resident byte budget cannot fit the frame yet.
     Full,
+    /// The frame belongs to a generation replaced by seek.
     StaleSeek,
+    /// The timestamp is not greater than the last accepted timestamp.
     OutOfOrder,
+    /// The image is not RGBA8, has inconsistent bytes, overflows its size, or
+    /// exceeds the surface's frame or resident byte budget.
     InvalidFrame,
+}
+
+/// Why a video surface byte budget was refused.
+///
+/// ```
+/// # use radish.{VideoSurface, VideoSurfaceError}
+/// assert_eq(
+///     VideoSurface.with_budget(0).err(),
+///     Option.Some(VideoSurfaceError.InvalidBudget),
+/// )
+/// ```
+error enum VideoSurfaceError : Copy, Clone, Eq, Debug {
+    /// A surface needs a positive resident byte budget.
+    InvalidBudget "video surface byte budget must be positive",
 }
 
 priv const VIDEO_QUEUE: usize = 3
 priv const VIDEO_BYTES: usize = 4 * 1024 * 1024
+priv const VIDEO_DEFAULT_RESIDENT: usize = VIDEO_BYTES * (VIDEO_QUEUE + 1)
 
 priv struct VideoFrame : Clone {
     pts: u64,
     image: Shared<Image>,
+    bytes: usize,
 }
 
 /// A fixed-capacity, caller-clocked video viewport. The provider owns decoding
 /// and releases its own frames independently of the views that retain them.
+///
+/// `new()` keeps the default per-frame limit of 4 MiB and retains at most
+/// three queued frames plus one displayed frame. `with_budget` opts into an
+/// explicit total resident limit across queued and displayed frames; frame
+/// sizes use checked multiplication so an oversized dimension cannot wrap.
+///
+/// ```
+/// # use graphics.{ColorType, Image}
+/// # use radish.{VideoOffer, VideoSurface}
+/// let mut surface = VideoSurface.new()
+/// let epoch = surface.generation()
+/// let frame = Shared.new(Image.new(4, 4, ColorType.Rgba8).unwrap())
+/// assert_eq(surface.offer(epoch, 0, frame), VideoOffer.Accepted)
+/// assert(surface.advance(0))
+/// assert_eq(surface.displayed_timestamp(), Option.Some(0))
+/// ```
 struct VideoSurface {
     priv queue: List<VideoFrame>,
     priv current: Option<VideoFrame>,
@@ -33,18 +78,63 @@ struct VideoSurface {
     priv clock: u64,
     priv playing: bool,
     priv last_pts: Option<u64>,
+    priv max_frame_bytes: usize,
+    priv max_resident_bytes: usize,
+    priv retained_bytes: usize,
+}
+
+priv fn empty_video_surface(max_frame_bytes: usize, max_resident_bytes: usize): VideoSurface {
+    VideoSurface {
+        queue: List<VideoFrame>.with_capacity(VIDEO_QUEUE),
+        current: Option.None,
+        generation: 1,
+        clock: 0,
+        playing: false,
+        last_pts: Option.None,
+        max_frame_bytes,
+        max_resident_bytes,
+        retained_bytes: 0,
+    }
 }
 
 VideoSurface {
+    /// Create an empty surface with the default limit: each accepted RGBA8
+    /// frame is at most 4 MiB and at most three queued plus one displayed
+    /// frame are retained (at most 16 MiB resident).
+    ///
+    /// ```
+    /// # use radish.VideoSurface
+    /// let surface = VideoSurface.new()
+    /// assert_eq(surface.available(), 3)
+    /// ```
     fn new(): VideoSurface {
-        VideoSurface {
-            queue: List<VideoFrame>.with_capacity(VIDEO_QUEUE),
-            current: Option.None,
-            generation: 1,
-            clock: 0,
-            playing: false,
-            last_pts: Option.None,
+        empty_video_surface(VIDEO_BYTES, VIDEO_DEFAULT_RESIDENT)
+    }
+
+    /// Create an empty surface with an explicit total resident byte budget
+    /// shared by queued and displayed frames. A single frame may use the whole
+    /// budget when the surface has nothing else retained. A zero budget is
+    /// `VideoSurfaceError.InvalidBudget`.
+    ///
+    /// RGBA8 frames of 1920x1080 need 8,294,400 bytes and 3840x2160 need
+    /// 33,177,600 bytes. Use at least twice the frame size to retain the
+    /// displayed frame and one queued frame together, or four times the frame
+    /// size for the full queue.
+    ///
+    /// ```
+    /// # use graphics.{ColorType, Image}
+    /// # use radish.{VideoOffer, VideoSurface}
+    /// let mut surface = VideoSurface.with_budget(64).unwrap()
+    /// let epoch = surface.generation()
+    /// let frame = Shared.new(Image.new(4, 4, ColorType.Rgba8).unwrap())
+    /// assert_eq(surface.offer(epoch, 0, frame), VideoOffer.Accepted)
+    /// assert_eq(surface.retained_bytes(), 64)
+    /// ```
+    fn with_budget(max_bytes: usize): Result<VideoSurface, VideoSurfaceError> {
+        if max_bytes == 0 {
+            return Result.Err(VideoSurfaceError.InvalidBudget)
         }
+        Result.Ok(empty_video_surface(max_bytes, max_bytes))
     }
 
     fn generation(&self): u64 {
@@ -59,6 +149,14 @@ VideoSurface {
         self.current.clone().map(|frame| frame.pts)
     }
 
+    /// Free slots in the fixed queue. A remaining byte budget can still return
+    /// Full sooner than this count reaches zero.
+    ///
+    /// ```
+    /// # use radish.VideoSurface
+    /// let surface = VideoSurface.new()
+    /// assert_eq(surface.available(), 3)
+    /// ```
     fn available(&self): usize {
         VIDEO_QUEUE - self.queue.len()
     }
@@ -67,9 +165,33 @@ VideoSurface {
         self.playing = value
     }
 
+    /// Bytes of decoded pixel storage currently retained by queued and
+    /// displayed frames.
+    ///
+    /// ```
+    /// # use graphics.{ColorType, Image}
+    /// # use radish.{VideoOffer, VideoSurface}
+    /// let mut surface = VideoSurface.new()
+    /// let epoch = surface.generation()
+    /// let frame = Shared.new(Image.new(2, 2, ColorType.Rgba8).unwrap())
+    /// assert_eq(surface.offer(epoch, 0, frame), VideoOffer.Accepted)
+    /// assert_eq(surface.retained_bytes(), 16)
+    /// ```
+    fn retained_bytes(&self): usize {
+        self.retained_bytes
+    }
+
     /// Move the media position and invalidate every outstanding old decode.
     /// The provider should start with the frame covering the requested time.
     /// The returned ticket must accompany frames from that seek onward.
+    /// Queued and displayed pixel storage is released from the resident budget.
+    ///
+    /// ```
+    /// # use radish.VideoSurface
+    /// let mut surface = VideoSurface.new()
+    /// let old = surface.generation()
+    /// assert_eq(surface.seek(500), old + 1)
+    /// ```
     fn seek(&mut self, milliseconds: u64): u64 {
         assert(self.generation != u64.MAX, "video seek generation exhausted")
         self.generation += 1
@@ -77,21 +199,42 @@ VideoSurface {
         self.queue.clear()
         self.current = Option.None
         self.last_pts = Option.None
+        self.retained_bytes = 0
         self.generation
     }
 
-    /// Offer a timestamped RGBA image. A provider can poll available() before
+    /// Offer a timestamped RGBA8 image. A provider can poll available() before
     /// decoding more work. Pixel storage is bounded independently of duration.
+    /// A frame larger than the surface's limit is InvalidFrame; a valid frame
+    /// that does not fit the remaining resident budget is Full and leaves
+    /// accepted frames and ordering unchanged.
+    ///
+    /// ```
+    /// # use graphics.{ColorType, Image}
+    /// # use radish.{VideoOffer, VideoSurface}
+    /// let mut surface = VideoSurface.new()
+    /// let epoch = surface.generation()
+    /// let frame = Shared.new(Image.new(4, 4, ColorType.Rgba8).unwrap())
+    /// assert_eq(surface.offer(epoch, 0, frame.clone()), VideoOffer.Accepted)
+    /// let ticket = surface.seek(10)
+    /// assert_eq(surface.offer(epoch, 10, frame.clone()), VideoOffer.StaleSeek)
+    /// assert_eq(surface.offer(ticket, 10, frame), VideoOffer.Accepted)
+    /// ```
     fn offer(&mut self, generation: u64, pts: u64, image: Shared<Image>): VideoOffer {
         if generation != self.generation {
             return VideoOffer.StaleSeek
         }
         let source = image.get()
-        let bytes = (source.width() as u64 * source.height() as u64).saturating_mul(4)
+        let Option.Some(pixels) = (source.width() as usize).checked_mul(source.height() as usize) else {
+            return VideoOffer.InvalidFrame
+        }
+        let Option.Some(bytes) = pixels.checked_mul(4) else {
+            return VideoOffer.InvalidFrame
+        }
         if bytes == 0
-            || bytes > VIDEO_BYTES as u64
+            || bytes > self.max_frame_bytes
             || source.color_type() != ColorType.Rgba8
-            || source.as_bytes().len() as u64 != bytes {
+            || source.as_bytes().len() != bytes {
             return VideoOffer.InvalidFrame
         }
         if self.last_pts.is_some_and(|last| pts <= last) {
@@ -100,15 +243,33 @@ VideoSurface {
         if self.queue.len() >= VIDEO_QUEUE {
             return VideoOffer.Full
         }
-        self.queue.push(VideoFrame { pts, image })
+        if bytes > self.max_resident_bytes - self.retained_bytes {
+            return VideoOffer.Full
+        }
+        self.queue.push(VideoFrame { pts, image, bytes })
         self.last_pts = Option.Some(pts)
+        self.retained_bytes += bytes
         VideoOffer.Accepted
     }
 
     /// Advance the caller clock only when playing. Drop expired queued frames
     /// in favor of the newest due frame; while paused a seek can still deliver
     /// the first frame covering its target without advancing the clock.
+    /// Replacing the displayed frame releases its bytes from the resident budget.
     /// Returns true if the displayed frame changed.
+    ///
+    /// ```
+    /// # use graphics.{ColorType, Image}
+    /// # use radish.{VideoOffer, VideoSurface}
+    /// let mut surface = VideoSurface.new()
+    /// let epoch = surface.generation()
+    /// let frame = Shared.new(Image.new(2, 2, ColorType.Rgba8).unwrap())
+    /// assert_eq(surface.offer(epoch, 0, frame.clone()), VideoOffer.Accepted)
+    /// assert_eq(surface.offer(epoch, 10, frame), VideoOffer.Accepted)
+    /// surface.set_playing(true)
+    /// assert(surface.advance(12))
+    /// assert_eq(surface.displayed_timestamp(), Option.Some(10))
+    /// ```
     fn advance(&mut self, elapsed_ms: u64): bool {
         if self.playing {
             self.clock = self.clock.saturating_add(elapsed_ms)
@@ -117,7 +278,11 @@ VideoSurface {
         }
         let mut changed = false
         while !self.queue.is_empty() && self.queue[0].pts <= self.clock {
-            self.current = Option.Some(self.queue.remove(0))
+            let next = self.queue.remove(0)
+            if let Option.Some(previous) = self.current.take() {
+                self.retained_bytes = self.retained_bytes - previous.bytes
+            }
+            self.current = Option.Some(next)
             changed = true
         }
         changed
@@ -144,6 +309,12 @@ VideoSurface {
     }
 }
 
+priv fn rgba_frame(width: u32, height: u32): Shared<Image> {
+    let mut bytes = List<u8>.new()
+    bytes.resize((width as usize) * (height as usize) * 4, 0)
+    Shared.new(Image.from_raw(width, height, ColorType.Rgba8, bytes).unwrap())
+}
+
 test "synthetic playback bounds backpressure and rejects old seeks" {
     let image = Shared.new(Image.new(8, 8, ColorType.Rgba8)?)
     let mut surface = VideoSurface.new()
@@ -165,4 +336,91 @@ test "synthetic playback bounds backpressure and rejects old seeks" {
     surface.set_playing(false)
     assert(surface.advance(0))?
     assert_eq(surface.displayed_timestamp(), Option.Some(79))?
+}
+
+test "video surface default limit accepts 4 MiB and rejects 1080p and larger frames" {
+    let exact = rgba_frame(1024, 1024)
+    let over = rgba_frame(1025, 1024)
+    let hd = rgba_frame(1920, 1080)
+    let mut surface = VideoSurface.new()
+    let epoch = surface.generation()
+    assert_eq(surface.offer(epoch, 0, exact), VideoOffer.Accepted)?
+    assert_eq(surface.retained_bytes(), 4 * 1024 * 1024)?
+    assert_eq(surface.offer(epoch, 10, over), VideoOffer.InvalidFrame)?
+    assert_eq(surface.retained_bytes(), 4 * 1024 * 1024)?
+    assert_eq(surface.available(), 2)?
+
+    let mut hd_surface = VideoSurface.new()
+    let hd_epoch = hd_surface.generation()
+    assert_eq(hd_surface.offer(hd_epoch, 0, hd), VideoOffer.InvalidFrame)?
+    assert_eq(hd_surface.retained_bytes(), 0)?
+    assert_eq(hd_surface.available(), 3)?
+}
+
+test "video surface opt-in budget admits 1080p and backpressures on resident bytes" {
+    let hd = rgba_frame(1920, 1080)
+    let frame_bytes: usize = 1920 * 1080 * 4
+    let mut surface = VideoSurface.with_budget(16 * 1024 * 1024)?
+    let epoch = surface.generation()
+    assert_eq(surface.offer(epoch, 0, hd.clone()), VideoOffer.Accepted)?
+    assert(surface.advance(0))?
+    assert_eq(surface.displayed_timestamp(), Option.Some(0))?
+    assert_eq(surface.offer(epoch, 33, hd.clone()), VideoOffer.Accepted)?
+    assert_eq(surface.retained_bytes(), 2 * frame_bytes)?
+    // The queue has two free slots, but two 1080p frames fill the 16 MiB budget.
+    assert_eq(surface.offer(epoch, 66, hd.clone()), VideoOffer.Full)?
+    assert_eq(surface.retained_bytes(), 2 * frame_bytes)?
+    surface.set_playing(true)
+    assert(surface.advance(33))?
+    assert_eq(surface.displayed_timestamp(), Option.Some(33))?
+    assert_eq(surface.retained_bytes(), frame_bytes)?
+    assert_eq(surface.offer(epoch, 66, hd.clone()), VideoOffer.Accepted)?
+    assert_eq(surface.retained_bytes(), 2 * frame_bytes)?
+
+    let mut tight = VideoSurface.with_budget(frame_bytes - 1)?
+    let tight_epoch = tight.generation()
+    assert_eq(tight.offer(tight_epoch, 0, hd.clone()), VideoOffer.InvalidFrame)?
+    assert_eq(tight.retained_bytes(), 0)?
+
+    let mut one = VideoSurface.with_budget(frame_bytes)?
+    let one_epoch = one.generation()
+    assert_eq(one.offer(one_epoch, 0, hd.clone()), VideoOffer.Accepted)?
+    assert(one.advance(0))?
+    assert_eq(one.offer(one_epoch, 33, hd.clone()), VideoOffer.Full)?
+    let ticket = one.seek(500)
+    assert_eq(one.retained_bytes(), 0)?
+    assert_eq(one.offer(one_epoch, 500, hd.clone()), VideoOffer.StaleSeek)?
+    assert_eq(one.offer(ticket, 500, hd), VideoOffer.Accepted)?
+    assert_eq(one.retained_bytes(), frame_bytes)?
+}
+
+test "video surface opt-in budget admits 4K and clears resident pixels on seek" {
+    let uhd = rgba_frame(3840, 2160)
+    let frame_bytes: usize = 3840 * 2160 * 4
+    let mut surface = VideoSurface.with_budget(frame_bytes)?
+    let epoch = surface.generation()
+    assert_eq(surface.offer(epoch, 0, uhd.clone()), VideoOffer.Accepted)?
+    assert_eq(surface.retained_bytes(), frame_bytes)?
+    assert_eq(surface.offer(epoch, 16, uhd.clone()), VideoOffer.Full)?
+    let ticket = surface.seek(1000)
+    assert_eq(surface.retained_bytes(), 0)?
+    assert_eq(surface.offer(epoch, 1000, uhd.clone()), VideoOffer.StaleSeek)?
+    assert_eq(surface.offer(ticket, 1000, uhd), VideoOffer.Accepted)?
+    assert_eq(surface.retained_bytes(), frame_bytes)?
+}
+
+test "video surface rejects zero budget and overflows in frame size checks" {
+    assert_eq(VideoSurface.with_budget(0).err(), Option.Some(VideoSurfaceError.InvalidBudget))?
+    let mut tiny = VideoSurface.with_budget(1)?
+    let tiny_epoch = tiny.generation()
+    assert_eq(tiny.offer(tiny_epoch, 0, rgba_frame(1, 1)), VideoOffer.InvalidFrame)?
+    assert_eq(tiny.retained_bytes(), 0)?
+
+    let huge = Shared.new(
+        Image { width: u32.MAX, height: u32.MAX, color_type: ColorType.Rgba8, data: List<u8>.new() },
+    )
+    let mut unlimited = VideoSurface.with_budget(usize.MAX)?
+    let unlimited_epoch = unlimited.generation()
+    assert_eq(unlimited.offer(unlimited_epoch, 0, huge), VideoOffer.InvalidFrame)?
+    assert_eq(unlimited.retained_bytes(), 0)?
 }

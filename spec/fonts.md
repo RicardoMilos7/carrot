@@ -31,7 +31,10 @@ the legacy 24px path. Advances, bearings, glyph ids, and invalid-size handling a
 [1,512], including NaN and infinity, select a 16-pixel default. Fixed masks and metrics let headless rendering
 tests run independently of installed fonts.
 
-`Font.sans(size, weight)` is Carrot Sans, embedded outlines rasterized at the exact size. Its hinting is
+`Font.sans(size, weight)` is Carrot Sans, embedded outlines rasterized at the exact size. Its glyphs cover Latin,
+Greek and Cyrillic; characters it lacks use Carrot Mono when that face has them, and otherwise lazily discovered
+system faces in the same line (FONT10), with the run's ascent/descent widened to the selected face. Radish's
+`TextFace.Sans` and its `TextAtlas` use this same path. Its hinting is
 `Hinting.Default` unless the caller chooses another, and `RasterOptions.new()` says `Light`:
 
 - `None` draws the exact outlines.
@@ -47,25 +50,31 @@ Hinting never changes advances, kerning or carets.
 
 ## FONT3. Native faces and ownership
 
-The native backend uses HarfBuzz OpenType shaping and FreeType 2 outline rasterization through an official C
-bridge. This avoids separate, incompatible layout rules per desktop OS. Both libraries load dynamically; failing
-to load either is a normal condition. `Font.system` selects a sans-serif face through Fontconfig on Linux (with
-standard font paths as a fallback), the system Fonts directory on Windows, or the system fonts collection on macOS.
-When discovery or initialization fails it returns the embedded face; `is_native()` distinguishes the two.
+The optional native backend uses HarfBuzz OpenType shaping and FreeType 2 outline rasterization through an
+official C bridge. Both libraries load dynamically; failing to load either is a normal condition. When they are
+available, that path is used. When they are absent and no explicit provider override is configured, the built-in
+sfnt engine described in FONT10 reads TrueType/OpenType data directly, so `Font.from_bytes`/`Font.open`,
+`Font.system`, and script fallback work on a plain Windows, macOS or Linux desktop without installing anything.
+`Font.system` selects a sans-serif face through Fontconfig on Linux (with standard font paths as a fallback), the
+system Fonts directory on Windows, or the system fonts collection on macOS. When discovery or initialization fails
+it returns the embedded face; `is_native()` distinguishes the two and is true for both the HarfBuzz/FreeType and
+built-in OpenType paths.
 
 `Font.system_checked(size)` instead returns `Result<Font, FontError>` and never selects a fallback (#1725).
 Sizes outside [1,512], including non-finite sizes, return `InvalidSize`; an unavailable provider returns
 `BackendUnavailable`; failed system-face discovery/initialization returns `InvalidFont`.
 
 Nonempty `CARROT_HARFBUZZ_LIBRARY` and `CARROT_FREETYPE_LIBRARY` independently replace normal provider lookup
-for newly opened fonts. Failure to load an explicitly named file never falls through to another provider.
+for newly opened fonts. Failure to load an explicitly named file never falls through to another provider or the
+built-in sfnt engine; it reports `BackendUnavailable`.
 Empty/unset variables retain ordinary lookup. Windows reads these overrides through the UTF-16 process environment
 and `LoadLibraryExW`; default DLL names use `LOAD_LIBRARY_SEARCH_DEFAULT_DIRS`, which excludes implicit current-directory
 and `PATH` searches. An external absolute provider path does not add its directory to the dependency search path.
 Applications must supply trusted matching libraries, dependencies and notices themselves; the bridge does not fetch.
 
 `Font.open` and `Font.from_bytes` instead report a `FontError`. Input sizes must be in [1,512] pixels and font data
-at most 256 MiB. Their unchanged signatures select face zero. `Font.open_index(path,size,index)` and
+at most 256 MiB. On desktop targets they open TTF/OTF/TTC data without any installed libraries through the
+built-in sfnt engine when HarfBuzz/FreeType are absent. Their unchanged signatures select face zero. `Font.open_index(path,size,index)` and
 `Font.from_bytes_index(bytes,size,index)` select a zero-based TTC/OTC face consistently in both engines.
 `Font.add_fallback_index(bytes,index)` appends a selected face without changing prior slot ids or family limits;
 `add_fallback` remains face zero. An unavailable index (or one exceeding 65535) returns `InvalidFaceIndex`,
@@ -126,8 +135,11 @@ This contract excludes bitmap strike selection, SVG rendering and COLR v1 paint 
 
 `tests/s3_fonts/vectors` embeds small, renamed Noto subsets and an original CFF fixture. It checks Latin kerning,
 ligatures and accent normalization, Arabic lam-alef and RTL cluster order, Indic conjuncts and reordering, and
-TrueType and CFF coverage. It also checks a deterministic embedded face on every platform. Set
-`CARROT_FONTS_REQUIRE_NATIVE=1` to fail when the two optional runtime libraries are missing.
+TrueType and CFF coverage. It also checks a deterministic embedded face on every platform. Desktop builds must
+pass it with the built-in sfnt engine even when HarfBuzz and FreeType are absent; an explicit unavailable provider
+override still fails closed. Set `CARROT_FONTS_REQUIRE_NATIVE=1` to fail when the two optional runtime libraries are
+missing. `packages/fonts/src/tests.ct` additionally covers system fallback through `Font.sans` and `Font.system`
+when the host has the scripts installed, including mixed lines, wrapping and mask coverage.
 
 ## FONT5. Coverage cache
 
@@ -165,7 +177,9 @@ A glyph id encodes its slot privately, so cached masks stay valid. At most 15 ad
 font data across the family and 32 lazy OS searches are allowed per root face. The system search is best effort;
 if no face covers a whole cluster the initial face remains selected and missing glyphs may be visible.
 Bitmap-only color emoji fonts, language tailoring and selecting a particular variation sequence are not
-supported. A supplied face should cover the full cluster.
+supported. A supplied face should cover the full cluster. Carrot Sans follows the same discovery for scalars
+neither it nor Carrot Mono covers, encoding its selected system slot in the glyph id while keeping Carrot Sans
+ids and deterministic masks unchanged; it is available under `TextFace.Sans` and in Radish atlases too.
 
 The run's ascent and descent are the maximum metrics of the primary and selected fallback faces. The font's
 `line_height` remains the primary face's line height, so discovering a fallback does not change unrelated lines.
@@ -225,3 +239,35 @@ indexed fallback inheritance. `packages/fonts/src/metadata_tests.ct` covers dete
 metric compatibility and index validation before provider access. The Carrot collection and vector checks
 cover indexed face selection, bounded metadata, fallback inheritance and provider metrics. The TTC generator
 uses only committed, hash-checked licensed subsets.
+
+
+## FONT10. Built-in sfnt engine and system fallback
+
+When the optional HarfBuzz/FreeType providers are not loaded and no explicit override is configured, the package
+uses a self-contained Carrot sfnt reader (`src/sfnt.ct`). It reads TrueType, OpenType CFF, and TTC/OTC data from
+bytes, files and system font directories; no external process, download or library is required. It parses the
+`head`, `hhea`, `maxp`, `hmtx`, `cmap` (formats 4, 6 and 12), `name`, `OS/2`, `post`, `loca`/`glyf`, `CFF `,
+`GSUB` and `GPOS` tables with bounds-checked reads. Metrics, collection indices, names, design metrics and
+underline/unhinted decoration metrics match the native path for the same data. The rasterizer flattens TrueType
+quadratic and CFF cubic outlines and fills them with nonzero scanline antialiasing at the requested 26.6-pixel
+size; the coverage curve of `RasterOptions` applies to it. The built-in engine ignores hinting mode requests
+(it renders the exact outlines); `rasterize_color` returns `None` without FreeType, so callers draw the grayscale
+mask instead. Color COLR/CPAL, bitmap strikes, variable instances, synthetic styles and hinting programs are not
+implemented by this engine.
+
+Shaping applies NFC composition and the font's script/language features. It supports Latin ligatures and pair
+kerning (GSUB single/ligature/contextual substitutions and GPOS pair/single/mark positioning), Arabic joining
+(initial, medial, final and isolated forms with ZWJ/ZWNJ, required lam-alef ligature and RTL visual order), and
+Devanagari (akhn/half/pres/abvs conversions, conjuncts, pre-base matra reordering, mark attachment and cluster
+merging) for clusters, measuring, wrapping and drawing. Thai and other scripts use the available GSUB/GPOS
+substitutions and mark positioning. It is not a full OpenType layout implementation: language tailoring,
+variation selectors, contextual positioning chains beyond the supported lookups and other complex shaping rules
+can differ from HarfBuzz.
+
+System fallback discovery checks platform directories directly: Windows `%SystemRoot%\Fonts` (with script-specific
+Segoe UI, Tahoma, Nirmala, LeelawUI, Yu Gothic, Microsoft YaHei, Malgun Gothic and emoji/symbol candidates),
+macOS system and supplemental fonts, and Linux Noto/DejaVu/Liberation/WenQuanYi/Droid paths (Fontconfig remains
+part of the optional HarfBuzz path). A missing face or scalar leaves the initial face's replacement glyph, and all
+searches are bounded by the same 15-face, 32-discovery and 256 MiB family limits. `Font.sans` delegates missing
+scalars to this discovery only when Carrot Mono does not cover them; real glyphs, advances, masks and metric growth
+use the same `Font` APIs and therefore the same Radish `TextAtlas` and wrapping code.

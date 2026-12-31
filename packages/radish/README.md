@@ -36,3 +36,12 @@ or `platform_events.FileSelectionResult` for one headless example.
 through `update_effect` and `AudioEvent` messages. Decoding and device calls run on the service's background thread;
 the callback never calls application code. Use `AudioConfig.headless()` for tests without a device, and see
 `examples/audio_player.ct` for a music player with seek/volume controls and a click-to-start microphone meter.
+
+## Video frames
+
+`radish.VideoSurface` accepts caller-decoded RGBA8 `graphics.Image` frames. `VideoSurface.new()` preserves the default
+limit of 4 MiB per frame and queue capacity of three queued plus one displayed frame. `VideoSurface.with_budget(bytes)`
+opts into an explicit total resident byte budget across queued and displayed frames, with checked frame sizes,
+`VideoOffer.InvalidFrame` for oversized frames, `VideoOffer.Full` for backpressure, and generation invalidation on
+seek. See the [rendering guide](https://ricardomilos7.github.io/carrot/radish/docs/rendering/#present-decoded-video-frames)
+and the `VideoSurface` API docs for examples.

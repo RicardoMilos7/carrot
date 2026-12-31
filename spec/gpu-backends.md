@@ -19,7 +19,11 @@ library (no download). An explicit `CARROT_WGPU_LIBRARY` overrides normal
 lookup. Set it to the absolute path of a trusted library. Otherwise use
 libwgpu_native.so, libwgpu_native.dylib or wgpu_native.dll. Missing
 libraries, missing entry points and incompatible version numbers are errors
-when opening the instance. The module stays loaded for the process lifetime,
+when opening the instance; those diagnostics name Carrot's provider
+(`carrot_gpu_provider`), point to `packages/gpu/tools/provider.py` or a
+matching `CARROT_WGPU_LIBRARY`, and never treat the upstream wgpu-native
+v29.0.1.1 archive as compatible because it lacks required entry points such as
+`wgpuInstanceGetLastError`. The module stays loaded for the process lifetime,
 not the lifetime of a particular instance.
 
 The installer builds the host provider by default and, with

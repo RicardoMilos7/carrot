@@ -10,10 +10,12 @@ need a window or canvas to render an image or dispatch a compute shader.
 
 ## Pick a desktop adapter
 
-The native provider is built directly on Rust `wgpu` with a wgpu-native
-compatible C ABI. Set `CARROT_WGPU_LIBRARY` to the absolute path of the
-library, or put it on the system library path. From a Carrot source checkout
-you can build the release provider through Cargo with:
+The native provider is Carrot's `carrot_gpu_provider`, built directly on Rust
+`wgpu` with a wgpu-native compatible C ABI. Use that provider rather than the
+upstream gfx-rs/wgpu-native v29.0.1.1 binary, which lacks required entry points
+such as `wgpuInstanceGetLastError`. Set `CARROT_WGPU_LIBRARY` to the absolute
+path of the matching provider, or put it on the system library path. From a
+Carrot source checkout you can build the release provider through Cargo with:
 
 ```sh
 export CARROT_WGPU_LIBRARY="$(python3 packages/gpu/tools/provider.py target/wgpu)"
@@ -518,9 +520,11 @@ the buffer, so Carrot rejects unmapping or dropping it while a view is live.
 
 If setup fails, `Instance.new` and `Device.open` include the location where
 your Carrot code called them. `Device.open` names that operation and preserves
-the failing stage (runtime, adapter or device) in the message. For a missing
-runtime, check that `CARROT_WGPU_LIBRARY` names the provider library itself,
-not its directory. A surface failure includes the provider's
+the failing stage (runtime, adapter or device) in the message. A missing
+provider or ABI mismatch names Carrot's provider (`carrot_gpu_provider`) and
+points to `packages/gpu/tools/provider.py` or a matching prebuilt library in
+`CARROT_WGPU_LIBRARY`. Check that `CARROT_WGPU_LIBRARY` names the provider
+library itself, not its directory. A surface failure includes the provider's
 `CreateSurfaceError` text, such as a missing display or window handle, instead
 of an empty message.
 

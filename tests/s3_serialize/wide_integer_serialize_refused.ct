@@ -1,0 +1,12 @@
+//@ compile-fail
+
+// `i128` does not implement `Serialize` (spec/int128.md, I128-12), so the generic writer refuses it at the call with
+// an unmet interface bound.
+
+use std.serialize.to_text
+
+fn main() {
+    let n: i128 = 1
+    let text = to_text(&n) //~ E0141
+    println("{}", text.is_ok())
+}
