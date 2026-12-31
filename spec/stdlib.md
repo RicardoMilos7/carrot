@@ -1486,6 +1486,10 @@ fn is_disjoint(&self, other: &Set<T>): bool
 `Iterable<&T>`, and, for the default allocator, `FromIterator<T>` (issue #708). `MapEntries<&Map<K, V>>` is the type of the iterator `map.iter()` returns, which a library type can
 wrap. Operations that copy elements need `Clone`; they return a set that uses the default allocator.
 
+A set whose elements implement `Serialize` writes as a sequence in unspecified order. A set of
+`Deserialize` elements reads a sequence into the default allocator and rejects duplicate elements
+at their positions. To write stable array bytes for ordered elements, serialize a sorted list instead.
+
 `insert` hashes the element once and probes once: it is the map's `insert`, which keeps the stored element of a key
 that is already there and drops the new one (issue #1029). Every constructor and operation whose size is known
 reserves the table first, so `from_list`, `from`, `to_list`, `into_list`, `clone`, and the four set operations

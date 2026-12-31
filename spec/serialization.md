@@ -52,6 +52,7 @@ in the `enum` declaration, from 0; it is metadata a format such as a binary enco
 | `str`, `String` | string |
 | `List<u8>` (and `[u8]` as a view argument) | bytes |
 | `List<T>` for any other `T` | sequence |
+| `Set<T>` | sequence in unspecified iteration order; duplicate values are a decode error |
 | `Map<String, V>` | map |
 | a struct | struct |
 | an enum | enum variant |
@@ -79,6 +80,12 @@ the streaming reader still skip blank records. The CSV package's opt-in
 parallel batch helpers (`to_string_par`, `from_str_par` and their `_with`
 forms) preserve serial output, record order, and every serial `DeError`'s
 line, column, record index, and field path.
+
+`Set<T>` decodes each element through the ordinary sequence reader directly into
+the default-allocated set. A duplicate is rejected at its zero-based index;
+the decoder's usual sequence and element limits still apply. Sets with any
+allocator can be written. For stable ordering, sort the elements in a `List`
+and serialize that list, rather than relying on hash-table iteration order.
 
 ## SER3. The two sides
 
