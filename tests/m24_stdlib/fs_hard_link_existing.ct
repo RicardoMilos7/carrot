@@ -1,0 +1,27 @@
+//@ run
+//> existing true
+//> source preserved
+//> missing true
+//> alias true
+
+use std.fs
+use std.io
+
+fn main() {
+    let source = "carrot-hard-link-source.txt"
+    let existing = "carrot-hard-link-existing.txt"
+    let alias = "carrot-hard-link-alias.txt"
+
+    fs.write(source, "source".as_bytes()).unwrap()
+    fs.write(existing, "existing".as_bytes()).unwrap()
+    println("existing {fs.hard_link(source, existing).is_err()}")
+    println("source preserved {io.read_to_string(source).unwrap() == "source" && io.read_to_string(existing).unwrap() == "existing"}")
+
+    println("missing {fs.hard_link("carrot-hard-link-missing.txt", alias).is_err()}")
+    fs.hard_link(source, alias).unwrap()
+    println("alias {io.read_to_string(alias).unwrap() == "source"}")
+
+    fs.remove_file(source).unwrap()
+    fs.remove_file(existing).unwrap()
+    fs.remove_file(alias).unwrap()
+}

@@ -12,7 +12,7 @@ use encoding.{from_utf8, hex_encode, to_utf8}
 use fmt.{Debug, Display, Formatter}
 use glob.{Glob, GlobCase, GlobError, compile_ignore}
 use int.{div_euclid, rem_euclid}
-use io.{IoError, IoErrorKind, read_to_string, write_file}
+use io.{IoError, IoErrorKind, last_os_error, read_to_string, write_file}
 use iter.Iterator
 use list.reverse
 use path.Path
@@ -340,7 +340,7 @@ fn hard_link(original: str, link: str): Result<(), IoError> {
             if unsafe { linkat(here, from.as_ptr(), here, to.as_ptr(), 0) } == 0 {
                 0
             } else {
-                __file_error()
+                last_os_error().os_code().unwrap_or(0)
             }
         }
     })
