@@ -1,0 +1,35 @@
+//! Bake and retain a little night map with overlapping warm and cold lights.
+//! Output uses the ordinary shared-image path on native and browser canvases.
+priv use graphics.{Paint, Path, RgbComposite, Rgba}
+priv use images
+
+priv use radish.{CompositeLayer, DisplayList, Software}
+
+fn main(): Result<()> {
+    let mut layer = CompositeLayer.new(320.0, 160.0, 0x253148ff).unwrap()
+    let _ = layer.draw(RgbComposite.SourceOver, |pass| {
+        pass.rect(28.0, 28.0, 264.0, 104.0, 8.0, 0x57616bff)
+        pass.rect(150.0, 0.0, 20.0, 160.0, 0.0, 0x36434dff)
+    })
+    let _ = layer.draw(RgbComposite.MultiplyRgb, |pass| { pass.rect(0.0, 0.0, 320.0, 160.0, 0.0, 0x7888b0ff) })
+    let lamps: [(f64, f64, u32); 3] = [
+        (84.0, 70.0, 0xd0902266),
+        (122.0, 78.0, 0xff883366),
+        (240.0, 84.0, 0x3377dd88),
+    ]
+    for (x, y, color) in lamps {
+        let _ = layer.draw(RgbComposite.AddRgb, |pass| {
+            pass.path(
+                &Path.circle(x, y, 44.0),
+                &Paint.solid(Rgba.new((color >> 24) as u8, (color >> 16) as u8, (color >> 8) as u8, color as u8)),
+            )
+        })
+    }
+    let image = layer.finish()
+    let mut frame = DisplayList.new(352, 192, 0x10131bff)
+    frame.image(image, 16.0, 16.0, 320.0, 160.0)
+    let mut cpu = Software.new()
+    cpu.paint(frame)
+    images.save(&cpu.image().unwrap(), "night-layer.png")?
+    Result.Ok(())
+}

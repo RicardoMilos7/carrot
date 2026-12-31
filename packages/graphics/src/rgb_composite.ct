@@ -1,0 +1,80 @@
+//! Color-only composition on straight-alpha byte pixels. In contrast with
+//! Porter-Duff source-over, lighting never grows the destination's coverage.
+priv use images.Rgba
+
+priv use raster.{BlendMode, blend}
+
+/// Explicit color operations in encoded sRGB bytes, not linear-light HDR.
+/// `AddRgb` adds source color weighted by source alpha; `MultiplyRgb`
+/// interpolates between identity and multiplication by source color.
+/// Both clamp/round to bytes and preserve destination alpha exactly.
+///
+/// ```
+/// # use graphics.{Rgba, RgbComposite, compose_rgb}
+/// let pixel = compose_rgb(RgbComposite.MultiplyRgb, Rgba.rgb(128, 128, 128), Rgba.rgb(200, 80, 40))
+/// assert_eq(pixel, Rgba.rgb(100, 40, 20))
+/// ```
+enum RgbComposite : Copy, Clone, Eq, Debug {
+    /// Ordinary source-over, including its normal alpha accumulation.
+    SourceOver,
+    /// Clamped additive RGB with unchanged destination alpha.
+    AddRgb,
+    /// Source-alpha-weighted RGB multiplication with unchanged destination alpha.
+    MultiplyRgb,
+}
+
+priv fn add(source: u8, target: u8, alpha: u32): u8 {
+    ((target as u32) + ((source as u32) * alpha + 127) / 255).min(255) as u8
+}
+priv fn multiply(source: u8, target: u8, alpha: u32): u8 {
+    let factor = 65025 - alpha * (255 - source as u32)
+    (((target as u32) * factor + 32512) / 65025) as u8
+}
+
+/// Apply the chosen operation to two straight-alpha sRGB pixels. For color-only
+/// operations a completely uncovered destination or transparent source is
+/// unchanged; alpha is not synthesized. Intermediate arithmetic is bounded
+/// and exact to byte rounding. The color operations are not commutative
+/// across differing operation kinds; retain painter order.
+///
+/// ```
+/// # use graphics.{Rgba, RgbComposite, compose_rgb}
+/// let p = compose_rgb(RgbComposite.AddRgb, Rgba.new(255, 0, 0, 128), Rgba.new(100, 30, 40, 96))
+/// assert_eq(p, Rgba.new(228, 30, 40, 96))
+/// ```
+fn compose_rgb(mode: RgbComposite, source: Rgba, target: Rgba): Rgba {
+    if mode == RgbComposite.SourceOver {
+        return blend(BlendMode.SourceOver, source, target)
+    }
+    if source.a == 0 || target.a == 0 {
+        return target
+    }
+    let a = source.a as u32
+    match mode {
+        RgbComposite.AddRgb => Rgba.new(
+            add(source.r, target.r, a),
+            add(source.g, target.g, a),
+            add(source.b, target.b, a),
+            target.a,
+        ),
+        RgbComposite.MultiplyRgb => Rgba.new(
+            multiply(source.r, target.r, a),
+            multiply(source.g, target.g, a),
+            multiply(source.b, target.b, a),
+            target.a,
+        ),
+        _ => target,
+    }
+}
+
+test "color-only arithmetic preserves alpha and clamps exact fractional channel values" {
+    let source = Rgba.new(255, 128, 0, 128)
+    let target = Rgba.new(200, 100, 50, 93)
+    assert_eq(compose_rgb(RgbComposite.AddRgb, source, target), Rgba.new(255, 164, 50, 93))?
+    assert_eq(compose_rgb(RgbComposite.MultiplyRgb, source, target), Rgba.new(200, 75, 25, 93))?
+    let invisible = Rgba.new(20, 40, 60, 0)
+    assert_eq(compose_rgb(RgbComposite.AddRgb, source, invisible), invisible)?
+    assert_eq(compose_rgb(RgbComposite.MultiplyRgb, invisible, target), target)?
+    let gain = compose_rgb(RgbComposite.AddRgb, Rgba.rgb(60, 0, 40), target)
+    assert_eq(compose_rgb(RgbComposite.MultiplyRgb, Rgba.rgb(128, 255, 128), gain), Rgba.new(128, 100, 45, 93))?
+}
