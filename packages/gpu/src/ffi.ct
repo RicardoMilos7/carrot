@@ -49,6 +49,8 @@ priv const KIND_TLAS: u32 = 23
 priv const KIND_BLAS_GEOMETRY: u32 = 24
 priv const KIND_RT_PIPE: u32 = 25
 priv const KIND_RT_PASS: u32 = 26
+priv const KIND_PIPE_CACHE: u32 = 27
+priv const CACHE_FEATURE_BIT: u32 = 268435456
 
 priv const ALPHA_PREMULTIPLIED: u32 = 0
 priv const ALPHA_STRAIGHT: u32 = 1
@@ -94,7 +96,7 @@ priv const BACKENDS: [i32; 5] = [
     wb.WGPUBackendType_OpenGLES,
 ]
 
-priv const FEATURES: [i32; 28] = [
+priv const FEATURES: [i32; 29] = [
     wb.WGPUFeatureName_TimestampQuery,
     wb.WGPUFeatureName_ShaderF16,
     wb.WGPUFeatureName_DepthClipControl,
@@ -123,6 +125,7 @@ priv const FEATURES: [i32; 28] = [
     wb.WGPUNativeFeature_AccelerationStructureBindingArray,
     wb.WGPUNativeFeature_MemoryDecorationCoherent,
     wb.WGPUNativeFeature_MemoryDecorationVolatile,
+    wb.WGPUNativeFeature_PipelineCache,
 ]
 
 priv const FORMATS: [i32; 10] = [
@@ -251,9 +254,28 @@ c {
 static mut GLOBAL_STATE: usize = 0
 static mut ERROR_PTR: usize = 0
 
+// Optional private extension, not part of standard wgpu-native's ABI. Resolve
+// the complete set once alongside the normal provider table.
+priv type CacheCreate = c fn(wb.WGPUDevice, CPtr<u8>, usize, CPtr<u32>): CPtr<CVoid>
+priv type CacheRelease = c fn(CPtr<CVoid>): ()
+priv type CacheExport = c fn(CPtr<CVoid>, CPtr<u8>, usize): usize
+priv type CacheIdentity = c fn(wb.WGPUDevice, CPtr<u8>): u32
+priv type CachedCompute = c fn(
+    wb.WGPUDevice,
+    CPtr<wb.WGPUComputePipelineDescriptor>,
+    CPtr<CVoid>,
+): wb.WGPUComputePipeline
+priv type CachedRender = c fn(wb.WGPUDevice, CPtr<wb.WGPURenderPipelineDescriptor>, CPtr<CVoid>): wb.WGPURenderPipeline
+
 priv struct GlobalState : C {
     procs: wp.WgpuProcs,
     lib: CPtr<CVoid>,
+    cache_create: CPtr<CVoid>,
+    cache_release: CPtr<CVoid>,
+    cache_export: CPtr<CVoid>,
+    cache_identity: CPtr<CVoid>,
+    cached_compute: CPtr<CVoid>,
+    cached_render: CPtr<CVoid>,
     loaded_state: u32,
     loader_error: CPtr<u8>,
     adapter_name: CPtr<u8>,
@@ -888,7 +910,32 @@ priv unsafe fn load_provider(state: CPtr<GlobalState>) {
         return
     }
     (*state).lib = lib
+    (*state).cache_create = provider_symbol(lib, "carrotGpuPipelineCacheCreate")
+    (*state).cache_release = provider_symbol(lib, "carrotGpuPipelineCacheRelease")
+    (*state).cache_export = provider_symbol(lib, "carrotGpuPipelineCacheExport")
+    (*state).cache_identity = provider_symbol(lib, "carrotGpuPipelineCacheIdentity")
+    (*state).cached_compute = provider_symbol(lib, "carrotGpuCreateComputePipelineCached")
+    (*state).cached_render = provider_symbol(lib, "carrotGpuCreateRenderPipelineCached")
     (*state).loaded_state = 1
+}
+
+priv unsafe fn provider_symbol(lib: CPtr<CVoid>, name: str): CPtr<CVoid> {
+    if os == Os.Windows {
+        let c_name = CString.from(name)
+        GetProcAddress(lib, c_name.as_ptr())
+    } else {
+        symbol(lib, name)
+    }
+}
+
+priv unsafe fn cache_extension(): bool {
+    let state = global_state()
+    !(*state).cache_create.is_null()
+        && !(*state).cache_release.is_null()
+        && !(*state).cache_export.is_null()
+        && !(*state).cache_identity.is_null()
+        && !(*state).cached_compute.is_null()
+        && !(*state).cached_render.is_null()
 }
 
 priv unsafe fn loaded(): bool {
@@ -1057,6 +1104,9 @@ priv unsafe fn release_raw(kind: u32, raw: CPtr<CVoid>) {
         (*p).BindGroupRelease(raw as wb.WGPUBindGroup)
     } else if kind == KIND_PIPE_LAYOUT {
         (*p).PipelineLayoutRelease(raw as wb.WGPUPipelineLayout)
+    } else if kind == KIND_PIPE_CACHE {
+        let release = (*global_state()).cache_release as CacheRelease
+        release(raw)
     } else if kind == KIND_COMPUTE_PIPE {
         (*p).ComputePipelineRelease(raw as wb.WGPUComputePipeline)
     } else if kind == KIND_RENDER_PIPE {
@@ -1400,6 +1450,9 @@ priv unsafe fn native_cgp_features(handle: CPtr<CVoid>): u32 {
         let mut result: u32 = 0
         let mut i: usize = 0
         while i < FEATURES.len() {
+            if i == 28 && !cache_extension() {
+                break
+            }
             let present = if !(*obj).ctx.is_null() {
                 (*p).DeviceHasFeature((*(*obj).ctx).device, FEATURES[i])
             } else {
@@ -1862,7 +1915,7 @@ priv unsafe fn open_device(job: CPtr<Job>) {
     (*ctx).adapter = (*adapter).raw as wb.WGPUAdapter
     (*p).InstanceAddRef((*ctx).instance)
     (*p).AdapterAddRef((*ctx).adapter)
-    let mut requested: [i32; 28] = [0; 28]
+    let mut requested: [i32; 29] = [0; 29]
     let mut required_count: usize = 0
     let mut i: usize = 0
     while i < FEATURES.len() {
@@ -6456,18 +6509,70 @@ priv unsafe fn native_cgp_bind_group(builder: CPtr<CVoid>): CPtr<CVoid> {
     }
 }
 
+priv unsafe fn cgp_cache_create(device: CPtr<CVoid>, bytes: CPtr<u8>, len: usize, accepted: CPtr<u32>): CPtr<CVoid> {
+    if web.WEBGPU {
+        CPtr.null()
+    } else {
+        let ctx = (*(device as CPtr<Object>)).ctx
+        if !alive(ctx) || !cache_extension() || (native_cgp_features(device) & CACHE_FEATURE_BIT) == 0 {
+            return fail("persistent pipeline cache not enabled or unavailable on this provider")
+        }
+        let create = (*global_state()).cache_create as CacheCreate
+        let raw = create((*ctx).device, bytes, len, accepted)
+        wrap(ctx, KIND_PIPE_CACHE, raw) as CPtr<CVoid>
+    }
+}
+
+priv unsafe fn cgp_cache_identity(device: CPtr<CVoid>, bytes: CPtr<u8>): bool {
+    if web.WEBGPU {
+        false
+    } else {
+        let ctx = (*(device as CPtr<Object>)).ctx
+        if !alive(ctx) || !cache_extension() || (native_cgp_features(device) & CACHE_FEATURE_BIT) == 0 {
+            return false
+        }
+        let identity = (*global_state()).cache_identity as CacheIdentity
+        identity((*ctx).device, bytes) != 0
+    }
+}
+
+priv unsafe fn cgp_cache_export(cache: CPtr<CVoid>, bytes: CPtr<u8>, cap: usize): usize {
+    if web.WEBGPU {
+        0
+    } else {
+        let obj = cache as CPtr<Object>
+        if !alive((*obj).ctx) || !cache_extension() {
+            return 0
+        }
+        let export = (*global_state()).cache_export as CacheExport
+        export((*obj).raw, bytes, cap)
+    }
+}
+
+priv unsafe fn matching_cache(ctx: CPtr<Context>, cache: CPtr<CVoid>): bool {
+    if cache.is_null() {
+        return true
+    }
+    let obj = cache as CPtr<Object>
+    same_device(ctx, obj) && (*obj).kind == KIND_PIPE_CACHE && cache_extension()
+}
+
 priv unsafe fn native_cgp_compute_pipeline(
     device: CPtr<CVoid>,
     shader_handle: CPtr<CVoid>,
     entry: CPtr<u8>,
     count: usize,
     layout: CPtr<CVoid>,
+    cache: usize = 0,
 ): CPtr<CVoid> {
     unsafe {
         let ctx = (*(device as CPtr<Object>)).ctx
         let module = shader_handle as CPtr<Object>
         if !same_device(ctx, module) || (!layout.is_null() && !same_device(ctx, layout as CPtr<Object>)) {
             return CPtr.null()
+        }
+        if !matching_cache(ctx, cache as CPtr<CVoid>) {
+            return fail("pipeline cache belongs to another device or is unavailable")
         }
         let desc = calloc(1, wb.WGPUComputePipelineDescriptor.size()) as CPtr<wb.WGPUComputePipelineDescriptor>
         (*desc).compute.module = (*module).raw as wb.WGPUShaderModule
@@ -6476,7 +6581,12 @@ priv unsafe fn native_cgp_compute_pipeline(
             (*desc).layout = (*((layout as CPtr<Object>))).raw as wb.WGPUPipelineLayout
         }
         let p = procs_ptr()
-        let raw = (*p).DeviceCreateComputePipeline((*ctx).device, desc)
+        let raw = if cache == 0 {
+            (*p).DeviceCreateComputePipeline((*ctx).device, desc)
+        } else {
+            let create = (*global_state()).cached_compute as CachedCompute
+            create((*ctx).device, desc, (*(cache as CPtr<Object>)).raw)
+        }
         free(desc as CPtr<u8>)
         let out = wrap(ctx, KIND_COMPUTE_PIPE, raw as CPtr<CVoid>)
         if !out.is_null() && !layout.is_null() {
@@ -6763,6 +6873,7 @@ priv unsafe fn render_pipeline(
     depth_only: i32,
     multisample: CPtr<wb.WGPUMultisampleState>,
     bias: CPtr<DepthBiasOptions>,
+    cache: usize = 0,
 ): CPtr<CVoid> {
     unsafe {
         let opt = *(options as CPtr<RenderOptionsIn>)
@@ -6770,6 +6881,9 @@ priv unsafe fn render_pipeline(
         let module = shader_handle as CPtr<Object>
         if !same_device(ctx, module) || (!layout.is_null() && !same_device(ctx, layout as CPtr<Object>)) {
             return CPtr.null()
+        }
+        if !matching_cache(ctx, cache as CPtr<CVoid>) {
+            return fail("pipeline cache belongs to another device or is unavailable")
         }
         if !multisample.is_null() && depth_only != 0 {
             return fail("multisampled pipelines require a color attachment")
@@ -7024,7 +7138,12 @@ priv unsafe fn render_pipeline(
             (*desc).depthStencil = depth
         }
         let p = procs_ptr()
-        let pipeline = (*p).DeviceCreateRenderPipeline((*ctx).device, desc)
+        let pipeline = if cache == 0 {
+            (*p).DeviceCreateRenderPipeline((*ctx).device, desc)
+        } else {
+            let create = (*global_state()).cached_render as CachedRender
+            create((*ctx).device, desc, (*(cache as CPtr<Object>)).raw)
+        }
         let sample_count = (*desc).multisample.count
         free(attrs as CPtr<u8>)
         free(layouts as CPtr<u8>)
@@ -7074,6 +7193,7 @@ priv unsafe fn render_pipeline_configured(
     depth_only: i32,
     multisample: CPtr<wb.WGPUMultisampleState>,
     bias: CPtr<DepthBiasOptions>,
+    cache: usize = 0,
 ): CPtr<CVoid> {
     unsafe {
         let opt = *(options as CPtr<RenderOptionsIn>)
@@ -7098,6 +7218,7 @@ priv unsafe fn render_pipeline_configured(
                 depth_only,
                 multisample,
                 bias,
+                cache,
             )
         }
         let owner = device as CPtr<Object>
@@ -7130,6 +7251,7 @@ priv unsafe fn render_pipeline_configured(
             depth_only,
             multisample,
             bias,
+            cache,
         )
     }
 }
@@ -7145,6 +7267,7 @@ priv unsafe fn native_cgp_render_pipeline(
     options: CPtr<CVoid>,
     attributes: CPtr<CVoid>,
     count: usize,
+    cache: usize = 0,
 ): CPtr<CVoid> {
     render_pipeline_configured(
         device,
@@ -7163,6 +7286,7 @@ priv unsafe fn native_cgp_render_pipeline(
         0,
         CPtr.null(),
         CPtr.null(),
+        cache,
     )
 }
 
@@ -8026,7 +8150,7 @@ priv unsafe fn cgp_name(object: CPtr<CVoid>): CPtr<CChar> {
 
 priv unsafe fn cgp_features(handle: CPtr<CVoid>): u32 {
     if web.WEBGPU {
-        web_core.cgp_features(handle)
+        web_core.cgp_features(handle) & !CACHE_FEATURE_BIT
     } else {
         native_cgp_features(handle)
     }
@@ -9045,11 +9169,12 @@ priv unsafe fn cgp_compute_pipeline(
     entry: CPtr<u8>,
     count: usize,
     layout: CPtr<CVoid>,
+    cache: usize = 0,
 ): CPtr<CVoid> {
     if web.WEBGPU {
         web_core.cgp_compute_pipeline(device, shader_handle, entry, count, layout)
     } else {
-        native_cgp_compute_pipeline(device, shader_handle, entry, count, layout)
+        native_cgp_compute_pipeline(device, shader_handle, entry, count, layout, cache)
     }
 }
 
@@ -9126,6 +9251,7 @@ priv unsafe fn cgp_render_pipeline(
     options: CPtr<CVoid>,
     attributes: CPtr<CVoid>,
     count: usize,
+    cache: usize = 0,
 ): CPtr<CVoid> {
     if web.WEBGPU {
         web_render.cgp_render_pipeline(
@@ -9152,6 +9278,7 @@ priv unsafe fn cgp_render_pipeline(
             options,
             attributes,
             count,
+            cache,
         )
     }
 }

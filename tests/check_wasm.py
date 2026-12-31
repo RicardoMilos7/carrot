@@ -40,6 +40,7 @@ PROGRAMS = (
     "m14_format/format_positional.ct",
     "m16_errors/main_result_ok.ct",
     "m17_arguments/default_values.ct",
+    "m17_arguments/default_empty_enum.ct",
     "m17_arguments/named_arguments.ct",
     "m18_extension/aliased_import/src/main.ct",
     "m19_operators/arith_ops.ct",

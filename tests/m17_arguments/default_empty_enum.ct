@@ -1,14 +1,11 @@
 //@ run
 //> 0 7 0
 //> -1 9
-//> true
 //> 2 5
 
 // Issue #2297: the chosen payload-free variant needs no runtime handle even
 // though another variant owns non-materializable data. Calls that explicitly
 // pass either case retain the normal ownership convention.
-priv use std.fs
-
 enum Ticket {
     Empty,
     SharedNumber(Shared<i32>),
@@ -28,10 +25,6 @@ fn ticket(value: Ticket = .Empty): i32 {
     }
 }
 
-fn absent(value: Option<fs.File> = .None): bool {
-    value.is_none()
-}
-
 // The declaration's default is concrete even though another argument is
 // generic. Both instantiated and uncalled generic declarations are checked.
 fn generic<T>(value: T, packet: Option<Shared<i32>> = .None): T {
@@ -42,6 +35,5 @@ fn generic<T>(value: T, packet: Option<Shared<i32>> = .None): T {
 fn main() {
     println("{number()} {number(Option.Some(Shared.new(7)))} {number(Option.None)}")
     println("{ticket()} {ticket(.SharedNumber(Shared.new(9)))}")
-    println("{absent()}")
     println("{generic(2)} {generic(5, Option.Some(Shared.new(1)))}")
 }

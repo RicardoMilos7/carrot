@@ -28,6 +28,65 @@ The example prints the actual adapter, compares a WGSL matrix multiply
 with `math.Matrix`, reduces eight values and reads back two tiny images.
 For a software Vulkan adapter use `-- Vulkan software` with Mesa lavapipe.
 
+## Persistent pipeline caches
+
+Persistent driver caches are optional, not part of portable WebGPU. Request
+`Features.pipeline_cache` only if the adapter advertises it. Current
+wgpu-backed persistence is Vulkan-only where the driver and provider support
+it; DX12, Metal, GL, browser WebGPU and older providers without the private
+cache extension use normal uncached pipeline construction. DXC availability
+does not mean DX12 persistence is implemented.
+
+```carrot
+use gpu.{Instance, Features, Device, ShaderModule, GpuError, ComputePipeline}
+
+fn open(): Result<Device, GpuError> {
+    let adapter = Instance.new()?.request_adapter()?
+    let mut features = Features.none()
+    features.pipeline_cache = adapter.features().pipeline_cache
+    adapter.request_device(features)
+}
+
+fn compile(device: &Device, shader: &ShaderModule): Result<ComputePipeline, GpuError> {
+    if let Result.Ok(cache) = device.pipeline_cache() {
+        let pipeline = device.compute_pipeline_cached(shader, &cache)?
+        let _bytes = cache.export_bytes()?
+        // Persist bytes only in app-owned trusted storage, keyed by
+        // device.pipeline_cache_identity(). Empty means nothing to store.
+        Result.Ok(pipeline)
+    } else {
+        device.compute_pipeline(shader)
+    }
+}
+```
+
+Retain one cache while constructing multiple pipelines. The explicit
+`compute_pipeline_with_layout_cached`, `render_pipeline_cached` and
+`render_pipeline_with_layout_cached` methods accept the same shader, layout
+and render configuration as ordinary methods. A cache cannot be used with a
+different device, even when it has the same compatibility identity.
+
+`Device.pipeline_cache_identity()` returns an optional 32-byte key including
+adapter/backend, driver, provider/wgpu version and enabled features. Different
+shader source, entry points and descriptors still go through normal provider
+pipeline validation. `PipelineCache.export_bytes()` returns an opaque
+integrity-checked envelope of at most 16 MiB plus 80 bytes; the empty list
+means the provider has nothing to persist. Store this under the identity in
+a location that only your application can write (use bounded reads and atomic
+replacement). Loading is explicitly **unsafe**:
+`device.pipeline_cache_from_trusted(bytes.as_slice())` requires a prior export
+from trusted application-controlled storage. Never pass downloaded, mod,
+user-supplied, or unauthenticated cache bytes. A checksum detects accidental
+corruption, not an attacker able to recompute it. Oversize, stale, truncated
+and wrong-identity exports fall back to an empty cache. `import_accepted()`
+only reports envelope admission, not a driver cache hit or performance gain.
+If provenance is uncertain, create an empty cache instead.
+
+The native correctness gate `tests/check_gpu.py` starts two separate
+processes and checks compute and pixel outputs, changed entry points/shaders,
+explicit layouts, wrong device and rejected malformed cache envelopes.
+Observed cold/warm construction times are not promises of a speedup.
+
 ## Draw without a display
 
 ```carrot

@@ -2,6 +2,7 @@ use commands.{Buffer, BufferUsage, CommandEncoder}
 use drawing.{MultisampledColor, MultisampledDepth, Texture, TextureFormat, texture_format_id}
 use ffi
 use gpu.{Device, GpuError, Handle, checked, handle, invalid}
+use pipeline_cache.PipelineCache
 use pipelines.{BindGroup, BindGroupLayout, PipelineLayout, ShaderModule}
 
 priv use timing.TimestampQueries
@@ -627,6 +628,7 @@ Device {
         color: CPtr<CVoid>,
         depth_only: bool = false,
         sampling: GraphicsSamples = GraphicsSamples.Single,
+        cache: usize = 0,
     ): Result<RenderPipeline, GpuError> {
         let operation = match sampling {
             GraphicsSamples.Single => "Device.render_pipeline",
@@ -683,6 +685,7 @@ Device {
                 &options as CPtr<CVoid>,
                 attributes,
                 config.attributes.len(),
+                cache,
             )
         } else {
             ffi.cgp_render_pipeline_color(
@@ -925,6 +928,35 @@ Device {
     #[track_caller]
     fn render_pipeline(&self, shader: &ShaderModule, config: &RenderConfig): Result<RenderPipeline, GpuError> {
         unsafe { self.graphics(shader, config, CPtr.null(), CPtr.null()) }
+    }
+
+    /// Build a graphics pipeline into a persistent native cache, retaining
+    /// normal RenderConfig validation and inferred groups.
+    ///
+    /// ```
+    /// use gpu.{Device, PipelineCache, RenderConfig, ShaderModule}
+    /// fn example(device: &Device, shader: &ShaderModule, cache: &PipelineCache) {
+    ///     let _ = device.render_pipeline_cached(shader, &RenderConfig.new(), cache)
+    /// }
+    /// ```
+    #[track_caller]
+    fn render_pipeline_cached(&self, shader: &ShaderModule, config: &RenderConfig, cache: &PipelineCache): Result<
+        RenderPipeline,
+        GpuError,
+    > {
+        unsafe { self.graphics(shader, config, CPtr.null(), CPtr.null(), cache: cache.handle.ptr as usize) }
+    }
+
+    /// Build a graphics pipeline into a cache with explicit group layouts.
+    #[track_caller]
+    fn render_pipeline_with_layout_cached(
+        &self,
+        shader: &ShaderModule,
+        config: &RenderConfig,
+        layout: &PipelineLayout,
+        cache: &PipelineCache,
+    ): Result<RenderPipeline, GpuError> {
+        unsafe { self.graphics(shader, config, layout.handle.ptr, CPtr.null(), cache: cache.handle.ptr as usize) }
     }
 
     #[track_caller]

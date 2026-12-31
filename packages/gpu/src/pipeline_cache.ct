@@ -1,0 +1,138 @@
+//! Optional native driver pipeline caches, tied to the device which owns them.
+priv use ffi
+priv use ffi_web.WEBGPU
+use gpu.{Device, GpuError, Handle, handle, invalid}
+
+// Format CGPC0001: magic, 32-byte compatibility key, 64-bit length, SHA-256,
+// then at most 16 MiB of provider bytes. Keep the allocation bound in Carrot
+// too, independently of the provider's limit.
+priv const MAX_BLOB: usize = 16 * 1024 * 1024 + 80
+
+/// An owned native pipeline cache. Compile ordinary pipelines into it and
+/// optionally persist the exported bytes in application-controlled storage.
+/// This is an optimization, not a required resource or executable format.
+///
+/// ```
+/// use gpu.{Device, GpuError, PipelineCache}
+/// fn example(device: &Device): Result<PipelineCache, GpuError> {
+///     device.pipeline_cache()
+/// }
+/// ```
+struct PipelineCache {
+    priv handle: Handle,
+    priv accepted: bool,
+}
+
+PipelineCache {
+    /// Whether a trusted import matched the provider envelope. An accepted
+    /// envelope is not a cache hit: the driver can still fall back to empty.
+    fn import_accepted(&self): bool {
+        self.accepted
+    }
+
+    /// Export a bounded opaque provider blob (maximum 16 MiB plus header).
+    /// Empty means no native bytes are available. Keep only a previous local
+    /// export; the identity and integrity checksum do not authenticate data.
+    ///
+    /// ```
+    /// use gpu.PipelineCache
+    /// fn example(cache: &PipelineCache) {
+    ///     let _ = cache.export_bytes()
+    /// }
+    /// ```
+    #[track_caller]
+    fn export_bytes(&self): Result<List<u8>, GpuError> {
+        let amount = unsafe { ffi.cgp_cache_export(self.handle.ptr, CPtr.null(), 0) }
+        if amount == 0 {
+            return Result.Ok(List<u8>.new())
+        }
+        if amount > MAX_BLOB {
+            return Result.Err(invalid("PipelineCache.export_bytes", "provider cache exceeds the storage bound"))
+        }
+        let mut bytes = List<u8>.new()
+        bytes.resize(amount, 0)
+        let written = unsafe { ffi.cgp_cache_export(self.handle.ptr, &mut bytes[0] as CPtr<u8>, amount) }
+        if written != amount {
+            return Result.Err(
+                invalid("PipelineCache.export_bytes", "provider cache changed or became unavailable; retry export"),
+            )
+        }
+        Result.Ok(bytes)
+    }
+}
+
+Device {
+    /// Compatibility identity for a persistent native cache on this enabled
+    /// device. Includes adapter/backend, driver, provider version and features.
+    /// No identity on browser WebGPU or unsupported providers. Use this key
+    /// to select an application-owned prior export, not as authentication.
+    ///
+    /// ```
+    /// use gpu.Device
+    /// fn example(device: &Device) {
+    ///     let _ = device.pipeline_cache_identity()
+    /// }
+    /// ```
+    fn pipeline_cache_identity(&self): Option<[u8; 32]> {
+        if WEBGPU || !self.features().pipeline_cache {
+            return Option.None
+        }
+        let mut key: [u8; 32] = [0; 32]
+        if unsafe { ffi.cgp_cache_identity(self.handle.ptr, &mut key[0] as CPtr<u8>) } {
+            Option.Some(key)
+        } else {
+            Option.None
+        }
+    }
+
+    #[track_caller]
+    priv unsafe fn cache_from(&self, bytes: [u8]): Result<PipelineCache, GpuError> {
+        if WEBGPU || !self.features().pipeline_cache {
+            return Result.Err(
+                invalid("Device.pipeline_cache", "persistent pipeline caches unavailable; compile ordinary pipelines"),
+            )
+        }
+        let mut accepted: u32 = 0
+        // Oversize imports use the same empty-cache fallback as mismatched
+        // or corrupt envelopes. Do not send oversized data to the driver.
+        let len: usize = if bytes.len() > MAX_BLOB { 0 } else { bytes.len() }
+        let input: CPtr<u8> = if len == 0 { CPtr.null() } else { &bytes[0] as CPtr<u8> }
+        let raw = ffi.cgp_cache_create(self.handle.ptr, input, len, &mut accepted as CPtr<u32>)
+        Result.Ok(PipelineCache { handle: handle(raw, "Device.pipeline_cache")?, accepted: accepted != 0 })
+    }
+
+    /// Create an empty, safe native pipeline cache. Enable
+    /// Features.pipeline_cache when requesting the device, after checking the
+    /// adapter's feature set. Unsupported backends return GpuError.
+    ///
+    /// ```
+    /// use gpu.Device
+    /// fn example(device: &Device) {
+    ///     let _ = device.pipeline_cache()
+    /// }
+    /// ```
+    #[track_caller]
+    fn pipeline_cache(&self): Result<PipelineCache, GpuError> {
+        let empty: [u8; 0] = []
+        unsafe { self.cache_from(empty[0..0]) }
+    }
+
+    /// Import bytes from an earlier **trusted application-local provider
+    /// export**. Corrupt, incompatible, stale or oversized envelopes fall
+    /// back to an empty cache. Never use downloads, user/mod data, arbitrary
+    /// serialized bytes, or files from a location writable by untrusted users.
+    /// wgpu cannot establish safety for arbitrary driver pipeline binaries.
+    /// The caller attests to provenance, even when the envelope checksum
+    /// matches. Prefer pipeline_cache() when provenance cannot be proved.
+    ///
+    /// ```
+    /// use gpu.Device
+    /// unsafe fn example(device: &Device, prior_export: [u8]) {
+    ///     let _ = device.pipeline_cache_from_trusted(prior_export)
+    /// }
+    /// ```
+    #[track_caller]
+    unsafe fn pipeline_cache_from_trusted(&self, bytes: [u8]): Result<PipelineCache, GpuError> {
+        self.cache_from(bytes)
+    }
+}
