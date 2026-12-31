@@ -120,3 +120,31 @@ carrot test packages/audio
 carrot test --release packages/audio
 target/carrot_test_driver check_audio
 ```
+
+### Streaming from a file
+
+For long native WAV sources, use `FileDecoder` on a producer thread rather
+than loading the entire song with `decode_file`. The decoder works at the
+source sample rate, writes finite interleaved `f32` samples, and retains only
+32 KiB of encoded scratch regardless of WAV duration. The caller can keep
+one output list and reuse its allocation. A read is bounded to 16,384 frames.
+
+```carrot
+use audio.FileDecoder
+
+fn main(): Result<()> {
+    let mut decoder = FileDecoder.open("theme.wav")?
+    let mut block = List<f32>.with_capacity(1024 * decoder.channels() as usize)
+    decoder.seek(decoder.sample_rate() as u64 * 30)?
+    let read = decoder.read(&mut block, 1024, looping: true)?
+    println("Read {read} frames from {} Hz", decoder.sample_rate())
+    Result.Ok(())
+}
+```
+
+Reads distinguish errors from short/zero EOF; a looping read wraps at the
+exact source-frame boundary. Stop requesting blocks to cancel a producer.
+These are synchronous seekable-file APIs, not real-time audio callbacks.
+Use the ring-buffer APIs to deliver decoded PCM to the device.
+Compressed streaming is a separate capability; unsupported sources return
+an error rather than invoking the unbounded whole-file decoder.

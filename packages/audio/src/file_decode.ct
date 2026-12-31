@@ -1,0 +1,304 @@
+//! Bounded, seekable file decoding. Use on a producer thread: filesystem
+//! operations may block, so never call this from an audio callback.
+priv use std.fs.File
+priv use std.rw.SeekFrom
+
+priv use bits.{read_u16_le, read_u32_le}
+priv use convert.read_sample_f32
+priv use errors.AudioError
+priv use types.{AudioFormat, SampleFormat}
+priv use wav.resolve_wav_format
+
+priv const CACHE_BYTES: usize = 32768
+priv const MAX_CHUNKS: usize = 4096
+priv const MAX_CHANNELS: u16 = 32
+/// Maximum number of frames the caller may request from a decoder at once.
+const FILE_DECODE_MAX_FRAMES: usize = 16384
+
+priv fn invalid(why: str): AudioError {
+    AudioError.InvalidData(why.to_string())
+}
+priv fn read_at(file: &mut File, offset: u64, buf: &mut List<u8>, count: usize): Result<(), AudioError> {
+    let _ = file.seek(SeekFrom.Start(offset)).map_err(|e| AudioError.Io(format("audio seek: {}", e)))?
+    buf.clear()
+    file.read_exact(buf, count).map_err(|e| AudioError.Io(format("audio read: {}", e)))
+}
+priv fn tag(data: [u8], at: usize, label: str): bool {
+    for i in 0 as usize..4 {
+        if data[at + i] != label.as_bytes()[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn extensible_guid(b: [u8]): bool {
+    let tail: [u8; 14] = [0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71]
+    for i in 0 as usize..14 {
+        if b[i + 26] != tail[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv struct WaveFile {
+    file: File,
+    start: u64,
+    frames: u64,
+    frame: u64,
+    stride: usize,
+    channels: u16,
+    rate: u32,
+    sample: SampleFormat,
+    bytes: List<u8>,
+}
+WaveFile {
+    priv fn open(path: str): Result<WaveFile, AudioError> {
+        let mut file = File.open(path).map_err(|e| AudioError.Io(format("audio open: {}", e)))?
+        let size = file.seek(SeekFrom.End(0)).map_err(|e| AudioError.Io(format("audio length: {}", e)))?
+        let mut bytes = List<u8>.with_capacity(CACHE_BYTES)
+        read_at(&mut file, 0, &mut bytes, 12)?
+        if !tag(bytes.as_slice(), 0, "RIFF") || !tag(bytes.as_slice(), 8, "WAVE") {
+            return Result.Err(AudioError.Unsupported("expected a seekable RIFF/WAVE file".to_string()))
+        }
+        let end = read_u32_le(bytes.as_slice(), 4) as u64 + 8
+        if end != size || end < 12 {
+            return Result.Err(invalid("invalid RIFF length"))
+        }
+        let mut at = 12 as u64
+        let mut fmt = false
+        let mut data = false
+        let mut start = 0 as u64
+        let mut frames = 0 as u64
+        let mut stride = 0 as usize
+        let mut channels = 0 as u16
+        let mut rate = 0 as u32
+        let mut sample = SampleFormat.I16
+        let mut chunks = 0 as usize
+        while at < end {
+            if end - at < 8 || chunks == MAX_CHUNKS {
+                return Result.Err(invalid("WAV header is truncated or exceeds the chunk limit"))
+            }
+            chunks += 1
+            read_at(&mut file, at, &mut bytes, 8)?
+            let count = read_u32_le(bytes.as_slice(), 4) as u64
+            let body = at + 8
+            if count > end - body || (count & 1) > end - body - count {
+                return Result.Err(invalid("WAV chunk extends outside the RIFF container"))
+            }
+            if tag(bytes.as_slice(), 0, "fmt ") {
+                if fmt || count < 16 || data {
+                    return Result.Err(invalid("duplicate, misplaced or short WAV format chunk"))
+                }
+                read_at(&mut file, body, &mut bytes, count.min(40) as usize)?
+                let b = bytes.as_slice()
+                let mut code = read_u16_le(b, 0)
+                channels = read_u16_le(b, 2)
+                rate = read_u32_le(b, 4)
+                stride = read_u16_le(b, 12) as usize
+                let bits = read_u16_le(b, 14)
+                if code == 0xfffe {
+                    // KSDATAFORMAT_SUBTYPE_PCM/IEEE_FLOAT: validate the entire GUID,
+                    // not merely its first two bytes. Reject packed valid bits.
+                    if count < 40 || read_u16_le(b, 16) < 22 || read_u16_le(b, 18) != bits || !extensible_guid(b) {
+                        return Result.Err(AudioError.Unsupported("unsupported WAVE extensible layout".to_string()))
+                    }
+                    code = read_u16_le(b, 24)
+                }
+                sample = resolve_wav_format(code, bits)?
+                if channels == 0
+                    || channels > MAX_CHANNELS
+                    || rate == 0
+                    || rate > 384000
+                    || bits != sample.bits_per_sample()
+                    || stride != channels as usize * sample.bytes_per_sample()
+                    || read_u32_le(b, 8) as u64 != rate as u64 * stride as u64 {
+                    return Result.Err(invalid("invalid WAV rate, channels, format or frame alignment"))
+                }
+                fmt = true
+            } else if tag(bytes.as_slice(), 0, "data") {
+                if !fmt || data || count % stride as u64 != 0 {
+                    return Result.Err(invalid("misplaced, duplicate or partial-frame WAV data chunk"))
+                }
+                data = true
+                frames = count / stride as u64
+                start = body
+            }
+            at = body + count + (count & 1)
+        }
+        if !fmt || !data {
+            return Result.Err(invalid("missing WAV format or data chunk"))
+        }
+        bytes.clear()
+        Result.Ok(WaveFile { file, start, frames, frame: 0, stride, channels, rate, sample, bytes })
+    }
+}
+
+/// An owned bounded-memory decoder for a seekable file. Output is finite,
+/// normalized interleaved f32 at the file's native rate and channel count.
+/// Native filesystem I/O is not suitable for a real-time callback; read
+/// small blocks on a feeder thread and use a ring to deliver them.
+///
+/// See the streaming decoder example in the audio package.
+struct FileDecoder {
+    priv wave: WaveFile,
+}
+FileDecoder {
+    /// Open a regular RIFF/WAVE file without reading the whole encoded file.
+    /// Supports classic PCM, IEEE float, A-law/mu-law and supported extensible
+    /// WAV. Other codecs are explicitly refused until a bounded decoder exists.
+    fn open(path: str): Result<FileDecoder, AudioError> {
+        Result.Ok(FileDecoder { wave: WaveFile.open(path)? })
+    }
+    /// Encoded source format.
+    fn format(&self): AudioFormat {
+        AudioFormat.Wav
+    }
+    /// Source PCM sample rate, in Hz.
+    fn sample_rate(&self): u32 {
+        self.wave.rate
+    }
+    /// Number of interleaved channels per source frame.
+    fn channels(&self): u16 {
+        self.wave.channels
+    }
+    /// Total source frames, without counting channels.
+    fn frame_count(&self): u64 {
+        self.wave.frames
+    }
+    /// Frame of the next read. EOF is exactly frame_count().
+    fn position(&self): u64 {
+        self.wave.frame
+    }
+    /// Seek to a source frame including EOF. Invalid positions leave state intact.
+    fn seek(&mut self, frame: u64): Result<(), AudioError> {
+        if frame > self.wave.frames {
+            return Result.Err(AudioError.InvalidParameter("file seek exceeds duration".to_string()))
+        }
+        self.wave.frame = frame
+        Result.Ok(())
+    }
+    /// Replace the caller-owned interleaved block with up to max_frames. Reuse its
+    /// allocation between calls; one decoder retains only 32 KiB of input bytes.
+    /// Short/zero reads indicate normal EOF (empty source also returns zero).
+    /// A looping read wraps exactly at source frame boundaries. If an I/O or
+    /// sample error occurs, discard output and retain the original logical cursor.
+    /// No background work is started: callers may cancel between bounded reads.
+    fn read(&mut self, out: &mut List<f32>, max_frames: usize, looping: bool = false): Result<usize, AudioError> {
+        if max_frames > FILE_DECODE_MAX_FRAMES {
+            return Result.Err(AudioError.InvalidParameter("file decoder block exceeds 16384 frames".to_string()))
+        }
+        let w = &mut self.wave
+        let mut next = w.frame
+        let mut left = max_frames
+        let channels = w.channels as usize
+        out.clear()
+        if w.frames == 0 {
+            return Result.Ok(0)
+        }
+        while left > 0 {
+            if next == w.frames {
+                if !looping {
+                    break
+                }
+                next = 0
+            }
+            let n = (w.frames - next).min(left.min(CACHE_BYTES / w.stride) as u64) as usize
+            if let Result.Err(e) = read_at(&mut w.file, w.start + next * w.stride as u64, &mut w.bytes, n * w.stride) {
+                out.clear()
+                return Result.Err(e)
+            }
+            let bps = w.sample.bytes_per_sample()
+            for f in 0..n {
+                for c in 0..channels {
+                    let v = read_sample_f32(w.bytes.as_slice(), f * w.stride + c * bps, w.sample)
+                    if !v.is_finite() {
+                        out.clear()
+                        return Result.Err(invalid("WAV contains a nonfinite floating sample"))
+                    }
+                    out.push(v.clamp(-1.0, 1.0))
+                }
+            }
+            left -= n
+            next += n as u64
+        }
+        w.frame = if looping && next == w.frames { 0 } else { next }
+        Result.Ok(max_frames - left)
+    }
+}
+
+#[skip_if(arch: "wasm32")]
+test "bounded file decoder agrees with in-memory WAV across sample formats and loop/seek" {
+    let source = types.AudioBuffer.from_samples(48000, 2, [-0.5 as f32, 0.25, 0.5, -0.25].to_list())?
+    for sample in [
+        SampleFormat.U8,
+        SampleFormat.I16,
+        SampleFormat.I24,
+        SampleFormat.I32,
+        SampleFormat.F32,
+        SampleFormat.F64,
+        SampleFormat.ALaw,
+        SampleFormat.MuLaw,
+    ] {
+        let bytes = wav.encode_wav_with(&source, sample, false)?
+        std.fs.write("short.wav", bytes.as_slice())?
+        let expected = wav.decode_wav(bytes.as_slice())?
+        let mut reader = FileDecoder.open("short.wav")?
+        let mut out = List<f32>.new()
+        assert_eq(reader.channels(), 2)?
+        assert_eq(reader.sample_rate(), 48000)?
+        assert_eq(reader.frame_count(), 2)?
+        assert_eq(reader.read(&mut out, 1)?, 1)?
+        assert_eq(out, expected.samples[0..2].to_list())?
+        assert_eq(reader.position(), 1)?
+        assert_eq(reader.read(&mut out, 8)?, 1)?
+        assert_eq(out, expected.samples[2..4].to_list())?
+        assert_eq(reader.read(&mut out, 8)?, 0)?
+        assert(reader.seek(3).is_err())?
+        assert_eq(reader.position(), 2)?
+        reader.seek(1)?
+        assert_eq(reader.read(&mut out, 3, looping: true)?, 3)?
+        let mut wanted = expected.samples[2..4].to_list()
+        wanted.extend(expected.samples.clone())
+        assert_eq(out, wanted)?
+        assert_eq(reader.position(), 0)?
+        assert(reader.read(&mut out, FILE_DECODE_MAX_FRAMES + 1).is_err())?
+        assert_eq(reader.position(), 0)?
+    }
+}
+
+#[skip_if(arch: "wasm32")]
+test "hour of sparse WAV seeks near its end with bounded scratch and checks source truncation" {
+    let frames = 172800000 as u32
+    let mut bytes = "RIFF".as_bytes().to_list()
+    bits.write_u32_le(&mut bytes, 36 + frames * 4)
+    bytes.extend("WAVEfmt ".as_bytes().to_list())
+    bits.write_u32_le(&mut bytes, 16)
+    bits.write_u16_le(&mut bytes, 1)
+    bits.write_u16_le(&mut bytes, 2)
+    bits.write_u32_le(&mut bytes, 48000)
+    bits.write_u32_le(&mut bytes, 48000 * 4)
+    bits.write_u16_le(&mut bytes, 4)
+    bits.write_u16_le(&mut bytes, 16)
+    bytes.extend("data".as_bytes().to_list())
+    bits.write_u32_le(&mut bytes, frames * 4)
+    let mut file = File.create("hour.wav")?
+    file.write_all(bytes.as_slice())?
+    let _ = file.seek(SeekFrom.Start(44 + (frames as u64 - 1) * 4))?
+    file.write_all([0 as u8, 64, 0, 192].to_list().as_slice())?
+    file.close()?
+    let mut reader = FileDecoder.open("hour.wav")?
+    assert_eq(reader.frame_count(), frames as u64)?
+    reader.seek(frames as u64 - 1)?
+    let mut block = List<f32>.with_capacity(8)
+    assert_eq(reader.read(&mut block, 3, looping: true)?, 3)?
+    assert_eq(block, [0.5 as f32, -0.5, 0.0, 0.0, 0.0, 0.0].to_list())?
+    assert_eq(reader.position(), 2)?
+    assert(reader.wave.bytes.capacity() <= CACHE_BYTES)?
+    drop(reader)
+    std.fs.remove_file("hour.wav")?
+    // The full declared body is required, not just the first PCM sample.
+    std.fs.write("truncated.wav", bytes.as_slice())?
+    assert(FileDecoder.open("truncated.wav").is_err())?
+}
