@@ -276,7 +276,7 @@ impl Server {
         let Some(tx) = &stream.writes else {
             return CLOSED;
         };
-        let answer = status(tx.try_send(Write { bytes: bytes.to_vec(), end }));
+        let answer = queue_write(tx, bytes, end);
         if answer == OK && end {
             stream.writes = None;
         }
@@ -336,7 +336,7 @@ impl Server {
 impl Drop for Server {
     fn drop(&mut self) {
         if let Some(runtime) = self.runtime.take() {
-            // wtransport Endpoint::accept expects an open endpoint. Stop and
+            // Quinn Endpoint::accept expects an open endpoint. Stop and
             // join that task before closing the endpoint. Drop joins the
             // runtime threads before the Carrot owner unloads this library.
             // Certificate-file I/O completed during bind; session tasks do
@@ -348,6 +348,18 @@ impl Drop for Server {
             self.endpoint.close(0u32.into(), b"server stopped");
             drop(runtime);
         }
+    }
+}
+// Reserve the bounded slot before allocating/copying caller bytes. In
+// particular WouldBlock is cheap and leaves a queued FIN retryable.
+fn queue_write(tx: &mpsc::Sender<Write>, bytes: &[u8], end: bool) -> i32 {
+    match tx.try_reserve() {
+        Ok(permit) => {
+            permit.send(Write { bytes: bytes.to_vec(), end });
+            OK
+        }
+        Err(mpsc::error::TrySendError::Full(_)) => WOULD_BLOCK,
+        Err(mpsc::error::TrySendError::Closed(_)) => CLOSED,
     }
 }
 fn status<T>(r: Result<(), mpsc::error::TrySendError<T>>) -> i32 {
@@ -495,7 +507,9 @@ async fn session_loop(
                 // Distinct datagrams can drop; never extend the bounded event
                 // queue or make a reliable stream wait to preserve this packet.
                 if packet.len() <= DATAGRAM_MAX {
-                    let _ = events.try_send(Event::new(DATAGRAM, session_id, 0, 0, 0, packet.to_vec()));
+                    if let Ok(permit) = events.try_reserve() {
+                        permit.send(Event::new(DATAGRAM, session_id, 0, 0, 0, packet.to_vec()));
+                    }
                 }
             },
             open = opens.recv() => {
@@ -768,18 +782,18 @@ mod tests {
     fn reliable_queue_full_is_not_reported_as_delivered() {
         let (send, mut recv) = mpsc::channel::<Write>(WRITE_QUEUE);
         for n in 0..WRITE_QUEUE {
-            assert_eq!(status(send.try_send(Write { bytes: vec![n as u8; CHUNK], end: false })), OK);
+            assert_eq!(queue_write(&send, &[n as u8; CHUNK], false), OK);
         }
-        assert_eq!(status(send.try_send(Write { bytes: vec![255; CHUNK], end: true })), WOULD_BLOCK);
+        assert_eq!(queue_write(&send, &[255; CHUNK], true), WOULD_BLOCK);
         for n in 0..WRITE_QUEUE {
             let item = recv.try_recv().unwrap();
             assert_eq!(item.bytes, vec![n as u8; CHUNK]);
             assert!(!item.end);
         }
-        assert_eq!(status(send.try_send(Write { bytes: vec![255; CHUNK], end: true })), OK);
+        assert_eq!(queue_write(&send, &[255; CHUNK], true), OK);
         assert!(recv.try_recv().unwrap().end);
         drop(recv);
-        assert_eq!(status(send.try_send(Write { bytes: vec![], end: false })), CLOSED);
+        assert_eq!(queue_write(&send, &[], false), CLOSED);
     }
 
     #[test]

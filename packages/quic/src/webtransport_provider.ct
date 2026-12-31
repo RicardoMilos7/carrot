@@ -1,5 +1,5 @@
 //! Secure WebTransport public server API. The optional native provider uses
-//! rustls/Quinn/wtransport, not QuicClient/QuicServer's experimental wire model.
+//! rustls/Quinn/web-transport-quinn, not QuicClient/QuicServer's experimental wire model.
 priv use std.dylib.Library
 
 priv use json
