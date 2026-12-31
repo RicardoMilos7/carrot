@@ -1,0 +1,19 @@
+//@ compile-fail
+
+// A non-materializable payload must still be rejected. Having an empty
+// alternative, or returning one from a function, is not a type-wide exemption.
+fn bad(value: Option<Shared<i32>> = Option.Some(Shared.new(1))): bool { value.is_some() } //~ E0221
+
+fn make(): Option<Shared<i32>> { Option.None }
+
+fn not_literal(value: Option<Shared<i32>> = make()): bool { value.is_none() } //~ E0221
+
+fn not_called<T>(x: T, value: Option<Shared<i32>> = Option.Some(Shared.new(2))): bool { //~ E0221
+    let _ = x
+    value.is_some()
+}
+
+fn main() {
+    let _ = bad()
+    let _ = not_literal()
+}

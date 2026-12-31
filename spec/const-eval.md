@@ -69,6 +69,13 @@ the `const` type: "a `const` of type X cannot be evaluated at compile time ...")
 static string literal, so a constant `str` is static wherever it is used (`spec/memory-rules.md` RT2); a `String`
 value becomes a fresh `String.from(literal)` each time the materialized expression runs.
 
+One narrow exception is a default-argument synthetic constant (AG2): a
+direct, typed construction of a payload-free enum variant may be reified
+even when a different variant has non-materializable fields. Reification
+copies the selected tag and no payload. This does not admit runtime
+handles in a populated variant or change ordinary `const`/`static`
+materializability.
+
 The value of an immutable `static` may also hold `std`'s scalar atomics (`spec/globals.md`, GL2). A `const` may not.
 
 ## CE4. Compile-time conditions: conditional compilation with a plain `if`

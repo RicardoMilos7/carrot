@@ -173,7 +173,7 @@ impl Sema<'_> {
                     || ps.ty == tir::Ty::Error
                     || ps.mut_param
                     || self.globals.ty_has_param(&ps.ty)
-                    || !self.globals.materializable(&ps.ty)
+                    || !self.globals.default_materializable_candidate(&ps.ty)
                 {
                     continue;
                 }

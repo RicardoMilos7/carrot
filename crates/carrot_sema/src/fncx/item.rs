@@ -75,7 +75,7 @@ pub(crate) fn check_default_signatures<'t, F>(
             ps.default = Some(placeholder);
             continue;
         }
-        if !globals.materializable(&ps.ty) {
+        if !globals.default_materializable_candidate(&ps.ty) {
             nonmaterializable_default(&ps.ty, default.span, diags);
             ps.default = Some(placeholder);
             continue;
@@ -136,8 +136,8 @@ pub(crate) fn check_default_const(
     let value = cx.expr(default, Some(want));
     let value = cx.expect_ty(value, want);
     // Signature collection can encounter an ADT before its generic fields have been populated.
-    // Recheck the fully resolved type here, just as a module constant is checked at its initializer.
-    if !globals.materializable(want) {
+    // Recheck the resolved type and expression here, including the empty-variant exception.
+    if !globals.default_materializable(want, &value) {
         nonmaterializable_default(want, default.span, cx.diags);
     }
     let locals = std::mem::take(&mut cx.locals);

@@ -2,7 +2,7 @@
 //! evaluation into the program.
 
 use crate::globals::Globals;
-use carrot_tir::Ty;
+use carrot_tir::{Expr, ExprKind, Ty};
 
 impl Globals {
     /// Whether a value of `ty` can be materialized as literals in the program (CE3): scalars, `str`, `String`,
@@ -10,6 +10,25 @@ impl Globals {
     /// are accepted so that a diverging or already-reported expression adds no second error.
     pub(crate) fn materializable(&self, ty: &Ty) -> bool {
         self.materializable_in(ty, &mut Vec::new())
+    }
+
+    /// AG2 admits a directly constructed payload-free enum default even when other
+    /// variants carry non-materializable types (#2297). A signature pass cannot
+    /// resolve the expression yet, so defer just this candidate to its typed body.
+    pub(crate) fn default_materializable_candidate(&self, ty: &Ty) -> bool {
+        self.materializable(ty)
+            || matches!(ty, Ty::Enum(a) if self.enums[a.id].variants.iter().any(|v| v.fields.is_empty()))
+    }
+
+    /// The special default must actually construct a valid empty variant. Do not
+    /// infer eligibility from the enum type alone or from an arbitrary CTFE call.
+    pub(crate) fn default_materializable(&self, ty: &Ty, value: &Expr) -> bool {
+        self.materializable(ty)
+            || value.ty == Ty::Error
+            || matches!((ty, &value.kind),
+                (Ty::Enum(a), ExprKind::Variant(index, fields))
+                    if fields.is_empty()
+                        && self.enums[a.id].variants.get(*index).is_some_and(|v| v.fields.is_empty()))
     }
 
     fn materializable_in(&self, ty: &Ty, seen: &mut Vec<(bool, usize)>) -> bool {
