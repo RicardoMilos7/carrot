@@ -40,5 +40,11 @@ and the GL software backend both correctly reported unsupported caching and
 ran normal compute. This is noisy, tiny workload evidence, not proof of
 driver cache hits, a reproducible speedup or a hardware performance claim.
 Real DX12 PSO persistence is not implemented by wgpu's current PipelineCache,
-and Metal/GL/browser are unsupported. Browser-target compilation is checked
-locally; hosted browser and physical GPU/backend validation remain distinct.
+and Metal/GL/browser caching are unsupported. A real Chromium 156 headless
+SwiftShader WebGPU run passed the extended guest gate (cache feature disabled,
+identity absent, empty-cache creation refused, ordinary explicit layouts and
+mapped upload round-trip intact). The full native Release GPU gate passed
+336 standard test/doc cases (one skip) and 80 provider-enabled library cases
+(one opt-in BC1 skip); Auto, Vulkan and GL software and requested fallback
+adapters passed. Hosted Windows/macOS and physical GPU validation remain
+distinct.

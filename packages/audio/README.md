@@ -154,11 +154,24 @@ fn main(): Result<()> {
 ```
 
 Reads distinguish errors from short/zero EOF; a looping read wraps at the
-exact source-frame boundary. Stop requesting blocks to cancel a producer.
-These are synchronous seekable-file APIs, not real-time audio callbacks.
-Use the ring-buffer APIs to deliver decoded PCM to the device.
-Unsupported containers/codec variants return
-an error rather than invoking the unbounded whole-file decoder.
+exact source-frame boundary. Use `FileDecoder.open_cancellable(path, &token)`
+for scans at open and `decoder.read_cancellable(&mut block, 1024, &token)`
+for bounded blocks and compressed seek-history replay. The shared
+`std.task.CancellationToken` can be cancelled by another task. A cancelled
+operation returns `AudioError.Cancelled`; a cancelled read empties the output
+and retains the original logical cursor, so a fresh token can retry. Normal
+EOF is still a successful short/zero read. `seek` changes the logical frame
+in O(1); the next read performs any required I/O or history replay. Cancellation
+is cooperative at metadata/chunk/page/packet/frame and bounded I/O
+checkpoints, not a hard deadline or forced interruption of an OS syscall.
+No worker is started by the API.
+
+These are synchronous seekable regular-file APIs, not real-time audio callbacks.
+Use the ring-buffer APIs to deliver decoded PCM to the device. Source probing
+and decoding share one already-opened file descriptor. Truncated file reads
+return `UnexpectedEof`, and malformed data (including CRC-valid invalid
+Vorbis comment headers) is rejected. Unsupported containers/codec variants
+return an error rather than invoking the unbounded whole-file decoder.
 
 The checked-in `examples/stream_file.ct` prints the source duration and reads
 eight 1,024-frame blocks. A Linux x86-64 Release smoke measurement used generated

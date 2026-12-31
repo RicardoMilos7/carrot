@@ -3,7 +3,7 @@
 // (lookup types 0, 1, 2), Floor 0 & Floor 1, Residue 0/1/2, channel coupling,
 // Vorbis slope windowing, fast FFT-based IMDCT, overlap-add, and granule trimming.
 
-use bits.BitReaderLsb
+use bits.{BitReaderLsb, read_u32_le}
 use dsp.fft_radix2
 use errors.AudioError
 use flac.parse_vorbis_comment
@@ -1491,6 +1491,45 @@ VorbisPacketDecoder {
     }
 }
 
+// Mandatory comment header structural validation shared by both decoders.
+priv fn validate_vorbis_comments(data: [u8]): Result<(), AudioError> {
+    if data.len() < 12
+        || data[0] != 3
+        || data[1] != 118
+        || data[2] != 111
+        || data[3] != 114
+        || data[4] != 98
+        || data[5] != 105
+        || data[6] != 115 {
+        return Result.Err(AudioError.InvalidData("missing Vorbis comment signature".to_string()))
+    }
+    let vendor = read_u32_le(data, 7) as usize
+    if vendor > data.len() - 11 || data.len() - 11 - vendor < 5 {
+        return Result.Err(AudioError.InvalidData("truncated Vorbis comment vendor".to_string()))
+    }
+    let mut at = 11 + vendor
+    let comments = read_u32_le(data, at) as usize
+    at += 4
+    if comments > (data.len() - at - 1) / 4 {
+        return Result.Err(AudioError.InvalidData("truncated Vorbis comment list".to_string()))
+    }
+    for _ in 0 as usize..comments {
+        if data.len() - at < 5 {
+            return Result.Err(AudioError.InvalidData("truncated Vorbis comment length".to_string()))
+        }
+        let length = read_u32_le(data, at) as usize
+        at += 4
+        if length > data.len() - at - 1 {
+            return Result.Err(AudioError.InvalidData("truncated Vorbis comment value".to_string()))
+        }
+        at += length
+    }
+    if data[at] & 1 == 0 {
+        return Result.Err(AudioError.InvalidData("missing Vorbis comment framing bit".to_string()))
+    }
+    Result.Ok(())
+}
+
 /// Decodes an Ogg Vorbis audio file from raw bytes into an `AudioBuffer`.
 ///
 /// ```carrot
@@ -1507,9 +1546,8 @@ fn decode_ogg_vorbis(data: [u8]): Result<AudioBuffer, AudioError> {
     // Packet 1: Comment header
     let p1 = packets[1].data.as_slice()
     let mut metadata = AudioMetadata.empty()
-    if p1.len() >= 7 && p1[0] == 3 && p1[1] == 118 && p1[2] == 111 {
-        parse_vorbis_comment(p1[7..p1.len()], &mut metadata)
-    }
+    validate_vorbis_comments(p1)?
+    parse_vorbis_comment(p1[7..p1.len()], &mut metadata)
 
     let mut decoder = VorbisPacketDecoder.new(packets[0].data.as_slice(), packets[2].data.as_slice())?
     let channels = decoder.channels
@@ -1543,4 +1581,26 @@ fn decode_ogg_vorbis(data: [u8]): Result<AudioBuffer, AudioError> {
             metadata: metadata,
         },
     )
+}
+
+test "Vorbis comments reject bad vector bounds and missing framing bit" {
+    // Identification byte and signature, empty vendor, comment count zero,
+    // mandatory one-bit framing marker. No codec or filesystem is required.
+    let valid: [u8; 16] = [3, 118, 111, 114, 98, 105, 115, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+    assert(validate_vorbis_comments(valid[0..16]).is_ok())?
+    for n in 0 as usize..16 {
+        assert(validate_vorbis_comments(valid[0..n]).is_err())?
+    }
+    let mut bad = valid
+    bad[7] = 255
+    assert(validate_vorbis_comments(bad[0..16]).is_err())?
+    bad = valid
+    bad[11] = 255
+    assert(validate_vorbis_comments(bad[0..16]).is_err())?
+    bad = valid
+    bad[15] = 0
+    assert(validate_vorbis_comments(bad[0..16]).is_err())?
+    // One comment with an advertised length that exceeds actual packet bytes.
+    let truncated: [u8; 20] = [3, 118, 111, 114, 98, 105, 115, 0, 0, 0, 0, 1, 0, 0, 0, 200, 0, 0, 0, 1]
+    assert(validate_vorbis_comments(truncated[0..20]).is_err())?
 }

@@ -116,6 +116,27 @@ the `windows`, `linux`, and `macos` platform binding packages.
   - **Loss.** When the route goes away, AAudio playback and capture reopen on the new one for up to 2 seconds. After
     that `device_lost` is set and stays set.
 
+## Bounded seekable file decoding (#2288)
+
+`FileDecoder` owns one regular seekable WAV, FLAC, MP3 or Ogg Vorbis file.
+Its interleaved finite f32 output preserves native rate and channels, and
+requests never exceed 16,384 source frames. Compressed formats retain bounded
+codec blocks/history rather than the complete source. A valid EOF is a
+successful short/zero read. Looping wraps at exact source-frame boundaries.
+Seeking to a frame (including EOF) is logical and performs no I/O itself;
+compressed history may be replayed on the next read.
+
+`open_cancellable(path, &CancellationToken)` and
+`read_cancellable(out, frames, &CancellationToken, looping)` cooperate with
+the standard shared signal at bounded I/O and metadata/packet/frame
+checkpoints. Cancellation returns `AudioError.Cancelled`, empties read output
+and preserves the logical position. Retry with a fresh token. No worker is
+created by these synchronous calls; they cannot forcibly interrupt an OS I/O
+operation. Malformed/truncated files and I/O failures remain errors rather
+than EOF or cancellation. The short-clip APIs retain their existing surface;
+both Vorbis decoders validate mandatory comment packet signature, vector
+bounds and framing independently of page CRC (#2329).
+
 ## Tests
 
 - Unit and doc tests: `packages/audio/src/tests.ct`, `packages/audio/src/engine_tests.ct`, and inline `///` doc examples (`carrot test packages/audio` in

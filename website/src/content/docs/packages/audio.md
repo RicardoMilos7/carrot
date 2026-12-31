@@ -40,6 +40,46 @@ fn main() {
 }
 ```
 
+## Stream and seek long audio files
+
+For long native WAV, FLAC, MP3 and Ogg Vorbis recordings, use
+`FileDecoder` rather than decoding the complete source into memory. It owns
+one seekable regular file and decodes at most 16,384 frames per request into
+a reusable interleaved `List<f32>` at the source sample rate. Reads may loop
+exactly at source-frame boundaries. Seek changes the logical frame; for
+compressed formats the next read may replay codec history without retaining
+the entire stream in memory.
+
+Use a producer task and a shared cancellation token for duration scans and
+seek-history replay. This complete, device-free example demonstrates a
+cancelled operation without touching any audio file:
+
+```carrot
+use std.task.CancellationToken
+
+use audio.{AudioError, FileDecoder}
+
+fn main() {
+    let stop = CancellationToken.new()
+    stop.cancel()
+    match FileDecoder.open_cancellable("not-opened.wav", &stop) {
+        Result.Err(reason) => assert_eq(reason, AudioError.Cancelled),
+        Result.Ok(_) => panic("cancelled opening should fail"),
+    }
+}
+```
+
+For normal decoding, use `FileDecoder.open(path)` and
+`decoder.read(&mut block, 1024, looping: true)`. For cancellation during work,
+pass a live token to `open_cancellable(path, &stop)` and
+`read_cancellable(&mut block, 1024, &stop, looping: true)`. A cancelled read
+returns `AudioError.Cancelled`, empties the block and preserves the logical
+cursor. EOF remains a successful short or zero read; errors indicate malformed
+or unreadable data. Cancellation checks between bounded codec operations;
+an OS file operation already in progress is not forcibly interrupted. File I/O
+and decoding belong on the producer, never inside a real-time audio callback.
+Feed its decoded PCM through the existing ring buffer.
+
 ## Real-time-safe callbacks and offline rendering
 
 Audio callbacks receive a pre-allocated `RtBuffer` and a `CallbackContext`. To pass data between your main thread and
