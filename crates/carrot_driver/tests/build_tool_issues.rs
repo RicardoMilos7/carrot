@@ -462,6 +462,54 @@ fn target_selection_flags() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// Issue #2290: checking a named example uses its owning package context,
+/// not an independent file or every other example, and cannot execute main.
+#[test]
+fn check_named_example_with_owning_library_and_path_dependency() {
+    let root = temp_dir("2290");
+    let home = root.join("home");
+    let lib = root.join("lib");
+    let sibling = root.join("sibling");
+    write_file(
+        &lib.join("carrot.toml"),
+        "[package]\nname = \"sample\"\nversion = \"0.1.0\"\n[dependencies]\nsibling = { path = \"../sibling\" }\n",
+    );
+    write_file(
+        &sibling.join("carrot.toml"),
+        "[package]\nname = \"sibling\"\nversion = \"0.1.0\"\n",
+    );
+    write_file(&sibling.join("src/lib.ct"), "fn answer(): i32 { 42 }\n");
+    write_file(&lib.join("src/lib.ct"), "use sibling.answer\nfn local(): i32 { answer() + 1 }\n");
+    write_file(
+        &lib.join("examples/selected.ct"),
+        "use sample.local\nuse sibling.answer\nfn main() { assert_eq(local(), answer() + 1)\n panic(\"must not execute the example\") }\n",
+    );
+    write_file(&lib.join("examples/broken.ct"), "fn main() { deliberately_missing() }\n");
+    let updated = carrot(&["update", "."], &lib, &home);
+    assert!(updated.status.success(), "{}", stderr(&updated));
+    let before = std::fs::read(lib.join("carrot.lock")).unwrap();
+    let selected = carrot(&["check", "--example", "selected", "--locked", "--offline"], &lib, &home);
+    assert!(selected.status.success(), "{}{}", stdout(&selected), stderr(&selected));
+    assert!(!stdout(&selected).contains("must not execute"));
+    assert_eq!(std::fs::read(lib.join("carrot.lock")).unwrap(), before);
+    assert!(!exe(&lib.join("target/carrot/debug/examples/selected")).is_file());
+
+    let broken = carrot(&["check", "--example", "broken", "--locked"], &lib, &home);
+    assert!(!broken.status.success());
+    assert!(stderr(&broken).contains("deliberately_missing"), "{}", stderr(&broken));
+    let missing = carrot(&["check", "--example", "missing"], &lib, &home);
+    assert!(!missing.status.success());
+    assert!(stderr(&missing).contains("available: broken, selected"), "{}", stderr(&missing));
+    for conflict in [&["--all-targets"][..], &["--lib"][..], &["--bin", "bin"][..], &["--tests"][..]] {
+        let mut args = vec!["check", "--example", "selected"];
+        args.extend_from_slice(conflict);
+        let invalid = carrot(&args, &lib, &home);
+        assert_eq!(invalid.status.code(), Some(2), "{args:?}: {}", stderr(&invalid));
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn test_lib_runs_only_the_library_tests() {
     let root = temp_dir("355-lib");
@@ -858,6 +906,7 @@ fn locked_targets_use_the_lockfile_of_their_package() {
         let commands: &[&[&str]] = &[
             &["check", ".", "--workspace", "--locked"],
             &["check", "p", "--all-targets", "--locked"],
+            &["check", ".", "-p", "p", "--example", "small", "--locked"],
             &["build", "p", "--example", "small", "--locked", "-o", "small_example"],
             &["run", "p", "--example", "small", "--locked"],
             &["test", ".", "-p", "p", "--test", "only", "--locked"],

@@ -45,6 +45,8 @@ struct CheckArgs {
     tests: bool,
     /// `--all-targets`: check every target of the package (BT11).
     all_targets: bool,
+    /// `--example <name>`: check only this staged example target (BT10, issue #2290).
+    example: Option<String>,
     /// `--bin <name>`: check only this binary target (BT11).
     bin_target: Option<String>,
     /// `--bins`: check every binary target (BT11).
@@ -120,6 +122,12 @@ fn parse(argv: &[String]) -> Result<CheckArgs, String> {
             }
             "--tests" => args.tests = flag_without_value(a, inline)?,
             "--all-targets" => args.all_targets = flag_without_value(a, inline)?,
+            "--example" => {
+                let name = option_value(&mut it, inline, a, "an example name")?;
+                if args.example.replace(name).is_some() {
+                    return Err("duplicate --example".into());
+                }
+            }
             "--bin" => args.bin_target = Some(option_value(&mut it, inline, a, "a binary target name")?),
             "--bins" => args.bins = flag_without_value(a, inline)?,
             "--lib" => args.lib_only = flag_without_value(a, inline)?,
@@ -192,6 +200,17 @@ fn parse(argv: &[String]) -> Result<CheckArgs, String> {
         return Err("`--quiet` and `--verbose` conflict: choose one".to_string());
     }
     // Target selection (BT11, issue #355).
+    if args.example.is_some()
+        && (args.bin_target.is_some() || args.bins || args.lib_only || args.all_targets || args.tests)
+    {
+        return Err(
+            "`--example` selects one example: it cannot combine with `--bin`, `--bins`, `--lib`, `--all-targets`, or `--tests`"
+                .to_string(),
+        );
+    }
+    if args.example.is_some() && args.entry_append.is_some() {
+        return Err("`--entry-append` cannot combine with `--example`".to_string());
+    }
     if args.bin_target.is_some() && args.bins {
         return Err(
             "`--bin <name>` and `--bins` cannot be used together: one names a target, the other takes all of them"
@@ -297,11 +316,13 @@ pub(crate) fn run(argv: &[String]) -> ExitCode {
     };
     match scope {
         Scope::Standalone => {
-            if args.all_targets || args.bins || args.bin_target.is_some() {
+            if args.all_targets || args.bins || args.bin_target.is_some() || args.example.is_some() {
                 let flag_word = if args.all_targets {
                     "--all-targets"
                 } else if args.bins {
                     "--bins"
+                } else if args.example.is_some() {
+                    "--example"
                 } else {
                     "--bin"
                 };
@@ -321,11 +342,18 @@ pub(crate) fn run(argv: &[String]) -> ExitCode {
             }
         }
         Scope::Members { members, named, .. } => {
-            if args.all_targets || args.bins || args.bin_target.is_some() {
+            if args.example.is_some() && members.len() != 1
+                && (args.print_instances || args.explain_ownership || args.explain)
+            {
+                return crate::cli::usage_error("check", "select one member to inspect one example");
+            }
+            if args.all_targets || args.bins || args.bin_target.is_some() || args.example.is_some() {
                 let flag_word = if args.all_targets {
                     "--all-targets"
                 } else if args.bins {
                     "--bins"
+                } else if args.example.is_some() {
+                    "--example"
                 } else {
                     "--bin"
                 };
@@ -362,7 +390,7 @@ fn has_library_target(dir: &Path) -> bool {
     }
 }
 
-/// One target of `carrot check --all-targets`/`--bins`/`--bin` (BT11): a directory to check, the binary to
+/// One target of `carrot check --all-targets`/`--bins`/`--bin`/`--example` (BT11): a directory to check, the binary to
 /// select in it, and the entry mode that target is checked in.
 struct CheckTarget {
     label: String,
@@ -385,7 +413,35 @@ fn check_target_list(
 ) -> ExitCode {
     let mut targets: Vec<CheckTarget> = Vec::new();
     let mut failed: Vec<String> = Vec::new();
-    if let Some(ref bin) = args.bin_target {
+    if let Some(ref example) = args.example {
+        let discovered = match crate::targets::find_by_name(target, crate::targets::TargetKind::Example, example) {
+            Ok(found) => found,
+            Err(message) => {
+                eprintln!("error: {message}");
+                return ExitCode::from(1);
+            }
+        };
+        let stage_root =
+            carrot_query::workspace::target_dir(target).join("carrot").join(&options.profile.dir).join("targets");
+        let staged = match crate::targets::stage_wrapper(
+            target,
+            &discovered,
+            &stage_root,
+            crate::lock_mode(options, target),
+        ) {
+            Ok(dir) => dir,
+            Err(message) => {
+                eprintln!("error: {message}");
+                return ExitCode::from(1);
+            }
+        };
+        targets.push(CheckTarget {
+            label: format!("example {example}"),
+            dir: staged,
+            bin: None,
+            mode: EntryMode::Build,
+        });
+    } else if let Some(ref bin) = args.bin_target {
         targets.push(CheckTarget {
             label: format!("bin {bin}"),
             dir: target.to_path_buf(),
@@ -515,6 +571,7 @@ fn check_one_bin(
         && !args.selects()
         && bin.is_none()
         && !args.all_targets
+        && args.example.is_none()
         && !args.bins
         && !args.print_instances
         && !args.explain_ownership

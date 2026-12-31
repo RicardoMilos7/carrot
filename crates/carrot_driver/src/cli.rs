@@ -1003,7 +1003,7 @@ fn check() -> Command {
                 "file",
                 "Append a generated entry to a .ct file using its original package context and source locations",
             ))
-            .arg(option("example", "name", "Build and run the named example under examples/"))
+            .arg(option("example", "name", "Check only the named example under examples/ (without linking or running)"))
             .args([
                 option("bin", "name", "Check only the named binary target (spec/build-tool.md, BT11)"),
                 flag("bins", "Check every binary target"),

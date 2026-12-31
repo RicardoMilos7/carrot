@@ -104,6 +104,11 @@ INS12-INS15) to standard output; `--format json` makes it one JSON object. A che
 no report, and `--format` without `--print-instances` is a usage error.
 Tests: `carrot_test_driver check_inspect` (`check_print_instances`).
 
+A package's one auxiliary example can be checked with
+`carrot check <package> --example <name>`. This uses the same package-context
+wrapper as `run --example` (BT10–BT11), including the parent lockfile and target
+features, but stops before code generation; unrelated examples are not checked.
+
 ## Ownership events and annotations
 
 **CK10. `--explain-ownership`: the ownership lens on the command line.** The memory checks already record every move,
