@@ -461,6 +461,24 @@ jobs:
           # Playwright browser download or permanent trust store changes.
           "$py" tests/check_webtransport_provider.py --carrot target/ci/carrot --chromium "$CHROMIUM"
 
+      # Real Khronos Basis Universal decoding (#2300), not a mocked provider.
+      - name: Verify the offline KTX2 Basis provider in Node and Chromium
+        if: matrix.part == 'tools-build' && runner.arch == 'X64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          provider="$RUNNER_TEMP/carrot-libktx-read"
+          mkdir -p "$provider"
+          curl --fail --location --silent --show-error --retry 5 --output "$provider/provider.zip" \
+            "https://github.com/KhronosGroup/KTX-Software/releases/download/v4.4.2/KTX-Software-4.4.2-Web-libktx_read.zip"
+          printf '%s  %s\n' dbade8edfbbae4a8aa432d98a61b374c906fe062545c43f95ccace78e9af0465 "$provider/provider.zip" \
+            | sha256sum --check
+          unzip -q "$provider/provider.zip" -d "$provider"
+          python3 tests/check_ktx2_browser.py --carrot target/ci/carrot --provider "$provider"
+          guest="$provider/gltf.wasm"
+          target/ci/carrot build packages/gltf/browser/check --locked --target wasm32-browser -o "$guest"
+          node packages/gltf/browser/check/verify.mjs "$provider/libktx_read.js" "$provider/libktx_read.wasm" "${guest%.wasm}.mjs"
+
       # `carrot bindgen` through libclang and `carrot bindgen --export` (issues #244-#248, #475, #476, #663):
       # the golden modules, the generated code compiled and run, the wrappers built with the system C compiler,
       # and the header a C library compiles and links against.

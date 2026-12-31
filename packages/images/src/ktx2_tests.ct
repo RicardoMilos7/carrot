@@ -160,6 +160,7 @@ test "KTX2 portable inspection validates original ETC1S and UASTC material profi
     assert(ktx2_info(broken.as_slice()).is_err())?
 }
 
+#[pass_env("CARROT_KTX_LIBRARY"), pass_env("CARROT_TEST_KTX_PROVIDER")]
 test "KTX2 native Basis transcodes each reference mip and fails honestly without a provider" {
     let reference_etc1s: [u8] = embed("fixtures/ktx2/etc1s-color.rgba")
     let reference_uastc: [u8] = embed("fixtures/ktx2/uastc-data.rgba")

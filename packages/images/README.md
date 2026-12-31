@@ -197,6 +197,7 @@ register it before starting the Carrot guest:
 ```js
 import { instantiate } from "./app.mjs";
 import { ktxBasisFunctions } from "./basis.mjs";
+import { bundledKtxReadWasmBytes } from "./local-ktx-wasm-bytes.mjs";
 
 // Load Khronos libktx_read.js as a classic script before this module.
 const ktx = await globalThis.createKtxReadModule({
@@ -207,10 +208,18 @@ app.run();
 ```
 
 The helper accepts `{ maxBytes }`, default 128 MiB per encoded/expanded/RGBA
-budget. For a reproducible browser-Wasm smoke test with the official
-provider, build `packages/images/browser/check` for `wasm32-browser` and
-invoke `browser/check/verify.mjs` with the local JS module, provider .wasm
-and generated Carrot .mjs paths.
+budget. To verify both Node and real Chromium with the official provider,
+extract the pinned `libktx_read` ZIP from the 4.4.2 release and run:
+
+```sh
+python3 tests/check_ktx2_browser.py --carrot /path/to/carrot \
+  --provider /path/to/extracted/libktx_read --chromium /path/to/chrome-headless-shell
+```
+
+The official `KTX-Software-4.4.2-Web-libktx_read.zip` SHA-256 is
+`dbade8edfbbae4a8aa432d98a61b374c906fe062545c43f95ccace78e9af0465`.
+CI verifies this digest before extracting or loading the provider. The
+verification disables fetch after setup and compares the resulting bytes.
 
 ## Export explicit raster pages to PDF
 
