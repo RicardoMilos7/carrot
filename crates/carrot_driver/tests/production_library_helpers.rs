@@ -90,5 +90,28 @@ test "native and assertion helpers" {
     )
     .unwrap();
     let failure = run(&root.0, &["check", "--lib", "--no-tests", "--offline"]);
+    assert!(!failure.status.success() && String::from_utf8_lossy(&failure.stderr).contains("E0003")); // A test's local callable of the same name is not a reference to an otherwise unused
+    // private module function: the latter cannot silently avoid its production diagnostics.
+    std::fs::write(&source,
+        "priv fn shadowed(): Result<()> { assert(true)?\n Result.Ok(()) }\nfn answer(): i32 { 42 }\ntest \"local shadows\" { let shadowed = || 7\n assert_eq(shadowed(), 7)? }\n").unwrap();
+    let failure = run(&root.0, &["check", "--lib", "--no-tests", "--offline"]);
     assert!(!failure.status.success() && String::from_utf8_lossy(&failure.stderr).contains("E0003"));
+    // Also cover a private *generic* helper reached from a public generic declaration, whose
+    // symbolic call uses a sentinel instead of the callee's identity in TIR.
+    std::fs::write(&source, format!("{valid}\nfn public_generic_with_helper<T>(x: T): Result<()> {{ helper_generic(x) }}\npriv fn helper_generic<T>(x: T): Result<()> {{ let _ = x\n assert(true)?\n Result.Ok(()) }}\ntest \"generic helper\" {{ helper_generic(1)? }}\n")).unwrap();
+    let failure = run(&root.0, &["check", "--lib", "--no-tests", "--offline"]);
+    assert!(!failure.status.success() && String::from_utf8_lossy(&failure.stderr).contains("E0003"));
+
+    // A production-only browser source-library artifact is valid; deliberately compiling its
+    // native filesystem tests still reports the target capability error. The source library
+    // has no native C ABI export or native archive kind.
+    std::fs::write(&source, valid.replace("c fn exported_answer(): i32 { answer() }\n", "")).unwrap();
+    std::fs::write(&manifest, "[package]\nname = \"helper_test\"\nversion = \"0.1.0\"\n").unwrap();
+    assert_success(&run(
+        &root.0,
+        &["build", "--lib", "--target", "wasm32-browser", "--offline", "-o", "helper_test.ctlib"],
+    ));
+    assert!(root.0.join("helper_test.ctlib").is_file());
+    let failure = run(&root.0, &["check", "--lib", "--target", "wasm32-browser", "--offline"]);
+    assert!(!failure.status.success() && String::from_utf8_lossy(&failure.stderr).contains("E0315"));
 }
