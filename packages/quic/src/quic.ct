@@ -36,6 +36,13 @@ use webtransport.{
     WebTransportRoute,
     WebTransportRouter,
 }
+use webtransport_provider.{
+    WebTransportConfig,
+    WebTransportProviderEvent,
+    WebTransportProviderEventKind,
+    WebTransportServer,
+    WebTransportStatus,
+}
 use webtransport_wire.{
     WebTransportCapsule,
     webtransport_datagram,
@@ -44,11 +51,4 @@ use webtransport_wire.{
     webtransport_error_decode,
     webtransport_error_encode,
     webtransport_stream_header,
-}
-use webtransport_provider.{
-    WebTransportConfig,
-    WebTransportProviderEvent,
-    WebTransportProviderEventKind,
-    WebTransportServer,
-    WebTransportStatus,
 }

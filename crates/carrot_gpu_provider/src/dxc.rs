@@ -247,7 +247,7 @@ mod tests {
             &[],
             Some(&exe),
             &[PathBuf::new(), PathBuf::from("relative"), other.clone()],
-            &[kit.clone()],
+            std::slice::from_ref(&kit),
             Some(&system),
             Architecture::X64,
         );
@@ -305,7 +305,7 @@ mod tests {
             },
         ] {
             fs::write(&file, bad).unwrap();
-            assert!(discover(&[file.clone()], None, &[], &[], None, Architecture::X86).candidates.is_empty());
+            assert!(discover(std::slice::from_ref(&file), None, &[], &[], None, Architecture::X86).candidates.is_empty());
         }
         fs::write(&file, original).unwrap();
         assert_eq!(discover(&[file], None, &[], &[], None, Architecture::X86).candidates.len(), 1);
