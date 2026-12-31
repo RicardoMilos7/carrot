@@ -4,14 +4,20 @@
 //> true
 //> 42
 
-fn main() {
+fn make_source(): Map<String, String> {
     let mut source = Map<String, String>.new()
     source.insert("key".to_string(), "found".to_string())
+    source
+}
+
+fn main() {
+    let source = make_source()
     let missing = Option.Some(17).and_then(|_: i32| {
         let region = source.get(&"missing".to_string())?
         Option.Some((*region).clone())
     })
     println(missing.is_none().to_string())
+    let source = make_source()
     let found = Option.Some(17).and_then(|_: i32| {
         let region = source.get(&"key".to_string())?
         Option.Some((*region).clone())
@@ -19,12 +25,12 @@ fn main() {
     println(found.unwrap())
     let failed = Result<i32, String>.Ok(1).and_then(|_: i32| {
         let n = Result<i32, String>.Err("bad".to_string())?
-        Result.Ok(n.to_string())
+        Result<String, String>.Ok(n.to_string())
     })
     println(failed.is_err().to_string())
     let success = Result<i32, String>.Ok(1).and_then(|_: i32| {
         let n = Result<i32, String>.Ok(42)?
-        Result.Ok(n.to_string())
+        Result<String, String>.Ok(n.to_string())
     })
     println(success.unwrap())
 }
