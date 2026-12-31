@@ -70,7 +70,7 @@ DocumentWriter {
 
     priv fn value(&mut self, node: &Value, depth: usize): Result<(), DeError> {
         if self.nodes_left == 0 {
-            return Result.Err(DeError.new(format("maximum node count {} exceeded", self.limits.max_nodes)))
+            return Result.Err(self.node_limit())
         }
         self.nodes_left -= 1
         match *node {
@@ -78,37 +78,47 @@ DocumentWriter {
             Value.Bool(yes) => self.raw(if yes { "true" } else { "false" }),
             Value.Number(number) => self.raw(number.text()),
             Value.String(text) => self.quote(text.as_str()),
-            Value.Array(items) => {
-                let below = self.child_depth(depth)?
-                self.raw("[")?
-                for (i, one) in items.iter().enumerate() {
-                    if i != 0 {
-                        self.raw(",")?
-                    }
-                    self.value(one, below).map_err(|why| why.index(i))?
-                }
-                self.raw("]")
-            }
-            Value.Object(entries) => {
-                let below = self.child_depth(depth)?
-                self.raw("{{")?
-                let mut names = Set<String>.new()
-                for (i, entry) in entries.iter().enumerate() {
-                    let name = entry.0.as_str()
-                    if i != 0 {
-                        self.raw(",")?
-                    }
-                    // Bound the bytes before retaining a copy of the key.
-                    self.quote(name)?
-                    if !names.insert(name.to_string()) {
-                        return Result.Err(DeError.new("duplicate object member").key(name))
-                    }
-                    self.raw(":")?
-                    self.value(&entry.1, below).map_err(|why| why.key(name))?
-                }
-                self.raw("}}")
-            }
+            Value.Array(items) => self.array(&items, depth),
+            Value.Object(entries) => self.object(&entries, depth),
         }
+    }
+
+    // Keep these arms out of the recursive dispatcher so an unoptimized
+    // Windows build does not stack a large frame at every nesting level.
+    priv fn node_limit(&self): DeError {
+        DeError.new(format("maximum node count {} exceeded", self.limits.max_nodes))
+    }
+
+    priv fn array(&mut self, items: &List<Value>, depth: usize): Result<(), DeError> {
+        let below = self.child_depth(depth)?
+        self.raw("[")?
+        for (i, one) in items.iter().enumerate() {
+            if i != 0 {
+                self.raw(",")?
+            }
+            self.value(one, below).map_err(|why| why.index(i))?
+        }
+        self.raw("]")
+    }
+
+    priv fn object(&mut self, entries: &List<(String, Value)>, depth: usize): Result<(), DeError> {
+        let below = self.child_depth(depth)?
+        self.raw("{{")?
+        let mut names = Set<String>.new()
+        for (i, entry) in entries.iter().enumerate() {
+            let name = entry.0.as_str()
+            if i != 0 {
+                self.raw(",")?
+            }
+            // Bound the bytes before retaining a copy of the key.
+            self.quote(name)?
+            if !names.insert(name.to_string()) {
+                return Result.Err(DeError.new("duplicate object member").key(name))
+            }
+            self.raw(":")?
+            self.value(&entry.1, below).map_err(|why| why.key(name))?
+        }
+        self.raw("}}")
     }
 
     priv fn child_depth(&self, parent: usize): Result<usize, DeError> {

@@ -125,6 +125,32 @@ fn windows_instance(
     instance
 }
 
+fn enumerate_adapters(instance: &w::Instance, mask: w::Backends) -> Vec<w::Adapter> {
+    // The iOS Simulator instance uses STRICT_WEBGPU_COMPLIANCE to skip the
+    // Metal ICB probe, but wgpu-core's strict adapter filter rejects Metal
+    // adapters that do not advertise CORE_FEATURES_AND_LIMITS (including the
+    // simulator). Enumerate the already-strict HAL adapters directly and wrap
+    // them, preserving the probe opt-out without dropping Metal.
+    #[cfg(all(target_os = "ios", target_abi = "sim"))]
+    {
+        use w::hal::Instance as _;
+
+        if mask.contains(w::Backends::METAL)
+            && let Some(hal) = unsafe { instance.as_hal::<w::hal::api::Metal>() }
+        {
+            return unsafe { hal.enumerate_adapters(None) }
+                .into_iter()
+                .map(|adapter| unsafe { instance.create_adapter_from_hal(adapter) })
+                .collect();
+        }
+        Vec::new()
+    }
+    #[cfg(not(all(target_os = "ios", target_abi = "sim")))]
+    {
+        pollster::block_on(instance.enumerate_adapters(mask))
+    }
+}
+
 fn dxc_max_shader_model(value: b::WGPUDxcMaxShaderModel) -> w::DxcShaderModel {
     use w::DxcShaderModel as S;
     match value as u32 {
@@ -209,7 +235,7 @@ pub unsafe extern "C" fn wgpuInstanceEnumerateAdapters(
         let opts = unsafe { &*options };
         conv::backend_mask_from_c(opts.backends)
     };
-    let list = pollster::block_on(data.instance.enumerate_adapters(mask));
+    let list = enumerate_adapters(&data.instance, mask);
     let count = list.len();
     if !adapters.is_null() {
         for (i, adapter) in list.into_iter().enumerate() {
@@ -278,7 +304,7 @@ pub unsafe extern "C" fn wgpuInstanceRequestAdapter(
         )
     };
     let mask = backend_mask & data.backends;
-    let list = pollster::block_on(data.instance.enumerate_adapters(mask));
+    let list = enumerate_adapters(&data.instance, mask);
     if let Some(adapter) = choose_adapter(list, power, fallback) {
         let handle = new_handle::<b::WGPUAdapterImpl>(Object {
             label: Mutex::new(String::new()),

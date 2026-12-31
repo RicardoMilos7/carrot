@@ -190,7 +190,7 @@ test "Windows settings transaction preserves Unicode names, failed replacements 
     // Neither code path may replace the existing file when its target
     // contains a NUL, even if truncating it would be a valid existing name.
     let invalid = format("{}\0ignored", target)
-    assert_eq(fs.File.open(invalid.as_str()).err().unwrap().os_code(), Option.Some(123))?
+    assert_eq(fs.File.open(invalid.as_str()).err().unwrap().kind(), IoErrorKind.InvalidInput)?
     assert_eq(fs.metadata(invalid.as_str()).err().unwrap().os_code(), Option.Some(123))?
     assert_eq(draft.persist(invalid.as_str()).err().unwrap().os_code(), Option.Some(123))?
     assert_eq(draft.persist_noclobber(invalid.as_str()).err().unwrap().os_code(), Option.Some(123))?

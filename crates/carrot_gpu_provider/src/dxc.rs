@@ -305,7 +305,9 @@ mod tests {
             },
         ] {
             fs::write(&file, bad).unwrap();
-            assert!(discover(std::slice::from_ref(&file), None, &[], &[], None, Architecture::X86).candidates.is_empty());
+            assert!(
+                discover(std::slice::from_ref(&file), None, &[], &[], None, Architecture::X86).candidates.is_empty()
+            );
         }
         fs::write(&file, original).unwrap();
         assert_eq!(discover(&[file], None, &[], &[], None, Architecture::X86).candidates.len(), 1);

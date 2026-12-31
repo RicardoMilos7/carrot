@@ -1225,6 +1225,12 @@ jobs:
           echo "LLVM_SYS_231_PREFIX=$(brew --prefix llvm@23)" >> "$GITHUB_ENV"
           echo "$(brew --prefix llvm@23)/bin" >> "$GITHUB_PATH"
 
+      # The browser-library cross-build in the unit tests links with wasm-ld,
+      # which Homebrew ships in the separate lld formula rather than llvm@23.
+      - name: Install the WebAssembly linker
+        if: matrix.part == 'unit'
+        run: brew install lld
+
       # The `tls` package links OpenSSL 3 (spec/tls.md, TLS7). Homebrew's openssl@3 is keg-only, so the linker
       # finds it through LIBRARY_PATH; the dylibs are loaded by their absolute install names.
       - name: Install OpenSSL 3

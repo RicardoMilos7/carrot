@@ -25,7 +25,7 @@ dependencies = ["http", "tls"]
 name = "json"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:c3fc1c9e3835e47be8a493149450ab38ae4f5d629c1723517a28838cc9aa16e5"
+checksum = "sha256:a6c8b4949ae7e00cc07cf25080eb84fad5f8a88ea157307c00fc65fafa74c6ce"
 dependencies = []
 
 [[package]]

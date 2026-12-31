@@ -1141,7 +1141,7 @@ Element<M> {
     ///
     /// ```
     /// # use radish.button
-    /// let control = button<i32>("Pointer only").tab_stop(false)
+    /// let control = button("Pointer only").on_press(1).tab_stop(false)
     /// assert(!control.focusable)
     /// ```
     fn tab_stop(self, enabled: bool = true): Element<M> {
