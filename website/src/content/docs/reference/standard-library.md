@@ -167,7 +167,8 @@ See [closures and iterators](/guide/closures-and-iterators/).
   `metadata` call; both iterators refill in batches under one `offload` and offer `next_batch(max)`), walking
   (`walk`, `walk_glob`, and `walk_with`, which runs your visitor — returning `WalkAction.Continue`, `.Skip` to
   prune a directory, or `.Stop` — inside the single offload, with no per-entry path allocation), metadata,
-  hard links (`hard_link`, rejects an occupied name with `AlreadyExists` without replacing it), and file handles that
+  atomic moves to an unused name (`rename_new`), hard links (`hard_link`, rejects an occupied name with
+  `AlreadyExists` without replacing it), and file handles that
   read and write text and bytes and can set the modification time
   (`File.set_modified`). `Path.starts_with` compares whole names, and
   `path.absolute` makes a path absolute without needing it to exist. Windows paths longer than 260 characters work. Paths and listed names are UTF-8 on every system;

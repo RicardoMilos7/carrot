@@ -7,6 +7,7 @@
 // are impure: a constant evaluation that reaches one fails with E0224.
 
 use anyerror.Error
+use channel.Channel
 use cstring.{CString, WideCString}
 use encoding.{from_utf8, hex_encode, to_utf8}
 use fmt.{Debug, Display, Formatter}
@@ -20,7 +21,7 @@ use reactor.{RawFd, offload}
 use rw.{BufReader, BufWriter, COPY_CHUNK, Read, Seek, SeekFrom, Write}
 use sort.sort_by
 use sync.Shared
-use target.{Os, os}
+use target.{Arch, Os, arch, os}
 use task.{JoinHandle, spawn}
 use text.{contains, ends_with, is_empty, lines, replace, strip_prefix, truncate}
 use time.SystemTime
@@ -307,6 +308,142 @@ fn rename(from: str, to: str): Result<(), IoError> {
             kind: __io_kind(code),
             os_code: Option.Some(code),
         }),
+    }
+}
+
+/// Atomically moves a file, directory or symbolic link to an unused name on
+/// the same filesystem. An occupied destination is not replaced, including
+/// when another writer installs it concurrently. The final symlink is moved
+/// as a name, not followed. No copy or link-and-unlink fallback is used.
+///
+/// Native Linux, Android, Apple and Windows targets use their no-replace OS
+/// operation. Unsupported systems, filesystems, or cross-filesystem moves are
+/// reported as `Unsupported` with the available native code. Some kernels use
+/// `InvalidInput` when a filesystem rejects the no-replace flag.
+///
+/// ```
+/// write("old-slot", "save".as_bytes()).unwrap()
+/// rename_new("old-slot", "new-slot").unwrap()
+/// assert(!exists("old-slot"))
+/// assert_eq(read_to_string("new-slot").unwrap().as_str(), "save")
+/// remove_file("new-slot").unwrap()
+/// ```
+fn rename_new(from: str, to: str): Result<(), IoError> {
+    if from.is_empty() || to.is_empty() || from.contains("\u{0}") || to.contains("\u{0}") {
+        return Result.Err(IoError.Write { path: to.to_string(), kind: IoErrorKind.InvalidInput, os_code: Option.None })
+    }
+    if from == to {
+        return Result.Err(IoError.Write { path: to.to_string(), kind: IoErrorKind.AlreadyExists, os_code: Option.None })
+    }
+    if os == Os.Wasi || os == Os.Browser {
+        return Result.Err(IoError.Write { path: to.to_string(), kind: IoErrorKind.Unsupported, os_code: Option.None })
+    }
+    let result = offload(||: Result<(), i32> {
+        if os == Os.Windows {
+            let source = WideCString.from_path(from)
+            let target = WideCString.from_path(to)
+            // Neither MOVEFILE_REPLACE_EXISTING nor MOVEFILE_COPY_ALLOWED.
+            if unsafe { MoveFileExW(source.as_ptr(), target.as_ptr(), 0) } != 0 {
+                Result.Ok(())
+            } else {
+                Result.Err(unsafe { GetLastError() as i32 })
+            }
+        } else {
+            let source = CString.from(from)
+            let target = CString.from(to)
+            let done = unsafe {
+                if os == Os.MacOs || os == Os.Ios {
+                    // Darwin RENAME_EXCL.
+                    renamex_np(source.as_ptr(), target.as_ptr(), 4) == 0
+                } else {
+                    // Linux/Android renameat2, AT_FDCWD and RENAME_NOREPLACE.
+                    // Do not require a newer libc symbol than the platform's SDK.
+                    let number: isize = if arch == Arch.Aarch64 { 276 } else { 316 }
+                    syscall(number, -100 as i32, source.as_ptr(), -100 as i32, target.as_ptr(), 1 as u32) == 0
+                }
+            }
+            if done {
+                Result.Ok(())
+            } else {
+                Result.Err(last_os_error().os_code() orelse 0)
+            }
+        }
+    })
+    result.map_err(|code| IoError.Write {
+        path: to.to_string(),
+        kind: rename_new_kind(code),
+        os_code: io_error_code(code),
+    })
+}
+
+priv fn rename_new_kind(code: i32): IoErrorKind {
+    let unsupported = if os == Os.Windows {
+        // ERROR_NOT_SAME_DEVICE, ERROR_NOT_SUPPORTED, ERROR_CALL_NOT_IMPLEMENTED.
+        code == 17 || code == 50 || code == 120
+    } else if os == Os.MacOs || os == Os.Ios {
+        // EXDEV, ENOTSUP, ENOSYS, EOPNOTSUPP.
+        code == 18 || code == 45 || code == 78 || code == 102
+    } else {
+        // EXDEV, ENOSYS, EOPNOTSUPP.
+        code == 18 || code == 38 || code == 95
+    }
+    if unsupported {
+        IoErrorKind.Unsupported
+    } else {
+        io_error_kind(code)
+    }
+}
+
+test "atomic no-replace rename handles Unicode names and keeps an occupied slot" {
+    write("ancienne-🌱", "first".as_bytes()).unwrap()
+    write("occupé-λ", "second".as_bytes()).unwrap()
+    assert_eq(rename_new("ancienne-🌱", "occupé-λ").unwrap_err().kind(), IoErrorKind.AlreadyExists)?
+    assert_eq(read_to_string("ancienne-🌱").unwrap().as_str(), "first")?
+    assert_eq(read_to_string("occupé-λ").unwrap().as_str(), "second")?
+    assert_eq(rename_new("missing", "new").unwrap_err().kind(), IoErrorKind.NotFound)?
+    assert_eq(rename_new("ancienne-🌱", "bad\u{0}path").unwrap_err().kind(), IoErrorKind.InvalidInput)?
+    rename_new("ancienne-🌱", "nouvelle-🌱").unwrap()
+    assert(!exists("ancienne-🌱"))?
+    assert_eq(read_to_string("nouvelle-🌱").unwrap().as_str(), "first")?
+}
+
+test "competing atomic no-replace renames install one winner and keep the losing source" {
+    write("left", "one".as_bytes()).unwrap()
+    write("right", "two".as_bytes()).unwrap()
+    let start = Channel<()>.bounded(2)
+    let (a, b) = (start.clone(), start.clone())
+    let first = thread.spawn(|| {
+        a.recv().unwrap()
+        rename_new("left", "slot")
+    })
+    let second = thread.spawn(|| {
+        b.recv().unwrap()
+        rename_new("right", "slot")
+    })
+    start.send(()).unwrap()
+    start.send(()).unwrap()
+    let (left, right) = (first.join(), second.join())
+    assert(left.is_ok() != right.is_ok())?
+    let (source, kept, gone, winner, loser) = if left.is_ok() {
+        ("right", "two", "left", "one", right)
+    } else {
+        ("left", "one", "right", "two", left)
+    }
+    assert_eq(loser.unwrap_err().kind(), IoErrorKind.AlreadyExists)?
+    assert(!exists(gone))?
+    assert_eq(read_to_string(source).unwrap().as_str(), kept)?
+    assert_eq(read_to_string("slot").unwrap().as_str(), winner)?
+}
+
+test "atomic no-replace rename moves a Unix symlink without following it" {
+    if os == Os.Linux || os == Os.Android || os == Os.MacOs || os == Os.Ios {
+        let absent = CString.from("not-present")
+        let name = CString.from("old-link")
+        assert_eq(unsafe { symlink(absent.as_ptr(), name.as_ptr()) }, 0)?
+        rename_new("old-link", "new-link").unwrap()
+        assert(metadata("old-link").is_err())?
+        assert(metadata("new-link").unwrap().is_symlink())?
+        assert(!exists("not-present"))?
     }
 }
 
@@ -2609,6 +2746,9 @@ c {
     priv fn linkat(from_dir: i32, from: CPtr<CChar>, to_dir: i32, to: CPtr<CChar>, flags: i32): i32
     priv fn symlink(target: CPtr<CChar>, link: CPtr<CChar>): i32
     priv fn geteuid(): u32
+    priv fn syscall(number: isize, ...): isize
+    priv fn renamex_np(from: CPtr<CChar>, to: CPtr<CChar>, flags: u32): i32
+    priv fn MoveFileExW(from: CPtr<u16>, to: CPtr<u16>, flags: u32): i32
     /// Windows: gives an existing file a second name. Returns 0 on failure.
     priv fn CreateHardLinkW(link: CPtr<u16>, original: CPtr<u16>, security: usize): i32
     /// Unix: sets the access and the modification time, two pairs of seconds and nanoseconds. Returns 0 or -1.

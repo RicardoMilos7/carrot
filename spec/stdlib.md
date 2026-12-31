@@ -1716,6 +1716,7 @@ fn create_dir(path: str): Result<(), IoError>          fn create_dir_all(path: s
 fn remove_dir(path: str): Result<(), IoError>          fn remove_dir_all(path: str): Result<(), IoError>
 fn remove_file(path: str): Result<(), IoError>
 fn rename(from: str, to: str): Result<(), IoError>
+fn rename_new(from: str, to: str): Result<(), IoError>
 fn hard_link(original: str, link: str): Result<(), IoError>
 fn metadata(path: str): Result<Metadata, IoError>
 fn canonicalize(path: str): Result<String, IoError>
@@ -1769,6 +1770,11 @@ in the error. `remove_dir_all` on a path that is not a directory has kind `NotAD
   when the size or the times are needed. Opening, errors, and dropping are `read_dir_iter`'s, including the batched
   refill and `next_batch` (issue #1458): the entries of one batch are built on the helper the one `offload` paid
   for.
+- `rename_new` atomically moves a name without replacing a destination (issue #2298). A final symlink is moved, not
+  followed. This is a same-filesystem operation using `renameat2(RENAME_NOREPLACE)` via the syscall on Linux/Android,
+  `renamex_np(RENAME_EXCL)` on Apple platforms, and `MoveFileExW` without replace/copy on Windows. Losing a race returns
+  `AlreadyExists`; unsupported targets, kernels, filesystems, or cross-filesystem moves are not retried as a replacement,
+  copy, or link/unlink. The error preserves the OS code when available.
 - `hard_link` gives a file a second name (issue #2055): `linkat` on Unix, which links a symbolic link itself, and
   `CreateHardLinkW` on Windows. Both names must be on one file system, `link` must not exist, and a directory is
   refused. The error names `link` and captures the failing native call's OS code on its own thread; an occupied name
