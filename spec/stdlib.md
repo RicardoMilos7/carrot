@@ -1092,6 +1092,12 @@ back, `to_list` allocates once and copies in bulk, while `into_list` (on `BytesM
 `split_at` that is reversed or past the end panics with `Bytes slice out of bounds`. The encodings of the previous
 section take `as_slice()`.
 
+`unsafe bytes.copy_from_ptr(data: CPtr<u8>, length: usize): Option<List<u8>>` is for native FFI and pointers in
+the program's own memory. It copies into a fresh list with one allocation and one bulk copy, without interpreting
+the bytes as text. An empty range returns `Some(empty)` without touching the pointer. A null nonempty range or
+length above `isize.MAX` returns `None`. The caller must guarantee an accepted nonempty range is initialized and
+readable from one live allocation without simultaneous writes. The returned list is independent of that allocation.
+
 ## Allocators
 
 ```

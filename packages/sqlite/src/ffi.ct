@@ -1,5 +1,7 @@
 // The SQLite C functions this package calls (spec/databases.md, SQ1). Every call is `unsafe`.
 
+use std.bytes.copy_from_ptr
+
 c {
     fn sqlite3_libversion(): CPtr<CChar>
     fn sqlite3_open_v2(filename: CPtr<CChar>, db: CPtr<CPtr<CVoid>>, flags: i32, vfs: CPtr<CChar>): i32
@@ -46,7 +48,6 @@ c {
     fn sqlite3_changes(db: CPtr<CVoid>): i32
     fn sqlite3_last_insert_rowid(db: CPtr<CVoid>): i64
     fn sqlite3_get_autocommit(db: CPtr<CVoid>): i32
-    fn memcpy(dst: CPtr<u8>, src: CPtr<u8>, n: usize): CPtr<u8>
 }
 
 const SQLITE_OK: i32 = 0
@@ -80,11 +81,5 @@ unsafe fn c_text(text: CPtr<CChar>): String {
 
 /// A copy of the `count` bytes at `data`.
 unsafe fn copy_bytes(data: CPtr<u8>, count: usize): List<u8> {
-    let mut out = List<u8>.new()
-    if count == 0 || data.is_null() {
-        return out
-    }
-    out.resize(count, 0)
-    let _ = memcpy((&mut out[0]) as CPtr<u8>, data, count)
-    out
+    copy_from_ptr(data, count) orelse List<u8>.new()
 }

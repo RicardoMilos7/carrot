@@ -34,6 +34,13 @@ for native libraries, headers, callbacks, and ownership.
    other language's local fixture against that artifact. Rebuild the adapter
    when a native signature changes.
 
+If the native library lends you a pointer and a byte count, use
+`unsafe { bytes.copy_from_ptr(pointer, count) }` before the library releases or
+reuses the buffer. The list owns the bytes. A zero-byte call does not read the
+pointer, and a null nonempty range returns `None`. A non-null pointer still
+needs to be readable for the whole call; the helper does not validate native
+memory or decode UTF-8.
+
 ## Generate named, typed bindings
 
 `carrot interop` exports ordinary Carrot functions without writing a C shim.
