@@ -1,0 +1,88 @@
+//! Exercise the real glTF loaders through the public browser Basis provider.
+use std.browser_host
+
+use gltf.{Asset, Image, ImageFormat, load_animated, load_model}
+use images
+
+fn main() {}
+
+priv fn fixture(index: u8): List<u8> {
+    let packet: [u8; 1] = [index]
+    let mut call = browser_host.request_bytes("fixture.gltf", packet[0..1]).unwrap()
+    call.poll_bytes().unwrap().unwrap()
+}
+
+priv fn check_pixels(source: &Image, wire: [u8], expected: [u8], transfer: u8) {
+    assert_eq(source.format, ImageFormat.Ktx2)
+    assert_eq(source.bytes, wire.to_list())
+    let info = source.ktx2.clone().unwrap()
+    assert(info.can_decode_rgba() && info.is_gltf_basis())
+    assert_eq(info.transfer_function, transfer)
+    assert_eq(info.levels.len(), 3)
+    let mut cursor: usize = 0
+    for mip in 0..info.levels.len() {
+        let pixels = images.decode_ktx2(source.bytes.as_slice(), mip: mip).unwrap()
+        let next = cursor + pixels.as_bytes().len()
+        assert(next <= expected.len())
+        assert_eq(pixels.as_bytes().to_list(), expected[cursor..next].to_list())
+        assert_eq(pixels.width(), 4 as u32 >> mip as u32)
+        assert_eq(pixels.height(), pixels.width())
+        cursor = next
+    }
+    assert_eq(cursor, expected.len())
+}
+
+// The host registers the same adapter that application code registers, not a
+// mocked pixel function. Fixture data and the independent reference oracle
+// are delivered by a separate local host function.
+js fn verify_gltf(expect_provider: i32): i32 {
+    let available = images.basis_available()
+    if available != (expect_provider == 1) {
+        return 1
+    }
+    let external = fixture(0)
+    let embedded = fixture(1)
+    let rich = fixture(2)
+    let etc = fixture(3)
+    let uastc = fixture(4)
+    let etc_reference = fixture(5)
+    let uastc_reference = fixture(6)
+    let length = (rich[12] as usize) | ((rich[13] as usize) << 8)
+    let assets = List<Asset>.from([
+        Asset { uri: "mesh.bin".to_string(), bytes: rich[28 + length..rich.len()].to_list() },
+        Asset { uri: "etc1s-color.ktx2".to_string(), bytes: etc.clone() },
+        Asset { uri: "uastc-data.ktx2".to_string(), bytes: uastc.clone() },
+    ])
+    let scene = load_model(external.as_slice(), &assets).unwrap()
+    assert_eq(scene.textures.len(), 2)
+    assert_eq(scene.images.len(), 3)
+    for i in 0 as usize..2 {
+        assert_eq(scene.textures[i].basisu_image, Option.Some(i + 1))
+        assert_eq(scene.textures[i].fallback_image, Option.Some(0))
+        assert_eq(scene.textures[i].image, if available { i + 1 } else { 0 })
+    }
+    let empty = List<Asset>.new()
+    if available {
+        let required = load_model(embedded.as_slice(), &empty).unwrap()
+        let animated = load_animated(embedded.as_slice(), &empty).unwrap()
+        for i in 0 as usize..2 {
+            assert_eq(required.textures[i].image, i + 1)
+            assert_eq(animated.textures[i].image, i + 1)
+            assert(required.textures[i].fallback_image.is_none())
+            assert(required.images[i + 1].uri.is_none())
+        }
+        check_pixels(&scene.images[scene.textures[0].image], etc.as_slice(), etc_reference.as_slice(), 2)
+        check_pixels(&scene.images[scene.textures[1].image], uastc.as_slice(), uastc_reference.as_slice(), 1)
+        check_pixels(&required.images[required.textures[0].image], etc.as_slice(), etc_reference.as_slice(), 2)
+        check_pixels(&animated.images[animated.textures[1].image], uastc.as_slice(), uastc_reference.as_slice(), 1)
+    } else {
+        let decoded = images.decode(scene.images[scene.textures[0].image].bytes.as_slice()).unwrap()
+        assert_eq((decoded.width(), decoded.height()), (2, 2))
+        match load_model(embedded.as_slice(), &empty) {
+            Result.Err(problem) => assert("{problem}".contains("decoder unavailable")),
+            Result.Ok(_) => return 2,
+        }
+        assert(load_animated(embedded.as_slice(), &empty).is_err())
+    }
+    0
+}

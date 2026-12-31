@@ -1,0 +1,6 @@
+[package]
+name = "gltf_basis_browser_check"
+version = "0.1.0"
+
+[dependencies]
+gltf = { path = "../.." }

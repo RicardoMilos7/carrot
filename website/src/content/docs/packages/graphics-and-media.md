@@ -148,6 +148,23 @@ fn example() {
 }
 ```
 
+## Use compressed KTX2 glTF textures
+
+Both rich loaders preserve `KHR_texture_basisu` encoded bytes, dimensions,
+color descriptors and mip ranges. Read `Texture.image` for the effective
+image; `basisu_image` and `fallback_image` preserve both authored indices.
+Call `images.decode` for level zero or `images.decode_ktx2` with `mip:` for
+a stored level as RGBA pixels. Color maps require sRGB descriptors; normal,
+occlusion and metallic-roughness textures use linear data descriptors.
+
+Use the native KTX Software library, or register the [browser Basis
+adapter](https://github.com/RicardoMilos7/carrot/blob/main/packages/images/browser/basis.mjs)
+with your local initialized Khronos `libktx_read` module before starting the
+browser guest. See [the image decoding example](/examples/images/) for the
+provider setup. Without a decoder, an optional extension uses its authored
+PNG/JPEG fallback; required Basis is rejected. No automatic download, GPU
+block-format transcode or streaming is performed.
+
 ## Decode meshopt-compressed glTF geometry
 
 The loaders support the ratified `EXT_meshopt_compression` buffer-view

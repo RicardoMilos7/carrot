@@ -205,8 +205,9 @@ struct Material : Clone {
 /// ```
 struct Texture : Clone, Debug {
     name: Option<String>,
-    /// Effective index into `Model.images`. Use the Basis source when an RGBA
-    /// decoder is available; otherwise use the core fallback if allowed.
+    /// Effective index into `Model.images`. Use the Basis source when a native
+    /// or registered browser RGBA decoder is available at model load time;
+    /// otherwise use the core fallback if allowed.
     image: usize,
     fallback_image: Option<usize>,
     basisu_image: Option<usize>,

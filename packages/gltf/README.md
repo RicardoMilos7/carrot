@@ -117,9 +117,9 @@ fn texture_pixels(data: [u8], assets: &List<Asset>, index: usize): Result<images
 
 `Texture.image` is the effective image index. `basisu_image` preserves the
 compressed alternative, and `fallback_image` preserves the optional core
-PNG/JPEG index. On targets with the native KTX Software decoder installed
-(see the images package's KTX2 documentation), the effective index selects
-Basis. Without it, an optional Basis extension selects its valid core
+PNG/JPEG index. With the native KTX Software decoder installed or the browser
+Basis adapter registered (see the images package's KTX2 documentation), the
+effective index selects Basis. Without a decoder, an optional extension selects its valid core
 fallback; a required extension or an optional extension without its mandatory
 fallback is an explicit error. The loader never silently selects a fallback
 for malformed extension metadata or file ranges. Pixel bitstreams are
@@ -127,12 +127,48 @@ transcoded only when the app calls `images.decode` or `images.decode_ktx2`;
 decoding returns its own error if the bitstream is invalid. The latter also
 accepts a `mip:` index for prefiltered mip levels. No GPU objects are created.
 
-The decoder's portable KTX2 metadata checks and uncompressed KTX2 raster
-path do not imply portable Basis transcoding. The current native provider
-may be selected with `CARROT_KTX_LIBRARY`; no automatic download occurs.
-On browser targets without a Basis provider, use optional Basis textures with
-core image fallbacks. This library supplies RGBA pixels, not automatic
-device-specific BC/ETC/ASTC transcodes or texture streaming.
+The portable KTX2 metadata checks and raw/Zlib/Zstandard raster paths need no
+provider. Basis transcoding requires the native KTX Software library
+(`CARROT_KTX_LIBRARY`) or an initialized local Khronos `libktx_read` browser
+module. Register the [images adapter](../images/browser/basis.mjs) before the
+guest first loads a model, using the same host registry as the rest of the app:
+
+```js
+import { instantiate } from "./app.mjs";
+import { ktxBasisFunctions } from "./basis.mjs";
+
+// Load bundled libktx_read.js as a classic script before this module.
+// Supply the bundled local .wasm bytes; no runtime downloader is needed.
+const ktx = await globalThis.createKtxReadModule({
+    wasmBinary: bundledKtxReadWasmBytes,
+});
+const app = await instantiate(undefined, {
+    functions: ktxBasisFunctions(ktx),
+});
+app.run();
+```
+
+With this provider, `load_model` and `load_animated` select Basis even for a
+required compressed-only GLB on `wasm32-browser`; the byte-based images APIs
+decode its ETC1S/UASTC mip levels through bounded host transfers. Without it,
+use optional Basis textures with a valid core PNG/JPEG fallback; required
+Basis remains an explicit error. The loader chooses the image per model load,
+so register before loading, not after. This library supplies RGBA pixels, not
+automatic device-specific BC/ETC/ASTC transcodes or texture streaming.
+
+The browser smoke checker uses the official local `libktx_read` module,
+original embedded and external glTF assets, and the same host adapter. It checks
+all three mips of both original ETC1S/UASTC textures (exact reference bytes),
+including static and animated loader paths, and repeats without the provider
+to verify PNG fallback and required-extension refusal.
+
+```sh
+carrot build packages/gltf/browser/check --target wasm32-browser --release
+node packages/gltf/browser/check/verify.mjs /path/libktx_read.js /path/libktx_read.wasm gltf_basis_browser_check.mjs
+```
+
+
+Merge other app host functions into the same `functions` registry if needed.
 
 The rich loaders probe the optional decoder lazily, once per model, rather
 than once per texture reference. The `basis_load` example exercises 1,024
@@ -144,7 +180,8 @@ CARROT_KTX_LIBRARY=/absolute/path/to/libktx.so.4 carrot run packages/gltf \
   --example basis_load --release -- "$PWD/packages/gltf/src/fixtures"
 ```
 
-On Linux x86-64, a Release build with Khronos libktx 4.4.2 (three ABBA groups,
+On Linux x86-64, before process-wide native provider caching was added, a
+Release build with Khronos libktx 4.4.2 (three ABBA groups,
 six new processes per implementation, seven loads per process) reduced
 median first-load time from 3.886 to 2.438 ms and median subsequent load
 time from 2.091 to 0.836 ms (36 warm loads per implementation, 60% lower).
