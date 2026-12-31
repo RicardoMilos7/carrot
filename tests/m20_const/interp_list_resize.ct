@@ -1,0 +1,34 @@
+//@ run
+//> 154 154
+//> clones: 8 8
+
+struct Fill {
+    number: i32,
+}
+Fill: Clone {
+    fn clone(&self): Self { Self { number: self.number + 1 } }
+}
+
+fn totals(): i32 {
+    let mut list = List<i32>.new()
+    list.resize(3, 42)
+    list.resize(2, 0)
+    list.resize(4, 35)
+    list[0] + list[1] + list[2] + list[3]
+}
+
+fn clones(): i32 {
+    let mut list = List<Fill>.new()
+    list.resize(2, Fill { number: 2 })
+    list.resize(1, Fill { number: 99 })
+    list.resize(3, Fill { number: 2 })
+    list[0].number + list[1].number + list[2].number
+}
+
+const TOTAL: i32 = totals()
+const CLONES: i32 = clones()
+
+fn main() {
+    println("{TOTAL} {totals()}")
+    println("clones: {CLONES} {clones()}")
+}
