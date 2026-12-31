@@ -29,6 +29,7 @@ use document.{
     parse_document_with_limits,
     pointer_tokens,
 }
+use document_writer.write_value
 use names.Names
 
 // ----- the writer ----------------------------------------------------------------------------------------------

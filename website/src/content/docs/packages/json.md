@@ -63,6 +63,22 @@ A number keeps its exact JSON text in `Number.text`, so parsing never coerces ev
 `1e0`, `-0`, and integers wider than 64 bits stay distinct and lossless. `Number.as_i64` and `Number.as_u64` accept
 only plain integer tokens that fit (unsigned rejects a leading `-`); `Number.as_f64` returns a finite double or `None`.
 
+Write a document or a selected value with `json.write_value(doc.root())`.
+It produces compact JSON in the existing member order and preserves exact
+number tokens. Whitespace and string escape spellings are normalized. Supply
+`Limits` as a second argument to bound escaped output bytes, value nodes, and
+depth (at most 256). Hand-built objects with duplicate keys fail to write.
+
+```carrot
+use json
+
+fn main() {
+    let doc = json.parse_document(r#"{ "rank": 18446744073709551616, "sample": 1E+50 }"#).unwrap()
+    let saved = json.write_value(doc.root()).unwrap()
+    assert_eq(saved.as_str(), r#"{"rank":18446744073709551616,"sample":1E+50}"#)
+}
+```
+
 ## JSON Pointer
 
 `Document.pointer` and `Value.pointer` evaluate a read-only RFC 6901 pointer. The empty pointer `""` is the root. A

@@ -820,6 +820,7 @@ Document.pointer(&self, pointer: str): Result<Option<Value>, PointerError>
 
 fn parse_document(text: str): Result<Document, DeError>
 fn parse_document_with_limits(text: str, limits: Limits): Result<Document, DeError>
+fn write_value(value: &Value, limits: Limits = Limits.default()): Result<String, DeError>
 
 error enum PointerError : Clone, Eq, Debug {
     InvalidPointer(String)
@@ -844,6 +845,11 @@ Settled rules:
   `1e999` even though it is not a finite `f64`. `as_i64` and `as_u64` accept only a plain integer token (no fraction or
   exponent) that fits the requested range; `as_u64` rejects a leading minus. `as_f64` parses the text as a double and
   returns `None` when it is not finite. The parser never chooses a Carrot numeric type on its own.
+- **Bounded writing.** `write_value` emits compact JSON in the value's existing object order. It retains numbers'
+  original lexemes and uses the ordinary JSON escaping rules for strings. Whitespace and the original choice of string
+  escape spelling are not preserved. Byte limits count escaped output, node limits count the root and every child,
+  and custom nesting is capped at 256 for the writer. Application-constructed objects with duplicate names are rejected,
+  as are invalid UTF-8 strings. On failure it returns no partial document.
 - **Pointer syntax (RFC 6901).** The empty pointer `""` is the root value. Every non-empty pointer must begin with
   `/`; splitting the rest on `/` yields reference tokens, where `"/"` is one empty-name token and `"//"` is two. Each
   token is decoded in one left-to-right pass: `~1` becomes `/`, `~0` becomes `~`, and any other `~` (including a
