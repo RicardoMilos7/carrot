@@ -87,7 +87,7 @@ fn main() {
     if browser.available() {
         browser.upload_bytes("app", "hello".as_bytes(), 8 * 1024 * 1024).unwrap()
         let copy = browser.download_bytes("app", "snapshot".as_bytes(), 8 * 1024 * 1024).unwrap()
-        println(copy.len())
+        println("{} bytes", copy.len())
     }
 }
 ```
