@@ -27,7 +27,7 @@ struct WebTransportConfig : Serialize {
 }
 WebTransportConfig {
     /// Set explicit listener, TLS identity and allowed browser route. At most
-    /// 64 simultaneous admitted/pending connections may be configured.
+    /// 200 simultaneous admitted/pending connections may be configured.
     ///
     /// ```
     /// # use quic.WebTransportConfig

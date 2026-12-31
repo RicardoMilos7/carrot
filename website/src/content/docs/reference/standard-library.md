@@ -467,3 +467,21 @@ implement `PrattGrammar` and give each infix operator left and right binding pow
 
 C interoperability includes typed function pointers, by-value C records, unions, packed layouts,
 foreign-thread callbacks, and `std.dylib.Library`. See [the C bridge guide](../../guide/c-bridge/).
+
+## Edit an optional value in place
+
+`as_mut()` returns a mutable borrow of the stored value, or `None` if absent.
+The owner becomes available again after the last use of the borrow.
+
+```carrot
+fn main() {
+    let mut name = Option.Some(String.from("old"))
+    if let Option.Some(mut text) = name.as_mut() {
+        text.push_str("!")
+    }
+    assert_eq(name.unwrap().as_str(), "old!")
+}
+```
+
+`List.default()` and `Map.default()` produce empty collections in interpreted and compiled tests,
+including fields populated by `#[default]` during deserialization.

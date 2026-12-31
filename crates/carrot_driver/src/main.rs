@@ -3354,24 +3354,24 @@ pub(crate) fn write_artifact(path: &Path, text: &str) -> Result<(), ExitCode> {
 }
 
 /// The per-package codegen flags a profile gives the packages of a build (`spec/profiles.md`, BP7). A package
-/// override whose package is not in the build is ignored; the embedded standard library has no directory, so no
-/// override can name it.
+/// override applies at the defining package, including generic specializations. Keep
+/// nested path dependencies from inheriting their parent's settings.
 pub(crate) fn package_flags(
     loaded: &package::Workspace,
     profile: &profile::Profile,
 ) -> Vec<carrot_codegen::PackageFlags> {
-    let mut flags = Vec::new();
-    for over in &profile.packages {
-        let Some(dir) = loaded.packages.iter().find(|package| package.name == over.package).and_then(|p| p.dir.clone())
-        else {
-            continue;
-        };
-        let (overflow_checks, debug_assertions) = profile.package_flags(&over.package);
-        // The source map spells a path the way diagnostics do: on Windows the canonical path's verbatim prefix is
-        // removed (`source_path_text`), and the prefix comparison has to use the same spelling.
-        let dir = PathBuf::from(source_path_text(&dir));
-        flags.push(carrot_codegen::PackageFlags { dir, overflow_checks, debug_assertions });
+    if profile.packages.is_empty() {
+        return Vec::new();
     }
+    let mut flags = Vec::new();
+    for package in &loaded.packages {
+        let Some(dir) = &package.dir else { continue };
+        let (overflow_checks, debug_assertions) = profile.package_flags(&package.name);
+        let opt_level = profile.packages.iter().find(|p| p.package == package.name).and_then(|p| p.opt_level);
+        let dir = PathBuf::from(source_path_text(dir));
+        flags.push(carrot_codegen::PackageFlags { dir, overflow_checks, debug_assertions, opt_level });
+    }
+    flags.sort_by_key(|f| std::cmp::Reverse(f.dir.components().count()));
     flags
 }
 
@@ -3454,6 +3454,19 @@ fn emit_program_with_sidecar(
     let pgo_ir = options.pgo_use.map(|_| dir.path.join("program.pgo.ll"));
     let emit = options.emit;
     let artifact = |kind: emit::EmitKind| emit.filter(|e| e.wants(kind)).map(|e| e.path(output, kind));
+    for over in options.profile.packages.iter().filter(|p| p.opt_level.is_some()) {
+        if product == Product::Library(library::Kind::Static) {
+            eprintln!("error: package opt-level is unsupported for static libraries");
+            return Err(ExitCode::from(1));
+        }
+        if !loaded.packages.iter().any(|p| p.name == over.package && p.dir.is_some()) {
+            eprintln!(
+                "error: opt-level is a setting of the whole build unless the override names a package in this graph; no source package named `{}`",
+                over.package
+            );
+            return Err(ExitCode::from(1));
+        }
+    }
     let mut opts = carrot_codegen::Options {
         opt_level: options.profile.opt_level,
         target_cpu: options.profile.target_cpu,

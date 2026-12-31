@@ -244,11 +244,19 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                 if self.windows {
                     function.as_global_value().set_dll_storage_class(inkwell::DLLStorageClass::Export);
                 }
+            } else if self.partition.is_some() && function.get_linkage() == Linkage::External {
+                // Sibling objects may call this definition. Hide it at the
+                // shared-library boundary without making it local to this unit.
+                function.as_global_value().set_visibility(inkwell::GlobalVisibility::Hidden);
             } else {
                 function.set_linkage(Linkage::Internal);
             }
         }
         for global in self.module.get_globals() {
+            if self.partition.is_some() && global.get_linkage() == Linkage::LinkOnceODR {
+                global.set_visibility(inkwell::GlobalVisibility::Hidden);
+                continue;
+            }
             // Archive code references the hidden statics and supplies the runtime definitions.
             if self.library_code == LibraryCode::Link && global.get_visibility() == inkwell::GlobalVisibility::Hidden {
                 continue;

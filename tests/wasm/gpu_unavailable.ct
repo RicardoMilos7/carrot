@@ -1,0 +1,9 @@
+use gpu
+use images
+fn main() {
+    assert(gpu.Device.open().is_err())
+    // A one-pixel QOI file with a single RGB opcode.
+    let bytes: [u8; 26] = [113, 111, 105, 102, 0, 0, 0, 1, 0, 0, 0, 1, 3, 0, 254, 1, 2, 3, 0, 0, 0, 0, 0, 0, 0, 1]
+    let image = images.decode(bytes[0..26]).unwrap()
+    assert_eq(image.get_pixel(0, 0).unwrap().g, 2)
+}

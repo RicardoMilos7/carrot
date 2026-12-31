@@ -152,10 +152,20 @@ overflow-checks = true
 debug-assertions = false
 ```
 
-A `[profile.<name>.package.<package>]` table accepts `overflow-checks` and `debug-assertions`; any other key is
-an error. The override applies to the code of the functions whose source file is under that package's directory.
-A package name that is not in the build is ignored. A custom profile inherits its parent's package overrides, and
-its own tables override them key by key.
+A `[profile.<name>.package.<package>]` table accepts `overflow-checks`, `debug-assertions` and
+`opt-level` (0, 1, 2, 3, "s" or "z"). Profiles inherit these keys independently. Optimization overrides
+must name a source package present at code generation. The deepest containing package directory wins.
+Generic instances follow their definition. Local closures and glue follow the unit using them. Runtime
+code and functions without a matching package use the build level, including any command-line override.
+No function body is imported across levels for inlining. The standard library retains the build level.
+
+Use partitioned native LLVM executables or shared libraries. A build requiring one module (including
+LTO, instrumentation or single-object output), static archives, WebAssembly and Cranelift cannot honor
+the override and must report an error. Rebuild source bodies instead of linking prebuilt package code.
+Effective levels and target CPU enter cache identity. Debug builds emit line information per unit.
+With `CARROT_UNIT_IR_CACHE=1`, eligible non-debug shared builds can reuse verified dependency objects
+when a private entry body changes. Changing declarations, shared compiler inputs or exported bodies
+can invalidate multiple units. See `tests/check_package_profiles.py` for the shared-library reload test.
 
 The compile-time interpreter evaluates the whole program with the profile's settings, not the per-package overrides;
 those affect generated code only. This is the one place where a per-package setting is not observable in a
@@ -163,7 +173,7 @@ compile-time result.
 
 ## BP8. What is not a profile setting yet
 
-`lto`, `strip`, `incremental`, `panic = "unwind"`, and `s`/`z` optimization are not profile
+`lto`, `strip`, `incremental`, `panic = "unwind"`, are not profile
 settings. `--lto`, `--strip`, and `-j` stay command-line options, because they change the link or the build's
 parallelism rather than the meaning of the code.
 
@@ -180,7 +190,7 @@ parallelism rather than the meaning of the code.
 | `debug-assertions` decides whether `debug_assert` runs in a build and in a test | BP1, BP5 |
 | `[profile.test] overflow-checks = false` changes `carrot test` | BP4 |
 | a per-package override turns checks on for a dependency's function only | BP7 |
-| `[profile.<name>.package.<pkg>]` rejects `opt-level` | BP7 |
+| a package optimization override naming a missing package fails at build time | BP7 |
 | an unknown profile, an unknown setting, a bad value, `panic = "unwind"`, and an inheritance cycle fail with stable messages | BP3, BP4 |
 | the `--help` of `build` lists `--profile` and `-O` | BP4 |
 | `-O0` is the default `dev` IR, `-O2` and `-O 2` match each other and differ from `-O0` | BP4, BP5 |

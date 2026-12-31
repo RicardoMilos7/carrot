@@ -352,9 +352,37 @@ fn Option<T>.as_ref(&self): Option<&T> {
     }
 }
 
+/// Exclusively borrow the payload in place until the last use of the view.
+///
+/// ```
+/// let mut value = Option.Some(String.from("old"))
+/// if let Option.Some(mut text) = value.as_mut() {
+///     text.push_str("!")
+/// }
+/// assert_eq(value.unwrap().as_str(), "old!")
+/// ```
+fn Option<T>.as_mut(&mut self): Option<&mut T> {
+    match *self {
+        Option.Some(mut value) => Option.Some(&mut value),
+        Option.None => Option.None,
+    }
+}
+
 priv struct RefWitness {
     title: String,
     points: List<i32>,
+}
+
+test "option as_mut keeps the owned list allocation" {
+    let mut owner = Option.Some([3, 5].to_list())
+    let original = {
+        let data = owner.as_ref().unwrap()
+        unsafe { &data[0] as CPtr<i32> as usize }
+    }
+    let mut view = owner.as_mut().unwrap()
+    view[0] = 8
+    assert_eq(unsafe { &view[0] as CPtr<i32> as usize }, original)?
+    assert_eq(owner.unwrap()[0], 8)?
 }
 
 test "option as_ref aliases the owner without copying a non-Copy payload" {

@@ -285,8 +285,23 @@ present or read a frame.
 
 `TextureFormat.R32Uint` holds one exact 32-bit unsigned integer per texel and
 `TextureFormat.R32Float` one 32-bit float, useful for tile ids, region ids or
-lookup values that must never be filtered. They allow texture binding and copy
-usages only: not render attachments, storage images, multisampling or mips.
+lookup values that must never be filtered. They support sampling, copying and optional compute writes on single-level, single-sample textures.
+
+For a rectangular edit use `Queue.write_texture_region(texture, x, y, width, height, bytes)`.
+Rows default to tight packing. An explicit `row_pitch` is a multiple of four bytes, with no trailing
+padding after the final row. For an existing copy-source buffer, use
+`CommandEncoder.copy_buffer_to_texture_region` with a four-byte aligned offset and a pitch
+aligned to 256 bytes. Both paths check mip bounds and preserve surrounding texels.
+A single R32 texel requests four source bytes instead of 780 for a 65 by 3 level.
+
+For sparse compute writes combine `TextureUsage.storage_binding()` and `texture_binding()`.
+Declare one compute slot as `BindingType.WriteOnlyR32UintStorageTexture` or
+`BindingType.WriteOnlyR32FloatStorageTexture` and bind a matching view with `storage_texture`.
+Sample it in a separate pass. This uses one texture without a second full-size storage buffer.
+If the adapter has no storage slots or rejects the usage, create a sampled copy destination
+and upload rectangles instead. On WASI, `Instance.new` and `Device.open` return a GPU error.
+CPU-only image decoding works without a native provider.
+
 Create one with `texture` or `texture_with_usage`, upload a complete level with
 `Queue.write_texture` (four little-endian bytes per texel, top row first), and
 bind it with an explicit layout kind: `BindingType.UintTexture` for

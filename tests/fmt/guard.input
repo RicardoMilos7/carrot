@@ -1,0 +1,24 @@
+enum Control {
+    Choice { choices: List<String> },
+    Other,
+}
+fn convert(control: Control, draft_value: str): String {
+    match control {
+        Control.Choice { choices } if choices.iter().any(|choice| choice.as_str() == draft_value) =>
+            draft_value.to_string(),
+        _ => "invalid".to_string(),
+    }
+}
+fn short(control: Control, draft: str): String {
+    match control {
+        Control.Choice { choices } if choices.iter().any(|c| c.as_str() == draft) => { draft.to_string() }
+        _ => "invalid".to_string(),
+    }
+}
+fn nested(control: Control, draft_value: str): bool {
+    match control {
+        Control.Choice { choices } if choices.iter().any(|choice| choices.iter().any(|other| other.as_str() == choice.as_str() && other.as_str() == draft_value)) => { true }
+        _ => false,
+    }
+}
+fn main() {}

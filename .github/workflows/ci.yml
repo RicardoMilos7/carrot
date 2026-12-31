@@ -519,7 +519,11 @@ jobs:
 
       - name: Check build profiles
         if: matrix.part == 'tools-build'
-        run: target/carrot_test_driver check_profiles
+        run: |
+          target/carrot_test_driver check_profiles
+          python3 tests/check_package_profiles.py target/ci/carrot
+          python3 tests/check_package_edits.py target/ci/carrot
+          python3 tests/check_asset_regressions.py target/ci/carrot
 
       - name: Check CPU profiler
         if: matrix.part == 'tools-build'

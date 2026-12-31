@@ -91,6 +91,8 @@ pub struct Fmt<'a> {
     pub pos: usize,
     /// Whether line breaks are significant, one entry per open bracket (spec/grammar.md, section 2).
     pub nl_stack: Vec<bool>,
+    /// A trailing arrow belongs to the guard at this depth, even after a wrapped method call.
+    pub guard_depth: Option<usize>,
     /// Whether a type may be written `type`, `struct`, `enum`, or `fn(...)`: only in an annotation's field.
     pub decl_types: bool,
     /// The nesting depth of braces, for the width left to a code block in a doc comment.
@@ -115,6 +117,7 @@ impl<'a> Fmt<'a> {
             toks,
             raw,
             pos: 0,
+            guard_depth: None,
             nl_stack: Vec::new(),
             decl_types: false,
             depth: 0,
@@ -178,6 +181,9 @@ impl<'a> Fmt<'a> {
     /// Whether the `.` at the current position, which starts a line, begins a match arm's pattern: a `=>` follows
     /// on the same line outside any bracket. A member access never contains one (spec/target-typing.md, TT13).
     pub fn dot_starts_arm(&self) -> bool {
+        if self.guard_depth == Some(self.nl_stack.len()) {
+            return false;
+        }
         let mut depth = 0usize;
         for (i, t) in self.toks[self.pos..].iter().enumerate() {
             if i > 0 && t.nl_before && depth == 0 {

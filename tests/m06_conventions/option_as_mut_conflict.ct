@@ -1,0 +1,22 @@
+//@ compile-fail
+
+struct Holder {
+    nested: Option<String>,
+}
+
+fn main() {
+    let mut owner = Holder { nested: Option.Some(String.from("old")) }
+    let mut view = owner.nested.as_mut().unwrap()
+    owner.nested = Option.None //~ E0111
+    view.push_str("!")
+
+    let mut a = Option.Some(String.from("a"))
+    let mut first = a.as_mut().unwrap()
+    assert(a.is_some()) //~ E0111
+    first.push_str("!")
+    let mut b = Option.Some(String.from("b"))
+    let mut second = b.as_mut().unwrap()
+    let moved = b //~ E0111
+    second.push_str("!")
+    assert(moved.is_some())
+}

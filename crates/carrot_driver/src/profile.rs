@@ -43,6 +43,7 @@ const MAX_CODEGEN_UNITS: usize = 256;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PackageOverride {
     pub(crate) package: String,
+    pub(crate) opt_level: Option<OptLevel>,
     pub(crate) overflow_checks: Option<bool>,
     pub(crate) debug_assertions: Option<bool>,
 }
@@ -124,6 +125,11 @@ impl Profile {
         }
         if let Some(bytes) = self.wasm_stack_size {
             key.push_str(&format!(";wasm-stack-size={bytes}"));
+        }
+        for over in &self.packages {
+            if let Some(level) = over.opt_level {
+                key.push_str(&format!(";package.{}.opt={}", over.package, level.spelling()));
+            }
         }
         key
     }
@@ -429,35 +435,12 @@ fn apply(
 ) -> Result<(), Failure> {
     let where_ = || format!("{path}:{}", entry.line);
     if let Some(package) = package {
-        // The key decides first, so `opt-level = 3` under a package gets the explanation rather than a type error.
-        let value = match entry.key.as_str() {
-            "overflow-checks" | "debug-assertions" => {
-                parse_bool(&entry.value).map_err(|e| Failure::Manifest(format!("{}: {e}", where_())))?
-            }
-            // The program is linked as one binary, so these are properties of the whole build, not of a package
-            // in it (`spec/profiles.md`, BP7).
-            "opt-level" | "target-cpu" | "target-features" | "cold-units" | "codegen-units" | "debug" | "panic" => {
-                return Err(Failure::Manifest(format!(
-                    "{}: `{}` is a setting of the whole build; `[{}]` can override only `overflow-checks` and \
-                     `debug-assertions`",
-                    where_(),
-                    entry.key,
-                    entry.section
-                )));
-            }
-            other => {
-                return Err(Failure::Manifest(format!(
-                    "{}: `{other}` is not a profile setting (`overflow-checks` and `debug-assertions` apply to one \
-                     package)",
-                    where_()
-                )));
-            }
-        };
         let over = match profile.packages.iter_mut().find(|over| over.package == package) {
             Some(over) => over,
             None => {
                 profile.packages.push(PackageOverride {
                     package: package.to_string(),
+                    opt_level: None,
                     overflow_checks: None,
                     debug_assertions: None,
                 });
@@ -465,9 +448,22 @@ fn apply(
             }
         };
         match entry.key.as_str() {
-            "overflow-checks" => over.overflow_checks = Some(value),
-            "debug-assertions" => over.debug_assertions = Some(value),
-            _ => unreachable!("the key was checked above"),
+            "overflow-checks" | "debug-assertions" => {
+                let value = parse_bool(&entry.value).map_err(|e| Failure::Manifest(format!("{}: {e}", where_())))?;
+                if entry.key == "overflow-checks" {
+                    over.overflow_checks = Some(value);
+                } else {
+                    over.debug_assertions = Some(value);
+                }
+            }
+            "opt-level" => over.opt_level = Some(manifest_level(&entry.value, &where_())?),
+            other => {
+                return Err(Failure::Manifest(format!(
+                    "{}: `{other}` is a setting of the whole build or an unknown key; `[{}]` accepts `opt-level`, `overflow-checks` and `debug-assertions`",
+                    where_(),
+                    entry.section
+                )));
+            }
         }
         return Ok(());
     }
@@ -502,15 +498,7 @@ fn apply(
                 .map_err(|e| Failure::Manifest(format!("{}: {e}", where_())))?;
         }
         "opt-level" => {
-            let raw = entry.value.trim();
-            profile.opt_level = match raw {
-                "\"s\"" | "'s'" => Some(OptLevel::Os),
-                "\"z\"" | "'z'" => Some(OptLevel::Oz),
-                _ => raw.parse().ok().and_then(OptLevel::from_number),
-            }
-            .ok_or_else(|| {
-                Failure::Manifest(format!("{}: `opt-level` is 0, 1, 2, 3, \"s\", or \"z\"; got `{raw}`", where_()))
-            })?;
+            profile.opt_level = manifest_level(&entry.value, &where_())?;
         }
         "debug" => {
             profile.debug = parse_bool(&entry.value).map_err(|e| Failure::Manifest(format!("{}: {e}", where_())))?
@@ -544,6 +532,16 @@ fn apply(
         }
     }
     Ok(())
+}
+
+fn manifest_level(value: &str, location: &str) -> Result<OptLevel, Failure> {
+    let raw = value.trim();
+    match raw {
+        "\"s\"" | "'s'" => Some(OptLevel::Os),
+        "\"z\"" | "'z'" => Some(OptLevel::Oz),
+        _ => raw.parse().ok().and_then(OptLevel::from_number),
+    }
+    .ok_or_else(|| Failure::Manifest(format!("{}: `opt-level` is 0, 1, 2, 3, \"s\", or \"z\"; got `{raw}`", location)))
 }
 
 fn parse_bool(value: &str) -> Result<bool, String> {
@@ -608,6 +606,25 @@ mod tests {
         }
         let over = entry("profile.release.package.a", "codegen-units", "1", 1);
         assert!(apply(&mut p, &over, Some("a"), "carrot.toml").is_err());
+    }
+
+    #[test]
+    fn package_levels_are_independent_and_affect_the_build_key() {
+        for raw in ["0", "1", "2", "3", "\"s\"", "\"z\""] {
+            let mut profile = Profile::dev();
+            let before = profile.key();
+            apply(
+                &mut profile,
+                &entry("profile.dev.package.engine", "opt-level", raw, 1),
+                Some("engine"),
+                "carrot.toml",
+            )
+            .unwrap();
+            assert_ne!(before, profile.key());
+            assert_eq!(profile.opt_level, OptLevel::None);
+            assert_eq!(profile.packages[0].opt_level, Some(manifest_level(raw, "test").unwrap()));
+            assert_eq!(profile.package_flags("engine"), (true, true));
+        }
     }
 
     #[test]

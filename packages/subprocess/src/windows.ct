@@ -27,7 +27,7 @@ priv struct StartupInfoEx : C {
 }
 
 // lint: allow(dead_code)
-priv const STARTUP_SIZE: () = if StartupInfoEx.size() != 112 {
+priv const STARTUP_SIZE: () = if os == Os.Windows && StartupInfoEx.size() != 112 {
     panic("unexpected STARTUPINFOEXW size")
 } else {}
 

@@ -287,3 +287,6 @@ The granted dependency's lints are named `<package>.<lint>` (for example `rules.
 compile, exits non-zero, or reports a span outside the package fails `carrot lint` with status 1. Custom lints are
 separate from the built-in lint cache and run every time the command runs. The full behavior is in
 [`spec/lint.md`](https://github.com/RicardoMilos7/carrot/blob/main/spec/lint.md).
+
+Match guards may contain iterator closures. `carrot fmt` can wrap a long guard while preserving
+the call parentheses and the arrow that starts the arm body.

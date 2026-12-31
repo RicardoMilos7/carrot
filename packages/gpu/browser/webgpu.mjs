@@ -215,8 +215,9 @@ export function createWebGpuHost(options = {}) {
             case 4: case 5: case 6:
                 entry.sampler = {type: ["filtering", "non-filtering", "comparison"][item.kind - 4]};
                 break;
-            case 9:
-                entry.storageTexture = {access: "write-only", format: "rgba8unorm"};
+            case 9: case 14: case 15:
+                if (entry.visibility !== 4) throw new TypeError("Storage textures are compute-only");
+                entry.storageTexture = {access: "write-only", format: item.kind === 14 ? "r32uint" : item.kind === 15 ? "r32float" : "rgba8unorm"};
                 break;
             default: throw new TypeError("Unknown bind group layout entry kind");
         }
@@ -226,6 +227,19 @@ export function createWebGpuHost(options = {}) {
         const resource = onDevice(req.resource, record, "buffer", "view", "sampler");
         const binding = uint(req.binding, "binding index");
         if (record.entries.has(binding)) throw new TypeError("Duplicate bind group entry");
+        const storage = record.slots?.get(binding);
+        if (Boolean(storage) !== (req.storage === true)) throw new TypeError("Expected the matching sampled or storage binding");
+        if (resource.kind === "view" && resource.texture) {
+            const texture = resource.texture;
+            if (storage && (storage !== texture.format || !(texture.usage & 8))) {
+                throw new TypeError("Storage texture format or usage does not match the layout");
+            }
+            if (!storage && !(texture.usage & 4)) throw new TypeError("Texture is not sampleable");
+            if (record.views.has(texture) && (storage || record.views.get(texture))) {
+                throw new TypeError("A texture cannot be sampled and written in one group");
+            }
+            record.views.set(texture, storage);
+        }
         if (resource.kind !== "buffer") return {binding, resource: resource.value};
         const offset = size(req.offset ?? 0, "binding offset");
         const span = size(req.size ?? 0, "binding size");
@@ -424,19 +438,24 @@ export function createWebGpuHost(options = {}) {
             case "compilation_info": return compilationInfo(owner(req.shader, "shader")).then(json);
             case "bind_group_layout": {
                 const device = gpuDevice(req.device);
-                return add("bind-group-layout", device.value.createBindGroupLayout({
-                    entries: req.bindings.map(stageLayout),
-                }), device, undefined, context);
+                const entries = req.bindings.map(stageLayout);
+                const slots = new Map(entries.filter(e => e.storageTexture).map(e => [e.binding, e.storageTexture.format]));
+                if (slots.size > 1 || slots.size && !device.value.limits.maxStorageTexturesPerShaderStage) {
+                    throw new TypeError("Expected one supported compute storage texture");
+                }
+                return add("bind-group-layout", device.value.createBindGroupLayout({entries}), device, {slots}, context);
             }
             case "pipeline_layout": {
                 const device = gpuDevice(req.device);
+                const groups = req.layouts.map(id => onDevice(id, {device}, "bind-group-layout"));
+                if (groups.filter(g => g.slots?.size).length > 1) throw new TypeError("Only one writable texture per pipeline");
                 return add("pipeline-layout", device.value.createPipelineLayout({
-                    bindGroupLayouts: req.layouts.map(id => onDevice(id, {device}, "bind-group-layout").value),
-                }), device, undefined, context);
+                    bindGroupLayouts: groups.map(group => group.value),
+                }), device, {groups}, context);
             }
             case "bindings": {
                 const layout = owner(req.layout, "bind-group-layout");
-                return add("bindings", layout.value, layout.device, {entries: new Map()}, context);
+                return add("bindings", layout.value, layout.device, {entries: new Map(), views: new Map(), slots: layout.slots}, context);
             }
             case "bind": {
                 const builder = owner(req.builder, "bindings");
@@ -454,18 +473,19 @@ export function createWebGpuHost(options = {}) {
             case "compute_pipeline": case "compute_pipeline_async": {
                 const device = gpuDevice(req.device);
                 const shader = onDevice(req.shader, {device}, "shader");
-                const layout = req.layout ? onDevice(req.layout, {device}, "pipeline-layout").value : "auto";
+                const spec = req.layout ? onDevice(req.layout, {device}, "pipeline-layout") : undefined;
+                const layout = spec?.value ?? "auto";
                 const desc = {layout, compute: {module: shader.value, entryPoint: req.entry ?? "main"}};
                 if (req.op === "compute_pipeline_async") {
                     return device.value.createComputePipelineAsync(desc)
-                        .then(value => add("compute-pipeline", value, device, undefined, context));
+                        .then(value => add("compute-pipeline", value, device, {groups: spec?.groups}, context));
                 }
-                return add("compute-pipeline", device.value.createComputePipeline(desc), device, undefined, context);
+                return add("compute-pipeline", device.value.createComputePipeline(desc), device, {groups: spec?.groups}, context);
             }
             case "pipeline_group": {
                 const pipeline = owner(req.pipeline, "compute-pipeline", "render-pipeline");
                 return add("bind-group-layout", pipeline.value.getBindGroupLayout(uint(req.index, "group index")),
-                    pipeline.device, undefined, context);
+                    pipeline.device, {slots: pipeline.groups?.[req.index]?.slots}, context);
             }
             case "encoder": {
                 const device = gpuDevice(req.device);
@@ -903,8 +923,10 @@ export function createWebGpuHost(options = {}) {
                     throw new TypeError("rgba16float supports render attachment, texture binding and four-sample color only");
                 }
                 if ((format === "r32uint" || format === "r32float")
-                    && ((usage & ~(1 | 2 | 4)) || mipLevelCount !== 1 || sampleCount !== 1)) {
-                    throw new TypeError("r32uint and r32float support only texture binding, copy source and copy destination usage");
+                    && ((usage & ~(1 | 2 | 4 | 8)) || ((usage & 8) && (!(usage & 4)
+                        || !device.value.limits.maxStorageTexturesPerShaderStage || width * height > 16777216
+                        || width > 16384 || height > 16384)) || mipLevelCount !== 1 || sampleCount !== 1)) {
+                    throw new TypeError("Invalid R32 texture usage, size or storage capability");
                 }
                 const value = device.value.createTexture({size: {width, height}, format, usage, mipLevelCount, sampleCount});
                 return add("texture", value, device, {straight: req.alpha === 1 || req.alpha === "straight"}, context);
@@ -912,7 +934,7 @@ export function createWebGpuHost(options = {}) {
             case "view": {
                 const texture = owner(req.texture, "texture");
                 if (!(texture.value.usage & (4 | 8 | 16))) throw new TypeError("Copy-only textures cannot be viewed");
-                return add("view", texture.value.createView(), texture.device, undefined, context);
+                return add("view", texture.value.createView(), texture.device, {texture: texture.value}, context);
             }
             case "sampler": {
                 const device = gpuDevice(req.device);

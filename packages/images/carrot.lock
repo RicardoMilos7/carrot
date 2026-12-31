@@ -13,13 +13,20 @@ dependencies = []
 name = "gpu"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:d4f09be5dd2ade4d70778aec195286a54e292dc62c1b6ddeaefd48e91bdec866"
+checksum = "sha256:f75613abb31363ca563c92d5ec72274a7395e76cdfcf0ec9bc73af7422bda00d"
 dependencies = ["window_handles"]
 
 [[package]]
 name = "images"
 version = "0.1.0"
-dependencies = ["compress", "gpu"]
+dependencies = ["compress", "gpu", "subprocess"]
+
+[[package]]
+name = "subprocess"
+version = "0.1.0"
+source = "official"
+checksum = "sha256:ae037d2fd07b1c56a041b446c3ecd2a1def29591c8d8b231c106cdaf170afacb"
+dependencies = []
 
 [[package]]
 name = "window_handles"

@@ -1,5 +1,6 @@
 //! Runtime-selected, headless or windowed GPU access (spec/gpu.md, spec/gpu-backends.md).
 priv use std.build
+priv use std.target.{Os, os}
 
 priv use ffi
 priv use ffi_web.{WEBGPU, web_call, web_error, web_id, web_text}
@@ -657,17 +658,23 @@ Instance {
     /// ```
     #[track_caller]
     fn new(backend: Backend = Backend.Auto, validation: bool = build.debug): Result<Instance, GpuError> {
-        if WEBGPU {
-            if backend != Backend.Auto && backend != Backend.WebGPU {
-                return Result.Err(invalid("Instance.new", "the browser only supports Backend.WebGPU or Backend.Auto"))
+        if os == Os.Wasi {
+            Result.Err(invalid("Instance.new", "GPU providers are unavailable on wasm32-wasi"))
+        } else {
+            if WEBGPU {
+                if backend != Backend.Auto && backend != Backend.WebGPU {
+                    return Result.Err(
+                        invalid("Instance.new", "the browser only supports Backend.WebGPU or Backend.Auto"),
+                    )
+                }
+            } else if backend == Backend.WebGPU {
+                return Result.Err(invalid("Instance.new", "Backend.WebGPU requires wasm32-browser"))
             }
-        } else if backend == Backend.WebGPU {
-            return Result.Err(invalid("Instance.new", "Backend.WebGPU requires wasm32-browser"))
+            let raw = unsafe { ffi.cgp_instance(backend_id(backend), if validation { 1 } else { 0 }) }
+            Result.Ok(
+                Instance { handle: handle(unsafe { raw }, "Instance.new")?, backend: backend, validation: validation },
+            )
         }
-        let raw = unsafe { ffi.cgp_instance(backend_id(backend), if validation { 1 } else { 0 }) }
-        Result.Ok(
-            Instance { handle: handle(unsafe { raw }, "Instance.new")?, backend: backend, validation: validation },
-        )
     }
 
     /// Enumerate adapters exposed by this instance's backends. Unlike
@@ -851,9 +858,13 @@ Device {
     /// ```
     #[track_caller]
     fn open(backend: Backend = Backend.Auto): Result<Device, GpuError> {
-        let instance = Instance.new(backend).map_err(open_failure)?
-        let adapter = instance.request_adapter().map_err(open_failure)?
-        adapter.request_device().map_err(open_failure)
+        if os == Os.Wasi {
+            Result.Err(invalid("Device.open", "GPU providers are unavailable on wasm32-wasi"))
+        } else {
+            let instance = Instance.new(backend).map_err(open_failure)?
+            let adapter = instance.request_adapter().map_err(open_failure)?
+            adapter.request_device().map_err(open_failure)
+        }
     }
 
     /// Open a fresh device with the original backend, adapter preference,

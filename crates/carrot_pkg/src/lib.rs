@@ -17,6 +17,7 @@ pub mod archive;
 pub mod audit;
 pub mod cache;
 pub mod deny;
+mod edit;
 pub mod git;
 pub mod metadata;
 mod official_sums;

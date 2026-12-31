@@ -24,8 +24,8 @@ priv fn emit(batch: &mut QuadBatch, q: Quad, frame: &DisplayList, clip: Scissor)
         // Interpolated UVs at an exact texel boundary can round down by one ULP on a GPU.
         // Bias ties toward floor(pixel-center) like the software sampler, by at most
         // a quarter of one destination pixel even at extreme magnification.
-        let u = 0.0001.min(0.25 * q.sw / q.width)
-        let v = 0.0001.min(0.25 * q.sh / q.height)
+        let u = if q.linear { 0.0 } else { 0.0001.min(0.25 * q.sw / q.width) }
+        let v = if q.linear { 0.0 } else { 0.0001.min(0.25 * q.sh / q.height) }
         let u0 = ((q.sx + u) / iw) as f32
         let v0 = ((q.sy + v) / ih) as f32
         let u1 = ((q.sx + q.sw + u) / iw) as f32
@@ -33,7 +33,7 @@ priv fn emit(batch: &mut QuadBatch, q: Quad, frame: &DisplayList, clip: Scissor)
         if q.lcd {
             batch.lcd_mask(x, y, w, h, u0, v0, u1, v1, q.color)
         } else {
-            batch.image(x, y, w, h, u0, v0, u1, v1, q.color)
+            batch.image(x, y, w, h, u0, v0, u1, v1, q.color, q.linear)
         }
     } else {
         batch.rect(x, y, w, h, q.radius as f32, q.color)

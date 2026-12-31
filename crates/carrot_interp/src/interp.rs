@@ -799,6 +799,18 @@ impl<'p, 'c> Interp<'p, 'c> {
                 for (i, x) in fields {
                     out[*i] = self.eval(x, Mode::Move)?;
                 }
+                // Default lowers to the native empty header, including in derived
+                // and deserialized structs. Evaluate its fields normally before
+                // translating that header to the same model used by new().
+                if matches!(out.as_slice(), [Value::Int(0), Value::Int(0), Value::Int(0), Value::Tuple(a)] if a.is_empty())
+                {
+                    if self.defs().list_parts(&e.ty).is_some() {
+                        return Ok(Value::List(Vec::new()));
+                    }
+                    if self.defs().map_parts(&e.ty).is_some() {
+                        return Ok(Value::Map(Vec::new()));
+                    }
+                }
                 Value::Tuple(out)
             }
             K::Variant(v, fields) => {

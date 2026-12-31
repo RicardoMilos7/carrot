@@ -45,7 +45,7 @@ resets/stops the stream; close_session closes the whole session, reports
 SessionClosed (cookie carries the peer application code, bytes its bounded
 reason). Only explicit listener destruction joins its two runtime workers.
 
-Resource limits: 1–64 simultaneous pending/active connections; one application
+Resource limits: 1–200 simultaneous pending/active connections; one application
 session per QUIC connection under this provider; 16 application streams per
 session; 8 queued 16 KiB writes per stream; 8 queued open requests per session;
 128 reliable events of up to 16 KiB in the host queue (plus bounded per-stream

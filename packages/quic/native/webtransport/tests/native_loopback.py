@@ -2,6 +2,7 @@
 Separate processes; rejects an unknown CA, wrong origin, wrong path/ticket.
 The same temporary CA is reused by the real Chromium test."""
 import argparse
+import os
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import subprocess
@@ -94,6 +95,49 @@ def main():
                     process.kill()
                     process.wait()
                     raise AssertionError("secure provider shutdown exceeded ten seconds")
+                assert code == 0, log.read_text(errors="replace")
+
+        ready.unlink()
+        stop.unlink()
+        with log.open("wb") as output:
+            process = subprocess.Popen(
+                [server, provider, str(root/"server.pem"), str(root/"server.key"), origin, str(ready), str(stop)],
+                stdout=output, stderr=subprocess.STDOUT, env=dict(os.environ, CARROT_TEST_FLEET="1"))
+            try:
+                for _ in range(500):
+                    if (ready.exists() and ready.stat().st_size) or process.poll() is not None:
+                        break
+                    time.sleep(.02)
+                assert ready.exists(), log.read_text(errors="replace")
+                url = f"https://127.0.0.1:{int(ready.read_text())}/game?ticket=carrot-test"
+                with subprocess.Popen([client, ca, url, origin, "fleet"]) as probe:
+                    deadline = time.monotonic() + 50
+                    try:
+                        import psutil
+                        peer = psutil.Process(process.pid)
+                    except ImportError:
+                        peer = None
+                    rss = threads = 0
+                    while probe.poll() is None and time.monotonic() < deadline:
+                        if peer and process.poll() is None:
+                            rss = max(rss, peer.memory_info().rss)
+                            threads = max(threads, peer.num_threads())
+                        time.sleep(.025)
+                    if probe.poll() is None:
+                        probe.kill()
+                    assert probe.wait() == 0, log.read_text(errors="replace")
+                    if peer:
+                        print(f"fleet server peak sampled RSS={rss} bytes threads={threads} cpu={peer.cpu_times()}")
+                    else:
+                        print("fleet resource sampling unavailable (install psutil)")
+            finally:
+                stop.touch()
+                try:
+                    code = process.wait(10)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+                    raise
                 assert code == 0, log.read_text(errors="replace")
 
 if __name__=="__main__":

@@ -344,7 +344,13 @@ priv unsafe fn cgp_pipeline_layout(device: CPtr<CVoid>, layouts: CPtr<CPtr<CVoid
 }
 
 priv unsafe fn cgp_bind_storage_texture(builder: CPtr<CVoid>, binding: u32, view: CPtr<CVoid>): i32 {
-    cgp_bind(builder, binding, view, 0, 0)
+    web_status(
+        format(
+            "{{\"op\":\"bind\",\"builder\":{},\"binding\":{binding},\"resource\":{},\"storage\":true}}",
+            web_id(builder),
+            web_id(view),
+        ).as_str(),
+    )
 }
 
 priv unsafe fn cgp_compute_pipeline(

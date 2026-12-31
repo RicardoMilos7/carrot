@@ -1,4 +1,4 @@
-//! Straight RGBA8 software compositor. Texture samples use pixel centers and nearest filtering,
+//! Straight RGBA8 software compositor. Texture samples use pixel centers and optional bilinear filtering,
 //! matching the GPU quad shader. The previous frame survives so small changes need not repaint it.
 
 priv use std.mem
@@ -376,6 +376,38 @@ priv fn blit(
         let mut x = area.left
         let mut i = ((y - origin_y) as usize) * stride + (x as usize) * 4
         while x < area.right {
+            if q.linear {
+                let px = (q.sx + (x as f64 + 0.5 - q.x) * du - 0.5).clamp(0.0, (sw - 1) as f64)
+                let py = (q.sy + (y as f64 + 0.5 - q.y) * dv - 0.5).clamp(0.0, (sh - 1) as f64)
+                let x0 = px as usize
+                let y0 = py as usize
+                let dx = px - x0 as f64
+                let dy = py - y0 as f64
+                let right = (x0 + 1).min(sw - 1)
+                let bottom = (y0 + 1).min(sh - 1)
+                let mut rgba: [u8; 4] = [0; 4]
+                for c in 0 as usize..4 {
+                    let a =
+                        bytes[(y0 * sw + x0) * 4 + c] as f64 * (1.0 - dx) + bytes[(y0 * sw + right) * 4 + c] as f64 * dx
+                    let b =
+                        bytes[(bottom * sw + x0) * 4 + c] as f64 * (1.0 - dx) +
+                        bytes[(bottom * sw + right) * 4 + c] as f64 * dx
+                    rgba[c] = (a * (1.0 - dy) + b * dy + 0.5) as u8
+                }
+                over(
+                    dst,
+                    i,
+                    Rgba.new(
+                        tint(rgba[0], color.r),
+                        tint(rgba[1], color.g),
+                        tint(rgba[2], color.b),
+                        tint(rgba[3], color.a),
+                    ),
+                )
+                x += 1
+                i += 4
+                continue
+            }
             let u = ((q.sx + ((x as f64) + 0.5 - q.x) * du) as usize).min(sw - 1)
             let src = (v * sw + u) * 4
             if q.lcd {

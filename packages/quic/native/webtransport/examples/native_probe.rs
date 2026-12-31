@@ -34,6 +34,65 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     tls.alpn_protocols = vec![web_transport_quinn::ALPN.as_bytes().to_vec()];
     let config: crypto::QuicClientConfig = tls.try_into()?;
     let endpoint = Client::from(quinn::ClientConfig::new(Arc::new(config)));
+    if args[4] == "fleet" {
+        let request = || {
+            let mut options = ConnectRequest::new(url::Url::parse(&args[2]).unwrap());
+            options.headers.insert("origin", args[3].parse().unwrap());
+            options
+        };
+        let mut seats = Vec::new();
+        for _ in 0..200 {
+            seats.push(tokio::time::timeout(Duration::from_secs(10), endpoint.connect(request())).await??);
+        }
+        assert!(tokio::time::timeout(Duration::from_secs(5), endpoint.connect(request())).await?.is_err());
+        println!("200 admitted and seat 201 refused");
+        let mut traffic = tokio::task::JoinSet::new();
+        for (seat, session) in seats.iter().cloned().enumerate() {
+            traffic.spawn(async move {
+                let started = std::time::Instant::now();
+                let payload = Bytes::from(format!("seat-{seat}"));
+                let (mut send, read) = session.open_bi().await.unwrap();
+                send.write_all(&payload).await.unwrap();
+                send.finish().unwrap();
+                assert_eq!(collect(read).await.unwrap(), payload);
+                // Datagram loss is allowed. Only an exact echo counts.
+                for _ in 0..8 {
+                    session.send_datagram(payload.clone()).unwrap();
+                    if let Ok(received) =
+                        tokio::time::timeout(Duration::from_millis(400), session.read_datagram()).await
+                    {
+                        assert_eq!(received.unwrap(), payload);
+                        return started.elapsed();
+                    }
+                }
+                panic!("no datagram echo for seat {seat}");
+            });
+        }
+        let mut times = Vec::new();
+        while let Some(time) = traffic.join_next().await {
+            times.push(time?);
+        }
+        times.sort();
+        println!("200 mixed echoes, p99 {:?}, max {:?}", times[197], times[199]);
+        let released = seats.pop().unwrap();
+        released.close(0, b"release seat");
+        let replacement = tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                if let Ok(seat) = endpoint.connect(request()).await {
+                    break seat;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await?;
+        seats.push(replacement);
+        assert!(tokio::time::timeout(Duration::from_secs(5), endpoint.connect(request())).await?.is_err());
+        for seat in seats {
+            seat.close(0, b"done");
+        }
+        println!("released seat readmitted, cap still enforced");
+        return Ok(());
+    }
     let mut options = ConnectRequest::new(url::Url::parse(&args[2])?);
     options.headers.insert("origin", args[3].parse()?);
     let result = tokio::time::timeout(Duration::from_secs(12), endpoint.connect(options)).await?;

@@ -471,13 +471,15 @@ FlacFile {
     }
 }
 
-// MP3 frames depend on bit reservoir and synthesis history. Accurate backward
-// seeks replay from the beginning rather than resetting at an arbitrary header.
+// One offset every 32 frames, at most 512 KiB. No untrusted Xing offsets.
+priv const MP3_STEP: u64 = 32
+priv const MP3_MAX_POINTS: usize = 65536
 priv struct Mp3File {
     file: File,
     end: u64,
     audio_start: u64,
     header: Mp3Header,
+    offsets: List<u64>,
     trim: u64,
     frames: u64,
     cursor: u64,
@@ -537,7 +539,7 @@ Mp3File {
             && (tag(bytes.as_slice(), marker, "Xing") || tag(bytes.as_slice(), marker, "Info")) {
             start += header.frame_bytes as u64
         }
-        // Count complete compatible frames without retaining an index or PCM.
+        let mut offsets = List<u64>.new()
         let mut at = start
         let mut total = 0 as u64
         while at < end {
@@ -550,6 +552,9 @@ Mp3File {
             }
             if total > u64.MAX - h.samples_per_frame as u64 {
                 return Result.Err(invalid("MP3 duration overflow"))
+            }
+            if total % (MP3_STEP * header.samples_per_frame as u64) == 0 && offsets.len() < MP3_MAX_POINTS {
+                offsets.push(at)
             }
             total += h.samples_per_frame as u64
             at += h.frame_bytes as u64
@@ -564,6 +569,7 @@ Mp3File {
             file,
             end,
             audio_start: start,
+            offsets,
             header,
             trim,
             frames: total - trim - tail,
@@ -583,9 +589,48 @@ Mp3File {
         self.decoder = Mp3FrameDecoder.new(self.header.channels)
     }
 
+    priv fn position_for(&mut self, frame: u64, cancel: &CancelCheck): Result<(), AudioError> {
+        // Two decoded frames flush the previous IMDCT overlap and the 16
+        // synthesis time slots, including on one-granule MPEG-2/2.5.
+        let samples = self.header.samples_per_frame as u64
+        let index = frame / samples
+        if index < MP3_STEP + 2 {
+            return Result.Ok(())
+        }
+        let point = (index - 2) / MP3_STEP
+        if point >= self.offsets.len() as u64 || point * MP3_STEP * samples <= self.next_frame {
+            return Result.Ok(())
+        }
+        let mut offset = self.offsets[point as usize - 1]
+        let mut decoder = Mp3FrameDecoder.new(self.header.channels)
+        let mut payload: usize = 0
+        for _ in 0 as u64..MP3_STEP {
+            let h = mp3_header(&mut self.file, offset, &mut self.bytes, cancel)?
+            if !same_mp3_format(self.header, h) || offset >= self.end || h.frame_bytes as u64 > self.end - offset {
+                return Result.Err(invalid("invalid indexed MP3 frame"))
+            }
+            read_at(&mut self.file, offset, &mut self.bytes, h.frame_bytes, cancel)?
+            payload += decoder.prime(self.bytes.as_slice(), h)?
+            offset += h.frame_bytes as u64
+        }
+        if offset != self.offsets[point as usize] {
+            return Result.Err(invalid("indexed MP3 frame offsets changed"))
+        }
+        if payload >= 511 || point == 1 {
+            self.next_byte = offset
+            self.next_frame = point * MP3_STEP * samples
+            self.block_start = self.next_frame
+            self.decoder = decoder
+        }
+        Result.Ok(())
+    }
+
     priv fn ensure(&mut self, frame: u64, cancel: &CancelCheck): Result<(), AudioError> {
         if frame < self.block_start {
             self.rewind()
+        }
+        if frame >= self.next_frame {
+            self.position_for(frame, cancel)?
         }
         while frame >= self.next_frame {
             cancel.check()?
@@ -1345,6 +1390,33 @@ test "bounded FLAC read refuses truncated and corrupt final frames atomically" {
         }
         std.fs.remove_file("broken.flac")?
     }
+}
+
+#[skip_if(arch: "wasm32")]
+test "indexed MP3 seeks preserve exact PCM through reservoir, overlap and loop seams" {
+    let source: [u8; 7567] = embed("fixtures/tone_stereo.mp3")
+    std.fs.write("index-source.mp3", source[0..source.len()])?
+    let seed = Mp3File.open(File.open("index-source.mp3")?, source.len() as u64, &CancelCheck { token: Option.None })?
+    let mut encoded = List<u8>.new()
+    for _ in 0..10 {
+        encoded.extend_from_slice(source[seed.audio_start as usize..seed.end as usize])
+    }
+    drop(seed)
+    std.fs.remove_file("index-source.mp3")?
+    std.fs.write("indexed.mp3", encoded.as_slice())?
+    let expected = mp3.decode_mp3(encoded.as_slice())?
+    let mut reader = FileDecoder.open("indexed.mp3")?
+    let n = reader.frame_count()
+    let mut out = List<f32>.new()
+    for at in [n - 13, n / 2, n - 77, 9, n * 3 / 4] {
+        reader.seek(at)?
+        assert_eq(reader.read(&mut out, 900, looping: true)?, 900)?
+        for i in 0 as usize..out.len() {
+            assert_eq(out[i].to_bits(), expected.samples[(at as usize * 2 + i) % expected.samples.len()].to_bits())?
+        }
+    }
+    drop(reader)
+    std.fs.remove_file("indexed.mp3")?
 }
 
 #[skip_if(arch: "wasm32")]

@@ -1,0 +1,29 @@
+//@ run
+//@ keep-run: The same standalone main is exercised by tests/check_asset_regressions.py in interpreted and browser builds.
+//> old!
+//> dropped
+
+struct Owned {
+    text: String,
+}
+
+Owned : Drop {
+    fn drop(&mut self) {
+        assert_eq(self.text.as_str(), "done")
+        println("dropped")
+    }
+}
+
+fn main() {
+    let mut value = Option.Some(String.from("old"))
+    if let Option.Some(mut text) = value.as_mut() {
+        text.push_str("!")
+    }
+    println(value.unwrap().as_str())
+    let mut missing: Option<String> = Option.None
+    assert(missing.as_mut().is_none())
+    let mut item = Option.Some(Owned { text: String.from("don") })
+    let mut view = item.as_mut().unwrap()
+    view.text.push_str("e")
+    assert(item.is_some())
+}

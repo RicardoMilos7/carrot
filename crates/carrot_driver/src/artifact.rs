@@ -443,8 +443,8 @@ pub(crate) fn explain_fast_hit_bin(
     }
     for over in &options.profile.packages {
         let expected = format!(
-            "package {} overflow-checks={:?} debug-assertions={:?}",
-            over.package, over.overflow_checks, over.debug_assertions
+            "package {} overflow-checks={:?} debug-assertions={:?} opt-level={:?}",
+            over.package, over.overflow_checks, over.debug_assertions, over.opt_level
         );
         if lines.next() != Some(expected.as_str()) {
             return (
@@ -622,8 +622,8 @@ pub(crate) fn try_fast_hit_bin(
     }
     for over in &options.profile.packages {
         let expected = format!(
-            "package {} overflow-checks={:?} debug-assertions={:?}",
-            over.package, over.overflow_checks, over.debug_assertions
+            "package {} overflow-checks={:?} debug-assertions={:?} opt-level={:?}",
+            over.package, over.overflow_checks, over.debug_assertions, over.opt_level
         );
         if lines.next()? != expected {
             return None;
@@ -786,8 +786,8 @@ fn fingerprint_body(
     ];
     for over in &options.profile.packages {
         lines.push(format!(
-            "package {} overflow-checks={:?} debug-assertions={:?}",
-            over.package, over.overflow_checks, over.debug_assertions
+            "package {} overflow-checks={:?} debug-assertions={:?} opt-level={:?}",
+            over.package, over.overflow_checks, over.debug_assertions, over.opt_level
         ));
     }
     lines.extend(options.link_libs.iter().map(|lib| format!("link-lib {lib}")));

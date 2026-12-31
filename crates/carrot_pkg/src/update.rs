@@ -1,8 +1,8 @@
 //! `carrot update`: re-resolve one or all dependencies in `carrot.lock` (`spec/packages.md`, PKG44).
 
+use crate::edit::Edit;
 use crate::resolve::{self, Mode};
 use carrot_query::lockfile::{self, Lockfile};
-use carrot_query::workspace;
 use std::path::Path;
 
 /// One package whose pinned commit or version changed during `carrot update`.
@@ -33,8 +33,8 @@ pub struct UpdateOptions {
 
 /// Re-resolves one or all dependencies of the package in `dir` within their manifest requirements.
 pub fn update(dir: &Path, options: &UpdateOptions) -> Result<UpdateReport, String> {
-    let lock_dir = workspace::lock_dir(dir)?;
-    let existing = lockfile::read(&lock_dir)?;
+    let edit = Edit::capture(dir)?;
+    let existing = edit.existing()?;
 
     if let Some(ref target) = options.package {
         // Verify the package exists in the current graph before unpinning it.
@@ -81,7 +81,7 @@ pub fn update(dir: &Path, options: &UpdateOptions) -> Result<UpdateReport, Strin
         && (existing.is_some() || resolution.has_pinned);
 
     if should_write {
-        resolve::write(&lock_dir, &resolution.lock)?;
+        edit.publish(None, Some(&resolution.lock))?;
     }
 
     Ok(UpdateReport { changes, wrote_lockfile: should_write })

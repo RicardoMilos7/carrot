@@ -22,7 +22,7 @@ fn main(): Result<()> {
         "127.0.0.1:0",
         args[4].as_str(),
         "/game",
-        8,
+        if env.get("CARROT_TEST_FLEET").is_some() { 200 } else { 8 },
     )
     let mut server = WebTransportServer.open(args[1].as_str(), &cfg).unwrap()
     fs.write(args[5].as_str(), format("{}", server.port()).as_bytes())?

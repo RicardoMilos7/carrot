@@ -87,6 +87,7 @@ struct Quad : Copy, Clone, Eq {
     /// pixel. A white grayscale mask of the same size lies directly to its right in the image, for
     /// the places where LCD text is not valid.
     lcd: bool,
+    linear: bool,
 }
 
 Quad {
@@ -441,6 +442,7 @@ DisplayList {
             sw: 0.0,
             sh: 0.0,
             lcd: false,
+            linear: false,
         }
         self.record(q)
     }
@@ -576,6 +578,7 @@ DisplayList {
             sw: sw,
             sh: sh,
             lcd: false,
+            linear: false,
         }
         self.record(q)
     }
@@ -599,23 +602,28 @@ DisplayList {
     }
 
     /// Paint a shared image or cached layer without cloning its pixels.
+    /// Set linear to blend adjacent texels when scaling. The default is nearest.
     ///
     /// ```
     /// # use radish
     /// # use graphics
     /// let mut frame = radish.DisplayList.new(8, 8, 0)
     /// let layer = Shared.new(graphics.Image.filled(1, 1, graphics.Rgba.white()).unwrap())
-    /// frame.image(layer.clone(), 0.0, 0.0, 8.0, 8.0)
+    /// frame.image(layer.clone(), 0.0, 0.0, 8.0, 8.0, linear: true)
     /// assert_eq(frame.len(), 1)
     /// ```
-    fn image(&mut self, image: Shared<Image>, x: f64, y: f64, width: f64, height: f64) {
+    fn image(&mut self, image: Shared<Image>, x: f64, y: f64, width: f64, height: f64, linear: bool = false) {
         if !self.visible(x, y, width, height) {
             return
         }
         let sw = image.get().width() as f64
         let sh = image.get().height() as f64
         let id = self.texture(image)
+        let first = self.commands.len()
         self.sprite(id, 0.0, 0.0, sw, sh, x, y, width, height, 0xffffffff)
+        if linear && self.commands.len() > first {
+            self.commands[first].linear = true
+        }
     }
 
     /// Replay a reusable drawing at a local origin. Treat the drawing's physical units as local units.

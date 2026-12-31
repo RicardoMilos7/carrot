@@ -193,8 +193,24 @@ in the package where the host can check it. The browser host allocates
 **GPU5d.** `TextureFormat.R32Uint` and `TextureFormat.R32Float` are single-channel
 32-bit sampled formats for exact integer lookups and unfilterable floats. Each
 texel is one 32-bit value in little-endian byte order (four bytes per texel).
-They allow only texture-binding and copy-source/copy-destination usage; render
-attachments, storage, multisampling, mip chains and RGBA readback refuse them.
+They allow sampling, copying and optional compute writes. Render attachments, multisampling,
+mip chains and RGBA readback refuse them.
+
+For a rectangular edit use `Queue.write_texture_region(texture, x, y, width, height, bytes)`.
+Rows default to tight packing. An explicit `row_pitch` is a multiple of four bytes, with no trailing
+padding after the final row. For an existing copy-source buffer, use
+`CommandEncoder.copy_buffer_to_texture_region` with a four-byte aligned offset and a pitch
+aligned to 256 bytes. Both paths check mip bounds and preserve surrounding texels.
+A single R32 texel requests four source bytes instead of 780 for a 65 by 3 level.
+
+For sparse compute writes combine `TextureUsage.storage_binding()` and `texture_binding()`.
+Declare one compute slot as `BindingType.WriteOnlyR32UintStorageTexture` or
+`BindingType.WriteOnlyR32FloatStorageTexture` and bind a matching view with `storage_texture`.
+Sample it in a separate pass. This uses one texture without a second full-size storage buffer.
+If the adapter has no storage slots or rejects the usage, create a sampled copy destination
+and upload rectangles instead. On WASI, `Instance.new` and `Device.open` return a GPU error.
+CPU-only image decoding works without a native provider.
+
 `Device.texture` grants sampling and both copy usages. `Queue.write_texture`
 uploads a complete level of an RGBA8, BGRA8, R32Uint or R32Float copy
 destination from tightly packed top-first rows (the level defaults to zero) and

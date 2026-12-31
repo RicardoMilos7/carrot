@@ -50,6 +50,12 @@ exactly at source-frame boundaries. Seek changes the logical frame; for
 compressed formats the next read may replay codec history without retaining
 the entire stream in memory.
 
+The MP3 duration scan records one validated file offset per 32 frames, up to 65,536
+offsets (512 KiB). A distant seek primes the bit reservoir from the preceding block and
+decodes at least two preroll frames before the target. It preserves the decoder’s sample
+timeline, including encoder delay. If the index or history is insufficient, decoding falls
+back to cancellable replay. Opening still scans the entire file.
+
 Use a producer task and a shared cancellation token for duration scans and
 seek-history replay. This complete, device-free example demonstrates a
 cancelled operation without touching any audio file:

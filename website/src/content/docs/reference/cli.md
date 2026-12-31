@@ -662,3 +662,24 @@ and link it into the browser program instead. The last runs the library's tests 
 `carrot check --lib` still checks the test declarations as before; adding `--no-tests`
 does not permit native-only operations reached from a browser export or from a consuming
 browser program. The ordinary reachability-based capability rules still apply.
+
+## Optimize one package during development
+
+Keep the game at the default development level and optimize an engine dependency in the same native binary or shared library.
+
+```toml
+[profile.dev.package.engine]
+opt-level = 2
+```
+
+Choose 0 through 3, "s" or "z". A generic function follows the package defining it.
+Overflow checks and debug assertions are independent. Use partitioned LLVM code generation.
+Single-object output, LTO, static archives, instrumentation, Cranelift and WebAssembly do not support
+this setting. For non-debug builds, `CARROT_UNIT_IR_CACHE=1` enables reuse of eligible unchanged units.
+
+## Concurrent package edits
+
+If `carrot add`, `remove` or `update` reports a concurrent save, inspect both `carrot.toml` and
+`carrot.lock` before retrying. The command checks for changes since it read the files.
+An editor should also verify its approved contents immediately before invoking the command.
+The two file replacements are separate. A failed rollback requires manual review.

@@ -1,7 +1,8 @@
 """Opt-in real Chromium WebTransport integration. Uses an ephemeral local CA
 in a disposable NSS database; never disables certificate verification and
 never modifies the developer's usual browser profile or system trust store.
-The HTTPS page uses the local CA. Chromium QUIC does not add local root trust,
+On Linux the HTTPS page uses the local CA. Other hosts supply just the
+blank page from a Playwright route, without adding trust roots. Chromium QUIC does not add local root trust,
 so the WebTransport fixture pins the exact short-lived leaf using the standard
 serverCertificateHashes option and verifies a different pin fails.
 Requires openssl, certutil, Python playwright and a system Chromium.
@@ -14,6 +15,7 @@ from pathlib import Path
 import shutil
 import ssl
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -125,6 +127,67 @@ JS = """async ({url, ticket, hash}) => {
   await wait(wt.closed, 'close');
   return {orderedBytes:echoed.length, uniReply, serverBidi, datagram:packet, secureContext:isSecureContext};
 }"""
+FLEET = """async ({url, hash}) => {
+  const wait = (task, what) => Promise.race([task, new Promise((_, no) => setTimeout(() => no(Error('timeout '+what)), 10000))]);
+  const sockets = [];
+  const connect = () => {
+    const wt = new WebTransport(url + '?ticket=carrot-test', {serverCertificateHashes:[
+      {algorithm:'sha-256', value:new Uint8Array(hash)}]});
+    wt.closed.catch(()=>{});
+    return wt;
+  };
+  const enc = new TextEncoder(), dec = new TextDecoder();
+  const exchange = async (wt, i) => {
+    const started = performance.now();
+    const text = 'seat-' + i;
+    const stream = await wt.createBidirectionalStream();
+    const reader = stream.readable.getReader(), writer = stream.writable.getWriter();
+    await writer.write(enc.encode(text));
+    await writer.close();
+    let received = '';
+    for (;;) {
+      const {done, value} = await reader.read();
+      if (done) break;
+      received += dec.decode(value);
+    }
+    if (received !== text) throw Error('stream mismatch ' + i);
+    const input = wt.datagrams.readable.getReader(), output = wt.datagrams.writable.getWriter();
+    const result = input.read();
+    for (let attempt = 0; attempt < 10; ++attempt) {
+      await output.write(enc.encode(text));
+      const d = await Promise.race([result, new Promise(r=>setTimeout(r, 150))]);
+      if (d) {
+        if (d.done || dec.decode(d.value) !== text) throw Error('datagram mismatch ' + i);
+        return performance.now() - started;
+      }
+    }
+    throw Error('datagram lost ' + i);
+  };
+  try {
+    for (let i=0; i<200; i+=10) {
+      const batch = Array.from({length:10}, connect);
+      sockets.push(...batch);
+      await wait(Promise.all(batch.map(w=>w.ready)), 'admission ' + i);
+    }
+    const extra = connect();
+    sockets.push(extra);
+    const refused = await wait(extra.ready.then(()=>false,()=>true), 'seat 201');
+    if (!refused) throw Error('seat 201 admitted');
+    sockets.pop();
+    const times = await wait(Promise.all(sockets.map(exchange)), 'mixed echoes');
+    times.sort((a,b)=>a-b);
+    const retired = sockets.pop();
+    retired.close();
+    await wait(retired.closed, 'release');
+    const next = connect();
+    sockets.push(next);
+    await wait(next.ready, 'readmission');
+    await wait(exchange(next, 201), 'replacement echo');
+    return {seats:times.length, refused, reclaimed:true, p99ms:times[197], maxms:times[199]};
+  } finally {
+    for (const wt of sockets) wt.close();
+  }
+}"""
 REJECT = """async ({url,ticket,hash}) => {
   const wt=new WebTransport(url+'?ticket='+ticket,{serverCertificateHashes:[{algorithm:'sha-256',value:new Uint8Array(hash)}]});
   wt.closed.catch(()=>{});
@@ -146,7 +209,8 @@ def main():
     assert provider.exists() and program.exists() and options.chromium
     with tempfile.TemporaryDirectory(prefix="carrot-wt-") as home:
         root = Path(home)
-        trust_fixture(root)
+        use_nss = sys.platform == "linux"
+        trust_fixture(root, browser_trust=use_nss)
         site, origin = origin_server(root)
         wrong_site, wrong_origin = origin_server(root)
         ready = root / "port"
@@ -154,7 +218,8 @@ def main():
         log = root / "server.log"
         with log.open("wb") as output:
             process = subprocess.Popen([str(program), str(provider), str(root/"server.pem"), str(root/"server.key"),
-                                         origin, str(ready), str(stop)], stdout=output, stderr=subprocess.STDOUT)
+                                         origin, str(ready), str(stop)], stdout=output, stderr=subprocess.STDOUT,
+                                       env=dict(os.environ, CARROT_TEST_FLEET="1"))
             try:
                 for _ in range(500):
                     if ready.exists() or process.poll() is not None:
@@ -175,21 +240,34 @@ def main():
                         args=["--disable-dev-shm-usage", "--no-proxy-server"],
                         env={**os.environ, "HOME": home, "XDG_CONFIG_HOME": str(root/".config"),
                              "XDG_CACHE_HOME": str(root/".cache")})
-                    page = browser.new_page(ignore_https_errors=False)
+                    def origin_page(url):
+                        page = browser.new_page(ignore_https_errors=False)
+                        if not use_nss:
+                            # Only the blank document is synthetic. The QUIC endpoint
+                            # uses a separate host and port and always verifies its pin.
+                            page.context.grant_permissions(["local-network-access"], origin=url)
+                            page.route(url + "/", lambda route: route.fulfill(
+                                content_type="text/html", body="<!doctype html><title>WebTransport test</title>"))
+                        return page
+
+                    page = origin_page(origin)
                     page.goto(origin, wait_until="load")
                     assert page.evaluate("isSecureContext")
-                    print("trusted HTTPS page:", page.url, flush=True)
+                    print("secure page origin:", page.url, flush=True)
                     assert page.evaluate(REJECT, {"url": url, "ticket": "carrot-test", "hash": bad_hash}), "incorrect certificate hash accepted"
                     print("incorrect leaf certificate hash rejected", flush=True)
                     assert page.evaluate(REJECT, {"url": url, "ticket": "incorrect", "hash": cert_hash}), "bad admission ticket accepted"
                     print("wrong ticket rejected", flush=True)
-                    rejected = browser.new_page(ignore_https_errors=False)
+                    rejected = origin_page(wrong_origin)
                     rejected.goto(wrong_origin)
                     assert rejected.evaluate(REJECT, {"url":url,"ticket":"carrot-test","hash":cert_hash}), "wrong origin accepted"
                     print("wrong origin rejected", flush=True)
                     result = page.evaluate(JS, {"url":url,"ticket":"carrot-test","hash":cert_hash})
                     print("actual browser WebTransport:", result, flush=True)
                     assert result["orderedBytes"] == 100000 and result["secureContext"]
+                    fleet = page.evaluate(FLEET, {"url": url, "hash": cert_hash})
+                    print("browser fleet:", fleet, flush=True)
+                    assert fleet["seats"] == 200 and fleet["refused"] and fleet["reclaimed"]
                     browser.close()
             finally:
                 stop.touch()

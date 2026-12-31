@@ -36,7 +36,9 @@ const STREAMS: usize = 16;
 const WRITE_QUEUE: usize = 8;
 const OPEN_QUEUE: usize = 8;
 const EVENT_QUEUE: usize = 128;
-const MAX_SESSIONS: usize = 64;
+// Includes all pending handshakes and admissions. The same permit stays
+// with each accepted task until its final close event has been queued.
+const MAX_SESSIONS: usize = 200;
 const ADMISSION_TIMEOUT: Duration = Duration::from_secs(8);
 
 // Stable public statuses; accepted queue writes are not delivery receipts.
@@ -761,6 +763,10 @@ mod tests {
     fn configuration_refuses_unsafe_or_unbounded_routes() {
         assert!(config().validate().is_ok());
         let mut bad = config();
+        bad.max_sessions = 200;
+        assert!(bad.validate().is_ok());
+        bad.max_sessions = 0;
+        assert!(bad.validate().is_err());
         bad.max_sessions = MAX_SESSIONS + 1;
         assert!(bad.validate().is_err());
         let mut bad = config();
