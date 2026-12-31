@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use archive::{TarEntry, write_tar_gz};
 use carrot_sha256::Sha256;
 
-pub const USAGE: &str = "Builds, smoke-tests, packages, and checksums one Carrot compiler release archive.\n\nUsage: carrot release [options]\n  --target <triple>       target triple for the archive name (default: the host triple)\n  --version <x.y.z>       version (default: the workspace version in Cargo.toml)\n  --channel <channel>     dev, nightly, or stable (default: CARROT_CHANNEL, else dev)\n  --out <dir>             output directory (default: dist/)\n  --prebuilt              package the compiler already built in the target directory instead of rebuilding it\n  --binary <path>         package this binary instead of building; its --version must match\n  --llvm-dll <path>       Windows: bundle this LLVM-C.dll beside carrot.exe (default for a build: LLVM-C.dll in\n                          LLVM_SYS_231_PREFIX/bin, else on PATH; --binary bundles one only when this is given)\n  --wgpu-lib <path>       bundle this wgpu-native library as lib/<name> (--binary bundles one only when this is\n                          given; a full build fetches the pinned v29.0.1.1 library unless --skip-wgpu)\n  --skip-wgpu             do not bundle the pinned wgpu-native library in a full build\n  --manager <path>        with --binary: bundle this toolchain manager as carrot-toolchain (a build bundles its own)\n  --lsp <path>            with --binary: package this carrot-lsp as the lsp component (a build packages its own)\n  --components            with --binary: also package the std-src, docs, and debuggers components (a build always does)\n  --skip-smoke            do not run build/run/test with the binary\n  --verify-reproducible   build twice from two copies and require identical archives\n  --print-version         print the workspace version and exit\n  -h, --help              show this help";
+pub const USAGE: &str = "Builds, smoke-tests, packages, and checksums one Carrot compiler release archive.\n\nUsage: carrot release [options]\n  --target <triple>       target triple for the archive name (default: the host triple)\n  --version <x.y.z>       version (default: the workspace version in Cargo.toml)\n  --channel <channel>     dev, nightly, or stable (default: CARROT_CHANNEL, else dev)\n  --out <dir>             output directory (default: dist/)\n  --prebuilt              package the compiler already built in the target directory instead of rebuilding it\n  --binary <path>         package this binary instead of building; its --version must match\n  --llvm-dll <path>       Windows: bundle this LLVM-C.dll beside carrot.exe (default for a build: LLVM-C.dll in\n                          LLVM_SYS_231_PREFIX/bin, else on PATH; --binary bundles one only when this is given)\n  --wgpu-lib <path>       bundle this wgpu-native library as lib/<name> (--binary bundles one only when this is\n                          given; a full build fetches the pinned v29.0.1.1 library unless --skip-wgpu)\n  --skip-wgpu             do not bundle the pinned wgpu-native library in a full build\n  --draco-lib <path>      bundle this native Draco provider (--binary bundles one only when given;\n                          full builds compile the locked provider with the compiler)\n  --manager <path>        with --binary: bundle this toolchain manager as carrot-toolchain (a build bundles its own)\n  --lsp <path>            with --binary: package this carrot-lsp as the lsp component (a build packages its own)\n  --components            with --binary: also package the std-src, docs, and debuggers components (a build always does)\n  --skip-smoke            do not run build/run/test with the binary\n  --verify-reproducible   build twice from two copies and require identical archives\n  --print-version         print the workspace version and exit\n  -h, --help              show this help";
 
 fn env_var(name: &str) -> String {
     env::var(name).unwrap_or_default()
@@ -43,6 +43,16 @@ fn wgpu_lib_name(target: &str) -> &'static str {
         "libwgpu_native.dylib"
     } else {
         "libwgpu_native.so"
+    }
+}
+
+fn draco_lib_name(target: &str) -> &'static str {
+    if target.ends_with("-pc-windows-msvc") {
+        "carrot_draco.dll"
+    } else if target.ends_with("-apple-darwin") {
+        "libcarrot_draco.dylib"
+    } else {
+        "libcarrot_draco.so"
     }
 }
 
@@ -372,6 +382,8 @@ fn build_binary(
         "carrot_toolchain".to_string(),
         "-p".to_string(),
         "carrot_lsp".to_string(),
+        "-p".to_string(),
+        "carrot_draco_provider".to_string(),
     ];
     if includes_cranelift(target) {
         cargo_args.push("--features".to_string());
@@ -814,6 +826,7 @@ struct PackageOptions<'a> {
     components: bool,
     std_libraries: bool,
     wgpu_lib: &'a str,
+    draco_lib: &'a str,
     skip_wgpu: bool,
     full_build: bool,
 }
@@ -832,6 +845,7 @@ fn package_binary(options: &PackageOptions<'_>) -> Result<String, String> {
         components,
         std_libraries: want_std_libraries,
         wgpu_lib,
+        draco_lib,
         skip_wgpu,
         full_build,
     } = *options;
@@ -871,6 +885,33 @@ fn package_binary(options: &PackageOptions<'_>) -> Result<String, String> {
         dirs.push(format!("{root}/lib"));
         let wgpu_mode = if target.ends_with("-pc-windows-msvc") { 420 } else { 493 };
         pairs.push((format!("{root}/lib/{}", wgpu_lib_name(target)), wgpu_path, wgpu_mode));
+    }
+    // The full build compiles this provider alongside the compiler with the same locked
+    // dependency graph and path remapping. A raw --binary archive opts in explicitly.
+    let draco_path = if !draco_lib.is_empty() {
+        draco_lib.to_string()
+    } else if full_build {
+        let parent = Path::new(binary).parent().unwrap_or_else(|| Path::new("."));
+        dir_string(&parent.join(draco_lib_name(target)))
+    } else {
+        String::new()
+    };
+    if !draco_path.is_empty() {
+        if !is_file(&draco_path) {
+            return Err(format!(
+                "native Draco provider missing: {draco_path}; build carrot_draco_provider or pass --draco-lib"
+            ));
+        }
+        let mode = if target.ends_with("-pc-windows-msvc") { 420 } else { 493 };
+        dirs.push(format!("{root}/lib"));
+        pairs.push((format!("{root}/lib/{}", draco_lib_name(target)), draco_path, mode));
+        for (arc, file) in [("LICENSE-DRACO", "LICENSE-DRACO"), ("NOTICE-DRACO.md", "NOTICE.md")] {
+            pairs.push((
+                format!("{root}/lib/{arc}"),
+                dir_string(&repo.join("crates/carrot_draco_provider").join(file)),
+                420,
+            ));
+        }
     }
     if want_std_libraries {
         let library_dir = std_libraries(binary, stage.path(), llvm_dll, target, &dir_string(&repo.join("packages")))?;
@@ -973,6 +1014,7 @@ pub fn run(args: &[String]) -> i32 {
     let mut skip_smoke = false;
     let mut skip_wgpu = false;
     let mut wgpu_lib = String::new();
+    let mut draco_lib = String::new();
     let mut reproducible = false;
 
     let mut i = 0;
@@ -1020,6 +1062,7 @@ pub fn run(args: &[String]) -> i32 {
                 | "--binary"
                 | "--llvm-dll"
                 | "--wgpu-lib"
+                | "--draco-lib"
                 | "--manager"
                 | "--lsp"
         ) {
@@ -1036,6 +1079,7 @@ pub fn run(args: &[String]) -> i32 {
                 "--binary" => binary = value,
                 "--llvm-dll" => llvm_dll = value,
                 "--wgpu-lib" => wgpu_lib = value,
+                "--draco-lib" => draco_lib = value,
                 "--manager" => manager = value,
                 "--lsp" => lsp = value,
                 _ => {}
@@ -1165,6 +1209,7 @@ pub fn run(args: &[String]) -> i32 {
                 components,
                 std_libraries: false,
                 wgpu_lib: &wgpu_lib,
+                draco_lib: &draco_lib,
                 skip_wgpu,
                 full_build: false,
             };
@@ -1214,6 +1259,7 @@ pub fn run(args: &[String]) -> i32 {
                 components: true,
                 std_libraries: true,
                 wgpu_lib: &wgpu_lib,
+                draco_lib: &draco_lib,
                 skip_wgpu,
                 full_build: true,
             };
@@ -1247,6 +1293,7 @@ pub fn run(args: &[String]) -> i32 {
                 components: true,
                 std_libraries: true,
                 wgpu_lib: &wgpu_lib,
+                draco_lib: &draco_lib,
                 skip_wgpu,
                 full_build: true,
             };
@@ -1296,6 +1343,7 @@ pub fn run(args: &[String]) -> i32 {
             components: true,
             std_libraries: true,
             wgpu_lib: &wgpu_lib,
+            draco_lib: &draco_lib,
             skip_wgpu,
             full_build: true,
         };

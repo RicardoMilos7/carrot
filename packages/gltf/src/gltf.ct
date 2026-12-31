@@ -42,7 +42,7 @@ use model.{
     load_model,
 }
 
-/// An explicit local resource. The loader never opens paths or contacts a network.
+/// An explicit local resource. The loader never opens asset paths or contacts a network.
 struct Asset {
     uri: String,
     bytes: List<u8>,
@@ -57,6 +57,27 @@ struct Triangle : Copy {
 
 struct Scene {
     triangles: List<Triangle>,
+}
+
+/// Reports whether the versioned native Draco mesh decoder is installed for this process.
+/// Uncompressed geometry and meshopt always work without a provider. Browser/WASI builds return false.
+/// This probes only trusted installation paths, never a path stored in an asset.
+/// ```
+/// use gltf.draco_available
+/// // Decide whether to request a Draco asset or its uncompressed fallback.
+/// let can_decode = draco_available()
+/// println("Draco available: {can_decode}")
+/// ```
+fn draco_available(): bool {
+    if target.os == target.Os.Linux || target.os == target.Os.Windows || target.os == target.Os.MacOs {
+        if let Option.Some(lib) = draco.provider() {
+            unsafe { lib.symbol("carrot_draco_decode_v1").is_ok() }
+        } else {
+            false
+        }
+    } else {
+        false
+    }
 }
 
 /// Malformed/unsupported model data is distinct from a caller-selected limit.

@@ -504,6 +504,11 @@ jobs:
         if: matrix.part == 'tools-pkg-build'
         run: target/carrot_test_driver check_packages
 
+      # Native Draco provider is built with the workspace; prove actual decode, never an optional skip.
+      - name: Check glTF Draco provider
+        if: matrix.part == 'tools-pkg-build'
+        run: python3 tests/check_gltf_draco.py --carrot target/ci/carrot --provider target/ci
+
       # Every committed `carrot.lock` under packages/, tests/, and benches/ is current (issue #1520).
       - name: Check committed lockfiles
         if: matrix.part == 'tools-pkg'
@@ -1512,6 +1517,11 @@ jobs:
         if: matrix.part == 'tools-pkg-build'
         run: target/carrot_test_driver check_packages
 
+      # Native Draco provider is built with the workspace; prove actual decode, never an optional skip.
+      - name: Check glTF Draco provider
+        if: matrix.part == 'tools-pkg-build'
+        run: python3 tests/check_gltf_draco.py --carrot target/ci/carrot --provider target/ci
+
       # Every committed `carrot.lock` under packages/, tests/, and benches/ is current (issue #1520).
       - name: Check committed lockfiles
         if: matrix.part == 'tools-pkg'
@@ -2480,6 +2490,11 @@ jobs:
       - name: Check carrot add and carrot.lock
         if: matrix.part == 'tools-pkg-build'
         run: target/carrot_test_driver check_packages
+
+      # Native Draco provider is built with the workspace; prove actual decode, never an optional skip.
+      - name: Check glTF Draco provider
+        if: matrix.part == 'tools-pkg-build'
+        run: python tests/check_gltf_draco.py --carrot target/ci/carrot --provider target/ci
 
       # Every committed `carrot.lock` under packages/, tests/, and benches/ is current (issue #1520).
       - name: Check committed lockfiles

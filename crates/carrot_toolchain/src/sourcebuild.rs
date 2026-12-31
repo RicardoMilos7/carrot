@@ -237,7 +237,19 @@ fn build_release_pipeline(
     let mut cargo = Command::new("cargo");
     cargo
         .current_dir(src)
-        .args(["build", "--release", "--locked", "-p", "carrot_driver", "-p", "carrot_toolchain", "-p", "carrot_lsp"])
+        .args([
+            "build",
+            "--release",
+            "--locked",
+            "-p",
+            "carrot_driver",
+            "-p",
+            "carrot_toolchain",
+            "-p",
+            "carrot_lsp",
+            "-p",
+            "carrot_draco_provider",
+        ])
         .env("CARGO_INCREMENTAL", "0")
         .env("RUSTFLAGS", &flags)
         .env("CARGO_TARGET_DIR", target_dir)

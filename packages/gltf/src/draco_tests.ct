@@ -1,10 +1,10 @@
 //! Real Google Draco 1.5.7 golden streams and independently decoded uncompressed controls.
-priv use gltf.{Asset, GltfError, LoadLimits, load, load_animated, load_model}
+priv use gltf.{Asset, GltfError, LoadLimits, draco_available, load, load_animated, load_model}
 priv use model.Primitive
 
 priv fn native_provider() {
     if target.os == target.Os.Linux || target.os == target.Os.MacOs || target.os == target.Os.Windows {
-        if draco.provider().is_none() {
+        if !draco_available() {
             if env.get("CARROT_GLTF_DRACO_LIBRARY").is_some() {
                 panic("explicit native Draco provider could not be opened")
             }
@@ -121,10 +121,11 @@ test "Draco flat triangle reader matches independently decoded polygon" {
 test "Draco malformed source and unique attribute IDs fail closed" {
     native_provider()
     let (json, mut assets) = external(embed("fixtures/draco-sequential.glb"))?
-    let broken = json.replace("\"NORMAL\":1", "\"NORMAL\":999")
+    let original = "\"bufferView\":0,\"attributes\":{{\"POSITION\":0,\"NORMAL\":1"
+    let broken = json.replace(original, "\"bufferView\":0,\"attributes\":{{\"POSITION\":0,\"NORMAL\":999")
     assert(broken != json)?
     assert(load_model(broken.as_bytes(), &assets).is_err())?
-    let duplicate = json.replace("\"NORMAL\":1", "\"NORMAL\":0")
+    let duplicate = json.replace(original, "\"bufferView\":0,\"attributes\":{{\"POSITION\":0,\"NORMAL\":0")
     assert(load_model(duplicate.as_bytes(), &assets).is_err())?
     assets[0].bytes[0] = 0
     assert(load_model(json.as_bytes(), &assets).is_err())?
@@ -151,6 +152,7 @@ test "Draco expansion budgets are applied before allocation" {
 test "Draco optional core fallback is identical and required unsupported decoder is explicit" {
     equal_model(embed("fixtures/draco-optional.glb"), embed("fixtures/draco-sequential-plain.glb"))?
     if target.os != target.Os.Linux && target.os != target.Os.MacOs && target.os != target.Os.Windows {
+        assert(!draco_available())?
         let result = load_model(embed("fixtures/draco-sequential.glb"), &List<Asset>.new())
         match result {
             Result.Err(problem) => assert("{problem}".contains("decoder unavailable"))?,

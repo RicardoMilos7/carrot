@@ -3,8 +3,8 @@
 Load a bounded, local subset of [glTF 2.0](https://registry.khronos.org/glTF/specs/2.0/glTF-2.0.html)
 or its binary GLB container. The loaders consume caller-provided bytes and own
 every returned list and string, so the input bytes and asset list may be
-dropped after loading. They do not open files, make network requests, or create
-GPU resources. Supply an explicit asset list for external relative buffers and
+dropped after loading. They do not open asset paths, make network requests, or
+create GPU resources. Native Draco geometry may load a preinstalled decoder library. Supply an explicit asset list for external relative buffers and
 images; the embedded GLB BIN chunk needs no separate asset. This is not a full
 glTF implementation: sparse accessors, `data:` URIs, `extras`, and unknown
 required extensions are errors. Optional unknown extension objects are ignored
@@ -164,11 +164,48 @@ output size must match, and resolved plus expanded bytes share the caller's
 `buffer_bytes` budget. Repeated decoded views are charged separately. Invalid
 bitstreams are rejected, not silently replaced by unrelated geometry.
 
-The loader still rejects unsupported required `KHR_draco_mesh_compression`,
-`KHR_mesh_quantization` and the separate `KHR_meshopt_compression` extension.
-The decoder itself has no C/C++/JavaScript dependency; optional Draco files
-with a valid uncompressed core representation can use that fallback. Signed
-quantized attributes and Draco decoding remain explicit limitations.
+The pure scalar meshopt decoder itself has no C/C++/JavaScript dependency.
+The separate experimental `KHR_meshopt_compression` extension and signed
+quantized attributes requiring `KHR_mesh_quantization` remain unsupported.
+
+### Draco-compressed primitives
+
+Native releases include a locked, versioned Draco decode provider built from
+Apache-2.0 licensed `draco-core` 2.7.0 (see the provider's [license and source
+notice](../../crates/carrot_draco_provider/NOTICE.md)). There is no runtime
+downloader. Required and optional `KHR_draco_mesh_compression` primitives in
+the loader's supported TRIANGLES mode preserve positions, normals, tangents,
+UV/color sets, index order and skin correspondence. All three loaders share the
+same materialization path. Unindexed primitives expand to face draw order; an
+indexed primitive keeps its decoded point/index correspondence.
+
+The declared accessor shapes, unique attribute IDs, vertex/triangle counts,
+compressed view range, and output byte budget are checked before decoding.
+Malformed streams are refused rather than silently accepting a different
+fallback when an installed decoder reports failure. The decoder owns its
+work buffers; it cannot access asset paths or the network. Expanded accessor
+bytes share the resolved buffer cap, with cumulative decoded output also
+subject to the geometry limit. Existing typed-reader checks still apply.
+
+`gltf.draco_available()` reports if a compatible native provider can be
+opened. For an application distributed outside the Carrot installation,
+place the matching provider beside the executable or in its `lib/` directory.
+From a Carrot source checkout, run:
+
+```sh
+cargo build --locked --release -p carrot_draco_provider
+# Linux example; macOS uses libcarrot_draco.dylib, Windows carrot_draco.dll.
+export CARROT_GLTF_DRACO_LIBRARY="$PWD/target/release/libcarrot_draco.so"
+carrot test packages/gltf --filter Draco
+```
+
+Browser and WASI currently have no native provider: an optional Draco file
+with a genuine uncompressed core representation works on those targets;
+a compressed-only file requiring Draco returns an explicit unavailable-decoder
+error. Use a core or EXT_meshopt representation where a portable decoder is
+needed. The source fixture generator uses Google's independent Draco decoder,
+and the native tests compare indexed/unindexed, sequential and edge-breaker
+geometry, normalized colors and skin data to that independent output.
 
 ### Set a caller's finite load budget
 
