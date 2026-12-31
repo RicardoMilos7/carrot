@@ -817,7 +817,7 @@ test "scoped composite layer agrees on GPU and CPU at fractional scale with dama
                 panic(format("GPU required: {}", why).as_str())
             }
             skip("No GPU adapter for isolated composite layer")
-            return
+            return Result.Ok(())
         }
     }
     let target = device.render_target(64, 40).unwrap()
