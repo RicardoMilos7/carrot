@@ -1369,3 +1369,71 @@ fn a_workspace_check_says_the_same_with_one_job_and_with_many() {
         assert_eq!(check("8"), one);
     }
 }
+
+#[test]
+fn filtered_tests_project_codegen_but_keep_discovery_and_cache_identity() {
+    let root = temp_dir("2294");
+    let app = root.join("app");
+    let home = root.join("home");
+    const WITNESS: &str = "CARROT_UNSELECTED_CODEGEN_WITNESS_f9241b";
+    library(
+        &app,
+        "filter_codegen_repro",
+        "0.1.0",
+        &format!(
+            r#"
+        test "excluded" {{ println("{WITNESS}") }}
+        test "selected alpha" {{ assert(true)? }}
+        test "selected beta" {{ assert(false)? }}
+    "#
+        ),
+    );
+    let run = |args: &[&str], full: bool| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_carrot"));
+        cmd.args(["test", ".", "--backend", "llvm", "--offline", "-j1"])
+            .args(args)
+            .current_dir(&app)
+            .env("CARROT_HOME", &home)
+            .env("CARROT_NO_VERDICT_CACHE", "1")
+            .env_remove("CARROT_FULL_TEST_DISPATCH");
+        if full {
+            cmd.env("CARROT_FULL_TEST_DISPATCH", "1");
+        }
+        cmd.output().expect("run carrot")
+    };
+    let contains_witness = || {
+        let bytes = std::fs::read(exe(&app.join("target/carrot/debug/test/filter_codegen_repro"))).unwrap();
+        bytes.windows(WITNESS.len()).any(|x| x == WITNESS.as_bytes())
+    };
+    let only_alpha = &["--exact", "--filter", "selected alpha"];
+    let full = run(only_alpha, true);
+    assert!(full.status.success(), "{}{}", stdout(&full), stderr(&full));
+    assert!(contains_witness());
+    let narrowed = run(only_alpha, false);
+    assert!(narrowed.status.success(), "{}{}", stdout(&narrowed), stderr(&narrowed));
+    assert!(stdout(&narrowed).contains("1 passed, 0 failed"));
+    assert!(stdout(&narrowed).contains("2 filtered out"));
+    assert!(!contains_witness());
+    // The failed test originally occupies declaration index 2, not 0. Changing selections cannot hit alpha's binary.
+    let beta = run(&["--exact", "--filter", "selected beta"], false);
+    assert!(!beta.status.success(), "{}{}", stdout(&beta), stderr(&beta));
+    assert!(stdout(&beta).contains("0 passed, 1 failed"));
+    assert!(!contains_witness());
+    let failed = run(&["--failed"], false);
+    assert!(!failed.status.success() && stdout(&failed).contains("0 passed, 1 failed"));
+    let shard = run(&["--filter", "selected", "--skip", "excluded", "--shard", "1/2"], false);
+    assert!(shard.status.success(), "{}{}", stdout(&shard), stderr(&shard));
+    assert!(stdout(&shard).contains("1 passed, 0 failed"));
+    let broad = run(&["--exact", "--filter", "excluded"], false);
+    assert!(broad.status.success() && contains_witness());
+    let narrowed_again = run(only_alpha, false);
+    assert!(narrowed_again.status.success() && !contains_witness());
+    // Even a never-emitted body must retain ordinary semantic diagnostics.
+    write_file(
+        &app.join("src/lib.ct"),
+        "test \"selected\" { assert(true)? }\ntest \"excluded\" { let invalid: i32 = \"wrong\" }\n",
+    );
+    let bad = run(&["--filter", "selected"], false);
+    assert!(!bad.status.success() && stderr(&bad).contains("error"), "{}{}", stdout(&bad), stderr(&bad));
+    let _ = std::fs::remove_dir_all(&root);
+}

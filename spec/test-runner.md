@@ -190,6 +190,22 @@ positional filter and may repeat; the two are the same.
 The *filtered out* count in the summary is the number of discovered tests that the name filters, `--skip`,
 `--failed`, and `--shard` left out. `--ignored` drops the tests that are not ignored without counting them.
 
+### Filtered executable generation
+
+A compiled filtered run still discovers and semantically checks all tests in every selected package, including
+unselected test bodies. After successful checking, explicit name/skip filters, failed records, tags and ignored
+selection can remove nonrunnable *code generation roots*. Helpers reachable only from omitted bodies need not
+be emitted by LLVM or the Cranelift test sidecar. Hooks and other non-test roots remain present. Test identity,
+declaration order, reporting and verdict receipts retain their original discovery index; the runner translates
+that index to the compact dispatcher index, and errors if asked to run a body that was not emitted.
+
+Global selection (including focus, sharding, doc tests and changed-verdict selection) still operates on all
+metadata. These rules can further narrow the emitted candidates; no candidate is omitted on an uncertain global
+selection. Fuzz replay, list mode and an otherwise unfiltered run retain the complete dispatcher. Set
+`CARROT_FULL_TEST_DISPATCH=1` to retain it even for a filtered run. Cache fingerprints include the emitted
+original declaration indices, so equivalent projections can reuse code, but different projections cannot
+reuse an executable with incompatible indices. A test skipped by selection is never reported as passed.
+
 ### Selection order
 
 The steps run in this order: the name filters and `--skip`; `--failed`; the ignore mode (`--ignored`); then

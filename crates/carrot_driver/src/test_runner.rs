@@ -63,7 +63,7 @@ struct TestCase {
 #[derive(Clone, Debug)]
 enum Run {
     /// A `test` block: the package's test binary and the dispatcher index that selects it.
-    Block { exe: PathBuf, index: usize },
+    Block { exe: PathBuf, index: usize, dispatch: Option<usize> },
     /// A doc test that still needs its program built (the plan holds these until the build decides them).
     Doc(DocExample),
     /// A doc test whose program is built: ready for its process, which takes no index argument.
@@ -221,6 +221,7 @@ struct CompiledPackage {
     name: String,
     exe: PathBuf,
     tests: Vec<TestEntry>,
+    dispatch: Option<Vec<Option<usize>>>,
     proofs: Vec<Option<String>>,
     sites: Vec<Site>,
     /// `#[before_all]` / `#[after_all]` hooks in dispatcher order (`-(idx + 1)`, #1231).
@@ -372,14 +373,51 @@ pub(crate) fn run(args: &Args) -> ExitCode {
         status: None,
     };
     let policy = crate::dev_backend::TestPolicy::select(args, &options);
-    let compile = |target: &Path, output: &Path| {
-        crate::compile_under_policy(target, &binaries.path, Some(output), &options, None, false, false, policy)
-            .and_then(|mut built| {
-                if args.jit && !(built.tests.is_empty() && built.test_hooks.is_empty() && built.fuzzes.is_empty()) {
-                    built.exe = crate::test_jit::seal(output)?;
-                }
-                Ok(built)
-            })
+    // Before the global plan, only locally decidable rejections may narrow codegen. A shard, `#[only]`
+    // elsewhere, changed-verdict selection, and docs can further narrow the candidates later; they must
+    // never cause an omitted candidate to be requested. Replay reserves indices after the full test list.
+    let project_tests = !args.fuzz_replay
+        && !args.list
+        && std::env::var_os("CARROT_FULL_TEST_DISPATCH").is_none()
+        && (!args.filters.is_empty()
+            || !args.skip.is_empty()
+            || args.failed
+            || args.ignored_only
+            || !args.tags.is_empty()
+            || !args.exclude_tags.is_empty());
+    let compile = |target: &Path, output: &Path, package: &str| {
+        let wanted = |test: &TestEntry| {
+            let (_, local) = test_names(test);
+            let path = if selected.len() > 1 { format!("{package}::{local}") } else { local.clone() };
+            let by_record = !args.failed || previous.as_ref().is_none_or(|record| record.contains(package, &local));
+            let by_tags = args.tags.is_empty() || test.attrs.tags.iter().any(|tag| args.tags.contains(tag));
+            let excluded_by_tag = test.attrs.tags.iter().any(|tag| args.exclude_tags.contains(tag))
+                && !test.attrs.tags.iter().any(|tag| args.tags.contains(tag));
+            select::name_selected(args, &path)
+                && by_record
+                && by_tags
+                && !excluded_by_tag
+                && (if args.ignored_only { test.attrs.ignore } else { !test.attrs.ignore || args.include_ignored })
+        };
+        crate::compile_under_policy(
+            target,
+            &binaries.path,
+            Some(output),
+            &options,
+            None,
+            false,
+            false,
+            policy,
+            project_tests.then_some(&wanted as &dyn Fn(&TestEntry) -> bool),
+        )
+        .and_then(|mut built| {
+            let has_tests =
+                built.test_dispatch.as_ref().map_or(!built.tests.is_empty(), |slots| slots.iter().any(Option::is_some));
+            if args.jit && (has_tests || !built.test_hooks.is_empty() || !built.fuzzes.is_empty()) {
+                built.exe = crate::test_jit::seal(output)?;
+            }
+            Ok(built)
+        })
     };
     // `--doc` runs only the doc tests, so no `test` block is compiled.
     let mut compiled = Vec::new();
@@ -388,7 +426,7 @@ pub(crate) fn run(args: &Args) -> ExitCode {
             let package = &workspace.packages[index];
             let target = package_target(&workspace, args, index);
             let exe = binaries.path.join(&package.name).with_extension(crate::platform::exe_extension());
-            match compile(&target, &exe) {
+            match compile(&target, &exe, &package.name) {
                 Ok(built) => {
                     let replays = if args.fuzz_replay {
                         let root = crate::fuzz_runner::fuzz_root(&target, package.dir.as_deref());
@@ -408,6 +446,7 @@ pub(crate) fn run(args: &Args) -> ExitCode {
                         name: package.name.clone(),
                         exe: built.exe,
                         tests: built.tests,
+                        dispatch: built.test_dispatch,
                         proofs: built.test_proofs,
                         sites: built.test_sites,
                         hooks: built.test_hooks,
@@ -435,11 +474,13 @@ pub(crate) fn run(args: &Args) -> ExitCode {
                         .path
                         .join(format!("{}_test_{}", package.name, int_test.name))
                         .with_extension(crate::platform::exe_extension());
-                    match compile(&staged, &int_exe) {
+                    let name = format!("{}::tests::{}", package.name, int_test.name);
+                    match compile(&staged, &int_exe, &name) {
                         Ok(built) => compiled.push(CompiledPackage {
-                            name: format!("{}::tests::{}", package.name, int_test.name),
+                            name,
                             exe: built.exe,
                             tests: built.tests,
+                            dispatch: built.test_dispatch,
                             proofs: built.test_proofs,
                             sites: built.test_sites,
                             hooks: built.test_hooks,
@@ -995,24 +1036,28 @@ fn run_interpreted(args: &Args) -> ExitCode {
     if failed > 0 { ExitCode::from(1) } else { ExitCode::SUCCESS }
 }
 
+/// The same names are used for executable projection and final global selection. In particular groups
+/// use `::` separators while ordinary module-qualified tests use `.`.
+fn test_names(test: &TestEntry) -> (String, String) {
+    let grouped_name =
+        if test.groups.is_empty() { test.name.clone() } else { format!("{}::{}", test.groups.join("::"), test.name) };
+    let local = if test.module.is_empty() {
+        grouped_name.clone()
+    } else if test.groups.is_empty() {
+        format!("{}.{}", test.module, test.name)
+    } else {
+        format!("{}::{grouped_name}", test.module)
+    };
+    (grouped_name, local)
+}
+
 /// Every test of the compiled packages, in build order and then declaration order. When more than one package runs,
 /// names are qualified with the package.
 fn discover(compiled: &[CompiledPackage], qualify: bool) -> Vec<TestCase> {
     let mut cases = Vec::new();
     for package in compiled {
         for (index, test) in package.tests.iter().enumerate() {
-            let grouped_name = if test.groups.is_empty() {
-                test.name.clone()
-            } else {
-                format!("{}::{}", test.groups.join("::"), test.name)
-            };
-            let local = if test.module.is_empty() {
-                grouped_name.clone()
-            } else if test.groups.is_empty() {
-                format!("{}.{}", test.module, test.name)
-            } else {
-                format!("{}::{grouped_name}", test.module)
-            };
+            let (grouped_name, local) = test_names(test);
             let (display, path) = if qualify {
                 (format!("{}::{grouped_name}", package.name), format!("{}::{local}", package.name))
             } else {
@@ -1029,7 +1074,11 @@ fn discover(compiled: &[CompiledPackage], qualify: bool) -> Vec<TestCase> {
                 path,
                 file,
                 line,
-                run: Run::Block { exe: package.exe.clone(), index },
+                run: Run::Block {
+                    exe: package.exe.clone(),
+                    index,
+                    dispatch: package.dispatch.as_ref().map_or(Some(index), |mapping| mapping[index]),
+                },
                 attrs: Attrs::of_block(&test.attrs),
             });
         }
@@ -1507,7 +1556,11 @@ fn run_one(
     let TestCase { display, attrs, run, .. } = case;
     // A doc test's process takes no dispatcher index: the program is the test.
     let (exe, argument) = match run {
-        Run::Block { exe, index } => (exe, Some(index.to_string())),
+        Run::Block { exe, dispatch, .. } => {
+            let index =
+                dispatch.ok_or_else(|| format!("selected test `{display}` has no compiled dispatcher entry"))?;
+            (exe, Some(index.to_string()))
+        }
         Run::Replay { exe, index, .. } => (exe, Some(index.to_string())),
         Run::DocExe(exe, _) => (exe, None),
         Run::Doc(_) => unreachable!("the doc build decided or compiled every planned doc test"),
@@ -2526,6 +2579,7 @@ mod tests {
             name: name.to_string(),
             exe: PathBuf::from(format!("{name}-bin")),
             tests,
+            dispatch: None,
             sites,
             proofs: Vec::new(),
             hooks: Vec::new(),

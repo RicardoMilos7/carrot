@@ -182,6 +182,15 @@ impl Plan {
         Some(plan)
     }
 
+    /// Distinct dispatcher projections cannot reuse each other's executable, even with identical sources.
+    /// Record the declaration indices instead of filter spellings: equivalent selections share the cache.
+    pub(crate) fn with_test_selection(&mut self, dispatch: &[Option<usize>]) {
+        let indices = dispatch.iter().enumerate().filter_map(|(i, slot)| slot.map(|_| i.to_string()));
+        self.body.push_str("test-dispatch ");
+        self.body.push_str(&indices.collect::<Vec<_>>().join(","));
+        self.body.push('\n');
+    }
+
     /// The text every input of the build is listed in.
     pub(crate) fn body(&self) -> &str {
         &self.body

@@ -235,7 +235,7 @@ mod tests {
             path: local,
             file: "src/main.ct".to_string(),
             line: 1,
-            run: Run::Block { exe: PathBuf::from("bin"), index: 0 },
+            run: Run::Block { exe: PathBuf::from("bin"), index: 0, dispatch: Some(0) },
             attrs: Attrs { ignore, ..Attrs::default() },
         }
     }

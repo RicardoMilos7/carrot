@@ -171,7 +171,7 @@ pub struct AnyVTable {
 }
 
 /// One `test "name" { ... }` block, compiled as the function `func`.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct TestEntry {
     pub name: String,
     /// The dotted path of the module the test is declared in, relative to its package (`geometry.shapes`). It is

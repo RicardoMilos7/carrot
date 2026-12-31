@@ -2076,6 +2076,8 @@ pub(crate) struct CompileOptions<'a> {
 pub(crate) struct Compiled {
     pub(crate) exe: PathBuf,
     pub(crate) tests: Vec<carrot_tir::TestEntry>,
+    /// Original discovery index to compact executable index, or identity when `None`.
+    pub(crate) test_dispatch: Option<Vec<Option<usize>>>,
     pub(crate) test_proofs: Vec<Option<String>>,
     /// Where each test is declared, in the order of `tests`.
     pub(crate) test_sites: Vec<Site>,
@@ -2098,6 +2100,7 @@ impl Compiled {
         Compiled {
             exe,
             tests: Vec::new(),
+            test_dispatch: None,
             test_sites: Vec::new(),
             test_proofs: Vec::new(),
             test_hooks: Vec::new(),
@@ -2746,7 +2749,7 @@ fn compile_bin_with_policy(
     automatic_cranelift: bool,
     script_library: bool,
 ) -> Result<Compiled, ExitCode> {
-    compile_under_policy(target, output_dir, output, options, bin, automatic_cranelift, script_library, None)
+    compile_under_policy(target, output_dir, output, options, bin, automatic_cranelift, script_library, None, None)
 }
 
 /// The test policy applies to ordinary package tests only. It must not leak into benchmarks,
@@ -2761,6 +2764,7 @@ fn compile_under_policy(
     automatic_cranelift: bool,
     script_library: bool,
     test_policy: Option<dev_backend::TestPolicy>,
+    test_wanted: Option<&dyn Fn(&carrot_tir::TestEntry) -> bool>,
 ) -> Result<Compiled, ExitCode> {
     let unit_options = progress::with_progress(options, "Compiling", target);
     let options = &unit_options;
@@ -2951,6 +2955,28 @@ fn compile_under_policy(
             write_artifact(&emit.path(&output, emit::EmitKind::Tir), &text)?;
         }
     }
+    // The full checked graph is retained: diagnostics, discovery and verdict proofs must see it. Only
+    // project the executable's test roots, preserving all other roots (including hooks).
+    let (all_tests, test_dispatch) = if let Some(wanted) = test_wanted {
+        let mut kept = Vec::new();
+        let mut dispatch = Vec::with_capacity(program.tests.len());
+        for test in &program.tests {
+            dispatch.push(if wanted(test) {
+                let index = kept.len();
+                kept.push(test.clone());
+                Some(index)
+            } else {
+                None
+            });
+        }
+        if kept.len() == program.tests.len() {
+            (None, None)
+        } else {
+            (Some(std::mem::replace(&mut program.tests, kept)), Some(dispatch))
+        }
+    } else {
+        (None, None)
+    };
     let libraries = library_code::Libraries { checked: &libraries, parsed: &parsed };
     match &library {
         Some(library) if script_library => {
@@ -2990,7 +3016,11 @@ fn compile_under_policy(
             &libraries,
             automatic_cranelift,
             test_policy,
+            test_dispatch.as_deref(),
         )?,
+    }
+    if let Some(tests) = all_tests {
+        program.tests = tests;
     }
     if let Some(header) = library.as_ref().and_then(|library| library.c_header.as_deref()) {
         write_c_header(target, header, options)?;
@@ -3036,6 +3066,7 @@ fn compile_under_policy(
             Vec::new()
         },
         tests: std::mem::take(&mut program.tests),
+        test_dispatch,
         test_sites,
         test_hooks: std::mem::take(&mut program.test_hooks),
         benches: std::mem::take(&mut program.benches),
@@ -3066,6 +3097,7 @@ fn write_executable(
     libraries: &library_code::Libraries<'_>,
     automatic: bool,
     test_policy: Option<dev_backend::TestPolicy>,
+    dispatch: Option<&[Option<usize>]>,
 ) -> Result<(), ExitCode> {
     // Use the ordinary package fingerprint and atomic publication regardless of which
     // backend accepts this checked graph. A rejected automatic trial emits no executable.
@@ -3104,7 +3136,7 @@ fn write_executable(
     if test_policy.is_some_and(|p| p.strict) {
         return emit(output, None, None);
     }
-    let Some(plan) = artifact::Plan::for_build(
+    let Some(mut plan) = artifact::Plan::for_build(
         loaded,
         files,
         sources,
@@ -3117,6 +3149,9 @@ fn write_executable(
         let objects = artifact::unlinked_objects(loaded, options, false);
         return emit(output, objects, None);
     };
+    if let Some(dispatch) = dispatch {
+        plan.with_test_selection(dispatch);
+    }
     let blocked = |error| antivirus_error(&plan.exe, error);
     if plan.is_fresh().map_err(blocked)? {
         if options.verbose {
