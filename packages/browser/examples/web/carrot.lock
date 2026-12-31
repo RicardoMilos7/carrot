@@ -6,7 +6,7 @@ version = 1
 name = "browser"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:9b92968f302e3823c2e1a1aed9952f41b87f0757c56178a4f09aba2d64a048cb"
+checksum = "sha256:a896acff4d501781634e14c4518e4fb10e15435b49b82e5044a04c9d3074b7f3"
 dependencies = []
 
 [[package]]

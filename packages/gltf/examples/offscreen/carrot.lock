@@ -23,14 +23,14 @@ dependencies = ["gltf", "graphics", "images"]
 name = "gpu"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:66cd49374ca809a0ae0804348a6396f1d29cfb4dfa1742a14231d8c6fad0833f"
+checksum = "sha256:29fd5e438e0b2da1e8282154f618066aef75b4ae05fa28fdb3c112fb591a39a9"
 dependencies = ["window_handles"]
 
 [[package]]
 name = "graphics"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:18c16d55fbe8ac4fd8ed9929ed57604fc6bbf8b444426e42c299c9738675b56c"
+checksum = "sha256:7bd6f6e63ee3a23f1172f38d6e84e126a1ae04f3b839c72e60e68b3a41949042"
 dependencies = ["gpu", "images", "math", "xml"]
 
 [[package]]
@@ -44,7 +44,7 @@ dependencies = ["compress", "gpu"]
 name = "json"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:68d91b4c6ad40b4ab8b2045632d07547a624b812fb2d1d8545c9068ab09eeb93"
+checksum = "sha256:c3fc1c9e3835e47be8a493149450ab38ae4f5d629c1723517a28838cc9aa16e5"
 dependencies = []
 
 [[package]]
