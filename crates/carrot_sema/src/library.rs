@@ -132,6 +132,21 @@ pub fn code_archive_paths(name: &str) -> Option<(Option<PathBuf>, PathBuf)> {
     Some((packaged, std_cache::writable(&file)))
 }
 
+/// The actual writable archive store, never the distribution lookup directory.
+pub fn cache_root_for_maintenance() -> PathBuf {
+    std_cache::writable("")
+}
+
+/// A compiler with caching switched off does not need a compilation lease.
+pub fn writable_cache_root() -> Option<PathBuf> {
+    (!std_cache::is_disabled()).then(cache_root_for_maintenance)
+}
+
+/// A release's bundled library directory, separate from the writable store.
+pub fn distribution_cache_root() -> Option<PathBuf> {
+    std_cache::toolchain_dir()
+}
+
 pub use std_cache::compiler_identity;
 
 /// The file of the library `package` stored under `key`, when there is a whole one.

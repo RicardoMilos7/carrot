@@ -474,10 +474,7 @@ fn check_named_example_with_owning_library_and_path_dependency() {
         &lib.join("carrot.toml"),
         "[package]\nname = \"sample\"\nversion = \"0.1.0\"\n[dependencies]\nsibling = { path = \"../sibling\" }\n",
     );
-    write_file(
-        &sibling.join("carrot.toml"),
-        "[package]\nname = \"sibling\"\nversion = \"0.1.0\"\n",
-    );
+    write_file(&sibling.join("carrot.toml"), "[package]\nname = \"sibling\"\nversion = \"0.1.0\"\n");
     write_file(&sibling.join("src/lib.ct"), "fn answer(): i32 { 42 }\n");
     write_file(&lib.join("src/lib.ct"), "use sibling.answer\nfn local(): i32 { answer() + 1 }\n");
     write_file(
@@ -508,6 +505,123 @@ fn check_named_example_with_owning_library_and_path_dependency() {
     }
 
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Issue #2319: genuine compiler archive files in an overridden store
+/// can be reported and pruned without removing source or active writers.
+#[test]
+fn shared_archive_maintenance_is_dry_run_safe_and_rebuilds_offline() {
+    use std::fs::{File, OpenOptions};
+    use std::time::{Duration, SystemTime};
+
+    let root = temp_dir("2319");
+    let app = root.join("app");
+    let home = root.join("home");
+    let cache = root.join("archive store");
+    write_file(&app.join("carrot.toml"), "[package]\nname = \"archive_maintenance\"\nversion = \"0.1.0\"\n");
+    write_file(
+        &app.join("src/main.ct"),
+        "use json\nfn main() { let n = 42\n println(\"{json.to_string(&n).unwrap()}\") }\n",
+    );
+    write_file(&app.join("vendor/keep.txt"), "keep source");
+    write_file(&home.join("git/keep.txt"), "keep git checkout");
+    let run = |args: &[&str], cache_dir: &Path| {
+        Command::new(env!("CARGO_BIN_EXE_carrot"))
+            .args(args)
+            .current_dir(&app)
+            .env("CARROT_HOME", &home)
+            .env("CARROT_STD_CACHE_DIR", cache_dir)
+            .env_remove("CARROT_NO_LIBRARY_CODE")
+            .env_remove("CARROT_NO_STD_CACHE")
+            .env_remove("CARROT_MAKE_BUNDLE")
+            .output()
+            .expect("run carrot")
+    };
+    let build = &["run", "--backend", "llvm", "--offline"];
+    let first = run(build, &cache);
+    assert!(first.status.success(), "{}", stderr(&first));
+    assert_eq!(stdout(&first).trim(), "42");
+
+    let libraries = cache.join("libraries");
+    let mut published = Vec::new();
+    for dir in [&cache, &libraries] {
+        for item in std::fs::read_dir(dir).unwrap() {
+            let item = item.unwrap();
+            let path = item.path();
+            let name = path.file_name().unwrap().to_string_lossy();
+            if !name.starts_with('.')
+                && path.is_file()
+                && matches!(
+                    path.extension().and_then(|e| e.to_str()),
+                    Some("ctlib" | "bstd" | "bundle" | "code" | "a" | "lib")
+                )
+            {
+                published.push(path);
+            }
+        }
+    }
+    assert!(published.iter().any(|p| p.extension().unwrap() == "ctlib"), "{published:?}");
+    assert!(published.iter().any(|p| p.extension().unwrap() == "code"), "{published:?}");
+    assert!(
+        published.iter().any(|p| matches!(p.extension().and_then(|e| e.to_str()), Some("a" | "lib"))),
+        "{published:?}"
+    );
+    let old = SystemTime::now() - Duration::from_secs(2 * 60 * 60);
+    for file in &published {
+        OpenOptions::new().write(true).open(file).unwrap().set_modified(old).unwrap();
+    }
+    let recent = cache.join("std-0000000000000000.bstd");
+    let temporary = libraries.join(".99-1.std-0000000000000000.ctlib");
+    let unrelated = libraries.join("user-keep.txt");
+    write_file(&recent, "recent");
+    write_file(&temporary, "writer");
+    write_file(&unrelated, "user");
+
+    let preview = run(&["clean", "--archives", "--dry-run"], &cache);
+    assert!(preview.status.success(), "{}", stderr(&preview));
+    let report = stdout(&preview);
+    assert!(
+        report.contains("archive store")
+            && report.contains("checked snapshots")
+            && report.contains("compiled artifacts")
+            && report.contains("Dry run"),
+        "{report}"
+    );
+    assert!(published.iter().all(|f| f.is_file()));
+    assert!(recent.is_file() && temporary.is_file() && unrelated.is_file());
+
+    let lease = File::options().read(true).write(true).open(cache.join(".archive-cache.lock")).unwrap();
+    lease.lock_shared().unwrap();
+    let busy = run(&["clean", "--archives"], &cache);
+    assert!(!busy.status.success());
+    assert!(stderr(&busy).contains("in use"), "{}", stderr(&busy));
+    assert!(published.iter().all(|f| f.is_file()));
+    drop(lease);
+
+    let pruned = run(&["clean", "--archives"], &cache);
+    assert!(pruned.status.success(), "{}{}", stdout(&pruned), stderr(&pruned));
+    assert!(stdout(&pruned).contains("Removed (logical file bytes)"), "{}", stdout(&pruned));
+    assert!(published.iter().all(|f| !f.exists()), "{published:?}");
+    assert!(recent.is_file() && temporary.is_file() && unrelated.is_file());
+    assert!(app.join("vendor/keep.txt").is_file() && home.join("git/keep.txt").is_file());
+
+    // Force a new compile, not a reuse of the project's executable cache.
+    let _ = std::fs::remove_dir_all(app.join("target"));
+    let rebuilt = run(build, &cache);
+    assert!(rebuilt.status.success(), "{}{}", stdout(&rebuilt), stderr(&rebuilt));
+    assert_eq!(stdout(&rebuilt).trim(), stdout(&first).trim());
+    assert!(published.iter().any(|f| f.is_file()), "no regenerated archive files");
+
+    let shipped = root.join("installed");
+    write_file(&shipped.join("compiler"), "release identity");
+    let release_archive = shipped.join("libraries/std-1234567890123456.ctlib");
+    write_file(&release_archive, "distribution archive");
+    OpenOptions::new().write(true).open(&release_archive).unwrap().set_modified(old).unwrap();
+    let forbidden = run(&["clean", "--archives"], &shipped);
+    assert!(!forbidden.status.success());
+    assert!(stderr(&forbidden).contains("installed distribution"), "{}", stderr(&forbidden));
+    assert_eq!(std::fs::read_to_string(release_archive).unwrap(), "distribution archive");
+    let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]

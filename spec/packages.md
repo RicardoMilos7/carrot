@@ -323,6 +323,24 @@ Carrot home, and prints each path it removed. It never removes `vendor/` (PKG23)
 needs. Cleaning a cache costs only time: the next build fetches or recompiles what it needs. Tests:
 `carrot_test_driver check_package_tools`.
 
+**PKG19a. Shared archive maintenance (#2319).** `carrot clean --archives --dry-run`
+reports the writable checked-library and object store selected by
+`CARROT_STD_CACHE_DIR` (or its ordinary cache default), counts logical file
+bytes separately for checked snapshots and compiled archives, and previews
+removal of files unused for over an hour. `carrot clean --archives` performs
+that prune without deleting package outputs, source packages, Git/registry
+caches, or vendor content. These global actions take no package directory
+and cannot combine with `--cache`; a dry run creates or deletes nothing.
+Installed distribution caches (including a directory with the release's
+`compiler` marker) are protected. Only recognized published cache files
+are considered, not staged writers, symlinks, or other user files. Native
+compilation and relink take a shared file lease; a prune refuses while one
+is held, keeps the one-hour last-use guard for older compilers, and checks
+modification time again immediately before removal. Missing cache layers
+and member objects are rebuilt from sources on the next offline build.
+Logical bytes can differ from physical disk recovery (hardlinks and filesystem
+compression). This does not change the legacy scope of `clean --cache`.
+
 **PKG20. `carrot package`.** `carrot package [<dir>]` writes an archive of the package to
 `target/package/<name>-<version>.tar` (a USTAR tar, uncompressed; an existing archive is replaced) and prints
 `Packaged <n> files into <path> (sha256:<hex>)`, the SHA-256 of the archive (`file` when `<n>` is 1). The package needs `[package] version`:

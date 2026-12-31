@@ -342,7 +342,8 @@ pub(crate) fn run(argv: &[String]) -> ExitCode {
             }
         }
         Scope::Members { members, named, .. } => {
-            if args.example.is_some() && members.len() != 1
+            if args.example.is_some()
+                && members.len() != 1
                 && (args.print_instances || args.explain_ownership || args.explain)
             {
                 return crate::cli::usage_error("check", "select one member to inspect one example");
@@ -423,18 +424,14 @@ fn check_target_list(
         };
         let stage_root =
             carrot_query::workspace::target_dir(target).join("carrot").join(&options.profile.dir).join("targets");
-        let staged = match crate::targets::stage_wrapper(
-            target,
-            &discovered,
-            &stage_root,
-            crate::lock_mode(options, target),
-        ) {
-            Ok(dir) => dir,
-            Err(message) => {
-                eprintln!("error: {message}");
-                return ExitCode::from(1);
-            }
-        };
+        let staged =
+            match crate::targets::stage_wrapper(target, &discovered, &stage_root, crate::lock_mode(options, target)) {
+                Ok(dir) => dir,
+                Err(message) => {
+                    eprintln!("error: {message}");
+                    return ExitCode::from(1);
+                }
+            };
         targets.push(CheckTarget {
             label: format!("example {example}"),
             dir: staged,

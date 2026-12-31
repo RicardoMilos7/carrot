@@ -1413,10 +1413,15 @@ fn remove() -> Command {
 fn clean() -> Command {
     Command::new("clean")
         .about("Remove a package's build output, and with --cache its caches")
-        .override_usage("carrot clean [<dir>] [--cache]")
+        .override_usage("carrot clean [<dir>] [--cache]\n       carrot clean --archives [--dry-run]")
         .args([
             package_dir(),
             flag("cache", "Also remove the caches under the Carrot home: compiled scripts and the git cache"),
+            flag(
+                "archives",
+                "Prune unused files in the writable shared archive store, without removing package output",
+            ),
+            flag("dry-run", "With --archives: report checked and compiled bytes that would be removed"),
         ])
         .after_help(
             "Removes <dir>/target, which holds everything a build writes. It never removes vendor/, which an offline \

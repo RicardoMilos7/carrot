@@ -2823,6 +2823,10 @@ fn compile_under_policy(
         progress::finish(options);
         return Ok(Compiled::program(out_path));
     }
+    // Explicit shared archive maintenance must not remove an archive
+    // between lookup and linking. A pre-check executable hit above needs
+    // no lease; this one lives only through compilation/relink.
+    let _archive_lease = clean::build_lease();
     let opened = if script_library {
         // A standalone library keeps the script loader (including source-relative paths), but needs no main.
         let library_options = CompileOptions { mode: EntryMode::Test, ..options.clone() };
