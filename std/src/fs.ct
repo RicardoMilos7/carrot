@@ -12,7 +12,7 @@ use encoding.{from_utf8, hex_encode, to_utf8}
 use fmt.{Debug, Display, Formatter}
 use glob.{Glob, GlobCase, GlobError, compile_ignore}
 use int.{div_euclid, rem_euclid}
-use io.{IoError, IoErrorKind, read_to_string, write_file}
+use io.{IoError, IoErrorKind, last_os_error, read_to_string, write_file}
 use iter.Iterator
 use list.reverse
 use path.Path
@@ -313,6 +313,8 @@ fn rename(from: str, to: str): Result<(), IoError> {
 /// Gives the file `original` a second name, `link`. Both names are then the same file: a write through one shows
 /// through the other, and the contents stay until the last name is removed. The two paths must be on one file system,
 /// `link` must not exist, and a directory cannot be linked. The error names `link`.
+/// On Unix, a final symbolic link is linked itself, not followed. Exists errors
+/// leave both names untouched. This operation is not available on Wasm.
 ///
 /// ```
 /// write("carrot-doc-link-from.txt", "same".as_bytes()).unwrap()
@@ -322,32 +324,89 @@ fn rename(from: str, to: str): Result<(), IoError> {
 /// remove_file("carrot-doc-link-to.txt").unwrap()
 /// ```
 fn hard_link(original: str, link: str): Result<(), IoError> {
-    let code: i32 = offload(|| {
+    if os == Os.Wasi || os == Os.Browser {
+        return Result.Err(IoError.Write { path: link.to_string(), kind: IoErrorKind.Unsupported, os_code: Option.None })
+    }
+    let result = offload(||: Result<(), i32> {
         if os == Os.Windows {
             let from = WideCString.from_path(original)
             let to = WideCString.from_path(link)
             if unsafe { CreateHardLinkW(to.as_ptr(), from.as_ptr(), 0) } != 0 {
-                0
+                Result.Ok(())
             } else {
-                unsafe { GetLastError() as i32 }
+                Result.Err(unsafe { GetLastError() as i32 })
             }
         } else {
             let from = CString.from(original)
             let to = CString.from(link)
-            // `AT_FDCWD`: relative paths start at the working directory. Without a flag, a symbolic link is itself
-            // linked, not followed.
-            let here = if os == Os.MacOs { -2 } else { -100 }
+            // AT_FDCWD; the final link itself is used without AT_SYMLINK_FOLLOW.
+            let here = if os == Os.MacOs || os == Os.Ios { -2 } else { -100 }
             if unsafe { linkat(here, from.as_ptr(), here, to.as_ptr(), 0) } == 0 {
-                0
+                Result.Ok(())
             } else {
-                __file_error()
+                // This is a raw libc call. The compiler's __file_error
+                // slot only tracks its own primitives, not libc errno.
+                Result.Err(last_os_error().os_code() orelse 0)
             }
         }
     })
-    if code == 0 {
-        return Result.Ok(())
+    result.map_err(|code| IoError.Write {
+        path: link.to_string(),
+        kind: io_error_kind(code),
+        os_code: io_error_code(code),
+    })
+}
+
+test "a hard link cannot report success on an occupied destination" {
+    write("source", "first".as_bytes()).unwrap()
+    write("occupied", "second".as_bytes()).unwrap()
+    let refused = hard_link("source", "occupied").unwrap_err()
+    assert_eq(refused.kind(), IoErrorKind.AlreadyExists)?
+    assert(refused.os_code().is_some())?
+    assert_eq(read_to_string("source").unwrap().as_str(), "first")?
+    assert_eq(read_to_string("occupied").unwrap().as_str(), "second")?
+    assert_eq(hard_link("missing", "new").unwrap_err().kind(), IoErrorKind.NotFound)?
+    hard_link("source", "alias").unwrap()
+    write("alias", "updated".as_bytes()).unwrap()
+    assert_eq(read_to_string("source").unwrap().as_str(), "updated")?
+}
+
+test "competing hard links preserve both sources and install one complete destination" {
+    write("left", "left bytes".as_bytes()).unwrap()
+    write("right", "right bytes".as_bytes()).unwrap()
+    let first = spawn(|| hard_link("left", "destination"))
+    let second = spawn(|| hard_link("right", "destination"))
+    let left = first.join()
+    let right = second.join()
+    assert(left.is_ok() != right.is_ok())?
+    let expected = if left.is_ok() { "left bytes" } else { "right bytes" }
+    let losing = if left.is_err() { left } else { right }
+    assert_eq(losing.unwrap_err().kind(), IoErrorKind.AlreadyExists)?
+    assert_eq(read_to_string("destination").unwrap().as_str(), expected)?
+    assert_eq(read_to_string("left").unwrap().as_str(), "left bytes")?
+    assert_eq(read_to_string("right").unwrap().as_str(), "right bytes")?
+}
+
+test "Unix hard links leave symlink targets alone and keep a permission failure" {
+    if os == Os.Linux || os == Os.Android || os == Os.MacOs || os == Os.Ios {
+        let absent = CString.from("not-present")
+        let name = CString.from("link-itself")
+        assert_eq(unsafe { symlink(absent.as_ptr(), name.as_ptr()) }, 0)?
+        hard_link("link-itself", "another-link").unwrap()
+        assert(metadata("another-link").unwrap().is_symlink())?
+        assert(!exists("not-present"))?
+
+        if unsafe { geteuid() } != 0 {
+            write("source", "keep".as_bytes()).unwrap()
+            create_dir("protected").unwrap()
+            set_permissions("protected", 0o555).unwrap()
+            let denied = hard_link("source", "protected/alias")
+            set_permissions("protected", 0o755).unwrap()
+            assert_eq(denied.unwrap_err().kind(), IoErrorKind.PermissionDenied)?
+            assert(!exists("protected/alias"))?
+            assert_eq(read_to_string("source").unwrap().as_str(), "keep")?
+        }
     }
-    Result.Err(IoError.Write { path: link.to_string(), kind: io_error_kind(code), os_code: io_error_code(code) })
 }
 
 /// What the system reports about `path`. The entry itself is read (`lstat` on Unix), so a symbolic link reports
@@ -2548,6 +2607,8 @@ c {
     priv fn _wchmod(path: CPtr<u16>, mode: i32): i32
     /// Unix: gives an existing file a second name. Returns 0 or -1.
     priv fn linkat(from_dir: i32, from: CPtr<CChar>, to_dir: i32, to: CPtr<CChar>, flags: i32): i32
+    priv fn symlink(target: CPtr<CChar>, link: CPtr<CChar>): i32
+    priv fn geteuid(): u32
     /// Windows: gives an existing file a second name. Returns 0 on failure.
     priv fn CreateHardLinkW(link: CPtr<u16>, original: CPtr<u16>, security: usize): i32
     /// Unix: sets the access and the modification time, two pairs of seconds and nanoseconds. Returns 0 or -1.

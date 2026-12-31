@@ -1771,7 +1771,8 @@ in the error. `remove_dir_all` on a path that is not a directory has kind `NotAD
   for.
 - `hard_link` gives a file a second name (issue #2055): `linkat` on Unix, which links a symbolic link itself, and
   `CreateHardLinkW` on Windows. Both names must be on one file system, `link` must not exist, and a directory is
-  refused. The error names `link`.
+  refused. The error names `link` and captures the failing native call's OS code on its own thread; an occupied name
+  gives `AlreadyExists` without changing either file (including competing creates; issue #2296). Wasm is unsupported.
 - `create_dir` creates one directory and requires the parent to exist; an existing directory is an error.
   `create_dir_all` creates every missing parent, treats an existing directory as success, and reports a path that
   exists as a file.
