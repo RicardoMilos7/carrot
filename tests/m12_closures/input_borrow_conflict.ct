@@ -7,3 +7,19 @@ fn main() {
     a = 2 //~ E0111
     println((*got).to_string())
 }
+
+fn generic_result_keeps_source_borrowed() {
+    let mut a = 1
+    let before = Option.Some(&a)
+    let got = before.and_then(|x: &i32| Option.Some(x))
+    a = 2 //~ E0111
+    println((*got.unwrap()).to_string())
+}
+
+fn exclusive_result_keeps_source_borrowed() {
+    let choose = |value: &mut i32|: &mut i32 { value }
+    let mut a = 1
+    let got = choose(&mut a)
+    a = 2 //~ E0111
+    *got = 3
+}

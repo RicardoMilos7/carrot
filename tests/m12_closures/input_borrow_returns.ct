@@ -2,6 +2,7 @@
 //> 7
 //> hello
 //> 9
+//> 11
 
 struct Entry {
     values: List<i32>,
@@ -21,6 +22,12 @@ fn main() {
     {
         let view = choose(&mut counter)
         *view = 9
+    }
+    println(counter.to_string())
+    {
+        let maybe = Option.Some(&mut counter)
+        let result = maybe.and_then(|value: &mut i32| Option.Some(value))
+        *result.unwrap() = 11
     }
     println(counter.to_string())
 }

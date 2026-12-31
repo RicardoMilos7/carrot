@@ -2,9 +2,9 @@
 
 fn main() {
     let read = |x: &String|: str { x.as_str() }
-    let escaped = {
+    let escaped = { //~ E0123
         let text = "short".to_string()
         read(&text)
-    } //~ E0123
+    }
     println(escaped)
 }
