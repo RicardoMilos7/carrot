@@ -25,7 +25,7 @@ dependencies = ["gpu", "images", "math", "xml"]
 name = "images"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:93739956bf0eaad6faf819be12d637ffbf58d0ff8872ed4d5d0acaea057e4881"
+checksum = "sha256:ac7f0b9e14393ad7ddf8d5488827b39c5bccbf5540ae9aadd936d35a0c08500e"
 dependencies = ["compress", "gpu"]
 
 [[package]]
