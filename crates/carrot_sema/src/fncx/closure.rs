@@ -520,15 +520,8 @@ impl FnCx<'_> {
         if !child.infer_returns && !generic_instance {
             child.check_discarded_assert_results(&block);
         }
-        // A view returned by a closure would point into the closure's capture record, which is gone once the
-        // call returns. Stage 1 closures return owned values (CL9).
-        if ret_ty.is_second_class() {
-            child.diags.error(
-                Code::CLOSURE_ESCAPES,
-                span,
-                "a closure cannot return a view; return an owned value instead",
-            );
-        }
+        // A closure that returns a view is checked by the return-origin pass, after all callees' summaries
+        // are available. Only views of explicit by-value borrowed inputs (or static/empty values) may escape.
 
         // Classify the captures from how the body uses them (CL3, CL5).
         let ctx = child.capture.take().expect("the closure's capture context is open");

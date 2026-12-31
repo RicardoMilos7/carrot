@@ -73,6 +73,11 @@ fn main() {
 }
 ```
 
+Associated functions can also be called through a qualified generic type, for example
+`std.channel.Channel<i32>.bounded(1)` on a native target. An imported module alias such as
+`channel.Channel<i32>.bounded(1)` is equivalent; you do not have to import the type itself. Generic arguments
+are resolved where the call is written, so they can name types defined in that calling module.
+
 Items are public to the rest of the package by default. Every file in a package can see every other file's items, so a
 package can be split across files freely.
 

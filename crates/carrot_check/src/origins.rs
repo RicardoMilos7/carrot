@@ -289,25 +289,26 @@ pub(crate) fn callees_of(f: &tir::Function) -> Vec<usize> {
     calls.0
 }
 
-/// Runs the RT5 check (a view stored in a binding) on a closure body. A closure's return type is never
-/// second-class (sema rejects it), so the return-origin part reports nothing.
+/// Check the closure's return origins and RT5 stores against the stable ordinary function summaries.
+/// A closure's view result may borrow its explicit input values, never its capture record.
 pub(crate) fn check_closure(
     func: &tir::Function,
     sigs: &LazyVec<'static, Signature>,
     defs: tir::TypeDefs,
     diags: &mut Diagnostics,
 ) {
-    // A closure's return type is never second-class: sema already reported E0171, so the return-origin rules
-    // would only add a second diagnostic for the same mistake.
-    if func.symbolic || func.ret.is_second_class() {
+    if func.symbolic {
         return;
     }
     let mut analyzer = Analyzer::new(sigs, func, defs, Some(diags));
+    analyzer.closure = true;
     analyzer.observed_drops = crate::liveness::observed_drops(func, defs);
     analyzer.body();
 }
 
 struct Analyzer<'a> {
+    /// Capture slots have parameter-like conventions, but are never explicit callback inputs.
+    closure: bool,
     sigs: &'a LazyVec<'static, Signature>,
     defs: tir::TypeDefs<'a>,
     f: &'a tir::Function,
@@ -363,6 +364,7 @@ impl<'a> Analyzer<'a> {
             }
         }
         Analyzer {
+            closure: false,
             sigs,
             defs,
             f,
@@ -423,7 +425,11 @@ impl<'a> Analyzer<'a> {
     }
 
     fn param_index(&self, id: LocalId) -> usize {
-        self.f.params.iter().position(|p| *p == id).unwrap_or(0)
+        // The extra index represents the closure environment. Retain its caller-owned storage behavior for
+        // tracking stores, but never confuse it with explicit input 0 (especially for a capturing closure).
+        self.f.params.iter().position(|p| *p == id).unwrap_or_else(|| {
+            if self.closure && self.f.ret.is_second_class() { self.f.params.len() } else { 0 }
+        })
     }
 
     /// The origin of a local's value: a view binding stands for the storage it views. The value of a second-class
@@ -450,7 +456,8 @@ impl<'a> Analyzer<'a> {
 
     fn record_return(&mut self, origin: &Origin, span: Span) {
         self.returns.join(origin);
-        if !self.f.ret.is_second_class() || !origin.escapes() {
+        let capture = self.closure && origin.params.iter().any(|&i| i >= self.f.params.len());
+        if !self.f.ret.is_second_class() || !(origin.escapes() || capture) {
             return;
         }
         let notes: Vec<(Span, String)> = origin
@@ -464,12 +471,23 @@ impl<'a> Analyzer<'a> {
             .collect();
         let temporary = origin.temp;
         if let Some(diags) = self.report.as_deref_mut() {
-            let error = diags.error(
-                Code::RETURN_LOCAL_ORIGIN,
-                span,
-                "this view borrows from a local or an owned parameter, which does not live past the return",
-            );
-            error.label(span, "returns a view that borrows from local data");
+            let (code, message) = if self.closure {
+                (
+                    Code::CLOSURE_ESCAPES,
+                    "a closure may return a view only of an explicit borrowed input or static data, not its locals, owned arguments or captured values",
+                )
+            } else {
+                (
+                    Code::RETURN_LOCAL_ORIGIN,
+                    "this view borrows from a local or an owned parameter, which does not live past the return",
+                )
+            };
+            let error = diags.error(code, span, message);
+            if capture {
+                error.label(span, "returns a view derived from the closure environment");
+            } else {
+                error.label(span, "returns a view that borrows from local data");
+            }
             for (span, message) in notes {
                 error.label(span, message);
             }
@@ -640,7 +658,9 @@ impl<'a> Analyzer<'a> {
         let param = |local: LocalId| {
             self.f.params.iter().position(|&id| id == local).or_else(|| {
                 let made_from = &self.bindings[local.0].as_ref()?.params;
-                made_from.iter().copied().find(|&p| keeps_views(&self.f.locals[self.f.params[p].0].ty))
+                made_from.iter().copied().find(|&p| {
+                    self.f.params.get(p).is_some_and(|id| keeps_views(&self.f.locals[id.0].ty))
+                })
             })
         };
         match &callback.kind {
@@ -704,8 +724,10 @@ impl<'a> Analyzer<'a> {
         // recorded by the store itself.
         let forwarded = self.forwarded_callback(callback).is_some();
         let sig_exclusive = |p: &usize| {
-            let local = &self.f.locals[self.f.params[*p].0];
-            matches!(local.ty, tir::Ty::Ref { mutable: true, .. }) || local.by_ref && local.mutable
+            self.f.params.get(*p).is_some_and(|id| {
+                let local = &self.f.locals[id.0];
+                matches!(local.ty, tir::Ty::Ref { mutable: true, .. }) || local.by_ref && local.mutable
+            })
         };
         if forwarded && (origin.escapes() || !origin.direct.is_empty() && origin.direct.iter().all(sig_exclusive)) {
             return;
@@ -1149,7 +1171,8 @@ impl<'a> Analyzer<'a> {
                 }
                 origin
             }
-            // A closure call's second-class result derives from the closure value it was called through.
+            // CL6: a closure may return only input-derived views (or a static/empty view).
+            // Across erasure and generic inference conservatively join every view-carrying input.
             K::ClosureCall { callee, args, kind } => {
                 let environment = self.expr(callee);
                 let values: Vec<_> = args.iter().map(|a| self.expr(a)).collect();
@@ -1175,7 +1198,7 @@ impl<'a> Analyzer<'a> {
                     }
                 }
                 if e.ty.is_second_class() {
-                    let mut result = environment;
+                    let mut result = Origin::default();
                     for (i, a) in args.iter().enumerate() {
                         if a.ty.is_second_class() {
                             result.join(&values[i]);

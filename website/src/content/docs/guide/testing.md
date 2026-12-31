@@ -219,7 +219,8 @@ the full pending file.
 - **Selection & scheduling:** `--tag`, `--exclude-tag`, `#[only]` (rejected under `--ci`), `#[resource("name")]`,
   `#[serial]`, `--sequential`, `--fail-fast[=N]`, and `--shuffle[=seed]`.
 - **Skips & conditions:** `skip("reason")`, `assume(cond)?`, `#[only_if(os/arch/env/command)]`, `#[skip_if(...)]`,
-  `#[pass_env("VAR")]`, `--short` + `#[long]`, and `--fail-on-skip`.
+  `#[pass_env("VAR")]`, `--short` + `#[long]`, and `--fail-on-skip`. Runtime skips and assumptions also work
+  in `carrot test --target wasm32-browser`; the host runner records the reason without exposing the filesystem.
 - **Flaky & property tests:** `--repeat N`, `--repeat-until-fail`, `#[retries(n)]`, `--no-retries`,
   `--fail-on-flaky`, `--seed <n>`, and `#[property(cases: N)]` with `Arbitrary` / `Gen`.
 - **Virtual time, compile-fail, doc outputs, and mutation testing:** `#[virtual_time]` + `testing.advance(...)`,

@@ -1,0 +1,9 @@
+//@ compile-fail
+
+fn main() {
+    let read = |x: &i32|: &i32 { x }
+    let mut a = 1
+    let got = read(&a)
+    a = 2 //~ E0111
+    println((*got).to_string())
+}

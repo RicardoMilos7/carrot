@@ -1,0 +1,26 @@
+//@ run
+//> 7
+//> hello
+//> 9
+
+struct Entry {
+    values: List<i32>,
+}
+
+fn main() {
+    let entry = Entry { values: [7].to_list() }
+    let before = Option.Some(&entry)
+    let old = before.and_then(|e: &Entry| e.values.get(0))
+    println((*old.unwrap()).to_string())
+
+    let text = |s: str|: str { s }
+    println(text("hello"))
+
+    let choose = |value: &mut i32|: &mut i32 { value }
+    let mut counter = 2
+    {
+        let view = choose(&mut counter)
+        *view = 9
+    }
+    println(counter.to_string())
+}

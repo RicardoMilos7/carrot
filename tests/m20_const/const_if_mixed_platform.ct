@@ -13,9 +13,21 @@ fn choose(background: bool): i32 {
     }
 }
 
+fn choose_and(background: bool): i32 {
+    if target.arch != target.Arch.Wasm32 && background {
+        let queue = Channel<i32>.bounded(1)
+        queue.send(2).unwrap()
+        queue.recv().unwrap()
+    } else {
+        1
+    }
+}
+
 fn main() {
     assert_eq(choose(false), 1)
     let expected = if target.arch == target.Arch.Wasm32 { 1 } else { 2 }
     assert_eq(choose(true), expected)
+    assert_eq(choose_and(false), 1)
+    assert_eq(choose_and(true), expected)
     println("portable")
 }

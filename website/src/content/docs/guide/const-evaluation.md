@@ -72,8 +72,11 @@ fn main() {
 }
 ```
 
-There is no special syntax: any other `if`, including one on a local or a call of your own function, is an ordinary
-run-time `if`. An `if let` is never a compile-time condition. Because both branches are checked, the code for every
+There is no special syntax: conditions on locals and function calls normally run at run time. A pure
+short-circuit prefix can still decide a mixed condition: on a browser target,
+`if target.os == target.Os.Browser || !background { ... } else { ... }` keeps only the first branch and never
+evaluates `background`. A constant prefix that is neutral leaves the remaining condition to run at run time;
+a runtime left operand is never discarded for a constant on its right. An `if let` is never a compile-time condition. Because both branches are checked, the code for every
 platform must compile on every platform. `target.os` and `target.env`
 describe the [build target](/reference/cli/#building-for-another-platform), not the
 computer running Carrot. In particular, both iOS device and Simulator report

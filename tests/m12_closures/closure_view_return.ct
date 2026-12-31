@@ -1,7 +1,13 @@
 //@ compile-fail
 
-// A closure may not return a view: the result would borrow the capture record (CL9, E0171).
+// Captured or owned storage cannot escape through a callback result (CL6, E0171).
 fn main() {
-    let f = |s: str|: str { s } //~ E0171
-    println(f("x"))
+    let owned = |s: String|: str { s.as_str() } //~ E0171
+    let text = "capture".to_string()
+    let captured = |_: &String|: str { text.as_str() } //~ E0171
+    let captured_ref = |_: &String|: Option<&String> { Option.Some(&text) } //~ E0171
+    let local = |_: &String|: str {
+        let value = "local".to_string()
+        value.as_str() //~ E0171
+    }
 }
