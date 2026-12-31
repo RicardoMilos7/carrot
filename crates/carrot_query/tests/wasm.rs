@@ -78,8 +78,8 @@ fn main() {
 "#;
     let found = check(mixed);
     assert!(found.is_empty(), "{found:?}");
-    // The target itself must not make a truly reachable unsupported call disappear.
-    let reachable = mixed.replace("arch == Arch.Wasm32 || background", "background || arch == Arch.Wasm32");
+    // A truly reachable unsupported call must still be diagnosed.
+    let reachable = mixed.replace("arch == Arch.Wasm32 || background", "arch != Arch.Wasm32 || background");
     let found = check(&reachable);
     assert!(found.iter().any(|d| d.0 == "E0310"), "{found:?}");
 

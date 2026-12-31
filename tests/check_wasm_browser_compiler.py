@@ -251,10 +251,11 @@ def runtime_skips(carrot, profile, cwd, env):
                 and any(event.get("event") == "test_passed" for event in events), describe(result))
         result = run([*command, "--filter", "skip", "--fail-on-skip"], cwd=cwd, env=env)
         require(result.returncode == 1, describe(result))
-        junit = run([carrot, "test", "--offline", "-j", "1", *profile, *target,
-                     "--format", "junit", "--filter", "skip", source], cwd=cwd, env=env)
+        report = cwd / ("browser-skips.xml" if target else "native-skips.xml")
+        junit = run([*command, "--junit", report, "--filter", "skip"], cwd=cwd, env=env)
         success(junit)
-        require(b"<skipped" in junit.stdout and b"no browser display" in junit.stdout, describe(junit))
+        xml = report.read_bytes()
+        require(b"<skipped" in xml and b"no browser display" in xml, describe(junit))
         result = run([*command, "--filter", "exit without receipt"], cwd=cwd, env=env)
         require(result.returncode == 1 and b"test_failed" in result.stdout
                 and b"test_skipped" not in result.stdout, describe(result))

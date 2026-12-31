@@ -459,15 +459,27 @@ impl<'a> FnCx<'a> {
             let self_ty = self.self_ty.clone();
             let ty = match found {
                 TypeName::GenericAdt(g) => self.globals.generic_adt_type(
-                    g, name.span, args, self_ty.as_ref(), &self.subst, &self.bounds, self.module, self.diags,
+                    g,
+                    name.span,
+                    args,
+                    self_ty.as_ref(),
+                    &self.subst,
+                    &self.bounds,
+                    self.module,
+                    self.diags,
                 ),
                 TypeName::GenericAlias(a) => self.globals.generic_alias_type(
-                    a, name.span, args, self_ty.as_ref(), &self.subst, &self.bounds, self.module, self.diags,
+                    a,
+                    name.span,
+                    args,
+                    self_ty.as_ref(),
+                    &self.subst,
+                    &self.bounds,
+                    self.module,
+                    self.diags,
                 ),
                 _ => {
-                    self.diags.error(
-                        Code::NOT_A_GENERIC_TYPE, name.span, format!("`{}` is not a generic type", name.name),
-                    );
+                    self.diags.error(Code::NOT_A_GENERIC_TYPE, name.span, format!("`{}` is not a generic type", name.name));
                     Ty::Error
                 }
             };

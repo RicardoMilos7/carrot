@@ -5,8 +5,10 @@
 struct Fill {
     number: i32,
 }
-Fill: Clone {
-    fn clone(&self): Self { Self { number: self.number + 1 } }
+Fill : Clone {
+    fn clone(&self): Self {
+        Self { number: self.number + 1 }
+    }
 }
 
 fn totals(): i32 {
@@ -33,8 +35,7 @@ fn main() {
     println("clones: {CLONES} {clones()}")
 }
 
-
-struct Slot: Clone {
+struct Slot : Clone {
     owner: String,
     offset: i32,
 }

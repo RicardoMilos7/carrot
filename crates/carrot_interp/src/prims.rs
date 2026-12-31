@@ -660,7 +660,6 @@ impl<'p> Interp<'p, '_> {
         Ok(Value::Unit)
     }
 
-
     /// `__stdout_write_bytes`/`__stderr_write_bytes`: the elements of `e` as bytes.
     fn write_bytes_value(&mut self, e: &'p Expr, err: bool, span: Span) -> R<Value> {
         let what = if err { "writing to standard error" } else { "writing to standard output" };

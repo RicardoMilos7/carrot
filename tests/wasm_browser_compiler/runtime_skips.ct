@@ -16,7 +16,6 @@ test "exit without receipt" {
     process.exit(10)
 }
 
-
 test "context skip" (t: &mut TestContext) {
     t.cleanup(|| eprintln("cleanup ran"))
     t.skip("context was skipped")

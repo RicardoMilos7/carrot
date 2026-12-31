@@ -13,36 +13,35 @@ fn make_source(): Map<String, String> {
 fn main() {
     let source = make_source()
     let missing = Option.Some(17).and_then(|_: i32| {
-        let region = source.get(&"missing".to_string())?
-        Option.Some((*region).clone())
-    })
+            let region = source.get(&"missing".to_string())?
+            Option.Some((*region).clone())
+        })
     println(missing.is_none().to_string())
     let source = make_source()
     let found = Option.Some(17).and_then(|_: i32| {
-        let region = source.get(&"key".to_string())?
-        Option.Some((*region).clone())
-    })
+            let region = source.get(&"key".to_string())?
+            Option.Some((*region).clone())
+        })
     println(found.unwrap())
     let failed = Result<i32, String>.Ok(1).and_then(|_: i32| {
-        let n = Result<i32, String>.Err("bad".to_string())?
-        Result<String, String>.Ok(n.to_string())
-    })
+            let n = Result<i32, String>.Err("bad".to_string())?
+            Result<String, String>.Ok(n.to_string())
+        })
     println(failed.is_err().to_string())
     let success = Result<i32, String>.Ok(1).and_then(|_: i32| {
-        let n = Result<i32, String>.Ok(42)?
-        Result<String, String>.Ok(n.to_string())
-    })
+            let n = Result<i32, String>.Ok(42)?
+            Result<String, String>.Ok(n.to_string())
+        })
     println(success.unwrap())
 }
 
-
 fn owning(some: bool): Option<String> {
     Option.Some(1).and_then(|_: i32| {
-        let scratch = "owned cleanup".to_string()
-        let input: Option<String> = if some { Option.Some("yes".to_string()) } else { Option.None }
-        let text = input?
-        Option.Some(text + scratch.as_str())
-    })
+            let scratch = "owned cleanup".to_string()
+            let input: Option<String> = if some { Option.Some("yes".to_string()) } else { Option.None }
+            let text = input?
+            Option.Some(text + scratch.as_str())
+        })
 }
 
 test "inferred Option propagation drops owned locals and preserves concrete payloads" {

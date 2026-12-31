@@ -1,13 +1,13 @@
-struct Param: Clone, Serialize, Deserialize {
+struct Param : Clone, Serialize, Deserialize {
     name: String,
     value: String,
 }
 
-struct Picture: Clone, Serialize, Deserialize {
+struct Picture : Clone, Serialize, Deserialize {
     bytes: List<u8>,
 }
 
-struct Config: Clone, Serialize, Deserialize {
+struct Config : Clone, Serialize, Deserialize {
     date: u64,
     items: List<Param>,
     picture: Option<Picture>,

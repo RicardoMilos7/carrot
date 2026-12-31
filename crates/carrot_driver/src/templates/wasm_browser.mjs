@@ -498,11 +498,11 @@ export async function instantiate(source = DEFAULT_SOURCE, options = {}) {
         exit(code) { throw new GuestExit(code); },
         test_skip(ptr, len) {
             const bytes = span(ptr, len);
-            if (bytes === null) throw new RangeError("Invalid Carrot test skip reason");
+            if (bytes === null || len > MAX_BYTES) throw new RangeError("Invalid or oversized Carrot test skip reason");
             // Only a runner that explicitly supplied its own receipt sink can record a skipped test.
             // There is no guest filesystem path or environment operation.
             if (typeof options.testSkip === "function") options.testSkip(bytes.slice());
-            else stderr.write(encoder.encode("SKIP: " + new TextDecoder().decode(bytes) + "\n"));
+            else stderr.write(encoder.encode("SKIP: " + utf8.decode(bytes) + "\n"));
             throw new GuestExit(10);
         },
         call,

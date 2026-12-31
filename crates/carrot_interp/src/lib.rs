@@ -522,7 +522,6 @@ impl BodyCx<'_, '_, '_, '_> {
         e.kind = K::Bool(value);
         Some(value)
     }
-
 }
 
 impl VisitMut for BodyCx<'_, '_, '_, '_> {

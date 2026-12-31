@@ -2,5 +2,7 @@ struct Plain {
     value: i32,
 }
 Plain {
-    fn new(): Self { Self { value: 0 } }
+    fn new(): Self {
+        Self { value: 0 }
+    }
 }
