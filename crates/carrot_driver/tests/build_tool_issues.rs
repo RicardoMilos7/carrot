@@ -1478,7 +1478,7 @@ fn library_artifact_cross_build_excludes_native_only_tests() {
     assert!(lib.join("portable.ctlib").is_file());
     let app = root.join("app");
     write_file(&app.join("carrot.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nportable = { path = \"../portable\" }\n");
-    write_file(&app.join("src/main.ct"), "use portable\nfn main() { println(portable.answer()) }\n");
+    write_file(&app.join("src/main.ct"), "use portable\nfn main() { println(\"{portable.answer()}\") }\n");
     let consumer = carrot(&["build", "--target", cross, "--offline", "-o", "app.wasm"], &app, &home);
     assert!(consumer.status.success(), "{}", stderr(&consumer));
     assert!(app.join("app.wasm").is_file());
