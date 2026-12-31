@@ -142,13 +142,20 @@ VorbisCodebook {
     }
 }
 
-priv fn parse_codebook(br: &mut BitReaderLsb): Result<VorbisCodebook, AudioError> {
+priv fn parse_codebook(br: &mut BitReaderLsb, budget: &mut u64): Result<VorbisCodebook, AudioError> {
     let sync = br.read_u32(24)?
     if sync != 0x564342 {
         return Result.Err(AudioError.InvalidData(format("invalid Vorbis codebook sync: {sync}")))
     }
     let dims = br.read_u32(16)? as usize
     let entries = br.read_u32(24)? as usize
+    // A very small malicious ordered codebook can describe millions of
+    // decoded vectors. Bound the total expanded setup before allocations.
+    let estimate = entries as u64 * (32 * 12 + 8 + dims as u64 * 12)
+    if dims == 0 || entries == 0 || estimate > *budget {
+        return Result.Err(AudioError.Unsupported("Vorbis setup exceeds 128 MiB expanded codebook budget".to_string()))
+    }
+    *budget -= estimate
     let ordered = br.read_bit()?
     let mut lengths = List<u32>.with_capacity(entries)
     let mut e: usize = 0
@@ -1130,21 +1137,8 @@ priv fn vorbis_window_val(i: usize, half: usize): f64 {
     (f64.PI * 0.5 * s * s).sin()
 }
 
-/// Decodes an Ogg Vorbis audio file from raw bytes into an `AudioBuffer`.
-///
-/// ```carrot
-/// use audio.vorbis.decode_ogg_vorbis
-/// let bad = List<u8>.from([0, 1, 2, 3])
-/// assert(decode_ogg_vorbis(bad.as_slice()).is_err())
-/// ```
-fn decode_ogg_vorbis(data: [u8]): Result<AudioBuffer, AudioError> {
-    let packets = demux_ogg(data)?
-    if packets.len() < 3 {
-        return Result.Err(AudioError.InvalidData("Ogg stream has fewer than 3 Vorbis header packets".to_string()))
-    }
-
+priv fn parse_vorbis_setup(p0: [u8], p2: [u8]): Result<VorbisSetup, AudioError> {
     // Packet 0: Identification header
-    let p0 = packets[0].data.as_slice()
     if p0.len() < 30
         || p0[0] != 1
         || p0[1] != 118
@@ -1164,22 +1158,14 @@ fn decode_ogg_vorbis(data: [u8]): Result<AudioBuffer, AudioError> {
     let bs_byte = p0[28]
     let bs0 = (1 as usize) << (bs_byte & 0x0F)
     let bs1 = (1 as usize) << (bs_byte >> 4)
-    if channels == 0 || sample_rate == 0 || bs0 < 64 || bs1 > 8192 || bs0 > bs1 {
+    if channels == 0 || channels > 8 || sample_rate == 0 || bs0 < 64 || bs1 > 8192 || bs0 > bs1 {
         return Result.Err(AudioError.InvalidData("invalid Vorbis identification header parameters".to_string()))
     }
     if (p0[29] & 1) == 0 {
         return Result.Err(AudioError.InvalidData("Vorbis identification framing bit missing".to_string()))
     }
 
-    // Packet 1: Comment header
-    let p1 = packets[1].data.as_slice()
-    let mut metadata = AudioMetadata.empty()
-    if p1.len() >= 7 && p1[0] == 3 && p1[1] == 118 && p1[2] == 111 {
-        parse_vorbis_comment(p1[7..p1.len()], &mut metadata)
-    }
-
     // Packet 2: Setup header
-    let p2 = packets[2].data.as_slice()
     if p2.len() < 8
         || p2[0] != 5
         || p2[1] != 118
@@ -1193,9 +1179,10 @@ fn decode_ogg_vorbis(data: [u8]): Result<AudioBuffer, AudioError> {
     let mut br = BitReaderLsb.new(p2[7..p2.len()])
     let cb_count = (br.read_u32(8)? as usize) + 1
     let mut codebooks = List<VorbisCodebook>.with_capacity(cb_count)
+    let mut budget = 128 as u64 * 1024 * 1024
     let mut i: usize = 0
     while i < cb_count {
-        codebooks.push(parse_codebook(&mut br)?)
+        codebooks.push(parse_codebook(&mut br, &mut budget)?)
         i = i + 1
     }
     let time_count = (br.read_u32(6)? as usize) + 1
@@ -1253,53 +1240,59 @@ fn decode_ogg_vorbis(data: [u8]): Result<AudioBuffer, AudioError> {
         modes: modes,
     }
 
-    let mode_bits = ilog((setup.modes.len() as i64) - 1)
-    let mut prev_tail = List<List<f64>>.with_capacity(channels)
-    let mut c: usize = 0
-    while c < channels {
-        prev_tail.push(List<f64>.new())
-        c = c + 1
-    }
-    let mut have_prev = false
-    let mut prev_n: usize = 0
-    let mut samples = List<f32>.new()
-    let mut last_granule: i64 = -1
+    Result.Ok(setup)
+}
 
-    let mut pi: usize = 3
-    while pi < packets.len() {
-        let pkt = &packets[pi]
-        if pkt.granule_position >= 0 {
-            last_granule = pkt.granule_position
+/// Stateful Vorbis overlap-add decoder for independent bounded packet reads.
+struct VorbisPacketDecoder {
+    priv setup: VorbisSetup,
+    priv mode_bits: u32,
+    priv prev_tail: List<List<f64>>,
+    priv have_prev: bool,
+    priv prev_n: usize,
+    sample_rate: u32,
+    channels: usize,
+}
+VorbisPacketDecoder {
+    fn new(p0: [u8], p2: [u8]): Result<VorbisPacketDecoder, AudioError> {
+        let setup = parse_vorbis_setup(p0, p2)?
+        let channels = setup.channels
+        let sample_rate = setup.sample_rate
+        let mode_bits = ilog((setup.modes.len() as i64) - 1)
+        let mut prev_tail = List<List<f64>>.with_capacity(channels)
+        let mut c: usize = 0
+        while c < channels {
+            prev_tail.push(List<f64>.new())
+            c = c + 1
         }
-        if pkt.data.is_empty() {
-            pi = pi + 1
-            continue
+        let have_prev = false
+        let prev_n: usize = 0
+        Result.Ok(VorbisPacketDecoder { setup, mode_bits, prev_tail, have_prev, prev_n, sample_rate, channels })
+    }
+
+    /// Reset overlap history for exact replay from the first audio packet.
+    fn rewind(&mut self) {
+        self.have_prev = false
+        self.prev_n = 0
+        self.prev_tail.clear()
+        for _ in 0 as usize..self.channels {
+            self.prev_tail.push(List<f64>.new())
         }
-        let mut pbr = BitReaderLsb.new(pkt.data.as_slice())
-        let pkt_type = match pbr.read_bit() {
-            Result.Ok(b) => b,
-            Result.Err(_) => {
-                pi = pi + 1
-                continue
-            }
+    }
+
+    /// Append the PCM contribution of one complete audio packet.
+    fn decode(&mut self, data: [u8], samples: &mut List<f32>): Result<(), AudioError> {
+        let channels = self.channels
+        let mut pbr = BitReaderLsb.new(data)
+        if pbr.read_bit()? != 0 {
+            return Result.Err(AudioError.InvalidData("Vorbis audio packet type".to_string()))
         }
-        if pkt_type != 0 {
-            pi = pi + 1
-            continue
+        let mode_idx = pbr.read_u32(self.mode_bits)? as usize
+        if mode_idx >= self.setup.modes.len() {
+            return Result.Err(AudioError.InvalidData("Vorbis mode index".to_string()))
         }
-        let mode_idx = match pbr.read_u32(mode_bits) {
-            Result.Ok(m) => m as usize,
-            Result.Err(_) => {
-                pi = pi + 1
-                continue
-            }
-        }
-        if mode_idx >= setup.modes.len() {
-            pi = pi + 1
-            continue
-        }
-        let mode = setup.modes[mode_idx]
-        let n = if mode.blockflag != 0 { setup.bs1 } else { setup.bs0 }
+        let mode = self.setup.modes[mode_idx]
+        let n = if mode.blockflag != 0 { self.setup.bs1 } else { self.setup.bs0 }
         let n_half = n / 2
         let mut prev_flag: u32 = 0
         let mut next_flag: u32 = 0
@@ -1308,7 +1301,7 @@ fn decode_ogg_vorbis(data: [u8]): Result<AudioBuffer, AudioError> {
             next_flag = pbr.read_bit() orelse 0
         }
 
-        let mapping = &setup.mappings[mode.mapping]
+        let mapping = &self.setup.mappings[mode.mapping]
         let mut floor_curves = List<List<f64>>.with_capacity(channels)
         let mut no_residue = List<bool>.with_capacity(channels)
         let mut spectra = List<List<f64>>.with_capacity(channels)
@@ -1316,7 +1309,12 @@ fn decode_ogg_vorbis(data: [u8]): Result<AudioBuffer, AudioError> {
         while ch < channels {
             let sub = mapping.mux[ch]
             let f_idx = mapping.floor_map[sub]
-            let (nonzero, curve) = decode_floor_curve(&mut pbr, &setup.floors[f_idx], &setup.codebooks, n_half)
+            let (nonzero, curve) = decode_floor_curve(
+                &mut pbr,
+                &self.setup.floors[f_idx],
+                &self.setup.codebooks,
+                n_half,
+            )
             floor_curves.push(curve)
             no_residue.push(!nonzero)
             let mut sp = List<f64>.with_capacity(n_half)
@@ -1356,7 +1354,14 @@ fn decode_ogg_vorbis(data: [u8]): Result<AudioBuffer, AudioError> {
             }
             if !active.is_empty() {
                 let r_idx = mapping.residue_map[sm]
-                decode_residue(&mut pbr, &setup.residues[r_idx], &setup.codebooks, &active, n_half, &mut spectra)
+                decode_residue(
+                    &mut pbr,
+                    &self.setup.residues[r_idx],
+                    &self.setup.codebooks,
+                    &active,
+                    n_half,
+                    &mut spectra,
+                )
             }
             sm = sm + 1
         }
@@ -1398,14 +1403,22 @@ fn decode_ogg_vorbis(data: [u8]): Result<AudioBuffer, AudioError> {
         }
 
         // Multiply floor curve by residue spectrum and run IMDCT + window.
-        let left_win_start: usize = if mode.blockflag != 0 && prev_flag == 0 { n / 4 - setup.bs0 / 4 } else { 0 }
-        let left_win_end: usize = if mode.blockflag != 0 && prev_flag == 0 { n / 4 + setup.bs0 / 4 } else { n_half }
-        let right_win_start: usize = if mode.blockflag != 0 && next_flag == 0 {
-            3 * n / 4 - setup.bs0 / 4
+        let left_win_start: usize = if mode.blockflag != 0 && prev_flag == 0 { n / 4 - self.setup.bs0 / 4 } else { 0 }
+        let left_win_end: usize = if mode.blockflag != 0 && prev_flag == 0 {
+            n / 4 + self.setup.bs0 / 4
         } else {
             n_half
         }
-        let right_win_end: usize = if mode.blockflag != 0 && next_flag == 0 { 3 * n / 4 + setup.bs0 / 4 } else { n }
+        let right_win_start: usize = if mode.blockflag != 0 && next_flag == 0 {
+            3 * n / 4 - self.setup.bs0 / 4
+        } else {
+            n_half
+        }
+        let right_win_end: usize = if mode.blockflag != 0 && next_flag == 0 {
+            3 * n / 4 + self.setup.bs0 / 4
+        } else {
+            n
+        }
         let left_half = left_win_end - left_win_start
         let right_half = right_win_end - right_win_start
 
@@ -1452,17 +1465,17 @@ fn decode_ogg_vorbis(data: [u8]): Result<AudioBuffer, AudioError> {
             ch3 = ch3 + 1
         }
 
-        if have_prev {
-            let emit_frames = (prev_n + n) / 4
-            let prev_start = prev_n / 2
-            let left_skip: usize = if prev_n / 4 > n / 4 { 0 } else { n / 4 - prev_n / 4 }
+        if self.have_prev {
+            let emit_frames = (self.prev_n + n) / 4
+            let prev_start = self.prev_n / 2
+            let left_skip: usize = if self.prev_n / 4 > n / 4 { 0 } else { n / 4 - self.prev_n / 4 }
             let mut s: usize = 0
             while s < emit_frames {
                 let mut ch4: usize = 0
                 while ch4 < channels {
                     let tail_i = prev_start + s
-                    let pval = if tail_i < prev_tail[ch4].len() { prev_tail[ch4][tail_i] } else { 0.0 }
-                    let c_idx = if n / 4 > prev_n / 4 { left_skip + s } else { s }
+                    let pval = if tail_i < self.prev_tail[ch4].len() { self.prev_tail[ch4][tail_i] } else { 0.0 }
+                    let c_idx = if n / 4 > self.prev_n / 4 { left_skip + s } else { s }
                     let cval = if c_idx < cur_pcm[ch4].len() { cur_pcm[ch4][c_idx] } else { 0.0 }
                     samples.push((pval + cval) as f32)
                     ch4 = ch4 + 1
@@ -1471,10 +1484,48 @@ fn decode_ogg_vorbis(data: [u8]): Result<AudioBuffer, AudioError> {
             }
         }
 
-        prev_tail = cur_pcm
-        prev_n = n
-        have_prev = true
-        pi = pi + 1
+        self.prev_tail = cur_pcm
+        self.prev_n = n
+        self.have_prev = true
+        Result.Ok(())
+    }
+}
+
+/// Decodes an Ogg Vorbis audio file from raw bytes into an `AudioBuffer`.
+///
+/// ```carrot
+/// use audio.vorbis.decode_ogg_vorbis
+/// let bad = List<u8>.from([0, 1, 2, 3])
+/// assert(decode_ogg_vorbis(bad.as_slice()).is_err())
+/// ```
+fn decode_ogg_vorbis(data: [u8]): Result<AudioBuffer, AudioError> {
+    let packets = demux_ogg(data)?
+    if packets.len() < 3 {
+        return Result.Err(AudioError.InvalidData("Ogg stream has fewer than 3 Vorbis header packets".to_string()))
+    }
+
+    // Packet 1: Comment header
+    let p1 = packets[1].data.as_slice()
+    let mut metadata = AudioMetadata.empty()
+    if p1.len() >= 7 && p1[0] == 3 && p1[1] == 118 && p1[2] == 111 {
+        parse_vorbis_comment(p1[7..p1.len()], &mut metadata)
+    }
+
+    let mut decoder = VorbisPacketDecoder.new(packets[0].data.as_slice(), packets[2].data.as_slice())?
+    let channels = decoder.channels
+    let sample_rate = decoder.sample_rate
+    let mut samples = List<f32>.new()
+    let mut last_granule: i64 = -1
+    let mut pi: usize = 3
+    while pi < packets.len() {
+        let pkt = &packets[pi]
+        if pkt.granule_position >= 0 {
+            last_granule = pkt.granule_position
+        }
+        if !pkt.data.is_empty() {
+            let _ = decoder.decode(pkt.data.as_slice(), &mut samples)
+        }
+        pi += 1
     }
 
     if last_granule >= 0 {

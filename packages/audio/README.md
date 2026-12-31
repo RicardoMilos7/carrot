@@ -123,14 +123,21 @@ target/carrot_test_driver check_audio
 
 ### Streaming from a file
 
-For long native WAV and FLAC sources, use `FileDecoder` on a producer thread rather
+For long native WAV, FLAC, MP3 and Ogg Vorbis sources, use `FileDecoder` on a producer thread rather
 than loading the entire song with `decode_file`. The decoder works at the
 source sample rate, writes finite interleaved `f32` samples, and retains only
 32 KiB of encoded scratch regardless of WAV duration. FLAC retains a bounded
 encoded frame (at most 16 MiB), one decoded block (at most 65,535 frames ×
 8 channels), and at most 4,096 seek points. Accurate FLAC seeks verify frame
 headers and CRC; without a seek table, backwards seeks replay from the beginning.
-FLAC streams with unknown duration are scanned at open. The caller can keep
+FLAC streams with unknown duration are scanned at open. MP3 retains one
+MPEG frame, bounded bit reservoir and synthesis history; it reads Xing/LAME
+encoder delay and padding. Ogg Vorbis validates every Ogg page CRC and
+sequence, retains packets up to 1 MiB and bounds expanded codebook storage
+to 128 MiB; final granule sets the end boundary. Chained/multiplexed Ogg
+streams and format changes within MP3 are refused. MP3 and Vorbis duration
+scans never retain the complete source; backward seeks replay from the beginning
+so their CPU cost grows with distance. Run seeks on the feeder, not the callback. The caller can keep
 one output list and reuse its allocation. A read is bounded to 16,384 frames.
 
 ```carrot
@@ -150,5 +157,5 @@ Reads distinguish errors from short/zero EOF; a looping read wraps at the
 exact source-frame boundary. Stop requesting blocks to cancel a producer.
 These are synchronous seekable-file APIs, not real-time audio callbacks.
 Use the ring-buffer APIs to deliver decoded PCM to the device.
-Other compressed codecs are not yet supported; unsupported sources return
+Unsupported containers/codec variants return
 an error rather than invoking the unbounded whole-file decoder.

@@ -3,11 +3,14 @@
 priv use std.fs.File
 priv use std.rw.SeekFrom
 
-priv use bits.{BitReaderMsb, read_u16_be, read_u16_le, read_u24_be, read_u32_le, read_u64_be}
+priv use bits.{BitReaderMsb, crc32_ogg, read_u16_be, read_u16_le, read_u24_be, read_u32_le, read_u64_be}
 priv use convert.read_sample_f32
 priv use errors.AudioError
 priv use flac.{FlacSeekPoint, FlacStreamInfo, decode_flac_frame, parse_flac_headers}
+priv use mp3.{Mp3FrameDecoder, Mp3Header, parse_mp3_header, parse_xing_trim}
+priv use ogg.OggPacket
 priv use types.{AudioFormat, SampleFormat}
+priv use vorbis.VorbisPacketDecoder
 priv use wav.resolve_wav_format
 
 priv const CACHE_BYTES: usize = 32768
@@ -419,13 +422,465 @@ FlacFile {
     }
 }
 
+// MP3 frames depend on bit reservoir and synthesis history. Accurate backward
+// seeks replay from the beginning rather than resetting at an arbitrary header.
+priv struct Mp3File {
+    file: File,
+    end: u64,
+    audio_start: u64,
+    header: Mp3Header,
+    trim: u64,
+    frames: u64,
+    cursor: u64,
+    next_byte: u64,
+    next_frame: u64,
+    block_start: u64,
+    decoder: Mp3FrameDecoder,
+    bytes: List<u8>,
+}
+priv fn mp3_header(file: &mut File, offset: u64, bytes: &mut List<u8>): Result<Mp3Header, AudioError> {
+    read_at(file, offset, bytes, 4)?
+    parse_mp3_header(bytes.as_slice(), 0).ok_or(invalid("invalid MPEG Layer III frame header"))
+}
+priv fn same_mp3_format(a: Mp3Header, b: Mp3Header): bool {
+    a.sample_rate == b.sample_rate && a.channels == b.channels && a.mpeg_version == b.mpeg_version
+}
+Mp3File {
+    priv fn open(path: str): Result<Mp3File, AudioError> {
+        let mut file = File.open(path).map_err(|e| AudioError.Io(format("MP3 open: {}", e)))?
+        let size = file.seek(SeekFrom.End(0)).map_err(|e| AudioError.Io(format("MP3 size: {}", e)))?
+        let mut bytes = List<u8>.with_capacity(4096)
+        let mut start = 0 as u64
+        let mut end = size
+        if size >= 10 {
+            read_at(&mut file, 0, &mut bytes, 10)?
+            if bytes[0] == 73 && bytes[1] == 68 && bytes[2] == 51 {
+                let mut payload = 0 as u64
+                for i in 6 as usize..10 {
+                    if bytes[i] & 128 != 0 {
+                        return Result.Err(invalid("invalid ID3 size"))
+                    }
+                    payload = (payload << 7) | bytes[i] as u64
+                }
+                start = 10 + payload + (if bytes[5] & 16 != 0 { 10 } else { 0 })
+            }
+        }
+        if size >= 128 {
+            read_at(&mut file, size - 128, &mut bytes, 3)?
+            if bytes[0] == 84 && bytes[1] == 65 && bytes[2] == 71 {
+                end -= 128
+            }
+        }
+        if start >= end || end - start < 4 {
+            return Result.Err(invalid("MP3 has no audio frames"))
+        }
+        let header = mp3_header(&mut file, start, &mut bytes)?
+        if header.frame_bytes as u64 > end - start {
+            return Result.Err(invalid("truncated MP3 first frame"))
+        }
+        read_at(&mut file, start, &mut bytes, header.frame_bytes)?
+        let (delay, padding) = parse_xing_trim(bytes.as_slice(), 0, header)
+        let marker: usize = 4 + (if header.crc_absent { 0 } else { 2 }) + header.side_info_bytes
+        if marker + 4 <= bytes.len()
+            && (tag(bytes.as_slice(), marker, "Xing") || tag(bytes.as_slice(), marker, "Info")) {
+            start += header.frame_bytes as u64
+        }
+        // Count complete compatible frames without retaining an index or PCM.
+        let mut at = start
+        let mut total = 0 as u64
+        while at < end {
+            if end - at < 4 {
+                return Result.Err(invalid("truncated MP3 header"))
+            }
+            let h = mp3_header(&mut file, at, &mut bytes)?
+            if !same_mp3_format(header, h) || h.frame_bytes as u64 > end - at {
+                return Result.Err(invalid("truncated or incompatible MP3 frame"))
+            }
+            if total > u64.MAX - h.samples_per_frame as u64 {
+                return Result.Err(invalid("MP3 duration overflow"))
+            }
+            total += h.samples_per_frame as u64
+            at += h.frame_bytes as u64
+        }
+        let trim = if delay > 0 && ((delay + 529) as u64) < total { (delay + 529) as u64 } else { 0 }
+        let tail = if trim > 0 && padding > 529 && ((padding - 529) as u64) < total - trim {
+            (padding - 529) as u64
+        } else {
+            0
+        }
+        Result.Ok(Mp3File {
+            file,
+            end,
+            audio_start: start,
+            header,
+            trim,
+            frames: total - trim - tail,
+            cursor: 0,
+            next_byte: start,
+            next_frame: 0,
+            block_start: 0,
+            decoder: Mp3FrameDecoder.new(header.channels),
+            bytes,
+        })
+    }
+
+    priv fn rewind(&mut self) {
+        self.next_byte = self.audio_start
+        self.next_frame = 0
+        self.block_start = 0
+        self.decoder = Mp3FrameDecoder.new(self.header.channels)
+    }
+
+    priv fn ensure(&mut self, frame: u64): Result<(), AudioError> {
+        if frame < self.block_start {
+            self.rewind()
+        }
+        while frame >= self.next_frame {
+            if self.next_byte >= self.end {
+                return Result.Err(invalid("MP3 ended before declared duration"))
+            }
+            let h = mp3_header(&mut self.file, self.next_byte, &mut self.bytes)?
+            if !same_mp3_format(self.header, h) || h.frame_bytes as u64 > self.end - self.next_byte {
+                return Result.Err(invalid("invalid MP3 frame extent"))
+            }
+            read_at(&mut self.file, self.next_byte, &mut self.bytes, h.frame_bytes)?
+            let count = self.decoder.decode(self.bytes.as_slice(), 0, h)?
+            if count != h.samples_per_frame * h.channels {
+                return Result.Err(invalid("MP3 frame PCM length mismatch"))
+            }
+            self.block_start = self.next_frame
+            self.next_frame += h.samples_per_frame as u64
+            self.next_byte += h.frame_bytes as u64
+        }
+        Result.Ok(())
+    }
+
+    priv fn read(&mut self, out: &mut List<f32>, max_frames: usize, looping: bool): Result<usize, AudioError> {
+        let mut next = self.cursor
+        let mut left = max_frames
+        let channels = self.header.channels
+        out.clear()
+        if self.frames == 0 {
+            return Result.Ok(0)
+        }
+        while left > 0 {
+            if next == self.frames {
+                if !looping {
+                    break
+                }
+                next = 0
+            }
+            let raw = self.trim + next
+            if let Result.Err(e) = self.ensure(raw) {
+                out.clear()
+                self.rewind()
+                return Result.Err(e)
+            }
+            let n = (self.next_frame - raw).min(self.frames - next).min(left as u64) as usize
+            let start = (raw - self.block_start) as usize * channels
+            let mut finite = true
+            for sample in self.decoder.pcm_frame.as_slice()[start..start + n * channels] {
+                if !sample.is_finite() {
+                    finite = false
+                    break
+                }
+                out.push(sample)
+            }
+            if !finite {
+                out.clear()
+                self.rewind()
+                return Result.Err(invalid("non-finite MP3 sample"))
+            }
+            left -= n
+            next += n as u64
+        }
+        self.cursor = if looping && next == self.frames { 0 } else { next }
+        Result.Ok(max_frames - left)
+    }
+}
+
+// A page has <=255 laces and <=65,025 body bytes. Bound packets that
+// span pages as well, including malicious continued setup packets.
+priv const MAX_OGG_PACKET: usize = 1048576
+priv struct OggFileReader {
+    file: File,
+    size: u64,
+    next_byte: u64,
+    serial: u32,
+    seq: u32,
+    started: bool,
+    ended: bool,
+    page: List<u8>,
+    seg: usize,
+    seg_count: usize,
+    body: usize,
+    granule: i64,
+    flags: u8,
+}
+OggFileReader {
+    priv fn new(path: str): Result<OggFileReader, AudioError> {
+        let mut file = File.open(path).map_err(|e| AudioError.Io(format("Ogg open: {}", e)))?
+        let size = file.seek(SeekFrom.End(0)).map_err(|e| AudioError.Io(format("Ogg size: {}", e)))?
+        Result.Ok(OggFileReader {
+            file,
+            size,
+            next_byte: 0,
+            serial: 0,
+            seq: 0,
+            started: false,
+            ended: false,
+            page: List<u8>.with_capacity(65307),
+            seg: 0,
+            seg_count: 0,
+            body: 0,
+            granule: -1,
+            flags: 0,
+        })
+    }
+
+    priv fn rewind(&mut self) {
+        self.next_byte = 0
+        self.started = false
+        self.ended = false
+        self.seg = 0
+        self.seg_count = 0
+        self.page.clear()
+    }
+
+    priv fn next_page(&mut self, continued: bool): Result<bool, AudioError> {
+        if self.ended {
+            if self.next_byte != self.size || continued {
+                return Result.Err(invalid("trailing or incomplete Ogg stream"))
+            }
+            return Result.Ok(false)
+        }
+        if self.next_byte >= self.size || self.size - self.next_byte < 27 {
+            return Result.Err(invalid("Ogg stream has no complete final page"))
+        }
+        read_at(&mut self.file, self.next_byte, &mut self.page, 27)?
+        if !tag(self.page.as_slice(), 0, "OggS") || self.page[4] != 0 {
+            return Result.Err(invalid("invalid Ogg page header"))
+        }
+        let flags = self.page[5]
+        let serial = read_u32_le(self.page.as_slice(), 14)
+        let seq = read_u32_le(self.page.as_slice(), 18)
+        if (flags & 1 != 0) != continued || flags & 248 != 0 {
+            return Result.Err(invalid("invalid Ogg continuation"))
+        }
+        if !self.started {
+            if flags & 2 == 0 || seq != 0 {
+                return Result.Err(invalid("Ogg stream missing beginning"))
+            }
+            self.serial = serial
+            self.started = true
+        } else if serial != self.serial || seq != self.seq || flags & 2 != 0 {
+            return Result.Err(invalid("chained, multiplexed or discontinuous Ogg stream"))
+        }
+        self.seq = seq.wrapping_add(1)
+        self.flags = flags
+        self.granule = bits.read_u64_le(self.page.as_slice(), 6) as i64
+        let expected = read_u32_le(self.page.as_slice(), 22)
+        let n = self.page[26] as usize
+        if n == 0 || (27 + n) as u64 > self.size - self.next_byte {
+            return Result.Err(invalid("invalid Ogg lacing"))
+        }
+        read_at(&mut self.file, self.next_byte, &mut self.page, 27 + n)?
+        let mut length = 27 + n
+        for i in 0 as usize..n {
+            length += self.page[27 + i] as usize
+        }
+        if length as u64 > self.size - self.next_byte {
+            return Result.Err(invalid("truncated Ogg body"))
+        }
+        read_at(&mut self.file, self.next_byte, &mut self.page, length)?
+        for i in 22 as usize..26 {
+            self.page[i] = 0
+        }
+        if crc32_ogg(self.page.as_slice()) != expected {
+            return Result.Err(AudioError.ChecksumMismatch("Ogg page CRC".to_string()))
+        }
+        self.next_byte += length as u64
+        self.seg = 0
+        self.seg_count = n
+        self.body = 27 + n
+        self.ended = flags & 4 != 0
+        Result.Ok(true)
+    }
+
+    priv fn next_packet(&mut self): Result<Option<OggPacket>, AudioError> {
+        let mut data = List<u8>.new()
+        let mut continued = false
+        let mut bos = false
+        loop {
+            if self.seg == self.seg_count {
+                if !self.next_page(continued)? {
+                    return Result.Ok(Option.None)
+                }
+                if !continued {
+                    bos = self.flags & 2 != 0
+                }
+            }
+            let count = self.page[27 + self.seg] as usize
+            if count > MAX_OGG_PACKET - data.len() {
+                return Result.Err(invalid("Ogg packet exceeds 1 MiB"))
+            }
+            for b in self.page.as_slice()[self.body..self.body + count] {
+                data.push(b)
+            }
+            self.body += count
+            self.seg += 1
+            if count < 255 {
+                let last = self.seg == self.seg_count
+                return Result.Ok(Option.Some(OggPacket {
+                        data,
+                        granule_position: if last { self.granule } else { -1 },
+                        serial_number: self.serial,
+                        bos,
+                        eos: last && self.ended,
+                    }))
+            }
+            continued = true
+        }
+    }
+
+    priv fn required_packet(&mut self): Result<OggPacket, AudioError> {
+        self.next_packet()?.ok_or(invalid("missing Vorbis packet"))
+    }
+}
+priv struct VorbisFile {
+    source: OggFileReader,
+    decoder: VorbisPacketDecoder,
+    frames: u64,
+    cursor: u64,
+    block_start: u64,
+    next_frame: u64,
+    pcm: List<f32>,
+}
+VorbisFile {
+    priv fn open(path: str): Result<VorbisFile, AudioError> {
+        let mut source = OggFileReader.new(path)?
+        let ident = source.required_packet()?
+        let comment = source.required_packet()?
+        if comment.data.len() < 7 || comment.data[0] != 3 || comment.data[1] != 118 || comment.data[2] != 111 {
+            return Result.Err(invalid("missing Vorbis comments"))
+        }
+        let setup = source.required_packet()?
+        let decoder = VorbisPacketDecoder.new(ident.data.as_slice(), setup.data.as_slice())?
+        // The EOS page's granule position is the exact PCM duration. Scan
+        // bounded pages to verify the container and reject discontinuities.
+        let mut granule = -1 as i64
+        while let Option.Some(packet) = source.next_packet()? {
+            if packet.granule_position >= 0 {
+                if packet.granule_position < granule {
+                    return Result.Err(invalid("unordered Vorbis granules"))
+                }
+                granule = packet.granule_position
+            }
+            if packet.eos && packet.granule_position < 0 {
+                return Result.Err(invalid("missing final Vorbis granule"))
+            }
+        }
+        if granule < 0 {
+            return Result.Err(invalid("missing Vorbis duration"))
+        }
+        let mut result = VorbisFile {
+            source,
+            decoder,
+            frames: granule as u64,
+            cursor: 0,
+            block_start: 0,
+            next_frame: 0,
+            pcm: .new(),
+        }
+        result.rewind()?
+        Result.Ok(result)
+    }
+
+    priv fn rewind(&mut self): Result<(), AudioError> {
+        self.source.rewind()
+        for _ in 0..3 {
+            let _ = self.source.required_packet()?
+        }
+        self.decoder.rewind()
+        self.block_start = 0
+        self.next_frame = 0
+        self.pcm.clear()
+        Result.Ok(())
+    }
+
+    priv fn ensure(&mut self, frame: u64): Result<(), AudioError> {
+        if frame < self.block_start {
+            self.rewind()?
+        }
+        while frame >= self.next_frame {
+            let packet = self.source.required_packet()?
+            self.pcm.clear()
+            self.decoder.decode(packet.data.as_slice(), &mut self.pcm)?
+            let count = self.pcm.len() / self.decoder.channels
+            self.block_start = self.next_frame
+            if count as u64 > u64.MAX - self.next_frame {
+                return Result.Err(invalid("Vorbis duration overflow"))
+            }
+            self.next_frame += count as u64
+            if packet.eos && self.next_frame < self.frames {
+                return Result.Err(invalid("Vorbis ends before final granule"))
+            }
+        }
+        Result.Ok(())
+    }
+
+    priv fn read(&mut self, out: &mut List<f32>, max_frames: usize, looping: bool): Result<usize, AudioError> {
+        let mut next = self.cursor
+        let mut left = max_frames
+        let channels = self.decoder.channels
+        out.clear()
+        if self.frames == 0 {
+            return Result.Ok(0)
+        }
+        while left > 0 {
+            if next == self.frames {
+                if !looping {
+                    break
+                }
+                next = 0
+            }
+            if let Result.Err(e) = self.ensure(next) {
+                out.clear()
+                let _ = self.rewind()
+                return Result.Err(e)
+            }
+            let n = (self.next_frame - next).min(self.frames - next).min(left as u64) as usize
+            let start = (next - self.block_start) as usize * channels
+            let mut finite = true
+            for sample in self.pcm.as_slice()[start..start + n * channels] {
+                if !sample.is_finite() {
+                    finite = false
+                    break
+                }
+                out.push(sample)
+            }
+            if !finite {
+                out.clear()
+                let _ = self.rewind()
+                return Result.Err(invalid("non-finite Vorbis sample"))
+            }
+            left -= n
+            next += n as u64
+        }
+        self.cursor = if looping && next == self.frames { 0 } else { next }
+        Result.Ok(max_frames - left)
+    }
+}
+
 priv enum FileCodec {
     Empty,
     Wav(WaveFile),
     Flac(FlacFile),
+    Mp3(Mp3File),
+    Vorbis(VorbisFile),
 }
 
-/// An owned bounded-memory decoder for a seekable WAV or FLAC file.
+/// An owned bounded-memory decoder for a seekable WAV, FLAC, MP3 or Ogg Vorbis file.
 /// Output is finite, normalized interleaved f32 at the native rate and
 /// channel count. Feed small blocks off the real-time audio callback.
 struct FileDecoder {
@@ -437,10 +892,11 @@ struct FileDecoder {
     priv cursor: u64,
 }
 FileDecoder {
-    /// Open a regular RIFF/WAVE or FLAC file without loading the complete PCM.
+    /// Open a regular WAV, FLAC, MPEG Layer III or Ogg Vorbis file without loading the complete PCM.
     /// Supports classic PCM, IEEE float, A-law/mu-law, supported extensible
-    /// WAV and bounded FLAC frames. FLAC with unknown duration takes a bounded
-    /// memory scan at open. Other codecs are explicitly refused.
+    /// WAV, bounded FLAC blocks, MP3 with Xing/LAME trimming and single-stream
+    /// Ogg Vorbis with final granule trimming. Compressed formats may scan
+    /// headers at open; backward MP3/Vorbis seeks replay decoder history.
     fn open(path: str): Result<FileDecoder, AudioError> {
         let mut file = File.open(path).map_err(|e| AudioError.Io(format("audio open: {}", e)))?
         let mut head = List<u8>.with_capacity(4)
@@ -471,6 +927,38 @@ FileDecoder {
                 FileDecoder {
                     codec: FileCodec.Flac(flac),
                     kind: AudioFormat.Flac,
+                    rate,
+                    channel_count,
+                    frames,
+                    cursor: 0,
+                },
+            )
+        }
+        if (head[0] == 73 && head[1] == 68 && head[2] == 51) || parse_mp3_header(head.as_slice(), 0).is_some() {
+            let mp3 = Mp3File.open(path)?
+            let rate = mp3.header.sample_rate
+            let channel_count = mp3.header.channels as u16
+            let frames = mp3.frames
+            return Result.Ok(
+                FileDecoder {
+                    codec: FileCodec.Mp3(mp3),
+                    kind: AudioFormat.Mp3,
+                    rate,
+                    channel_count,
+                    frames,
+                    cursor: 0,
+                },
+            )
+        }
+        if tag(head.as_slice(), 0, "OggS") {
+            let vorbis = VorbisFile.open(path)?
+            let rate = vorbis.decoder.sample_rate
+            let channel_count = vorbis.decoder.channels as u16
+            let frames = vorbis.frames
+            return Result.Ok(
+                FileDecoder {
+                    codec: FileCodec.Vorbis(vorbis),
+                    kind: AudioFormat.OggVorbis,
                     rate,
                     channel_count,
                     frames,
@@ -532,6 +1020,20 @@ FileDecoder {
                 let result = flac.read(out, max_frames, looping)
                 self.cursor = flac.cursor
                 self.codec = FileCodec.Flac(flac)
+                result
+            }
+            FileCodec.Mp3(mut mp3) => {
+                mp3.cursor = self.cursor
+                let result = mp3.read(out, max_frames, looping)
+                self.cursor = mp3.cursor
+                self.codec = FileCodec.Mp3(mp3)
+                result
+            }
+            FileCodec.Vorbis(mut vorbis) => {
+                vorbis.cursor = self.cursor
+                let result = vorbis.read(out, max_frames, looping)
+                self.cursor = vorbis.cursor
+                self.codec = FileCodec.Vorbis(vorbis)
                 result
             }
             FileCodec.Empty => Result.Err(invalid("file decoder has no codec")),
@@ -658,4 +1160,97 @@ test "bounded FLAC file decode, seek and looping match the in-memory decoder" {
     assert_eq(reader.position(), 1)?
     drop(reader)
     std.fs.remove_file("stream.flac")?
+}
+
+#[skip_if(arch: "wasm32")]
+test "bounded MP3 file decode agrees on CBR and VBR delay, seek and loops" {
+    let cbr: [u8; 7567] = embed("fixtures/tone_stereo.mp3")
+    let mono: [u8; 5059] = embed("fixtures/tone_mono.mp3")
+    let vbr: [u8; 3956] = embed("fixtures/tone_vbr.mp3")
+    for encoded in [cbr.to_list(), mono.to_list(), vbr.to_list()] {
+        std.fs.write("stream.mp3", encoded.as_slice())?
+        let expected = mp3.decode_mp3(encoded.as_slice())?
+        let mut reader = FileDecoder.open("stream.mp3")?
+        let channels = expected.channels as usize
+        let frames = expected.samples.len() / channels
+        assert_eq(reader.channels(), expected.channels)?
+        assert_eq(reader.sample_rate(), expected.sample_rate)?
+        assert_eq(reader.frame_count(), frames as u64)?
+        let mut out = List<f32>.with_capacity(1500)
+        let mut frame = 0 as usize
+        loop {
+            let n = reader.read(&mut out, 751)?
+            if n == 0 {
+                break
+            }
+            for i in 0 as usize..n * channels {
+                assert(out[i] == expected.samples[frame * channels + i])?
+            }
+            frame += n
+        }
+        assert_eq(frame, frames)?
+        reader.seek(1200)?
+        assert_eq(reader.read(&mut out, 700)?, 700)?
+        for i in 0 as usize..700 * channels {
+            assert(out[i] == expected.samples[1200 * channels + i])?
+        }
+        reader.seek(frames as u64 - 1)?
+        assert_eq(reader.read(&mut out, 2, looping: true)?, 2)?
+        for i in 0 as usize..channels {
+            assert(out[i] == expected.samples[(frames - 1) * channels + i])?
+            assert(out[channels + i] == expected.samples[i])?
+        }
+        assert_eq(reader.position(), 1)?
+        drop(reader)
+        std.fs.remove_file("stream.mp3")?
+        std.fs.write("truncated.mp3", encoded.as_slice()[0..encoded.len() - 3])?
+        assert(FileDecoder.open("truncated.mp3").is_err())?
+        std.fs.remove_file("truncated.mp3")?
+    }
+}
+
+#[skip_if(arch: "wasm32")]
+test "bounded Ogg Vorbis packets agree on granule trim, seek and loops" {
+    let a: [u8; 4780] = embed("fixtures/tone_mono.ogg")
+    let b: [u8; 6079] = embed("fixtures/tone_stereo.ogg")
+    for encoded in [a.to_list(), b.to_list()] {
+        std.fs.write("stream.ogg", encoded.as_slice())?
+        let expected = vorbis.decode_ogg_vorbis(encoded.as_slice())?
+        let mut reader = FileDecoder.open("stream.ogg")?
+        let channels = expected.channels as usize
+        let frames = expected.samples.len() / channels
+        assert_eq(reader.channels(), expected.channels)?
+        assert_eq(reader.sample_rate(), expected.sample_rate)?
+        assert_eq(reader.frame_count(), frames as u64)?
+        let mut out = List<f32>.with_capacity(1500)
+        let mut frame = 0 as usize
+        loop {
+            let n = reader.read(&mut out, 751)?
+            if n == 0 {
+                break
+            }
+            for i in 0 as usize..n * channels {
+                assert(out[i] == expected.samples[frame * channels + i])?
+            }
+            frame += n
+        }
+        assert_eq(frame, frames)?
+        reader.seek(1200)?
+        assert_eq(reader.read(&mut out, 700)?, 700)?
+        for i in 0 as usize..700 * channels {
+            assert(out[i] == expected.samples[1200 * channels + i])?
+        }
+        reader.seek(frames as u64 - 1)?
+        assert_eq(reader.read(&mut out, 2, looping: true)?, 2)?
+        for i in 0 as usize..channels {
+            assert(out[i] == expected.samples[(frames - 1) * channels + i])?
+            assert(out[channels + i] == expected.samples[i])?
+        }
+        assert_eq(reader.position(), 1)?
+        drop(reader)
+        std.fs.remove_file("stream.ogg")?
+        std.fs.write("truncated.ogg", encoded.as_slice()[0..encoded.len() - 3])?
+        assert(FileDecoder.open("truncated.ogg").is_err())?
+        std.fs.remove_file("truncated.ogg")?
+    }
 }

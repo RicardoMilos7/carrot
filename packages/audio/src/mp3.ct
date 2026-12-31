@@ -30,7 +30,7 @@ use mp3_tables.{
 }
 use types.{AudioBuffer, AudioMetadata}
 
-priv struct Mp3Header : Copy, Clone, Debug {
+struct Mp3Header : Copy, Clone, Debug {
     mpeg_version: u8, // 1 = MPEG1, 2 = MPEG2, 3 = MPEG2.5
     layer: u8, // 3 = Layer III
     crc_absent: bool,
@@ -263,7 +263,7 @@ priv fn trim_latin1(slice: [u8]): String {
     s
 }
 
-priv fn parse_mp3_header(data: [u8], pos: usize): Option<Mp3Header> {
+fn parse_mp3_header(data: [u8], pos: usize): Option<Mp3Header> {
     if pos + 4 > data.len() {
         return Option.None
     }
@@ -1065,7 +1065,7 @@ priv fn synth_band_step(
     }
 }
 
-priv fn parse_xing_trim(data: [u8], frame_start: usize, hdr: Mp3Header): (usize, usize) {
+fn parse_xing_trim(data: [u8], frame_start: usize, hdr: Mp3Header): (usize, usize) {
     // Returns (encoder_delay, encoder_padding) if Xing/Info + LAME tag present.
     let xoff = frame_start + 4 + (if hdr.crc_absent { 0 } else { 2 }) + hdr.side_info_bytes
     if xoff + 12 > data.len() {
@@ -1106,6 +1106,199 @@ priv fn parse_xing_trim(data: [u8], frame_start: usize, hdr: Mp3Header): (usize,
         return (delay, pad)
     }
     (0, 0)
+}
+
+/// Reusable MPEG Layer III history for bounded frame-at-a-time decoding.
+/// Reset before decoding from an earlier independent start.
+struct Mp3FrameDecoder {
+    priv reservoir: List<u8>,
+    priv overlap: List<List<f32>>,
+    priv v_fifo: List<List<f32>>,
+    priv iscf_cache: List<List<i32>>,
+    priv d512: List<f32>,
+    pcm_frame: List<f32>,
+}
+Mp3FrameDecoder {
+    fn new(channels: usize): Mp3FrameDecoder {
+        let reservoir = List<u8>.new()
+        let mut overlap = List<List<f32>>.with_capacity(channels)
+        let mut v_fifo = List<List<f32>>.with_capacity(channels)
+        let mut iscf_cache = List<List<i32>>.with_capacity(channels)
+        let mut c_init: usize = 0
+        while c_init < channels {
+            let mut ov = List<f32>.with_capacity(32 * 18)
+            let mut j: usize = 0
+            while j < 576 {
+                ov.push(0.0)
+                j = j + 1
+            }
+            overlap.push(ov)
+            let mut vf = List<f32>.with_capacity(1024)
+            let mut k: usize = 0
+            while k < 1024 {
+                vf.push(0.0)
+                k = k + 1
+            }
+            v_fifo.push(vf)
+            let mut sc = List<i32>.with_capacity(40)
+            let mut s: usize = 0
+            while s < 40 {
+                sc.push(0)
+                s = s + 1
+            }
+            iscf_cache.push(sc)
+            c_init = c_init + 1
+        }
+
+        let d512 = build_full_d512()
+        let mut pcm_frame = List<f32>.with_capacity(1152 * channels)
+        let mut pf_init: usize = 0
+        while pf_init < 1152 * channels {
+            pcm_frame.push(0.0)
+            pf_init = pf_init + 1
+        }
+
+        Mp3FrameDecoder { reservoir, overlap, v_fifo, iscf_cache, d512, pcm_frame }
+    }
+
+    /// Decode one complete MPEG frame, preserving bit reservoir and synthesis history.
+    fn decode(&mut self, data: [u8], pos: usize, hdr: Mp3Header): Result<usize, AudioError> {
+        let frame_end = pos + hdr.frame_bytes
+        if frame_end > data.len() {
+            return Result.Err(AudioError.UnexpectedEof("truncated MP3 frame".to_string()))
+        }
+        let side_off = pos + 4 + (if hdr.crc_absent { 0 } else { 2 })
+        let main_off = side_off + hdr.side_info_bytes
+        if main_off > frame_end {
+            return Result.Err(AudioError.InvalidData("MP3 side data exceeds frame".to_string()))
+        }
+        let (main_data_begin, granules) = read_side_info(hdr, data, side_off)?
+        // Assemble main_data from bit reservoir tail + this frame's main_data slice.
+        let keep_start = if self.reservoir.len() > main_data_begin { self.reservoir.len() - main_data_begin } else { 0 }
+        let cur_len = frame_end - main_off
+        let mut main_buf = List<u8>.with_capacity((self.reservoir.len() - keep_start) + cur_len)
+        if self.reservoir.len() >= main_data_begin {
+            let mut r = keep_start
+            while r < self.reservoir.len() {
+                main_buf.push(self.reservoir[r])
+                r = r + 1
+            }
+        } else {
+            // Pad missing reservoir prefix with zeros on initial frames.
+            let miss = main_data_begin - self.reservoir.len()
+            let mut z: usize = 0
+            while z < miss {
+                main_buf.push(0)
+                z = z + 1
+            }
+            let mut r: usize = 0
+            while r < self.reservoir.len() {
+                main_buf.push(self.reservoir[r])
+                r = r + 1
+            }
+        }
+        let mut mb_i = main_off
+        while mb_i < frame_end {
+            main_buf.push(data[mb_i])
+            mb_i = mb_i + 1
+        }
+
+        let mut br = BitReaderMsb.from_list(main_buf, 0)
+        let gr_count = granules.len()
+        let mut g: usize = 0
+        while g < gr_count {
+            let mut ch_bufs = List<List<f32>>.with_capacity(hdr.channels)
+            let mut ist_pos = List<i32>.with_capacity(40)
+            let mut iz: usize = 0
+            while iz < 40 {
+                ist_pos.push(0)
+                iz = iz + 1
+            }
+            let mut ch: usize = 0
+            while ch < hdr.channels {
+                let gr = &granules[g][ch]
+                let start_bit = br.bit_pos()
+                let limit_bit = start_bit + (gr.part2_3_length as usize)
+                let mut scf = List<f32>.with_capacity(40)
+                let mut sz: usize = 0
+                while sz < 40 {
+                    scf.push(0.0)
+                    sz = sz + 1
+                }
+                let mut ch_iscf = self.iscf_cache[ch].clone()
+                decode_scalefactors(hdr, &mut br, gr, &mut scf, &mut ist_pos, &mut ch_iscf, ch)
+                self.iscf_cache[ch] = ch_iscf
+                let mut spec = List<f32>.with_capacity(576)
+                let mut bz: usize = 0
+                while bz < 576 {
+                    spec.push(0.0)
+                    bz = bz + 1
+                }
+                decode_huffman_granule(&mut br, gr, &scf, limit_bit, &mut spec)
+                ch_bufs.push(spec)
+                ch = ch + 1
+            }
+
+            if hdr.channels == 2 {
+                let mut lbuf = ch_bufs[0].clone()
+                let mut rbuf = ch_bufs[1].clone()
+                apply_ms_and_intensity(hdr, &granules[g][1], &mut lbuf, &mut rbuf, &ist_pos)
+                ch_bufs[0] = lbuf
+                ch_bufs[1] = rbuf
+            }
+
+            let mut ch2: usize = 0
+            while ch2 < hdr.channels {
+                let gr = &granules[g][ch2]
+                let mut buf = ch_bufs[ch2].clone()
+                reorder_short_blocks(gr, &mut buf)
+                let aa_bands: usize = if gr.block_type == 2 {
+                    if gr.mixed_block {
+                        1
+                    } else {
+                        0
+                    }
+                } else {
+                    31
+                }
+                antialias_granule(&mut buf, aa_bands)
+                imdct_granule(gr, &mut buf, &mut self.overlap[ch2])
+                let mut vf = self.v_fifo[ch2].clone()
+                let mut slot: usize = 0
+                while slot < 18 {
+                    synth_band_step(
+                        &self.d512,
+                        &mut vf,
+                        &buf,
+                        slot,
+                        &mut self.pcm_frame,
+                        g * 576 * hdr.channels + slot * 32 * hdr.channels,
+                        hdr.channels,
+                        ch2,
+                    )
+                    slot = slot + 1
+                }
+                self.v_fifo[ch2] = vf
+                ch2 = ch2 + 1
+            }
+            g = g + 1
+        }
+
+        // Update bit reservoir (retain last 512 bytes for MPEG-1).
+        self.reservoir = br.bytes
+        if self.reservoir.len() > 2048 {
+            let cut = self.reservoir.len() - 2048
+            let mut trimmed = List<u8>.with_capacity(2048)
+            let mut r = cut
+            while r < self.reservoir.len() {
+                trimmed.push(self.reservoir[r])
+                r = r + 1
+            }
+            self.reservoir = trimmed
+        }
+
+        Result.Ok(hdr.samples_per_frame * hdr.channels)
+    }
 }
 
 /// Decodes an MP3 (MPEG-1/2/2.5 Layer III) file from raw bytes into an `AudioBuffer`.
@@ -1155,37 +1348,7 @@ fn decode_mp3(data: [u8]): Result<AudioBuffer, AudioError> {
     let sample_rate = fh.sample_rate
     let channels = fh.channels
     let mut samples = List<f32>.new()
-    let mut reservoir = List<u8>.new()
-    let mut overlap = List<List<f32>>.with_capacity(channels)
-    let mut v_fifo = List<List<f32>>.with_capacity(channels)
-    let mut iscf_cache = List<List<i32>>.with_capacity(channels)
-    let mut c_init: usize = 0
-    while c_init < channels {
-        let mut ov = List<f32>.with_capacity(32 * 18)
-        let mut j: usize = 0
-        while j < 576 {
-            ov.push(0.0)
-            j = j + 1
-        }
-        overlap.push(ov)
-        let mut vf = List<f32>.with_capacity(1024)
-        let mut k: usize = 0
-        while k < 1024 {
-            vf.push(0.0)
-            k = k + 1
-        }
-        v_fifo.push(vf)
-        let mut sc = List<i32>.with_capacity(40)
-        let mut s: usize = 0
-        while s < 40 {
-            sc.push(0)
-            s = s + 1
-        }
-        iscf_cache.push(sc)
-        c_init = c_init + 1
-    }
-
-    let d512 = build_full_d512()
+    let mut decoder = Mp3FrameDecoder.new(channels)
     let mut trim_delay: usize = 0
     let mut trim_pad: usize = 0
     let mut frames_decoded: usize = 0
@@ -1196,13 +1359,6 @@ fn decode_mp3(data: [u8]): Result<AudioBuffer, AudioError> {
         trim_delay = xd
         trim_pad = xp
         pos = pos + fh.frame_bytes
-    }
-
-    let mut pcm_frame = List<f32>.with_capacity(1152 * channels)
-    let mut pf_init: usize = 0
-    while pf_init < 1152 * channels {
-        pcm_frame.push(0.0)
-        pf_init = pf_init + 1
     }
 
     while pos + 4 <= end_off {
@@ -1245,142 +1401,16 @@ fn decode_mp3(data: [u8]): Result<AudioBuffer, AudioError> {
             continue
         }
 
-        let (main_data_begin, granules) = match read_side_info(hdr, data, side_off) {
-            Result.Ok(v) => v,
+        let n_out = match decoder.decode(data, pos, hdr) {
+            Result.Ok(n) => n,
             Result.Err(_) => {
                 pos = frame_end
                 continue
             }
         }
-
-        // Assemble main_data from bit reservoir tail + this frame's main_data slice.
-        let keep_start = if reservoir.len() > main_data_begin { reservoir.len() - main_data_begin } else { 0 }
-        let cur_len = frame_end - main_off
-        let mut main_buf = List<u8>.with_capacity((reservoir.len() - keep_start) + cur_len)
-        if reservoir.len() >= main_data_begin {
-            let mut r = keep_start
-            while r < reservoir.len() {
-                main_buf.push(reservoir[r])
-                r = r + 1
-            }
-        } else {
-            // Pad missing reservoir prefix with zeros on initial frames.
-            let miss = main_data_begin - reservoir.len()
-            let mut z: usize = 0
-            while z < miss {
-                main_buf.push(0)
-                z = z + 1
-            }
-            let mut r: usize = 0
-            while r < reservoir.len() {
-                main_buf.push(reservoir[r])
-                r = r + 1
-            }
-        }
-        let mut mb_i = main_off
-        while mb_i < frame_end {
-            main_buf.push(data[mb_i])
-            mb_i = mb_i + 1
-        }
-
-        let mut br = BitReaderMsb.from_list(main_buf, 0)
-        let gr_count = granules.len()
-        let mut g: usize = 0
-        while g < gr_count {
-            let mut ch_bufs = List<List<f32>>.with_capacity(hdr.channels)
-            let mut ist_pos = List<i32>.with_capacity(40)
-            let mut iz: usize = 0
-            while iz < 40 {
-                ist_pos.push(0)
-                iz = iz + 1
-            }
-            let mut ch: usize = 0
-            while ch < hdr.channels {
-                let gr = &granules[g][ch]
-                let start_bit = br.bit_pos()
-                let limit_bit = start_bit + (gr.part2_3_length as usize)
-                let mut scf = List<f32>.with_capacity(40)
-                let mut sz: usize = 0
-                while sz < 40 {
-                    scf.push(0.0)
-                    sz = sz + 1
-                }
-                let mut ch_iscf = iscf_cache[ch].clone()
-                decode_scalefactors(hdr, &mut br, gr, &mut scf, &mut ist_pos, &mut ch_iscf, ch)
-                iscf_cache[ch] = ch_iscf
-                let mut spec = List<f32>.with_capacity(576)
-                let mut bz: usize = 0
-                while bz < 576 {
-                    spec.push(0.0)
-                    bz = bz + 1
-                }
-                decode_huffman_granule(&mut br, gr, &scf, limit_bit, &mut spec)
-                ch_bufs.push(spec)
-                ch = ch + 1
-            }
-
-            if hdr.channels == 2 {
-                let mut lbuf = ch_bufs[0].clone()
-                let mut rbuf = ch_bufs[1].clone()
-                apply_ms_and_intensity(hdr, &granules[g][1], &mut lbuf, &mut rbuf, &ist_pos)
-                ch_bufs[0] = lbuf
-                ch_bufs[1] = rbuf
-            }
-
-            let mut ch2: usize = 0
-            while ch2 < hdr.channels {
-                let gr = &granules[g][ch2]
-                let mut buf = ch_bufs[ch2].clone()
-                reorder_short_blocks(gr, &mut buf)
-                let aa_bands: usize = if gr.block_type == 2 {
-                    if gr.mixed_block {
-                        1
-                    } else {
-                        0
-                    }
-                } else {
-                    31
-                }
-                antialias_granule(&mut buf, aa_bands)
-                imdct_granule(gr, &mut buf, &mut overlap[ch2])
-                let mut vf = v_fifo[ch2].clone()
-                let mut slot: usize = 0
-                while slot < 18 {
-                    synth_band_step(
-                        &d512,
-                        &mut vf,
-                        &buf,
-                        slot,
-                        &mut pcm_frame,
-                        g * 576 * hdr.channels + slot * 32 * hdr.channels,
-                        hdr.channels,
-                        ch2,
-                    )
-                    slot = slot + 1
-                }
-                v_fifo[ch2] = vf
-                ch2 = ch2 + 1
-            }
-            g = g + 1
-        }
-
-        // Update bit reservoir (retain last 512 bytes for MPEG-1).
-        reservoir = br.bytes
-        if reservoir.len() > 2048 {
-            let cut = reservoir.len() - 2048
-            let mut trimmed = List<u8>.with_capacity(2048)
-            let mut r = cut
-            while r < reservoir.len() {
-                trimmed.push(reservoir[r])
-                r = r + 1
-            }
-            reservoir = trimmed
-        }
-
-        let n_out = hdr.samples_per_frame * hdr.channels
         let mut s_i: usize = 0
         while s_i < n_out {
-            samples.push(pcm_frame[s_i])
+            samples.push(decoder.pcm_frame[s_i])
             s_i = s_i + 1
         }
         frames_decoded = frames_decoded + 1
