@@ -297,7 +297,7 @@ fn describe<T>(x: &T): List<String> {
                 Option.Some(c) => String.from(c.name),
                 Option.None => String.from(f.name),
             }
-            out.push(format("{}={}", key, x.{f.name}))
+            out.push("{key}={x.{f.name}}")
         }
     }
     out

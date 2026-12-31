@@ -19,7 +19,7 @@ guide: [strings and formatting](https://ricardomilos7.github.io/carrot/guide/str
 | --- | --- |
 | Make an owned string | `String.from("x")`, `"x".to_string()`, `String.new()` |
 | Append | `s.push_str("x")`, `s.push('c')`, `s + "x"` (a new `String`) |
-| Interpolate | `"{name} has {n} items"` (a `String`) or `format("{} {}", a, b)` |
+| Interpolate | `"{name} has {n} items"` (already a `String`; no `format` call needed) or `format("{} {}", a, b)` for positional placeholders |
 | Split | `s.split(",")` (a `str` separator), `s.split_char(',')`, `s.split_whitespace()`, `s.lines()`; for one split point, `s.find_str("=")` then slice (there is no `split_once`) |
 | Trim | `s.trim()`, `trim_start()`, `trim_end()`, `strip_prefix("x")` (an `Option<str>`), `strip_suffix("x")` |
 | Search | `contains("x")`, `starts_with("x")`, `ends_with("x")`, `find('c')`, `find_str("x")` |
@@ -121,11 +121,17 @@ fn main() {
 
 - `{name}` and `{expr}` interpolate inside any string literal; `{x:?}` uses
   `Debug` (derive it with `: Debug`).
+- An interpolated literal with no positional placeholders is already a
+  `String`: `let version_path = "{absolute}/version.txt"` is the same as
+  `let version_path = format("{absolute}/version.txt")`. Do not wrap such a
+  literal in `format` just to get a `String`.
 - Specifiers follow `:`: `[[fill]align][+][#][0][width][.precision][type]`,
   such as `{name:>8}`, `{name:<8}`, `{n:04}`, `{ratio:.2}`, `{n:x}`, `{n:#b}`.
 - Positional `{}` placeholders work only in format calls (`println`,
   `format`, `print`, `eprintln`): `println("{} and {}", a, b)`. In a plain
-  literal a `{}` with no name is `E0191`.
+  literal a `{}` with no name is `E0191`. Use `format` when you need
+  positional placeholders or extra arguments; otherwise prefer inline
+  interpolation.
 - `print`/`println` write to standard output, `eprint`/`eprintln` to standard
   error. `println` takes a `str`: a `String` works, a `&String` does not
   (`println("{s}")` always works).
@@ -138,6 +144,8 @@ fn main() {
     println("[{name:>6}] [{name:<6}] [{count:04}] [{ratio:.2}] [{count:x}]")
     println("{} of {}", count, 10)
     let line = format("{}-{}", name, count)
-    eprintln("debug: {line:?}")
+    let version_path = "{name}/version.txt"
+    let same_path = format("{name}/version.txt")
+    eprintln("debug: {line:?} {same_path} {version_path}")
 }
 ```

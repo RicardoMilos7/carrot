@@ -250,7 +250,7 @@ struct Api : Controller {
 Api {
     #[post("/")]
     fn record(&self): String {
-        format("{}", self.visits.get().add())
+        "{self.visits.get().add()}"
     }
 }
 
