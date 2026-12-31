@@ -558,8 +558,11 @@ priv fn load_parts(opened: &Opened, assets: &List<Asset>, animated: bool, decode
         out.samplers.push(read_sampler(&sampler)?)
     }
     let required_basis = doc.required.contains(&"KHR_texture_basisu".to_string())
+    // All valid Basis profiles share one decoder ABI. Probe lazily, once per
+    // model, so thousands of texture objects do not reopen the same library.
+    let mut basis_decoder: Option<bool> = Option.None
     for texture in doc.textures.iter() {
-        out.textures.push(read_texture(&texture, &out.images, doc.samplers.len(), required_basis)?)
+        out.textures.push(read_texture(&texture, &out.images, doc.samplers.len(), required_basis, &mut basis_decoder)?)
     }
     for material in doc.materials.iter() {
         let loaded = read_material(&material, out.textures.len())?
@@ -993,10 +996,13 @@ priv fn read_sampler(source: &SamplerJson): Result<Sampler, GltfError> {
     Result.Ok(out)
 }
 
-priv fn read_texture(source: &TextureJson, images: &List<Image>, samplers: usize, required_basis: bool): Result<
-    Texture,
-    GltfError,
-> {
+priv fn read_texture(
+    source: &TextureJson,
+    images: &List<Image>,
+    samplers: usize,
+    required_basis: bool,
+    decoder: &mut Option<bool>,
+): Result<Texture, GltfError> {
     if source.sampler.is_some_and(|i: &usize| *i >= samplers) {
         return Result.Err(invalid("texture image or sampler index"))
     }
@@ -1026,7 +1032,15 @@ priv fn read_texture(source: &TextureJson, images: &List<Image>, samplers: usize
             if fallback.is_none() && !required_basis {
                 return Result.Err(invalid("KHR_texture_basisu without a core fallback must be required"))
             }
-            if metadata.can_decode_rgba() {
+            let available = match *decoder {
+                Option.Some(ready) => ready,
+                Option.None => {
+                    let ready = metadata.can_decode_rgba()
+                    *decoder = Option.Some(ready)
+                    ready
+                }
+            }
+            if available {
                 i
             } else if required_basis {
                 return Result.Err(invalid("required KHR_texture_basisu RGBA decoder unavailable"))

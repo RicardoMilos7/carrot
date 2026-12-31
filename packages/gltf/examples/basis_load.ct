@@ -1,0 +1,45 @@
+//! Repeated KHR_texture_basisu image references; no pixels are transcoded.
+use gltf.{Asset, load_model}
+
+fn main(): Result<()> {
+    let args = std.env.args()
+    assert(args.len() == 2)
+    let directory = args[1].as_str()
+    let source = fs.read("{directory}/basis-optional.gltf".as_str())?
+    let rich = fs.read("{directory}/rich.glb".as_str())?
+    let etc = fs.read("{directory}/etc1s-color.ktx2".as_str())?
+    let uastc = fs.read("{directory}/uastc-data.ktx2".as_str())?
+    let length = (rich[12] as usize) | ((rich[13] as usize) << 8)
+    let assets = List<Asset>.from([
+        Asset { uri: "mesh.bin".to_string(), bytes: rich[28 + length..rich.len()].to_list() },
+        Asset { uri: "etc1s-color.ktx2".to_string(), bytes: etc },
+        Asset { uri: "uastc-data.ktx2".to_string(), bytes: uastc },
+    ])
+    let reference = "{{\"source\":0,\"sampler\":0,\"extensions\":{{\"KHR_texture_basisu\":{{\"source\":1}}}}}}"
+    let extra: usize = 1022
+    let mut expanded = reference.to_string()
+    for _ in 0..extra {
+        expanded.push(',')
+        expanded.push_str(reference)
+    }
+    let json = str
+        .from_utf8(source.as_slice())?
+        .replace(reference, expanded.as_str())
+        .replace("\"metallicRoughnessTexture\":{{\"index\":1}}", "\"metallicRoughnessTexture\":{{\"index\":1023}}")
+    // Verify the exact same fixture, with 1,024 texture objects pointing to only
+    // three encoded images, on both the repeated-probe and hoisted-probe builds.
+    for _ in 0..7 {
+        let start = std.time.Instant.now()
+        let model = load_model(json.as_bytes(), &assets)?
+        let elapsed = start.elapsed().as_micros()
+        assert_eq(model.textures.len(), extra + 2)
+        assert_eq(model.images.len(), 3)
+        assert_eq(model.textures[0].image, 1)
+        // Keep base color / data reference for original material semantics;
+        // every inserted texture selects the same Basis color image.
+        assert_eq(model.textures[1022].image, 1)
+        assert_eq(model.textures[1023].image, 2)
+        println("{elapsed} us")
+    }
+    Result.Ok(())
+}
