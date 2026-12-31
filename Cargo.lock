@@ -212,6 +212,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "carrot_draco_provider"
+version = "0.14.0"
+dependencies = [
+ "draco-core",
+]
+
+[[package]]
 name = "carrot_driver"
 version = "0.14.0"
 dependencies = [
@@ -717,6 +724,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d4b8a88685455ed29a21542a33abd9cb6510b6b129abadabdcef0f4c55bc8f61"
 dependencies = [
  "litrs",
+]
+
+[[package]]
+name = "draco-core"
+version = "2.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6edb8d106f96b3fa749b43a07773a49c0bda93c364754caa54f85bf6f804c508"
+dependencies = [
+ "bytemuck",
 ]
 
 [[package]]

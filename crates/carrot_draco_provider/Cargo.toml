@@ -1,0 +1,15 @@
+[package]
+name = "carrot_draco_provider"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[lib]
+name = "carrot_draco"
+crate-type = ["cdylib"]
+
+[dependencies]
+draco-core = { version = "=2.7.0", default-features = false, features = ["decoder", "edgebreaker_valence_decode", "legacy_bitstream_decode"] }
+
+[dev-dependencies]
+draco-core = { version = "=2.7.0", default-features = false, features = ["encoder", "edgebreaker_valence_encode"] }
