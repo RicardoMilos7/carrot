@@ -249,7 +249,7 @@ dependencies = []
 name = "turnip"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:a53293e81e58229b605b1a62c4ce02ba756f97b9941da6612b50f7889c504069"
+checksum = "sha256:e27cc66768a862013190a47795edb0b40d5e24d7d3a9e9d03bab70c0a6703a06"
 dependencies = ["compress", "config", "cron", "crypto", "datetime", "db", "dotenv", "email", "http", "i18n", "json", "jwt", "log", "metrics", "mime", "oauth", "redis", "regex", "tempfile", "template", "tls", "url", "uuid", "websocket"]
 
 [[package]]

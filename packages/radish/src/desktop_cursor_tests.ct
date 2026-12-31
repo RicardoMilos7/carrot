@@ -32,10 +32,6 @@ priv fn drain_cursor_events() {
     while next_event(0).is_some() {}
 }
 
-priv fn win32_set_cursor(hwnd: u64) {
-    let _ = unsafe { SendMessageW(hwnd as usize, 0x0020, hwnd as usize, 0x02000001 as isize) }
-}
-
 #[
     only_if(env: "CARROT_UI_TEST_DESKTOP"),
     pass_env("CARROT_WINDOW_BACKEND"),
@@ -110,16 +106,16 @@ test "Win32 desktop cursor visibility is per-window and restores on focus loss a
     }
     drain_cursor_events()
     host.set_cursor(CursorIcon.Pointer).unwrap()
-    win32_set_cursor(hwnd)
+    let _ = unsafe { SendMessageW(hwnd as usize, 0x0020, hwnd as usize, 0x02000001 as isize) }
     let pointer = unsafe { GetCursor() }
     host.set_cursor_visible(false).unwrap()
-    win32_set_cursor(hwnd)
+    let _ = unsafe { SendMessageW(hwnd as usize, 0x0020, hwnd as usize, 0x02000001 as isize) }
     let hidden = unsafe { GetCursor() }
     host.set_cursor_visible(true).unwrap()
-    win32_set_cursor(hwnd)
+    let _ = unsafe { SendMessageW(hwnd as usize, 0x0020, hwnd as usize, 0x02000001 as isize) }
     let shown = unsafe { GetCursor() }
     host.set_cursor(CursorIcon.Text).unwrap()
-    win32_set_cursor(hwnd)
+    let _ = unsafe { SendMessageW(hwnd as usize, 0x0020, hwnd as usize, 0x02000001 as isize) }
     let text = unsafe { GetCursor() }
 
     // Hide, then report focus loss; polling the event restores visibility
@@ -137,7 +133,7 @@ test "Win32 desktop cursor visibility is per-window and restores on focus loss a
             break
         }
     }
-    win32_set_cursor(hwnd)
+    let _ = unsafe { SendMessageW(hwnd as usize, 0x0020, hwnd as usize, 0x02000001 as isize) }
     let after_blur = unsafe { GetCursor() }
 
     // The same restoration happens when the pointer leaves the window.
@@ -154,11 +150,11 @@ test "Win32 desktop cursor visibility is per-window and restores on focus loss a
             break
         }
     }
-    win32_set_cursor(hwnd)
+    let _ = unsafe { SendMessageW(hwnd as usize, 0x0020, hwnd as usize, 0x02000001 as isize) }
     let after_leave = unsafe { GetCursor() }
 
     host.set_cursor_visible(true).unwrap()
-    win32_set_cursor(hwnd)
+    let _ = unsafe { SendMessageW(hwnd as usize, 0x0020, hwnd as usize, 0x02000001 as isize) }
     assert(pointer != 0)?
     assert_eq(hidden, 0 as usize)?
     assert_eq(shown, pointer)?
