@@ -1,0 +1,5 @@
+//@ compile-fail
+fn main() {
+    let a = types.Plain<i32>.new() //~ E0180
+    let b = types.Missing<i32>.new() //~ E0002
+}

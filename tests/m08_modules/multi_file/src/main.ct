@@ -6,6 +6,7 @@
 //> square
 //> 9
 //> 10
+//> 13
 
 use math.{add, mul}
 use geometry.shapes as sh
@@ -27,4 +28,6 @@ fn main() {
     let b = sh.Boxed<Local>.new(Local { value: 10 })
     show(a.value.value)
     show(b.value.value)
+    let (pair, extra) = geometry.shapes.Pair<Local, i32>.make<i32>(Local { value: 5 }, 6, 2)
+    show(pair.first.value + pair.second + extra)
 }

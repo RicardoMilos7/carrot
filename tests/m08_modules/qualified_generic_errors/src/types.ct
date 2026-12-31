@@ -1,0 +1,6 @@
+struct Plain {
+    value: i32,
+}
+Plain {
+    fn new(): Self { Self { value: 0 } }
+}

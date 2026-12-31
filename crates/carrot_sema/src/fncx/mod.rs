@@ -448,7 +448,13 @@ impl<'a> FnCx<'a> {
             let prefix: Vec<String> = path[..path.len() - 1].iter().map(|i| i.name.clone()).collect();
             let module = self.globals.resolve_module_path(self.module, &prefix)?;
             let name = path.last().expect("nonempty path");
-            let found = self.globals.exported_type(module, &name.name)?;
+            let Some(found) = self.globals.exported_type(module, &name.name) else {
+                if self.globals.exported_value(module, &name.name).is_some() {
+                    return None;
+                }
+                self.diags.error(Code::UNKNOWN_NAME, name.span, format!("unknown type `{}`", name.name));
+                return Some(PathTy::Ty(Ty::Error));
+            };
             self.check_type_visibility(module, &name.name, name.span);
             let self_ty = self.self_ty.clone();
             let ty = match found {
