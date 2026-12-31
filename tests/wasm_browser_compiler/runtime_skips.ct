@@ -1,0 +1,15 @@
+test "direct skip" {
+    skip("no browser display")
+}
+
+test "assumption skip" {
+    assume(false, "faltó estado")?
+}
+
+test "empty skip" {
+    skip("")
+}
+
+test "exit without receipt" {
+    process.exit(10)
+}

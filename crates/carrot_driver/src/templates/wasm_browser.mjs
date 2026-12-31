@@ -502,7 +502,7 @@ export async function instantiate(source = DEFAULT_SOURCE, options = {}) {
             // Only a runner that explicitly supplied its own receipt sink can record a skipped test.
             // There is no guest filesystem path or environment operation.
             if (typeof options.testSkip === "function") options.testSkip(bytes.slice());
-            else stderr.write(encoder.encode("SKIP: " + decoder.decode(bytes) + "\n"));
+            else stderr.write(encoder.encode("SKIP: " + new TextDecoder().decode(bytes) + "\n"));
             throw new GuestExit(10);
         },
         call,

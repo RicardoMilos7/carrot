@@ -238,6 +238,23 @@ def failure_paths(carrot, node, profile, cwd, env):
         require(result.returncode > 0 and result.stdout == expected_stdout and diagnostic in result.stderr, describe(result))
 
 
+def runtime_skips(carrot, profile, cwd, env):
+    source = FIXTURES / "runtime_skips.ct"
+    for target in ((), TARGET):
+        command = [carrot, "test", "--offline", "-j", "1", *profile, *target, "--format", "json", source]
+        result = run([*command, "--filter", "skip"], cwd=cwd, env=env)
+        success(result)
+        events = [json.loads(line) for line in result.stdout.splitlines() if line.startswith(b"{")]
+        skipped = [event for event in events if event.get("event") == "test_skipped"]
+        require(len(skipped) == 3 and b"no browser display" in result.stdout
+                and "faltó estado".encode() in result.stdout, describe(result))
+        result = run([*command, "--filter", "skip", "--fail-on-skip"], cwd=cwd, env=env)
+        require(result.returncode == 1, describe(result))
+        result = run([*command, "--filter", "exit without receipt"], cwd=cwd, env=env)
+        require(result.returncode == 1 and b"test_failed" in result.stdout
+                and b"test_skipped" not in result.stdout, describe(result))
+
+
 def direct_cli_runs(carrot, profile, cwd, env):
     for relative in ("m09_stdlib/env_args.ct", "m09_stdlib/exit_code.ct", "m24_stdlib/io_stdout_write_bytes.ct"):
         case = parity_case(relative)
@@ -247,6 +264,7 @@ def direct_cli_runs(carrot, profile, cwd, env):
         path = ROOT / "tests" / relative
         tests_summary(carrot, path, selection, count, profile, (), cwd, env)
         tests_summary(carrot, path, selection, count, profile, TARGET, cwd, env)
+    runtime_skips(carrot, profile, cwd, env)
     allocator_leak(carrot, profile, (), cwd, env)
     allocator_leak(carrot, profile, TARGET, cwd, env)
 
