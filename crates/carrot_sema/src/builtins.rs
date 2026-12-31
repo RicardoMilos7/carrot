@@ -24,6 +24,7 @@ pub(crate) fn builtin(name: &str) -> Option<Builtin> {
         "__file_write" => Builtin::FileWrite,
         "__file_seek" => Builtin::FileSeek,
         "__file_size" => Builtin::FileSize,
+        "__file_metadata" => Builtin::FileMetadata,
         "__file_sync" => Builtin::FileSync,
         "__file_set_len" => Builtin::FileSetLen,
         "__file_close" => Builtin::FileClose,
@@ -291,7 +292,7 @@ pub(crate) fn builtin_sig(b: Builtin, globals: &Globals) -> Signature {
         }
         // `(size: u64, mode: u64, modified: i64, accessed: i64, flags: u64)`: the raw `stat` fields, which
         // `std` turns into `Metadata`.
-        Builtin::Metadata => globals.result_ty(
+        Builtin::Metadata | Builtin::FileMetadata => globals.result_ty(
             Ty::Tuple(vec![
                 Ty::Int(IntTy::U64),
                 Ty::Int(IntTy::U64),
@@ -469,7 +470,9 @@ pub(crate) fn builtin_sig(b: Builtin, globals: &Globals) -> Signature {
             ParamSig::plain(Ty::Int(IntTy::I64)),
             ParamSig::plain(Ty::Int(IntTy::I32)),
         ],
-        Builtin::FileSync | Builtin::FileClose | Builtin::FileSize => vec![ParamSig::plain(Ty::Int(IntTy::I32))],
+        Builtin::FileSync | Builtin::FileClose | Builtin::FileSize | Builtin::FileMetadata => {
+            vec![ParamSig::plain(Ty::Int(IntTy::I32))]
+        }
         Builtin::FileSetLen => {
             vec![ParamSig::plain(Ty::Int(IntTy::I32)), ParamSig::plain(Ty::Int(IntTy::U64))]
         }

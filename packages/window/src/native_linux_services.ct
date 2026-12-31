@@ -113,7 +113,8 @@ const KEY_MAX: u32 = 0x2ff
 const O_RDONLY: i32 = 0
 const O_NONBLOCK: i32 = 0x800
 const O_CLOEXEC: i32 = 0x80000
-const O_NOFOLLOW: i32 = 0x20000
+// Linux arm64's UAPI retains the ARM-compatible flag number.
+const O_NOFOLLOW: i32 = if arch == Arch.Aarch64 { 0x8000 } else { 0x20000 }
 const X_OK: i32 = 1
 const WNOHANG: i32 = 1
 const EINTR: i32 = 4

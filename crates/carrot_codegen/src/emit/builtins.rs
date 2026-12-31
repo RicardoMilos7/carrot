@@ -1610,13 +1610,17 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                 value = self.builder.build_insert_value(value, status, 2, "").map_err(llvm_err)?.into_struct_value();
                 return Ok(Some(value.into()));
             }
-            Builtin::Metadata => {
-                let (ptr, len) = self.str_parts(&args[0])?;
+            Builtin::Metadata | Builtin::FileMetadata => {
                 let raw = self.alloca(self.cx.i64_type().array_type(5).into(), "meta.raw")?;
-                let call = self
-                    .builder
-                    .build_call(self.rt.metadata, &[ptr.into(), len.into(), raw.into()], "")
-                    .map_err(llvm_err)?;
+                let call = if b == Builtin::FileMetadata {
+                    let fd = self.expr_mode(&args[0], Mode::Use)?;
+                    let fd = self.need_int(fd, &Ty::Int(tir::IntTy::I32));
+                    self.builder.build_call(self.rt.file_metadata, &[fd.into(), raw.into()], "")
+                } else {
+                    let (ptr, len) = self.str_parts(&args[0])?;
+                    self.builder.build_call(self.rt.metadata, &[ptr.into(), len.into(), raw.into()], "")
+                }
+                .map_err(llvm_err)?;
                 let status = call.try_as_basic_value().basic().expect("metadata returns a status").into_int_value();
                 let zero = self.cx.i32_type().const_zero();
                 let ok = self.builder.build_int_compare(IntPredicate::EQ, status, zero, "").map_err(llvm_err)?;

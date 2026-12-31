@@ -1848,6 +1848,7 @@ struct OpenOptions {
     fn read(&mut self, on: bool)                fn write(&mut self, on: bool)
     fn append(&mut self, on: bool)              fn truncate(&mut self, on: bool)
     fn create(&mut self, on: bool)              fn create_new(&mut self, on: bool)
+    fn no_follow(&mut self, on: bool)
     fn open(&self, path: str): Result<File, IoError>
 }
 
@@ -1855,6 +1856,7 @@ struct File {
     fn open(path: str): Result<File, IoError>          // `read` only
     fn create(path: str): Result<File, IoError>        // write, create, and truncate
     fn sync_all(&self): Result<(), IoError>
+    fn metadata(&self): Result<Metadata, IoError>
     fn set_len(&mut self, size: u64): Result<(), IoError>
     fn set_modified(&self, time: SystemTime): Result<(), IoError>
     fn copy_range_to(&mut self, source_offset: u64, destination: &mut File,
@@ -1881,6 +1883,14 @@ fn exists(path: str): bool
   implies `create` and fails when the file exists. A handle opened only for appending is opened for writing, and
   every write through it goes to the end whatever the position. Descriptors opened this way are private to the
   parent unless it explicitly redirects one into a child.
+- `no_follow(true)` (issue #2301) refuses a symbolic link or Windows reparse point in the last path component;
+  pathname resolution of parent components is unchanged. No check of the pathname is used to prove an open safe:
+  POSIX `O_NOFOLLOW` checks during open, and Win32 opens the reparse object itself and checks the resulting handle
+  before any requested truncation. A trailing filename separator is invalid in this mode; an unsupported target
+  returns `Unsupported`. This is not a rooted traversal policy.
+- `File.metadata()` uses the open descriptor, not the saved path, and returns the same fields as path metadata.
+  If a publisher moves or replaces the filename, an existing reader sees the old opened object's size and times;
+  a new open sees the replacement. Win32 descriptors allow other handles to request deletion or renaming.
 - A system failure is `IoError.Read` when the options only read and `IoError.Write` otherwise, and names the path
   the handle was opened with; a seek before the start is `IoError.Seek`.
 - `read` appends up to `max` bytes to the caller's list, growing it, and returns how many bytes it appended; `0` is

@@ -142,6 +142,8 @@ pub enum Builtin {
     FileSeek,
     /// `__file_size(fd)`: size of a regular open file, or an error.
     FileSize,
+    /// `__file_metadata(fd)`: the descriptor's size, mode, times and kind, or a native error code.
+    FileMetadata,
     /// `__file_sync(fd)`: makes the file's contents durable.
     FileSync,
     /// `__file_set_len(fd, size)`: truncates the file, or extends it with zeros.

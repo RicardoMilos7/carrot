@@ -739,7 +739,7 @@ impl<'p> Interp<'p, '_> {
             Builtin::RemoveDir => return Err(impure("removing a directory", span)),
             Builtin::RemoveFile => return Err(impure("removing a file", span)),
             Builtin::RenamePath => return Err(impure("renaming a path", span)),
-            Builtin::Metadata => return Err(impure("reading file metadata", span)),
+            Builtin::Metadata | Builtin::FileMetadata => return Err(impure("reading file metadata", span)),
             Builtin::Canonicalize => return Err(impure("resolving a path", span)),
             Builtin::Clock => return Err(impure("reading the clock", span)),
             Builtin::Entropy => return Err(impure("reading system entropy", span)),
