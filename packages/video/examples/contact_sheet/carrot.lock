@@ -25,14 +25,14 @@ dependencies = ["window_handles"]
 name = "images"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:ac7f0b9e14393ad7ddf8d5488827b39c5bccbf5540ae9aadd936d35a0c08500e"
+checksum = "sha256:2de4f45a8b2924d25427273b0f75d6d171c5fcf3f5cfbd3cc21a7facf221c36d"
 dependencies = ["compress", "gpu"]
 
 [[package]]
 name = "video"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:2946e0d2af2967b92ea1ed86d291c89510562c5691a4c490b7afcb7f456419f4"
+checksum = "sha256:4a6d1b5b7d89d09989cfc8486059e905c4fc0865cdda9023107b35d18936ab03"
 dependencies = ["images"]
 
 [[package]]

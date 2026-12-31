@@ -109,7 +109,7 @@ dependencies = ["datetime", "unicode"]
 name = "images"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:ac7f0b9e14393ad7ddf8d5488827b39c5bccbf5540ae9aadd936d35a0c08500e"
+checksum = "sha256:2de4f45a8b2924d25427273b0f75d6d171c5fcf3f5cfbd3cc21a7facf221c36d"
 dependencies = ["compress", "gpu"]
 
 [[package]]
@@ -170,7 +170,7 @@ dependencies = []
 name = "quic"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:4d17df76646961202bf2f80497f9935c7094bd306f2b1c796f8a7c3ba5d0571f"
+checksum = "sha256:ec4e2f8bdc17758b47fb994e1c79ac71e45025e4c686d7f53168cb780b1b6976"
 dependencies = ["crypto", "json"]
 
 [[package]]
