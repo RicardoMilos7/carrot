@@ -26,6 +26,7 @@ priv use native_common.{
     CW_DROP_BEGIN,
     CW_DROP_END,
     CW_DROP_FILE,
+    CW_FOCUS,
     CW_GEOM_DECORATED,
     CW_GEOM_FULLSCREEN,
     CW_GEOM_MAXIMIZED,
@@ -35,6 +36,7 @@ priv use native_common.{
     CW_HIT_CLIENT,
     CW_IMAGE_RGBA,
     CW_INITIAL_FULLSCREEN,
+    CW_LEAVE,
     CW_RESIZED,
     CW_SUBMITTED,
     CW_THEME,
@@ -95,6 +97,8 @@ struct CwhWindow : C, Copy {
     frame_width: i32,
     frame_height: i32,
     frames: usize,
+    cursor_icon: i32,
+    cursor_visible: i32,
 }
 
 struct CwhLoop : C, Copy {
@@ -115,7 +119,11 @@ struct CwhLoop : C, Copy {
     // The client sizes of a resize the user is still making, and the window they are for.
     sizes: [[i32; 2]; 64],
     size_count: usize,
+    size_next: usize,
     size_window: u64,
+    last_cursor_icon: i32,
+    last_cursor_visible: i32,
+    last_cursor_window: u64,
 }
 
 priv unsafe fn cwh_copy_title(title: CPtr<CChar>): CPtr<CChar> {
@@ -247,6 +255,7 @@ priv fn headless_create(ctx: CPtr<CVoid>, config: CPtr<CwConfig>): CPtr<CVoid> {
         (*w).topmost = if ((*config).flags & 32) != 0 { 1 } else { 0 }
         (*w).parent = 0
         (*w).scale = 1.0
+        (*w).cursor_visible = 1
         (*w).dark = (*lp).dark
         (*w).corners = (*config).corners
         (*w).outline = (*config).outline
@@ -390,11 +399,42 @@ priv fn headless_present(
     }
 }
 
-// What a desktop does while the user drags a window's edge: every size reaches the live hook, and only a size it did
-// not draw is left to the application as an event.
+// What a desktop does while the user drags a window's edge: with a live hook the whole drag runs inside one poll and
+// every size reaches the hook, with only a size it did not draw left to the application as an event. Without a hook
+// each size is applied by its own poll and becomes an ordinary resize event, so the application can draw it before
+// the drag goes on.
 priv unsafe fn cwh_resize_loop(lp: CPtr<CwhLoop>) {
+    if (*lp).size_count == 0 {
+        return
+    }
+    if (*lp).live.hook.is_null() {
+        let w = cwh_token(lp, (*lp).size_window)
+        if w.is_null() {
+            (*lp).size_count = 0
+            (*lp).size_next = 0
+            return
+        }
+        let i = (*lp).size_next
+        let size = (*lp).sizes[i]
+        (*lp).size_next += 1
+        if (*lp).size_next >= (*lp).size_count {
+            (*lp).size_count = 0
+            (*lp).size_next = 0
+        }
+        if headless_size(lp as CPtr<CVoid>, w as CPtr<CVoid>, size[0], size[1]) == 0 {
+            return
+        }
+        let mut event: CwEvent = cw_zero_event()
+        event.window = (*w).token
+        event.kind = CW_RESIZED
+        event.a = (*w).width
+        event.b = (*w).height
+        let _ = cwh_push_event(lp, (&mut event) as CPtr<CwEvent>)
+        return
+    }
     let count = (*lp).size_count
     (*lp).size_count = 0
+    (*lp).size_next = 0
     for i in 0..count {
         let w = cwh_token(lp, (*lp).size_window)
         if w.is_null() {
@@ -431,6 +471,7 @@ priv fn headless_drag_sizes(ctx: CPtr<CVoid>, window: u64, sizes: CPtr<i32>, cou
         }
         (*lp).size_window = window
         (*lp).size_count = count
+        (*lp).size_next = 0
         1
     }
 }
@@ -814,12 +855,64 @@ priv fn headless_dialog(
 
 priv fn headless_cursor(ctx: CPtr<CVoid>, owner: CPtr<CVoid>, icon: i32, visible: i32, grab: i32): i32 {
     unsafe {
-        let _ = ctx as usize
-        let _ = owner as usize
-        let _ = icon
-        let _ = visible
-        let _ = grab
+        let lp = ctx as CPtr<CwhLoop>
+        let w = cwh_live(lp, owner)
+        if w.is_null() {
+            return cw_fail_str("Invalid headless cursor window")
+        }
+        if icon < 0 || icon > 21 || grab < 0 || grab > 2 {
+            return cw_fail_str("Invalid headless cursor request")
+        }
+        let shown = if visible != 0 { 1 } else { 0 }
+        (*w).cursor_icon = icon
+        (*w).cursor_visible = shown
+        (*lp).last_cursor_icon = icon
+        (*lp).last_cursor_visible = shown
+        (*lp).last_cursor_window = (*w).token
         1
+    }
+}
+
+priv fn headless_cursor_state(window: CPtr<CVoid>, out: CPtr<i32>): i32 {
+    unsafe {
+        let w = window as CPtr<CwhWindow>
+        if w.is_null() || out.is_null() {
+            return 0
+        }
+        *out = (*w).cursor_icon
+        *(out + 1) = (*w).cursor_visible
+        1
+    }
+}
+
+priv fn headless_last_cursor(ctx: CPtr<CVoid>, out: CPtr<i32>): i32 {
+    unsafe {
+        let lp = ctx as CPtr<CwhLoop>
+        if lp.is_null() || out.is_null() {
+            return 0
+        }
+        *out = (*lp).last_cursor_icon
+        *(out + 1) = (*lp).last_cursor_visible
+        if (*lp).last_cursor_window != 0 {
+            1
+        } else {
+            0
+        }
+    }
+}
+
+priv fn headless_event(ctx: CPtr<CVoid>, window: CPtr<CVoid>, kind: i32, a: i32): i32 {
+    unsafe {
+        let lp = ctx as CPtr<CwhLoop>
+        let w = cwh_live(lp, window)
+        if w.is_null() || (kind != CW_FOCUS && kind != CW_LEAVE) {
+            return 0
+        }
+        let mut event: CwEvent = cw_zero_event()
+        event.window = (*w).token
+        event.kind = kind
+        event.a = a
+        cwh_push_event(lp, (&mut event) as CPtr<CwEvent>)
     }
 }
 

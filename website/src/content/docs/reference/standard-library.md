@@ -270,9 +270,14 @@ fn main() {
 ## Serialization
 
 The serialization framework (`std.serialize`): `Serialize` and `Deserialize`, derives for structs and enums, and the
-format-side serializers. The `json` and `toml` official packages build on it. See
+format-side serializers. The `json` and `toml` official packages build on it. Sequence readers wrap element errors
+with their index and map readers wrap value errors with their key; `Option` adds no `Some` segment to a path, and
+struct-variant paths use field names even though the payload is positional. A format with source positions overrides
+`Deserializer.unknown_field` so an unknown field carries its line and column; JSON does. See
 [packages and modules](/guide/packages-and-modules/). For unknown-shape JSON, `json.Document` and `json.Value` provide
 a bounded owned tree with exact number text and read-only RFC 6901 pointers; see [working with JSON](/packages/json/).
+`i128` and `u128` do not implement `Serialize` or `Deserialize`: the data model has no 128-bit integer, so generic
+serialization refuses them at the call site.
 
 Derived `Serialize` and `Deserialize` impls read annotations from `std.serialize`:
 

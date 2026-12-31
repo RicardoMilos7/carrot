@@ -4,7 +4,8 @@
 //! levels:
 //!
 //! - **Whole files:** `probe`, `transcode`, `remux`, `extract_audio`, `thumbnail`, `read_audio`, `VideoReader` for the
-//!   pictures of a video, and `VideoWriter` for a video of pictures and samples.
+//!   pictures of a video, `PlaybackSession` for bounded, clock-driven playback of both tracks, and `VideoWriter` for a
+//!   video of pictures and samples.
 //! - **Parts:** `Input` and `Output` for packets, `Decoder` and `Encoder`, `FilterGraph` and `PacketFilter`, `Scaler`
 //!   and `Resampler`, `SubtitleDecoder` and `SubtitleEncoder`. Frames, packets, and all else are freed by themselves.
 //! - **Everything else:** `video.registry` lists what the loaded FFmpeg has, and `video.raw` is its whole C API.
@@ -37,6 +38,7 @@ use library.{Version, is_available, version}
 use options.Options
 use output.{Output, OutputOptions}
 use packet.Packet
+use playback.{PlaybackAudio, PlaybackEvent, PlaybackFrame, PlaybackOpening, PlaybackOptions, PlaybackSession}
 use raw
 use reader.{MediaInfo, Picture, ReaderOptions, VideoReader, probe, read_audio, thumbnail}
 use registry

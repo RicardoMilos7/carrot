@@ -1,0 +1,28 @@
+//@ run
+//> u128 Serialize false Deserialize false
+//> i128 Serialize false Deserialize false
+//> u64 Serialize true Deserialize true
+//> i64 Serialize true Deserialize true
+//> List<u128> false
+//> Option<u128> false
+//> [u128; 2] false
+//> (u64, i128) false
+//> (u64, i64) true
+
+// The serialization data model has no 128-bit integer (spec/int128.md, I128-12), so `i128` and `u128` do not
+// implement `Serialize` or `Deserialize` (spec/serialization.md, SER2 and SER14), while the narrower integers and
+// containers of them do.
+
+use std.serialize.{Deserialize, Serialize}
+
+fn main() {
+    println(format("u128 Serialize {} Deserialize {}", implements<u128, Serialize>(), implements<u128, Deserialize>()))
+    println(format("i128 Serialize {} Deserialize {}", implements<i128, Serialize>(), implements<i128, Deserialize>()))
+    println(format("u64 Serialize {} Deserialize {}", implements<u64, Serialize>(), implements<u64, Deserialize>()))
+    println(format("i64 Serialize {} Deserialize {}", implements<i64, Serialize>(), implements<i64, Deserialize>()))
+    println("List<u128> {}", implements<List<u128>, Serialize>())
+    println("Option<u128> {}", implements<Option<u128>, Serialize>())
+    println("[u128; 2] {}", implements<[u128; 2], Serialize>())
+    println("(u64, i128) {}", implements<(u64, i128), Deserialize>())
+    println("(u64, i64) {}", implements<(u64, i64), Deserialize>())
+}

@@ -23,7 +23,7 @@ use radish.{
 }
 
 priv const USAGE: str = "Usage: doctor [--gpu | --accesskit | --window [auto|software|gpu] | --help]"
-priv const GPU_HELP: str = "Check the GPU driver, the pinned wgpu-native provider and CARROT_WGPU_LIBRARY. Use --window software to isolate the window."
+priv const GPU_HELP: str = "Check the GPU driver, Carrot's wgpu provider (carrot_gpu_provider, built by packages/gpu/tools/provider.py) and CARROT_WGPU_LIBRARY. Use --window software to isolate the window."
 priv const WINDOW_HELP: str = "Check for an active display session and any CARROT_WINDOW_BACKEND setting. Omit --window for an offscreen check."
 
 priv enum Probe : Copy, Clone, Eq, Debug {

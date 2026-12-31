@@ -53,6 +53,7 @@ use data_table.{
     TableRange,
     TableRangeError,
     TableRow,
+    TableRowSelection,
     TableSortColumn,
     TableSortKey,
 }
@@ -292,6 +293,7 @@ use tree.{
     Limits,
     Rect,
     Semantic,
+    TableRowState,
     Track,
     button,
     checkbox,
@@ -320,7 +322,7 @@ use tree.{
 use tree_find.{TreeFind, TreeFindEvent}
 use ui_locale.{LayoutDirection, UiLocale, UiText}
 use update_preview.{ReleaseChannel, UpdatePreview, UpdatePreviewStatus}
-use video_surface.{VideoOffer, VideoSurface}
+use video_surface.{VideoOffer, VideoSurface, VideoSurfaceError}
 use view_context.{ContextError, ViewContext}
 use widgets.{
     Choice,

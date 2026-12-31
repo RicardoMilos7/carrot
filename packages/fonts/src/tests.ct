@@ -555,3 +555,46 @@ test "hinting configuration preserves embedded masks and is fixed before cache o
         assert_eq(cache.get(id).coverage, baseline.coverage)?
     }
 }
+
+test "Carrot Sans draws missing scripts with system faces in the same line" {
+    let font = Font.sans(20.0)
+    let system = Font.system(20.0)
+    let samples = [('م', "سلام"), ('漢', "漢字"), ('क', "क्षि"), ('ก', "สวัสดี")]
+    for (probe, word) in samples {
+        if system.has_glyph(probe) {
+            assert(font.has_glyph(probe))?
+            let run = font.shape(word)
+            assert(!run.glyphs.is_empty())?
+            let mut ink: usize = 0
+            for glyph in run.glyphs {
+                assert((glyph.id & 0x40000000) != 0)?
+                let mask = font.rasterize(glyph.id)
+                assert(!mask.coverage.is_empty())?
+                ink += total(&mask)
+            }
+            assert(ink > 0)?
+            let mixed = format("A {word} 12")
+            assert_eq(font.measure(mixed.as_str()), font.shape(mixed.as_str()).width)?
+            let rows = font.wrap(mixed.as_str(), 28.0)
+            assert(rows.len() > 1)?
+            for row in rows {
+                let part = mixed.as_str()[row.start..row.end]
+                assert_eq(row.width, font.measure(part))?
+            }
+        }
+    }
+    if system.has_glyph('س') {
+        assert(font.has_glyph('س'))?
+        let isolated = font.shape("س").glyphs[0].id
+        let initial = font.shape("س\u{200d}").glyphs[0].id
+        let final_form = font.shape("\u{200d}س").glyphs[0].id
+        let medial = font.shape("\u{200d}س\u{200d}").glyphs[0].id
+        assert(isolated != initial && isolated != final_form && isolated != medial)?
+        assert(initial != final_form && initial != medial && final_form != medial)?
+        assert_eq(font.shape("سلام").glyphs.len(), 3)?
+    }
+    if system.has_glyph('क') {
+        assert(font.has_glyph('क'))?
+        assert_eq(font.shape("क्षि").glyphs.len(), 2)?
+    }
+}

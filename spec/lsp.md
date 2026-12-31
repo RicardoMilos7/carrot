@@ -78,7 +78,8 @@ The memo of the query library means an edit re-checks only the bodies it can aff
 reused, not checked again, after an edit of the package that uses it (`carrot/status` reports the bodies the last
 analysis checked). Workspace folders can be added and removed (`workspace/didChangeWorkspaceFolders`); a removed
 folder's packages are dropped unless a file of theirs is open. The server registers a watcher for `**/*.ct`,
-`**/carrot.toml`, `**/carrot.lock`, `**/carrot.foreign.lock`, and the foreign binding indexes when the client allows
+`**/carrot.toml`, `**/carrot.lock`, `**/carrot.foreign.lock`, `**/build.key`, and the foreign binding indexes when
+the client allows
 dynamic registration: a module created or deleted on disk reloads its package, a changed manifest reloads the packages
 that use it, and a changed file that is not open replaces its text.
 
@@ -89,6 +90,16 @@ dependency) reloads nothing in it, and a dependency's own lockfile never counts.
 again. A reload keeps the text of open documents. Tests (`tests/lockfile.rs`):
 `a_new_pin_reloads_only_the_members_that_use_it`, `a_lockfile_can_be_deleted_broken_and_created_again`,
 `a_dependencys_own_lockfile_does_not_count`.
+
+Build-script output (`spec/build-scripts.md`, BS4) is part of the package database: the server loads the modules
+under the latest valid `<package>/target/carrot/<profile>/src` without running `build.ct` or writing generated files.
+It prefers a valid debug output and falls back to release. An output is valid when its `build.key` matches the current
+script, manifest, target, declared inputs, and generated files, so a failed, partial, or stale run is not used. A change
+to the build key, generated modules, `build.ct`, or the target-dir configuration reloads the package; clients that miss
+watch events catch up through the bounded metadata probe. Tests (`tests/build_scripts.rs`):
+`generated_modules_resolve_refresh_when_replaced_and_disappear_when_removed`,
+`invalid_debug_output_falls_back_to_release_and_debug_takes_over_when_rebuilt`; driver test `build_scripts_lsp.rs`:
+`live_editor_loads_modules_generated_by_a_real_build_script`.
 
 An official package needs no manifest entry (`spec/packages.md`, PKG15), so the server loads it the way the compiler
 does: it scans the package's sources for `use <name>`, and the text of an open document replaces the file on disk, so

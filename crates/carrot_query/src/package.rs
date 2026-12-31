@@ -24,6 +24,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
 
 mod browser_sources;
+pub mod build_output;
 pub mod executable;
 pub mod foreign;
 pub mod foreign_cache;

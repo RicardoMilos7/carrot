@@ -241,6 +241,9 @@ interface Deserializer {
   separator itself.
 - A missing value (the input ends, a sequence ends early, a field value is absent) is reported by the method that
   needed it, as a `DeError` with the format's line and column (SER10).
+- `fn unknown_field(&self, name: str): DeError` is an extension method with a default. It returns
+  `unknown_field(name)` with no position; a format that knows where the field name just read by `field_name()` starts
+  overrides it to attach that line and column (SER6, SER10).
 
 The framework provides free functions that wrap each scalar and the built-in containers, so an impl block and the
 generated derives call the same code (SER14):
@@ -283,7 +286,7 @@ The three failures have fixed messages and are produced by helpers in `std.seria
 
 | Situation | Message | Helper | Path |
 | --- | --- | --- | --- |
-| a name that is not a field | `unknown field '<name>'` | `unknown_field(name)` | extended with that field |
+| a name that is not a field | `unknown field '<name>'` | `d.unknown_field(name)` (default `unknown_field(name)`) | extended with that field |
 | a field that appears twice | `duplicate field '<name>'` | `duplicate_field(name)` | extended with that field |
 | a field that never appeared and is not an `Option<T>` | `missing field '<name>'` | `missing_field(name)` | not extended |
 
@@ -291,11 +294,19 @@ The path of an unknown or duplicate field includes the field name, because the n
 is the struct's own path: the caller that reads the struct extends the error with the field or index that holds the
 struct. A derived reader reports the first violation in input order.
 
+The derived reader asks the format for the unknown-field error with `d.unknown_field(name)`. The default
+implementation returns the free `unknown_field(name)` error with no position, so a format without source positions
+(or a hand-written impl calling the helper) reports just the message. A format that knows where the field name starts
+overrides `Deserializer.unknown_field` and returns `DeError.syntax("unknown field '<name>'", line, column)` at the
+first character of the name; JSON does this, so an unknown field there reads
+`line L, column C: unknown field '<name>' at <path>`. A duplicate field detected by a format (JSON's reader) likewise
+carries the position of the repeated name; a missing field has no field name to point at and stays unpositioned.
+
 ## SER7. Sequences, maps, and string keys
 
 A sequence is `begin_seq(len)` / elements / `end_seq()`. A list is written by `serialize_list` and read by
 `deserialize_list`; a tuple and an array use the same shape. An element failure is extended with its index
-(`DeError.index(i)`).
+(`DeError.index(i)`), both by `deserialize_list` and by a derived container reader.
 
 A map is `begin_map(len)` / (`map_key(key)`, value) / `end_map()`. **Map keys are `String` in v1.** `map_key` takes a
 `str` and the reader returns a `String`, so a format writes the key as a string shape and reads it back as one. An
@@ -303,8 +314,9 @@ impl block for a `Map<K, V>` whose `K` is not `String` is rejected when it is ch
 `Serialize` for `K`, and the helper is typed `Map<String, V>`. Other key types (integers, enums, a `Map` of a user
 key) are deferred (SER16); a map with a non-string key is not representable in JSON or TOML anyway.
 
-A map value failure is extended with its key (`DeError.key(k)`). Map iteration order is unspecified, so a writer that
-wants deterministic text sorts its keys itself; the framework does not.
+A map value failure is extended with its key (`DeError.key(k)`), both by `deserialize_map` and by a derived container
+reader. Map iteration order is unspecified, so a writer that wants deterministic text sorts its keys itself; the
+framework does not.
 
 ## SER8. Enums and externally tagged variants
 
@@ -317,11 +329,17 @@ An enum reader calls `begin_enum(type_name)`, reads `variant_name()`, then `begi
 `variant_payload_field(i)` and value `i` for each payload index, then `end_variant_payload(arity)`. It matches the
 name against the declaration; a name it does not know is
 `unknown variant '<name>' of <Type>` (`unknown_variant(type_name, name)`). A payload value failure is extended
-with its index and then the variant name (`DeError.index(i).variant(name)`), so a tuple variant's payload paths look
-like `Shape.Circle[0].x`; a struct variant's payload is positional, so its fields are reached the same way.
+with its position and then the variant name. A tuple variant uses its payload index
+(`DeError.index(i).variant(name)`), so its payload paths look like `Shape.Circle[0].x`. A struct variant names its
+field even though the payload is written positionally (`DeError.field(field).variant(name)`), so a failure in
+`D { x: u32 }` is `D.x`, not `D[0]`. `Option` is transparent in paths: its reader adds no `Some` variant segment
+and no payload index, so a failure inside an `Option<B>` at field `v` is `v.s`; JSON writes `Some` as the payload
+itself and `None` as `null`, so there is no variant name in the text. An unknown `Option` variant name is reported
+by `unknown_variant` without extending the path with the name.
 
 Because v1 writes a variant's payload positionally, a struct variant loses its field names in the payload (SER1).
-Formats that need named variant fields are deferred (SER16).
+Formats that need named variant fields are deferred (SER16); the error path uses the declaration's field names even
+though the payload carries no names.
 
 ## SER9. Errors with a path
 
@@ -381,6 +399,10 @@ line 1, column 47: expected a number at config.servers[2].port
 ```
 
 A format that reads bytes rather than text (a binary format) has no line or column; it uses `DeError.new`.
+
+A format that knows where the field name it just read starts reports an unknown field with `DeError.syntax` too,
+through its `Deserializer.unknown_field` override (SER6); the line and column are those of the first character of
+the name.
 
 ## SER11. Zero-copy views
 
@@ -447,13 +469,15 @@ The generated impls are:
   order), then `end_variant(arity)`.
 - A struct reader holds every field as an `Option<T>` (there is no default value to hold an unread field of any type),
   loops on `has_next_field()`/`field_name()`, reports `duplicate_field(name)` for a repeated name and
-  `unknown_field(name)` for an unknown one, calls `end_struct()`, reports `missing_field(name)` for each remaining
-  `Option.None` in declaration order (a field of type `Option<T>` takes `Option.None` instead, SER6), and builds the
-  value. A field value's error is wrapped with `.field(name)`.
+  `d.unknown_field(name)` for an unknown one (SER6), calls `end_struct()`, reports `missing_field(name)` for each
+  remaining `Option.None` in declaration order (a field of type `Option<T>` takes `Option.None` instead, SER6), and
+  builds the value. A field value's error is wrapped with `.field(name)`.
 - An enum reader calls `begin_enum(name)` and `variant_name()`, then one branch per variant:
   `begin_variant_payload(arity)`, `variant_payload_field(i)` and value `i`, `end_variant_payload(arity)`, and the
-  constructor. A payload value's error is wrapped with `.index(i).variant(name)`; an unknown name is
-  `unknown_variant(type_name, name)`.
+  constructor. A tuple variant's payload value's error is wrapped with `.index(i).variant(name)`; a struct
+  variant's with `.field(field).variant(name)`, using the field's deserialized name (SER8); an unknown name is
+  `unknown_variant(type_name, name)`. The `Option` reader adds no `.variant("Some")` around its payload error and no
+  variant segment to an unknown name (SER8).
 - A field's type decides the reader and writer. `bool`, every integer and float width, `char`, `String`, unit, and
   `List<u8>` call their helper (`serialize_i32`, `serialize_str`, `serialize_bytes`, `deserialize_i32`, ...); a type
   path (a user type, a type alias, or a type parameter) calls `value.serialize(&mut s)` or
@@ -461,8 +485,9 @@ The generated impls are:
   2-4) are written out recursively by the generator instead of through the SER14 helpers, because those helpers
   require their element or part type to implement the interface and the compiler does not provide the primitive
   impls yet. The generator issues the same serializer calls and reads the same shapes, so the representation is
-  identical; a map value's error is extended with `.key`, and a fixed-arity sequence consumes the separator its
-  format places between values.
+  identical; a list element's error is extended with `.index(i)`, a map value's with `.key(k)`, an `Option` payload
+  error without a variant segment (SER8), and a fixed-arity sequence consumes the separator its format places
+  between values.
 
 The fields' requirement is not checked yet: `check_derives` does not add `Serialize`/`Deserialize` to its requirement
 list. The built-in types implement the interfaces now (SER14), so the check can be added without a blocker; the
@@ -605,8 +630,9 @@ A built-in type implements `Serialize` and `Deserialize` without an impl block, 
 instead of calling a helper by hand. The rule is the table of SER2, read with the exceptions it names: a type
 implements an interface when each of its parts does, so `List<Leaf>` implements `Serialize` when `Leaf` does, and
 `Map<String, V>` when `V` does. The types are the unit, `bool`, the integers and floats, `char`, `String`, `List`,
-`Map<String, V>` (with the global allocator), `Option`, `Result`, arrays, and tuples of two to four parts. `str` implements
-`Serialize` only.
+`Map<String, V>` (with the global allocator), `Option`, `Result`, arrays, and tuples of two to four parts. `i128` and
+`u128` do not implement either interface because the data model has no 128-bit integer (`spec/int128.md`, I128-14).
+`str` implements `Serialize` only.
 
 Two forms are written by a program:
 
@@ -661,15 +687,19 @@ it; the elements read before an error are dropped. An element's own error carrie
 sequence. A derived impl reads and writes an array field, a payload value, and an array inside another container through these
 two helpers, and the length may be a const parameter of the type.
 
+The list and map readers `deserialize_list` and `deserialize_map` extend an element's error with its index and a
+value's with its key exactly as the derived readers do (SER7); `deserialize_option` adds no variant segment (SER8).
+
 ## SER15. Errors in the format packages
 
 A format package implements `Serializer` for its writer and `Deserializer` for its reader and nothing else. It does not
 declare a second error type: every failure is a `DeError`, built with `new` for a value-level rejection (a float that
 JSON cannot represent exactly, a TOML table that cannot hold a mixed array) and with `syntax` for malformed input.
 The path is attached by the data type's impls (SER9), so a format never sees the path of the value it is writing
-unless the impl gives it a path through the error it returns. A format that wants to reject a shape does so from the
-method for that shape; the format package's own tests pin its messages, the way the test format's messages are pinned
-here.
+unless the impl gives it a path through the error it returns. A reader with source positions may override
+`Deserializer.unknown_field` so the framework's unknown-field error carries the name's line and column (SER6). A
+format that wants to reject a shape does so from the method for that shape; the format package's own tests pin its
+messages, the way the test format's messages are pinned here.
 
 A reader of nested input recurses once per level, so it bounds the depth: `json.Parser` refuses more than 100 nested
 arrays and objects. `Parser.limit_depth(n)` changes that, and `Parser.limit_stack(bytes)` also refuses a level that
@@ -767,7 +797,7 @@ structs, enums, fields, and variants.
 6. **Named payload fields for struct variants**: struct variants in `#[tag]`, `#[tag] + #[content]`, and `#[untagged]`
    enums serialize as structs with named fields (respecting `#[rename_all_fields]`, `#[rename_all]`, `#[rename]`,
    `#[alias]`, `#[default]`, and `#[skip]`). Externally tagged struct variants remain positional for compatibility with
-   SER8.
+   SER8, but their error paths name the fields (SER8).
 
 ## SER18. JSON document values and JSON Pointer (issue #1790)
 
@@ -884,6 +914,7 @@ the byte/depth/node limits, and parser line/column errors. The doc examples in t
 | `nested` | SER1, SER5, SER7, SER13: nested sequences and a map with string keys |
 | `enum_hand` | SER1, SER5, SER8, SER13: a hand-written enum impl for a unit, a tuple, and a two-field variant |
 | `error_path` | SER6, SER9, SER10: the path in a nested error and the missing/unknown field messages |
+| `error_path_details` | SER6, SER7, SER8, SER9, SER10: JSON paths through lists, maps, options, and struct variants, and unknown fields with line and column |
 | `derive_struct` | SER2, SER12: a derived struct of mixed scalars round-trips, and its text is pinned |
 | `derive_enum` | SER8, SER12: derived unit, tuple, and struct variants round-trip |
 | `arrays` | SER2, SER12, SER14: arrays of scalars, records, and arrays, empty arrays, a const-parameter length, the length errors, and the drops after one |

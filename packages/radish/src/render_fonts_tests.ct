@@ -6,7 +6,10 @@ priv use fonts.{Font, SansWeight}
 
 priv use app.App
 priv use driver.Driver
+priv use render_cpu.Software
 priv use render_fonts.{TextFace, system_font_warning}
+priv use render_list.DisplayList
+priv use render_text.TextAtlas
 priv use tree.{Element, text}
 
 priv struct FallbackModel {}
@@ -60,4 +63,33 @@ test "native weighted System preserves installed glyph coverage and shaped raste
             assert(ink)?
         }
     }
+}
+
+test "Carrot Sans TextAtlas draws system fallback scripts on the same line" {
+    if !Font.system(16.0).has_glyph('م') {
+        return Result.Ok(())
+    }
+    let mut atlas = TextAtlas.new()
+    atlas.use_text_face(TextFace.Sans)
+    let label = "A م 漢 क ก"
+    let (width, height) = atlas.metrics(label, 16.0)
+    assert(width > atlas.metrics("A", 16.0).0)?
+    let mut frame = DisplayList.new((width.ceil() as i32) + 4, (height.ceil() as i32) + 4, 0)
+    let advance = atlas.text(&mut frame, label, 2.0, 2.0 + height, 16.0, 0xffffffff)
+    assert((advance - width).abs() < 0.000001)?
+    assert(atlas.rasterizations() > 0)?
+    assert(atlas.glyphs() > 0)?
+    let mut cpu = Software.new()
+    cpu.paint(frame)
+    let bytes = cpu.bytes()
+    let mut painted = false
+    let mut i: usize = 3
+    while i < bytes.len() {
+        if bytes[i] > 0 {
+            painted = true
+            break
+        }
+        i += 4
+    }
+    assert(painted)?
 }

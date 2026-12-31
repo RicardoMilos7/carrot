@@ -168,9 +168,12 @@ fn main(): Result<()> {
 ```
 
 Building the package supplies the script's output directory and target; the
-same block on its own does not have that build context. The helper tracks
-headers actually included, and accepts include directories, defines, and
-extra clang arguments. It still **does not compile `tiny.c` or link anything**.
+same block on its own does not have that build context. The language server
+reads the generated module from a successful `carrot check` or `carrot build`
+without running the script itself, and refreshes when its output changes.
+The helper tracks headers actually included, and accepts include directories,
+defines, and extra clang arguments. It still **does not compile `tiny.c` or
+link anything**.
 Compile C separately, including any C files requested via a wrapper option,
 and link the result as above.
 

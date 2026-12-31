@@ -1,12 +1,14 @@
 //! Owned native handle. All C pointers are confined to `native.ct` and this module.
+//! The pure sfnt engine (`sfnt.ct`) is used when HarfBuzz/FreeType are unavailable.
 
-priv use std.sync.Mutex
+priv use std.env
 priv use unicode
 
 priv use bitmap.empty_bitmap
 priv use fonts.{Bitmap, ColorBitmap, FontDesignMetrics, FontError, FontInfo, FontMetrics, Glyph, GlyphRun, Hinting}
 priv use native.{NativeFace, Shape}
 priv use sans.SansWeight
+priv use sfnt.{SfntFamily, ShapeResult}
 
 priv const SLOT_MASK: u64 = 0xFFFFFFFF
 priv const NO_MARK_MATCH: u32 = 0xFFFFFFFF
@@ -20,6 +22,8 @@ priv struct Item : Copy {
 
 priv struct Face {
     priv inner: Option<Mutex<NativeFace>>,
+    priv pure: Option<Mutex<SfntFamily>>,
+    priv system_fallback: Option<Mutex<SfntFamily>>,
     basic_latin: bool,
     hinting: Hinting,
     ascent: f64,
@@ -30,6 +34,8 @@ Face {
     fn fallback(size: f64): Face {
         Face {
             inner: Option.None,
+            pure: Option.None,
+            system_fallback: Option.None,
             basic_latin: true,
             hinting: Hinting.Light,
             ascent: size * 23.0 / 24.0,
@@ -63,14 +69,20 @@ Face {
     priv fn details(&self): [i32; 6] {
         match self.inner {
             Option.Some(mutex) => mutex.lock(|native| native.details()),
-            Option.None => [0; 6],
+            Option.None => match self.pure {
+                Option.Some(mutex) => mutex.lock(|family| family.details()),
+                Option.None => [0; 6],
+            }
         }
     }
 
     priv fn name(&self, style: i32): String {
         match self.inner {
             Option.Some(mutex) => mutex.lock(|native| native.name(style)),
-            Option.None => String.new(),
+            Option.None => match self.pure {
+                Option.Some(mutex) => mutex.lock(|family| family.name(style)),
+                Option.None => String.new(),
+            }
         }
     }
 
@@ -110,7 +122,10 @@ Face {
     fn design_metrics(&self): FontDesignMetrics {
         let (present, out) = match self.inner {
             Option.Some(mutex) => mutex.lock(|native| native.design_metrics()),
-            Option.None => (0 as u32, [0; 4]),
+            Option.None => match self.pure {
+                Option.Some(mutex) => mutex.lock(|family| family.design_metrics()),
+                Option.None => (0 as u32, [0; 4]),
+            }
         }
         let strikeout = (present & 4) != 0
         FontDesignMetrics {
@@ -131,16 +146,22 @@ Face {
         if let Option.Some(mutex) = self.inner {
             mutex.lock(|native| native.set_hinting(code))
         }
+        if let Option.Some(mutex) = self.pure {
+            mutex.lock(|family| family.set_hinting(code))
+        }
     }
 
     fn available(&self): bool {
-        self.inner.is_some()
+        self.inner.is_some() || self.pure.is_some()
     }
 
     fn has_glyph(&self, ch: char): bool {
         match self.inner {
             Option.Some(mutex) => mutex.lock(|native| native.has_glyph(ch as u32)),
-            Option.None => false,
+            Option.None => match self.pure {
+                Option.Some(mutex) => mutex.lock(|family| family.had_glyph(ch as u32)),
+                Option.None => false,
+            }
         }
     }
 
@@ -155,9 +176,12 @@ Face {
                 Result.Err(FontError.BackendUnavailable)
             }
         }
-        let status = match self.inner {
-            Option.Some(mutex) => mutex.lock(|native| native.add_index(data, face_index)),
-            Option.None => 1,
+        let status = if let Option.Some(mutex) = self.inner {
+            mutex.lock(|native| native.add_index(data, face_index))
+        } else if let Option.Some(mutex) = self.pure {
+            mutex.lock(|family| family.add_index(data, face_index))
+        } else {
+            1
         }
         match status {
             0 => Result.Ok(()),
@@ -176,85 +200,158 @@ Face {
         let base_width = result.width
         let base_ascent = result.ascent
         let base_descent = result.descent
-        let outcome = match self.inner {
-            Option.Some(mutex) => Option.Some(
-                mutex.lock(|native| {
-                    let mut items = List<Item>.new()
-                    let mut prior: u32 = 0
-                    let mut i: usize = 0
-                    while i + 1 < stops.len() {
-                        let start = span.start + stops[i]
-                        let end = span.start + stops[i + 1]
-                        let mut chars = text[start..end].chars()
-                        let scalar = chars.next().unwrap() as u32
-                        // A leading join control belongs to the first actual script. Selecting the primary
-                        // face for it alone would sever the connection to an Arabic fallback face.
-                        if items.is_empty() && (scalar == 0x200C || scalar == 0x200D) && i + 2 < stops.len() {
-                            i += 1
-                            continue
-                        }
-                        let key = native.item(scalar, prior)
-                        let mut slot = (key & SLOT_MASK) as u32
-                        // A face covering the base can still lack the accent, vowel sign or next joined
-                        // character. Probe the complete grapheme only on a nominal miss, never split it.
-                        while let Option.Some(ch) = chars.next() {
-                            let bytes = text[start..end].as_bytes()
-                            let choice = native.mark(slot, ch as u32, bytes, rtl)
-                            if choice != NO_MARK_MATCH {
-                                slot = choice
-                                break
-                            }
-                        }
-                        let script = (key >> 32) as u32
-                        prior = slot
-                        let mut extend = false
-                        if !items.is_empty() {
-                            let last = items.len() - 1
-                            let item = items[last]
-                            if item.slot == slot && (item.script == script || item.script == 0 || script == 0) {
-                                items[last].end = end
-                                if item.script == 0 {
-                                    items[last].script = script
-                                }
-                                extend = true
-                            }
-                        }
-                        if !extend {
-                            let item_start = if items.is_empty() { span.start } else { start }
-                            items.push(Item { start: item_start, end: end, slot: slot, script: script })
-                        }
+        if let Option.Some(mutex) = self.inner {
+            let (width, ascent, descent, glyphs) = mutex.lock(|native| {
+                let mut items = List<Item>.new()
+                let mut prior: u32 = 0
+                let mut i: usize = 0
+                while i + 1 < stops.len() {
+                    let start = span.start + stops[i]
+                    let end = span.start + stops[i + 1]
+                    let mut chars = text[start..end].chars()
+                    let scalar = chars.next().unwrap() as u32
+                    // A leading join control belongs to the first actual script. Selecting the primary
+                    // face for it alone would sever the connection to an Arabic fallback face.
+                    if items.is_empty() && (scalar == 0x200C || scalar == 0x200D) && i + 2 < stops.len() {
                         i += 1
+                        continue
                     }
-                    let mut width = base_width
-                    let mut ascent = base_ascent
-                    let mut descent = base_descent
-                    let mut glyphs = List<Glyph>.new()
-                    i = 0
-                    while i < items.len() {
-                        let item = items[if rtl { items.len() - 1 - i } else { i }]
-                        let (next_width, next_ascent, next_descent) = append_item(
-                            native,
-                            text[item.start..item.end],
-                            rtl,
-                            item.start,
-                            item.slot,
-                            width,
-                            ascent,
-                            descent,
-                            emit,
-                            &mut glyphs,
-                        )
-                        width = next_width
-                        ascent = next_ascent
-                        descent = next_descent
+                    let key = native.item(scalar, prior)
+                    let mut slot = (key & SLOT_MASK) as u32
+                    // A face covering the base can still lack the accent, vowel sign or next joined
+                    // character. Probe the complete grapheme only on a nominal miss, never split it.
+                    while let Option.Some(ch) = chars.next() {
+                        let bytes = text[start..end].as_bytes()
+                        let choice = native.mark(slot, ch as u32, bytes, rtl)
+                        if choice != NO_MARK_MATCH {
+                            slot = choice
+                            break
+                        }
+                    }
+                    let script = (key >> 32) as u32
+                    prior = slot
+                    let mut extend = false
+                    if !items.is_empty() {
+                        let last = items.len() - 1
+                        let item = items[last]
+                        if item.slot == slot && (item.script == script || item.script == 0 || script == 0) {
+                            items[last].end = end
+                            if item.script == 0 {
+                                items[last].script = script
+                            }
+                            extend = true
+                        }
+                    }
+                    if !extend {
+                        let item_start = if items.is_empty() { span.start } else { start }
+                        items.push(Item { start: item_start, end: end, slot: slot, script: script })
+                    }
+                    i += 1
+                }
+                let mut width = base_width
+                let mut ascent = base_ascent
+                let mut descent = base_descent
+                let mut glyphs = List<Glyph>.new()
+                i = 0
+                while i < items.len() {
+                    let item = items[if rtl { items.len() - 1 - i } else { i }]
+                    let (next_width, next_ascent, next_descent) = append_item(
+                        native,
+                        text[item.start..item.end],
+                        rtl,
+                        item.start,
+                        item.slot,
+                        width,
+                        ascent,
+                        descent,
+                        emit,
+                        &mut glyphs,
+                    )
+                    width = next_width
+                    ascent = next_ascent
+                    descent = next_descent
+                    i += 1
+                }
+                (width, ascent, descent, glyphs)
+            })
+            result.width = width
+            result.ascent = ascent
+            result.descent = descent
+            if emit {
+                result.glyphs.reserve(glyphs.len())
+                for g in glyphs {
+                    result.glyphs.push(g)
+                }
+            }
+        } else if let Option.Some(mutex) = self.pure {
+            let (width, ascent, descent, glyphs) = mutex.lock(|family| {
+                let mut items = List<Item>.new()
+                let mut prior: u32 = 0
+                let mut i: usize = 0
+                while i + 1 < stops.len() {
+                    let start = span.start + stops[i]
+                    let end = span.start + stops[i + 1]
+                    let mut chars = text[start..end].chars()
+                    let scalar = chars.next().unwrap() as u32
+                    if items.is_empty() && (scalar == 0x200C || scalar == 0x200D) && i + 2 < stops.len() {
                         i += 1
+                        continue
                     }
-                    (width, ascent, descent, glyphs)
-                }),
-            ),
-            Option.None => Option.None,
-        }
-        if let Option.Some((width, ascent, descent, glyphs)) = outcome {
+                    let key = family.item(scalar, prior)
+                    let mut slot = (key & SLOT_MASK) as u32
+                    while let Option.Some(ch) = chars.next() {
+                        let choice = family.mark(slot, ch as u32, text[start..end], rtl)
+                        if choice != NO_MARK_MATCH {
+                            slot = choice
+                            break
+                        }
+                    }
+                    let script = (key >> 32) as u32
+                    prior = slot
+                    let mut extend = false
+                    if !items.is_empty() {
+                        let last = items.len() - 1
+                        let item = items[last]
+                        if item.slot == slot && (item.script == script || item.script == 0 || script == 0) {
+                            items[last].end = end
+                            if item.script == 0 {
+                                items[last].script = script
+                            }
+                            extend = true
+                        }
+                    }
+                    if !extend {
+                        let item_start = if items.is_empty() { span.start } else { start }
+                        items.push(Item { start: item_start, end: end, slot: slot, script: script })
+                    }
+                    i += 1
+                }
+                let mut width = base_width
+                let mut ascent = base_ascent
+                let mut descent = base_descent
+                let mut glyphs = List<Glyph>.new()
+                i = 0
+                while i < items.len() {
+                    let item = items[if rtl { items.len() - 1 - i } else { i }]
+                    let (next_width, next_ascent, next_descent) = append_pure_item(
+                        family,
+                        text[item.start..item.end],
+                        rtl,
+                        item.start,
+                        item.slot,
+                        width,
+                        ascent,
+                        descent,
+                        emit,
+                        &mut glyphs,
+                    )
+                    width = next_width
+                    ascent = next_ascent
+                    descent = next_descent
+                    i += 1
+                }
+                (width, ascent, descent, glyphs)
+            })
             result.width = width
             result.ascent = ascent
             result.descent = descent
@@ -271,28 +368,49 @@ Face {
         let base_width = result.width
         let base_ascent = result.ascent
         let base_descent = result.descent
-        let outcome = match self.inner {
-            Option.Some(mutex) => Option.Some(
-                mutex.lock(|native| {
-                    let mut glyphs = List<Glyph>.new()
-                    let (width, ascent, descent) = append_item(
-                        native,
-                        text,
-                        rtl,
-                        offset,
-                        slot,
-                        base_width,
-                        base_ascent,
-                        base_descent,
-                        emit,
-                        &mut glyphs,
-                    )
-                    (width, ascent, descent, glyphs)
-                }),
-            ),
-            Option.None => Option.None,
-        }
-        if let Option.Some((width, ascent, descent, glyphs)) = outcome {
+        if let Option.Some(mutex) = self.inner {
+            let (width, ascent, descent, glyphs) = mutex.lock(|native| {
+                let mut glyphs = List<Glyph>.new()
+                let (width, ascent, descent) = append_item(
+                    native,
+                    text,
+                    rtl,
+                    offset,
+                    slot,
+                    base_width,
+                    base_ascent,
+                    base_descent,
+                    emit,
+                    &mut glyphs,
+                )
+                (width, ascent, descent, glyphs)
+            })
+            result.width = width
+            result.ascent = ascent
+            result.descent = descent
+            if emit {
+                result.glyphs.reserve(glyphs.len())
+                for g in glyphs {
+                    result.glyphs.push(g)
+                }
+            }
+        } else if let Option.Some(mutex) = self.pure {
+            let (width, ascent, descent, glyphs) = mutex.lock(|family| {
+                let mut glyphs = List<Glyph>.new()
+                let (width, ascent, descent) = append_pure_item(
+                    family,
+                    text,
+                    rtl,
+                    offset,
+                    slot,
+                    base_width,
+                    base_ascent,
+                    base_descent,
+                    emit,
+                    &mut glyphs,
+                )
+                (width, ascent, descent, glyphs)
+            })
             result.width = width
             result.ascent = ascent
             result.descent = descent
@@ -318,8 +436,67 @@ Face {
     }
 
     fn rasterize(&self, id: u32): Bitmap {
-        match self.inner {
-            Option.Some(mutex) => match mutex.lock(|native| native.bitmap(id)) {
+        if let Option.Some(mutex) = self.inner {
+            return match mutex.lock(|native| native.bitmap(id)) {
+                Option.Some((width, height, left, top, coverage)) => { Bitmap { width, height, left, top, coverage } }
+                Option.None => empty_bitmap(),
+            }
+        }
+        if let Option.Some(mutex) = self.pure {
+            return match mutex.lock(|family| family.bitmap(id)) {
+                Option.Some((width, height, left, top, coverage)) => { Bitmap { width, height, left, top, coverage } }
+                Option.None => empty_bitmap(),
+            }
+        }
+        empty_bitmap()
+    }
+
+    // System fallback for Carrot Sans: lazily discovered system faces at the same size.
+    fn enable_system_fallback(&mut self, size: f64) {
+        if self.system_fallback.is_none() {
+            let scale = (size * 64.0).round() as i32
+            self.system_fallback = Option.Some(Mutex<SfntFamily>.new(SfntFamily.open_discovery(scale)))
+        }
+    }
+
+    fn sans_has_glyph(&self, ch: char): bool {
+        match self.system_fallback {
+            Option.Some(mutex) => mutex.lock(|family| family.had_glyph(ch as u32)),
+            Option.None => false,
+        }
+    }
+
+    // Returns slot + 1, or zero when no system face covers the scalar.
+    fn sans_slot(&self, scalar: u32): u32 {
+        match self.system_fallback {
+            Option.Some(mutex) => mutex.lock(|family| {
+                match family.ensure_slot(scalar) {
+                    Option.Some(slot) => slot + 1,
+                    Option.None => 0,
+                }
+            }),
+            Option.None => 0,
+        }
+    }
+
+    fn sans_shape(&self, slot: u32, text: str, rtl: bool): Option<(ShapeResult, i32, i32)> {
+        match self.system_fallback {
+            Option.Some(mutex) => mutex.lock(|family| {
+                match family.shape_at(slot, text, rtl) {
+                    Option.Some(result) => {
+                        let (up, down) = family.metrics_at(slot)
+                        Option.Some((result, up, down))
+                    }
+                    Option.None => Option.None,
+                }
+            }),
+            Option.None => Option.None,
+        }
+    }
+
+    fn system_bitmap(&self, slot: u32, gid: u32): Bitmap {
+        match self.system_fallback {
+            Option.Some(mutex) => match mutex.lock(|family| family.bitmap_slot(slot, gid)) {
                 Option.Some((width, height, left, top, coverage)) => { Bitmap { width, height, left, top, coverage } }
                 Option.None => empty_bitmap(),
             }
@@ -390,34 +567,134 @@ priv fn append_item(
     (start_width + out.width as f64 / 64.0, ascent, descent)
 }
 
-priv fn open_face(bytes: Option<[u8]>, size: f64, face_index: u32, weight: SansWeight = SansWeight.Regular): Result<
-    Face,
-    FontError,
-> {
-    let scale = (size * 64.0).round() as i32
-    let native = match NativeFace.open(bytes, scale, 0, face_index, weight) {
-        Result.Ok(n) => n,
-        Result.Err(status) => {
-            return Result.Err(
-                if status == 1 {
-                    FontError.BackendUnavailable
-                } else if status == 4 {
-                    FontError.InvalidFaceIndex
-                } else {
-                    FontError.InvalidFont
-                },
-            )
+priv fn append_pure_item(
+    family: &mut SfntFamily,
+    text: str,
+    rtl: bool,
+    offset: usize,
+    slot: u32,
+    start_width: f64,
+    start_ascent: f64,
+    start_descent: f64,
+    emit: bool,
+    glyphs: &mut List<Glyph>,
+): (f64, f64, f64) {
+    if text.is_empty() {
+        return (start_width, start_ascent, start_descent)
+    }
+    let mut ascent = start_ascent
+    let mut descent = start_descent
+    if slot != 0 {
+        let (up, down) = family.metrics_at(slot)
+        let slot_ascent = up as f64 / 64.0
+        let slot_descent = down as f64 / 64.0
+        if ascent < slot_ascent {
+            ascent = slot_ascent
+        }
+        if descent < slot_descent {
+            descent = slot_descent
         }
     }
-    let (up, down) = native.metrics_self()
-    let basic_latin = native.basic_latin()
-    Result.Ok(
-        Face {
-            inner: Option.Some(Mutex<NativeFace>.new(native)),
-            basic_latin: basic_latin,
-            hinting: Hinting.Light,
-            ascent: up as f64 / 64.0,
-            descent: down as f64 / 64.0,
-        },
-    )
+    let out = match family.shape_at(slot, text, rtl) {
+        Option.Some(s) => s,
+        Option.None => return (start_width, ascent, descent),
+    }
+    if emit {
+        glyphs.reserve(out.glyphs.len())
+        let mut x = start_width
+        let mut i: usize = 0
+        while i < out.glyphs.len() {
+            let g = out.glyphs[i]
+            let advance = g.dx as f64 / 64.0
+            glyphs.push(Glyph {
+                id: (slot << 24) | g.id,
+                cluster: offset + g.cluster as usize,
+                x: x + g.x_offset as f64 / 64.0,
+                y: 0.0 - g.y_offset as f64 / 64.0,
+                advance: advance,
+            })
+            x += advance
+            i += 1
+        }
+    }
+    (start_width + out.width as f64 / 64.0, ascent, descent)
+}
+
+priv fn build_face(
+    native: Option<NativeFace>,
+    pure: Option<SfntFamily>,
+    size: f64,
+): Face {
+    let mut face = Face {
+        inner: Option.None,
+        pure: Option.None,
+        system_fallback: Option.None,
+        basic_latin: false,
+        hinting: Hinting.Light,
+        ascent: size * 23.0 / 24.0,
+        descent: size / 4.0,
+    }
+    if let Option.Some(n) = native {
+        let (up, down) = n.metrics_self()
+        face.basic_latin = n.basic_latin()
+        face.ascent = up as f64 / 64.0
+        face.descent = down as f64 / 64.0
+        face.inner = Option.Some(Mutex<NativeFace>.new(n))
+    } else if let Option.Some(family) = pure {
+        let (up, down) = family.metrics_self()
+        face.basic_latin = family.basic_latin()
+        face.ascent = up as f64 / 64.0
+        face.descent = down as f64 / 64.0
+        face.pure = Option.Some(Mutex<SfntFamily>.new(family))
+    }
+    face
+}
+
+priv fn open_face(
+    bytes: Option<[u8]>,
+    size: f64,
+    face_index: u32,
+    weight: SansWeight = SansWeight.Regular,
+): Result<Face, FontError> {
+    let scale = (size * 64.0).round() as i32
+    let native = NativeFace.open(bytes, scale, 0, face_index, weight)
+    match native {
+        Result.Ok(n) => Result.Ok(build_face(Option.Some(n), Option.None, size)),
+        Result.Err(status) => {
+            if status == 1 {
+                // A configured provider that failed must fail closed. Only an absent provider
+                // selects the self-contained sfnt engine. The test-only requirement flag keeps
+                // its documented meaning for jobs that need the real libraries.
+                let mut native_required = sfnt.explicit_provider_override()
+                if let Option.Some(value) = env.get("CARROT_FONTS_REQUIRE_NATIVE") {
+                    if value.as_str() == "1" {
+                        native_required = true
+                    }
+                }
+                if native_required {
+                    return Result.Err(FontError.BackendUnavailable)
+                }
+                let pure: Result<SfntFamily, FontError> = match bytes {
+                    Option.Some(slice) => match SfntFamily.open(slice, scale, face_index, false) {
+                        Result.Ok(f) => Result.Ok(f),
+                        Result.Err(code) => Result.Err(
+                            if code == 4 { FontError.InvalidFaceIndex } else { FontError.InvalidFont },
+                        ),
+                    }
+                    Option.None => match SfntFamily.open_system(scale) {
+                        Result.Ok(f) => Result.Ok(f),
+                        Result.Err(_) => Result.Err(FontError.InvalidFont),
+                    }
+                }
+                match pure {
+                    Result.Ok(f) => Result.Ok(build_face(Option.None, Option.Some(f), size)),
+                    Result.Err(reason) => Result.Err(reason),
+                }
+            } else if status == 4 {
+                Result.Err(FontError.InvalidFaceIndex)
+            } else {
+                Result.Err(FontError.InvalidFont)
+            }
+        }
+    }
 }

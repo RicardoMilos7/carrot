@@ -658,6 +658,18 @@ interface Deserializer {
     fn variant_index(&mut self): Result<usize, DeError> {
         Result.Err(DeError.new(String.from("format does not support positional variant indices")))
     }
+
+    /// An unknown-field error for the field name just read. The default is `unknown_field(name)` with no position;
+    /// a format that knows where the name is in its input overrides this to report `line L, column C: ` too (SER6,
+    /// SER10).
+    ///
+    /// ```
+    /// let d = TextDeserializer.new("Point {{ x: 1 }}")
+    /// assert_eq(format("{}", d.unknown_field("y")), String.from("unknown field 'y'"))
+    /// ```
+    fn unknown_field(&self, name: str): DeError {
+        unknown_field(name)
+    }
 }
 
 /// A type that a format can write. `serialize` writes exactly one value. A hand-written impl block implements this
@@ -1149,6 +1161,8 @@ DeError {
 }
 
 /// A field name the reader did not expect (spec/serialization.md, SER6). The caller extends the path with the name.
+/// A reader calls `d.unknown_field(name)` so a format with positions can add the line and column; this is the
+/// unpositioned default.
 ///
 /// ```
 /// assert_eq(format("{}", unknown_field("x")), String.from("unknown field 'x'"))
@@ -1585,7 +1599,7 @@ fn serialize_list<T: Serialize, S: Serializer>(s: &mut S, value: &List<T>): Resu
     s.end_seq()
 }
 
-/// Reads a sequence into a new list.
+/// Reads a sequence into a new list. An element's error is extended with its index (SER7, SER9).
 ///
 /// ```
 /// let mut d = TextDeserializer.new("[5, 6]")
@@ -1595,13 +1609,18 @@ fn serialize_list<T: Serialize, S: Serializer>(s: &mut S, value: &List<T>): Resu
 fn deserialize_list<T: Deserialize, D: Deserializer>(d: &mut D): Result<List<T>, DeError> {
     d.begin_seq()?
     let mut out = List<T>.new()
+    let mut index: usize = 0
     loop {
         let more = d.has_next_seq_element()?
         if !more {
             break
         }
-        let item = T.deserialize(d)?
+        let item = match T.deserialize(d) {
+            Result.Ok(item) => item,
+            Result.Err(e) => return Result.Err(e.index(index)),
+        }
         out.push(item)
+        index = index + 1
     }
     d.end_seq()?
     Result.Ok(out)
@@ -1688,7 +1707,7 @@ fn serialize_map<V: Serialize, A: Allocator, S: Serializer>(s: &mut S, value: &M
     s.end_map()
 }
 
-/// Reads a map with `String` keys into a new map.
+/// Reads a map with `String` keys into a new map. A value's error is extended with its key (SER7, SER9).
 ///
 /// ```
 /// let mut d = TextDeserializer.new("{{ \"a\": 1 }}")
@@ -1704,7 +1723,10 @@ fn deserialize_map<V: Deserialize, D: Deserializer>(d: &mut D): Result<Map<Strin
             break
         }
         let key = d.map_key()?
-        let value = V.deserialize(d)?
+        let value = match V.deserialize(d) {
+            Result.Ok(value) => value,
+            Result.Err(e) => return Result.Err(e.key(key.as_str())),
+        }
         out.insert(key, value)
     }
     d.end_map()?
@@ -1733,7 +1755,8 @@ fn serialize_option<T: Serialize, S: Serializer>(s: &mut S, value: &Option<T>): 
     }
 }
 
-/// Reads `Option.Some(value)` or `Option.None`.
+/// Reads `Option.Some(value)` or `Option.None`. `Option` is transparent in error paths, so a payload error is not
+/// extended with a `Some` segment (SER8, SER9).
 ///
 /// ```
 /// let mut d = TextDeserializer.new("Option.Some(3)")
@@ -1749,7 +1772,7 @@ fn deserialize_option<T: Deserialize, D: Deserializer>(d: &mut D): Result<Option
             d.variant_payload_field(0)?
             let inner = match T.deserialize(d) {
                 Result.Ok(value) => value,
-                Result.Err(e) => return Result.Err(e.variant("Some")),
+                Result.Err(e) => return Result.Err(e),
             }
             d.end_variant_payload(1)?
             return Result.Ok(Option.Some(inner))
@@ -1768,7 +1791,7 @@ fn deserialize_option<T: Deserialize, D: Deserializer>(d: &mut D): Result<Option
         d.variant_payload_field(0)?
         let inner = match T.deserialize(d) {
             Result.Ok(value) => value,
-            Result.Err(e) => return Result.Err(e.variant("Some")),
+            Result.Err(e) => return Result.Err(e),
         }
         d.end_variant_payload(1)?
         Result.Ok(Option.Some(inner))
@@ -1778,7 +1801,7 @@ fn deserialize_option<T: Deserialize, D: Deserializer>(d: &mut D): Result<Option
         Result.Ok(Option.None)
     } else {
         let failure = unknown_variant("Option", name.as_str())
-        Result.Err(failure.variant(name.as_str()))
+        Result.Err(failure)
     }
 }
 
@@ -3159,7 +3182,7 @@ EveryScalar : Deserialize {
             } else if name.as_str() == "bytes" {
                 bytes = deserialize_bytes(d)?
             } else {
-                let failure = unknown_field(name.as_str())
+                let failure = d.unknown_field(name.as_str())
                 return Result.Err(failure.field(name.as_str()))
             }
         }
@@ -3716,7 +3739,7 @@ Server : Deserialize {
                 }
                 port = Option.Some(value)
             } else {
-                let failure = unknown_field(name.as_str())
+                let failure = d.unknown_field(name.as_str())
                 return Result.Err(failure.field(name.as_str()))
             }
         }
@@ -3757,7 +3780,7 @@ Config : Deserialize {
         }
         let first = d.field_name()?
         if first.as_str() != "name" {
-            let failure = unknown_field(first.as_str())
+            let failure = d.unknown_field(first.as_str())
             return Result.Err(failure.field(first.as_str()))
         }
         let name = match deserialize_str(d) {
@@ -3770,7 +3793,7 @@ Config : Deserialize {
         }
         let second = d.field_name()?
         if second.as_str() != "servers" {
-            let failure = unknown_field(second.as_str())
+            let failure = d.unknown_field(second.as_str())
             return Result.Err(failure.field(second.as_str()))
         }
         d.begin_seq()?
@@ -3891,7 +3914,7 @@ Nested : Deserialize {
         }
         let first = d.field_name()?
         if first.as_str() != "rows" {
-            let failure = unknown_field(first.as_str())
+            let failure = d.unknown_field(first.as_str())
             return Result.Err(failure.field(first.as_str()))
         }
         d.begin_seq()?
@@ -3920,7 +3943,7 @@ Nested : Deserialize {
         }
         let second = d.field_name()?
         if second.as_str() != "counts" {
-            let failure = unknown_field(second.as_str())
+            let failure = d.unknown_field(second.as_str())
             return Result.Err(failure.field(second.as_str()))
         }
         d.begin_map()?
@@ -4037,7 +4060,7 @@ Scalars : Deserialize {
             } else if name.as_str() == "t" {
                 t = deserialize_str(d)?
             } else {
-                let failure = unknown_field(name.as_str())
+                let failure = d.unknown_field(name.as_str())
                 return Result.Err(failure.field(name.as_str()))
             }
         }

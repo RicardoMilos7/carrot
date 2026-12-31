@@ -15,9 +15,29 @@ priv use render_style.Style
 priv use reveal.{DeferredView, RevealSetting, with_entrance, with_reveal}
 priv use widgets.{Fit, Span}
 
+/// Accessible geometry and state of one virtual table row.
+///
+/// `index` is one-based in the table's current displayed rows, `selected`
+/// reflects row selection, `level` is the one-based depth in a tree table and
+/// `expanded` is the fold state of a tree branch. Cell text stays in the cells.
+///
+/// ```
+/// use radish.TableRowState
+/// let row = TableRowState { index: 501, selected: true, level: Option.None, expanded: Option.None }
+/// assert_eq((row.index, row.selected), (501, true))
+/// ```
+struct TableRowState : Copy, Clone, Eq, Debug {
+    index: usize,
+    selected: bool,
+    level: Option<usize>,
+    expanded: Option<bool>,
+}
+
 /// Optional semantic role overrides for compound controls. Selection is expressed
 /// by the first bool; TreeItem also carries optional expansion state and level.
 /// ComboBox and Disclosure carry expansion alone. Automatic uses the element's own Kind.
+/// Table and TreeTable carry the total displayed row count; TableRow carries its
+/// displayed position and tree state for virtual tables.
 enum Semantic : Copy, Clone, Eq, Debug {
     Automatic,
     ListItem(bool),
@@ -40,6 +60,12 @@ enum Semantic : Copy, Clone, Eq, Debug {
     Custom(WidgetSemantics),
     /// A role with optional checked and selected states. Prefer Element.role.
     Role(Role, Option<bool>, Option<bool>),
+    /// A table or grid with its total displayed row count.
+    Table(usize),
+    /// A tree table (a table whose rows form a hierarchy) with its total row count.
+    TreeTable(usize),
+    /// One table row's one-based displayed index, selection and tree state.
+    TableRow(TableRowState),
 }
 
 Element<M> {

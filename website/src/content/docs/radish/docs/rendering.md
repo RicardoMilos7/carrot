@@ -101,8 +101,11 @@ canvas by the display scale: Radish already applies it.
   `DisplayList` and use `picture<Msg>(Shared.new(drawing))`.
 - `TextAtlas.text` draws a shaped line at a **baseline**, not the top left.
   Carrot Mono, the default, and Carrot Sans (`use_text_face(TextFace.Sans)`,
-  what native windows use) draw the same pixels everywhere; `TextFace.System`
-  asks for the platform's font. Keep the atlas between drawings when practical.
+  what native windows use) draw the same pixels for their covered scripts on
+  every platform. Carrot Sans falls back to installed system faces in the same
+  line for Arabic, CJK, Devanagari and Thai letters, using the built-in sfnt
+  engine when HarfBuzz/FreeType are not installed; `TextFace.System` asks for
+  the platform's font. Keep the atlas between drawings when practical.
 - `image` draws an immutable image. Use `texture` and `sprite` to select
   regions of a shared sprite sheet. For a normal image element, register
   the asset once with `Renderer.register_image` and choose a `Fit`.
@@ -653,6 +656,50 @@ Only frames the app submits are kept. This is not desktop capture, video
 encoding, background recording, or automatic file or network output.
 Review the scene pixels before exporting them. The app chooses whether,
 when, and where to save any exported bytes.
+
+## Present decoded video frames
+
+`VideoSurface` holds already-decoded straight RGBA8 frames supplied by your
+own media provider; it does not open files, decode video, play audio, or
+synchronize with hardware. `VideoSurface.new()` keeps at most three queued
+frames plus one displayed frame and accepts each frame up to 4 MiB. That
+default rejects a 1920x1080 RGBA8 frame (8,294,400 bytes).
+
+For full-resolution playback, call `VideoSurface.with_budget(max_bytes)` to set
+an explicit total resident budget shared by queued and displayed frames. A
+frame larger than the budget returns `VideoOffer.InvalidFrame`; a valid frame
+that does not fit the remaining resident budget returns `VideoOffer.Full`
+without discarding accepted frames. A zero budget returns
+`VideoSurfaceError.InvalidBudget`. Frame sizes are computed with checked
+multiplication. Keep at least twice the frame size in the budget to retain the
+displayed frame and one queued frame, or four times the frame size for the full
+queue. A 1080p RGBA8 frame needs 8,294,400 bytes and a 4K (3840x2160) frame
+needs 33,177,600 bytes.
+
+The provider offers frames with the generation ticket returned by
+`generation()`; `seek(milliseconds)` increments the generation, clears queued
+and displayed frames from the resident budget, and rejects older tickets with
+`VideoOffer.StaleSeek`. `advance(elapsed_ms)` moves due frames into the
+displayed slot while playing or when paused with no frame yet. Check
+`available()` or the offer result before decoding more work.
+
+```carrot
+use graphics.{ColorType, Image}
+use radish.{VideoOffer, VideoSurface}
+
+fn main() {
+    let mut surface = VideoSurface.with_budget(64).unwrap()
+    let epoch = surface.generation()
+    let frame = Shared.new(Image.new(4, 4, ColorType.Rgba8).unwrap())
+    assert_eq(surface.offer(epoch, 0, frame.clone()), VideoOffer.Accepted)
+    assert_eq(surface.retained_bytes(), 64)
+    assert(surface.advance(0))
+    assert_eq(surface.displayed_timestamp(), Option.Some(0))
+    let ticket = surface.seek(100)
+    assert_eq(surface.offer(epoch, 100, frame.clone()), VideoOffer.StaleSeek)
+    assert_eq(surface.offer(ticket, 100, frame), VideoOffer.Accepted)
+}
+```
 
 ## Export a small GIF
 

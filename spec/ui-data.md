@@ -70,6 +70,45 @@ model; a delayed editor event cannot change a later draft. After same-key reinse
 cells have new retained IDs, even if the app performed both changes before a frame. Explicit app-issued
 `Input`, `Commit`, `Cancel` and `KeyDown` act on the current model rather than a captured cell.
 
+**DW4a. Hidden columns (#2281).** `hide_column`, `show_column`, `toggle_column` and `is_column_hidden`
+change only the interactive view. A hidden column keeps its configured width, sort criterion, extractor,
+formatter, alignment, stored cells and export coordinates. Its headers, resize grips and body cells are
+omitted from `view`, its container with `view_with_row_checks`, and range-presenting stock views; horizontal
+cell navigation skips it. A draft in a hidden column is suspended with its queued widget session expired
+and resumes with the same private text when shown, like a filtered draft. Hiding is presentation, not
+redaction; range views with explicit configured columns, TSV export and paste planning keep configured
+coordinates.
+
+**DW4b. Multi-row selection (#2281).** A plain cell click selects that row alone; hidden rows stay
+selected. Shift+click extends from the anchor in displayed row order, Ctrl/Command+click toggles one row,
+Space toggles the focused row, Shift+Space extends, Ctrl/Command+Space toggles, and Shift+arrows, Shift+Home,
+Shift+End, Shift+PageUp and Shift+PageDown extend a row range while moving the focused cell. `selected_row_keys`
+returns live selected keys in displayed order followed by selected hidden rows, and `selected_row_count`
+counts all selected live rows. `TableEvent.RowSelection(TableRowSelection, bool)` reports the resulting
+keys and anchor for modifier, Space and Shift+Space gestures; the bool marks a modified pointer press whose
+release must not replace the selection. `clear_row_selection` clears both selection and anchor. Row checks
+remain independent.
+
+**DW4c. Tree tables (#2281).** `push_child` and `set_row_parent` place a row under a live parent; self-parent
+and cycles are rejected, and `clear_row_parent` detaches a row. `row_has_children`, `row_level` and
+`is_row_expanded` expose hierarchy; `expand_row`, `collapse_row` and `toggle_row` fold branches. Sorting and
+filtering keep the hierarchy: siblings sort together, roots sort together, a filtered match includes its
+ancestors for context, and folding hides descendants without discarding them or their selection. Every live
+row has a one-based level even when filtered or folded; flat tables report level one. Fold marks are drawn
+in the first visible data column; clicking a mark or activating the row's expand/collapse accessibility
+action sends `TableEvent.ToggleBranch`.
+
+**DW4d. Virtual scrollbar and row metadata (#2281).** When displayed rows exceed the viewport, the table
+portrait paints a themed vertical scrollbar showing the visible fraction, draggable by pointer and adjustable
+from the keyboard (`Up`/`Down`, `PageUp`/`PageDown`, `Home`/`End`). Its wheel, drag and keyboard events use
+`TableEvent.Scroll`, `ScrollTo`, `ScrollbarStart`, `ScrollbarMove` and `ScrollbarEnd`; `scroll_offset`,
+`max_scroll_offset` and `scroll_to` expose the model. Table rows expose one-based displayed `row_index`
+(Space/grid row position) and the table exposes `row_count` over all displayed rows, including virtual
+rows. Tree tables use role `TreeGrid`; their rows carry a one-based `level` and optional branch `expanded`.
+Cells inherit their row's `row_index`. Browser and mobile snapshots emit `aria-rowcount`, `aria-rowindex`
+and `aria-level`; AccessKit nodes receive `row_count` and `row_index` (converted to zero-based grid indices)
+and `level`.
+
 ## Trees and selection
 
 **DW5. Lazy children.** `TreeView.update(event)` returns `Some(key)` only when an expansion needs data and
@@ -132,8 +171,11 @@ carrot bench packages/radish data_scroll --sample-count 20 --sample-time 15
 
 `packages/radish/src/data_tests.ct` compares the variable window with a linear oracle. The table, tree and
 combo tests use synthetic input, including a real column drag, an editor commit and delayed child loading.
-`data_visual_tests.ct` scrolls a 100,000-row list to row 50,001, checks the retained and accessibility trees,
-and compares all pixels of the new software frame to an independent 8×4 reference at tolerance one.
+`data_table_advanced_tests.ct` covers hidden columns and suspended drafts, multi-row click/keyboard
+selection with key-carrying events, tree sorting/filtering/folding with accessible levels, virtual row
+counts and positions, and scrollbar dragging and keys. `data_visual_tests.ct` scrolls a 100,000-row list
+to row 50,001, checks the retained and accessibility trees, and compares all pixels of the new software
+frame to an independent 8×4 reference at tolerance one.
 
 Both `data_bench.ct` measurements cover 60 logical scroll/view/reconcile/layout cycles in a 480-pixel viewport,
 with an assertion that the retained arena never exceeds 24 nodes. The variable-height case also times building

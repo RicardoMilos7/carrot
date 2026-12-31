@@ -31,20 +31,27 @@ priv use native_win32.{
     CW_WIN32_TOUCH_END,
     CW_WIN32_TOUCH_MOVE,
     CW_WIN32_TOUCH_START,
+    ClientToScreen,
     CreateBitmap,
     CwWin32Loop,
     CwWin32Rumble,
     CwWin32Window,
     DeleteObject,
     GetCurrentThreadId,
+    HTBOTTOMRIGHT,
+    POINT,
     POINTER_PEN_INFO,
     PostMessageW,
     SWP_NOACTIVATE,
     SWP_NOMOVE,
     SWP_NOZORDER,
+    ScreenToClient,
     SetWindowPos,
     WM_ENTERSIZEMOVE,
     WM_EXITSIZEMOVE,
+    WM_LBUTTONUP,
+    WM_MOUSEMOVE,
+    WM_NCLBUTTONDOWN,
     WM_NULL,
     cw_win32_blit,
     cw_win32_client,
@@ -452,6 +459,83 @@ test "native win32 draws inside the resize loop, at most once per frame and alwa
             let now = cw_win32_client(window).unwrap()
             assert(drained(host).contains(&(CW_RESIZED, now.0, now.1)))?
 
+            cw_free_ptr(seen as CPtr<u8>)
+            cw_win32_leave_dpi(host as CPtr<CwWin32Loop>, context)
+            win32_close(host)
+        }
+    }
+}
+
+test "native win32 ordinary resize messages reach the queue before release and end at the final size" {
+    if os == Os.Windows {
+        unsafe {
+            let (host, window) = hidden_window()
+            let context = cw_win32_enter_dpi(host as CPtr<CwWin32Loop>)
+            let _ = drained(host)
+            let hwnd = (*window).hwnd
+            let before = cw_win32_client(window).unwrap()
+            let mut start = POINT { x: before.0 - 20, y: before.1 - 20 }
+            assert(ClientToScreen(hwnd, (&mut start) as CPtr<POINT>) != 0)?
+            let down = (((start.y as usize) << 16) | ((start.x as usize) & 0xffff)) as isize
+            let _ = cw_win32_proc(hwnd, WM_NCLBUTTONDOWN, HTBOTTOMRIGHT as usize, down)
+
+            let mut target = POINT { x: start.x + 60, y: start.y + 40 }
+            assert(ScreenToClient(hwnd, (&mut target) as CPtr<POINT>) != 0)?
+            let move1 = (((target.y as usize) << 16) | ((target.x as usize) & 0xffff)) as isize
+            let _ = cw_win32_proc(hwnd, WM_MOUSEMOVE, 0, move1)
+            let mid = cw_win32_client(window).unwrap()
+            assert_eq(mid, (before.0 + 60, before.1 + 40))?
+            let reached = drained(host)
+            assert(reached.iter().any(|event| event.0 == CW_RESIZED && event.1 == mid.0 && event.2 == mid.1))?
+
+            // The final size also reaches the queued events without waiting for another input message.
+            let mut target2 = POINT { x: start.x + 80, y: start.y + 50 }
+            assert(ScreenToClient(hwnd, (&mut target2) as CPtr<POINT>) != 0)?
+            let move2 = (((target2.y as usize) << 16) | ((target2.x as usize) & 0xffff)) as isize
+            let _ = cw_win32_proc(hwnd, WM_MOUSEMOVE, 0, move2)
+            let last = cw_win32_client(window).unwrap()
+            assert_eq(last, (before.0 + 80, before.1 + 50))?
+            let final_events = drained(host)
+            assert(final_events.iter().any(|event| event.0 == CW_RESIZED && event.1 == last.0 && event.2 == last.1))?
+            let _ = cw_win32_proc(hwnd, WM_LBUTTONUP, 0, move2)
+            assert_eq(cw_win32_client(window).unwrap(), last)?
+            cw_win32_leave_dpi(host as CPtr<CwWin32Loop>, context)
+            win32_close(host)
+        }
+    }
+}
+
+test "native win32 tracked drag draws through the live hook and leaves no resize events" {
+    if os == Os.Windows {
+        unsafe {
+            let (host, window) = hidden_window()
+            let context = cw_win32_enter_dpi(host as CPtr<CwWin32Loop>)
+            let _ = drained(host)
+            let seen = cw_zalloc(1, LiveSizes.size()) as CPtr<LiveSizes>
+            (*seen).window = window
+            win32_live(host, CwLive { hook: record_live as CPtr<CVoid>, context: seen as CPtr<CVoid> })
+            let hwnd = (*window).hwnd
+            let before = cw_win32_client(window).unwrap()
+            let mut start = POINT { x: before.0 - 20, y: before.1 - 20 }
+            assert(ClientToScreen(hwnd, (&mut start) as CPtr<POINT>) != 0)?
+            let down = (((start.y as usize) << 16) | ((start.x as usize) & 0xffff)) as isize
+            let _ = cw_win32_proc(hwnd, WM_NCLBUTTONDOWN, HTBOTTOMRIGHT as usize, down)
+            let mut target = POINT { x: start.x + 40, y: start.y + 30 }
+            assert(ScreenToClient(hwnd, (&mut target) as CPtr<POINT>) != 0)?
+            let move1 = (((target.y as usize) << 16) | ((target.x as usize) & 0xffff)) as isize
+            let _ = cw_win32_proc(hwnd, WM_MOUSEMOVE, 0, move1)
+            let mut last_target = POINT { x: start.x + 70, y: start.y + 45 }
+            assert(ScreenToClient(hwnd, (&mut last_target) as CPtr<POINT>) != 0)?
+            let move2 = (((last_target.y as usize) << 16) | ((last_target.x as usize) & 0xffff)) as isize
+            let _ = cw_win32_proc(hwnd, WM_MOUSEMOVE, 0, move2)
+            let last = cw_win32_client(window).unwrap()
+            let _ = cw_win32_proc(hwnd, WM_LBUTTONUP, 0, move2)
+            assert_eq(cw_win32_client(window).unwrap(), last)?
+            let count = (*seen).count
+            assert(count >= 2)?
+            assert_eq((*seen).sizes[count - 1], last)?
+            // The callback drew the sizes, so the ordinary event queue has no resize for them.
+            assert(!drained(host).iter().any(|event| event.0 == CW_RESIZED))?
             cw_free_ptr(seen as CPtr<u8>)
             cw_win32_leave_dpi(host as CPtr<CwWin32Loop>, context)
             win32_close(host)

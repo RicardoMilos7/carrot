@@ -101,17 +101,20 @@ priv use native_headless.{
     headless_close,
     headless_create,
     headless_cursor,
+    headless_cursor_state,
     headless_dark_mode,
     headless_destroy,
     headless_dialog,
     headless_drag,
     headless_drag_sizes,
     headless_edit,
+    headless_event,
     headless_frame,
     headless_geometry,
     headless_get_frame,
     headless_image_get,
     headless_image_set,
+    headless_last_cursor,
     headless_live,
     headless_manage,
     headless_message,
@@ -2404,5 +2407,43 @@ c fn carrot_window_headless_role(token: u64, window: u64, x: f64, y: f64): i32 {
             return -1
         }
         headless_role((*w).state, x, y)
+    }
+}
+
+c fn carrot_window_headless_cursor(token: u64, window: u64, out: CPtr<i32>): i32 {
+    unsafe {
+        let lp = cw_headless_loop_obj(token)
+        if lp.is_null() || out.is_null() {
+            return 0
+        }
+        let w = cw_live_window(lp, window)
+        if w.is_null() {
+            return 0
+        }
+        headless_cursor_state((*w).state, out)
+    }
+}
+
+c fn carrot_window_headless_last_cursor(token: u64, out: CPtr<i32>): i32 {
+    unsafe {
+        let lp = cw_headless_loop_obj(token)
+        if lp.is_null() || out.is_null() {
+            return 0
+        }
+        headless_last_cursor((*lp).state, out)
+    }
+}
+
+c fn carrot_window_headless_event(token: u64, window: u64, kind: i32, a: i32): i32 {
+    unsafe {
+        let lp = cw_headless_loop_obj(token)
+        if lp.is_null() {
+            return 0
+        }
+        let w = cw_live_window(lp, window)
+        if w.is_null() {
+            return 0
+        }
+        headless_event((*lp).state, (*w).state, kind, a)
     }
 }

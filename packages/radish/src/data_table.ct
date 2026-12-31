@@ -18,15 +18,18 @@ priv use data_table_tsv.{
     tsv_shape,
 }
 priv use editor_widget.text_input
-priv use events.{Input, Key, Modifiers}
+priv use events.{EventHandler, Input, Key, Modifiers, PointerButton}
 priv use platform_access.Role
 priv use render_canvas.WidgetInfo
+priv use render_list.DisplayList
 priv use render_style.Style
-priv use tree.{Element, Justify, Kind, Semantic, checkbox, row, scroll, text}
+priv use tree.{Element, Justify, Kind, Rect, Semantic, TableRowState, checkbox, row, scroll, text}
 
 priv const RESIZE_STEP: f64 = 8.0
 priv const RESIZE_LIMIT: f64 = 4096.0
 priv const VIEWPORT_BAR_GUTTER: f64 = 10.0
+priv const SCROLLBAR_WIDTH: f64 = 10.0
+priv const TREE_INDENT: f64 = 8.0
 
 /// Column configuration. Width includes the resize handle at its trailing edge.
 struct TableColumn {
@@ -260,6 +263,25 @@ struct TablePage : Copy, Clone, Eq, Debug {
     page_count: usize,
 }
 
+/// The selected rows and range anchor after a row-selection gesture. Keys
+/// identify records, not displayed positions, and stay valid across sorting
+/// and filtering. `anchor` is the key from which Shift extends a range.
+///
+/// ```
+/// use radish.{DataTable, TableColumn, TableRow, TableRowSelection}
+/// let mut table = DataTable.new(List<TableColumn>.from([TableColumn.new("Crop", 100.0)]), 28.0)
+/// assert(table.push(TableRow.new("radish", ["Radish"])))
+/// let selection = TableRowSelection { keys: List.from(["radish".to_string()]), anchor: Option.Some("radish".to_string()) }
+/// assert_eq(selection.keys[0].as_str(), "radish")
+/// ```
+struct TableRowSelection : Clone, Eq, Debug {
+    /// Selected row keys in current display order, followed by selected rows
+    /// currently hidden by a filter or fold.
+    keys: List<String>,
+    /// The key where the next Shift range starts, if any.
+    anchor: Option<String>,
+}
+
 /// One corner of an app-owned cell range. Use the table's stable source ID,
 /// not the visible or sorted row position. The column is its index in the
 /// table's configured data columns, excluding any leading row-check column.
@@ -410,6 +432,11 @@ priv fn append_tsv_separator(out: &mut String, ch: char): Result<(), TableCopyEr
 /// Messages from a table. Wrap them in the application's message type and pass them to `DataTable.update`.
 enum TableEvent : Clone, Debug {
     Scroll(f64),
+    /// Scroll to an absolute vertical offset in logical pixels.
+    ScrollTo(f64),
+    ScrollbarStart(f64),
+    ScrollbarMove(f64),
+    ScrollbarEnd,
     KeyDown(Key, Modifiers),
     // Focused cell and the selection observed when constructing its handler.
     KeyDownFrom(usize, usize, Option<(usize, usize)>, Key, Modifiers),
@@ -426,6 +453,11 @@ enum TableEvent : Clone, Debug {
     ResizeEnd,
     ResizeKey(usize, Key),
     ResizeSet(usize, f64),
+    /// Select or toggle a row by stable source ID from a fold mark or action.
+    ToggleBranch(usize),
+    /// A row-selection gesture. The bool is true for a modified pointer press
+    /// whose following release must not replace the resulting selection.
+    RowSelection(TableRowSelection, bool),
 }
 
 /// Opt-in checkbox messages, separate from cell selection and editing.
@@ -564,6 +596,17 @@ struct DataTable {
     priv selected: Option<usize>,
     priv cursor: Option<usize>,
     priv column: usize,
+    priv hidden: Set<usize>,
+    priv row_selection: Set<usize>,
+    priv row_anchor: Option<usize>,
+    priv row_gesture: bool,
+    priv parents: Map<usize, usize>,
+    priv collapsed: Set<usize>,
+    priv tree_display: List<usize>,
+    priv tree_positions: Map<usize, usize>,
+    priv tree_levels: Map<usize, usize>,
+    priv tree_branches: Set<usize>,
+    priv scroll_grab: Option<f64>,
     priv draft: Option<Draft>,
     priv next_draft: usize,
     priv drag: Option<(usize, f64, f64)>,
@@ -594,6 +637,17 @@ DataTable {
             selected: Option.None,
             cursor: Option.None,
             column: 0,
+            hidden: Set<usize>.new(),
+            row_selection: Set<usize>.new(),
+            row_anchor: Option.None,
+            row_gesture: false,
+            parents: Map<usize, usize>.new(),
+            collapsed: Set<usize>.new(),
+            tree_display: List<usize>.new(),
+            tree_positions: Map<usize, usize>.new(),
+            tree_levels: Map<usize, usize>.new(),
+            tree_branches: Set<usize>.new(),
+            scroll_grab: Option.None,
             draft: Option.None,
             next_draft: 0,
             drag: Option.None,
@@ -602,6 +656,29 @@ DataTable {
 
     /// Reject a duplicate or empty key or the wrong number of columns without changing the table.
     fn push(&mut self, row: TableRow): bool {
+        self.push_row(row, Option.None)
+    }
+
+    /// Append a row under an existing live row. The child keeps its parent
+    /// relation through sorting and filtering and is hidden while the parent
+    /// is folded or filtered away. A missing parent, duplicate or empty key,
+    /// or wrong column count leaves the table unchanged.
+    ///
+    /// ```
+    /// use radish.{DataTable, TableColumn, TableRow}
+    /// let mut table = DataTable.new(List<TableColumn>.from([TableColumn.new("Name", 120.0)]), 80.0)
+    /// assert(table.push(TableRow.new("root", ["Garden"])))
+    /// assert(table.push_child("root", TableRow.new("leaf", ["Radish"])))
+    /// assert_eq(table.row_level("leaf"), Option.Some(2 as usize))
+    /// assert(table.collapse_row("root"))
+    /// assert_eq(table.visible_len(), 1)
+    /// ```
+    fn push_child(&mut self, parent: str, row: TableRow): bool {
+        let parent_id = self.source_id(parent) orelse return false
+        self.push_row(row, Option.Some(parent_id))
+    }
+
+    priv fn push_row(&mut self, row: TableRow, parent: Option<usize>): bool {
         if row.key.is_empty() || self.keys.contains_key(&row.key) || row.cells.len() != self.columns.len() {
             return false
         }
@@ -613,7 +690,11 @@ DataTable {
         self.rows.push(row)
         self.order.push(source)
         self.positions.push(source)
-        if self.filter.is_none() {
+        if let Option.Some(pid) = parent {
+            let id = self.ids.slots[source]
+            self.parents.insert(id, pid)
+        }
+        if self.filter.is_none() && !self.tree_mode() {
             self.viewport.set_count(source + 1)
         }
         if let Option.Some(column) = self.sort_column {
@@ -643,6 +724,9 @@ DataTable {
             }
         }
         self.refresh_filter_row(source, Option.None)
+        if self.tree_mode() && self.filter.is_none() {
+            self.sync_display()
+        }
         true
     }
 
@@ -677,7 +761,9 @@ DataTable {
         self.rows[source].cells = row.cells
         self.refresh_sort_row(source, changed)
         self.refresh_filter_row(source, previous)
-        if changed != 0 && self.filter.is_none() {
+        if self.tree_mode() {
+            self.sync_display()
+        } else if changed != 0 && self.filter.is_none() {
             self.sync_cursor()
         }
         true
@@ -710,6 +796,28 @@ DataTable {
         let position = self.positions[source]
         let _ = self.order.remove(position)
         let retired = self.ids.remove(source)
+        if !self.parents.is_empty() {
+            let old_parent = self.parents.remove(&retired)
+            let mut orphans = List<usize>.new()
+            for (child, parent) in self.parents.iter() {
+                if *parent == retired {
+                    orphans.push(*child)
+                }
+            }
+            for child in orphans {
+                match old_parent {
+                    Option.Some(grandparent) => { self.parents.insert(child, grandparent) }
+                    Option.None => {
+                        let _ = self.parents.remove(&child)
+                    }
+                }
+            }
+        }
+        let _ = self.collapsed.remove(&retired)
+        let _ = self.row_selection.remove(&retired)
+        if self.row_anchor == Option.Some(retired) {
+            self.row_anchor = Option.None
+        }
         let _ = self.rows.swap_remove(source)
         if !self.active_keys.is_empty() {
             let _ = self.active_keys.swap_remove(source)
@@ -770,6 +878,392 @@ DataTable {
     fn row_by_source_id(&self, id: usize): Option<&TableRow> {
         let source = self.ids.slot(id) orelse return Option.None
         Option.Some(&self.rows[source])
+    }
+
+    /// Hide a configured column from interactive views. Its width, sort
+    /// criterion, formatter, alignment, cells and export coordinates stay
+    /// intact. Returns false for an out-of-range or already hidden column.
+    ///
+    /// ```
+    /// use radish.{DataTable, TableColumn, TableEvent, TableRow, Tree}
+    /// let columns = List<TableColumn>.from([TableColumn.new("Name", 120.0), TableColumn.new("Bin", 80.0)])
+    /// let mut table = DataTable.new(columns, 80.0)
+    /// assert(table.push(TableRow.new("r", ["Radish", "B4"])))
+    /// assert(table.sort(1, false))
+    /// assert(table.hide_column(1))
+    /// assert(table.is_column_hidden(1))
+    /// assert_eq(table.column_width(1), 80.0)
+    /// let mut tree = Tree<TableEvent>.new(160.0, 120.0)
+    /// tree.rebuild(table.view(|event: TableEvent| event))
+    /// assert(tree.find_key("cell:0:1").is_none())
+    /// assert(table.column_width(1) == 80.0 && table.sort(1, false))
+    /// ```
+    fn hide_column(&mut self, index: usize): bool {
+        if index >= self.columns.len() || !self.hidden.insert(index) {
+            return false
+        }
+        self.sync_display()
+        true
+    }
+
+    /// Show a hidden column again with its preserved width and sort state.
+    /// Returns false for an out-of-range or already visible column.
+    ///
+    /// ```
+    /// use radish.{DataTable, TableColumn, TableRow}
+    /// let mut table = DataTable.new(List<TableColumn>.from([TableColumn.new("Name", 100.0), TableColumn.new("Bin", 80.0)]), 80.0)
+    /// assert(table.hide_column(1))
+    /// assert(table.show_column(1))
+    /// assert(!table.is_column_hidden(1))
+    /// assert(!table.show_column(1))
+    /// ```
+    fn show_column(&mut self, index: usize): bool {
+        if index >= self.columns.len() || !self.hidden.remove(&index) {
+            return false
+        }
+        self.sync_display()
+        true
+    }
+
+    /// Toggle a configured column's visibility. Returns whether it changed.
+    ///
+    /// ```
+    /// use radish.{DataTable, TableColumn}
+    /// let mut table = DataTable.new(List<TableColumn>.from([TableColumn.new("Name", 100.0)]), 80.0)
+    /// assert(table.toggle_column(0))
+    /// assert(table.toggle_column(0))
+    /// ```
+    fn toggle_column(&mut self, index: usize): bool {
+        if index >= self.columns.len() {
+            return false
+        }
+        if self.hidden.contains(&index) {
+            self.show_column(index)
+        } else {
+            self.hide_column(index)
+        }
+    }
+
+    /// Whether a configured column is currently hidden. Unknown columns are
+    /// not hidden.
+    ///
+    /// ```
+    /// use radish.{DataTable, TableColumn}
+    /// let table = DataTable.new(List<TableColumn>.from([TableColumn.new("Name", 100.0)]), 80.0)
+    /// assert(!table.is_column_hidden(0))
+    /// assert(!table.is_column_hidden(9))
+    /// ```
+    fn is_column_hidden(&self, index: usize): bool {
+        self.hidden.contains(&index)
+    }
+
+    /// Place an existing row under another live row. The parent relation is
+    /// used for sorted and filtered display order. Rejects a missing row or
+    /// parent, self-parenting, cycles and an unchanged relation.
+    ///
+    /// ```
+    /// use radish.{DataTable, TableColumn, TableRow}
+    /// let mut table = DataTable.new(List<TableColumn>.from([TableColumn.new("Name", 120.0)]), 80.0)
+    /// assert(table.push(TableRow.new("root", ["Garden"])))
+    /// assert(table.push(TableRow.new("leaf", ["Radish"])))
+    /// assert(table.set_row_parent("leaf", "root"))
+    /// assert_eq(table.row_level("leaf"), Option.Some(2 as usize))
+    /// assert(table.clear_row_parent("leaf"))
+    /// ```
+    fn set_row_parent(&mut self, key: str, parent: str): bool {
+        let child_source = match self.keys.get(&key.to_string()) {
+            Option.Some(source) => *source,
+            Option.None => return false,
+        }
+        let parent_source = match self.keys.get(&parent.to_string()) {
+            Option.Some(source) => *source,
+            Option.None => return false,
+        }
+        let child = self.ids.slots[child_source]
+        let parent_id = self.ids.slots[parent_source]
+        if child == parent_id {
+            return false
+        }
+        let mut cursor: Option<usize> = Option.Some(parent_id)
+        while let Option.Some(current) = cursor {
+            if current == child {
+                return false
+            }
+            cursor = match self.parents.get(&current) {
+                Option.Some(next) => Option.Some(*next),
+                Option.None => Option.None,
+            }
+        }
+        if let Option.Some(current) = self.parents.get(&child) {
+            if *current == parent_id {
+                return false
+            }
+        }
+        self.parents.insert(child, parent_id)
+        self.sync_display()
+        true
+    }
+
+    /// Detach a live row from its parent, making it a root row. Returns false
+    /// when the row is missing or already has no parent.
+    ///
+    /// ```
+    /// use radish.{DataTable, TableColumn, TableRow}
+    /// let mut table = DataTable.new(List<TableColumn>.from([TableColumn.new("Name", 120.0)]), 80.0)
+    /// assert(table.push(TableRow.new("root", ["Garden"])))
+    /// assert(table.push_child("root", TableRow.new("leaf", ["Radish"])))
+    /// assert(table.clear_row_parent("leaf"))
+    /// assert_eq(table.row_level("leaf"), Option.Some(1 as usize))
+    /// ```
+    fn clear_row_parent(&mut self, key: str): bool {
+        let id = match self.source_id(key) {
+            Option.Some(id) => id,
+            Option.None => return false,
+        }
+        if self.parents.remove(&id).is_none() {
+            return false
+        }
+        self.sync_display()
+        true
+    }
+
+    /// Whether a live row has at least one child in the tree.
+    ///
+    /// ```
+    /// use radish.{DataTable, TableColumn, TableRow}
+    /// let mut table = DataTable.new(List<TableColumn>.from([TableColumn.new("Name", 120.0)]), 80.0)
+    /// assert(table.push(TableRow.new("root", ["Garden"])))
+    /// assert(table.push_child("root", TableRow.new("leaf", ["Radish"])))
+    /// assert(table.row_has_children("root") && !table.row_has_children("leaf"))
+    /// ```
+    fn row_has_children(&self, key: str): bool {
+        match self.source_id(key) {
+            Option.Some(id) => self.tree_branches.contains(&id),
+            Option.None => false,
+        }
+    }
+
+    /// One-based tree depth of a live row. Rows without a parent are depth one,
+    /// including in a flat table.
+    ///
+    /// ```
+    /// use radish.{DataTable, TableColumn, TableRow}
+    /// let mut table = DataTable.new(List<TableColumn>.from([TableColumn.new("Name", 120.0)]), 80.0)
+    /// assert(table.push(TableRow.new("root", ["Garden"])))
+    /// assert(table.push_child("root", TableRow.new("child", ["Bed"])))
+    /// assert(table.push_child("child", TableRow.new("leaf", ["Radish"])))
+    /// assert_eq(table.row_level("leaf"), Option.Some(3 as usize))
+    /// ```
+    fn row_level(&self, key: str): Option<usize> {
+        let id = self.source_id(key) orelse return Option.None
+        if !self.tree_mode() {
+            return Option.Some(1)
+        }
+        match self.tree_levels.get(&id) {
+            Option.Some(level) => Option.Some(*level),
+            Option.None => Option.Some(1),
+        }
+    }
+
+    /// Whether a live row is expanded. Rows are expanded by default; only a
+    /// collapsed branch is false. Unknown rows are false.
+    ///
+    /// ```
+    /// use radish.{DataTable, TableColumn, TableRow}
+    /// let mut table = DataTable.new(List<TableColumn>.from([TableColumn.new("Name", 120.0)]), 80.0)
+    /// assert(table.push(TableRow.new("root", ["Garden"])))
+    /// assert(table.push_child("root", TableRow.new("leaf", ["Radish"])))
+    /// assert(table.is_row_expanded("root"))
+    /// assert(table.collapse_row("root"))
+    /// assert(!table.is_row_expanded("root"))
+    /// ```
+    fn is_row_expanded(&self, key: str): bool {
+        let id = match self.source_id(key) {
+            Option.Some(id) => id,
+            Option.None => return false,
+        }
+        !self.collapsed.contains(&id)
+    }
+
+    /// Expand a collapsed branch so its children are displayed again.
+    ///
+    /// ```
+    /// use radish.{DataTable, TableColumn, TableRow}
+    /// let mut table = DataTable.new(List<TableColumn>.from([TableColumn.new("Name", 120.0)]), 80.0)
+    /// assert(table.push(TableRow.new("root", ["Garden"])))
+    /// assert(table.push_child("root", TableRow.new("leaf", ["Radish"])))
+    /// assert(table.collapse_row("root"))
+    /// assert(table.expand_row("root"))
+    /// assert_eq(table.visible_len(), 2)
+    /// ```
+    fn expand_row(&mut self, key: str): bool {
+        let id = match self.source_id(key) {
+            Option.Some(id) if self.tree_branches.contains(&id) => id,
+            _ => return false,
+        }
+        if !self.collapsed.remove(&id) {
+            return false
+        }
+        self.sync_display()
+        true
+    }
+
+    /// Fold a branch so its descendants are hidden from the displayed rows.
+    /// Their data, selection and stable IDs are preserved.
+    ///
+    /// ```
+    /// use radish.{DataTable, TableColumn, TableRow}
+    /// let mut table = DataTable.new(List<TableColumn>.from([TableColumn.new("Name", 120.0)]), 80.0)
+    /// assert(table.push(TableRow.new("root", ["Garden"])))
+    /// assert(table.push_child("root", TableRow.new("leaf", ["Radish"])))
+    /// assert(table.collapse_row("root"))
+    /// assert_eq((table.len(), table.visible_len()), (2, 1))
+    /// ```
+    fn collapse_row(&mut self, key: str): bool {
+        let id = match self.source_id(key) {
+            Option.Some(id) if self.tree_branches.contains(&id) => id,
+            _ => return false,
+        }
+        if !self.collapsed.insert(id) {
+            return false
+        }
+        self.sync_display()
+        true
+    }
+
+    /// Fold an expanded branch or expand a collapsed one.
+    ///
+    /// ```
+    /// use radish.{DataTable, TableColumn, TableRow}
+    /// let mut table = DataTable.new(List<TableColumn>.from([TableColumn.new("Name", 120.0)]), 80.0)
+    /// assert(table.push(TableRow.new("root", ["Garden"])))
+    /// assert(table.push_child("root", TableRow.new("leaf", ["Radish"])))
+    /// assert(table.toggle_row("root"))
+    /// assert_eq(table.visible_len(), 1)
+    /// assert(table.toggle_row("root"))
+    /// assert_eq(table.visible_len(), 2)
+    /// ```
+    fn toggle_row(&mut self, key: str): bool {
+        if self.is_row_expanded(key) {
+            self.collapse_row(key)
+        } else {
+            self.expand_row(key)
+        }
+    }
+
+    /// Clear all selected rows and the range anchor.
+    ///
+    /// ```
+    /// use radish.{DataTable, TableColumn, TableEvent, TableRow}
+    /// let mut table = DataTable.new(List<TableColumn>.from([TableColumn.new("Name", 100.0)]), 80.0)
+    /// assert(table.push(TableRow.new("r", ["Radish"])))
+    /// assert(table.update(TableEvent.Select(0, 0)))
+    /// assert(table.is_row_selected("r"))
+    /// assert(table.clear_row_selection())
+    /// assert_eq(table.selected_row_count(), 0)
+    /// ```
+    fn clear_row_selection(&mut self): bool {
+        let changed = !self.row_selection.is_empty() || self.row_anchor.is_some()
+        self.row_selection.clear()
+        self.row_anchor = Option.None
+        self.row_gesture = false
+        changed
+    }
+
+    /// Whether a live row key is in the selected row set.
+    ///
+    /// ```
+    /// use radish.{DataTable, TableColumn, TableEvent, TableRow}
+    /// let mut table = DataTable.new(List<TableColumn>.from([TableColumn.new("Name", 100.0)]), 80.0)
+    /// assert(table.push(TableRow.new("r", ["Radish"])))
+    /// assert(!table.is_row_selected("r"))
+    /// assert(table.update(TableEvent.Select(0, 0)))
+    /// assert(table.is_row_selected("r"))
+    /// ```
+    fn is_row_selected(&self, key: str): bool {
+        match self.source_id(key) {
+            Option.Some(id) => self.row_selection.contains(&id),
+            Option.None => false,
+        }
+    }
+
+    /// Keys of all live selected rows in current display order, followed by
+    /// selected rows hidden by a filter or fold.
+    ///
+    /// ```
+    /// use radish.{DataTable, TableColumn, TableEvent, TableRow}
+    /// let mut table = DataTable.new(List<TableColumn>.from([TableColumn.new("Name", 100.0)]), 80.0)
+    /// assert(table.push(TableRow.new("a", ["A"])))
+    /// assert(table.push(TableRow.new("b", ["B"])))
+    /// assert(table.update(TableEvent.Select(0, 0)))
+    /// assert_eq(table.selected_row_keys()[0].as_str(), "a")
+    /// ```
+    fn selected_row_keys(&self): List<String> {
+        let mut keys = List<String>.new()
+        let mut emitted = Set<usize>.new()
+        let count = self.visible_len()
+        for i in 0..count {
+            let source = self.display_source(i)
+            let id = self.ids.slots[source]
+            if self.row_selection.contains(&id) && emitted.insert(id) {
+                keys.push(self.rows[source].key.clone())
+            }
+        }
+        for source in 0..self.rows.len() {
+            let id = self.ids.slots[source]
+            if self.row_selection.contains(&id) && emitted.insert(id) {
+                keys.push(self.rows[source].key.clone())
+            }
+        }
+        keys
+    }
+
+    /// Number of selected live rows, including rows hidden by a filter or fold.
+    ///
+    /// ```
+    /// use radish.{DataTable, TableColumn, TableRow}
+    /// let mut table = DataTable.new(List<TableColumn>.from([TableColumn.new("Name", 100.0)]), 80.0)
+    /// assert(table.push(TableRow.new("r", ["Radish"])))
+    /// assert_eq(table.selected_row_count(), 0)
+    /// ```
+    fn selected_row_count(&self): usize {
+        self.row_selection.len()
+    }
+
+    /// Current vertical scroll offset in logical pixels.
+    ///
+    /// ```
+    /// use radish.{DataTable, TableColumn}
+    /// let table = DataTable.new(List<TableColumn>.from([TableColumn.new("Name", 100.0)]), 80.0)
+    /// assert_eq(table.scroll_offset(), 0.0)
+    /// ```
+    fn scroll_offset(&self): f64 {
+        self.viewport.offset()
+    }
+
+    /// Greatest valid vertical scroll offset in logical pixels.
+    ///
+    /// ```
+    /// use radish.{DataTable, TableColumn, TableRow}
+    /// let mut table = DataTable.new(List<TableColumn>.from([TableColumn.new("Name", 100.0)]), 56.0)
+    /// for i in 0..10 { assert(table.push(TableRow.new("r{i}", ["Row {i}"]))) }
+    /// assert(table.max_scroll_offset() > 0.0)
+    /// ```
+    fn max_scroll_offset(&self): f64 {
+        self.viewport.max_offset()
+    }
+
+    /// Scroll to an absolute vertical offset, clamped to the content.
+    ///
+    /// ```
+    /// use radish.{DataTable, TableColumn, TableRow}
+    /// let mut table = DataTable.new(List<TableColumn>.from([TableColumn.new("Name", 100.0)]), 56.0)
+    /// for i in 0..10 { assert(table.push(TableRow.new("r{i}", ["Row {i}"]))) }
+    /// assert(table.scroll_to(56.0))
+    /// assert_eq(table.scroll_offset(), 56.0)
+    /// ```
+    fn scroll_to(&mut self, offset: f64): bool {
+        self.viewport.scroll_to(offset)
     }
 
     priv fn range_row_position(&self, id: usize): Option<usize> {
@@ -953,6 +1447,9 @@ DataTable {
 
     /// Number of rows matching the predicate, including those offscreen.
     fn visible_len(&self): usize {
+        if self.tree_mode() {
+            return self.tree_display.len()
+        }
         if let Option.Some(filter) = self.filter {
             return filter.ids.len()
         }
@@ -1090,7 +1587,10 @@ DataTable {
     /// actions pause until it is shown again or the app explicitly commits or
     /// cancels it. Scrolling, sorting and row checkboxes are unaffected.
     fn editing_hidden(&self): bool {
-        self.filter.is_some() && self.draft.is_some() && self.cursor.is_none()
+        if let Option.Some(draft) = self.draft {
+            return self.is_column_hidden(draft.column) || self.cursor.is_none()
+        }
+        false
     }
 
     priv fn editing_suspended(&self): bool {
@@ -1409,6 +1909,11 @@ DataTable {
             filter.ids.sort_by(|a, b| positions[ids.slot(*a).unwrap()].cmp(&positions[ids.slot(*b).unwrap()]))
             self.filter = Option.Some(filter)
         }
+        if self.tree_mode() {
+            self.rebuild_tree_display()
+            let count = self.visible_len()
+            self.viewport.set_count(count)
+        }
         self.restore_cursor()
     }
 
@@ -1456,6 +1961,9 @@ DataTable {
     }
 
     priv fn display_source(&self, index: usize): usize {
+        if self.tree_mode() {
+            return self.tree_display[index]
+        }
         if let Option.Some(filter) = self.filter {
             return self.ids.slot(filter.ids[index]).unwrap()
         }
@@ -1463,6 +1971,12 @@ DataTable {
     }
 
     priv fn display_position(&self, source: usize): Option<usize> {
+        if self.tree_mode() {
+            return match self.tree_positions.get(&source) {
+                Option.Some(position) => Option.Some(*position),
+                Option.None => Option.None,
+            }
+        }
         if self.filter.is_some() {
             return self.filter_position(source)
         }
@@ -1536,14 +2050,177 @@ DataTable {
         }
     }
 
+    priv fn tree_mode(&self): bool {
+        !self.parents.is_empty()
+    }
+
+    priv fn first_visible_column(&self): Option<usize> {
+        for i in 0..self.columns.len() {
+            if !self.hidden.contains(&i) {
+                return Option.Some(i)
+            }
+        }
+        Option.None
+    }
+
+    priv fn step_visible_column(&self, from: usize, forward: bool): Option<usize> {
+        if self.columns.is_empty() {
+            return Option.None
+        }
+        let mut index = from.min(self.columns.len() - 1)
+        for _ in 0..self.columns.len() {
+            if forward {
+                if index + 1 >= self.columns.len() {
+                    return Option.None
+                }
+                index += 1
+            } else {
+                if index == 0 {
+                    return Option.None
+                }
+                index -= 1
+            }
+            if !self.hidden.contains(&index) {
+                return Option.Some(index)
+            }
+        }
+        Option.None
+    }
+
+    priv fn rebuild_tree_display(&mut self) {
+        self.tree_display.clear()
+        self.tree_positions.clear()
+        self.tree_levels.clear()
+        self.tree_branches.clear()
+        if self.parents.is_empty() {
+            return
+        }
+        let mut parent_of: Map<usize, usize> = Map<usize, usize>.new()
+        for source in 0..self.rows.len() {
+            let id = self.ids.slots[source]
+            if let Option.Some(parent_id) = self.parents.get(&id) {
+                if let Option.Some(parent_slot) = self.ids.slot(*parent_id) {
+                    if parent_slot != source {
+                        parent_of.insert(source, parent_slot)
+                    }
+                }
+            }
+        }
+        if parent_of.is_empty() {
+            // No live parent relation remains; a later row can still form a tree.
+            self.parents.clear()
+            return
+        }
+        let mut children: Map<usize, List<usize>> = Map<usize, List<usize>>.new()
+        let mut roots = List<usize>.new()
+        for source in self.order.iter() {
+            if let Option.Some(parent) = parent_of.get(&source) {
+                let parent_source = *parent
+                if let Option.Some(list) = children.get_mut(&parent_source) {
+                    list.push(source)
+                } else {
+                    let mut list = List<usize>.new()
+                    list.push(source)
+                    children.insert(parent_source, list)
+                }
+            } else {
+                roots.push(source)
+            }
+        }
+        for (parent_source, _) in children.iter() {
+            let id = self.ids.slots[*parent_source]
+            let _ = self.tree_branches.insert(id)
+        }
+        // Levels cover every live row, including rows the filter currently hides.
+        let mut all_stack: List<(usize, usize)> = List<(usize, usize)>.new()
+        let mut root_index = roots.len()
+        while root_index > 0 {
+            root_index -= 1
+            let source = roots[root_index]
+            all_stack.push((source, 1))
+        }
+        while let Option.Some((source, depth)) = all_stack.pop() {
+            let id = self.ids.slots[source]
+            self.tree_levels.insert(id, depth)
+            if let Option.Some(list) = children.get(&source) {
+                let mut child_index = list.len()
+                while child_index > 0 {
+                    child_index -= 1
+                    all_stack.push((list[child_index], depth + 1))
+                }
+            }
+        }
+        let filter_ids = if let Option.Some(filter) = self.filter.take() {
+            let ids = filter.ids.clone()
+            self.filter = Option.Some(filter)
+            Option.Some(ids)
+        } else {
+            Option.None
+        }
+        let mut included = Set<usize>.new()
+        match filter_ids {
+            Option.Some(ids) => {
+                for id in ids.iter() {
+                    let mut cursor = self.ids.slot(id)
+                    while let Option.Some(slot) = cursor {
+                        if !included.insert(slot) {
+                            break
+                        }
+                        cursor = match parent_of.get(&slot) {
+                            Option.Some(parent) => Option.Some(*parent),
+                            Option.None => Option.None,
+                        }
+                    }
+                }
+            }
+            Option.None => {
+                for source in 0..self.rows.len() {
+                    let _ = included.insert(source)
+                }
+            }
+        }
+        let mut stack = List<usize>.new()
+        let mut root_index = roots.len()
+        while root_index > 0 {
+            root_index -= 1
+            stack.push(roots[root_index])
+        }
+        while let Option.Some(source) = stack.pop() {
+            if !included.contains(&source) {
+                continue
+            }
+            let id = self.ids.slots[source]
+            let position = self.tree_display.len()
+            self.tree_display.push(source)
+            self.tree_positions.insert(source, position)
+            if !self.collapsed.contains(&id) {
+                if let Option.Some(list) = children.get(&source) {
+                    let mut child_index = list.len()
+                    while child_index > 0 {
+                        child_index -= 1
+                        stack.push(list[child_index])
+                    }
+                }
+            }
+        }
+    }
+
     priv fn sync_display(&mut self) {
+        if self.tree_mode() {
+            self.rebuild_tree_display()
+        } else {
+            self.tree_display.clear()
+            self.tree_positions.clear()
+            self.tree_levels.clear()
+            self.tree_branches.clear()
+        }
         let count = self.visible_len()
         self.viewport.set_count(count)
         self.sync_cursor()
         if let Option.Some(mut draft) = self.draft.take() {
-            if self.cursor.is_none() {
-                // Unmounting for a filter expires the old widget's queued
-                // messages. Keep the text private, but do not reuse its key.
+            if self.cursor.is_none() || self.hidden.contains(&draft.column) {
+                // Unmounting for a filter or hidden column expires the old
+                // widget's queued messages. Keep the text private.
                 draft.session = usize.MAX
             } else if draft.session == usize.MAX && self.next_draft < usize.MAX {
                 draft.session = self.next_draft
@@ -1574,7 +2251,10 @@ DataTable {
             Option.Some(value) => value,
             Option.None => return false,
         }
-        if column >= self.columns.len() || self.display_position(source).is_none() || self.editing_suspended() {
+        if column >= self.columns.len()
+            || self.hidden.contains(&column)
+            || self.display_position(source).is_none()
+            || self.editing_suspended() {
             return false
         }
         if edit && (!self.columns[column].editable || self.next_draft == usize.MAX) {
@@ -1611,6 +2291,9 @@ DataTable {
                     self.rows[source].cells[draft.column] = draft.text
                     self.refresh_sort_row(source, changed)
                     self.refresh_filter_row(source, previous)
+                    if self.tree_mode() {
+                        self.sync_display()
+                    }
                     if changed != 0 {
                         self.restore_cursor()
                     }
@@ -1652,6 +2335,170 @@ DataTable {
         Option.None
     }
 
+    priv fn selection_keys_for(&self, selected: &Set<usize>, anchor_id: Option<usize>): TableRowSelection {
+        let anchor = match anchor_id {
+            Option.Some(id) => match self.ids.slot(id) {
+                Option.Some(source) => Option.Some(self.rows[source].key.clone()),
+                Option.None => Option.None,
+            }
+            Option.None => Option.None,
+        }
+        if selected.is_empty() {
+            return TableRowSelection { keys: List<String>.new(), anchor }
+        }
+        if selected.len() == 1 {
+            let mut iter = selected.iter()
+            if let Option.Some(only) = iter.next() {
+                if let Option.Some(source) = self.ids.slot(*only) {
+                    return TableRowSelection {
+                        keys: List<String>.from([self.rows[source].key.clone()]),
+                        anchor,
+                    }
+                }
+            }
+        }
+        let mut keys = List<String>.new()
+        let mut emitted = Set<usize>.new()
+        let count = self.visible_len()
+        for position in 0..count {
+            let source = self.display_source(position)
+            let id = self.ids.slots[source]
+            if selected.contains(&id) && emitted.insert(id) {
+                keys.push(self.rows[source].key.clone())
+            }
+        }
+        for source in 0..self.rows.len() {
+            let id = self.ids.slots[source]
+            if selected.contains(&id) && emitted.insert(id) {
+                keys.push(self.rows[source].key.clone())
+            }
+        }
+        TableRowSelection { keys, anchor }
+    }
+
+    priv fn row_selection_for_toggle(&self, id: usize): TableRowSelection {
+        let mut selected = self.row_selection.clone()
+        if !selected.remove(&id) {
+            let _ = selected.insert(id)
+        }
+        self.selection_keys_for(&selected, Option.Some(id))
+    }
+
+    priv fn row_selection_for_extend(&self, id: usize, additive: bool): TableRowSelection {
+        let clicked_source = match self.ids.slot(id) {
+            Option.Some(source) => source,
+            Option.None => return self.selection_keys_for(&self.row_selection, self.row_anchor),
+        }
+        let clicked_position = match self.display_position(clicked_source) {
+            Option.Some(position) => position,
+            Option.None => return self.selection_keys_for(&self.row_selection, self.row_anchor),
+        }
+        let clicked_id = self.ids.slots[clicked_source]
+        let anchor_id = match self.row_anchor {
+            Option.Some(anchor) if self.range_row_position(anchor).is_some() => anchor,
+            _ => clicked_id,
+        }
+        let anchor_position = match self.range_row_position(anchor_id) {
+            Option.Some(position) => position,
+            Option.None => clicked_position,
+        }
+        let top = anchor_position.min(clicked_position)
+        let end = anchor_position.max(clicked_position) + 1
+        let mut selected = if additive { self.row_selection.clone() } else { Set<usize>.new() }
+        for position in top..end {
+            let source = self.display_source(position)
+            let row_id = self.ids.slots[source]
+            let _ = selected.insert(row_id)
+        }
+        self.selection_keys_for(&selected, Option.Some(anchor_id))
+    }
+
+    priv fn selection_from_event(&mut self, selection: TableRowSelection, pointer: bool): bool {
+        let mut next = Set<usize>.new()
+        for key in selection.keys.iter() {
+            if let Option.Some(id) = self.source_id(key.as_str()) {
+                let _ = next.insert(id)
+            }
+        }
+        let anchor = match selection.anchor {
+            Option.Some(key) => self.source_id(key.as_str()),
+            Option.None => Option.None,
+        }
+        let changed = next.len() != self.row_selection.len() || anchor != self.row_anchor
+        self.row_selection = next
+        self.row_anchor = anchor
+        self.row_gesture = pointer
+        changed || pointer
+    }
+
+    priv fn toggle_branch_id(&mut self, id: usize): bool {
+        if self.ids.slot(id).is_none() || !self.tree_branches.contains(&id) {
+            return false
+        }
+        if self.collapsed.contains(&id) {
+            let _ = self.collapsed.remove(&id)
+        } else {
+            let _ = self.collapsed.insert(id)
+        }
+        self.sync_display()
+        true
+    }
+
+    priv fn scrollbar_thumb(&self): Option<(f64, f64)> {
+        let maximum = self.viewport.max_offset()
+        let room = self.viewport.height()
+        if maximum < 0.5 || room <= 0.0 {
+            return Option.None
+        }
+        let total = self.viewport.top(self.visible_len()).max(room)
+        let thumb_length = (room * room / total).max(12.0).min((room - 2.0).max(1.0))
+        let thumb_fraction = (thumb_length / room).clamp(0.0, 1.0)
+        let travel = (1.0 - thumb_fraction).max(0.0)
+        let start_fraction = if maximum > 0.0 {
+            (self.viewport.offset() / maximum).clamp(0.0, 1.0) * travel
+        } else {
+            0.0
+        }
+        Option.Some((start_fraction, thumb_fraction))
+    }
+
+    priv fn scrollbar_start(&mut self, pointer_fraction: f64): bool {
+        if !pointer_fraction.is_finite() {
+            return false
+        }
+        let (start, thumb) = match self.scrollbar_thumb() {
+            Option.Some(metrics) => metrics,
+            Option.None => return false,
+        }
+        let pointer = pointer_fraction.clamp(0.0, 1.0)
+        let grab = if pointer >= start && pointer <= start + thumb { pointer - start } else { thumb * 0.5 }
+        self.scroll_grab = Option.Some(grab)
+        let moved = self.scrollbar_drag(pointer)
+        moved || self.scroll_grab.is_some()
+    }
+
+    priv fn scrollbar_drag(&mut self, pointer_fraction: f64): bool {
+        if !pointer_fraction.is_finite() {
+            return false
+        }
+        let grab = match self.scroll_grab {
+            Option.Some(grab) => grab,
+            Option.None => return false,
+        }
+        let (_, thumb) = match self.scrollbar_thumb() {
+            Option.Some(metrics) => metrics,
+            Option.None => return false,
+        }
+        let maximum = self.viewport.max_offset()
+        let travel = (1.0 - thumb).max(0.0)
+        if maximum <= 0.0 || travel <= 0.0 {
+            return false
+        }
+        let pointer = pointer_fraction.clamp(0.0, 1.0)
+        let target_start = (pointer - grab).clamp(0.0, travel)
+        self.viewport.scroll_to((target_start / travel) * maximum)
+    }
+
     priv fn navigate(&mut self, key: Key, mods: Modifiers): bool {
         if self.editing_suspended() {
             return false
@@ -1662,7 +2509,7 @@ DataTable {
         if self.editing() {
             return key == Key.Enter && self.finish(true)
         }
-        if self.viewport.is_empty() || self.columns.is_empty() {
+        if self.viewport.is_empty() || self.columns.is_empty() || self.first_visible_column().is_none() {
             return false
         }
         let mut column = self.column
@@ -1671,10 +2518,44 @@ DataTable {
                 let width = self.column_width(column) + if key == Key.Left { -8.0 } else { 8.0 }
                 return self.resize_column(column, width)
             }
-            column = if key == Key.Left { column.saturating_sub(1) } else { (column + 1).min(self.columns.len() - 1) }
+            if let Option.Some(next) = self.step_visible_column(column, key == Key.Right) {
+                column = next
+            } else if self.hidden.contains(&column) {
+                column = self.first_visible_column() orelse return false
+            }
+        }
+        if self.hidden.contains(&column) {
+            column = self.first_visible_column() orelse return false
         }
         let i = self.viewport.navigate(self.cursor, key) orelse 0
         let id = self.ids.slots[self.display_source(i)]
+        if mods.shift && !mods.ctrl && !mods.alt && !mods.meta && vertical_row_key(key) {
+            let anchor_id = match self.row_anchor {
+                Option.Some(anchor) if self.range_row_position(anchor).is_some() => anchor,
+                _ => {
+                    let start_position = match self.cursor {
+                        Option.Some(cursor) => cursor.min(self.visible_len() - 1),
+                        Option.None => i,
+                    }
+                    self.ids.slots[self.display_source(start_position)]
+                }
+            }
+            let anchor_position = self.range_row_position(anchor_id) orelse i
+            let top = anchor_position.min(i)
+            let end = anchor_position.max(i) + 1
+            self.row_selection.clear()
+            for position in top..end {
+                let row_source = self.display_source(position)
+                let row_id = self.ids.slots[row_source]
+                let _ = self.row_selection.insert(row_id)
+            }
+            self.row_anchor = Option.Some(anchor_id)
+            self.selected = Option.Some(id)
+            self.cursor = Option.Some(i)
+            self.column = column
+            let _ = self.viewport.reveal(i)
+            return true
+        }
         self.selected = Option.Some(id)
         self.cursor = Option.Some(i)
         self.column = column
@@ -1694,7 +2575,7 @@ DataTable {
         previous: Option<(usize, usize)>,
         key: Key,
     ): bool {
-        if self.editing() || focus.column >= self.columns.len() {
+        if self.editing() || focus.column >= self.columns.len() || self.hidden.contains(&focus.column) {
             return false
         }
         let focused_row = self.range_row_position(focus.source) orelse return false
@@ -1721,8 +2602,8 @@ DataTable {
         }
         let next_row = self.viewport.navigate(Option.Some(row), key) orelse return false
         let next_column = match key {
-            Key.Left => start.column.saturating_sub(1),
-            Key.Right => (start.column + 1).min(self.columns.len() - 1),
+            Key.Left => self.step_visible_column(start.column, false) orelse start.column,
+            Key.Right => self.step_visible_column(start.column, true) orelse start.column,
             _ => start.column,
         }
         let head = TableCell.new(self.ids.slots[self.display_source(next_row)], next_column)
@@ -1799,11 +2680,15 @@ DataTable {
     fn update(&mut self, event: TableEvent): bool {
         match event {
             TableEvent.Scroll(delta) => self.viewport.scroll_by(delta),
+            TableEvent.ScrollTo(offset) => self.viewport.scroll_to(offset),
+            TableEvent.ScrollbarStart(fraction) => self.scrollbar_start(fraction),
+            TableEvent.ScrollbarMove(fraction) => self.scrollbar_drag(fraction),
+            TableEvent.ScrollbarEnd => self.scroll_grab.take().is_some(),
             TableEvent.KeyDown(key, mods) => self.navigate(key, mods),
             TableEvent.KeyDownFrom(row, column, previous, key, mods) => {
                 // Rebase Tab or assistive focus only once per presentation.
                 // A burst of arrow keys must not repeatedly jump back.
-                if !self.row_is_visible(row) || column >= self.columns.len() {
+                if !self.row_is_visible(row) || column >= self.columns.len() || self.hidden.contains(&column) {
                     return false
                 }
                 let selection = self.selection()
@@ -1818,7 +2703,18 @@ DataTable {
                 let descending = self.sort_column == Option.Some(index) && !self.descending
                 self.sort(index, descending)
             }
-            TableEvent.Select(row, column) => self.choose(row, column, false),
+            TableEvent.Select(row, column) => {
+                let gesture = self.row_gesture
+                let handled = self.choose(row, column, false)
+                if gesture {
+                    self.row_gesture = false
+                } else if handled && self.row_is_visible(row) {
+                    self.row_selection.clear()
+                    let _ = self.row_selection.insert(row)
+                    self.row_anchor = Option.Some(row)
+                }
+                handled
+            }
             TableEvent.Edit(row, column) => self.choose(row, column, true),
             TableEvent.Input(value) => self.write_draft(value),
             TableEvent.Commit => self.finish(true),
@@ -1840,6 +2736,8 @@ DataTable {
             TableEvent.ResizeEnd => self.drag.take().is_some(),
             TableEvent.ResizeKey(index, key) => self.resize_keyboard(index, key),
             TableEvent.ResizeSet(index, value) => self.resize_access(index, value),
+            TableEvent.ToggleBranch(id) => self.toggle_branch_id(id),
+            TableEvent.RowSelection(selection, pointer) => self.selection_from_event(selection, pointer),
         }
     }
 }
@@ -1859,6 +2757,13 @@ priv fn send<M>(route: &Shared<Fn(TableEvent): M>, event: TableEvent): M {
 priv fn range_move_key(key: Key): bool {
     match key {
         Key.Up | Key.Down | Key.Left | Key.Right | Key.Home | Key.End | Key.PageUp | Key.PageDown => true,
+        _ => false,
+    }
+}
+
+priv fn vertical_row_key(key: Key): bool {
+    match key {
+        Key.Up | Key.Down | Key.Home | Key.End | Key.PageUp | Key.PageDown => true,
         _ => false,
     }
 }
@@ -1910,6 +2815,9 @@ DataTable {
             x = CHECK_COLUMN_WIDTH
         }
         for i in 0..self.columns.len() {
+            if self.hidden.contains(&i) {
+                continue
+            }
             let column = &self.columns[i]
             let title = column.title.as_str()
             let mut heading = self.heading_label<M>(i)
@@ -1977,6 +2885,8 @@ DataTable {
         let has_format = display.is_some()
         let formatted = display orelse String.new()
         let visible = if has_format { formatted.as_str() } else { value }
+        let prefix = self.tree_prefix(source, column)
+        let shown = if prefix.is_empty() { visible.to_string() } else { format("{prefix}{visible}") }
 
         let align = match self.alignment.get(&column) {
             Option.Some(alignment) => *alignment,
@@ -1987,15 +2897,45 @@ DataTable {
             if !self.interactive_cells {
                 presentation_only(&mut custom)
             }
-            row([custom]).justify(align.justify()).padding(4.0)
+            if prefix.is_empty() {
+                row([custom]).justify(align.justify()).padding(4.0)
+            } else {
+                row([text<M>(prefix.as_str()), custom]).justify(align.justify()).padding(4.0)
+            }
         } else if align != TableCellAlignment.Start {
-            let mut item = text<M>(visible)
+            let mut item = text<M>(shown.as_str())
             presentation_only(&mut item)
             row([item]).justify(align.justify()).padding(4.0)
         } else {
-            text<M>(visible).padding(4.0)
+            text<M>(shown.as_str()).padding(4.0)
         }
         label.named("{title}: {visible}").semantic(Semantic.Cell(selected))
+    }
+
+    priv fn tree_prefix(&self, source: usize, column: usize): String {
+        if !self.tree_mode() || self.first_visible_column() != Option.Some(column) {
+            return String.new()
+        }
+        let id = self.ids.slots[source]
+        let level = match self.tree_levels.get(&id) {
+            Option.Some(level) => *level,
+            Option.None => 1,
+        }
+        let depth = level.saturating_sub(1)
+        let mut prefix = String.new()
+        for _ in 0..depth {
+            prefix.push_str("  ")
+        }
+        if self.tree_branches.contains(&id) {
+            if self.collapsed.contains(&id) {
+                prefix.push_str("+ ")
+            } else {
+                prefix.push_str("- ")
+            }
+        } else if depth > 0 {
+            prefix.push_str("  ")
+        }
+        prefix
     }
 
     priv fn cell<M>(
@@ -2035,6 +2975,7 @@ DataTable {
         let previous = self.selection()
         let head = previous == Option.Some((id, column))
         let selected = range_selected.unwrap_or(head)
+        let row_selected = self.row_selection.contains(&id)
         let mut item = self.cell_label(source, column, render, selected)
         // Keep the passive row's public key, but never reuse an actionable
         // node's native ID after deleting and reinserting that key.
@@ -2042,24 +2983,65 @@ DataTable {
         if self.editing_suspended() {
             // Keep the matching values readable while a hidden draft is
             // suspended, without presenting an action we cannot honor.
-            if range_selected == Option.Some(true) {
+            if range_selected == Option.Some(true) || row_selected {
                 item = item.styled(self.selection_style)
             }
             presentation_only(&mut item)
             return item
         }
+        let level = match self.tree_levels.get(&id) {
+            Option.Some(level) => *level,
+            Option.None => 1,
+        }
+        let fold =
+            self.tree_mode() && self.first_visible_column() == Option.Some(column) && self.tree_branches.contains(&id)
+        let fold_zone = 4.0 + (level.saturating_sub(1) as f64) * TREE_INDENT + 12.0
+        let toggle_selection = self.row_selection_for_toggle(id)
+        let extend_selection = self.row_selection_for_extend(id, false)
+        let extend_additive = self.row_selection_for_extend(id, true)
         item = item.on_press(send(route, TableEvent.Select(id, column)))
-        if selected {
+        if selected || row_selected {
             item = item.styled(self.selection_style)
         }
         if head {
             item = item.autofocus()
         }
-        item.on_event(|input: Input|: Option<M> {
+        item.on_local_event(|input: Input, _area: Rect|: Option<M> {
             match input {
+                Input.Up(x, _) => {
+                    if fold && x <= fold_zone {
+                        Option.Some(send(&events, TableEvent.ToggleBranch(id)))
+                    } else {
+                        Option.None
+                    }
+                }
+                Input.ShiftDown(_, _) => Option.Some(
+                    send(&events, TableEvent.RowSelection(extend_selection.clone(), true)),
+                ),
+                Input.PointerDown(PointerButton.Primary, _, _, mods) => {
+                    if mods.shift {
+                        let additive = mods.ctrl || mods.meta
+                        let selection = if additive { extend_additive.clone() } else { extend_selection.clone() }
+                        Option.Some(send(&events, TableEvent.RowSelection(selection, true)))
+                    } else if mods.ctrl || mods.meta {
+                        Option.Some(send(&events, TableEvent.RowSelection(toggle_selection.clone(), true)))
+                    } else {
+                        Option.None
+                    }
+                }
                 Input.DoubleClick(_, _) => Option.Some(send(&events, TableEvent.Edit(id, column))),
                 Input.KeyDown(key, mods) => {
-                    if table_key(key) {
+                    if key == Key.Space && !mods.alt {
+                        if mods.shift {
+                            let additive = mods.ctrl || mods.meta
+                            let selection = if additive { extend_additive.clone() } else { extend_selection.clone() }
+                            Option.Some(send(&events, TableEvent.RowSelection(selection, false)))
+                        } else if mods.meta {
+                            Option.None
+                        } else {
+                            Option.Some(send(&events, TableEvent.RowSelection(toggle_selection.clone(), false)))
+                        }
+                    } else if table_key(key) {
                         Option.Some(send(&events, TableEvent.KeyDownFrom(id, column, previous, key, mods)))
                     } else {
                         Option.None
@@ -2109,6 +3091,9 @@ DataTable {
             Option.None => Option.None,
         }
         for column in 0..self.columns.len() {
+            if self.hidden.contains(&column) {
+                continue
+            }
             let selected = match row_columns {
                 Option.Some((left, end)) => Option.Some(column >= left && column < end),
                 Option.None => Option.None,
@@ -2118,7 +3103,38 @@ DataTable {
             cells.push(cell.width(width).height(h).at(x, 0.0))
             x += width
         }
-        Element<M>.group(Kind.Row, cells).semantic(Semantic.Row).key(self.rows[source].key.as_str())
+        let row_id = self.ids.slots[source]
+        let row_selected = self.row_selection.contains(&row_id)
+        let tree_mode = self.tree_mode()
+        let level = if tree_mode {
+            Option.Some(
+                match self.tree_levels.get(&row_id) {
+                    Option.Some(level) => *level,
+                    Option.None => 1,
+                },
+            )
+        } else {
+            Option.None
+        }
+        let branch = tree_mode && self.tree_branches.contains(&row_id)
+        let expanded = if branch { Option.Some(!self.collapsed.contains(&row_id)) } else { Option.None }
+        let state = TableRowState {
+            index: index + 1,
+            selected: row_selected,
+            level,
+            expanded,
+        }
+        let mut row = Element<M>
+            .group(Kind.Row, cells)
+            .semantic(Semantic.TableRow(state))
+            .key(self.rows[source].key.as_str())
+        if row_selected {
+            row = row.styled(self.selection_style)
+        }
+        if branch {
+            row.message = Option.Some(send(route, TableEvent.ToggleBranch(row_id)))
+        }
+        row
     }
 
     /// Build the visible table and wrap its events in the application's message type. Click a heading to
@@ -2192,14 +3208,18 @@ DataTable {
             .height(self.header)
             .shrink(0.0)
             .key("read-only-table-header")
+        let route = Shared.new(wrap)
+        let wheel = route.clone()
         let body = self.viewport
             .view(
                 width,
                 |index: usize| self.read_only_row<M>(index, columns),
-                |dy| wrap(TableEvent.Scroll(dy)),
+                |dy| { send(&wheel, TableEvent.Scroll(dy)) },
             )
             .key("read-only-table-body")
-        Option.Some(self.constrained_table(self.table_surface(header, body, width), viewport_width))
+        Option.Some(
+            self.constrained_table(self.table_surface(header, body, width, &route), viewport_width),
+        )
     }
 
     priv fn read_only_row<M>(&self, index: usize, columns: [usize]): Element<M> {
@@ -2220,7 +3240,21 @@ DataTable {
             cells.push(cell)
             x += width
         }
-        Element<M>.group(Kind.Row, cells).semantic(Semantic.Row).key(self.rows[source].key.as_str())
+        let tree_mode = self.tree_mode()
+        let level = if tree_mode {
+            Option.Some(
+                match self.tree_levels.get(&id) {
+                    Option.Some(level) => *level,
+                    Option.None => 1,
+                },
+            )
+        } else {
+            Option.None
+        }
+        let branch = tree_mode && self.tree_branches.contains(&id)
+        let expanded = if branch { Option.Some(!self.collapsed.contains(&id)) } else { Option.None }
+        let state = TableRowState { index: index + 1, selected: false, level, expanded }
+        Element<M>.group(Kind.Row, cells).semantic(Semantic.TableRow(state)).key(self.rows[source].key.as_str())
     }
 
     /// Present an app-owned rectangle on the mounted data cells. A valid
@@ -2307,7 +3341,7 @@ DataTable {
             |index: usize| self.build_row(index, &route, false, Option.None, &render, range),
             |dy| { send(&wheel, TableEvent.Scroll(dy)) },
         )
-        self.table_surface(header, body, width)
+        self.table_surface(header, body, width, &route)
     }
 
     /// Add a leading checkbox column without changing TableEvent, data
@@ -2386,12 +3420,85 @@ DataTable {
             },
             |dy| { send(&wheel, TableEvent.Scroll(dy)) },
         )
-        self.table_surface(header, body, width)
+        self.table_surface(header, body, width, &route)
     }
 
-    priv fn table_surface<M>(&self, header: Element<M>, body: Element<M>, width: f64): Element<M> {
-        let rows = List<Element<M>>.from([header, body.semantic(Semantic.RowGroup)])
-        Element<M>.group(Kind.Table, rows).width(width).height(self.header + self.viewport.height())
+    priv fn table_scrollbar<M>(
+        &self,
+        route: &Shared<Fn(TableEvent): M>,
+        width: f64,
+    ): Option<Element<M>> {
+        let (start_fraction, thumb_fraction) = match self.scrollbar_thumb() {
+            Option.Some(metrics) => metrics,
+            Option.None => return Option.None,
+        }
+        let height = self.viewport.height()
+        let events = (*route).clone()
+        let max_scroll = self.viewport.max_offset()
+        let line_height = if self.viewport.is_empty() { 28.0 } else { self.viewport.row_height(0) }
+        let page_scroll = (height * 0.8).max(1.0)
+        let mut bar = Element<M>
+            .new(Kind.Canvas)
+            .width(SCROLLBAR_WIDTH)
+            .height(height)
+            .key("table-scrollbar")
+            .named("Scroll rows")
+            .role(Role.ScrollBar)
+            .tab_stop()
+        bar.paint_handler = Option.Some(
+            |frame: &mut DisplayList, area: Rect, hovered: bool, pressed: bool, focused: bool| {
+                let theme = frame.paint_theme()
+                frame.rect(0.0, 0.0, area.width, area.height, 0.0, theme.surface)
+                let track = area.height.max(1.0)
+                let thumb_height = (thumb_fraction * track).max(12.0).min(track)
+                let y = start_fraction * track
+                let color = if focused { theme.focus } else if hovered || pressed { theme.accent } else { theme.text }
+                frame.rect(2.0, y, (area.width - 4.0).max(1.0), thumb_height, 2.0, color)
+            },
+        )
+        let handler: Fn(Input, Rect): Option<M> = |input: Input, area: Rect|: Option<M> {
+            let height = area.height.max(1.0)
+            match input {
+                Input.Down(_, y) => Option.Some(
+                    send(&events, TableEvent.ScrollbarStart((y / height).clamp(0.0, 1.0))),
+                ),
+                Input.Drag(_, y) => Option.Some(
+                    send(&events, TableEvent.ScrollbarMove((y / height).clamp(0.0, 1.0))),
+                ),
+                Input.Up(_, _) => Option.Some(send(&events, TableEvent.ScrollbarEnd)),
+                Input.KeyDown(key, mods) if mods == Modifiers.none() => match key {
+                    Key.Up => Option.Some(send(&events, TableEvent.Scroll(-line_height))),
+                    Key.Down => Option.Some(send(&events, TableEvent.Scroll(line_height))),
+                    Key.PageUp => Option.Some(send(&events, TableEvent.Scroll(-page_scroll))),
+                    Key.PageDown => Option.Some(send(&events, TableEvent.Scroll(page_scroll))),
+                    Key.Home => Option.Some(send(&events, TableEvent.ScrollTo(0.0))),
+                    Key.End => Option.Some(send(&events, TableEvent.ScrollTo(max_scroll))),
+                    _ => Option.None,
+                }
+                _ => Option.None,
+            }
+        }
+        bar.event_handler = Option.Some(EventHandler.Local(handler))
+        Option.Some(bar.at((width - SCROLLBAR_WIDTH).max(0.0), self.header))
+    }
+
+    priv fn table_surface<M>(
+        &self,
+        header: Element<M>,
+        body: Element<M>,
+        width: f64,
+        route: &Shared<Fn(TableEvent): M>,
+    ): Element<M> {
+        let mut rows = List<Element<M>>.from([header, body.semantic(Semantic.RowGroup)])
+        if let Option.Some(bar) = self.table_scrollbar(route, width) {
+            rows.push(bar)
+        }
+        let hint = if self.tree_mode() {
+            Semantic.TreeTable(self.visible_len())
+        } else {
+            Semantic.Table(self.visible_len())
+        }
+        Element<M>.group(Kind.Table, rows).semantic(hint).width(width).height(self.header + self.viewport.height())
     }
 }
 

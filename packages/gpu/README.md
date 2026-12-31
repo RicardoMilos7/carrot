@@ -23,7 +23,11 @@ On Windows PowerShell, use
 The package bridge is pure Carrot over `std.dylib` runtime lookup and
 generated bindings; no C compiler or Rust toolchain is needed to build a
 Carrot program. The provider and a compatible driver are required at run
-time, not link time.
+time, not link time. Use Carrot's provider (`carrot_gpu_provider`), not the
+upstream gfx-rs/wgpu-native v29.0.1.1 binary: the package requires provider
+entry points such as `wgpuInstanceGetLastError`. Missing-provider and
+ABI-mismatch errors name `carrot_gpu_provider` and point to
+`packages/gpu/tools/provider.py` and `CARROT_WGPU_LIBRARY`.
 The example prints the actual adapter, compares a WGSL matrix multiply
 with `math.Matrix`, reduces eight values and reads back two tiny images.
 For a software Vulkan adapter use `-- Vulkan software` with Mesa lavapipe.

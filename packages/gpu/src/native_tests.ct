@@ -740,3 +740,28 @@ test "offscreen presentation converts BGRA and sRGB and keeps device loss sticky
         ffi.cgp_release(instance)
     }
 }
+
+test "missing provider diagnostic names Carrot's provider and installer" {
+    let message = ffi.missing_provider()
+    assert(message.contains("Carrot's wgpu provider (carrot_gpu_provider)"))?
+    assert(message.contains("packages/gpu/tools/provider.py"))?
+    assert(!message.contains("wgpu-native v29.0.1.1"))?
+    assert(!message.contains("Carrot's bundled wgpu-native"))?
+}
+
+test "provider load and ABI diagnostics name Carrot's provider and installer" {
+    let problem = ffi.provider_required("missing wgpuInstanceGetLastError")
+    assert(
+        problem
+            .as_str()
+            .contains("Carrot's wgpu provider (carrot_gpu_provider) required: missing wgpuInstanceGetLastError"),
+    )?
+    assert(problem.as_str().contains("packages/gpu/tools/provider.py"))?
+    assert(problem.as_str().contains("CARROT_WGPU_LIBRARY"))?
+    assert(!problem.as_str().contains("wgpu-native v29.0.1.1"))?
+    let mismatch = ffi.provider_abi_mismatch()
+    assert(mismatch.contains("Carrot's wgpu provider (carrot_gpu_provider) ABI mismatch: expected v29.0.1.1"))?
+    assert(mismatch.contains("packages/gpu/tools/provider.py"))?
+    assert(mismatch.contains("CARROT_WGPU_LIBRARY"))?
+    assert(!mismatch.contains("wgpu-native ABI mismatch"))?
+}

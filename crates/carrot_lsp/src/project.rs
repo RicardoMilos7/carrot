@@ -54,6 +54,7 @@ const FOREIGN_PROBE_BATCH: usize = 32;
 struct FileStamp {
     size: u64,
     modified: Option<SystemTime>,
+    is_dir: bool,
     // Atomic replacements with the same size and timestamp aren't the same file.
     #[cfg(unix)]
     identity: (u64, u64),
@@ -64,12 +65,14 @@ impl FileStamp {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
         let metadata = path.symlink_metadata().ok()?;
-        if !metadata.is_file() {
+        let is_dir = metadata.is_dir();
+        if !metadata.is_file() && !is_dir {
             return None;
         }
         Some(FileStamp {
             size: metadata.len(),
             modified: metadata.modified().ok(),
+            is_dir,
             #[cfg(unix)]
             identity: (metadata.dev(), metadata.ino()),
         })
@@ -108,10 +111,16 @@ impl ForeignProbe {
             .collect()
     }
 
-    fn new(entry: ProbeInputs, packages: &[PackageInfo], foreign: &package::foreign_cache::Metadata) -> ForeignProbe {
+    fn new(
+        entry: ProbeInputs,
+        packages: &[PackageInfo],
+        foreign: &package::foreign_cache::Metadata,
+        generated: &std::collections::BTreeSet<PathBuf>,
+    ) -> ForeignProbe {
         use package::foreign_cache::{self, LOCK};
         let target = carrot_tir::target::current().triple();
         let mut paths = Vec::new();
+        paths.extend(generated.iter().cloned());
         // A path dependency which previously had no foreign imports can gain its first one while its
         // parent graph is open. Do not depend on existing foreign aliases to track its manifest.
         for package in packages {
@@ -198,6 +207,8 @@ pub struct Package {
     pub modules: Vec<ModuleInfo>,
     pub packages: Vec<PackageInfo>,
     pub foreign: package::foreign_cache::Metadata,
+    /// Build-script output modules attached from the latest valid `<out>/src` (BS4).
+    pub build_output: package::build_output::Attached,
     foreign_probe: ForeignProbe,
     /// The lockfile pins the package graph was loaded with.
     pins: Pins,
@@ -258,11 +269,13 @@ impl Package {
             }
         }
         package::rust_cache::attach(&mut workspace);
+        let build_output = package::build_output::attach(&mut workspace);
         let mut overrides: HashMap<PathBuf, String> = HashMap::new();
         for p in &workspace.packages {
             for m in &p.modules {
                 let path = package::source_path_text(&m.file);
                 if !workspace.foreign.modules.contains_key(&path)
+                    && !build_output.modules.contains(&path)
                     && let Some(text) = texts.get(&path)
                 {
                     overrides.insert(m.file.clone(), text.clone());
@@ -281,11 +294,13 @@ impl Package {
         {
             eprintln!("daemon: seeded language server from a resident checkpoint");
         }
-        let mut package = Package::new(root, name, db, lint, shared_indexes, workspace.foreign, entry_inputs);
+        let mut package =
+            Package::new(root, name, db, lint, shared_indexes, workspace.foreign, build_output, entry_inputs);
         package.pins = pins(lock.as_ref(), &package.packages);
         Ok(package)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn new(
         root: &Path,
         name: String,
@@ -293,11 +308,12 @@ impl Package {
         lint: Vec<(String, String, usize)>,
         shared_indexes: SharedIndexes,
         foreign: package::foreign_cache::Metadata,
+        build_output: package::build_output::Attached,
         entry_inputs: ProbeInputs,
     ) -> Package {
         let modules = db.modules();
         let packages = db.packages();
-        let foreign_probe = ForeignProbe::new(entry_inputs, &packages, &foreign);
+        let foreign_probe = ForeignProbe::new(entry_inputs, &packages, &foreign, &build_output.inputs);
         Package {
             root: root.to_path_buf(),
             name,
@@ -308,6 +324,7 @@ impl Package {
             modules,
             packages,
             foreign,
+            build_output,
             foreign_probe,
             pins: Pins::new(),
             lint,
@@ -345,10 +362,21 @@ impl Package {
             .filter(|m| {
                 m.package == entry
                     && !self.foreign.modules.contains_key(&m.path)
+                    && !self.build_output.modules.contains(&m.path)
                     && !generated.as_ref().is_some_and(|g| m.path.starts_with(g.as_str()))
             })
             .map(|m| m.path.clone())
             .collect()
+    }
+
+    /// Whether `path` is a build-script input or generated module this package reads.
+    pub fn owns_build_output(&self, path: &str) -> bool {
+        self.build_output.owns(path)
+    }
+
+    /// Whether `path` is one of the build-script modules attached to this package.
+    pub fn is_build_generated(&self, path: &str) -> bool {
+        self.build_output.modules.contains(path)
     }
 
     /// The files of every package except the embedded standard library.
@@ -734,10 +762,12 @@ mod tests {
         for path in [root.join("carrot.toml"), root.join(package::foreign_cache::LOCK), index] {
             std::fs::write(path, "published").unwrap();
         }
-        let mut probe = ForeignProbe::new(stamps, &[], &package::foreign_cache::Metadata::default());
+        let mut probe =
+            ForeignProbe::new(stamps, &[], &package::foreign_cache::Metadata::default(), &Default::default());
         probe.checked -= FOREIGN_PROBE_INTERVAL;
         assert!(probe.changed());
-        let mut current = ForeignProbe::new(ForeignProbe::entry_inputs(&root), &[], &Default::default());
+        let mut current =
+            ForeignProbe::new(ForeignProbe::entry_inputs(&root), &[], &Default::default(), &Default::default());
         current.checked -= FOREIGN_PROBE_INTERVAL;
         assert!(!current.changed(), "an unchanged snapshot must not reload the graph");
         std::fs::remove_dir_all(&root).unwrap();

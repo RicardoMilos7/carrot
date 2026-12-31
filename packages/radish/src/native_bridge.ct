@@ -234,6 +234,9 @@ c {
     priv fn carrot_window_headless_role(token: u64, window: u64, x: f64, y: f64): i32
     priv fn carrot_window_headless_sizes(token: u64, window: u64, sizes: CPtr<i32>, count: usize): i32
     priv fn carrot_window_headless_frame(token: u64, window: u64, out: CPtr<i32>): i64
+    priv fn carrot_window_headless_cursor(token: u64, window: u64, out: CPtr<i32>): i32
+    priv fn carrot_window_headless_last_cursor(token: u64, out: CPtr<i32>): i32
+    priv fn carrot_window_headless_event(token: u64, window: u64, kind: i32, a: i32): i32
 }
 
 const DROP_MAX_PATHS: usize = 256
@@ -326,7 +329,7 @@ const ACCESSKIT_TOGGLED_FALSE: u8 = 0
 const ACCESSKIT_TOGGLED_TRUE: u8 = 1
 const ACCESSKIT_ROLE_WINDOW: u8 = 133
 
-const AK_ROLES: [u8; 37] = [
+const AK_ROLES: [u8; 39] = [
     78,
     3,
     18,
@@ -364,6 +367,8 @@ const AK_ROLES: [u8; 37] = [
     94,
     95,
     116,
+    130,
+    107,
 ]
 
 struct DropBatch {
@@ -440,6 +445,8 @@ struct Host {
     mouse_x: f64,
     mouse_y: f64,
     focused: bool,
+    cursor_icon: i32,
+    cursor_visible: bool,
     maximized: bool,
     minimized: bool,
     fullscreen: bool,
@@ -662,6 +669,8 @@ struct AccesskitApi {
     node_set_selected: c fn(CPtr<CVoid>, u8),
     node_set_expanded: c fn(CPtr<CVoid>, u8),
     node_set_level: c fn(CPtr<CVoid>, usize),
+    node_set_row_count: c fn(CPtr<CVoid>, usize),
+    node_set_row_index: c fn(CPtr<CVoid>, usize),
     node_set_modal: c fn(CPtr<CVoid>),
     node_set_toggled: c fn(CPtr<CVoid>, u8),
     node_set_scroll_x: c fn(CPtr<CVoid>, f64),
@@ -3017,6 +3026,16 @@ priv unsafe fn load_ak_api(api: CPtr<AccesskitApi>, library: CPtr<CVoid>): Optio
         Option.None => return Option.Some("node_set_level".to_string()),
     }
     (*api).node_set_level = p as c fn(CPtr<CVoid>, usize)
+    let p = match require_ak_sym(library, "node_set_row_count") {
+        Option.Some(value) => value,
+        Option.None => return Option.Some("node_set_row_count".to_string()),
+    }
+    (*api).node_set_row_count = p as c fn(CPtr<CVoid>, usize)
+    let p = match require_ak_sym(library, "node_set_row_index") {
+        Option.Some(value) => value,
+        Option.None => return Option.Some("node_set_row_index".to_string()),
+    }
+    (*api).node_set_row_index = p as c fn(CPtr<CVoid>, usize)
     let p = match require_ak_sym(library, "node_set_modal") {
         Option.Some(value) => value,
         Option.None => return Option.Some("node_set_modal".to_string()),
@@ -3657,8 +3676,10 @@ priv unsafe fn access_append_projection(
     width: f64,
     height: f64,
     level: usize,
+    row_count: usize,
+    row_index: usize,
 ): bool {
-    if node == 0 || (role as u32) >= 37 {
+    if node == 0 || (role as u32) >= 39 {
         return false
     }
     if (*state).used >= (*state).count || parent >= (*state).used {
@@ -3720,6 +3741,12 @@ priv unsafe fn access_append_projection(
     if level != 0 {
         ((*api).node_set_level)(n, level)
     }
+    if (flags & 65536) != 0 {
+        ((*api).node_set_row_count)(n, row_count)
+    }
+    if (flags & 131072) != 0 {
+        ((*api).node_set_row_index)(n, row_index)
+    }
     if (flags & 2048) != 0 {
         let open = (flags & 4096) != 0
         ((*api).node_set_expanded)(n, if open { 1 } else { 0 })
@@ -3760,6 +3787,8 @@ c fn carrot_ui_access_node(
     width: f64,
     height: f64,
     level: usize,
+    row_count: usize,
+    row_index: usize,
 ): i32 {
     unsafe {
         let h = lookup(id)
@@ -3781,6 +3810,8 @@ c fn carrot_ui_access_node(
             width,
             height,
             level,
+            row_count,
+            row_index,
         ) {
             1
         } else {
@@ -4468,6 +4499,8 @@ c fn carrot_ui_native_access_node(
     width: f64,
     height: f64,
     level: usize,
+    row_count: usize,
+    row_index: usize,
 ): i32 {
     unsafe {
         let host = native_access_find(token)
@@ -4499,6 +4532,8 @@ c fn carrot_ui_native_access_node(
             width,
             height,
             level,
+            row_count,
+            row_index,
         ) {
             1
         } else {
@@ -4640,6 +4675,28 @@ priv unsafe fn free_host(h: CPtr<Host>) {
         free((*h).title as CPtr<u8>)
     }
     free(h as CPtr<u8>)
+}
+
+priv unsafe fn set_host_cursor(h: CPtr<Host>, icon: i32, visible: bool): i32 {
+    let r = carrot_window_cursor(cw_token(), (*h).cw_id, icon, if visible { 1 } else { 0 }, 0)
+    if r != 0 {
+        (*h).cursor_icon = icon
+        (*h).cursor_visible = visible
+    }
+    r
+}
+
+// A hidden pointer belongs only to the host while it is over an active window.
+// Leaving, losing focus or tearing down the window shows it again with the
+// same selected shape.
+priv unsafe fn restore_cursor_visibility(h: CPtr<Host>) {
+    if h.is_null() || (*h).cursor_visible {
+        return
+    }
+    (*h).cursor_visible = true
+    if cw_token() != 0 && (*h).cw_id != 0 {
+        let _ = carrot_window_cursor(cw_token(), (*h).cw_id, (*h).cursor_icon, 1, 0)
+    }
 }
 
 priv unsafe fn ensure_loop(): bool {
@@ -4808,6 +4865,7 @@ c fn carrot_ui_open_styled(
         (*h).id = id
         (*h).cw_id = cw_id
         (*h).live = true
+        (*h).cursor_visible = true
         (*h).parent_id = parent_id
         (*h).width = width
         (*h).height = height
@@ -4865,6 +4923,7 @@ c fn carrot_ui_close(id: u32) {
         clear_notification(h)
         clear_menu(h)
         access_close(h)
+        restore_cursor_visibility(h)
         if (*h).parent_id != 0 {
             let p = find_host((*h).parent_id)
             if !p.is_null() && (*p).children != 0 {
@@ -5116,8 +5175,9 @@ c fn carrot_ui_window_control(id: u32, action: i32, a: i32, b: i32): i32 {
             8 => carrot_window_manage(cw_token(), cw_id, 10, 0, 0),
             9 => carrot_window_manage(cw_token(), cw_id, 5, 0, 0),
             10 => carrot_window_manage(cw_token(), cw_id, 4, if a != 0 { 1 } else { 0 }, 0),
-            11 => carrot_window_cursor(cw_token(), cw_id, a, 1, 0),
+            11 => set_host_cursor(h, a, (*h).cursor_visible),
             12 => carrot_window_manage(cw_token(), cw_id, 11, if a != 0 { 1 } else { 0 }, 0),
+            13 => set_host_cursor(h, (*h).cursor_icon, a != 0),
             _ => return fail("Unknown window control action"),
         }
         if r == 0 {
@@ -5722,6 +5782,39 @@ c fn carrot_ui_headless_frame(id: u32, out: CPtr<i32>): i64 {
     }
 }
 
+c fn carrot_ui_headless_cursor(id: u32, out: CPtr<i32>): i32 {
+    unsafe {
+        let h = lookup(id)
+        if h.is_null() || out.is_null() {
+            0
+        } else {
+            carrot_window_headless_cursor(cw_token(), (*h).cw_id, out)
+        }
+    }
+}
+
+c fn carrot_ui_headless_last_cursor(id: u32, out: CPtr<i32>): i32 {
+    unsafe {
+        let h = lookup(id)
+        if h.is_null() || out.is_null() {
+            0
+        } else {
+            carrot_window_headless_last_cursor(cw_token(), out)
+        }
+    }
+}
+
+c fn carrot_ui_headless_event(id: u32, kind: i32, a: i32): i32 {
+    unsafe {
+        let h = lookup(id)
+        if h.is_null() {
+            0
+        } else {
+            carrot_window_headless_event(cw_token(), (*h).cw_id, kind, a)
+        }
+    }
+}
+
 c fn carrot_ui_enable_drop_preview(_window: u32) {}
 
 c fn carrot_ui_event_drop_path(index: usize): CPtr<CChar> {
@@ -5851,6 +5944,7 @@ c fn carrot_ui_next(wait_ms: i32, out: CPtr<f64>): u32 {
             if kind == 1 {
                 return 0x210
             } else if kind == 2 {
+                (*h).cursor_visible = true
                 (*h).retired = true
                 return UI_DESTROYED
             } else if kind == 3 {
@@ -5859,6 +5953,9 @@ c fn carrot_ui_next(wait_ms: i32, out: CPtr<f64>): u32 {
                 return 0x205
             } else if kind == 5 {
                 (*h).focused = vals[2] != 0
+                if !(*h).focused {
+                    restore_cursor_visibility(h)
+                }
                 access_window(h)
                 if (*h).focused {
                     focus_menu(h)
@@ -5880,6 +5977,7 @@ c fn carrot_ui_next(wait_ms: i32, out: CPtr<f64>): u32 {
                 *(out + 2) = (*h).mouse_y
                 return 0x400
             } else if kind == 10 {
+                restore_cursor_visibility(h)
                 return 0x20d
             } else if kind == 11 {
                 *(out + 1) = (*h).mouse_x
@@ -6680,6 +6778,8 @@ priv unsafe fn field_node(
         5.0,
         120.0,
         25.0,
+        0,
+        0,
         0,
     )
 }

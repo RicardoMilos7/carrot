@@ -82,8 +82,42 @@ fn video_is_there(path: str): bool {
 ```
 
 `ReaderOptions` sets a size, filters, the stream, and where to decode. To show a video in a
-[Radish](https://github.com/RicardoMilos7/carrot/blob/main/packages/radish/README.md) app, hand each picture to its `VideoSurface` with `(picture.seconds * 1000.0) as u64`,
-in a size of at most 4 MiB.
+[Radish](https://github.com/RicardoMilos7/carrot/blob/main/packages/radish/README.md) app, hand each picture to its `VideoSurface` with `(picture.seconds * 1000.0) as u64`.
+`VideoSurface.new()` limits each frame to 4 MiB; call `VideoSurface.with_budget(bytes)` to opt into a
+larger total resident budget for full-resolution 1080p (8,294,400 bytes) or 4K (33,177,600 bytes) frames.
+
+### Play a file
+
+`PlaybackSession` is a bounded, clock-driven player for both tracks of a local file. It does not open an audio device or
+depend on Radish: the caller advances the clock (for example from its audio sink) and receives RGBA pictures with
+millisecond timestamps and a seek generation, ready for a Radish `VideoSurface` (`surface.offer(session.generation(),
+frame.pts_ms, Shared.new(frame.image))`). `open_async` opens in the background, `pause`/`resume` control the clock,
+`seek` flushes both queues and makes earlier generations stale, and `take_event` reports `Ended` and `Error`. Silent
+files play too.
+
+```carrot
+use video.{PlaybackOptions, PlaybackSession}
+
+fn main() {
+    match PlaybackSession.open_with("holiday.mp4", PlaybackOptions.default()) {
+        Result.Ok(mut session) => {
+            if let Result.Ok(()) = session.play() {
+                if let Option.Some(frame) = session.take_due_frame() {
+                    println("first picture at {} ms", frame.pts_ms)
+                }
+                if let Option.Some(block) = session.take_audio() {
+                    let _ = session.advance_frames(block.frames())
+                }
+            }
+        }
+        Result.Err(e) => println("{e}"),
+    }
+}
+```
+
+`PlaybackOptions` sets the picture size and filters, the streams, the audio block size and rate, and the two queue
+bounds. Audio blocks are interleaved `f32` samples at the requested rate and channel count; a deterministic test sink
+can consume them and call `advance_frames` without any audio hardware.
 
 ### Write pictures and sound
 
@@ -113,6 +147,8 @@ fn main(): Result<()> {
 
 ## Parts
 
+- **`PlaybackSession`** plays the pictures and sound of a local file against a caller-driven clock, with bounded queues,
+  asynchronous open, seeking that flushes both tracks, and end/error events.
 - **`Input`** opens a file, a URL (`https`, `rtsp`, `srt`, `rtmp`, `hls`, … as the build has them), a capture device,
   bytes (`from_bytes`), or any `Read + Seek` (`from_reader`). It has streams, chapters, programs, covers, seeking,
   timeouts, and `Cancel` from another task.

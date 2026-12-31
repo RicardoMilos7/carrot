@@ -799,12 +799,22 @@ priv unsafe fn embedded_provider(): CPtr<CVoid> {
 
 priv fn missing_provider(): str {
     if os == Os.Ios {
-        "wgpu-native not found; link libwgpu_native.a v29.0.1.1 into the app with -force_load"
+        "Carrot's wgpu provider (carrot_gpu_provider) not found; build libwgpu_native.a with packages/gpu/tools/provider.py --target aarch64-apple-ios and link it with -force_load"
     } else if os == Os.Android {
-        "wgpu-native not found; package libwgpu_native.so v29.0.1.1 in the app's lib/<abi> directory"
+        "Carrot's wgpu provider (carrot_gpu_provider) not found; build libwgpu_native.so with packages/gpu/tools/provider.py --target <triple> and package it in the app's lib/<abi> directory"
     } else {
-        "wgpu-native not found; install Carrot's bundled wgpu-native or set CARROT_WGPU_LIBRARY to the absolute path of wgpu-native v29.0.1.1"
+        "Carrot's wgpu provider (carrot_gpu_provider) not found; build it with packages/gpu/tools/provider.py or set CARROT_WGPU_LIBRARY to the absolute path of the built/prebuilt matching provider"
     }
+}
+
+priv fn provider_required(problem: str): String {
+    format(
+        "Carrot's wgpu provider (carrot_gpu_provider) required: {problem}; build it with packages/gpu/tools/provider.py or set CARROT_WGPU_LIBRARY to the absolute path of the built/prebuilt matching provider",
+    )
+}
+
+priv fn provider_abi_mismatch(): str {
+    "Carrot's wgpu provider (carrot_gpu_provider) ABI mismatch: expected v29.0.1.1; build it with packages/gpu/tools/provider.py or set CARROT_WGPU_LIBRARY to the absolute path of the built/prebuilt matching provider"
 }
 
 priv unsafe fn load_provider(state: CPtr<GlobalState>) {
@@ -893,11 +903,7 @@ priv unsafe fn load_provider(state: CPtr<GlobalState>) {
     }
     match wp.wgpu_procs_load((&mut (*state).procs) as CPtr<wp.WgpuProcs>, lib) {
         Option.Some(problem) => {
-            copy_str_to(
-                (*state).loader_error,
-                ERROR_SIZE,
-                format("wgpu-native v29.0.1.1 required: {}", problem).as_str(),
-            )
+            copy_str_to((*state).loader_error, ERROR_SIZE, provider_required(problem.as_str()).as_str())
             (*state).loaded_state = 2
             return
         }
@@ -905,7 +911,7 @@ priv unsafe fn load_provider(state: CPtr<GlobalState>) {
     }
     let get_version = (*state).procs.GetVersion
     if get_version() != 0x1d000101 {
-        copy_str_to((*state).loader_error, ERROR_SIZE, "wgpu-native ABI mismatch: expected v29.0.1.1")
+        copy_str_to((*state).loader_error, ERROR_SIZE, provider_abi_mismatch())
         (*state).loaded_state = 2
         return
     }

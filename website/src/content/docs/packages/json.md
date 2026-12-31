@@ -27,6 +27,12 @@ fn main() {
 }
 ```
 
+A failed read returns a `DeError` whose `path` locates the value (`servers[2].port`, `table["host"].name`). Sequence
+elements add their index (`v[1]`), map values add their key (`v["k"]`), and `Option` is transparent, so it adds no
+`Some` segment. Struct variants are written positionally (`{"D": 1}`), but their error paths name the fields (`D.x`).
+Syntax errors carry the input's line and column, and an unknown field points at its name (`line 1, column 82: unknown
+field 'extra' at extra`).
+
 ## Document values
 
 `json.parse_document` (or `json.Document.parse`) reads one complete JSON document. `Value` has six shapes: `Null`,

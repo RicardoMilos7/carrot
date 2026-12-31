@@ -29,7 +29,8 @@ priv use platform_system.{
     update_tray_item,
 }
 priv use platform_windows.{WindowApp, WindowSet}
-priv use render_run.{RenderMode, Runner}
+priv use render.Renderer
+priv use render_run.{Presenter, RenderMode, Runner}
 priv use render_style.Theme
 priv use startup_options.RunOptions
 priv use tree.{Element, column, text}
@@ -433,6 +434,48 @@ test "an own loop draws each resize size through next_event_live" {
     }
     assert(next_event_live(0, draw).is_none())?
     assert_eq(drawn.get().load(), 2)?
+}
+
+#[
+    only_if(env: "CARROT_UI_TEST_DESKTOP"),
+    pass_env("CARROT_WINDOW_BACKEND"),
+    pass_env("LD_LIBRARY_PATH"),
+    pass_env("XDG_CACHE_HOME"),
+]
+test "an own loop draws each resize size through ordinary next_event" {
+    if !headless() {
+        return Result.Ok(())
+    }
+    let host = Desktop.open("Ordinary", 400, 200).unwrap()
+    let id = host.id().raw as u32
+    drain()
+    let mut presenter = Presenter.new(host, RenderMode.Software)
+    let mut renderer = Renderer.new()
+    let mut program = Program<Prose, i32>.new(Prose {}, 400.0, 200.0)
+    let initial = presenter.desktop().metrics().unwrap()
+    program.tree.resize(initial.logical_width(), initial.logical_height())
+    presenter.present(initial, &mut renderer, &program.tree).unwrap()
+    let before = frames(id).0
+    resize_drag(id, [320, 180, 240, 120][0..4])
+    let mut drawn: List<(i32, i32)> = .new()
+    for i in 0..2 {
+        let event = next_event(16).unwrap()
+        if let DesktopAction.Resize = event.action {} else {
+            assert(false)?
+        }
+        let metrics = presenter.desktop().metrics().unwrap()
+        program.tree.resize(metrics.logical_width(), metrics.logical_height())
+        presenter.surface_changed()
+        presenter.present(metrics, &mut renderer, &program.tree).unwrap()
+        let (count, extent) = frames(id)
+        assert_eq(count, before + (i + 1) as i64)?
+        assert_eq((extent[0], extent[1]), (metrics.width, metrics.height))?
+        drawn.push((metrics.width, metrics.height))
+    }
+    assert_eq(drawn.len(), 2)?
+    assert_eq(drawn[0], (320, 180))?
+    assert_eq(drawn[1], (240, 120))?
+    assert(next_event(0).is_none())?
 }
 
 #[

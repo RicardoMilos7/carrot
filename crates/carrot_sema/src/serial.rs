@@ -2,8 +2,9 @@
 //!
 //! A built-in type has no impl block (an impl block names a struct or enum of its package), so the checker answers
 //! for it: a scalar, a string, bytes, a `List`, a `Map<String, V>`, an `Option`, a `Result`, and a tuple of 2 to 4
-//! parts, and a `[T; N]` implement both interfaces when their parts do. A call writes or reads the value through the standard
-//! library's helper for its shape, the same way `builtin_format_method` formats one (`fncx/format.rs`).
+//! parts, and a `[T; N]` implement both interfaces when their parts do. `i128` and `u128` do not, because the
+//! serialization data model has no 128-bit integer (spec/int128.md, I128-12). A call writes or reads the value through
+//! the standard library's helper for its shape, the same way `builtin_format_method` formats one (`fncx/format.rs`).
 
 use crate::generics::{Bound, Env};
 use crate::globals::Globals;
@@ -29,7 +30,11 @@ impl Globals {
         }
         Some(match ty {
             Ty::Error | Ty::Never => true,
-            Ty::Unit | Ty::Bool | Ty::Char | Ty::Int(_) | Ty::Float(_) | Ty::String => true,
+            Ty::Unit | Ty::Bool | Ty::Char | Ty::Float(_) | Ty::String => true,
+            // The serialization data model has no 128-bit integer (spec/serialization.md, SER2;
+            // spec/int128.md, I128-12), and the standard library has no helper for one.
+            Ty::Int(IntTy::I128 | IntTy::U128) => false,
+            Ty::Int(_) => true,
             // `str` is written but never read: a reader returns an owned `String` (SER11).
             Ty::Str => !deserialize,
             Ty::Tuple(ts) => (2..=4).contains(&ts.len()) && ts.iter().all(part),
@@ -58,6 +63,7 @@ impl Globals {
             Ty::Unit => "unit".to_string(),
             Ty::Bool => "bool".to_string(),
             Ty::Char => "char".to_string(),
+            Ty::Int(IntTy::I128 | IntTy::U128) => return None,
             Ty::Int(i) => i.name().to_string(),
             Ty::Float(FloatTy::F32) => "f32".to_string(),
             Ty::Float(FloatTy::F64) => "f64".to_string(),
@@ -83,5 +89,47 @@ impl Globals {
             "string" => "deserialize_str".to_string(),
             _ => format!("deserialize_{shape}"),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wide_integers_do_not_implement_serialization() {
+        let g = Globals::default();
+        for int in [IntTy::I128, IntTy::U128] {
+            let ty = Ty::Int(int);
+            assert_eq!(g.builtin_serial(&ty, 0, false, &[]), Some(false));
+            assert_eq!(g.builtin_serial(&ty, 0, true, &[]), Some(false));
+            assert_eq!(g.serial_shape(&ty), None);
+            assert_eq!(g.serialize_helper(&ty), None);
+            assert_eq!(g.deserialize_helper(&ty), None);
+        }
+    }
+
+    #[test]
+    fn narrower_integers_keep_their_helpers() {
+        let g = Globals::default();
+        for int in [
+            IntTy::I8,
+            IntTy::I16,
+            IntTy::I32,
+            IntTy::I64,
+            IntTy::Isize,
+            IntTy::U8,
+            IntTy::U16,
+            IntTy::U32,
+            IntTy::U64,
+            IntTy::Usize,
+        ] {
+            let ty = Ty::Int(int);
+            assert_eq!(g.builtin_serial(&ty, 0, false, &[]), Some(true));
+            assert_eq!(g.builtin_serial(&ty, 0, true, &[]), Some(true));
+            assert_eq!(g.serial_shape(&ty), Some(int.name().to_string()));
+            assert_eq!(g.serialize_helper(&ty), Some(format!("serialize_value_{}", int.name())));
+            assert_eq!(g.deserialize_helper(&ty), Some(format!("deserialize_{}", int.name())));
+        }
     }
 }

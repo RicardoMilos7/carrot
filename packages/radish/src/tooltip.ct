@@ -1,7 +1,7 @@
 //! Bounded tooltip layout in physical pixels. The original description remains
 //! intact for accessibility; only the visible preview can be shortened.
 priv use render_text.TextAtlas
-priv use text_overflow.{fit_tail, preview_end, separator}
+priv use text_overflow.{FIT_TOLERANCE, fit_tail, fits, preview_end, separator}
 
 priv const ROW_LIMIT: usize = 6
 
@@ -43,7 +43,7 @@ TooltipLayout {
         }
         if text.len() <= 96 && !text.chars().any(|ch| separator(ch)) {
             let (w, h) = atlas.metrics(text, size)
-            if w <= width && h <= height {
+            if fits(w, width) && fits(h, height) {
                 layout.add(0, text.len(), w, h)
                 return layout
             }
@@ -51,10 +51,10 @@ TooltipLayout {
         let limit = preview_end(text)
         let mut at: usize = 0
         while at < limit && layout.count < ROW_LIMIT {
-            let line = atlas.fit_line(text[at..limit], size, width)
+            let line = atlas.fit_line(text[at..limit], size, width + FIT_TOLERANCE)
             let part = text[at..(at + line.end)].trim_end()
             let (w, h) = atlas.metrics(part, size)
-            if line.next == 0 || w > width || layout.height + h > height {
+            if line.next == 0 || !fits(w, width) || !fits(layout.height + h, height) {
                 break
             }
             layout.add(at, at + part.len(), w, h)
@@ -68,7 +68,7 @@ TooltipLayout {
 
     priv fn truncate(&mut self, atlas: &mut TextAtlas, text: str, size: f64, width: f64, height: f64) {
         let (mark, h) = atlas.metrics("…", size)
-        if mark > width || h > height {
+        if !fits(mark, width) || !fits(h, height) {
             return
         }
         if self.count == 0 {
@@ -78,7 +78,7 @@ TooltipLayout {
         let raw = text[last.start..last.end]
         let tail = fit_tail(atlas, raw, size, width, height - (self.height - last.height), mark)
         let (w, line_height) = atlas.metrics(tail.as_str(), size)
-        if self.height - last.height + line_height <= height {
+        if fits(self.height - last.height + line_height, height) {
             self.tail = tail
             self.lines[self.count - 1].height = line_height
             self.width = self.width.max(w)

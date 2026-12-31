@@ -32,7 +32,7 @@ dependencies = ["proxy", "quic", "tls"]
 name = "json"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:a6c8b4949ae7e00cc07cf25080eb84fad5f8a88ea157307c00fc65fafa74c6ce"
+checksum = "sha256:3f4a1c47f187efd0bc6c4d43012067cf00c11584b96f4939eb2fc9d8142e6551"
 dependencies = []
 
 [[package]]

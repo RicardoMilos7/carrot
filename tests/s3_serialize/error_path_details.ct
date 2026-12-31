@@ -1,0 +1,82 @@
+//@ run
+//> v[1].s
+//> v["k"].s
+//> v[1].s
+//> v["k"].s
+//> v.s
+//> v.s
+//> D.x
+//> Two.y
+//> line 3, column 3: unknown field 'extra' at extra
+//> line 4, column 16: unknown field 'extra' at v[1].extra
+
+use json
+
+priv struct B : Deserialize {
+    s: String,
+}
+
+priv struct One<T> : Deserialize {
+    v: T,
+}
+
+priv struct HasList : Deserialize {
+    v: List<B>,
+}
+
+priv struct HasMap : Deserialize {
+    v: Map<String, B>,
+}
+
+priv struct HasOption : Deserialize {
+    v: Option<B>,
+}
+
+priv enum G : Deserialize {
+    D { x: u32 },
+    Two { x: u32, y: u32 },
+}
+
+fn main() {
+    match json.from_str<One<List<B>>>(r#"{"v": [{"s": "a"}, {"s": 1}]}"#) {
+        Result.Err(e) => println("{}", e.path),
+        Result.Ok(_) => println("unexpected ok"),
+    }
+    match json.from_str<One<Map<String, B>>>(r#"{"v": {"k": {"s": 1}}}"#) {
+        Result.Err(e) => println("{}", e.path),
+        Result.Ok(_) => println("unexpected ok"),
+    }
+    match json.from_str<HasList>(r#"{"v": [{"s": "a"}, {"s": 1}]}"#) {
+        Result.Err(e) => println("{}", e.path),
+        Result.Ok(_) => println("unexpected ok"),
+    }
+    match json.from_str<HasMap>(r#"{"v": {"k": {"s": 1}}}"#) {
+        Result.Err(e) => println("{}", e.path),
+        Result.Ok(_) => println("unexpected ok"),
+    }
+    match json.from_str<HasOption>(r#"{"v": {"s": 1}}"#) {
+        Result.Err(e) => println("{}", e.path),
+        Result.Ok(_) => println("unexpected ok"),
+    }
+    match json.from_str<One<Option<B>>>(r#"{"v": {"s": 1}}"#) {
+        Result.Err(e) => println("{}", e.path),
+        Result.Ok(_) => println("unexpected ok"),
+    }
+    match json.from_str<G>(r#"{"D": {"y": 1}}"#) {
+        Result.Err(e) => println("{}", e.path),
+        Result.Ok(_) => println("unexpected ok"),
+    }
+    match json.from_str<G>(r#"{"Two": [1, "x"]}"#) {
+        Result.Err(e) => println("{}", e.path),
+        Result.Ok(_) => println("unexpected ok"),
+    }
+    match json.from_str<B>("{{\n  \"s\": \"ok\",\n  \"extra\": 1\n}}") {
+        Result.Err(e) => println("{e}"),
+        Result.Ok(_) => println("unexpected ok"),
+    }
+    let nested = "{{\n  \"v\": [\n    {{\"s\": \"a\"}},\n    {{\"s\": \"b\", \"extra\": 1}}\n  ]\n}}"
+    match json.from_str<One<List<B>>>(nested.as_str()) {
+        Result.Err(e) => println("{e}"),
+        Result.Ok(_) => println("unexpected ok"),
+    }
+}

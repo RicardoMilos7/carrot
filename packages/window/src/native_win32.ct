@@ -215,6 +215,14 @@ const SIZE_MINIMIZED: usize = 1
 const WA_INACTIVE: usize = 0
 const HTCLIENT: i32 = 1
 const HTCAPTION: i32 = 2
+const HTLEFT: i32 = 10
+const HTRIGHT: i32 = 11
+const HTTOP: i32 = 12
+const HTTOPLEFT: i32 = 13
+const HTTOPRIGHT: i32 = 14
+const HTBOTTOM: i32 = 15
+const HTBOTTOMLEFT: i32 = 16
+const HTBOTTOMRIGHT: i32 = 17
 const TME_LEAVE: u32 = 0x0002
 const COLOR_WINDOW: i32 = 5
 const DIB_RGB_COLORS: u32 = 0
@@ -256,6 +264,7 @@ const WM_DISPLAYCHANGE: u32 = 0x007E
 const WM_NCCREATE: u32 = 0x0081
 const WM_NCDESTROY: u32 = 0x0082
 const WM_NCHITTEST: u32 = 0x0084
+const WM_NCLBUTTONDOWN: u32 = 0x00A1
 const WM_NCLBUTTONDBLCLK: u32 = 0x00A3
 const WM_KEYDOWN: u32 = 0x0100
 const WM_KEYUP: u32 = 0x0101
@@ -304,6 +313,7 @@ const ICON_BIG: usize = 1
 const VK_SHIFT: u32 = 0x10
 const VK_CONTROL: u32 = 0x11
 const VK_MENU: u32 = 0x12
+const VK_ESCAPE: u32 = 0x1B
 const VK_CAPITAL: u32 = 0x14
 const VK_LWIN: u32 = 0x5B
 const VK_RWIN: u32 = 0x5C
@@ -830,12 +840,22 @@ struct CwWin32Window : C, Copy {
     outline: i32,
     // The corners and outline the system has now: 0 is its own, 1 the application's, 2 none for a full screen.
     frame_state: i32,
-    // The system's modal resize loop: whether it runs, when the last frame inside it began, whether that frame was
-    // drawn, and whether a newer size still waits for its turn.
+    // A resize drag (the system's modal loop for moves, or the tracked border drag): whether it runs, when the last
+    // frame inside it began, whether that frame was drawn, and whether a newer size still waits for its turn.
     sizing: i32,
     live_at: u64,
     live_drawn: i32,
     live_pending: i32,
+    // A border or hit-region resize tracked without the system modal loop: the grabbed edge, the cursor at the
+    // press, the starting outer rectangle and the outer limits it clamps to.
+    resize_code: i32,
+    resize_x: i32,
+    resize_y: i32,
+    resize_rect: RECT,
+    resize_min_width: i32,
+    resize_min_height: i32,
+    resize_max_width: i32,
+    resize_max_height: i32,
 }
 
 struct CwWin32Loop : C, Copy {
@@ -1855,8 +1875,9 @@ priv unsafe fn cw_win32_cancel_buttons(window: CPtr<CwWin32Window>) {
     }
 }
 
-/// Draw the window now, inside the system's resize loop. Frames begin at least 16 ms apart; a size that comes sooner
-/// waits for the timer. False leaves the size to the application as an ordinary event.
+/// Draw the window now while a resize drag runs (inside the system's loop or our tracked edge drag). Frames begin at
+/// least 16 ms apart; a size that comes sooner waits for the timer. False leaves the size to the application as an
+/// ordinary event.
 priv unsafe fn cw_win32_live_size(window: CPtr<CwWin32Window>, due: bool): bool {
     let lp = (*window).lp
     if (*window).sizing == 0 || (*window).ready == 0 || (*window).destroying != 0 || (*lp).live.hook.is_null() {
@@ -1872,6 +1893,202 @@ priv unsafe fn cw_win32_live_size(window: CPtr<CwWin32Window>, due: bool): bool 
     let drawn = cw_live_draw((&mut (*lp).live) as CPtr<CwLive>, (*window).token)
     (*window).live_drawn = if drawn { 1 } else { 0 }
     drawn
+}
+
+priv unsafe fn cw_win32_resize_cursor(code: i32) {
+    let mut resource: u32 = 0
+    if code == HTLEFT || code == HTRIGHT {
+        resource = 32644
+    } else if code == HTTOP || code == HTBOTTOM {
+        resource = 32645
+    } else if code == HTTOPLEFT || code == HTBOTTOMRIGHT {
+        resource = 32642
+    } else if code == HTTOPRIGHT || code == HTBOTTOMLEFT {
+        resource = 32643
+    }
+    if resource != 0 {
+        let cursor = LoadCursorW(CPtr.null(), resource as usize as CPtr<u8>)
+        if !cursor.is_null() {
+            let _ = SetCursor(cursor)
+        }
+    }
+}
+
+/// Begin a resize drag in the normal message queue instead of the system's modal sizing loop, so ordinary polls keep
+/// returning as the edge moves. The live hook, when one is set, still draws each size inside the poll.
+priv unsafe fn cw_win32_manual_resize_begin(window: CPtr<CwWin32Window>, code: i32, x: i32, y: i32): i32 {
+    let hwnd = (*window).hwnd
+    let lp = (*window).lp
+    if code < HTLEFT
+        || code > HTBOTTOMRIGHT
+        || (*window).resizable == 0
+        || (*window).fullscreen != 0
+        || IsZoomed(hwnd) != 0
+        || (*window).resize_code != 0 {
+        return 0
+    }
+    let previous = cw_win32_enter_dpi(lp)
+    let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 }
+    if GetWindowRect(hwnd, (&mut rect) as CPtr<RECT> as CPtr<u8>) == 0 {
+        cw_win32_leave_dpi(lp, previous)
+        return 0
+    }
+    (*window).resize_rect = rect
+    (*window).resize_code = code
+    (*window).resize_x = x
+    (*window).resize_y = y
+    let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32
+    let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32
+    let mut base_width = 1
+    let mut base_height = 1
+    if let Option.Some((width, height)) = cw_win32_outer_size(window, 1, 1, style, ex_style) {
+        base_width = width
+        base_height = height
+    }
+    let mut limits = MINMAXINFO {
+        ptReserved: POINT { x: 0, y: 0 },
+        ptMaxSize: POINT { x: 0, y: 0 },
+        ptMaxPosition: POINT { x: 0, y: 0 },
+        ptMinTrackSize: POINT { x: base_width, y: base_height },
+        ptMaxTrackSize: POINT { x: 2147483647, y: 2147483647 },
+    }
+    cw_win32_track_limits(window, (&mut limits) as CPtr<MINMAXINFO>)
+    let min_width = limits.ptMinTrackSize.x
+    let min_height = limits.ptMinTrackSize.y
+    let mut max_width = limits.ptMaxTrackSize.x
+    let mut max_height = limits.ptMaxTrackSize.y
+    if max_width < min_width {
+        max_width = min_width
+    }
+    if max_height < min_height {
+        max_height = min_height
+    }
+    (*window).resize_min_width = min_width
+    (*window).resize_min_height = min_height
+    (*window).resize_max_width = max_width
+    (*window).resize_max_height = max_height
+    let _ = SetCapture(hwnd)
+    (*window).cursor_suspend |= CW_WIN32_SIZING_CURSOR
+    (*window).sizing = 1
+    (*window).live_drawn = 0
+    (*window).live_pending = 0
+    (*window).live_at = Instant.now().since_start().as_millis().saturating_sub(CW_WIN32_LIVE_FRAME_MS)
+    let _ = cw_win32_unclip(window)
+    cw_win32_leave_dpi(lp, previous)
+    1
+}
+
+priv unsafe fn cw_win32_manual_resize_move(window: CPtr<CwWin32Window>, client_x: i32, client_y: i32): i32 {
+    let code = (*window).resize_code
+    if code == 0 {
+        return 0
+    }
+    let lp = (*window).lp
+    let previous = cw_win32_enter_dpi(lp)
+    let mut point = POINT { x: client_x, y: client_y }
+    if ClientToScreen((*window).hwnd, (&mut point) as CPtr<POINT>) == 0 {
+        cw_win32_leave_dpi(lp, previous)
+        return 0
+    }
+    let dx = point.x - (*window).resize_x
+    let dy = point.y - (*window).resize_y
+    let base = (*window).resize_rect
+    let mut left = base.left
+    let mut right = base.right
+    let mut top = base.top
+    let mut bottom = base.bottom
+    if code == HTLEFT || code == HTTOPLEFT || code == HTBOTTOMLEFT {
+        left += dx
+    }
+    if code == HTRIGHT || code == HTTOPRIGHT || code == HTBOTTOMRIGHT {
+        right += dx
+    }
+    if code == HTTOP || code == HTTOPLEFT || code == HTTOPRIGHT {
+        top += dy
+    }
+    if code == HTBOTTOM || code == HTBOTTOMLEFT || code == HTBOTTOMRIGHT {
+        bottom += dy
+    }
+    let mut width = right - left
+    let mut height = bottom - top
+    if width < (*window).resize_min_width {
+        width = (*window).resize_min_width
+        if code == HTLEFT || code == HTTOPLEFT || code == HTBOTTOMLEFT {
+            left = right - width
+        } else {
+            right = left + width
+        }
+    } else if width > (*window).resize_max_width {
+        width = (*window).resize_max_width
+        if code == HTLEFT || code == HTTOPLEFT || code == HTBOTTOMLEFT {
+            left = right - width
+        } else {
+            right = left + width
+        }
+    }
+    if height < (*window).resize_min_height {
+        height = (*window).resize_min_height
+        if code == HTTOP || code == HTTOPLEFT || code == HTTOPRIGHT {
+            top = bottom - height
+        } else {
+            bottom = top + height
+        }
+    } else if height > (*window).resize_max_height {
+        height = (*window).resize_max_height
+        if code == HTTOP || code == HTTOPLEFT || code == HTTOPRIGHT {
+            top = bottom - height
+        } else {
+            bottom = top + height
+        }
+    }
+    cw_win32_resize_cursor(code)
+    if left == base.left && top == base.top && right == base.right && bottom == base.bottom {
+        cw_win32_leave_dpi(lp, previous)
+        return 1
+    }
+    let placed = SetWindowPos(
+        (*window).hwnd,
+        CPtr.null(),
+        left,
+        top,
+        right - left,
+        bottom - top,
+        SWP_NOZORDER | SWP_NOACTIVATE,
+    )
+    cw_win32_leave_dpi(lp, previous)
+    if placed == 0 {
+        return 0
+    }
+    1
+}
+
+priv unsafe fn cw_win32_manual_resize_end(window: CPtr<CwWin32Window>, cancel: bool) {
+    if (*window).resize_code == 0 {
+        return
+    }
+    let lp = (*window).lp
+    let previous = cw_win32_enter_dpi(lp)
+    (*window).resize_code = 0
+    if cancel {
+        let rect = (*window).resize_rect
+        let _ = SetWindowPos(
+            (*window).hwnd,
+            CPtr.null(),
+            rect.left,
+            rect.top,
+            rect.right - rect.left,
+            rect.bottom - rect.top,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        )
+    }
+    (*window).cursor_suspend &= CW_WIN32_SIZING_CURSOR ^ 4294967295
+    cw_win32_live_flush(window)
+    (*window).sizing = 0
+    if GetCapture() == (*window).hwnd {
+        let _ = ReleaseCapture()
+    }
+    let _ = cw_win32_update_clip(window)
+    cw_win32_leave_dpi(lp, previous)
 }
 
 priv unsafe fn cw_win32_queue_size(window: CPtr<CwWin32Window>) {
@@ -5448,6 +5665,7 @@ priv unsafe fn cw_win32_dispose(lp: CPtr<CwWin32Loop>, window: CPtr<CwWin32Windo
         return 0
     }
     (*window).destroying = 1
+    (*window).resize_code = 0
     cw_win32_gamepad_leave(window, 0)
     let _ = cw_win32_unclip(window)
     cw_win32_tray_retire(window)
@@ -5605,6 +5823,7 @@ priv c fn cw_win32_proc(hwnd: CPtr<u8>, message_in: u32, wparam_in: usize, lpara
             cw_win32_touch_cancel(window)
             cw_win32_retire_modality(window)
         } else if message == WM_NCDESTROY {
+            (*window).resize_code = 0
             cw_win32_gamepad_leave(window, if (*window).destroying == 0 { 1 } else { 0 })
             cw_win32_touch_cancel(window)
             cw_win32_retire_modality(window)
@@ -5727,11 +5946,26 @@ priv c fn cw_win32_proc(hwnd: CPtr<u8>, message_in: u32, wparam_in: usize, lpara
                 return cw_win32_hit_test(window, lparam)
             }
             return hit
+        } else if message == WM_NCLBUTTONDOWN {
+            let hit = ((wparam as u32) & 0xffff) as i32
+            if cw_win32_manual_resize_begin(
+                window,
+                hit,
+                cw_win32_lparam_x(lparam),
+                cw_win32_lparam_y(lparam),
+            ) !=
+                0 {
+                return 0
+            }
         } else if message == WM_NCLBUTTONDBLCLK {
             if wparam as u32 == HTCAPTION as u32 && (*window).hits.count != 0 && cw_win32_toggle_zoom(window) != 0 {
                 return 0
             }
         } else if message == WM_SETCURSOR {
+            if (*window).resize_code != 0 {
+                cw_win32_resize_cursor((*window).resize_code)
+                return 1
+            }
             if (*window).destroying == 0 && ((lparam as usize) & 0xffff) == HTCLIENT as usize {
                 cw_win32_apply_cursor(window)
                 return 1
@@ -5778,6 +6012,9 @@ priv c fn cw_win32_proc(hwnd: CPtr<u8>, message_in: u32, wparam_in: usize, lpara
             (*window).cursor_suspend &= CW_WIN32_MENU_CURSOR ^ 4294967295
             let _ = cw_win32_update_clip(window)
         } else if message == WM_CANCELMODE {
+            if (*window).resize_code != 0 {
+                cw_win32_manual_resize_end(window, true)
+            }
             cw_win32_touch_cancel(window)
             let _ = cw_win32_unclip(window)
         } else if message == WM_SETFOCUS {
@@ -5830,8 +6067,10 @@ priv c fn cw_win32_proc(hwnd: CPtr<u8>, message_in: u32, wparam_in: usize, lpara
                 }
             }
             let _ = EndPaint(hwnd, (&mut paint) as CPtr<PAINTSTRUCT>)
-            // A window drawn inside the resize loop already has its frame.
-            if (*window).sizing == 0 || (*window).live_drawn == 0 {
+            // A window drawn inside the resize loop already has its frame. A default edge drag already sends a
+            // resize event, which redraws without a second request.
+            let manual_plain = (*window).resize_code != 0 && (*(*window).lp).live.hook.is_null()
+            if !manual_plain && ((*window).sizing == 0 || (*window).live_drawn == 0) {
                 let mut event = cw_win32_zero_event()
                 event.kind = CW_REDRAW
                 cw_win32_queue(window, event)
@@ -5840,6 +6079,10 @@ priv c fn cw_win32_proc(hwnd: CPtr<u8>, message_in: u32, wparam_in: usize, lpara
         } else if message == WM_ERASEBKGND {
             return 1
         } else if message == WM_KEYDOWN || message == WM_KEYUP {
+            if message == WM_KEYDOWN && (*window).resize_code != 0 && (wparam as u32) == VK_ESCAPE {
+                cw_win32_manual_resize_end(window, true)
+                return 0
+            }
             cw_win32_key(window, if message == WM_KEYDOWN { 1 } else { 0 }, wparam, lparam)
             return 0
         } else if message == WM_SYSKEYDOWN || message == WM_SYSKEYUP {
@@ -5890,6 +6133,15 @@ priv c fn cw_win32_proc(hwnd: CPtr<u8>, message_in: u32, wparam_in: usize, lpara
                 return 0
             }
         } else if message == WM_MOUSEMOVE {
+            if (*window).resize_code != 0
+                && cw_win32_manual_resize_move(
+                    window,
+                    cw_win32_lparam_x(lparam),
+                    cw_win32_lparam_y(lparam),
+                ) !=
+                    0 {
+                return 0
+            }
             if cw_win32_touch_mouse(window) != 0 {
                 return 0
             }
@@ -5922,6 +6174,10 @@ priv c fn cw_win32_proc(hwnd: CPtr<u8>, message_in: u32, wparam_in: usize, lpara
             cw_win32_queue(window, event)
             return 0
         } else if message == WM_LBUTTONDOWN || message == WM_LBUTTONUP {
+            if message == WM_LBUTTONUP && (*window).resize_code != 0 {
+                cw_win32_manual_resize_end(window, false)
+                return 0
+            }
             if cw_win32_touch_mouse(window) != 0 {
                 return 0
             }
@@ -5953,6 +6209,10 @@ priv c fn cw_win32_proc(hwnd: CPtr<u8>, message_in: u32, wparam_in: usize, lpara
             )
             return 1
         } else if message == WM_CAPTURECHANGED {
+            if (*window).resize_code != 0 {
+                cw_win32_manual_resize_end(window, false)
+                return 0
+            }
             cw_win32_cancel_buttons(window)
         } else if message == WM_MOUSEWHEEL || message == WM_MOUSEHWHEEL {
             let raw = ((wparam >> 16) & 0xffff) as u16 as i16

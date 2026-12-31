@@ -33,7 +33,8 @@ button on white (near-white on near-black in `Theme.dark()`), 36-pixel buttons a
 labels, 16-pixel check boxes and radio buttons, a 32-pixel switch, a muted tab tray, and a soft three-pixel
 focus ring. Native windows draw text in Carrot Sans, an embedded Inter face, so a window looks the same on every
 machine. Each color, size and radius comes from the active `Theme`, so changing a token restyles every widget
-that uses it.
+that uses it. Letters Carrot Sans and Carrot Mono lack, such as Arabic, CJK, Devanagari and Thai, come from
+system faces in the same line when the platform has them, so those labels can vary with installed fonts.
 
 ```carrot
 use radish.{BadgeVariant, ButtonSize, ButtonVariant, Element, badge, button, icon_button, row}
@@ -333,9 +334,10 @@ fn file_name(name: str): Element<i32> {
 ```
 
 Radish fits whole characters, including joined emoji and combining marks,
-using the selected font at the window's scale. The ellipsis goes at the
-end of the text, on the left for a right-to-left line. A box narrower
-than the ellipsis shows no glyph.
+using the selected font at the window's scale. A label that fits is left
+unchanged, including right-aligned and centered labels at fractional scale.
+The ellipsis goes at the end of the text, on the left for a right-to-left
+line. A box narrower than the ellipsis shows no glyph.
 
 This is a bounded preview: it stops at the first hard line break or 4 KiB
 of source text, whichever comes first. Screen readers and live announcements

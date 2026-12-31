@@ -478,6 +478,8 @@ struct Parser {
     // Where on the stack each open container was entered, and the most one level has taken so far.
     priv marks: List<usize>,
     priv step: usize,
+    // The byte offset of the last member name `read_member` read, for an unknown-field error (SER6).
+    priv member_start: usize,
 }
 
 Parser {
@@ -501,6 +503,7 @@ Parser {
             max_stack: 0,
             marks: List<usize>.new(),
             step: 0,
+            member_start: 0,
         }
     }
 
@@ -1021,6 +1024,7 @@ Parser {
     priv fn read_member(&mut self, kind: str): Result<String, DeError> {
         self.skip_ws()
         let start = self.pos
+        self.member_start = start
         let name = self.read_string()?
         let end = self.pos - 1
         self.expect_byte(58, "expected ':'")?
@@ -1230,6 +1234,10 @@ Parser : Deserializer {
 
     fn field_name(&mut self): Result<String, DeError> {
         self.read_member("field")
+    }
+
+    fn unknown_field(&self, name: str): DeError {
+        self.fail_at(format("unknown field '{name}'"), self.member_start)
     }
 
     fn end_struct(&mut self): Result<(), DeError> {
@@ -1939,6 +1947,56 @@ test "errors name the line, the column, and the path" {
     assert_eq(format("{}", missing.unwrap_err()).as_str(), "missing field 'y'")?
     assert(from_str<TestShape>(r#""Square""#).is_err())?
     assert(from_str<i32>("1 2").is_err())?
+}
+
+priv struct PathLeaf : Debug, Deserialize {
+    s: String,
+}
+
+priv struct PathOne<T> : Debug, Deserialize {
+    v: T,
+}
+
+priv struct PathHasList : Debug, Deserialize {
+    v: List<PathLeaf>,
+}
+
+priv struct PathHasMap : Debug, Deserialize {
+    v: Map<String, PathLeaf>,
+}
+
+priv struct PathHasOption : Debug, Deserialize {
+    v: Option<PathLeaf>,
+}
+
+priv enum PathEnum : Debug, Deserialize {
+    D { x: u32 },
+    Two { x: u32, y: u32 },
+}
+
+test "error paths wrap containers, options, and struct variants" {
+    let listed = from_str<PathOne<List<PathLeaf>>>(r#"{"v": [{"s": "a"}, {"s": 1}]}"#)
+    assert_eq(listed.unwrap_err().path.as_str(), "v[1].s")?
+    let mapped = from_str<PathOne<Map<String, PathLeaf>>>(r#"{"v": {"k": {"s": 1}}}"#)
+    assert_eq(mapped.unwrap_err().path.as_str(), "v[\"k\"].s")?
+    let direct_list = from_str<PathHasList>(r#"{"v": [{"s": "a"}, {"s": 1}]}"#)
+    assert_eq(direct_list.unwrap_err().path.as_str(), "v[1].s")?
+    let direct_map = from_str<PathHasMap>(r#"{"v": {"k": {"s": 1}}}"#)
+    assert_eq(direct_map.unwrap_err().path.as_str(), "v[\"k\"].s")?
+    let direct_option = from_str<PathHasOption>(r#"{"v": {"s": 1}}"#)
+    assert_eq(direct_option.unwrap_err().path.as_str(), "v.s")?
+    let generic_option = from_str<PathOne<Option<PathLeaf>>>(r#"{"v": {"s": 1}}"#)
+    assert_eq(generic_option.unwrap_err().path.as_str(), "v.s")?
+    let single_field = from_str<PathEnum>(r#"{"D": {"y": 1}}"#)
+    let single_err = single_field.unwrap_err()
+    assert_eq(single_err.path.as_str(), "D.x")?
+    let two_fields = from_str<PathEnum>(r#"{"Two": [1, "x"]}"#)
+    assert_eq(two_fields.unwrap_err().path.as_str(), "Two.y")?
+    let unknown = from_str<PathLeaf>("{{\n  \"s\": \"ok\",\n  \"extra\": 1\n}}")
+    assert_eq(format("{}", unknown.unwrap_err()).as_str(), "line 3, column 3: unknown field 'extra' at extra")?
+    let nested = "{{\n  \"v\": [\n    {{\"s\": \"a\"}},\n    {{\"s\": \"b\", \"extra\": 1}}\n  ]\n}}"
+    let nested_err = from_str<PathOne<List<PathLeaf>>>(nested).unwrap_err()
+    assert_eq(format("{}", nested_err).as_str(), "line 4, column 16: unknown field 'extra' at v[1].extra")?
 }
 
 test "parallel batch and NDJSON round-trip matches sequential" {

@@ -1,5 +1,6 @@
 //! Both engines must select the same indexed face; no silent first-face fallback.
 priv use std.env
+use std.target.{Os, os}
 priv use std.fs
 
 priv use fonts.{Bitmap, Font, FontError, FontInfo, Hinting}
@@ -129,7 +130,10 @@ priv fn native() {
 priv fn check_collection() {
     match Font.from_bytes_index(embed("data/collection.ttc"), 24.0, 0) {
         Result.Ok(_) => native(),
-        Result.Err(FontError.BackendUnavailable) => assert(env.get("CARROT_FONTS_REQUIRE_NATIVE").is_none()),
+        Result.Err(FontError.BackendUnavailable) => {
+            assert(env.get("CARROT_FONTS_REQUIRE_NATIVE").is_none())
+            assert_eq(os, Os.Browser, "desktop builds must open collection fonts without native libraries")
+        }
         Result.Err(reason) => panic("committed TTC fixture failed: {reason}"),
     }
 }
