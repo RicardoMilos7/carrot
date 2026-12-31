@@ -1,0 +1,374 @@
+//! Secure WebTransport public server API. The optional native provider uses
+//! rustls/Quinn/wtransport, not QuicClient/QuicServer's experimental wire model.
+priv use std.dylib.Library
+
+priv use json
+
+/// Native WebTransport listener configuration. PEM files must identify the
+/// server to ordinary browser trust; the application must separately approve
+/// each request. The expected origin, authority and path are exact. A query
+/// string is delivered with the request so the app can check an admission
+/// ticket; this provider never logs it. Set authority's port to 0 only for
+/// an ephemeral listener, in which case the actual assigned port is pinned.
+///
+/// ```
+/// # use quic.WebTransportConfig
+/// let cfg = WebTransportConfig.new("127.0.0.1:4433", "server.pem", "key.pem", "localhost:4433", "https://localhost:8443", "/game")
+/// assert_eq(cfg.max_sessions, 32)
+/// ```
+struct WebTransportConfig : Serialize {
+    bind: String,
+    certificate: String,
+    private_key: String,
+    authority: String,
+    origin: String,
+    path: String,
+    max_sessions: usize,
+}
+WebTransportConfig {
+    /// Set explicit listener, TLS identity and allowed browser route. At most
+    /// 64 simultaneous admitted/pending connections may be configured.
+    ///
+    /// ```
+    /// # use quic.WebTransportConfig
+    /// let cfg = WebTransportConfig.new("127.0.0.1:4433", "cert.pem", "key.pem", "localhost:4433", "https://localhost:8443", "/game")
+    /// assert_eq(cfg.path.as_str(), "/game")
+    /// ```
+    fn new(
+        bind: str,
+        certificate: str,
+        private_key: str,
+        authority: str,
+        origin: str,
+        path: str,
+        max_sessions: usize = 32,
+    ): WebTransportConfig {
+        WebTransportConfig {
+            bind: bind.to_string(),
+            certificate: certificate.to_string(),
+            private_key: private_key.to_string(),
+            authority: authority.to_string(),
+            origin: origin.to_string(),
+            path: path.to_string(),
+            max_sessions,
+        }
+    }
+}
+
+/// Nonblocking command result. Accepted means queued, not delivered; callers
+/// retry reliable work after WouldBlock instead of silently dropping it.
+/// Datagram transmission is unordered and best effort.
+///
+/// ```
+/// # use quic.WebTransportStatus
+/// assert(WebTransportStatus.Queued != WebTransportStatus.WouldBlock)
+/// ```
+enum WebTransportStatus : Copy, Clone, Eq, Debug {
+    Queued,
+    WouldBlock,
+    Closed,
+    Invalid,
+    ProviderFailure,
+    Oversize,
+}
+priv fn status(code: i32): WebTransportStatus {
+    match code {
+        1 => WebTransportStatus.Queued,
+        0 => WebTransportStatus.WouldBlock,
+        -1 => WebTransportStatus.Closed,
+        -2 => WebTransportStatus.Invalid,
+        -4 => WebTransportStatus.Oversize,
+        _ => WebTransportStatus.ProviderFailure,
+    }
+}
+
+/// A session, stream or datagram event reported without blocking the host.
+/// Request requires explicit admission. Data is an ordered stream chunk, not
+/// a message boundary; Finished is peer EOF, StreamClosed is both directions
+/// complete or cancelled. Errors are bounded diagnostic text bytes.
+///
+/// ```
+/// # use quic.WebTransportProviderEventKind
+/// assert(WebTransportProviderEventKind.StreamData != WebTransportProviderEventKind.Datagram)
+/// ```
+enum WebTransportProviderEventKind : Copy, Clone, Eq, Debug {
+    Request,
+    Connected,
+    BidiStream,
+    UniStream,
+    StreamData,
+    Finished,
+    Datagram,
+    SessionClosed,
+    Error,
+    StreamClosed,
+}
+/// Provider event. Request bytes contain the exact path and query for the app's
+/// admission check; the outer origin/authority/path have already been checked.
+/// A server-initiated stream carries the app's original open cookie and
+/// outgoing=true. Stream IDs are scoped to the connection.
+///
+/// ```
+/// # use quic.{WebTransportProviderEvent, WebTransportProviderEventKind}
+/// let event = WebTransportProviderEvent { kind: WebTransportProviderEventKind.Datagram, session: 1, stream: 0, cookie: 0, outgoing: false, bytes: List<u8>.from([7]) }
+/// assert_eq(event.bytes.len(), 1)
+/// ```
+struct WebTransportProviderEvent : Clone, Debug {
+    kind: WebTransportProviderEventKind,
+    session: u64,
+    stream: u64,
+    cookie: u64,
+    outgoing: bool,
+    bytes: List<u8>,
+}
+priv struct RawEvent : C, Copy {
+    kind: u32,
+    flags: u32,
+    session: u64,
+    stream: u64,
+    cookie: u64,
+    len: usize,
+}
+priv struct ProviderApi : Copy {
+    stop: c fn(CPtr<CVoid>),
+    poll: c fn(CPtr<CVoid>, CPtr<RawEvent>, CPtr<u8>, usize): i32,
+    command: c fn(CPtr<CVoid>, u32, u64, u64, CPtr<u8>, usize, u32): i32,
+}
+
+/// An owned native WebTransport endpoint backed by an explicitly installed
+/// ABI-1 library. No insecure fallback or automatic network download. The
+/// provider owns two runtime threads independent of client count; the host
+/// polls events and submits bounded commands without waiting for I/O.
+///
+/// ```
+/// # use quic.{WebTransportServer, WebTransportConfig}
+/// let cfg = WebTransportConfig.new("127.0.0.1:4433", "cert.pem", "key.pem", "localhost:4433", "https://localhost:8443", "/game")
+/// assert(WebTransportServer.open("relative-library", &cfg).is_err())
+/// ```
+struct WebTransportServer {
+    priv provider: Library,
+    priv api: ProviderApi,
+    priv handle: CPtr<CVoid>,
+    priv bound_port: u16,
+}
+WebTransportServer : Drop {
+    fn drop(&mut self) {
+        unsafe { (self.api.stop)(self.handle) }
+    }
+}
+WebTransportServer {
+    /// Load only the named absolute native provider file and bind with the
+    /// configured PEM identity. Never downgrade to experimental plain QUIC.
+    ///
+    /// ```
+    /// # use quic.{WebTransportServer, WebTransportConfig}
+    /// let cfg = WebTransportConfig.new("127.0.0.1:4433", "cert.pem", "key.pem", "localhost:4433", "https://localhost:8443", "/game")
+    /// assert(WebTransportServer.open("relative", &cfg).is_err())
+    /// ```
+    fn open(path: str, config: &WebTransportConfig): Result<WebTransportServer, String> {
+        let provider = Library.open(path).map_err(|why| format("WebTransport provider: {}", why))?
+        let data = json.to_string(config).map_err(|why| format("WebTransport configuration: {}", why))?
+        let mut port: u16 = 0
+        unsafe {
+            let abi = provider
+                .symbol("carrot_wt_abi")
+                .map_err(|why| format("WebTransport ABI: {}", why))? as c fn(): u32
+            if abi() != 1 {
+                return Result.Err("Unsupported WebTransport provider ABI.".to_string())
+            }
+            let start = provider
+                .symbol("carrot_wt_start")
+                .map_err(|why| format("WebTransport start: {}", why))? as c fn(CPtr<u8>, usize, CPtr<u16>): CPtr<CVoid>
+            let stop = provider.symbol("carrot_wt_stop").map_err(|why| format("WebTransport stop: {}", why))? as c fn(
+                CPtr<CVoid>,
+            )
+            let poll = provider.symbol("carrot_wt_poll").map_err(|why| format("WebTransport poll: {}", why))? as c fn(
+                CPtr<CVoid>,
+                CPtr<RawEvent>,
+                CPtr<u8>,
+                usize,
+            ): i32
+            let command = provider
+                .symbol("carrot_wt_command")
+                .map_err(|why| format("WebTransport command: {}", why))? as c fn(
+                CPtr<CVoid>,
+                u32,
+                u64,
+                u64,
+                CPtr<u8>,
+                usize,
+                u32,
+            ): i32
+            let bytes = data.as_bytes()
+            let handle = start((&bytes[0]) as CPtr<u8>, bytes.len(), (&mut port) as CPtr<u16>)
+            if handle.is_null() {
+                return Result.Err(
+                    "WebTransport could not load PEM identity or bind the validated UDP listener.".to_string(),
+                )
+            }
+            Result.Ok(
+                WebTransportServer { provider, api: ProviderApi { stop, poll, command }, handle, bound_port: port },
+            )
+        }
+    }
+
+    /// The actual local UDP port, useful after binding to port zero.
+    ///
+    /// ```
+    /// # use quic.WebTransportServer
+    /// fn bound(server: &WebTransportServer): u16 { server.port() }
+    /// ```
+    fn port(&self): u16 {
+        self.bound_port
+    }
+
+    /// Poll one event. None means the bounded queue currently has no event
+    /// ready. Reliable data resumes when the host drains this queue.
+    ///
+    /// ```
+    /// # use quic.{WebTransportServer, WebTransportProviderEventKind}
+    /// fn poll_one(server: &mut WebTransportServer) {
+    ///     if let Result.Ok(Option.Some(event)) = server.poll() {
+    ///         if event.kind == WebTransportProviderEventKind.Request {
+    ///             let _ = server.admit(event.session, false)
+    ///         }
+    ///     }
+    /// }
+    /// ```
+    fn poll(&mut self): Result<Option<WebTransportProviderEvent>, WebTransportStatus> {
+        let mut raw = RawEvent { kind: 0, flags: 0, session: 0, stream: 0, cookie: 0, len: 0 }
+        let mut bytes: [u8; 16384] = [0; 16384]
+        let code = unsafe {
+            (self.api.poll)(self.handle, (&mut raw) as CPtr<RawEvent>, (&mut bytes[0]) as CPtr<u8>, bytes.len())
+        }
+        if code == 0 {
+            return Result.Ok(Option.None)
+        }
+        if code != 1 {
+            return Result.Err(status(code))
+        }
+        if raw.len > bytes.len() {
+            return Result.Err(WebTransportStatus.ProviderFailure)
+        }
+        let kind = match raw.kind {
+            1 => WebTransportProviderEventKind.Request,
+            2 => WebTransportProviderEventKind.Connected,
+            3 => WebTransportProviderEventKind.BidiStream,
+            4 => WebTransportProviderEventKind.UniStream,
+            5 => WebTransportProviderEventKind.StreamData,
+            6 => WebTransportProviderEventKind.Finished,
+            7 => WebTransportProviderEventKind.Datagram,
+            8 => WebTransportProviderEventKind.SessionClosed,
+            9 => WebTransportProviderEventKind.Error,
+            10 => WebTransportProviderEventKind.StreamClosed,
+            _ => return Result.Err(WebTransportStatus.ProviderFailure),
+        }
+        let mut data = List<u8>.with_capacity(raw.len)
+        for i in 0..raw.len {
+            data.push(bytes[i])
+        }
+        Result.Ok(
+            Option.Some(
+                WebTransportProviderEvent {
+                    kind,
+                    session: raw.session,
+                    stream: raw.stream,
+                    cookie: raw.cookie,
+                    outgoing: raw.flags == 1,
+                    bytes: data,
+                },
+            ),
+        )
+    }
+    priv fn send(&mut self, command: u32, session: u64, stream: u64, bytes: [u8], flag: bool): WebTransportStatus {
+        let result = unsafe {
+            let ptr = if bytes.is_empty() { CPtr<u8>.null() } else { (&bytes[0]) as CPtr<u8> }
+            (self.api.command)(self.handle, command, session, stream, ptr, bytes.len(), if flag { 1 } else { 0 })
+        }
+        status(result)
+    }
+
+    /// Accept or reject a pending Request after app authentication. If the
+    /// host does not decide within eight seconds the provider refuses it.
+    ///
+    /// ```
+    /// # use quic.{WebTransportServer, WebTransportStatus}
+    /// fn reject(server: &mut WebTransportServer, session: u64): WebTransportStatus {
+    ///     server.admit(session, false)
+    /// }
+    /// ```
+    fn admit(&mut self, session: u64, allow: bool): WebTransportStatus {
+        self.send(1, session, 0, "".as_bytes(), allow)
+    }
+
+    /// Queue a bidirectional or server-to-client unidirectional stream open.
+    /// The resulting BidiStream/UniStream event carries the supplied cookie.
+    ///
+    /// ```
+    /// # use quic.{WebTransportServer, WebTransportStatus}
+    /// fn open(server: &mut WebTransportServer): WebTransportStatus { server.open_stream(1, 23, true) }
+    /// ```
+    fn open_stream(&mut self, session: u64, cookie: u64, bidi: bool): WebTransportStatus {
+        self.send(2, session, cookie, "".as_bytes(), bidi)
+    }
+
+    /// Queue up to 16 KiB of ordered reliable bytes for this stream. On
+    /// WouldBlock the application retains and retries the same bytes rather
+    /// than dropping them. end seals this write direction with FIN.
+    ///
+    /// ```
+    /// # use quic.{WebTransportServer, WebTransportStatus}
+    /// fn reply(server: &mut WebTransportServer): WebTransportStatus {
+    ///     server.write(1, 4, "pong".as_bytes(), true)
+    /// }
+    /// ```
+    fn write(&mut self, session: u64, stream: u64, bytes: [u8], end: bool = false): WebTransportStatus {
+        self.send(3, session, stream, bytes, end)
+    }
+
+    /// Send an unordered best-effort datagram, bounded to 1200 bytes and the
+    /// actual negotiated peer limit. The provider may drop packets under load.
+    ///
+    /// ```
+    /// # use quic.{WebTransportServer, WebTransportStatus}
+    /// fn latest(server: &mut WebTransportServer): WebTransportStatus {
+    ///     server.datagram(1, "latest".as_bytes())
+    /// }
+    /// ```
+    fn datagram(&mut self, session: u64, bytes: [u8]): WebTransportStatus {
+        self.send(4, session, 0, bytes, false)
+    }
+
+    /// Cancel one stream without killing other streams or the session.
+    ///
+    /// ```
+    /// # use quic.{WebTransportServer, WebTransportStatus}
+    /// fn cancel(server: &mut WebTransportServer): WebTransportStatus { server.cancel_stream(1, 4) }
+    /// ```
+    fn cancel_stream(&mut self, session: u64, stream: u64): WebTransportStatus {
+        self.send(5, session, stream, "".as_bytes(), false)
+    }
+
+    /// Close a session including all its streams; a SessionClosed event
+    /// follows. Destroying the listener stops the bounded provider runtime.
+    ///
+    /// ```
+    /// # use quic.{WebTransportServer, WebTransportStatus}
+    /// fn close(server: &mut WebTransportServer): WebTransportStatus { server.close_session(1) }
+    /// ```
+    fn close_session(&mut self, session: u64): WebTransportStatus {
+        self.send(6, session, 0, "".as_bytes(), false)
+    }
+}
+
+test "secure WebTransport refuses nonabsolute/missing provider rather than fake QUIC" {
+    let cfg = WebTransportConfig.new(
+        "127.0.0.1:0",
+        "cert.pem",
+        "key.pem",
+        "localhost:0",
+        "https://localhost:8443",
+        "/game",
+    )
+    assert(WebTransportServer.open("not-absolute", &cfg).is_err())?
+}

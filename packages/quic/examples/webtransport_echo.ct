@@ -1,0 +1,118 @@
+//! Secure headless echo server. The fixed ticket is only a disposable local
+//! test fixture; real applications authenticate each Request with their own
+//! short-lived, single-use admission tickets.
+priv use std.env
+priv use std.time.{Duration, Instant, sleep}
+
+priv use quic.{WebTransportConfig, WebTransportProviderEventKind, WebTransportServer, WebTransportStatus}
+
+priv fn check(status: WebTransportStatus) {
+    assert(status == WebTransportStatus.Queued)
+}
+
+fn main(): Result<()> {
+    let args = env.args()
+    if args.len() != 7 {
+        panic("Usage: webtransport_echo absolute-provider cert.pem key.pem https-origin port-file stop-file")
+    }
+    let cfg = WebTransportConfig.new(
+        "127.0.0.1:0",
+        args[2].as_str(),
+        args[3].as_str(),
+        "127.0.0.1:0",
+        args[4].as_str(),
+        "/game",
+        8,
+    )
+    let mut server = WebTransportServer.open(args[1].as_str(), &cfg).unwrap()
+    fs.write(args[5].as_str(), format("{}", server.port()).as_bytes())?
+    let mut incoming = Map<(u64, u64), List<u8>>.new()
+    let mut pending = Map<u64, List<u8>>.new()
+    let mut cookie: u64 = 100
+    let start = Instant.now()
+    while !fs.exists(args[6].as_str()) && start.elapsed().as_millis() < 60000 {
+        if let Result.Ok(Option.Some(event)) = server.poll() {
+            match event.kind {
+                WebTransportProviderEventKind.Request => {
+                    let allowed = encoding
+                        .from_utf8(event.bytes.as_slice())
+                        .is_ok_and(|path| path.as_str() == "/game?ticket=carrot-test")
+                    loop {
+                        let status = server.admit(event.session, allowed)
+                        if status != WebTransportStatus.WouldBlock {
+                            check(status)
+                            break
+                        }
+                        sleep(Duration.from_millis(1))
+                    }
+                }
+                WebTransportProviderEventKind.UniStream => {
+                    if event.outgoing {
+                        let data = pending.remove(&event.cookie).unwrap()
+                        loop {
+                            let status = server.write(event.session, event.stream, data.as_slice(), true)
+                            if status != WebTransportStatus.WouldBlock {
+                                check(status)
+                                break
+                            }
+                            sleep(Duration.from_millis(1))
+                        }
+                    } else {
+                        let _ = incoming.insert((event.session, event.stream), List<u8>.new())
+                    }
+                }
+                WebTransportProviderEventKind.StreamData => {
+                    let key = (event.session, event.stream)
+                    if let Option.Some(mut data) = incoming.get_mut(&key) {
+                        data.extend(event.bytes)
+                    } else {
+                        loop {
+                            let status = server.write(event.session, event.stream, event.bytes.as_slice())
+                            if status != WebTransportStatus.WouldBlock {
+                                check(status)
+                                break
+                            }
+                            sleep(Duration.from_millis(1))
+                        }
+                    }
+                }
+                WebTransportProviderEventKind.Finished => {
+                    let key = (event.session, event.stream)
+                    if let Option.Some(data) = incoming.remove(&key) {
+                        cookie += 1
+                        let _ = pending.insert(cookie, data)
+                        loop {
+                            let status = server.open_stream(event.session, cookie, false)
+                            if status != WebTransportStatus.WouldBlock {
+                                check(status)
+                                break
+                            }
+                            sleep(Duration.from_millis(1))
+                        }
+                    } else {
+                        loop {
+                            let status = server.write(event.session, event.stream, "".as_bytes(), true)
+                            if status != WebTransportStatus.WouldBlock {
+                                check(status)
+                                break
+                            }
+                            sleep(Duration.from_millis(1))
+                        }
+                    }
+                }
+                WebTransportProviderEventKind.Datagram => {
+                    let _ = server.datagram(event.session, event.bytes.as_slice())
+                }
+                WebTransportProviderEventKind.Error => println(
+                    "Transport error on session {} stream {}",
+                    event.session,
+                    event.stream,
+                ),
+                _ => {}
+            }
+        } else {
+            sleep(Duration.from_millis(1))
+        }
+    }
+    Result.Ok(())
+}

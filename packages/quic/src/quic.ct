@@ -45,3 +45,10 @@ use webtransport_wire.{
     webtransport_error_encode,
     webtransport_stream_header,
 }
+use webtransport_provider.{
+    WebTransportConfig,
+    WebTransportProviderEvent,
+    WebTransportProviderEventKind,
+    WebTransportServer,
+    WebTransportStatus,
+}
