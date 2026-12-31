@@ -51,8 +51,12 @@ fn main() {
 }
 ```
 
-It covers Latin, Greek and Cyrillic. Characters it lacks, such as Hebrew or symbols, are drawn from Carrot Mono in
-the same line. For complex scripts use a native face.
+It covers Latin, Greek and Cyrillic. Characters it lacks use Carrot Mono when that face covers them (Hebrew and
+common symbols), and otherwise are shaped by an installed system face in the same line: Arabic words join, CJK
+and Thai letters are drawn, and Devanagari conjuncts and vowel signs are placed. This works through the optional
+HarfBuzz/FreeType providers when present and through the built-in sfnt engine otherwise, including `TextFace.Sans`
+and Radish's `TextAtlas`. A line containing fallback glyphs grows to the fallback face's ascent and descent. On a
+machine with no face for a script, the deterministic Carrot Mono replacement glyph remains.
 
 ### Rasterize for an LCD
 
@@ -77,10 +81,11 @@ Radish does this for you with
 
 ## Use a system font
 
-For application text use `Font.system`. When HarfBuzz, FreeType and a system face are available, this uses
-OpenType positioning and substitutions, including contextual ligatures in Arabic and Devanagari when covered
-by the face. The name of the selected sans-serif font depends on the system. Keep the font rather than
-reopening it on each frame.
+For application text use `Font.system`. It selects an installed sans-serif face and shapes OpenType
+positioning and substitutions, including Arabic joining and Devanagari conjuncts. On Windows, macOS and Linux it
+uses the optional HarfBuzz/FreeType providers when they are installed and otherwise the package's built-in sfnt
+engine, which needs no extra libraries or downloads. The name of the selected sans-serif font depends on the
+system. Keep the font rather than reopening it on each frame.
 
 ```carrot
 use fonts.Font
@@ -97,8 +102,9 @@ fn main() {
 
 ### Require native typography
 
-`Font.system` deliberately falls back to the embedded bitmap when its optional libraries or a system face are
-unavailable. Check `is_native()` when that distinction matters, or use `system_checked` to get an explicit error:
+`Font.system` deliberately falls back to the embedded bitmap when no system face can be found (or when an
+explicitly configured provider override fails to load). Check `is_native()` when that distinction matters, or use
+`system_checked` to get an explicit error:
 
 ```carrot
 use fonts.Font
@@ -112,7 +118,10 @@ fn main() {
 ```
 
 The checked call reports `InvalidSize`, `BackendUnavailable`, or `InvalidFont`; it never returns the bitmap face.
-Obtain matching-architecture libraries from your platform's packages or the official
+On desktop systems the built-in sfnt engine supplies TTF/OTF/CFF shaping and coverage without installed libraries;
+`BackendUnavailable` is reserved for browsers and for an explicitly configured provider that fails to load.
+The HarfBuzz/FreeType path adds COLR color glyphs, FreeType hinting and additional OpenType shaping. Obtain
+matching-architecture libraries from your platform's packages or the official
 [HarfBuzz installation guide](https://harfbuzz.github.io/install-harfbuzz.html) and
 [FreeType downloads/build guidance](https://freetype.org/download.html), with their dependencies and licenses.
 Carrot does not download them at build time or runtime.
@@ -125,8 +134,12 @@ of an external provider still need their own valid OS loader paths. See the
 [Radish desktop guide](../../radish/docs/desktop/#native-text-providers) to stage local providers with the app.
 
 To select an exact face, use `Font.open(path, size)` or `Font.from_bytes(data, size)`. These return a
-`Result<Font, FontError>` rather than silently selecting a different face. A font loaded from bytes owns
-its own copy. A nominal character lookup with `font.has_glyph(ch)` can help select a face covering a script.
+`Result<Font, FontError>` rather than silently selecting a different face, and read TTF, OTF/CFF and TTC data
+without installing HarfBuzz or FreeType on desktop platforms. A font loaded from bytes owns its own copy. A
+nominal character lookup with `font.has_glyph(ch)` can help select a face covering a script. Without FreeType,
+`rasterize_color` returns `None`, hinting requests render exact outlines, and complex scripts outside the built-in
+shaper (Latin, Arabic and Devanagari rules plus mark positioning) keep the mask path rather than full HarfBuzz
+layout.
 Do not assume that each Unicode character produces exactly one glyph: a ligature may represent several.
 
 ## Select a collection face and query its metrics

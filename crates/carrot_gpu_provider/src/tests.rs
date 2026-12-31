@@ -1098,3 +1098,22 @@ fn surface_error_accessor_is_thread_local() {
     assert!(!message.is_empty());
     unsafe { wgpuInstanceRelease(instance) };
 }
+
+mod build_link {
+    include!("../build_link.rs");
+
+    #[test]
+    fn apple_targets_get_an_rpath_install_name() {
+        assert_eq!(
+            cargo_directives("apple"),
+            ["cargo:rustc-cdylib-link-arg=-Wl,-install_name,@rpath/libwgpu_native.dylib"]
+        );
+    }
+
+    #[test]
+    fn other_targets_get_no_apple_link_directives() {
+        for vendor in ["pc", "unknown", "uwp", ""] {
+            assert!(cargo_directives(vendor).is_empty(), "unexpected directive for {vendor}");
+        }
+    }
+}

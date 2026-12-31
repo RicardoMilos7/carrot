@@ -13,7 +13,8 @@ use sans.SansWeight
 priv use caret.{collect_carets, collect_latin, fixed_columns}
 priv use sans.{sans_advance, sans_bitmap, sans_design, sans_glyph, sans_kerning, sans_subpixels}
 
-/// Errors opening explicit font data. System discovery instead falls back to the embedded face.
+/// Errors opening explicit font data. Desktop builds can open font bytes with the built-in sfnt engine without
+/// HarfBuzz or FreeType; system discovery instead falls back to the embedded face.
 ///
 /// ```
 /// use fonts.FontError
@@ -32,7 +33,8 @@ error enum FontError : Clone, Eq, Debug {
     FallbackLimit "font fallback family is full",
     /// Coverage gamma/contrast must be finite and inside their supported ranges.
     InvalidRasterOptions "font coverage gamma must be in [0.1,10] and contrast in [0,4]",
-    /// Both HarfBuzz and FreeType are required to open explicit files.
+    /// The requested provider is unavailable (or an explicit override failed to load).
+    /// Desktop builds open explicit and system fonts with the built-in sfnt engine when no provider is set.
     BackendUnavailable "font backend unavailable: install HarfBuzz and FreeType",
 }
 
@@ -322,6 +324,24 @@ struct Font {
 // Glyph ids of a Carrot Sans run: outline glyphs keep their face index, and
 // scalars Carrot Sans lacks are drawn by Carrot Mono under this flag.
 priv const MONO_IN_SANS: u32 = 0x80000000
+// Scalars neither Carrot Sans nor Carrot Mono covers are shaped by a lazily
+// discovered system face; the slot is stored in bits 16..29 and the glyph id
+// in bits 0..15.
+priv const FALLBACK_IN_SANS: u32 = 0x40000000
+
+priv struct GraphemePlan : Copy {
+    glyph: u32,
+    id: u32,
+    advance: f64,
+    control: bool,
+    fallback_slot: u32,
+}
+
+priv struct SansSegment : Copy {
+    start: usize,
+    end: usize,
+    slot: u32,
+}
 
 // These bytes are all single-cell, single-grapheme labels with no bidi controls.
 priv fn printable_ascii(text: str): bool {
@@ -339,7 +359,10 @@ priv fn printable_ascii(text: str): bool {
 // A wrapping probe needs the actual line metrics, but not a list of positions. Return them
 // together so the chosen prefix need not be shaped again merely to discover its height.
 priv fn line_metrics(font: &Font, text: str, direction: unicode.Direction): (f64, f64, f64) {
-    if !font.is_native() || text.is_empty() {
+    if text.is_empty() {
+        return (0.0, font.face.ascent, font.face.descent)
+    }
+    if !font.is_native() && font.sans.is_none() {
         return (font.measure_in(text, direction), font.face.ascent, font.face.descent)
     }
     let line = font.layout(text, direction, false)
@@ -370,8 +393,11 @@ Font {
     }
 
     /// Carrot Sans, the embedded proportional UI face (derived from Inter 4.1, SIL OFL 1.1), in Regular,
-    /// Medium or SemiBold. Its outlines are rasterized in Carrot: no HarfBuzz, FreeType or system font is
-    /// needed, and the same text gives the same pixels on every platform. `Hinting.Default`, which this font
+    /// Medium or SemiBold. Its own outlines are rasterized in Carrot: no HarfBuzz, FreeType or system font is
+    /// needed, and the same text gives the same pixels on every platform. Characters neither Carrot Sans nor
+    /// Carrot Mono covers (Arabic, CJK, Devanagari, Thai and others) are shaped and drawn from lazily discovered
+    /// system faces in the same line when the host has them; the line's metrics widen to the selected face.
+    /// `Hinting.Default`, which this font
     /// starts with, puts the baseline, x-height, cap height and vertical stems on whole pixels, so small
     /// text is sharp and its stems are even. `Hinting.Light` fits the heights only, and `Hinting.None`
     /// keeps the exact outline. Advances are the same in all three.
@@ -395,6 +421,7 @@ Font {
         face.ascent = (design[0] * scale).round().max(1.0)
         face.descent = (design[1] * scale).round().max(1.0)
         face.configure_hinting(Hinting.Default)
+        face.enable_system_fallback(px)
         Font { size: px, face, coverage: Option.None, sans: Option.Some(weight) }
     }
 
@@ -409,8 +436,9 @@ Font {
         self.sans
     }
 
-    /// The platform sans-serif face, or the embedded bitmap fallback if no backend or system font is available.
-    /// Use system_checked to require native text or diagnose why it is unavailable.
+    /// The platform sans-serif face, or the embedded bitmap fallback if no system font can be discovered.
+    /// On desktops this uses the installed HarfBuzz/FreeType providers when present and otherwise the built-in
+    /// sfnt engine. Use system_checked to require native text or diagnose why it is unavailable.
     ///
     /// ```
     /// use fonts.Font
@@ -423,10 +451,10 @@ Font {
     }
 
     /// Open the platform sans-serif face without silently selecting the bitmap fallback.
-    /// Invalid sizes report InvalidSize; missing libraries report BackendUnavailable;
-    /// a failed face discovery/initialization reports InvalidFont. Nonempty
-    /// CARROT_HARFBUZZ_LIBRARY and CARROT_FREETYPE_LIBRARY override library lookup
-    /// for new fonts, and a failed override never falls back to another provider.
+    /// Invalid sizes report InvalidSize; a failed explicit provider override reports BackendUnavailable;
+    /// a failed face discovery/initialization reports InvalidFont. Desktop builds use the built-in sfnt engine
+    /// when HarfBuzz/FreeType are absent; nonempty CARROT_HARFBUZZ_LIBRARY and CARROT_FREETYPE_LIBRARY
+    /// override provider lookup for new fonts, and a failed override never falls back to another provider.
     ///
     /// ```
     /// use fonts.Font
@@ -618,7 +646,8 @@ Font {
         self.face.add_fallback_index(bytes, face_index)
     }
 
-    /// Whether this font is a native OpenType face rather than the embedded fallback.
+    /// Whether this font is an OpenType face loaded through the native bridge or the built-in sfnt engine,
+    /// rather than the embedded bitmap/outline fallback.
     ///
     /// ```
     /// use fonts.Font
@@ -643,7 +672,10 @@ Font {
                 return true
             }
         }
-        mono_supports(ch as u32)
+        if mono_supports(ch as u32) {
+            return true
+        }
+        self.face.sans_has_glyph(ch)
     }
 
     /// The physical pixel size selected when this font was created.
@@ -879,53 +911,132 @@ Font {
         result
     }
 
+    priv fn plan_sans_grapheme(&self, weight: SansWeight, chars: str, rtl: bool): GraphemePlan {
+        let scale = self.size / sans_design(weight)[7]
+        let mut cp = mono_glyph(chars)
+        if rtl {
+            cp = unicode.mirrored(cp.to_char().unwrap()) as u32
+        }
+        let mut first = chars.chars()
+        let lead = first.next().unwrap() as u32
+        let control = lead < 32 || (lead >= 127 && lead < 160)
+        let mut composed = lead
+        if lead < 0x2000 && chars.len() > lead.to_char().unwrap().len_utf8() {
+            let nfc = unicode.nfc(chars)
+            let mut normalized = nfc.as_str().chars()
+            composed = normalized.next().unwrap() as u32
+        }
+        if rtl {
+            composed = unicode.mirrored(composed.to_char().unwrap()) as u32
+        }
+        let glyph = if control { sans_glyph(weight, 32) } else { sans_glyph(weight, composed) }
+        if control {
+            return GraphemePlan { glyph, id: glyph, advance: 0.0, control: true, fallback_slot: 0 }
+        }
+        if glyph != 0 {
+            return GraphemePlan {
+                glyph,
+                id: glyph,
+                advance: sans_advance(weight, glyph) * scale,
+                control: false,
+                fallback_slot: 0,
+            }
+        }
+        let mut fallback_slot: u32 = 0
+        let probe = if composed != 0 { composed } else { lead }
+        if !mono_supports(probe) {
+            fallback_slot = self.face.sans_slot(probe)
+        }
+        GraphemePlan {
+            glyph: 0,
+            id: MONO_IN_SANS | cp,
+            advance: unicode.display_width(chars) as f64 * self.size * 0.625,
+            control: false,
+            fallback_slot,
+        }
+    }
+
     // One glyph per grapheme, like Carrot Mono, with proportional advances and pair kerning.
-    // A decomposed accent is drawn with its precomposed glyph; a scalar Carrot Sans lacks uses Carrot Mono.
+    // A decomposed accent is drawn with its precomposed glyph; a scalar Carrot Sans lacks uses Carrot Mono,
+    // and scripts neither embedded face covers are shaped by system faces in the same line.
     priv fn append_sans(&self, weight: SansWeight, text: str, rtl: bool, origin: usize, result: &mut GlyphRun) {
         let scale = self.size / sans_design(weight)[7]
         let stops = unicode.grapheme_boundaries(text)
-        let mut previous: u32 = 0
+        let mut segments = List<SansSegment>.new()
         let mut i: usize = 0
         while i + 1 < stops.len() {
-            let at = if rtl { stops.len() - 2 - i } else { i }
-            let cluster = stops[at]
-            let chars = text[cluster..stops[at + 1]]
-            let mut cp = mono_glyph(chars)
-            if rtl {
-                cp = unicode.mirrored(cp.to_char().unwrap()) as u32
-            }
-            let mut first = chars.chars()
-            let lead = first.next().unwrap() as u32
-            let control = lead < 32 || (lead >= 127 && lead < 160)
-            let mut composed = lead
-            if lead < 0x2000 && chars.len() > lead.to_char().unwrap().len_utf8() {
-                let nfc = unicode.nfc(chars)
-                let mut normalized = nfc.as_str().chars()
-                composed = normalized.next().unwrap() as u32
-            }
-            if rtl {
-                composed = unicode.mirrored(composed.to_char().unwrap()) as u32
-            }
-            let glyph = if control { sans_glyph(weight, 32) } else { sans_glyph(weight, composed) }
-            let (id, advance) = if control {
-                (glyph, 0.0)
-            } else if glyph != 0 {
-                (glyph, sans_advance(weight, glyph) * scale)
+            let start = stops[i]
+            let end = stops[i + 1]
+            let plan = self.plan_sans_grapheme(weight, text[start..end], rtl)
+            if plan.fallback_slot != 0 {
+                let slot = plan.fallback_slot
+                let mut j = i + 1
+                while j + 1 < stops.len() {
+                    let next = self.plan_sans_grapheme(weight, text[stops[j]..stops[j + 1]], rtl)
+                    if next.fallback_slot != slot {
+                        break
+                    }
+                    j += 1
+                }
+                segments.push(SansSegment { start, end: stops[j], slot })
+                i = j
             } else {
-                (MONO_IN_SANS | cp, unicode.display_width(chars) as f64 * self.size * 0.625)
+                segments.push(SansSegment { start, end, slot: 0 })
+                i += 1
             }
-            if !rtl && previous != 0 && glyph != 0 && !control {
-                let kern = sans_kerning(weight, previous, glyph) * scale
+        }
+        let mut previous: u32 = 0
+        let mut si: usize = 0
+        while si < segments.len() {
+            let seg = segments[if rtl { segments.len() - 1 - si } else { si }]
+            if seg.slot != 0 {
+                let slot = seg.slot - 1
+                if let Option.Some((shape, up, down)) = self.face.sans_shape(slot, text[seg.start..seg.end], rtl) {
+                    let up_px = up as f64 / 64.0
+                    let down_px = down as f64 / 64.0
+                    if result.ascent < up_px {
+                        result.ascent = up_px
+                    }
+                    if result.descent < down_px {
+                        result.descent = down_px
+                    }
+                    let mut gi: usize = 0
+                    while gi < shape.glyphs.len() {
+                        let g = shape.glyphs[gi]
+                        let advance = g.dx as f64 / 64.0
+                        result.glyphs.push(
+                            Glyph {
+                                id: FALLBACK_IN_SANS | ((slot & 0x3FFF) << 16) | (g.id & 0xFFFF),
+                                cluster: origin + seg.start + g.cluster as usize,
+                                x: result.width + g.x_offset as f64 / 64.0,
+                                y: 0.0 - g.y_offset as f64 / 64.0,
+                                advance: advance,
+                            },
+                        )
+                        result.width += advance
+                        gi += 1
+                    }
+                    previous = 0
+                    si += 1
+                    continue
+                }
+            }
+            let chars = text[seg.start..seg.end]
+            let plan = self.plan_sans_grapheme(weight, chars, rtl)
+            if !rtl && previous != 0 && plan.glyph != 0 && !plan.control {
+                let kern = sans_kerning(weight, previous, plan.glyph) * scale
                 if kern != 0.0 {
                     let last = result.glyphs.len() - 1
                     result.glyphs[last].advance += kern
                     result.width += kern
                 }
             }
-            previous = if control { 0 } else { glyph }
-            result.glyphs.push(Glyph { id: id, cluster: origin + cluster, x: result.width, y: 0.0, advance: advance })
-            result.width += advance
-            i += 1
+            previous = if plan.control { 0 } else { plan.glyph }
+            result.glyphs.push(
+                Glyph { id: plan.id, cluster: origin + seg.start, x: result.width, y: 0.0, advance: plan.advance },
+            )
+            result.width += plan.advance
+            si += 1
         }
     }
 
@@ -1067,7 +1178,11 @@ Font {
         let mut mask = if self.is_native() {
             self.face.rasterize(id)
         } else if let Option.Some(weight) = self.sans {
-            if (id & MONO_IN_SANS) != 0 {
+            if (id & FALLBACK_IN_SANS) != 0 {
+                let slot = (id >> 16) & 0x3FFF
+                let gid = id & 0xFFFF
+                self.face.system_bitmap(slot, gid)
+            } else if (id & MONO_IN_SANS) != 0 {
                 mono_bitmap(id & !MONO_IN_SANS, self.size)
             } else {
                 sans_bitmap(weight, id, self.size, self.face.hinting)
@@ -1101,7 +1216,7 @@ Font {
     /// ```
     fn rasterize_subpixels(&self, id: u32, order: SubpixelOrder = SubpixelOrder.Rgb): Option<SubpixelBitmap> {
         let weight = self.sans orelse return Option.None
-        if (id & MONO_IN_SANS) != 0 {
+        if (id & (MONO_IN_SANS | FALLBACK_IN_SANS)) != 0 {
             return Option.None
         }
         let mut mask = sans_subpixels(weight, id, self.size, self.face.hinting, order)

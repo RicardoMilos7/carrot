@@ -562,7 +562,7 @@ fn read_value(t: &Type, target: &str, wrap: &str, indent: &str) -> String {
             out.push_str(&format!("{indent}    if __idx == 0 {{\n"));
             out.push_str(&try_unit("d.begin_variant_payload(1)", wrap, &arm));
             out.push_str(&try_unit("d.variant_payload_field(0)", wrap, &arm));
-            out.push_str(&read_value(inner, "__inner", &format!(".variant(\"Some\"){wrap}"), &arm));
+            out.push_str(&read_value(inner, "__inner", wrap, &arm));
             out.push_str(&try_unit("d.end_variant_payload(1)", wrap, &arm));
             out.push_str(&format!("{arm}Option.Some(__inner)\n"));
             out.push_str(&format!("{indent}    }} else if __idx == 1 {{\n"));
@@ -580,7 +580,7 @@ fn read_value(t: &Type, target: &str, wrap: &str, indent: &str) -> String {
             out.push_str(&format!("{indent}    if __variant.as_str() == \"Some\" {{\n"));
             out.push_str(&try_unit("d.begin_variant_payload(1)", wrap, &arm));
             out.push_str(&try_unit("d.variant_payload_field(0)", wrap, &arm));
-            out.push_str(&read_value(inner, "__inner", &format!(".variant(\"Some\"){wrap}"), &arm));
+            out.push_str(&read_value(inner, "__inner", wrap, &arm));
             out.push_str(&try_unit("d.end_variant_payload(1)", wrap, &arm));
             out.push_str(&format!("{arm}Option.Some(__inner)\n"));
             out.push_str(&format!("{indent}    }} else if __variant.as_str() == \"None\" {{\n"));
@@ -589,7 +589,7 @@ fn read_value(t: &Type, target: &str, wrap: &str, indent: &str) -> String {
             out.push_str(&format!("{arm}Option.None\n"));
             out.push_str(&format!("{indent}    }} else {{\n"));
             out.push_str(&format!("{arm}let failure = unknown_variant(\"Option\", __variant.as_str())\n"));
-            out.push_str(&format!("{arm}return Result.Err(failure.variant(__variant.as_str()){wrap})\n"));
+            out.push_str(&format!("{arm}return Result.Err(failure{wrap})\n"));
             out.push_str(&format!("{indent}    }}\n"));
             out.push_str(&format!("{indent}}}\n"));
             out
@@ -727,6 +727,14 @@ fn skipped_default_expr(
 
 fn escape_str(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+/// The deserialized names of a struct variant's fields, in declaration order, for the field segments of payload
+/// error paths (SER8).
+fn struct_variant_field_names(fields: &[FieldDecl], field_rule: Option<RenameRule>) -> Vec<String> {
+    let mut dummy = Diagnostics::default();
+    let vfa: Vec<FieldAttrs> = fields.iter().map(|f| parse_field_attrs(&f.annotations, &mut dummy)).collect();
+    fields.iter().zip(vfa.iter()).map(|(f, fa)| escape_str(&field_de_name(f, fa, field_rule))).collect()
 }
 
 #[cfg(test)]
@@ -1170,7 +1178,7 @@ fn deserialize_struct_impl_with(s: &StructDecl, cattrs: &ContainerAttrs, fattrs:
             body.push_str(&read_value(v_ty, "__fval", ".field(__fname_path.as_str())", "            "));
             body.push_str(&format!("            __f{fi}.insert(__name.clone(), __fval)\n"));
         } else {
-            body.push_str("            let failure = unknown_field(__name.as_str())\n");
+            body.push_str("            let failure = d.unknown_field(__name.as_str())\n");
             body.push_str("            return Result.Err(failure.field(__name.as_str()))\n");
         }
     } else {
@@ -1210,7 +1218,7 @@ fn deserialize_struct_impl_with(s: &StructDecl, cattrs: &ContainerAttrs, fattrs:
             body.push_str(&read_value(v_ty, "__fval", ".field(__fname_path.as_str())", "                "));
             body.push_str(&format!("                __f{fi}.insert(__name.clone(), __fval)\n"));
         } else {
-            body.push_str("                let failure = unknown_field(__name.as_str())\n");
+            body.push_str("                let failure = d.unknown_field(__name.as_str())\n");
             body.push_str("                return Result.Err(failure.field(__name.as_str()))\n");
         }
         body.push_str("            }\n");
@@ -1295,7 +1303,7 @@ fn deserialize_struct_variant_fields(
         .map(|(i, (f, fa))| (i, f, fa))
         .collect();
     if active.is_empty() {
-        out.push_str(&format!("{indent}    let failure = unknown_field(__fname.as_str())\n"));
+        out.push_str(&format!("{indent}    let failure = d.unknown_field(__fname.as_str())\n"));
         out.push_str(&format!("{indent}    return Result.Err(failure.field(__fname.as_str()))\n"));
     } else {
         for (pos, &(i, f, fa)) in active.iter().enumerate() {
@@ -1324,7 +1332,7 @@ fn deserialize_struct_variant_fields(
             out.push_str(&format!("{indent}    }}"));
         }
         out.push_str(" else {\n");
-        out.push_str(&format!("{indent}        let failure = unknown_field(__fname.as_str())\n"));
+        out.push_str(&format!("{indent}        let failure = d.unknown_field(__fname.as_str())\n"));
         out.push_str(&format!("{indent}        return Result.Err(failure.field(__fname.as_str()))\n"));
         out.push_str(&format!("{indent}    }}\n"));
     }
@@ -1629,6 +1637,7 @@ fn deserialize_enum_impl_with(e: &EnumDecl, cattrs: &ContainerAttrs, vattrs: &[V
     } else {
         for (vi, (v, va)) in e.variants.iter().zip(vattrs.iter()).enumerate() {
             let variant = &v.name.name;
+            let var_de_name = escape_str(&variant_de_name(v, va, cattrs.rename_all));
             if vi == 0 {
                 body.push_str(&format!("            if __idx == {vi} {{\n"));
             } else {
@@ -1654,10 +1663,20 @@ fn deserialize_enum_impl_with(e: &EnumDecl, cattrs: &ContainerAttrs, vattrs: &[V
                 }
             };
             let arity = types.len();
+            let field_names = match &v.kind {
+                VariantKind::Struct(fields) => {
+                    struct_variant_field_names(fields, va.rename_all.or(cattrs.rename_all_fields))
+                }
+                _ => Vec::new(),
+            };
             body.push_str(&format!("                d.begin_variant_payload({arity})?\n"));
             for (i, ty) in types.iter().enumerate() {
                 body.push_str(&format!("                d.variant_payload_field({i})?\n"));
-                let wrap = format!(".index({i}).variant(\"{variant}\")");
+                let wrap = if matches!(&v.kind, VariantKind::Struct(_)) {
+                    format!(".field(\"{}\").variant(\"{var_de_name}\")", field_names[i])
+                } else {
+                    format!(".index({i}).variant(\"{var_de_name}\")")
+                };
                 body.push_str(&read_value(ty, &format!("__value{i}"), &wrap, "                "));
             }
             body.push_str(&format!("                d.end_variant_payload({arity})?\n"));
@@ -1715,10 +1734,20 @@ fn deserialize_enum_impl_with(e: &EnumDecl, cattrs: &ContainerAttrs, vattrs: &[V
                 }
             };
             let arity = types.len();
+            let field_names = match &v.kind {
+                VariantKind::Struct(fields) => {
+                    struct_variant_field_names(fields, va.rename_all.or(cattrs.rename_all_fields))
+                }
+                _ => Vec::new(),
+            };
             body.push_str(&format!("            d.begin_variant_payload({arity})?\n"));
             for (i, ty) in types.iter().enumerate() {
                 body.push_str(&format!("            d.variant_payload_field({i})?\n"));
-                let wrap = format!(".index({i}).variant(\"{var_de_name}\")");
+                let wrap = if matches!(&v.kind, VariantKind::Struct(_)) {
+                    format!(".field(\"{}\").variant(\"{var_de_name}\")", field_names[i])
+                } else {
+                    format!(".index({i}).variant(\"{var_de_name}\")")
+                };
                 body.push_str(&read_value(ty, &format!("__value{i}"), &wrap, "            "));
             }
             body.push_str(&format!("            d.end_variant_payload({arity})?\n"));
@@ -1852,7 +1881,7 @@ mod tests {
              \x20               }\n\
              \x20               __f1 = Option.Some(__value)\n\
              \x20           } else {\n\
-             \x20               let failure = unknown_field(__name.as_str())\n\
+             \x20               let failure = d.unknown_field(__name.as_str())\n\
              \x20               return Result.Err(failure.field(__name.as_str()))\n\
              \x20           }\n\
              \x20       }\n\
@@ -1939,7 +1968,7 @@ mod tests {
              \x20               }\n\
              \x20               __f1 = Option.Some(__value)\n\
              \x20           } else {\n\
-             \x20               let failure = unknown_field(__name.as_str())\n\
+             \x20               let failure = d.unknown_field(__name.as_str())\n\
              \x20               return Result.Err(failure.field(__name.as_str()))\n\
              \x20           }\n\
              \x20       }\n\
@@ -2032,12 +2061,12 @@ mod tests {
              \x20               d.variant_payload_field(0)?\n\
              \x20               let __value0: bool = match deserialize_bool(d) {\n\
              \x20                   Result.Ok(value) => value,\n\
-             \x20                   Result.Err(e) => return Result.Err(e.index(0).variant(\"C\")),\n\
+             \x20                   Result.Err(e) => return Result.Err(e.field(\"x\").variant(\"C\")),\n\
              \x20               }\n\
              \x20               d.variant_payload_field(1)?\n\
              \x20               let __value1: f64 = match deserialize_f64(d) {\n\
              \x20                   Result.Ok(value) => value,\n\
-             \x20                   Result.Err(e) => return Result.Err(e.index(1).variant(\"C\")),\n\
+             \x20                   Result.Err(e) => return Result.Err(e.field(\"y\").variant(\"C\")),\n\
              \x20               }\n\
              \x20               d.end_variant_payload(2)?\n\
              \x20               return Result.Ok(E.C { x: __value0, y: __value1 })\n\
@@ -2070,12 +2099,12 @@ mod tests {
              \x20           d.variant_payload_field(0)?\n\
              \x20           let __value0: bool = match deserialize_bool(d) {\n\
              \x20               Result.Ok(value) => value,\n\
-             \x20               Result.Err(e) => return Result.Err(e.index(0).variant(\"C\")),\n\
+             \x20               Result.Err(e) => return Result.Err(e.field(\"x\").variant(\"C\")),\n\
              \x20           }\n\
              \x20           d.variant_payload_field(1)?\n\
              \x20           let __value1: f64 = match deserialize_f64(d) {\n\
              \x20               Result.Ok(value) => value,\n\
-             \x20               Result.Err(e) => return Result.Err(e.index(1).variant(\"C\")),\n\
+             \x20               Result.Err(e) => return Result.Err(e.field(\"y\").variant(\"C\")),\n\
              \x20           }\n\
              \x20           d.end_variant_payload(2)?\n\
              \x20           Result.Ok(E.C { x: __value0, y: __value1 })\n\

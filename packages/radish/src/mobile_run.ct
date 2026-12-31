@@ -164,6 +164,8 @@ priv fn aria_role(role: Role): str {
         Role.MenuItemCheckbox => "menuitemcheckbox",
         Role.MenuItemRadio => "menuitemradio",
         Role.Status => "status",
+        Role.TreeGrid => "treegrid",
+        Role.ScrollBar => "scrollbar",
     }
 }
 
@@ -181,6 +183,8 @@ priv struct MobileAccessNode : Serialize {
     selected: Option<bool>,
     expanded: Option<bool>,
     level: Option<usize>,
+    row_count: Option<usize>,
+    row_index: Option<usize>,
     can_focus: bool,
     can_activate: bool,
     can_edit: bool,
@@ -226,6 +230,8 @@ priv fn mobile_access_node(node: &AccessNode, parent: usize): MobileAccessNode {
         selected: node.selected,
         expanded: node.expanded,
         level: node.level,
+        row_count: node.row_count,
+        row_index: node.row_index,
         can_focus: node.can_focus,
         can_activate: node.can_activate,
         can_edit: node.can_edit,

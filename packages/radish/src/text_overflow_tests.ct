@@ -9,8 +9,8 @@ priv use platform_access.accessibility
 priv use render.Renderer
 priv use render_text.TextAtlas
 priv use retained.Tree
-priv use text_overflow.{first_line_end, shortened_label}
-priv use tree.{Align, Element, column, text}
+priv use text_overflow.{FIT_TOLERANCE, first_line_end, fit_tail, shortened_label}
+priv use tree.{Align, Element, Justify, column, column_of, row, text}
 priv use widgets.{Span, rich_text}
 
 test "ellipsize keeps fitting labels, whole graphemes, and the visual trailing edge of RTL text" {
@@ -194,5 +194,75 @@ test "ellipsize matches four explicit lines at fractional DPI on CPU and GPU" {
                 panic(format("GPU required but unavailable: {}", err).as_str())
             }
         }
+    }
+}
+
+priv fn justified_scene(scale: f64, justify: Justify, labels: &List<String>, trim: bool): Tree<i32> {
+    let mut scene = Tree<i32>.new(100.0, labels.len() as f64 * 20.0)
+    scene.set_scale(scale)
+    let mut rows = List<Element<i32>>.new()
+    for label in labels.iter() {
+        rows.push(row([text<i32>(label.as_str()).ellipsize(trim)]).width(100.0).height(20.0).justify(justify))
+    }
+    scene.rebuild(column_of(rows))
+    scene
+}
+
+priv fn assert_justified_unchanged(scale: f64, justify: Justify, labels: &List<String>) {
+    let plain = justified_scene(scale, justify, labels, false)
+    let trimmed = justified_scene(scale, justify, labels, true)
+    let width = (100.0 * scale).ceil() as i32
+    let height = (labels.len() as f64 * 20.0 * scale).ceil() as i32
+    let mut expected = Renderer.new()
+    expected.paint(&plain, width, height, scale)
+    let mut actual = Renderer.new()
+    actual.paint(&trimmed, width, height, scale)
+    if !compare_images(&actual.image().unwrap(), &expected.image().unwrap(), 0).matches() {
+        panic("ellipsized label changed a fitting label")
+    }
+}
+
+test "ellipsize accepts physical pixel snapping slack but truncates real overflow" {
+    let mut atlas = TextAtlas.new()
+    let (full, _) = atlas.metrics("553", 20.0)
+    assert(shortened_label(&mut atlas, "553", 20.0, full - 0.5).is_none())?
+    let cut = shortened_label(&mut atlas, "553", 20.0, full - 1.0).unwrap()
+    assert_eq(cut.as_str(), "5…")?
+    assert(atlas.metrics(cut.as_str(), 20.0).0 <= full - 1.0 + FIT_TOLERANCE)?
+    let (one, _) = atlas.metrics("5", 20.0)
+    assert(shortened_label(&mut atlas, "5", 20.0, one - 0.5).is_none())?
+    assert_eq(shortened_label(&mut atlas, "5", 20.0, one - 1.0).unwrap().as_str(), "")?
+    let (mark, _) = atlas.metrics("…", 16.0)
+    assert_eq(shortened_label(&mut atlas, "Open", 16.0, mark - 0.5).unwrap().as_str(), "…")?
+    assert_eq(shortened_label(&mut atlas, "Open", 16.0, mark - 1.0).unwrap().as_str(), "")?
+    let (_, line_height) = atlas.metrics("123…", 16.0)
+    assert_eq(fit_tail(&mut atlas, "123456", 16.0, 100.0, line_height - 0.5, mark).as_str(), "123456…")?
+    assert_eq(fit_tail(&mut atlas, "123456", 16.0, 100.0, line_height - 1.0, mark).as_str(), "…")?
+}
+
+test "ellipsize keeps fitting labels aligned across scales at fractional DPI" {
+    let mut labels = List<String>.new()
+    for value in ["5", "553", "42", "Open", "abcdef"] {
+        labels.push(String.from(value))
+    }
+    for i in 0..15 {
+        labels.push(format("{}", 553 + i))
+    }
+    for scale in [1.0, 1.25, 1.5, 2.0] {
+        for justify in [Justify.Start, Justify.Center, Justify.End] {
+            assert_justified_unchanged(scale, justify, &labels)
+        }
+    }
+}
+
+test "ellipsize keeps 200 right-aligned and centered labels at 125 percent scale" {
+    let mut labels = List<String>.new()
+    labels.push(String.from("5"))
+    labels.push(String.from("553"))
+    for i in 2..200 {
+        labels.push(format("{}", 553 + i))
+    }
+    for justify in [Justify.Center, Justify.End] {
+        assert_justified_unchanged(1.25, justify, &labels)
     }
 }

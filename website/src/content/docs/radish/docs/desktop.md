@@ -264,6 +264,7 @@ fn main(): Result<()> {
     host.set_minimum_size(480, 320)?
     host.set_size(900, 600)?
     host.set_cursor(CursorIcon.Default)?
+    host.set_cursor_visible(true)?
     let geometry = host.geometry()?
     print("Window units: {geometry.width} × {geometry.height}")
     Result.Ok(())
@@ -277,16 +278,21 @@ import `radish.control_window` for `windows.control_window(key, request)`.
 A headless pane has no desktop window and returns `UnsupportedPlatform`; a missing
 key returns `InvalidHandle`. You don't need these APIs for ordinary annotated apps.
 
-When your own loop calls `radish.next_event`, use `radish.next_event_live` if the
-window also needs to draw while the user drags its edge. The callback runs from
-inside the platform's resize loop for each new size: query `metrics`, lay out and
-present the window there, and return `true` when it presented. That size is then
-not reported again as a `Resize` event. Return `false` when nothing was presented,
-and do not poll the queue or open or close a window from inside the callback. The
-callback is taken by value and never stored after the call, so a closure can
-borrow local state from your loop, such as `app.draw(id)`:
+When your own loop calls `radish.next_event`, handle `DesktopAction.Resize` by
+querying `metrics`, laying out and presenting as usual. On Windows the loop gets
+each size while the user is still dragging an edge or a resize hit region, so the
+picture and controls update before release; consecutive sizes may be coalesced,
+and the final size always arrives without needing another input event. On macOS
+the system resize loop keeps `next_event` blocked until release, so use
+`radish.next_event_live` when the window should draw during the drag. Its callback
+runs for each new size: query `metrics`, lay out and present the window there, and
+return `true` when it presented. That size is then not reported again as a
+`Resize` event. Return `false` when nothing was presented, and do not poll the
+queue or open or close a window from inside the callback. The callback is taken by
+value and never stored after the call, so a closure can borrow local state from
+your loop, such as `app.draw(id)`:
 `next_event_live(16, |id: WindowId|: bool { app.draw(id) })`. On X11 and Wayland a
-resize arrives as an ordinary event instead.
+resize arrives as an ordinary event.
 
 - **Live geometry:** `geometry()` reports the client size, optional
   desktop position, and observed maximized, minimized, fullscreen, always-on-top and
@@ -304,8 +310,13 @@ resize arrives as an ordinary event instead.
 - **Pointer and frame:** declare a shape on the element with `.cursor(icon)`, and
   the runners show it while the pointer is there, in windows and in the browser.
   `set_cursor` sets one for the whole window and keeps it local to that window;
-  a shape the platform lacks is reported as an error. `set_decorations`
-  requests the OS border and title bar; apps can still use their own content.
+  a shape the platform lacks is reported as an error. `set_cursor_visible(false)`
+  hides the pointer over just that window without changing its shape, and
+  `true` shows it again; pointer exit, focus loss and closing the window restore
+  visibility automatically. This is per-window state, so playing video can hide
+  idle controls without reaching outside Radish or using process-wide cursor
+  calls. `set_decorations` requests the OS border and title bar; apps can still
+  use their own content.
 - **Preferences:** `WindowState` is unchanged. For opt-in fullscreen persistence,
   use `saved_placement()`, `WindowPlacement.save/load`, and
   `Desktop.restore_placement`. This reads both existing v1 records and new v2
@@ -567,12 +578,17 @@ reader on each system you ship to.
 
 ## Native text providers
 
-Desktop windows request native system typography through HarfBuzz and FreeType.
-These are separate from wgpu-native. Missing libraries or a failed
-system-face lookup use the embedded bitmap fallback, with one startup warning
-per native window. `Renderer.new`/`Driver.new` remain deterministic and embedded
-by default. Use `fonts.Font.system_checked(16.0)` to require native availability
-before opening the app; `Font.system(16.0).is_native()` reports the selected path.
+Desktop windows request system typography through HarfBuzz and FreeType when
+those optional libraries are installed, and otherwise through `fonts`' built-in
+sfnt engine, which reads the platform's own font files. These are separate from
+the GPU provider. A failed system-face lookup (or an explicitly configured
+provider override that cannot load) uses the embedded Carrot Sans/bitmap
+fallback, with one startup warning per native window. `Renderer.new`/`Driver.new`
+remain deterministic and embedded by default. Use
+`fonts.Font.system_checked(16.0)` to check system typography before opening the
+app; `Font.system(16.0).is_native()` reports the selected path. Carrot Sans
+itself needs no provider and draws missing Arabic, CJK, Devanagari and Thai
+letters from system faces in the same line.
 
 Obtain trusted matching-architecture builds, dependencies and notices through
 your platform package manager or the official [HarfBuzz installation guide](https://harfbuzz.github.io/install-harfbuzz.html)
@@ -605,10 +621,14 @@ All these provider names stay reserved even when the provider is omitted.
 
 ## Bring a GPU provider
 
-From the repository root, `packages/gpu/tools/provider.py` downloads only the
-pinned wgpu-native runtime to a directory you choose and verifies its SHA-256
-digest. This is an explicit setup command, not part of building or launching
-your application.
+From the repository root, `packages/gpu/tools/provider.py` builds Carrot's wgpu
+provider (`carrot_gpu_provider`) with Cargo and copies the matching library for
+your host to a directory you choose. This is an explicit setup command, not
+part of building or launching your application. Use Carrot's provider, not the
+upstream gfx-rs/wgpu-native v29.0.1.1 binary, which lacks required entry points
+such as `wgpuInstanceGetLastError`. Missing-provider and ABI-mismatch
+diagnostics name `carrot_gpu_provider` and point to the installer or a matching
+`CARROT_WGPU_LIBRARY`.
 
 On a POSIX shell:
 

@@ -9,15 +9,12 @@
 use crate::package::{self, PackageFiles, Workspace};
 use crate::{CompileOptions, EntryMode};
 use carrot_diag::Code;
+pub(crate) use carrot_query::package::build_output::hash_bytes;
+use carrot_query::package::build_output::{
+    BUILD_SCRIPT, INPUTS_FILE, KEY_FILE, KEY_VERSION, hash_file, hash_path, resolve_path as resolve, walk_files,
+};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-
-/// The name of a package's build script, next to its `carrot.toml`.
-const BUILD_SCRIPT: &str = "build.ct";
-/// Where the script writes the list of files it read besides its own source.
-const INPUTS_FILE: &str = "inputs";
-/// The format version of a cache key; a change invalidates every stored key.
-const KEY_VERSION: &str = "carrot-build 1";
 
 /// Why the build stopped before compilation. The driver reports it at the entry package's first source line, so a
 /// `compile-fail` test can name the code (`spec/build-scripts.md`, BS6).
@@ -184,7 +181,7 @@ fn run_package(
     let script = dir.join(BUILD_SCRIPT);
     let out = carrot_query::workspace::package_out_dir(&dir, &package.name, &profile.dir);
     let out_src = out.join("src");
-    let key_path = out.join("build.key");
+    let key_path = out.join(KEY_FILE);
     let script_bytes = std::fs::read(&script)
         .map_err(|e| Failure::new(Code::BUILD_SCRIPT, format!("cannot read {}: {e}", script.display())))?;
     let manifest_bytes = std::fs::read(dir.join("carrot.toml")).unwrap_or_default();
@@ -367,7 +364,7 @@ fn run_script(
 }
 
 fn key_path(out: &Path) -> PathBuf {
-    out.join("build.key")
+    out.join(KEY_FILE)
 }
 
 /// Runs the script with the package directory as its working directory and as its first argument, and the output
@@ -461,12 +458,6 @@ fn read_declared_inputs(out: &Path, dir: &Path) -> Result<Vec<PathBuf>, Failure>
     Ok(inputs)
 }
 
-/// A path from a cache key or an input list: relative paths are relative to the package directory.
-fn resolve(package_dir: &Path, path: &str) -> PathBuf {
-    let path = Path::new(path);
-    if path.is_absolute() { path.to_path_buf() } else { package_dir.join(path) }
-}
-
 /// Every generated file under `<out>/src`, as `(path relative to src with `/`, full path)`, sorted.
 fn generated_files(out_src: &Path) -> Result<Vec<(String, PathBuf)>, Failure> {
     let mut files = Vec::new();
@@ -476,27 +467,6 @@ fn generated_files(out_src: &Path) -> Result<Vec<(String, PathBuf)>, Failure> {
     }
     files.sort();
     Ok(files)
-}
-
-fn walk_files(root: &Path, dir: &Path, files: &mut Vec<(String, PathBuf)>) -> std::io::Result<()> {
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        if path.is_dir() {
-            walk_files(root, &path, files)?;
-        } else if path.is_file() {
-            let relative = path.strip_prefix(root).unwrap_or(&path);
-            let mut shown = String::new();
-            for component in relative.components() {
-                if !shown.is_empty() {
-                    shown.push('/');
-                }
-                shown.push_str(&component.as_os_str().to_string_lossy());
-            }
-            files.push((shown, path));
-        }
-    }
-    Ok(())
 }
 
 /// Adds `<out>/src/**.ct` to the package's modules under their own paths (BS4). A generated module that repeats a
@@ -544,48 +514,6 @@ pub(crate) fn compiler_fingerprint() -> String {
         carrot_codegen::llvm_version(),
         carrot_query::library::compiler_identity()
     )
-}
-
-fn hash_file(path: &Path) -> Option<u64> {
-    let bytes = std::fs::read(path).ok()?;
-    Some(hash_bytes(&bytes))
-}
-
-/// A declared input's content hash: a file's bytes, or for a directory every file under it. A directory hash covers
-/// each file's relative path and contents in sorted order, so adding, removing, renaming, or changing any file under
-/// it reruns the script, while touching one does not.
-fn hash_path(path: &Path) -> Option<u64> {
-    if !path.is_dir() {
-        return hash_file(path);
-    }
-    let mut files = Vec::new();
-    walk_files(path, path, &mut files).ok()?;
-    files.sort();
-    let mut hash = fnv_update(FNV_OFFSET, b"directory");
-    for (relative, full) in files {
-        hash = fnv_update(hash, relative.as_bytes());
-        hash = fnv_update(hash, &[0]);
-        let bytes = std::fs::read(full).ok()?;
-        hash = fnv_update(hash, &bytes);
-        hash = fnv_update(hash, &[0xff]);
-    }
-    Some(hash)
-}
-
-const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
-
-fn fnv_update(mut hash: u64, bytes: &[u8]) -> u64 {
-    for &byte in bytes {
-        hash ^= byte as u64;
-        hash = hash.wrapping_mul(FNV_PRIME);
-    }
-    hash
-}
-
-/// FNV-1a, 64-bit. The key records content, not modification times, so a touched file does not rerun the script.
-pub(crate) fn hash_bytes(bytes: &[u8]) -> u64 {
-    fnv_update(FNV_OFFSET, bytes)
 }
 
 #[cfg(test)]

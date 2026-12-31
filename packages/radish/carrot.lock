@@ -48,14 +48,14 @@ dependencies = ["linux", "macos", "windows"]
 name = "fonts"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:d283cb5fd8aae05584e4894f5628a99a828a62c52bb57358af536ed72632e113"
+checksum = "sha256:1a9baa6ddfb477fd2492466c6853832af84a1314ceaeb8c648c02936d3e3aa28"
 dependencies = ["collections", "unicode"]
 
 [[package]]
 name = "gpu"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:66cd49374ca809a0ae0804348a6396f1d29cfb4dfa1742a14231d8c6fad0833f"
+checksum = "sha256:770b7f79b7b38d8486cd55a02194345b06d6a366c5c87910dc18aec0628643de"
 dependencies = ["window_handles"]
 
 [[package]]
@@ -97,7 +97,7 @@ dependencies = ["json", "subprocess", "tempfile"]
 name = "json"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:68d91b4c6ad40b4ab8b2045632d07547a624b812fb2d1d8545c9068ab09eeb93"
+checksum = "sha256:746b5f55961ad8d1bc70e95edf292f8d5c191b3b0f11dc2ca7335f8ee0802bcd"
 dependencies = []
 
 [[package]]
@@ -179,7 +179,7 @@ dependencies = ["json"]
 name = "window"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:a7a1c32de96c672d89512b9afac966708354bd344331618115c46ee1929dae9e"
+checksum = "sha256:1a51b5707211099e3c2df68b72c846d368d298d91acdbe8dc0f50e8c629d77b4"
 dependencies = ["window_handles"]
 
 [[package]]

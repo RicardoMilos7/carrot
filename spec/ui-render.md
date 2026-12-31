@@ -66,7 +66,8 @@ For nearest sampling only, a glyph baseline within 1e-9 of an exact physical hal
 uses the earlier row. This prevents scale roundoff from shifting masks between software
 and GPU; vertical placement/geometry work is separate (#1728). Both backends sample the same masks.
 A face is selected by font source and physical size (1–512 pixels). Its layout LRU holds up to 256 lines and 256 KiB of label
-and glyph storage. A glyph atlas packs bitmaps onto shelves, freezes modified
+and glyph storage. `TextFace.Sans` glyphs missing from Carrot Sans and Carrot Mono are shaped and rasterized from
+system faces in the same line (FONT10 in [fonts.md](fonts.md)); cached glyph ids remain local to the selected face. A glyph atlas packs bitmaps onto shelves, freezes modified
 pages at the end of recording and shares unchanged images with previous frames.
 When a completed batch exceeds the idle budget of 24 pages, 16 faces or 8,192
 glyph slots, the atlas evicts only what that batch did not paint (#1813). It

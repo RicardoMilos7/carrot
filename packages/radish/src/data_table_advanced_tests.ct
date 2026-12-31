@@ -1,0 +1,388 @@
+//! Virtual table column visibility, multi-row selection, tree rows, and scroll paths.
+priv use app.App
+priv use data_table.{DataTable, TableCell, TableColumn, TableEvent, TableRow}
+priv use driver.Driver
+priv use events.{Input, Key, Modifiers, PointerButton}
+priv use platform_access.{AccessAction, Role, access_action, accessibility}
+priv use retained.Tree
+priv use tree.Element
+
+priv fn row_names(table: &DataTable): String {
+    let mut out = String.new()
+    for i in 0..table.visible_len() {
+        if i > 0 {
+            out.push(',')
+        }
+        out.push_str(table.row(i).unwrap().key.as_str())
+    }
+    out
+}
+
+priv fn mods_ctrl(): Modifiers {
+    let mut mods = Modifiers.none()
+    mods.ctrl = true
+    mods
+}
+
+priv fn mods_shift(): Modifiers {
+    let mut mods = Modifiers.none()
+    mods.shift = true
+    mods
+}
+
+test "hidden table columns keep widths sorting and data while skipping view cells and navigation" {
+    let columns = List<TableColumn>.from([
+        TableColumn.new("Name", 110.0),
+        TableColumn.new("Bin", 90.0),
+        TableColumn.new("Units", 90.0),
+    ])
+    let mut table = DataTable.new(columns, 84.0)
+    assert(table.push(TableRow.new("b", ["Beta", "B2", "9"])))?
+    assert(table.push(TableRow.new("a", ["Alpha", "B1", "3"])))?
+    assert(table.sort(1, false))?
+    let a = table.source_id("a").unwrap()
+    assert(table.resize_column(1, 104.0))?
+    assert(table.hide_column(1))?
+    assert(table.is_column_hidden(1))?
+    assert(!table.hide_column(1))?
+    assert_eq(table.column_width(1), 104.0)?
+    assert_eq(table.row(0).unwrap().key.as_str(), "a")?
+    assert(!table.update(TableEvent.Select(a, 1)))?
+    let mut tree = Tree<TableEvent>.new(260.0, 160.0)
+    tree.rebuild(table.view(|event: TableEvent| event))
+    let snapshot = accessibility(&tree)
+    assert(!snapshot.nodes.iter().any(|node| node.name.as_str() == "Bin"))?
+    assert(!snapshot.nodes.iter().any(|node| node.name.as_str() == "Bin: B1"))?
+    assert(tree.find_key("cell:{a}:1").is_none())?
+    assert(tree.find_key("resize:1").is_none())?
+    let first = tree.find_key("cell:{a}:0").unwrap()
+    let units = tree.find_key("cell:{a}:2").unwrap()
+    assert_eq(tree.nodes[first].bounds.width, 110.0)?
+    assert_eq(tree.nodes[units].bounds.x - tree.nodes[first].bounds.x, 110.0)?
+    assert_eq(table.export_range_tsv(TableCell.new(a, 0), TableCell.new(a, 1))?.as_str(), "Alpha\tB1")?
+    assert(table.show_column(1))?
+    tree.rebuild(table.view(|event: TableEvent| event))
+    assert(tree.find_key("cell:{a}:1").is_some())?
+    assert_eq(table.column_width(1), 104.0)?
+    assert_eq(table.row(0).unwrap().key.as_str(), "a")?
+    // Navigation skips the hidden middle column once it is hidden again.
+    assert(table.hide_column(1))?
+    let id_a = table.source_id("a").unwrap()
+    assert(table.update(TableEvent.Select(id_a, 0)))?
+    assert(table.update(TableEvent.KeyDown(Key.Right, Modifiers.none())))?
+    assert_eq(table.selected_column(), Option.Some(2 as usize))?
+}
+
+test "hidden table column suspends an open draft until it is shown again" {
+    let mut table = DataTable.new(List<TableColumn>.from([
+            TableColumn.new("Name", 100.0),
+            TableColumn.new("Bin", 80.0),
+        ]), 84.0)
+    assert(table.push(TableRow.new("r", ["Radish", "B2"])))?
+    let id = table.source_id("r").unwrap()
+    assert(table.update(TableEvent.Select(id, 0)))?
+    assert(table.update(TableEvent.Edit(id, 0)))?
+    assert(table.update(TableEvent.Input("Local".to_string())))?
+    assert(table.hide_column(0))?
+    assert(table.editing() && table.editing_hidden())?
+    assert(!table.update(TableEvent.Edit(id, 1)))?
+    assert(table.show_column(0))?
+    assert(table.editing() && !table.editing_hidden())?
+    assert(table.update(TableEvent.Commit))?
+    assert_eq(table.selected().unwrap().cells[0].as_str(), "Local")?
+}
+
+priv enum SelectionMessage : Clone {
+    Table(TableEvent),
+}
+
+priv struct SelectionSheet {
+    table: DataTable,
+    last_keys: List<String>,
+    last_anchor: Option<String>,
+    selection_events: usize,
+}
+
+SelectionSheet : App<SelectionMessage> {
+    fn view(&self): Element<SelectionMessage> {
+        self.table.view(SelectionMessage.Table)
+    }
+
+    fn update(&mut self, message: SelectionMessage) {
+        match message {
+            SelectionMessage.Table(event) => {
+                if let TableEvent.RowSelection(selection, _) = event.clone() {
+                    self.last_keys = selection.keys.clone()
+                    self.last_anchor = selection.anchor.clone()
+                    self.selection_events += 1
+                }
+                let _ = self.table.update(event)
+            }
+        }
+    }
+}
+
+priv fn selection_sheet(): SelectionSheet {
+    let mut table = DataTable.new(List<TableColumn>.from([TableColumn.new("Name", 160.0)]), 132.0)
+    for i in 0..4 {
+        assert(table.push(TableRow.new("r{i}", ["Row {i}"])))
+    }
+    SelectionSheet {
+        table,
+        last_keys: List<String>.new(),
+        last_anchor: Option.None,
+        selection_events: 0,
+    }
+}
+
+priv fn cell_center(driver: &Driver<SelectionSheet, SelectionMessage>, source: usize, column: usize): (f64, f64) {
+    let key = format("cell:{source}:{column}")
+    let id = driver.find_key(key.as_str()).unwrap()
+    driver.point(id).unwrap()
+}
+
+test "table rows select with click shift ctrl and space while the event carries keys" {
+    let mut d = Driver<SelectionSheet, SelectionMessage>.new(selection_sheet(), 240.0, 180.0)
+    let r0 = d.program.model.table.source_id("r0").unwrap()
+    let r1 = d.program.model.table.source_id("r1").unwrap()
+    let r2 = d.program.model.table.source_id("r2").unwrap()
+    let r3 = d.program.model.table.source_id("r3").unwrap()
+    let cell0_key = format("cell:{r0}:0")
+    let cell0 = d.find_key(cell0_key.as_str()).unwrap()
+    assert(d.click_id(cell0))?
+    assert(d.program.model.table.is_row_selected("r0"))?
+    assert_eq(d.program.model.table.selected_row_count(), 1)?
+    assert_eq(d.program.model.selection_events, 0)?
+
+    let (x2, y2) = cell_center(&d, r2, 0)
+    let _ = d.input(Input.PointerDown(PointerButton.Primary, x2, y2, mods_ctrl()))
+    let _ = d.input(Input.Up(x2, y2))
+    assert_eq(d.program.model.selection_events, 1)?
+    assert_eq(d.program.model.last_keys, List<String>.from(["r0".to_string(), "r2".to_string()]))?
+    assert_eq(d.program.model.table.selected_row_count(), 2)?
+    assert(d.program.model.table.is_row_selected("r2"))?
+    assert_eq(d.program.model.last_anchor, Option.Some("r2".to_string()))?
+
+    let (x3, y3) = cell_center(&d, r3, 0)
+    let _ = d.input(Input.ShiftDown(x3, y3))
+    let _ = d.input(Input.Up(x3, y3))
+    assert_eq(d.program.model.last_keys, List<String>.from(["r2".to_string(), "r3".to_string()]))?
+    assert_eq(d.program.model.table.selected_row_count(), 2)?
+    assert(!d.program.model.table.is_row_selected("r0"))?
+
+    let (x0b, y0b) = cell_center(&d, r0, 0)
+    let _ = d.input(Input.PointerDown(PointerButton.Primary, x0b, y0b, mods_ctrl()))
+    let _ = d.input(Input.Up(x0b, y0b))
+    assert_eq(
+        d.program.model.last_keys,
+        List<String>.from(["r0".to_string(), "r2".to_string(), "r3".to_string()]),
+    )?
+
+    let cell2_key = format("cell:{r2}:0")
+    let cell2 = d.find_key(cell2_key.as_str()).unwrap()
+    assert(d.focus_id(cell2))?
+    assert(d.press(Key.Space, Modifiers.none()))?
+    assert_eq(d.program.model.last_keys, List<String>.from(["r0".to_string(), "r3".to_string()]))?
+    assert(!d.program.model.table.is_row_selected("r2"))?
+
+    let (x1, y1) = cell_center(&d, r1, 0)
+    let _ = d.input(Input.PointerDown(PointerButton.Primary, x1, y1, mods_ctrl()))
+    let _ = d.input(Input.Up(x1, y1))
+    assert(d.program.model.table.is_row_selected("r1"))?
+    // Ctrl+Space toggles the focused row without clearing the other rows.
+    let cell1_key = format("cell:{r1}:0")
+    let cell1 = d.find_key(cell1_key.as_str()).unwrap()
+    assert(d.focus_id(cell1))?
+    let mut ctrl_space = Modifiers.none()
+    ctrl_space.ctrl = true
+    assert(d.press(Key.Space, ctrl_space))?
+    assert(!d.program.model.table.is_row_selected("r1"))?
+    assert(!d.program.model.table.is_row_selected("r2"))?
+    assert(d.program.model.table.is_row_selected("r0"))?
+    assert(d.program.model.table.is_row_selected("r3"))?
+}
+
+test "table keyboard shift arrows extend row selection from the anchor" {
+    let mut table = DataTable.new(List<TableColumn>.from([TableColumn.new("Name", 140.0)]), 132.0)
+    for i in 0..4 {
+        assert(table.push(TableRow.new("r{i}", ["Row {i}"])))?
+    }
+    let r0 = table.source_id("r0").unwrap()
+    let _ = table.update(TableEvent.Select(r0, 0))
+    assert(table.is_row_selected("r0"))?
+    assert(table.update(TableEvent.KeyDown(Key.Down, mods_shift())))?
+    assert_eq(table.selected_row_keys(), List<String>.from(["r0".to_string(), "r1".to_string()]))?
+    assert(table.update(TableEvent.KeyDown(Key.Down, mods_shift())))?
+    assert_eq(
+        table.selected_row_keys(),
+        List<String>.from(["r0".to_string(), "r1".to_string(), "r2".to_string()]),
+    )?
+    assert(table.update(TableEvent.KeyDown(Key.Down, Modifiers.none())))?
+    assert_eq(table.selected_row_count(), 3)?
+}
+
+priv enum TreeMessage : Clone {
+    Table(TableEvent),
+}
+
+priv fn tree_table(): DataTable {
+    let columns = List<TableColumn>.from([TableColumn.new("Crop", 140.0), TableColumn.new("Qty", 70.0)])
+    let mut table = DataTable.new(columns, 140.0)
+    assert(table.push(TableRow.new("garden", ["Garden", "4"])))
+    assert(table.push(TableRow.new("market", ["Market", "2"])))
+    assert(table.push_child("garden", TableRow.new("beet", ["Beet", "1"])))
+    assert(table.push_child("garden", TableRow.new("radish", ["Radish", "3"])))
+    assert(table.push_child("radish", TableRow.new("seed", ["Seed", "9"])))
+    assert(table.sort(0, false))
+    table
+}
+
+test "tree table keeps hierarchy through sort filter and fold with accessible levels and counts" {
+    let mut table = tree_table()
+    assert_eq(row_names(&table).as_str(), "garden,beet,radish,seed,market")?
+    assert_eq(table.row_level("seed"), Option.Some(3 as usize))?
+    assert(table.row_has_children("radish") && !table.row_has_children("seed"))?
+    table.set_row_filter(|row: &TableRow| row.key.as_str() == "seed")
+    assert_eq(row_names(&table).as_str(), "garden,radish,seed")?
+    assert_eq(table.row_level("garden"), Option.Some(1 as usize))?
+    assert(table.clear_row_filter())?
+    assert_eq(row_names(&table).as_str(), "garden,beet,radish,seed,market")?
+    assert(table.collapse_row("radish"))?
+    assert_eq(row_names(&table).as_str(), "garden,beet,radish,market")?
+    assert_eq(table.row_level("seed"), Option.Some(3 as usize))?
+    let seed_id = table.source_id("seed").unwrap()
+    assert(!table.row_is_visible(seed_id))?
+    assert(table.expand_row("radish"))?
+    assert_eq(row_names(&table).as_str(), "garden,beet,radish,seed,market")?
+    assert(table.collapse_row("garden"))?
+    assert_eq(row_names(&table).as_str(), "garden,market")?
+    assert(table.expand_row("garden"))?
+
+    let garden_id = table.source_id("garden").unwrap()
+    let radish_id = table.source_id("radish").unwrap()
+    let seed_id = table.source_id("seed").unwrap()
+    let mut tree = Tree<TreeMessage>.new(240.0, 180.0)
+    tree.rebuild(table.view(TreeMessage.Table))
+    let snap = accessibility(&tree)
+    let mut table_rows: Option<usize> = Option.None
+    for node in snap.nodes.iter() {
+        if node.role == Role.TreeGrid {
+            table_rows = node.row_count
+        }
+    }
+    assert_eq(table_rows, Option.Some(5 as usize))?
+    let garden = tree.find_key("garden").unwrap()
+    let garden_node = snap.get(tree.nodes[garden].id).unwrap()
+    assert_eq(garden_node.role, Role.Row)?
+    assert_eq(garden_node.level, Option.Some(1 as usize))?
+    assert_eq(garden_node.expanded, Option.Some(true))?
+    assert_eq(garden_node.row_index, Option.Some(1 as usize))?
+    let radish = tree.find_key("radish").unwrap()
+    let radish_node = snap.get(tree.nodes[radish].id).unwrap()
+    assert_eq(radish_node.level, Option.Some(2 as usize))?
+    assert_eq(radish_node.expanded, Option.Some(true))?
+    assert_eq(radish_node.row_index, Option.Some(3 as usize))?
+    let seed = tree.find_key("seed").unwrap()
+    let seed_row_node = snap.get(tree.nodes[seed].id).unwrap()
+    assert_eq(seed_row_node.level, Option.Some(3 as usize))?
+    assert_eq(seed_row_node.expanded, Option.None)?
+    assert_eq(seed_row_node.row_index, Option.Some(4 as usize))?
+    let seed_cell_key = format("cell:{seed_id}:0")
+    let seed_cell = tree.find_key(seed_cell_key.as_str()).unwrap()
+    assert_eq(snap.get(tree.nodes[seed_cell].id).unwrap().row_index, Option.Some(4 as usize))?
+    let garden_cell_key = format("cell:{garden_id}:0")
+    let garden_cell = tree.find_key(garden_cell_key.as_str()).unwrap()
+    assert(tree.nodes[garden_cell].element.label.as_str().contains("- Garden"))?
+    let radish_row_id = tree.nodes[radish].id
+    let collapse = access_action(&mut tree, radish_row_id, AccessAction.Collapse).unwrap()
+    match collapse {
+        TreeMessage.Table(event) => assert(table.update(event))?,
+    }
+    tree.rebuild(table.view(TreeMessage.Table))
+    assert(tree.find_key("seed").is_none())?
+    let folded = accessibility(&tree)
+    let radish_folded = tree.find_key("radish").unwrap()
+    assert_eq(folded.get(tree.nodes[radish_folded].id).unwrap().expanded, Option.Some(false))?
+    let mut folded_table_rows: Option<usize> = Option.None
+    let radish_cell_key = format("cell:{radish_id}:0")
+    let folded_radish_cell = tree.find_key(radish_cell_key.as_str()).unwrap()
+    assert(tree.nodes[folded_radish_cell].element.label.as_str().contains("+ Radish"))?
+    for node in folded.nodes.iter() {
+        if node.role == Role.TreeGrid {
+            folded_table_rows = node.row_count
+        }
+    }
+    assert_eq(folded_table_rows, Option.Some(4 as usize))?
+}
+
+priv enum ScrollMessage : Clone {
+    Table(TableEvent),
+}
+
+priv struct ScrollSheet {
+    table: DataTable,
+}
+
+ScrollSheet : App<ScrollMessage> {
+    fn view(&self): Element<ScrollMessage> {
+        self.table.view(ScrollMessage.Table)
+    }
+    fn update(&mut self, message: ScrollMessage) {
+        match message {
+            ScrollMessage.Table(event) => {
+                let _ = self.table.update(event)
+            }
+        }
+    }
+}
+
+test "virtual table reports row counts and positions and its scrollbar drags and keys" {
+    let mut table = DataTable.new(List<TableColumn>.from([TableColumn.new("Name", 180.0)]), 140.0)
+    for i in 0..10000 {
+        assert(table.push(TableRow.new("row-{i}", ["Record {i}"])))?
+    }
+    assert(table.scroll_to(5000.0 * 28.0))?
+    let mut d = Driver<ScrollSheet, ScrollMessage>.new(ScrollSheet { table }, 220.0, 220.0)
+    let row_key = "row-5000"
+    let row_id = d.find_key(row_key).unwrap()
+    let snap = d.semantics()
+    let row = snap.get(row_id).unwrap()
+    assert_eq(row.role, Role.Row)?
+    assert_eq(row.row_index, Option.Some(5001 as usize))?
+    assert_eq(row.row_count, Option.None)?
+    let mut count: Option<usize> = Option.None
+    for node in snap.nodes.iter() {
+        if node.role == Role.Table {
+            count = node.row_count
+        }
+    }
+    assert_eq(count, Option.Some(10000 as usize))?
+    let source = d.program.model.table.source_id(row_key).unwrap()
+    let cell_key = format("cell:{source}:0")
+    let cell_id = d.find_key(cell_key.as_str()).unwrap()
+    let cell = snap.get(cell_id).unwrap()
+    assert_eq(cell.row_index, Option.Some(5001 as usize))?
+    let bar_id = d.find_key("table-scrollbar").unwrap()
+    let bar_node = snap.get(bar_id).unwrap()
+    assert_eq(bar_node.role, Role.ScrollBar)?
+    assert_eq(bar_node.name.as_str(), "Scroll rows")?
+    let bounds = d.bounds(bar_id).unwrap()
+    assert_eq(bounds.width, 10.0)?
+    assert_eq(bounds.height, 140.0)?
+    let cx = bounds.x + bounds.width * 0.5
+    d.drag(cx, bounds.y + bounds.height * 0.5, cx, bounds.y + bounds.height - 1.0)
+    assert((d.program.model.table.scroll_offset() - d.program.model.table.max_scroll_offset()).abs() < 1.0)?
+    assert(d.focus_id(bar_id))?
+    assert(d.press(Key.Home, Modifiers.none()))?
+    assert_eq(d.program.model.table.scroll_offset(), 0.0)?
+    assert(d.press(Key.End, Modifiers.none()))?
+    assert_eq(d.program.model.table.scroll_offset(), d.program.model.table.max_scroll_offset())?
+}
+
+test "a short table renders no scrollbar" {
+    let mut table = DataTable.new(List<TableColumn>.from([TableColumn.new("Name", 120.0)]), 140.0)
+    assert(table.push(TableRow.new("only", ["One"])))?
+    let mut tree = Tree<TableEvent>.new(180.0, 200.0)
+    tree.rebuild(table.view(|event: TableEvent| event))
+    assert(tree.find_key("table-scrollbar").is_none())?
+}

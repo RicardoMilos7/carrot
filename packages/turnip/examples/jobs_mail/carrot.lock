@@ -116,7 +116,7 @@ dependencies = ["turnip"]
 name = "json"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:68d91b4c6ad40b4ab8b2045632d07547a624b812fb2d1d8545c9068ab09eeb93"
+checksum = "sha256:746b5f55961ad8d1bc70e95edf292f8d5c191b3b0f11dc2ca7335f8ee0802bcd"
 dependencies = []
 
 [[package]]

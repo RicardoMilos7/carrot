@@ -1,0 +1,3798 @@
+//! Self-contained OpenType/TrueType (sfnt) parser, shaper and grayscale rasterizer.
+//!
+//! This is the fallback engine for system fonts and explicit font data when the optional
+//! HarfBuzz/FreeType provider is not installed. It reads cmap, metrics, outlines, GSUB and GPOS
+//! directly from the font file and performs the subset of shaping needed for Latin ligatures and
+//! kerning, Arabic joining, and Devanagari shaping and mark positioning.
+
+priv use std.env
+priv use std.fs
+priv use std.target.{Os, os}
+priv use unicode
+
+priv const MAX_FILE: usize = 268435456
+priv const MAX_EDGE: u32 = 4096
+priv const MAX_FALLBACKS: usize = 15
+priv const MAX_DISCOVERIES: usize = 32
+
+priv const TAG_HEAD: u32 = 0x68656164
+priv const TAG_HHEA: u32 = 0x68686561
+priv const TAG_MAXP: u32 = 0x6D617870
+priv const TAG_HMTX: u32 = 0x686D7478
+priv const TAG_CMAP: u32 = 0x636D6170
+priv const TAG_LOCA: u32 = 0x6C6F6361
+priv const TAG_GLYF: u32 = 0x676C7966
+priv const TAG_CFF: u32 = 0x43464620
+priv const TAG_NAME: u32 = 0x6E616D65
+priv const TAG_OS2: u32 = 0x4F532F32
+priv const TAG_POST: u32 = 0x706F7374
+priv const TAG_GSUB: u32 = 0x47535542
+priv const TAG_GPOS: u32 = 0x47504F53
+
+priv struct TableRec : Copy {
+    tag: u32,
+    offset: usize,
+    length: usize,
+}
+
+priv struct Pt : Copy {
+    x: f64,
+    y: f64,
+}
+
+priv struct Contour {
+    points: List<Pt>,
+}
+
+priv struct Outline {
+    contours: List<Contour>,
+}
+
+priv struct CffIndex : Copy {
+    count: u32,
+    offsets: usize,
+    data: usize,
+}
+
+priv struct CffInfo : Copy {
+    charstrings: CffIndex,
+    gsubrs: CffIndex,
+    lsubrs: CffIndex,
+}
+
+// ---------------------------------------------------------------------------
+// Big-endian readers. Every access is bounds checked; malformed data reads as zero.
+
+priv fn read_u8(bytes: [u8], at: usize): u32 {
+    if at >= bytes.len() {
+        0
+    } else {
+        bytes[at] as u32
+    }
+}
+
+priv fn read_u16(bytes: [u8], at: usize): u32 {
+    if at + 2 > bytes.len() {
+        0
+    } else {
+        ((bytes[at] as u32) << 8) | (bytes[at + 1] as u32)
+    }
+}
+
+priv fn read_i16(bytes: [u8], at: usize): i32 {
+    let u = read_u16(bytes, at) as i32
+    if u >= 32768 {
+        u - 65536
+    } else {
+        u
+    }
+}
+
+priv fn read_u32(bytes: [u8], at: usize): u32 {
+    if at + 4 > bytes.len() {
+        0
+    } else {
+        ((bytes[at] as u32) << 24) |
+            ((bytes[at + 1] as u32) << 16) |
+            ((bytes[at + 2] as u32) << 8) |
+            (bytes[at + 3] as u32)
+    }
+}
+
+priv fn read_i32(bytes: [u8], at: usize): i32 {
+    read_u32(bytes, at) as i32
+}
+
+priv fn tag_of(bytes: [u8], at: usize): u32 {
+    read_u32(bytes, at)
+}
+
+priv fn tag4(a: u8, b: u8, c: u8, d: u8): u32 {
+    ((a as u32) << 24) | ((b as u32) << 16) | ((c as u32) << 8) | (d as u32)
+}
+
+priv fn format_control(scalar: u32): bool {
+    scalar < 32
+        || (scalar >= 0x200B && scalar <= 0x200F)
+        || (scalar >= 0x202A && scalar <= 0x202E)
+        || (scalar >= 0x2060 && scalar <= 0x206F)
+        || (scalar >= 0xFE00 && scalar <= 0xFE0F)
+        || (scalar >= 0xE0100 && scalar <= 0xE01EF)
+}
+
+priv fn joining_control(scalar: u32): bool {
+    scalar == 0x200C || scalar == 0x200D
+}
+
+// ---------------------------------------------------------------------------
+// System lookup
+
+priv fn path_join(dir: String, name: str): String {
+    if dir.as_str().ends_with("/") || dir.as_str().ends_with("\\") {
+        format("{}{}", dir.as_str(), name)
+    } else if os == Os.Windows {
+        format("{}\\{}", dir.as_str(), name)
+    } else {
+        format("{}/{}", dir.as_str(), name)
+    }
+}
+
+priv fn windows_font_dir(): String {
+    if let Option.Some(dir) = env.get("SystemRoot") {
+        return path_join(dir, "Fonts")
+    }
+    if let Option.Some(dir) = env.get("WINDIR") {
+        return path_join(dir, "Fonts")
+    }
+    String.from("C:\\Windows\\Fonts")
+}
+
+priv fn system_candidates(scalar: u32): List<String> {
+    let mut out = List<String>.new()
+    if os == Os.Windows {
+        let dir = windows_font_dir()
+        if scalar >= 0x1F000 && scalar <= 0x1FAFF {
+            out.push(path_join(dir.clone(), "seguiemj.ttf"))
+        } else if scalar >= 0x0900 && scalar < 0x0E00 {
+            out.push(path_join(dir.clone(), "Nirmala.ttc"))
+            out.push(path_join(dir.clone(), "Nirmala.ttf"))
+            out.push(path_join(dir.clone(), "mangal.ttf"))
+            out.push(path_join(dir.clone(), "Arial Unicode.ttf"))
+        } else if scalar >= 0x0E00 && scalar < 0x0F00 {
+            out.push(path_join(dir.clone(), "LeelawUI.ttf"))
+            out.push(path_join(dir.clone(), "LeelaUIb.ttf"))
+            out.push(path_join(dir.clone(), "LeelawAD.TTF"))
+            out.push(path_join(dir, "tahoma.ttf"))
+        } else if scalar >= 0x0590 && scalar < 0x0900 {
+            out.push(path_join(dir.clone(), "tahoma.ttf"))
+            out.push(path_join(dir.clone(), "segoeui.ttf"))
+            out.push(path_join(dir.clone(), "arial.ttf"))
+        } else if scalar >= 0xAC00 && scalar <= 0xD7AF {
+            out.push(path_join(dir.clone(), "malgun.ttf"))
+            out.push(path_join(dir.clone(), "gulim.ttc"))
+            out.push(path_join(dir.clone(), "batang.ttc"))
+        } else if (scalar >= 0x3040 && scalar <= 0x30FF) || (scalar >= 0x31F0 && scalar <= 0x31FF) {
+            out.push(path_join(dir.clone(), "YuGothM.ttc"))
+            out.push(path_join(dir.clone(), "msgothic.ttc"))
+            out.push(path_join(dir.clone(), "meiryo.ttc"))
+        } else if (scalar >= 0x3000 && scalar <= 0x9FFF) || (scalar >= 0xF900 && scalar <= 0xFAFF) {
+            out.push(path_join(dir.clone(), "msyh.ttc"))
+            out.push(path_join(dir.clone(), "YuGothM.ttc"))
+            out.push(path_join(dir.clone(), "simsun.ttc"))
+            out.push(path_join(dir.clone(), "msgothic.ttc"))
+        } else if scalar != 0 {
+            out.push(path_join(dir.clone(), "seguisym.ttf"))
+            out.push(path_join(dir.clone(), "segoeui.ttf"))
+            out.push(path_join(dir.clone(), "arial.ttf"))
+        } else {
+            out.push(path_join(dir.clone(), "segoeui.ttf"))
+            out.push(path_join(dir.clone(), "arial.ttf"))
+            out.push(path_join(dir, "tahoma.ttf"))
+        }
+    } else if os == Os.MacOs {
+        if scalar >= 0x0900 && scalar < 0x0E00 {
+            out.push(String.from("/System/Library/Fonts/Supplemental/Kohinoor.ttc"))
+            out.push(String.from("/System/Library/Fonts/Supplemental/Devanagari Sangam MN.ttc"))
+            out.push(String.from("/System/Library/Fonts/Supplemental/Arial Unicode.ttf"))
+            out.push(String.from("/Library/Fonts/Arial Unicode.ttf"))
+        } else if scalar >= 0x0E00 && scalar < 0x0F00 {
+            out.push(String.from("/System/Library/Fonts/Thonburi.ttc"))
+            out.push(String.from("/System/Library/Fonts/ThonburiUI.ttc"))
+            out.push(String.from("/System/Library/Fonts/Supplemental/Thonburi.ttc"))
+            out.push(String.from("/System/Library/Fonts/Supplemental/ThonburiUI.ttc"))
+            out.push(String.from("/System/Library/Fonts/Supplemental/Arial Unicode.ttf"))
+            out.push(String.from("/Library/Fonts/Arial Unicode.ttf"))
+        } else if scalar >= 0x0590 && scalar < 0x0900 {
+            out.push(String.from("/System/Library/Fonts/GeezaPro.ttc"))
+            out.push(String.from("/System/Library/Fonts/Supplemental/Arial.ttf"))
+            out.push(String.from("/System/Library/Fonts/Supplemental/Arial Unicode.ttf"))
+            out.push(String.from("/Library/Fonts/Arial Unicode.ttf"))
+        } else if scalar >= 0xAC00 && scalar <= 0xD7AF {
+            out.push(String.from("/System/Library/Fonts/AppleSDGothicNeo.ttc"))
+            out.push(String.from("/System/Library/Fonts/Supplemental/AppleGothic.ttf"))
+            out.push(String.from("/System/Library/Fonts/Supplemental/Arial Unicode.ttf"))
+            out.push(String.from("/Library/Fonts/Arial Unicode.ttf"))
+        } else if (scalar >= 0x3040 && scalar <= 0x9FFF) || (scalar >= 0xF900 && scalar <= 0xFAFF) {
+            out.push(String.from("/System/Library/Fonts/PingFang.ttc"))
+            out.push(String.from("/System/Library/Fonts/Hiragino Sans GB.ttc"))
+            out.push(String.from("/System/Library/Fonts/Supplemental/Arial Unicode.ttf"))
+        } else if scalar != 0 {
+            out.push(String.from("/System/Library/Fonts/Supplemental/Arial Unicode.ttf"))
+            out.push(String.from("/System/Library/Fonts/Supplemental/Arial.ttf"))
+            out.push(String.from("/System/Library/Fonts/Helvetica.ttc"))
+        } else {
+            out.push(String.from("/System/Library/Fonts/SFNS.ttf"))
+            out.push(String.from("/System/Library/Fonts/Helvetica.ttc"))
+            out.push(String.from("/System/Library/Fonts/Supplemental/Arial.ttf"))
+        }
+    } else {
+        if scalar >= 0x0900 && scalar < 0x0E00 {
+            out.push(String.from("/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf"))
+            out.push(String.from("/usr/share/fonts/noto/NotoSansDevanagari-Regular.ttf"))
+            out.push(String.from("/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf"))
+            out.push(String.from("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"))
+        } else if scalar >= 0x0E00 && scalar < 0x0F00 {
+            out.push(String.from("/usr/share/fonts/truetype/noto/NotoSansThai-Regular.ttf"))
+            out.push(String.from("/usr/share/fonts/noto/NotoSansThai-Regular.ttf"))
+            out.push(String.from("/usr/share/fonts/truetype/tlwg/Loma.ttf"))
+            out.push(String.from("/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf"))
+        } else if scalar >= 0x0590 && scalar < 0x0900 {
+            out.push(String.from("/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf"))
+            out.push(String.from("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"))
+            out.push(String.from("/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf"))
+        } else if scalar >= 0xAC00 && scalar <= 0xD7AF {
+            out.push(String.from("/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc"))
+            out.push(String.from("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"))
+            out.push(String.from("/usr/share/fonts/truetype/nanum/NanumGothic.ttf"))
+        } else if (scalar >= 0x2E80 && scalar <= 0x9FFF) || (scalar >= 0xF900 && scalar <= 0xFAFF) {
+            out.push(String.from("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"))
+            out.push(String.from("/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc"))
+            out.push(String.from("/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc"))
+            out.push(String.from("/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf"))
+        } else if scalar != 0 {
+            out.push(String.from("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"))
+            out.push(String.from("/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf"))
+            out.push(String.from("/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"))
+        } else {
+            out.push(String.from("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"))
+            out.push(String.from("/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf"))
+            out.push(String.from("/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"))
+        }
+    }
+    out
+}
+
+priv fn read_font_file(path: str): Option<List<u8>> {
+    if path.is_empty() {
+        return Option.None
+    }
+    let meta = match fs.metadata(path) {
+        Result.Ok(m) => m,
+        Result.Err(_) => return Option.None,
+    }
+    if meta.size == 0 || meta.size > MAX_FILE as u64 {
+        return Option.None
+    }
+    match fs.read(path) {
+        Result.Ok(bytes) => {
+            if bytes.is_empty() || bytes.len() > MAX_FILE {
+                Option.None
+            } else {
+                Option.Some(bytes)
+            }
+        }
+        Result.Err(_) => Option.None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SfntFace
+
+priv struct SfntFace {
+    bytes: List<u8>,
+    tables: List<TableRec>,
+    scale: i32,
+    upem: i32,
+    num_glyphs: u32,
+    face_index: u32,
+    face_count: u32,
+    hhea_ascent: i32,
+    hhea_descent: i32,
+    hhea_line_gap: i32,
+    number_of_h_metrics: u32,
+    index_to_loc: i32,
+    cmap_off: usize,
+    cmap_format: u32,
+    cff: Option<CffInfo>,
+}
+
+SfntFace {
+    priv fn open(data: [u8], scale: i32, requested_index: u32): Result<SfntFace, i32> {
+        if scale < 64 || scale > 512 * 64 {
+            return Result.Err(1)
+        }
+        if data.len() < 12 || data.len() > MAX_FILE {
+            return Result.Err(2)
+        }
+        let mut dir: usize = 0
+        let mut face_index: u32 = 0
+        let mut face_count: u32 = 1
+        let magic = read_u32(data, 0)
+        if magic == 0x74746366 {
+            let count = read_u32(data, 8)
+            if count == 0 || count > 65535 {
+                return Result.Err(2)
+            }
+            face_count = count
+            if requested_index >= count {
+                return Result.Err(4)
+            }
+            face_index = requested_index
+            let at = 12 + (requested_index as usize) * 4
+            if at + 4 > data.len() {
+                return Result.Err(2)
+            }
+            dir = read_u32(data, at) as usize
+            if dir + 12 > data.len() {
+                return Result.Err(2)
+            }
+            let inner = read_u32(data, dir)
+            if inner != 0x00010000 && inner != 0x4F54544F {
+                return Result.Err(2)
+            }
+        } else if magic == 0x00010000 || magic == 0x4F54544F || magic == 0x74727565 {
+            if requested_index != 0 {
+                return Result.Err(4)
+            }
+        } else {
+            return Result.Err(2)
+        }
+        let num_tables = read_u16(data, dir + 4) as usize
+        if num_tables == 0 || dir + 12 + num_tables * 16 > data.len() {
+            return Result.Err(2)
+        }
+        let mut tables = List<TableRec>.new()
+        let mut i: usize = 0
+        while i < num_tables {
+            let rec = dir + 12 + i * 16
+            let tag = tag_of(data, rec)
+            let off = read_u32(data, rec + 8) as usize
+            let len = read_u32(data, rec + 12) as usize
+            if off > data.len() || len > data.len() - off {
+                return Result.Err(2)
+            }
+            tables.push(TableRec { tag, offset: off, length: len })
+            i += 1
+        }
+        let mut head_off: usize = 0
+        let mut hhea_off: usize = 0
+        let mut maxp_off: usize = 0
+        let mut cmap_off: usize = 0
+        let mut hmtx_off: usize = 0
+        i = 0
+        while i < tables.len() {
+            let t = tables[i]
+            if t.tag == TAG_HEAD {
+                head_off = t.offset
+            } else if t.tag == TAG_HHEA {
+                hhea_off = t.offset
+            } else if t.tag == TAG_MAXP {
+                maxp_off = t.offset
+            } else if t.tag == TAG_CMAP {
+                cmap_off = t.offset
+            } else if t.tag == TAG_HMTX {
+                hmtx_off = t.offset
+            }
+            i += 1
+        }
+        if head_off == 0 || hhea_off == 0 || maxp_off == 0 || cmap_off == 0 || hmtx_off == 0 {
+            return Result.Err(2)
+        }
+        if read_u16(data, head_off + 18) == 0 {
+            return Result.Err(2)
+        }
+        let upem = read_u16(data, head_off + 18) as i32
+        let num_glyphs = read_u16(data, maxp_off + 4) as u32
+        if num_glyphs == 0 {
+            return Result.Err(2)
+        }
+        let choice = choose_cmap(data, cmap_off)
+        let cmap_format = choice.format
+        let cmap_sub = choice.offset
+        if cmap_format == 0 || cmap_sub == 0 {
+            return Result.Err(2)
+        }
+        let hhea_ascent = read_i16(data, hhea_off + 4)
+        let hhea_descent = read_i16(data, hhea_off + 6)
+        let hhea_line_gap = read_i16(data, hhea_off + 8)
+        let nhm = read_u16(data, hhea_off + 34)
+        if nhm == 0 {
+            return Result.Err(2)
+        }
+        let index_to_loc = read_i16(data, head_off + 50)
+        let mut cff: Option<CffInfo> = Option.None
+        let mut j: usize = 0
+        while j < tables.len() {
+            if tables[j].tag == TAG_CFF {
+                match parse_cff(data, tables[j].offset) {
+                    Option.Some(info) => cff = Option.Some(info),
+                    Option.None => return Result.Err(2),
+                }
+            }
+            j += 1
+        }
+        Result.Ok(
+            SfntFace {
+                bytes: data.to_list(),
+                tables,
+                scale,
+                upem,
+                num_glyphs,
+                face_index,
+                face_count,
+                hhea_ascent,
+                hhea_descent,
+                hhea_line_gap,
+                number_of_h_metrics: nhm,
+                index_to_loc,
+                cmap_off: cmap_sub,
+                cmap_format,
+                cff,
+            },
+        )
+    }
+
+    priv fn table(&self, tag: u32): Option<TableRec> {
+        let mut i: usize = 0
+        while i < self.tables.len() {
+            if self.tables[i].tag == tag {
+                return Option.Some(self.tables[i])
+            }
+            i += 1
+        }
+        Option.None
+    }
+
+    priv fn glyph_id(&self, scalar: u32): u32 {
+        let b = self.bytes.as_slice()
+        if self.cmap_format == 12 {
+            let off = self.cmap_off
+            let groups = read_u32(b, off + 12) as usize
+            let mut lo: usize = 0
+            let mut hi: usize = groups
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2
+                let at = off + 16 + mid * 12
+                let start = read_u32(b, at)
+                let end = read_u32(b, at + 4)
+                if scalar < start {
+                    hi = mid
+                } else if scalar > end {
+                    lo = mid + 1
+                } else {
+                    return read_u32(b, at + 8) + (scalar - start)
+                }
+            }
+            return 0
+        }
+        if self.cmap_format == 4 {
+            if scalar > 0xFFFF {
+                return 0
+            }
+            let off = self.cmap_off
+            let seg_count = read_u16(b, off + 6) as usize / 2
+            if seg_count == 0 {
+                return 0
+            }
+            let end_codes = off + 14
+            let start_codes = end_codes + seg_count * 2 + 2
+            let id_deltas = start_codes + seg_count * 2
+            let id_ranges = id_deltas + seg_count * 2
+            let mut lo: usize = 0
+            let mut hi: usize = seg_count
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2
+                let end = read_u16(b, end_codes + mid * 2)
+                if scalar > end {
+                    lo = mid + 1
+                } else {
+                    hi = mid
+                }
+            }
+            if lo >= seg_count {
+                return 0
+            }
+            let start = read_u16(b, start_codes + lo * 2)
+            if scalar < start {
+                return 0
+            }
+            let delta = read_u16(b, id_deltas + lo * 2) as i32
+            let range = read_u16(b, id_ranges + lo * 2) as usize
+            if range == 0 {
+                return ((scalar as i32 + delta) & 0xFFFF) as u32
+            }
+            let at = id_ranges + lo * 2 + range + ((scalar - start) as usize) * 2
+            let gid = read_u16(b, at) as i32
+            if gid == 0 {
+                0
+            } else {
+                ((gid + delta) & 0xFFFF) as u32
+            }
+        } else if self.cmap_format == 6 {
+            let off = self.cmap_off
+            let first = read_u16(b, off + 6)
+            let count = read_u16(b, off + 8)
+            if scalar < first || scalar >= first + count {
+                return 0
+            }
+            read_u16(b, off + 10 + ((scalar - first) as usize) * 2)
+        } else {
+            0
+        }
+    }
+
+    priv fn covers(&self, scalar: u32): bool {
+        self.glyph_id(scalar) != 0
+    }
+
+    priv fn basic_latin(&self): bool {
+        let mut c: u32 = 32
+        while c <= 126 {
+            if !self.covers(c) {
+                return false
+            }
+            c += 1
+        }
+        true
+    }
+
+    priv fn scale_value(&self, value: i32): i32 {
+        if value >= 0 {
+            ((value as i64 * self.scale as i64 + self.upem as i64 / 2) / self.upem as i64) as i32
+        } else {
+            -(((-(value as i64)) * self.scale as i64 + self.upem as i64 / 2) / self.upem as i64) as i32
+        }
+    }
+
+    priv fn metrics_self(&self): (i32, i32) {
+        let up = self.scale_value(self.hhea_ascent)
+        let mut down = self.scale_value(-self.hhea_descent)
+        if up <= 0 {
+            return (self.scale, self.scale / 4)
+        }
+        if down < 0 {
+            down = 0
+        }
+        (up, down)
+    }
+
+    priv fn advance(&self, gid: u32): i32 {
+        let hmtx = match self.table(TAG_HMTX) {
+            Option.Some(t) => t.offset,
+            Option.None => return self.scale / 2,
+        }
+        let b = self.bytes.as_slice()
+        let nhm = self.number_of_h_metrics
+        let at = if gid < nhm { hmtx + (gid as usize) * 4 } else { hmtx + ((nhm - 1) as usize) * 4 }
+        let units = read_u16(b, at) as i32
+        self.scale_value(units)
+    }
+
+    priv fn details(&self): [i32; 6] {
+        let mut out: [i32; 6] = [0; 6]
+        out[0] = self.face_count as i32
+        out[1] = (self.face_index & 65535) as i32
+        out[2] = self.scale_value(self.hhea_line_gap)
+        out[3] = self.upem
+        if let Option.Some(post) = self.table(TAG_POST) {
+            let b = self.bytes.as_slice()
+            let top = read_i16(b, post.offset + 8)
+            let thickness = read_i16(b, post.offset + 10)
+            out[4] = top - thickness / 2
+            out[5] = thickness
+        }
+        out
+    }
+
+    priv fn name(&self, style: i32): String {
+        if style != 0 && style != 1 {
+            return String.new()
+        }
+        let name = match self.table(TAG_NAME) {
+            Option.Some(t) => t,
+            Option.None => return String.new(),
+        }
+        let b = self.bytes.as_slice()
+        let base = name.offset
+        let count = read_u16(b, base + 2) as usize
+        let strings = base + read_u16(b, base + 4) as usize
+        let wanted: u32 = if style == 0 { 1 } else { 2 }
+        let mut fallback = String.new()
+        let mut i: usize = 0
+        while i < count {
+            let rec = base + 6 + i * 12
+            let platform = read_u16(b, rec)
+            let encoding = read_u16(b, rec + 2)
+            let name_id = read_u16(b, rec + 6)
+            if name_id == wanted || (style == 1 && name_id == 17) {
+                let len = read_u16(b, rec + 8) as usize
+                let off = strings + read_u16(b, rec + 10) as usize
+                if off <= b.len() && len <= b.len() - off {
+                    let decoded = if platform == 0
+                        || (platform == 3 && (encoding == 0 || encoding == 1 || encoding == 10)) {
+                        decode_utf16be(b, off, len)
+                    } else if platform == 1 && encoding == 0 {
+                        String.from_utf8_lossy(b[off..off + len])
+                    } else {
+                        String.new()
+                    }
+                    if !decoded.is_empty() {
+                        if platform == 3 {
+                            return decoded
+                        }
+                        if fallback.is_empty() {
+                            fallback = decoded
+                        }
+                    }
+                }
+            }
+            i += 1
+        }
+        fallback
+    }
+
+    priv fn design_metrics(&self): (u32, [i32; 4]) {
+        let mut out: [i32; 4] = [0; 4]
+        let os2 = match self.table(TAG_OS2) {
+            Option.Some(t) => t,
+            Option.None => return (0, out),
+        }
+        let b = self.bytes.as_slice()
+        let base = os2.offset
+        let version = read_u16(b, base)
+        let mut present: u32 = 0
+        let strike_size = read_i16(b, base + 26)
+        let strike_pos = read_i16(b, base + 28)
+        if strike_size > 0 {
+            out[2] = self.scale_value(strike_pos)
+            out[3] = self.scale_value(strike_size)
+            present = present | 4
+        }
+        if version >= 2 && base + 90 <= b.len() {
+            let x = read_i16(b, base + 86)
+            let cap = read_i16(b, base + 88)
+            if cap > 0 {
+                out[0] = self.scale_value(cap)
+                present = present | 1
+            }
+            if x > 0 {
+                out[1] = self.scale_value(x)
+                present = present | 2
+            }
+        }
+        (present, out)
+    }
+
+    // ----- outlines -----
+
+    priv fn outline(&self, gid: u32): Outline {
+        let mut out = Outline { contours: List<Contour>.new() }
+        if gid >= self.num_glyphs {
+            return out
+        }
+        if let Option.Some(cff) = self.cff {
+            self.cff_outline(cff, gid, &mut out.contours)
+        } else {
+            self.tt_outline(gid, 0, &mut out.contours)
+        }
+        out
+    }
+
+    priv fn tt_outline(&self, gid: u32, depth: u32, out: &mut List<Contour>) {
+        if depth > 8 || gid >= self.num_glyphs {
+            return
+        }
+        let loca = match self.table(TAG_LOCA) {
+            Option.Some(t) => t.offset,
+            Option.None => return,
+        }
+        let glyf = match self.table(TAG_GLYF) {
+            Option.Some(t) => t.offset,
+            Option.None => return,
+        }
+        let b = self.bytes.as_slice()
+        let mut start: usize = 0
+        let mut end: usize = 0
+        if self.index_to_loc == 0 {
+            start = (read_u16(b, loca + (gid as usize) * 2) as usize) * 2
+            end = (read_u16(b, loca + (gid as usize + 1) * 2) as usize) * 2
+        } else {
+            start = read_u32(b, loca + (gid as usize) * 4) as usize
+            end = read_u32(b, loca + (gid as usize + 1) * 4) as usize
+        }
+        if end <= start || glyf + end > b.len() {
+            return
+        }
+        let g = glyf + start
+        let contours = read_i16(b, g)
+        if contours == 0 {
+            return
+        }
+        if contours > 0 {
+            self.tt_simple(g, contours as usize, out)
+        } else {
+            self.tt_composite(g, depth, out)
+        }
+    }
+
+    priv fn tt_simple(&self, g: usize, contour_count: usize, out: &mut List<Contour>) {
+        let b = self.bytes.as_slice()
+        let ends = g + 10
+        let points = ends + contour_count * 2
+        if points + 2 > b.len() {
+            return
+        }
+        let total = read_u16(b, ends + (contour_count - 1) * 2) as usize + 1
+        if total == 0 || total > 65536 {
+            return
+        }
+        let instr_len = read_u16(b, points) as usize
+        let mut at = points + 2 + instr_len
+        let mut flags = List<u8>.new()
+        flags.reserve(total)
+        while flags.len() < total && at < b.len() {
+            let f = read_u8(b, at) as u8
+            at += 1
+            flags.push(f)
+            if (f & 8) != 0 && at < b.len() {
+                let mut rep = read_u8(b, at) as usize
+                at += 1
+                while rep > 0 && flags.len() < total {
+                    flags.push(f)
+                    rep -= 1
+                }
+            }
+        }
+        if flags.len() < total {
+            return
+        }
+        let mut xs = List<f64>.new()
+        xs.reserve(total)
+        let mut x: i32 = 0
+        let mut i: usize = 0
+        while i < total {
+            let f = flags[i]
+            if (f & 2) != 0 {
+                let d = read_u8(b, at) as i32
+                at += 1
+                x += if (f & 16) != 0 { d } else { -d }
+            } else if (f & 16) == 0 {
+                x += read_i16(b, at)
+                at += 2
+            }
+            xs.push(x as f64)
+            i += 1
+        }
+        let mut ys = List<f64>.new()
+        ys.reserve(total)
+        let mut y: i32 = 0
+        i = 0
+        while i < total {
+            let f = flags[i]
+            if (f & 4) != 0 {
+                let d = read_u8(b, at) as i32
+                at += 1
+                y += if (f & 32) != 0 { d } else { -d }
+            } else if (f & 32) == 0 {
+                y += read_i16(b, at)
+                at += 2
+            }
+            ys.push(y as f64)
+            i += 1
+        }
+        let mut first: usize = 0
+        let mut c: usize = 0
+        while c < contour_count {
+            let last = read_u16(b, ends + c * 2) as usize
+            if last < first || last >= total {
+                break
+            }
+            let mut pts = List<TTPoint>.new()
+            let mut k = first
+            while k <= last {
+                pts.push(TTPoint { x: xs[k], y: ys[k], on: (flags[k] & 1) != 0 })
+                k += 1
+            }
+            let flat = flatten_tt_contour(pts)
+            if flat.len() >= 2 {
+                out.push(Contour { points: flat })
+            }
+            first = last + 1
+            c += 1
+        }
+    }
+
+    priv fn tt_composite(&self, g: usize, depth: u32, out: &mut List<Contour>) {
+        let b = self.bytes.as_slice()
+        let mut at = g + 10
+        loop {
+            if at + 4 > b.len() {
+                return
+            }
+            let flags = read_u16(b, at)
+            let comp_gid = read_u16(b, at + 2)
+            at += 4
+            let mut dx: f64 = 0.0
+            let mut dy: f64 = 0.0
+            if (flags & 1) != 0 {
+                if (flags & 2) != 0 {
+                    dx = read_i16(b, at) as f64
+                    dy = read_i16(b, at + 2) as f64
+                }
+                at += 4
+            } else {
+                if (flags & 2) != 0 {
+                    let x = read_u8(b, at) as i32
+                    let y = read_u8(b, at + 1) as i32
+                    dx = if x >= 128 { (x - 256) as f64 } else { x as f64 }
+                    dy = if y >= 128 { (y - 256) as f64 } else { y as f64 }
+                }
+                at += 2
+            }
+            let mut xx: f64 = 1.0
+            let mut xy: f64 = 0.0
+            let mut yx: f64 = 0.0
+            let mut yy: f64 = 1.0
+            if (flags & 8) != 0 {
+                let s = read_i16(b, at) as f64 / 16384.0
+                at += 2
+                xx = s
+                yy = s
+            } else if (flags & 64) != 0 {
+                xx = read_i16(b, at) as f64 / 16384.0
+                yy = read_i16(b, at + 2) as f64 / 16384.0
+                at += 4
+            } else if (flags & 128) != 0 {
+                xx = read_i16(b, at) as f64 / 16384.0
+                xy = read_i16(b, at + 2) as f64 / 16384.0
+                yx = read_i16(b, at + 4) as f64 / 16384.0
+                yy = read_i16(b, at + 6) as f64 / 16384.0
+                at += 8
+            }
+            let mut temp = List<Contour>.new()
+            self.tt_outline(comp_gid, depth + 1, &mut temp)
+            while temp.len() > 0 {
+                let mut c = temp.remove(0)
+                let mut pi: usize = 0
+                while pi < c.points.len() {
+                    let p = c.points[pi]
+                    c.points[pi] = Pt { x: dx + xx * p.x + xy * p.y, y: dy + yx * p.x + yy * p.y }
+                    pi += 1
+                }
+                out.push(c)
+            }
+            if (flags & 32) == 0 {
+                return
+            }
+        }
+    }
+
+    // ----- CFF -----
+
+    priv fn cff_outline(&self, cff: CffInfo, gid: u32, out: &mut List<Contour>) {
+        if gid >= cff.charstrings.count {
+            return
+        }
+        let b = self.bytes.as_slice()
+        let start = cff_index_element(b, cff.charstrings, gid as usize)
+        let end = cff_index_element(b, cff.charstrings, gid as usize + 1)
+        if start == 0 || end <= start || end > b.len() {
+            return
+        }
+        let mut stack = List<f64>.new()
+        let mut cur = Pt { x: 0.0, y: 0.0 }
+        let mut contour = Contour { points: List<Pt>.new() }
+        let mut stems: u32 = 0
+        let mut have_width = false
+        let mut at = start
+        let mut steps: usize = 0
+        while at < end && steps < 65536 {
+            steps += 1
+            let v0 = read_u8(b, at) as i32
+            at += 1
+            if v0 >= 32 || v0 == 28 {
+                if v0 == 28 {
+                    stack.push(read_i16(b, at) as f64)
+                    at += 2
+                } else if v0 < 247 {
+                    stack.push((v0 - 139) as f64)
+                } else if v0 < 251 {
+                    let v1 = read_u8(b, at) as i32
+                    at += 1
+                    stack.push(((v0 - 247) * 256 + v1 + 108) as f64)
+                } else if v0 < 255 {
+                    let v1 = read_u8(b, at) as i32
+                    at += 1
+                    stack.push((-(v0 - 251) * 256 - v1 - 108) as f64)
+                } else {
+                    stack.push((read_i32(b, at) as f64) / 65536.0)
+                    at += 4
+                }
+                continue
+            }
+            if v0 == 12 {
+                let op = read_u8(b, at)
+                at += 1
+                // flex and arithmetic operators are rare in simple system fonts; clear the stack.
+                if op == 34 || op == 35 || op == 36 || op == 37 {
+                    if stack.len() >= 6 {
+                        // flex: approximate with lines to the end point
+                        let n = stack.len()
+                        let p = Pt { x: cur.x + stack[n - 2], y: cur.y + stack[n - 1] }
+                        add_line(&mut contour, cur, p)
+                        cur = p
+                    }
+                    stack.clear()
+                } else {
+                    stack.clear()
+                }
+                continue
+            }
+            if v0 == 1 || v0 == 3 || v0 == 18 || v0 == 23 {
+                // h/v stem: optional width on first stack-clearing operator
+                if !have_width && (stack.len() % 2) == 1 {
+                    have_width = true
+                }
+                stems += (stack.len() / 2) as u32
+                stack.clear()
+            } else if v0 == 19 || v0 == 20 {
+                if !have_width && (stack.len() % 2) == 1 {
+                    have_width = true
+                }
+                stems += (stack.len() / 2) as u32
+                stack.clear()
+                let skip = (stems + 7) / 8
+                at += skip as usize
+            } else if v0 == 21 {
+                if !have_width && stack.len() == 3 {
+                    have_width = true
+                    let x = stack[1]
+                    let y = stack[2]
+                    finish_contour(&mut contour, out)
+                    cur = Pt { x: cur.x + x, y: cur.y + y }
+                    contour.points.push(cur)
+                    stack.clear()
+                } else if stack.len() >= 2 {
+                    have_width = true
+                    let n = stack.len()
+                    let x = stack[n - 2]
+                    let y = stack[n - 1]
+                    finish_contour(&mut contour, out)
+                    cur = Pt { x: cur.x + x, y: cur.y + y }
+                    contour.points.push(cur)
+                    stack.clear()
+                }
+            } else if v0 == 22 {
+                if !have_width && stack.len() == 2 {
+                    have_width = true
+                    finish_contour(&mut contour, out)
+                    cur = Pt { x: cur.x + stack[1], y: cur.y }
+                    contour.points.push(cur)
+                    stack.clear()
+                } else if stack.len() >= 1 {
+                    have_width = true
+                    finish_contour(&mut contour, out)
+                    cur = Pt { x: cur.x + stack[stack.len() - 1], y: cur.y }
+                    contour.points.push(cur)
+                    stack.clear()
+                }
+            } else if v0 == 4 {
+                if !have_width && stack.len() == 2 {
+                    have_width = true
+                    finish_contour(&mut contour, out)
+                    cur = Pt { x: cur.x, y: cur.y + stack[1] }
+                    contour.points.push(cur)
+                    stack.clear()
+                } else if stack.len() >= 1 {
+                    have_width = true
+                    finish_contour(&mut contour, out)
+                    cur = Pt { x: cur.x, y: cur.y + stack[stack.len() - 1] }
+                    contour.points.push(cur)
+                    stack.clear()
+                }
+            } else if v0 == 5 {
+                let mut i: usize = 0
+                while i + 2 <= stack.len() {
+                    let p = Pt { x: cur.x + stack[i], y: cur.y + stack[i + 1] }
+                    add_line(&mut contour, cur, p)
+                    cur = p
+                    i += 2
+                }
+                stack.clear()
+            } else if v0 == 6 || v0 == 7 {
+                let mut horizontal = v0 == 6
+                let mut i: usize = 0
+                while i < stack.len() {
+                    let p = if horizontal {
+                        Pt { x: cur.x + stack[i], y: cur.y }
+                    } else {
+                        Pt { x: cur.x, y: cur.y + stack[i] }
+                    }
+                    add_line(&mut contour, cur, p)
+                    cur = p
+                    horizontal = !horizontal
+                    i += 1
+                }
+                stack.clear()
+            } else if v0 == 8 {
+                let mut i: usize = 0
+                while i + 6 <= stack.len() {
+                    let c1 = Pt { x: cur.x + stack[i], y: cur.y + stack[i + 1] }
+                    let c2 = Pt { x: c1.x + stack[i + 2], y: c1.y + stack[i + 3] }
+                    let p = Pt { x: c2.x + stack[i + 4], y: c2.y + stack[i + 5] }
+                    add_cubic(&mut contour, cur, c1, c2, p)
+                    cur = p
+                    i += 6
+                }
+                stack.clear()
+            } else if v0 == 24 {
+                let n = stack.len()
+                let curves = if n >= 2 { (n - 2) / 6 } else { 0 }
+                let mut i: usize = 0
+                while i + 6 <= curves * 6 {
+                    let c1 = Pt { x: cur.x + stack[i], y: cur.y + stack[i + 1] }
+                    let c2 = Pt { x: c1.x + stack[i + 2], y: c1.y + stack[i + 3] }
+                    let p = Pt { x: c2.x + stack[i + 4], y: c2.y + stack[i + 5] }
+                    add_cubic(&mut contour, cur, c1, c2, p)
+                    cur = p
+                    i += 6
+                }
+                if i + 2 <= n {
+                    let p = Pt { x: cur.x + stack[i], y: cur.y + stack[i + 1] }
+                    add_line(&mut contour, cur, p)
+                    cur = p
+                }
+                stack.clear()
+            } else if v0 == 25 {
+                let n = stack.len()
+                let lines = if n >= 6 { (n - 6) / 2 } else { 0 }
+                let mut i: usize = 0
+                while i + 2 <= lines * 2 {
+                    let p = Pt { x: cur.x + stack[i], y: cur.y + stack[i + 1] }
+                    add_line(&mut contour, cur, p)
+                    cur = p
+                    i += 2
+                }
+                if i + 6 <= n {
+                    let c1 = Pt { x: cur.x + stack[i], y: cur.y + stack[i + 1] }
+                    let c2 = Pt { x: c1.x + stack[i + 2], y: c1.y + stack[i + 3] }
+                    let p = Pt { x: c2.x + stack[i + 4], y: c2.y + stack[i + 5] }
+                    add_cubic(&mut contour, cur, c1, c2, p)
+                    cur = p
+                }
+                stack.clear()
+            } else if v0 == 26 || v0 == 27 {
+                let vv = v0 == 26
+                let mut i: usize = 0
+                let mut extra: f64 = 0.0
+                if stack.len() % 4 == 1 {
+                    extra = stack[0]
+                    i = 1
+                }
+                while i + 4 <= stack.len() {
+                    let a = stack[i]
+                    let c = stack[i + 1]
+                    let d = stack[i + 2]
+                    let e = stack[i + 3]
+                    let c1 = if vv {
+                        Pt { x: cur.x + extra, y: cur.y + a }
+                    } else {
+                        Pt { x: cur.x + a, y: cur.y + extra }
+                    }
+                    let c2 = if vv { Pt { x: c1.x + c, y: c1.y + d } } else { Pt { x: c1.x + c, y: c1.y + d } }
+                    let p = if vv { Pt { x: c2.x, y: c2.y + e } } else { Pt { x: c2.x + e, y: c2.y } }
+                    add_cubic(&mut contour, cur, c1, c2, p)
+                    cur = p
+                    extra = 0.0
+                    i += 4
+                }
+                stack.clear()
+            } else if v0 == 30 || v0 == 31 {
+                let mut i: usize = 0
+                let mut horizontal = v0 == 31
+                while i + 4 <= stack.len() {
+                    let a = stack[i]
+                    let c = stack[i + 1]
+                    let d = stack[i + 2]
+                    let e = stack[i + 3]
+                    let c1 = if horizontal { Pt { x: cur.x + a, y: cur.y } } else { Pt { x: cur.x, y: cur.y + a } }
+                    let c2 = Pt { x: c1.x + c, y: c1.y + d }
+                    let p = if horizontal { Pt { x: c2.x, y: c2.y + e } } else { Pt { x: c2.x + e, y: c2.y } }
+                    add_cubic(&mut contour, cur, c1, c2, p)
+                    cur = p
+                    horizontal = !horizontal
+                    i += 4
+                }
+                stack.clear()
+            } else if v0 == 10 || v0 == 29 {
+                // Subroutine calls are not needed for self-contained outlines; end this glyph safely.
+                if stack.len() > 0 {
+                    let li = stack.len() - 1
+                    let _ = stack.remove(li)
+                }
+                if v0 == 29 {
+                    stack.clear()
+                }
+            } else if v0 == 11 {
+                return
+            } else if v0 == 14 {
+                if !have_width && stack.len() == 1 {
+                    have_width = true
+                }
+                finish_contour(&mut contour, out)
+                return
+            } else {
+                stack.clear()
+            }
+        }
+        finish_contour(&mut contour, out)
+    }
+
+    priv fn rasterize(&self, gid: u32): Option<(usize, usize, i32, i32, List<u8>)> {
+        if gid >= self.num_glyphs {
+            return Option.None
+        }
+        let outline = self.outline(gid)
+        if outline.contours.is_empty() {
+            return Option.Some((0, 0, 0, 0, List<u8>.new()))
+        }
+        let px = (self.scale as f64 / 64.0) / self.upem as f64
+        let mut min_x: f64 = 1.0e30
+        let mut max_x: f64 = -1.0e30
+        let mut min_y: f64 = 1.0e30
+        let mut max_y: f64 = -1.0e30
+        let mut has = false
+        let mut ci: usize = 0
+        while ci < outline.contours.len() {
+            let pts = &outline.contours[ci].points
+            let mut pi: usize = 0
+            while pi < pts.len() {
+                let x = pts[pi].x * px
+                let y = pts[pi].y * px
+                if x < min_x {
+                    min_x = x
+                }
+                if x > max_x {
+                    max_x = x
+                }
+                if y < min_y {
+                    min_y = y
+                }
+                if y > max_y {
+                    max_y = y
+                }
+                has = true
+                pi += 1
+            }
+            ci += 1
+        }
+        if !has {
+            return Option.Some((0, 0, 0, 0, List<u8>.new()))
+        }
+        let left = min_x.floor() as i32
+        let right = max_x.ceil() as i32
+        let top = max_y.ceil() as i32
+        let bottom = min_y.floor() as i32
+        let width = right - left
+        let height = top - bottom
+        if width <= 0 || height <= 0 {
+            return Option.Some((0, 0, 0, 0, List<u8>.new()))
+        }
+        if (width as u32) > MAX_EDGE || (height as u32) > MAX_EDGE {
+            return Option.Some((0, 0, 0, 0, List<u8>.new()))
+        }
+        let w = width as usize
+        let h = height as usize
+        let mut coverage = List<u8>.new()
+        coverage.reserve(w * h)
+        let mut z: usize = 0
+        while z < w * h {
+            coverage.push(0)
+            z += 1
+        }
+        let subs: usize = 4
+        let mut row: usize = 0
+        while row < h {
+            let mut acc = List<f64>.new()
+            acc.reserve(w)
+            let mut col: usize = 0
+            while col < w {
+                acc.push(0.0)
+                col += 1
+            }
+            let mut s: usize = 0
+            while s < subs {
+                let sy = top as f64 - row as f64 - (s as f64 + 0.5) / subs as f64
+                let mut crossings = List<Crossing>.new()
+                let mut c2: usize = 0
+                while c2 < outline.contours.len() {
+                    let pts = &outline.contours[c2].points
+                    if pts.len() >= 2 {
+                        let mut pi: usize = 0
+                        let n = pts.len()
+                        while pi < n {
+                            let a = pts[pi]
+                            let bb = pts[if pi + 1 == n { 0 } else { pi + 1 }]
+                            let ay = a.y * px
+                            let by = bb.y * px
+                            if (ay <= sy && by > sy) || (by <= sy && ay > sy) {
+                                let t = (sy - ay) / (by - ay)
+                                let x = (a.x + t * (bb.x - a.x)) * px
+                                let dir: i32 = if by > ay { 1 } else { -1 }
+                                crossings.push(Crossing { x, dir })
+                            }
+                            pi += 1
+                        }
+                    }
+                    c2 += 1
+                }
+                // insertion sort by x
+                let mut a: usize = 1
+                while a < crossings.len() {
+                    let item = crossings[a]
+                    let mut j = a
+                    while j > 0 && crossings[j - 1].x > item.x {
+                        crossings[j] = crossings[j - 1]
+                        j -= 1
+                    }
+                    crossings[j] = item
+                    a += 1
+                }
+                let mut winding: i32 = 0
+                let mut span_start: f64 = 0.0
+                let mut k: usize = 0
+                while k < crossings.len() {
+                    let c = crossings[k]
+                    let before = winding
+                    winding += c.dir
+                    if before == 0 && winding != 0 {
+                        span_start = c.x
+                    } else if before != 0 && winding == 0 && c.x > span_start {
+                        let x0 = span_start.max(left as f64)
+                        let x1 = c.x.min(right as f64)
+                        if x1 > x0 {
+                            let mut cc: usize = 0
+                            while cc < w {
+                                let pl = (left + cc as i32) as f64
+                                let pr = pl + 1.0
+                                let ov = x1.min(pr) - x0.max(pl)
+                                if ov > 0.0 {
+                                    acc[cc] += ov / subs as f64
+                                }
+                                cc += 1
+                            }
+                        }
+                    }
+                    k += 1
+                }
+                s += 1
+            }
+            let mut col2: usize = 0
+            while col2 < w {
+                let v = (acc[col2].clamp(0.0, 1.0) * 255.0).round() as i32
+                coverage[row * w + col2] = if v < 0 { 0 } else if v > 255 { 255 } else { v as u8 }
+                col2 += 1
+            }
+            row += 1
+        }
+        Option.Some((w, h, left, top, coverage))
+    }
+
+    priv fn shape(&self, text: str, rtl: bool): ShapeResult {
+        shape_text(self, text, rtl)
+    }
+}
+
+priv struct TTPoint : Copy {
+    x: f64,
+    y: f64,
+    on: bool,
+}
+
+priv struct Crossing : Copy {
+    x: f64,
+    dir: i32,
+}
+
+priv struct ShapeGlyph : Copy {
+    id: u32,
+    cluster: u32,
+    dx: i32,
+    x_offset: i32,
+    y_offset: i32,
+}
+
+priv struct ShapeResult {
+    glyphs: List<ShapeGlyph>,
+    width: i64,
+}
+
+priv fn finish_contour(contour: &mut Contour, out: &mut List<Contour>) {
+    if contour.points.len() >= 2 {
+        let mut pts = List<Pt>.new()
+        pts.reserve(contour.points.len())
+        let mut i: usize = 0
+        while i < contour.points.len() {
+            pts.push(contour.points[i])
+            i += 1
+        }
+        out.push(Contour { points: pts })
+    }
+    contour.points.clear()
+}
+
+priv fn add_line(contour: &mut Contour, from: Pt, to: Pt) {
+    if contour.points.is_empty() {
+        contour.points.push(from)
+    }
+    contour.points.push(to)
+}
+
+priv fn add_cubic(contour: &mut Contour, p0: Pt, c1: Pt, c2: Pt, p1: Pt) {
+    if contour.points.is_empty() {
+        contour.points.push(p0)
+    }
+    let len =
+        (c1.x - p0.x).abs() +
+        (c1.y - p0.y).abs() +
+        (c2.x - c1.x).abs() +
+        (c2.y - c1.y).abs() +
+        (p1.x - c2.x).abs() +
+        (p1.y - c2.y).abs()
+    let mut steps = ((len / 160.0).ceil() as i32).max(3)
+    if steps > 24 {
+        steps = 24
+    }
+    let n = steps as usize
+    let mut i: usize = 1
+    while i <= n {
+        let t = i as f64 / n as f64
+        let mt = 1.0 - t
+        let a = mt * mt * mt
+        let b = 3.0 * mt * mt * t
+        let c = 3.0 * mt * t * t
+        let d = t * t * t
+        contour.points.push(
+            Pt { x: a * p0.x + b * c1.x + c * c2.x + d * p1.x, y: a * p0.y + b * c1.y + c * c2.y + d * p1.y },
+        )
+        i += 1
+    }
+}
+
+priv fn flatten_tt_contour(original: List<TTPoint>): List<Pt> {
+    let mut out = List<Pt>.new()
+    let n = original.len()
+    if n == 0 {
+        return out
+    }
+    let mut expanded = List<TTPoint>.new()
+    let mut i: usize = 0
+    while i < n {
+        let p = original[i]
+        expanded.push(p)
+        if !p.on {
+            let q = original[if i + 1 == n { 0 } else { i + 1 }]
+            if !q.on {
+                expanded.push(TTPoint { x: (p.x + q.x) * 0.5, y: (p.y + q.y) * 0.5, on: true })
+            }
+        }
+        i += 1
+    }
+    // rotate to an on-curve point
+    let mut start: usize = 0
+    let mut found = false
+    i = 0
+    while i < expanded.len() {
+        if expanded[i].on {
+            start = i
+            found = true
+            break
+        }
+        i += 1
+    }
+    if !found {
+        return out
+    }
+    let mut pts = List<TTPoint>.new()
+    i = 0
+    while i < expanded.len() {
+        pts.push(expanded[(start + i) % expanded.len()])
+        i += 1
+    }
+    let first = pts[0]
+    let mut cur = Pt { x: first.x, y: first.y }
+    out.push(cur)
+    let mut ctrl: Option<Pt> = Option.None
+    i = 1
+    while i < pts.len() {
+        let p = pts[i]
+        let pp = Pt { x: p.x, y: p.y }
+        if p.on {
+            if let Option.Some(c) = ctrl {
+                add_quad_pts(&mut out, cur, c, pp)
+                ctrl = Option.None
+            } else {
+                out.push(pp)
+            }
+            cur = pp
+            i += 1
+        } else {
+            ctrl = Option.Some(pp)
+            i += 1
+            if i < pts.len() {
+                let nxt = pts[i]
+                if nxt.on {
+                    let np = Pt { x: nxt.x, y: nxt.y }
+                    add_quad_pts(&mut out, cur, pp, np)
+                    cur = np
+                    ctrl = Option.None
+                    i += 1
+                }
+            }
+        }
+    }
+    if let Option.Some(c) = ctrl {
+        add_quad_pts(&mut out, cur, c, Pt { x: first.x, y: first.y })
+    } else if out.len() > 1 {
+        let last = out[out.len() - 1]
+        if (last.x - first.x).abs() > 0.0001 || (last.y - first.y).abs() > 0.0001 {
+            out.push(Pt { x: first.x, y: first.y })
+        }
+    }
+    out
+}
+
+priv fn add_quad_pts(out: &mut List<Pt>, p0: Pt, c: Pt, p1: Pt) {
+    let dx = p0.x - 2.0 * c.x + p1.x
+    let dy = p0.y - 2.0 * c.y + p1.y
+    let dev = (dx * dx + dy * dy).sqrt()
+    let mut steps = ((dev * 0.0025).sqrt() * 2.0).ceil() as i32
+    if steps < 2 {
+        steps = 2
+    }
+    if steps > 24 {
+        steps = 24
+    }
+    let n = steps as usize
+    let mut i: usize = 1
+    while i <= n {
+        let t = i as f64 / n as f64
+        let mt = 1.0 - t
+        out.push(
+            Pt {
+                x: mt * mt * p0.x + 2.0 * mt * t * c.x + t * t * p1.x,
+                y: mt * mt * p0.y + 2.0 * mt * t * c.y + t * t * p1.y,
+            },
+        )
+        i += 1
+    }
+}
+
+priv fn decode_utf16be(b: [u8], off: usize, len: usize): String {
+    let mut out = String.new()
+    let mut i: usize = 0
+    while i + 1 < len && out.len() < 511 {
+        let hi = ((b[off + i] as u32) << 8) | (b[off + i + 1] as u32)
+        i += 2
+        let mut cp = hi
+        if hi >= 0xD800 && hi <= 0xDBFF && i + 1 < len {
+            let lo = ((b[off + i] as u32) << 8) | (b[off + i + 1] as u32)
+            if lo >= 0xDC00 && lo <= 0xDFFF {
+                cp = 0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00)
+                i += 2
+            }
+        }
+        if let Option.Some(ch) = cp.to_char() {
+            out.push(ch)
+        }
+    }
+    out
+}
+
+priv struct CmapChoice : Copy {
+    offset: usize,
+    format: u32,
+}
+
+priv fn choose_cmap(b: [u8], cmap: usize): CmapChoice {
+    let count = read_u16(b, cmap + 2) as usize
+    let mut best_score: u32 = 0
+    let mut best_off: usize = 0
+    let mut best_format: u32 = 0
+    let mut i: usize = 0
+    while i < count && i < 64 {
+        let rec = cmap + 4 + i * 8
+        let platform = read_u16(b, rec)
+        let encoding = read_u16(b, rec + 2)
+        let off = cmap + read_u32(b, rec + 4) as usize
+        if off + 2 <= b.len() {
+            let format = read_u16(b, off)
+            if format == 12 || format == 4 || format == 6 || format == 0 {
+                let mut score: u32 = 0
+                if format == 12 {
+                    score = if platform == 3 && encoding == 10 { 100 } else if platform == 0 { 90 } else { 50 }
+                } else if format == 4 {
+                    score = if platform == 3 && encoding == 1 { 80 } else if platform == 0 { 70 } else { 40 }
+                } else if format == 6 {
+                    score = 30
+                } else {
+                    score = 10
+                }
+                if score > best_score {
+                    best_score = score
+                    best_off = off
+                    best_format = format
+                }
+            }
+        }
+        i += 1
+    }
+    CmapChoice { offset: best_off, format: best_format }
+}
+
+priv fn cff_read_offset(b: [u8], at: usize, size: usize): usize {
+    let mut v: usize = 0
+    let mut i: usize = 0
+    while i < size {
+        v = (v << 8) | (read_u8(b, at + i) as usize)
+        i += 1
+    }
+    v
+}
+
+priv fn cff_index_info(b: [u8], pos: usize): CffIndex {
+    let count = read_u16(b, pos)
+    if count == 0 {
+        return CffIndex { count: 0, offsets: pos + 2, data: pos + 2 }
+    }
+    let off_size = read_u8(b, pos + 2) as usize
+    if off_size == 0 || off_size > 4 {
+        return CffIndex { count: 0, offsets: 0, data: 0 }
+    }
+    let offsets = pos + 3
+    let data = offsets + ((count as usize) + 1) * off_size
+    CffIndex { count, offsets, data }
+}
+
+priv fn cff_index_end(b: [u8], idx: CffIndex): usize {
+    if idx.count == 0 {
+        return idx.data
+    }
+    let off_size = read_u8(b, idx.offsets - 1) as usize
+    let last = cff_read_offset(b, idx.offsets + (idx.count as usize) * off_size, off_size)
+    if last == 0 {
+        return idx.data
+    }
+    idx.data + last - 1
+}
+
+priv fn cff_index_element(b: [u8], idx: CffIndex, which: usize): usize {
+    if which > idx.count as usize {
+        return 0
+    }
+    if idx.count == 0 {
+        return idx.data
+    }
+    let off_size = read_u8(b, idx.offsets - 1) as usize
+    if off_size == 0 || off_size > 4 {
+        return 0
+    }
+    let raw = cff_read_offset(b, idx.offsets + which * off_size, off_size)
+    if raw == 0 {
+        return 0
+    }
+    idx.data + raw - 1
+}
+
+priv fn parse_cff(b: [u8], cff_off: usize): Option<CffInfo> {
+    if cff_off + 4 > b.len() {
+        return Option.None
+    }
+    let hdr = read_u8(b, cff_off + 2) as usize
+    let name = cff_index_info(b, cff_off + hdr)
+    let top_pos = cff_index_end(b, name)
+    let top = cff_index_info(b, top_pos)
+    if top.count == 0 {
+        return Option.None
+    }
+    let strings_pos = cff_index_end(b, top)
+    let strings = cff_index_info(b, strings_pos)
+    let gsubrs_pos = cff_index_end(b, strings)
+    let gsubrs = cff_index_info(b, gsubrs_pos)
+    let dict_start = cff_index_element(b, top, 0)
+    let dict_end = cff_index_element(b, top, 1)
+    if dict_end <= dict_start || dict_end > b.len() {
+        return Option.None
+    }
+    let mut stack = List<i32>.new()
+    let mut charstrings_off: i32 = -1
+    let mut priv_size: i32 = 0
+    let mut priv_off: i32 = 0
+    let mut at = dict_start
+    while at < dict_end {
+        let v = read_u8(b, at) as i32
+        at += 1
+        if v >= 32 {
+            if v <= 246 {
+                stack.push(v - 139)
+            } else if v <= 250 {
+                let b1 = read_u8(b, at) as i32
+                at += 1
+                stack.push((v - 247) * 256 + b1 + 108)
+            } else if v <= 254 {
+                let b1 = read_u8(b, at) as i32
+                at += 1
+                stack.push(-(v - 251) * 256 - b1 - 108)
+            } else {
+                at += 4
+                stack.push(read_i32(b, at - 4) / 65536)
+            }
+            continue
+        }
+        if v == 28 {
+            stack.push(read_i16(b, at))
+            at += 2
+            continue
+        }
+        if v == 29 {
+            stack.push(read_i32(b, at))
+            at += 4
+            continue
+        }
+        if v == 30 {
+            // real number: skip bcd nibbles
+            let mut done = false
+            while at < dict_end && !done {
+                let byte = read_u8(b, at)
+                at += 1
+                if (byte & 0x0F) == 0x0F || (byte & 0xF0) == 0xF0 {
+                    done = true
+                }
+            }
+            stack.push(0)
+            continue
+        }
+        if v == 17 && stack.len() > 0 {
+            charstrings_off = stack[stack.len() - 1]
+        } else if v == 18 && stack.len() >= 2 {
+            priv_size = stack[stack.len() - 2]
+            priv_off = stack[stack.len() - 1]
+        }
+        stack.clear()
+    }
+    if charstrings_off < 0 {
+        return Option.None
+    }
+    let charstrings = cff_index_info(b, cff_off + charstrings_off as usize)
+    if charstrings.count == 0 {
+        return Option.None
+    }
+    let mut lsubrs = CffIndex { count: 0, offsets: 0, data: 0 }
+    if priv_size > 0 && priv_off > 0 {
+        let ps = cff_off + priv_off as usize
+        let pe = ps + priv_size as usize
+        if pe <= b.len() {
+            let mut st2 = List<i32>.new()
+            let mut p = ps
+            while p < pe {
+                let v = read_u8(b, p) as i32
+                p += 1
+                if v >= 32 {
+                    if v <= 246 {
+                        st2.push(v - 139)
+                    } else if v <= 250 {
+                        p += 1
+                        st2.push((v - 247) * 256 + read_u8(b, p - 1) as i32 + 108)
+                    } else if v <= 254 {
+                        p += 1
+                        st2.push(-(v - 251) * 256 - read_u8(b, p - 1) as i32 - 108)
+                    } else {
+                        p += 4
+                    }
+                    continue
+                }
+                if v == 28 {
+                    st2.push(read_i16(b, p))
+                    p += 2
+                    continue
+                }
+                if v == 29 {
+                    st2.push(read_i32(b, p))
+                    p += 4
+                    continue
+                }
+                if v == 19 && st2.len() > 0 {
+                    let off = st2[st2.len() - 1]
+                    if off > 0 {
+                        lsubrs = cff_index_info(b, ps + off as usize)
+                    }
+                }
+                st2.clear()
+            }
+        }
+    }
+    Option.Some(CffInfo { charstrings, gsubrs, lsubrs })
+}
+
+// ---------------------------------------------------------------------------
+// Shaping
+
+priv fn decode_scalar(b: [u8], at: usize): (u32, usize) {
+    if at >= b.len() {
+        return (0, 1)
+    }
+    let b0 = b[at] as u32
+    if b0 < 0x80 {
+        return (b0, 1)
+    }
+    if (b0 & 0xE0) == 0xC0 && at + 1 < b.len() {
+        return (((b0 & 0x1F) << 6) | (b[at + 1] as u32 & 0x3F), 2)
+    }
+    if (b0 & 0xF0) == 0xE0 && at + 2 < b.len() {
+        return (((b0 & 0x0F) << 12) | ((b[at + 1] as u32 & 0x3F) << 6) | (b[at + 2] as u32 & 0x3F), 3)
+    }
+    if (b0 & 0xF8) == 0xF0 && at + 3 < b.len() {
+        return (
+            ((b0 & 0x07) << 18) |
+                ((b[at + 1] as u32 & 0x3F) << 12) |
+                ((b[at + 2] as u32 & 0x3F) << 6) |
+                (b[at + 3] as u32 & 0x3F),
+            4,
+        )
+    }
+    (0xFFFD, 1)
+}
+
+priv fn is_combining(cp: u32): bool {
+    (cp >= 0x0300 && cp <= 0x036F)
+        || (cp >= 0x0483 && cp <= 0x0489)
+        || (cp >= 0x0591 && cp <= 0x05BD)
+        || (cp >= 0x0610 && cp <= 0x061A)
+        || (cp >= 0x064B && cp <= 0x065F)
+        || cp == 0x0670
+        || (cp >= 0x06D6 && cp <= 0x06ED)
+        || (cp >= 0x0900 && cp <= 0x0903)
+        || (cp >= 0x093A && cp <= 0x094F)
+        || (cp >= 0x0951 && cp <= 0x0957)
+        || (cp >= 0x0962 && cp <= 0x0963)
+        || (cp >= 0x0981 && cp <= 0x0983)
+        || (cp >= 0x09BC && cp <= 0x09CD)
+        || (cp >= 0x0E31 && cp <= 0x0E3A)
+        || (cp >= 0x0E47 && cp <= 0x0E4E)
+        || (cp >= 0x1AB0 && cp <= 0x1AFF)
+        || (cp >= 0x1DC0 && cp <= 0x1DFF)
+        || (cp >= 0x20D0 && cp <= 0x20FF)
+        || (cp >= 0xFE20 && cp <= 0xFE2F)
+}
+
+priv fn is_pre_base_matra(cp: u32): bool {
+    cp == 0x093F
+        || cp == 0x09BF
+        || cp == 0x0A3F
+        || cp == 0x0B3F
+        || cp == 0x0C46
+        || cp == 0x0CC6
+        || cp == 0x0D46
+        || cp == 0x0DD9
+}
+
+priv fn script_of(cp: u32): u32 {
+    if (cp >= 0x0600 && cp <= 0x06FF)
+        || (cp >= 0x0750 && cp <= 0x077F)
+        || (cp >= 0x08A0 && cp <= 0x08FF)
+        || (cp >= 0xFB50 && cp <= 0xFDFF)
+        || (cp >= 0xFE70 && cp <= 0xFEFF) {
+        tag4(97, 114, 97, 98) // arab
+    } else if cp >= 0x0900 && cp <= 0x097F {
+        tag4(100, 101, 118, 50) // dev2
+    } else if cp >= 0x0590 && cp <= 0x05FF {
+        tag4(104, 101, 98, 114) // hebr
+    } else if cp >= 0x0E00 && cp <= 0x0E7F {
+        tag4(116, 104, 97, 105) // thai
+    } else if cp >= 0x0E80 && cp <= 0x0EFF {
+        tag4(108, 97, 111, 32) // lao
+    } else if (cp >= 0x0041 && cp <= 0x005A) || (cp >= 0x0061 && cp <= 0x007A) || (cp >= 0x00C0 && cp <= 0x024F) {
+        tag4(108, 97, 116, 110) // latn
+    } else if cp >= 0x0370 && cp <= 0x03FF {
+        tag4(103, 114, 101, 107) // grek
+    } else if cp >= 0x0400 && cp <= 0x052F {
+        tag4(99, 121, 114, 108) // cyrl
+    } else if cp >= 0xAC00 && cp <= 0xD7AF {
+        tag4(104, 97, 110, 103) // hang
+    } else if (cp >= 0x3040 && cp <= 0x30FF) || (cp >= 0x31F0 && cp <= 0x31FF) {
+        tag4(107, 97, 110, 97) // kana
+    } else if (cp >= 0x2E80 && cp <= 0x2FFF) || (cp >= 0x3400 && cp <= 0x9FFF) || (cp >= 0xF900 && cp <= 0xFAFF) {
+        tag4(104, 97, 110, 105) // hani
+    } else if cp >= 0x1F000 && cp <= 0x1FAFF {
+        tag4(115, 111, 103, 111) // sogo
+    } else {
+        0
+    }
+}
+
+// Arabic joining: 0 = non joining, 1 = right joining, 2 = dual joining, 3 = transparent, 4 = join causing (ZWJ)
+priv fn arabic_join_type(cp: u32): u8 {
+    if cp == 0x200D {
+        return 4
+    }
+    if is_combining(cp) {
+        return 3
+    }
+    if cp >= 0x0620 && cp <= 0x064A {
+        // right joining letters
+        let right =
+            cp == 0x0622
+            || cp == 0x0623
+            || cp == 0x0624
+            || cp == 0x0625
+            || cp == 0x0627
+            || cp == 0x0629
+            || cp == 0x062F
+            || cp == 0x0630
+            || cp == 0x0631
+            || cp == 0x0632
+            || cp == 0x0648
+            || cp == 0x0649
+            || cp == 0x064A && false
+        if cp == 0x0649 {
+            return 1
+        }
+        if right || cp == 0x0671 || cp == 0x0672 || cp == 0x0673 || cp == 0x0675 || cp == 0x0676 || cp == 0x0677 {
+            // 064A is dual joining; the range check above is explicit below
+            if cp != 0x064A {
+                return 1
+            }
+        }
+        if cp == 0x0621 {
+            return 0
+        }
+        // 0622..064A remaining are dual joining except 0621 and right list
+        if cp == 0x0640 {
+            return 4
+        }
+        return 2
+    }
+    if cp == 0x066E || cp == 0x066F || (cp >= 0x0671 && cp <= 0x06D3) || (cp >= 0x06FA && cp <= 0x06FF) {
+        if cp == 0x0671 {
+            return 1
+        }
+        if (cp >= 0x06D2 && cp <= 0x06D3) || cp == 0x06C0 || cp == 0x06C3 || cp == 0x06C4 || cp == 0x06C5 {
+            return 1
+        }
+        return 2
+    }
+    if cp == 0x0698
+        || cp == 0x0688
+        || cp == 0x0691
+        || cp == 0x06B5
+        || cp == 0x06B6
+        || cp == 0x06B7
+        || cp == 0x06B8
+        || cp == 0x06B9 {
+        return 1
+    }
+    0
+}
+
+priv struct RawGlyph : Copy {
+    cp: u32,
+    gid: u32,
+    cluster: u32,
+    mark: bool,
+    control: bool,
+}
+
+priv fn shape_text(face: &SfntFace, text: str, rtl: bool): ShapeResult {
+    let b = text.as_bytes()
+    let mut raw = List<RawGlyph>.new()
+    let mut at: usize = 0
+    // Canonical composition of a base plus combining marks when the composed scalar has a glyph.
+    while at < b.len() {
+        let start = at
+        let (cp, adv) = decode_scalar(b, at)
+        at += adv
+        let gid = face.glyph_id(cp)
+        // compose simple base + mark sequence with NFC, if the composed scalar exists in cmap
+        if at < b.len() && !is_combining(cp) {
+            let mut end = at
+            let mut extra = 0
+            let mut probe = at
+            while probe < b.len() && extra < 4 {
+                let (c2, a2) = decode_scalar(b, probe)
+                if !is_combining(c2) {
+                    break
+                }
+                probe += a2
+                end = probe
+                extra += 1
+            }
+            if extra > 0 {
+                let piece = match text.get(start, end) {
+                    Option.Some(s) => s,
+                    Option.None => "",
+                }
+                if !piece.is_empty() {
+                    let nfc = unicode.nfc(piece)
+                    if nfc.len() > 0 {
+                        let nb = nfc.as_bytes()
+                        let (nc, na) = decode_scalar(nb, 0)
+                        if na == nb.len() && face.glyph_id(nc) != 0 {
+                            // use composed scalar and skip consumed marks
+                            let ng = face.glyph_id(nc)
+                            if ng != 0 {
+                                raw.push(
+                                    RawGlyph {
+                                        cp: nc,
+                                        gid: ng,
+                                        cluster: start as u32,
+                                        mark: false,
+                                        control: false,
+                                    },
+                                )
+                                at = end
+                                continue
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let control = format_control(cp) && !joining_control(cp)
+        raw.push(
+            RawGlyph {
+                cp,
+                gid,
+                cluster: start as u32,
+                mark: is_combining(cp),
+                control,
+            },
+        )
+    }
+
+    let mut script: u32 = 0
+    let mut i: usize = 0
+    while i < raw.len() {
+        let s = script_of(raw[i].cp)
+        if s != 0 {
+            script = s
+            break
+        }
+        i += 1
+    }
+    if script == 0 {
+        script = tag4(68, 70, 76, 84) // DFLT
+    }
+
+    // Build glyph records from raw scalars, keeping source scalar metadata for script shaping.
+    let syllables = compute_syllables(&raw)
+    let mut glyphs = List<WorkGlyph>.new()
+    i = 0
+    while i < raw.len() {
+        let r = raw[i]
+        if r.control {
+            i += 1
+            continue
+        }
+        glyphs.push(
+            WorkGlyph {
+                gid: r.gid,
+                cluster: r.cluster,
+                cp: r.cp,
+                mark: r.mark,
+                syllable: syllables[i],
+                x_adv: face.advance(r.gid),
+                x_off: 0,
+                y_off: 0,
+                hidden: false,
+            },
+        )
+        i += 1
+    }
+
+    let tags = script_features(face, TAG_GSUB, script)
+    let is_arab = script == tag4(97, 114, 97, 98)
+    let is_deva = script == tag4(100, 101, 118, 50) || script == tag4(100, 101, 118, 97)
+
+    if is_arab {
+        apply_feature(face, &mut glyphs, &tags, tag4(99, 99, 109, 112))
+        shape_arabic(face, &mut glyphs, &tags)
+    } else if is_deva {
+        shape_indic(face, &mut glyphs, &tags)
+    } else {
+        shape_generic(face, &mut glyphs, &tags)
+    }
+
+    // Merge combining mark clusters with their preceding base in logical order.
+    i = 0
+    let mut last_cluster: u32 = 0
+    let mut have_base = false
+    while i < glyphs.len() {
+        if glyphs[i].mark && have_base && !is_pre_base_matra(glyphs[i].cp) {
+            glyphs[i].cluster = last_cluster
+        } else {
+            last_cluster = glyphs[i].cluster
+            have_base = true
+        }
+        i += 1
+    }
+
+    // Apply GPOS features.
+    let ptags = script_features(face, TAG_GPOS, script)
+    apply_gpos(face, &mut glyphs, &ptags)
+
+    // Drop hidden default-ignorable glyphs and zero-advance joiner placeholders with no glyph.
+    let mut visible = List<WorkGlyph>.new()
+    i = 0
+    while i < glyphs.len() {
+        if !glyphs[i].hidden {
+            visible.push(glyphs[i])
+        }
+        i += 1
+    }
+    glyphs = visible
+    if rtl {
+        glyphs.reverse()
+    }
+
+    // Convert to output positions in 26.6 pixel units.
+    let mut out_glyphs = List<ShapeGlyph>.new()
+    let mut pen: i64 = 0
+    i = 0
+    while i < glyphs.len() {
+        let g = glyphs[i]
+        out_glyphs.push(
+            ShapeGlyph {
+                id: g.gid,
+                cluster: g.cluster,
+                dx: g.x_adv,
+                x_offset: g.x_off,
+                y_offset: g.y_off,
+            },
+        )
+        pen += g.x_adv as i64
+        i += 1
+    }
+    ShapeResult { glyphs: out_glyphs, width: pen }
+}
+
+priv struct WorkGlyph : Copy {
+    gid: u32,
+    cluster: u32,
+    cp: u32,
+    mark: bool,
+    syllable: u32,
+    x_adv: i32,
+    x_off: i32,
+    y_off: i32,
+    hidden: bool,
+}
+
+priv struct FeatureTags {
+    tags: List<(u32, List<u32>)>, // feature tag: lookup indices
+}
+
+priv fn script_features(face: &SfntFace, table_tag: u32, script: u32): FeatureTags {
+    let mut out = FeatureTags { tags: List<(u32, List<u32>)>.new() }
+    let table = match face.table(table_tag) {
+        Option.Some(t) => t,
+        Option.None => return out,
+    }
+    let b = face.bytes.as_slice()
+    let base = table.offset
+    if base + 10 > b.len() {
+        return out
+    }
+    let script_list = base + read_u16(b, base + 4) as usize
+    let feature_list = base + read_u16(b, base + 6) as usize
+    let script_count = read_u16(b, script_list) as usize
+    let mut chosen_langsys: usize = 0
+    let mut alias_langsys: usize = 0
+    let mut fallback_langsys: usize = 0
+    let mut i: usize = 0
+    while i < script_count && i < 128 {
+        let rec = script_list + 2 + i * 6
+        let tag = tag_of(b, rec)
+        let off = script_list + read_u16(b, rec + 4) as usize
+        if off + 4 <= b.len() {
+            let def = read_u16(b, off)
+            let def_off = if def > 0 { off + def as usize } else { 0 }
+            if tag == script && def_off > 0 {
+                chosen_langsys = def_off
+            } else if script == tag4(100, 101, 118, 50) && tag == tag4(100, 101, 118, 97) && def_off > 0 {
+                alias_langsys = def_off
+            } else if tag == tag4(68, 70, 76, 84) && def_off > 0 {
+                fallback_langsys = def_off
+            }
+        }
+        i += 1
+    }
+    if chosen_langsys == 0 {
+        chosen_langsys = alias_langsys
+    }
+    if chosen_langsys == 0 {
+        chosen_langsys = fallback_langsys
+    }
+    if chosen_langsys == 0 {
+        return out
+    }
+    let feature_count = read_u16(b, feature_list) as usize
+    let lang_count = read_u16(b, chosen_langsys + 4) as usize
+    let mut fi: usize = 0
+    while fi < lang_count && fi < 256 {
+        let idx = read_u16(b, chosen_langsys + 6 + fi * 2) as usize
+        if idx < feature_count {
+            let frec = feature_list + 2 + idx * 6
+            let tag = tag_of(b, frec)
+            let foff = feature_list + read_u16(b, frec + 4) as usize
+            if foff + 4 <= b.len() {
+                let lookup_count = read_u16(b, foff + 2) as usize
+                let mut lookups = List<u32>.new()
+                let mut li: usize = 0
+                while li < lookup_count && li < 128 {
+                    lookups.push(read_u16(b, foff + 4 + li * 2) as u32)
+                    li += 1
+                }
+                out.tags.push((tag, lookups))
+            }
+        }
+        fi += 1
+    }
+    out
+}
+
+priv fn feature_lookups(features: &FeatureTags, tag: u32): Option<List<u32>> {
+    let mut i: usize = 0
+    while i < features.tags.len() {
+        if features.tags[i].0 == tag {
+            return Option.Some(features.tags[i].1.clone())
+        }
+        i += 1
+    }
+    Option.None
+}
+
+priv fn apply_feature(face: &SfntFace, glyphs: &mut List<WorkGlyph>, features: &FeatureTags, tag: u32) {
+    if let Option.Some(lookups) = feature_lookups(features, tag) {
+        let mut li: usize = 0
+        while li < lookups.len() {
+            {
+                let end = glyphs.len()
+                apply_lookup(face, glyphs, lookups[li], 0, end, 0)
+            }
+            li += 1
+        }
+    }
+}
+
+priv fn apply_lookup(
+    face: &SfntFace,
+    glyphs: &mut List<WorkGlyph>,
+    lookup_index: u32,
+    from: usize,
+    to: usize,
+    depth: u32,
+) {
+    if depth > 8 {
+        return
+    }
+    let table = match face.table(TAG_GSUB) {
+        Option.Some(t) => t,
+        Option.None => return,
+    }
+    let b = face.bytes.as_slice()
+    let base = table.offset
+    let lookup_list = base + read_u16(b, base + 8) as usize
+    let count = read_u16(b, lookup_list) as usize
+    if (lookup_index as usize) >= count {
+        return
+    }
+    let lo = lookup_list + read_u16(b, lookup_list + 2 + (lookup_index as usize) * 2) as usize
+    let ltype = read_u16(b, lo)
+    let sub_count = read_u16(b, lo + 4) as usize
+    let mut i = from
+    let limit = to.min(glyphs.len())
+    while i < limit && i < glyphs.len() {
+        let mut matched = false
+        let mut si: usize = 0
+        while si < sub_count && si < 64 && !matched {
+            let sub_rel = read_u16(b, lo + 6 + si * 2) as usize
+            let sub = lo + sub_rel
+            let mut real_type = ltype
+            let mut real_sub = sub
+            if ltype == 7 {
+                real_type = read_u16(b, sub + 2)
+                real_sub = sub + read_u32(b, sub + 4) as usize
+            }
+            let (did, advance) = apply_gsub_subtable(face, glyphs, i, real_type, real_sub, depth)
+            if did {
+                matched = true
+                let step: usize = if advance == 0 { 1 } else { advance }
+                i += step
+            } else {
+                si += 1
+            }
+        }
+        if !matched {
+            i += 1
+        }
+    }
+}
+
+priv fn apply_gsub_subtable(
+    face: &SfntFace,
+    glyphs: &mut List<WorkGlyph>,
+    at: usize,
+    ltype: u32,
+    sub: usize,
+    depth: u32,
+): (bool, usize) {
+    if at >= glyphs.len() {
+        return (false, 1)
+    }
+    let b = face.bytes.as_slice()
+    if ltype == 1 {
+        let format = read_u16(b, sub)
+        let cov = coverage_index(b, sub + read_u16(b, sub + 2) as usize, glyphs[at].gid)
+        if cov < 0 {
+            return (false, 1)
+        }
+        let new_gid = if format == 1 {
+            let delta = read_i16(b, sub + 4)
+            ((glyphs[at].gid as i32 + delta) & 0xFFFF) as u32
+        } else {
+            read_u16(b, sub + 6 + (cov as usize) * 2)
+        }
+        glyphs[at].gid = new_gid
+        glyphs[at].x_adv = face.advance(new_gid)
+        (true, 1)
+    } else if ltype == 2 {
+        let cov = coverage_index(b, sub + read_u16(b, sub + 2) as usize, glyphs[at].gid)
+        if cov < 0 {
+            return (false, 1)
+        }
+        let seq_count = read_u16(b, sub + 4) as usize
+        if (cov as usize) >= seq_count {
+            return (false, 1)
+        }
+        let seq_off = sub + read_u16(b, sub + 6 + (cov as usize) * 2) as usize
+        let n = read_u16(b, seq_off) as usize
+        if n == 0 || n > 32 {
+            return (false, 1)
+        }
+        let old = glyphs[at]
+        let mut repl = List<WorkGlyph>.new()
+        let mut k: usize = 0
+        while k < n {
+            let gid = read_u16(b, seq_off + 2 + k * 2)
+            let mut w = old
+            w.gid = gid
+            w.x_adv = face.advance(gid)
+            repl.push(w)
+            k += 1
+        }
+        glyphs.remove(at)
+        k = 0
+        while k < repl.len() {
+            glyphs.insert(at + k, repl[k])
+            k += 1
+        }
+        (true, n)
+    } else if ltype == 3 {
+        // alternate: pick the first alternate
+        let cov = coverage_index(b, sub + read_u16(b, sub + 2) as usize, glyphs[at].gid)
+        if cov < 0 {
+            return (false, 1)
+        }
+        let set_count = read_u16(b, sub + 4) as usize
+        if (cov as usize) >= set_count {
+            return (false, 1)
+        }
+        let set_off = sub + read_u16(b, sub + 6 + (cov as usize) * 2) as usize
+        if read_u16(b, set_off) > 0 {
+            let gid = read_u16(b, set_off + 2)
+            glyphs[at].gid = gid
+            glyphs[at].x_adv = face.advance(gid)
+            return (true, 1)
+        }
+        (false, 1)
+    } else if ltype == 4 {
+        let cov = coverage_index(b, sub + read_u16(b, sub + 2) as usize, glyphs[at].gid)
+        if cov < 0 {
+            return (false, 1)
+        }
+        let set_count = read_u16(b, sub + 4) as usize
+        if (cov as usize) >= set_count {
+            return (false, 1)
+        }
+        let set_off = sub + read_u16(b, sub + 6 + (cov as usize) * 2) as usize
+        let lig_count = read_u16(b, set_off) as usize
+        let mut li: usize = 0
+        while li < lig_count && li < 128 {
+            let lig_off = set_off + read_u16(b, set_off + 2 + li * 2) as usize
+            let lig_gid = read_u16(b, lig_off)
+            let comp_count = read_u16(b, lig_off + 2) as usize
+            if comp_count > 0 && comp_count <= 16 && at + comp_count <= glyphs.len() {
+                let mut ok = true
+                let mut k: usize = 1
+                while k < comp_count {
+                    let need = read_u16(b, lig_off + 2 + k * 2)
+                    if glyphs[at + k].gid != need {
+                        ok = false
+                        break
+                    }
+                    k += 1
+                }
+                if ok {
+                    let base = glyphs[at]
+                    let mut cluster = base.cluster
+                    k = 1
+                    while k < comp_count {
+                        cluster = cluster.min(glyphs[at + k].cluster)
+                        k += 1
+                    }
+                    let mut merged = base
+                    merged.gid = lig_gid
+                    merged.cluster = cluster
+                    merged.x_adv = face.advance(lig_gid)
+                    glyphs[at] = merged
+                    let mut remove_count: usize = 0
+                    while remove_count + 1 < comp_count {
+                        glyphs.remove(at + 1)
+                        remove_count += 1
+                    }
+                    return (true, 1)
+                }
+            }
+            li += 1
+        }
+        (false, 1)
+    } else if ltype == 5 {
+        apply_context(face, glyphs, at, ltype, sub, depth)
+    } else if ltype == 6 {
+        apply_context(face, glyphs, at, ltype, sub, depth)
+    } else if ltype == 8 {
+        // Reverse chain single substitution is rarely required for the supported scripts.
+        (false, 1)
+    } else {
+        (false, 1)
+    }
+}
+
+priv fn apply_context(face: &SfntFace, glyphs: &mut List<WorkGlyph>, at: usize, ltype: u32, sub: usize, depth: u32): (
+    bool,
+    usize,
+) {
+    let b = face.bytes.as_slice()
+    let format = read_u16(b, sub)
+    let mut matched = false
+    let mut record_base: usize = 0
+    let mut record_count: usize = 0
+    let mut sequence_len: usize = 1
+    if ltype == 5 {
+        if format == 1 {
+            let cov = coverage_index(b, sub + read_u16(b, sub + 2) as usize, glyphs[at].gid)
+            if cov < 0 {
+                return (false, 1)
+            }
+            let set_count = read_u16(b, sub + 4) as usize
+            if (cov as usize) >= set_count {
+                return (false, 1)
+            }
+            let set_rel = read_u16(b, sub + 6 + (cov as usize) * 2)
+            if set_rel == 0 {
+                return (false, 1)
+            }
+            let set = sub + set_rel as usize
+            let rule_count = read_u16(b, set) as usize
+            let mut ri: usize = 0
+            while ri < rule_count && ri < 128 {
+                let rule = set + read_u16(b, set + 2 + ri * 2) as usize
+                let gcount = read_u16(b, rule) as usize
+                let scount = read_u16(b, rule + 2) as usize
+                if gcount == 0 || gcount > 16 || at + gcount > glyphs.len() {
+                    ri += 1
+                    continue
+                }
+                let mut ok = true
+                let mut k: usize = 1
+                while k < gcount {
+                    if glyphs[at + k].gid != read_u16(b, rule + 4 + (k - 1) * 2) {
+                        ok = false
+                        break
+                    }
+                    k += 1
+                }
+                if ok {
+                    matched = true
+                    record_base = rule + 4 + (gcount - 1) * 2
+                    record_count = scount
+                    sequence_len = gcount
+                    break
+                }
+                ri += 1
+            }
+        } else if format == 2 {
+            let cov = coverage_index(b, sub + read_u16(b, sub + 2) as usize, glyphs[at].gid)
+            if cov < 0 {
+                return (false, 1)
+            }
+            let class_def = sub + read_u16(b, sub + 4) as usize
+            let cls = class_of(b, class_def, glyphs[at].gid)
+            let set_count = read_u16(b, sub + 6) as usize
+            if (cls as usize) >= set_count {
+                return (false, 1)
+            }
+            let set_rel = read_u16(b, sub + 8 + (cls as usize) * 2)
+            if set_rel == 0 {
+                return (false, 1)
+            }
+            let set = sub + set_rel as usize
+            let rule_count = read_u16(b, set) as usize
+            let mut ri: usize = 0
+            while ri < rule_count && ri < 128 {
+                let rule = set + read_u16(b, set + 2 + ri * 2) as usize
+                let gcount = read_u16(b, rule) as usize
+                let scount = read_u16(b, rule + 2) as usize
+                if gcount == 0 || gcount > 16 || at + gcount > glyphs.len() {
+                    ri += 1
+                    continue
+                }
+                let mut ok = true
+                let mut k: usize = 1
+                while k < gcount {
+                    let want = read_u16(b, rule + 4 + (k - 1) * 2)
+                    if class_of(b, class_def, glyphs[at + k].gid) != want {
+                        ok = false
+                        break
+                    }
+                    k += 1
+                }
+                if ok {
+                    matched = true
+                    record_base = rule + 4 + (gcount - 1) * 2
+                    record_count = scount
+                    sequence_len = gcount
+                    break
+                }
+                ri += 1
+            }
+        } else if format == 3 {
+            let gcount = read_u16(b, sub + 2) as usize
+            let scount = read_u16(b, sub + 4) as usize
+            if gcount == 0 || gcount > 16 || at + gcount > glyphs.len() {
+                return (false, 1)
+            }
+            let mut ok = true
+            let mut k: usize = 0
+            while k < gcount {
+                let cov = sub + read_u16(b, sub + 6 + k * 2) as usize
+                if coverage_index(b, cov, glyphs[at + k].gid) < 0 {
+                    ok = false
+                    break
+                }
+                k += 1
+            }
+            if ok {
+                matched = true
+                record_base = sub + 6 + gcount * 2
+                record_count = scount
+                sequence_len = gcount
+            }
+        }
+    } else {
+        // chain context (6)
+        if format == 1 {
+            let cov = coverage_index(b, sub + read_u16(b, sub + 2) as usize, glyphs[at].gid)
+            if cov < 0 {
+                return (false, 1)
+            }
+            let set_count = read_u16(b, sub + 4) as usize
+            if (cov as usize) >= set_count {
+                return (false, 1)
+            }
+            let set_rel = read_u16(b, sub + 6 + (cov as usize) * 2)
+            if set_rel == 0 {
+                return (false, 1)
+            }
+            let set = sub + set_rel as usize
+            let rule_count = read_u16(b, set) as usize
+            let mut ri: usize = 0
+            while ri < rule_count && ri < 128 {
+                let rule = set + read_u16(b, set + 2 + ri * 2) as usize
+                let mut p = rule
+                let bt_count = read_u16(b, p) as usize
+                p += 2
+                let bt_base = p
+                p += bt_count * 2
+                let in_count = read_u16(b, p) as usize
+                let in_base = p + 2
+                p = in_base + in_count * 2
+                let la_count = read_u16(b, p) as usize
+                let la_base = p + 2
+                p = la_base + la_count * 2
+                let scount = read_u16(b, p) as usize
+                p += 2
+                if in_count == 0 || in_count > 16 || at + in_count > glyphs.len() {
+                    ri += 1
+                    continue
+                }
+                let mut ok = at >= bt_count
+                let mut k: usize = 0
+                while ok && k < bt_count {
+                    let need = read_u16(b, bt_base + k * 2)
+                    if glyphs[at - 1 - k].gid != need {
+                        ok = false
+                    }
+                    k += 1
+                }
+                if ok {
+                    k = 1
+                    while k < in_count {
+                        if glyphs[at + k].gid != read_u16(b, in_base + k * 2) {
+                            ok = false
+                            break
+                        }
+                        k += 1
+                    }
+                }
+                if ok {
+                    k = 0
+                    while k < la_count {
+                        if at + in_count + k >= glyphs.len()
+                            || glyphs[at + in_count + k].gid != read_u16(b, la_base + k * 2) {
+                            ok = false
+                            break
+                        }
+                        k += 1
+                    }
+                }
+                if ok {
+                    matched = true
+                    record_base = p
+                    record_count = scount
+                    sequence_len = in_count
+                    break
+                }
+                ri += 1
+            }
+        } else if format == 2 {
+            let cov = coverage_index(b, sub + read_u16(b, sub + 2) as usize, glyphs[at].gid)
+            if cov < 0 {
+                return (false, 1)
+            }
+            let bt_class = sub + read_u16(b, sub + 4) as usize
+            let in_class = sub + read_u16(b, sub + 6) as usize
+            let la_class = sub + read_u16(b, sub + 8) as usize
+            let cls = class_of(b, in_class, glyphs[at].gid)
+            let set_count = read_u16(b, sub + 10) as usize
+            if (cls as usize) >= set_count {
+                return (false, 1)
+            }
+            let set_rel = read_u16(b, sub + 12 + (cls as usize) * 2)
+            if set_rel == 0 {
+                return (false, 1)
+            }
+            let set = sub + set_rel as usize
+            let rule_count = read_u16(b, set) as usize
+            let mut ri: usize = 0
+            while ri < rule_count && ri < 128 {
+                let rule = set + read_u16(b, set + 2 + ri * 2) as usize
+                let mut p = rule
+                let bt_count = read_u16(b, p) as usize
+                p += 2
+                let bt_base = p
+                p += bt_count * 2
+                let in_count = read_u16(b, p) as usize
+                let in_base = p + 2
+                p = in_base + (if in_count > 0 { (in_count - 1) * 2 } else { 0 })
+                let la_count = read_u16(b, p) as usize
+                let la_base = p + 2
+                p = la_base + la_count * 2
+                let scount = read_u16(b, p) as usize
+                p += 2
+                if in_count == 0 || in_count > 16 || at + in_count > glyphs.len() {
+                    ri += 1
+                    continue
+                }
+                let mut ok = at >= bt_count
+                let mut k: usize = 0
+                while ok && k < bt_count {
+                    let want = read_u16(b, bt_base + k * 2)
+                    if class_of(b, bt_class, glyphs[at - 1 - k].gid) != want {
+                        ok = false
+                    }
+                    k += 1
+                }
+                if ok {
+                    k = 1
+                    while k < in_count {
+                        let want = read_u16(b, in_base + (k - 1) * 2)
+                        if class_of(b, in_class, glyphs[at + k].gid) != want {
+                            ok = false
+                            break
+                        }
+                        k += 1
+                    }
+                }
+                if ok {
+                    k = 0
+                    while k < la_count {
+                        if at + in_count + k >= glyphs.len()
+                            || class_of(b, la_class, glyphs[at + in_count + k].gid) != read_u16(b, la_base + k * 2) {
+                            ok = false
+                            break
+                        }
+                        k += 1
+                    }
+                }
+                if ok {
+                    matched = true
+                    record_base = p
+                    record_count = scount
+                    sequence_len = in_count
+                    break
+                }
+                ri += 1
+            }
+        } else if format == 3 {
+            let mut p = sub + 2
+            let bt_count = read_u16(b, p) as usize
+            p += 2
+            let bt_base = p
+            p += bt_count * 2
+            let in_count = read_u16(b, p) as usize
+            p += 2
+            let in_base = p
+            p += in_count * 2
+            let la_count = read_u16(b, p) as usize
+            p += 2
+            let la_base = p
+            p += la_count * 2
+            let scount = read_u16(b, p) as usize
+            p += 2
+            if in_count == 0 || in_count > 16 || at + in_count > glyphs.len() || at < bt_count {
+                return (false, 1)
+            }
+            let mut ok = true
+            let mut k: usize = 0
+            while ok && k < bt_count {
+                let cov = sub + read_u16(b, bt_base + k * 2) as usize
+                if coverage_index(b, cov, glyphs[at - 1 - k].gid) < 0 {
+                    ok = false
+                }
+                k += 1
+            }
+            if ok {
+                k = 0
+                while ok && k < in_count {
+                    let cov = sub + read_u16(b, in_base + k * 2) as usize
+                    if coverage_index(b, cov, glyphs[at + k].gid) < 0 {
+                        ok = false
+                    }
+                    k += 1
+                }
+            }
+            if ok {
+                k = 0
+                while ok && k < la_count {
+                    if at + in_count + k >= glyphs.len() {
+                        ok = false
+                        break
+                    }
+                    let cov = sub + read_u16(b, la_base + k * 2) as usize
+                    if coverage_index(b, cov, glyphs[at + in_count + k].gid) < 0 {
+                        ok = false
+                    }
+                    k += 1
+                }
+            }
+            if ok {
+                matched = true
+                record_base = p
+                record_count = scount
+                sequence_len = in_count
+            }
+        }
+    }
+    if !matched {
+        return (false, 1)
+    }
+    let mut ri: usize = 0
+    while ri < record_count && ri < 32 {
+        let rec = record_base + ri * 4
+        let seq_index = read_u16(b, rec) as usize
+        let lookup = read_u16(b, rec + 2) as u32
+        if seq_index < sequence_len && at + seq_index < glyphs.len() {
+            apply_lookup(face, glyphs, lookup, at + seq_index, at + seq_index + 1, depth + 1)
+        }
+        ri += 1
+    }
+    (true, sequence_len)
+}
+
+priv fn coverage_index(b: [u8], off: usize, gid: u32): i32 {
+    let format = read_u16(b, off)
+    if format == 1 {
+        let count = read_u16(b, off + 2) as usize
+        let mut lo: usize = 0
+        let mut hi: usize = count
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            let v = read_u16(b, off + 4 + mid * 2)
+            if gid < v {
+                hi = mid
+            } else if gid > v {
+                lo = mid + 1
+            } else {
+                return mid as i32
+            }
+        }
+        -1
+    } else if format == 2 {
+        let count = read_u16(b, off + 2) as usize
+        let mut lo: usize = 0
+        let mut hi: usize = count
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            let rec = off + 4 + mid * 6
+            let start = read_u16(b, rec)
+            let end = read_u16(b, rec + 2)
+            if gid < start {
+                hi = mid
+            } else if gid > end {
+                lo = mid + 1
+            } else {
+                return (read_u16(b, rec + 4) + (gid - start)) as i32
+            }
+        }
+        -1
+    } else {
+        -1
+    }
+}
+
+priv fn class_of(b: [u8], off: usize, gid: u32): u32 {
+    let format = read_u16(b, off)
+    if format == 1 {
+        let start = read_u16(b, off + 2)
+        let count = read_u16(b, off + 4)
+        if gid >= start && gid < start + count {
+            read_u16(b, off + 6 + ((gid - start) as usize) * 2)
+        } else {
+            0
+        }
+    } else if format == 2 {
+        let count = read_u16(b, off + 2) as usize
+        let mut lo: usize = 0
+        let mut hi: usize = count
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            let rec = off + 4 + mid * 6
+            let start = read_u16(b, rec)
+            let end = read_u16(b, rec + 2)
+            if gid < start {
+                hi = mid
+            } else if gid > end {
+                lo = mid + 1
+            } else {
+                return read_u16(b, rec + 4)
+            }
+        }
+        0
+    } else {
+        0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Script-specific shaping
+
+priv fn compute_syllables(raw: &List<RawGlyph>): List<u32> {
+    let mut out = List<u32>.new()
+    let mut i: usize = 0
+    while i < raw.len() {
+        out.push(i as u32)
+        i += 1
+    }
+    // Group Devanagari/Indic consonant + virama chains and trailing marks into one syllable.
+    let mut cur_start: usize = 0
+    i = 0
+    while i < raw.len() {
+        let cp = raw[i].cp
+        if cp >= 0x0900 && cp <= 0x097F {
+            if i == 0 || !(raw[i - 1].cp >= 0x0900 && raw[i - 1].cp <= 0x097F) {
+                cur_start = i
+            }
+            // Marks and virama extend the current syllable; a consonant after virama also does.
+            if cp == 0x094D || is_combining(cp) {
+                let mut k = cur_start
+                while k <= i {
+                    out[k] = cur_start as u32
+                    k += 1
+                }
+            } else if i > 0 && raw[i - 1].cp == 0x094D {
+                let mut k = cur_start
+                while k <= i {
+                    out[k] = cur_start as u32
+                    k += 1
+                }
+            } else if i > 0 && !is_combining(cp) && raw[i - 1].cp != 0x094D {
+                // a new consonant without a preceding virama starts a new syllable
+                // unless the previous character was a mark belonging to the previous syllable
+                if !is_combining(raw[i - 1].cp) {
+                    cur_start = i
+                }
+            }
+        } else if is_combining(cp) && i > 0 {
+            let mut k = cur_start
+            while k <= i {
+                out[k] = cur_start as u32
+                k += 1
+            }
+        } else {
+            cur_start = i
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn shape_arabic(face: &SfntFace, glyphs: &mut List<WorkGlyph>, features: &FeatureTags) {
+    let n = glyphs.len()
+    let mut forms = List<u8>.new()
+    let mut i: usize = 0
+    while i < n {
+        forms.push(0)
+        i += 1
+    }
+    // Determine joining forms for each glyph by scalar.
+    i = 0
+    while i < n {
+        let jt = arabic_join_type(glyphs[i].cp)
+        if jt == 3 || jt == 0 {
+            i += 1
+            continue
+        }
+        let mut prev = false
+        let mut k = i
+        while k > 0 {
+            k -= 1
+            let pt = arabic_join_type(glyphs[k].cp)
+            if pt == 3 {
+                continue
+            }
+            prev = pt == 2 || pt == 4
+            break
+        }
+        let mut next = false
+        k = i + 1
+        while k < n {
+            let nt = arabic_join_type(glyphs[k].cp)
+            if nt == 3 {
+                k += 1
+                continue
+            }
+            next = nt == 1 || nt == 2 || nt == 4
+            break
+        }
+        let connects_prev = prev && (jt == 2 || jt == 1)
+        let connects_next = next && (jt == 2 || jt == 4)
+        let form: u8 = if connects_prev && connects_next {
+            3 // medial
+        } else if connects_prev {
+            2 // final
+        } else if connects_next {
+            1 // initial
+        } else {
+            4 // isolated
+        }
+        forms[i] = form
+        i += 1
+    }
+    // Apply single form features per position.
+    let tags = [
+        (1 as u8, tag4(105, 110, 105, 116)),
+        (2, tag4(102, 105, 110, 97)),
+        (3, tag4(109, 101, 100, 105)),
+        (4, tag4(105, 115, 111, 108)),
+    ]
+    i = 0
+    while i < glyphs.len() {
+        let f = forms[i]
+        if f != 0 {
+            let mut ti: usize = 0
+            while ti < tags.len() {
+                if tags[ti].0 == f {
+                    apply_feature_at(face, glyphs, features, tags[ti].1, i)
+                    break
+                }
+                ti += 1
+            }
+        }
+        i += 1
+    }
+    // Joiners and ZWNJ are not drawn, but they participate in joining.
+    i = 0
+    while i < glyphs.len() {
+        if joining_control(glyphs[i].cp) {
+            glyphs[i].hidden = true
+        }
+        i += 1
+    }
+    // Required and optional ligatures.
+    apply_feature(face, glyphs, features, tag4(114, 108, 105, 103)) // rlig
+    apply_feature(face, glyphs, features, tag4(99, 97, 108, 116)) // calt
+    apply_feature(face, glyphs, features, tag4(108, 105, 103, 97)) // liga
+}
+
+priv fn apply_feature_at(face: &SfntFace, glyphs: &mut List<WorkGlyph>, features: &FeatureTags, tag: u32, at: usize) {
+    if at >= glyphs.len() {
+        return
+    }
+    if let Option.Some(lookups) = feature_lookups(features, tag) {
+        let mut li: usize = 0
+        while li < lookups.len() && at < glyphs.len() {
+            apply_lookup(face, glyphs, lookups[li], at, at + 1, 1)
+            li += 1
+        }
+    }
+}
+
+priv fn shape_indic(face: &SfntFace, glyphs: &mut List<WorkGlyph>, features: &FeatureTags) {
+    let basic = [
+        tag4(110, 117, 107, 116), // nukt
+        tag4(97, 107, 104, 110), // akhn
+        tag4(114, 112, 104, 102), // rphf
+        tag4(114, 107, 114, 102), // rkrf
+        tag4(112, 114, 101, 102), // pref
+        tag4(98, 108, 119, 102), // blwf
+        tag4(104, 97, 108, 102), // half
+        tag4(118, 97, 116, 117), // vatu
+        tag4(99, 106, 99, 116), // cjct
+    ]
+    let mut bi: usize = 0
+    while bi < basic.len() {
+        apply_feature(face, glyphs, features, basic[bi])
+        bi += 1
+    }
+    // Reph: RA + virama becomes a mark that is placed after the syllable's base consonant.
+    if feature_lookups(features, tag4(114, 112, 104, 102)).is_some() {
+        let mut i: usize = 0
+        while i < glyphs.len() {
+            if glyphs[i].cp == 0x0930 {
+                let syl = glyphs[i].syllable
+                let mut base = i + 1
+                while base < glyphs.len() && glyphs[base].syllable == syl {
+                    if !glyphs[base].mark && glyphs[base].cp != 0x0930 && !is_combining(glyphs[base].cp) {
+                        break
+                    }
+                    base += 1
+                }
+                if base < glyphs.len() && glyphs[base].syllable == syl {
+                    let reph = glyphs.remove(i)
+                    let insert_at = if base > i { base } else { base + 1 }
+                    let mut moved = reph
+                    let min_cluster = reph.cluster.min(glyphs[insert_at - 1].cluster)
+                    moved.cluster = min_cluster
+                    glyphs[insert_at - 1].cluster = min_cluster
+                    glyphs.insert(insert_at, moved)
+                }
+            }
+            i += 1
+        }
+    }
+    // Move pre-base matras before their syllable and merge clusters.
+    let mut i: usize = 0
+    while i < glyphs.len() {
+        if is_pre_base_matra(glyphs[i].cp) {
+            let syl = glyphs[i].syllable
+            let mut front = i
+            while front > 0 && glyphs[front - 1].syllable == syl {
+                front -= 1
+            }
+            if front < i {
+                let mut min_cluster = glyphs[i].cluster
+                let mut k = front
+                while k <= i {
+                    min_cluster = min_cluster.min(glyphs[k].cluster)
+                    k += 1
+                }
+                let g = glyphs.remove(i)
+                let mut moved = g
+                moved.cluster = min_cluster
+                glyphs.insert(front, moved)
+                k = front
+                while k <= i && k < glyphs.len() {
+                    glyphs[k].cluster = min_cluster
+                    k += 1
+                }
+            }
+        }
+        i += 1
+    }
+    let presentation = [
+        tag4(112, 114, 101, 115), // pres
+        tag4(97, 98, 118, 115), // abvs
+        tag4(98, 108, 119, 115), // blws
+        tag4(112, 115, 116, 115), // psts
+        tag4(104, 97, 108, 110), // haln
+        tag4(99, 102, 97, 114), // cfar
+    ]
+    bi = 0
+    while bi < presentation.len() {
+        apply_feature(face, glyphs, features, presentation[bi])
+        bi += 1
+    }
+}
+
+priv fn shape_generic(face: &SfntFace, glyphs: &mut List<WorkGlyph>, features: &FeatureTags) {
+    let order = [
+        tag4(99, 99, 109, 112), // ccmp
+        tag4(108, 111, 99, 108), // locl
+        tag4(108, 105, 103, 97), // liga
+        tag4(99, 108, 105, 103), // clig
+        tag4(99, 97, 108, 116), // calt
+        tag4(114, 108, 105, 103), // rlig
+    ]
+    let mut i: usize = 0
+    while i < order.len() {
+        apply_feature(face, glyphs, features, order[i])
+        i += 1
+    }
+    // Apply any other GSUB feature that was active for the language and not yet run (e.g. mset).
+    i = 0
+    while i < features.tags.len() {
+        let tag = features.tags[i].0
+        let mut seen = false
+        let mut k: usize = 0
+        while k < order.len() {
+            if order[k] == tag {
+                seen = true
+                break
+            }
+            k += 1
+        }
+        if !seen {
+            apply_feature(face, glyphs, features, tag)
+        }
+        i += 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GPOS
+
+priv struct ValueRec : Copy {
+    x_place: i32,
+    y_place: i32,
+    x_advance: i32,
+    y_advance: i32,
+}
+
+priv fn value_size(format: u32): usize {
+    let mut n: usize = 0
+    let mut bit: u32 = 1
+    while bit <= 0x80 {
+        if (format & bit) != 0 {
+            n += 2
+        }
+        bit = bit << 1
+    }
+    n
+}
+
+priv fn read_value(b: [u8], at: usize, format: u32): (ValueRec, usize) {
+    let mut v = ValueRec { x_place: 0, y_place: 0, x_advance: 0, y_advance: 0 }
+    let mut p = at
+    if (format & 1) != 0 {
+        v.x_place = read_i16(b, p)
+        p += 2
+    }
+    if (format & 2) != 0 {
+        v.y_place = read_i16(b, p)
+        p += 2
+    }
+    if (format & 4) != 0 {
+        v.x_advance = read_i16(b, p)
+        p += 2
+    }
+    if (format & 8) != 0 {
+        v.y_advance = read_i16(b, p)
+        p += 2
+    }
+    if (format & 0x10) != 0 {
+        p += 2
+    }
+    if (format & 0x20) != 0 {
+        p += 2
+    }
+    if (format & 0x40) != 0 {
+        p += 2
+    }
+    if (format & 0x80) != 0 {
+        p += 2
+    }
+    (v, p)
+}
+
+priv fn apply_gpos(face: &SfntFace, glyphs: &mut List<WorkGlyph>, features: &FeatureTags) {
+    let order = [
+        tag4(107, 101, 114, 110), // kern
+        tag4(109, 97, 114, 107), // mark
+        tag4(109, 107, 109, 107), // mkmk
+        tag4(100, 105, 115, 116), // dist
+        tag4(97, 98, 118, 109), // abvm
+        tag4(98, 108, 119, 109), // blwm
+        tag4(99, 117, 114, 115), // curs
+    ]
+    let mut oi: usize = 0
+    while oi < order.len() {
+        if let Option.Some(lookups) = feature_lookups(features, order[oi]) {
+            let mut li: usize = 0
+            while li < lookups.len() {
+                apply_gpos_lookup(face, glyphs, lookups[li])
+                li += 1
+            }
+        }
+        oi += 1
+    }
+}
+
+priv fn apply_gpos_lookup(face: &SfntFace, glyphs: &mut List<WorkGlyph>, lookup_index: u32) {
+    let table = match face.table(TAG_GPOS) {
+        Option.Some(t) => t,
+        Option.None => return,
+    }
+    let b = face.bytes.as_slice()
+    let base = table.offset
+    let lookup_list = base + read_u16(b, base + 8) as usize
+    let count = read_u16(b, lookup_list) as usize
+    if (lookup_index as usize) >= count {
+        return
+    }
+    let lo = lookup_list + read_u16(b, lookup_list + 2 + (lookup_index as usize) * 2) as usize
+    let ltype = read_u16(b, lo)
+    let sub_count = read_u16(b, lo + 4) as usize
+    let mut i: usize = 0
+    while i < glyphs.len() {
+        let mut applied = false
+        let mut si: usize = 0
+        while si < sub_count && si < 64 && !applied {
+            let sub = lo + read_u16(b, lo + 6 + si * 2) as usize
+            let mut real_type = ltype
+            let mut real_sub = sub
+            if ltype == 9 {
+                real_type = read_u16(b, sub + 2)
+                real_sub = sub + read_u32(b, sub + 4) as usize
+            }
+            applied = apply_gpos_subtable(face, glyphs, i, real_type, real_sub)
+            if !applied {
+                si += 1
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn apply_gpos_subtable(face: &SfntFace, glyphs: &mut List<WorkGlyph>, at: usize, ltype: u32, sub: usize): bool {
+    if at >= glyphs.len() {
+        return false
+    }
+    let b = face.bytes.as_slice()
+    if ltype == 1 {
+        let cov = coverage_index(b, sub + read_u16(b, sub + 2) as usize, glyphs[at].gid)
+        if cov < 0 {
+            return false
+        }
+        let format = read_u16(b, sub)
+        let vf = read_u16(b, sub + 4)
+        let (v, _) = if format == 1 {
+            read_value(b, sub + 6, vf)
+        } else {
+            let count = read_u16(b, sub + 6) as usize
+            if (cov as usize) >= count {
+                return false
+            }
+            read_value(b, sub + 8 + (cov as usize) * value_size(vf), vf)
+        }
+        glyphs[at].x_adv += v.x_advance
+        glyphs[at].x_off += v.x_place
+        glyphs[at].y_off += v.y_place
+        true
+    } else if ltype == 2 {
+        if at + 1 >= glyphs.len() {
+            return false
+        }
+        let format = read_u16(b, sub)
+        let cov = coverage_index(b, sub + read_u16(b, sub + 2) as usize, glyphs[at].gid)
+        if cov < 0 {
+            return false
+        }
+        let vf1 = read_u16(b, sub + 4)
+        let vf2 = read_u16(b, sub + 6)
+        let s1 = value_size(vf1)
+        let s2 = value_size(vf2)
+        let mut v1 = ValueRec { x_place: 0, y_place: 0, x_advance: 0, y_advance: 0 }
+        let mut v2 = ValueRec { x_place: 0, y_place: 0, x_advance: 0, y_advance: 0 }
+        let mut found = false
+        if format == 1 {
+            let set_count = read_u16(b, sub + 8) as usize
+            if (cov as usize) >= set_count {
+                return false
+            }
+            let set = sub + read_u16(b, sub + 10 + (cov as usize) * 2) as usize
+            let pair_count = read_u16(b, set) as usize
+            let rec_size = 2 + s1 + s2
+            let mut lo: usize = 0
+            let mut hi: usize = pair_count
+            let second = glyphs[at + 1].gid
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2
+                let rec = set + 2 + mid * rec_size
+                let g = read_u16(b, rec)
+                if second < g {
+                    hi = mid
+                } else if second > g {
+                    lo = mid + 1
+                } else {
+                    let (a, p) = read_value(b, rec + 2, vf1)
+                    let (c, _) = read_value(b, p, vf2)
+                    v1 = a
+                    v2 = c
+                    found = true
+                    break
+                }
+            }
+        } else if format == 2 {
+            let class1 = sub + read_u16(b, sub + 8) as usize
+            let class2 = sub + read_u16(b, sub + 10) as usize
+            let c1_count = read_u16(b, sub + 12) as usize
+            let c2_count = read_u16(b, sub + 14) as usize
+            let cls1 = class_of(b, class1, glyphs[at].gid)
+            let cls2 = class_of(b, class2, glyphs[at + 1].gid)
+            if (cls1 as usize) < c1_count && (cls2 as usize) < c2_count {
+                let rec_size = s1 + s2
+                let base = sub + 16 + ((cls1 as usize) * c2_count + (cls2 as usize)) * rec_size
+                let (a, p) = read_value(b, base, vf1)
+                let (c, _) = read_value(b, p, vf2)
+                v1 = a
+                v2 = c
+                found = true
+            }
+        }
+        if found {
+            glyphs[at].x_adv += v1.x_advance
+            glyphs[at].x_off += v1.x_place
+            glyphs[at].y_off += v1.y_place
+            glyphs[at + 1].x_adv += v2.x_advance
+            glyphs[at + 1].x_off += v2.x_place
+            glyphs[at + 1].y_off += v2.y_place
+            true
+        } else {
+            false
+        }
+    } else if ltype == 4 {
+        apply_mark_base(face, glyphs, at, sub)
+    } else if ltype == 5 {
+        // mark-to-ligature: treat ligature as base using its first anchor
+        false
+    } else if ltype == 6 {
+        // mark-to-mark: attach to previous mark as base
+        apply_mark_base(face, glyphs, at, sub)
+    } else if ltype == 8 {
+        // chain context positioning: run nested lookups at matched positions
+        apply_gpos_context(face, glyphs, at, sub)
+    } else {
+        false
+    }
+}
+
+priv fn apply_mark_base(face: &SfntFace, glyphs: &mut List<WorkGlyph>, at: usize, sub: usize): bool {
+    let b = face.bytes.as_slice()
+    let format = read_u16(b, sub)
+    if format != 1 {
+        return false
+    }
+    let mark_cov = sub + read_u16(b, sub + 2) as usize
+    let mark_idx = coverage_index(b, mark_cov, glyphs[at].gid)
+    if mark_idx < 0 {
+        return false
+    }
+    let base_cov = sub + read_u16(b, sub + 4) as usize
+    let class_count = read_u16(b, sub + 6) as usize
+    let mark_arr = sub + read_u16(b, sub + 8) as usize
+    let base_arr = sub + read_u16(b, sub + 10) as usize
+    let mark_count = read_u16(b, mark_arr) as usize
+    if (mark_idx as usize) >= mark_count || class_count == 0 {
+        return false
+    }
+    let mark_rec = mark_arr + 2 + (mark_idx as usize) * 4
+    let mark_class = read_u16(b, mark_rec) as usize
+    let mark_anchor = mark_arr + read_u16(b, mark_rec + 2) as usize
+    let mx = read_i16(b, mark_anchor + 2)
+    let my = read_i16(b, mark_anchor + 4)
+    // find preceding non-mark base glyph (search backwards in logical order)
+    let mut bi = at
+    let mut found = false
+    let mut bx: i32 = 0
+    let mut by: i32 = 0
+    while bi > 0 {
+        bi -= 1
+        let base_index = coverage_index(b, base_cov, glyphs[bi].gid)
+        if base_index >= 0 {
+            let base_count = read_u16(b, base_arr) as usize
+            if (base_index as usize) < base_count && mark_class < class_count {
+                let rec = base_arr + 2 + ((base_index as usize) * class_count + mark_class) * 2
+                let anchor_rel = read_u16(b, rec)
+                if anchor_rel != 0 {
+                    let anchor = base_arr + anchor_rel as usize
+                    bx = read_i16(b, anchor + 2)
+                    by = read_i16(b, anchor + 4)
+                    found = true
+                }
+            }
+            break
+        }
+    }
+    if !found {
+        return false
+    }
+    // account for pen distance from base to mark
+    let mut pen_delta: i32 = 0
+    let mut k = bi
+    while k < at {
+        pen_delta += glyphs[k].x_adv
+        k += 1
+    }
+    glyphs[at].x_off = bx - mx - pen_delta
+    glyphs[at].y_off = by - my
+    true
+}
+
+priv fn apply_gpos_context(face: &SfntFace, glyphs: &mut List<WorkGlyph>, at: usize, sub: usize): bool {
+    let b = face.bytes.as_slice()
+    let format = read_u16(b, sub)
+    if format != 3 {
+        return false
+    }
+    let mut p = sub + 2
+    let bt_count = read_u16(b, p) as usize
+    p += 2
+    let bt_base = p
+    p += bt_count * 2
+    let in_count = read_u16(b, p) as usize
+    p += 2
+    let in_base = p
+    p += in_count * 2
+    let la_count = read_u16(b, p) as usize
+    p += 2
+    let la_base = p
+    p += la_count * 2
+    let scount = read_u16(b, p) as usize
+    p += 2
+    if in_count == 0 || at + in_count > glyphs.len() || at < bt_count {
+        return false
+    }
+    let mut k: usize = 0
+    while k < bt_count {
+        if coverage_index(b, sub + read_u16(b, bt_base + k * 2) as usize, glyphs[at - 1 - k].gid) < 0 {
+            return false
+        }
+        k += 1
+    }
+    k = 0
+    while k < in_count {
+        if coverage_index(b, sub + read_u16(b, in_base + k * 2) as usize, glyphs[at + k].gid) < 0 {
+            return false
+        }
+        k += 1
+    }
+    k = 0
+    while k < la_count {
+        if at + in_count + k >= glyphs.len() {
+            return false
+        }
+        if coverage_index(b, sub + read_u16(b, la_base + k * 2) as usize, glyphs[at + in_count + k].gid) < 0 {
+            return false
+        }
+        k += 1
+    }
+    // Nested positioning lookups need access to the lookup list; apply only via a deferred simple pass.
+    // Common real fonts use this for mark positioning refinements; skip safely.
+    let _ = scount
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Family: primary face, explicit fallbacks, and bounded lazy system discovery.
+
+priv struct SfntFamily {
+    faces: List<SfntFace>,
+    scale: i32,
+    discover: bool,
+    has_primary: bool,
+    hinting: i32,
+    family_bytes: usize,
+    missing: List<u32>,
+}
+
+SfntFamily {
+    priv fn open(data: [u8], scale: i32, requested_index: u32, discover: bool): Result<SfntFamily, i32> {
+        let face = match SfntFace.open(data, scale, requested_index) {
+            Result.Ok(f) => f,
+            Result.Err(e) => return Result.Err(e),
+        }
+        let bytes = face.bytes.len()
+        let mut faces = List<SfntFace>.new()
+        faces.push(face)
+        Result.Ok(
+            SfntFamily {
+                faces,
+                scale,
+                discover,
+                has_primary: true,
+                hinting: 1,
+                family_bytes: bytes,
+                missing: List<u32>.new(),
+            },
+        )
+    }
+
+    priv fn open_discovery(scale: i32): SfntFamily {
+        SfntFamily {
+            faces: List<SfntFace>.new(),
+            scale,
+            discover: true,
+            has_primary: false,
+            hinting: 1,
+            family_bytes: 0,
+            missing: List<u32>.new(),
+        }
+    }
+
+    priv fn open_system(scale: i32): Result<SfntFamily, i32> {
+        if let Option.Some((data, index)) = system_font(0, scale) {
+            let family = SfntFamily.open(data.as_slice(), scale, index as u32, true)?
+            if family.faces.len() > 0 {
+                let up = family.faces[0].covers(32)
+                let _ = up
+            }
+            Result.Ok(family)
+        } else {
+            Result.Err(2)
+        }
+    }
+
+    priv fn set_hinting(&mut self, mode: i32) {
+        if mode < 0 || mode > 2 {
+            return
+        }
+        self.hinting = mode
+    }
+
+    priv fn details(&self): [i32; 6] {
+        if !self.has_primary || self.faces.is_empty() {
+            return [0; 6]
+        }
+        self.faces[0].details()
+    }
+
+    priv fn name(&self, style: i32): String {
+        if !self.has_primary || self.faces.is_empty() {
+            return String.new()
+        }
+        self.faces[0].name(style)
+    }
+
+    priv fn design_metrics(&self): (u32, [i32; 4]) {
+        if !self.has_primary || self.faces.is_empty() {
+            return (0, [0; 4])
+        }
+        self.faces[0].design_metrics()
+    }
+
+    priv fn metrics_self(&self): (i32, i32) {
+        if self.faces.is_empty() {
+            return (self.scale, self.scale / 4)
+        }
+        self.faces[0].metrics_self()
+    }
+
+    priv fn metrics_at(&self, slot: u32): (i32, i32) {
+        if (slot as usize) < self.faces.len() {
+            self.faces[slot as usize].metrics_self()
+        } else {
+            (0, 0)
+        }
+    }
+
+    priv fn basic_latin(&self): bool {
+        if self.faces.is_empty() {
+            false
+        } else {
+            self.faces[0].basic_latin()
+        }
+    }
+
+    priv fn covers_self(&self, scalar: u32): bool {
+        if self.faces.is_empty() {
+            false
+        } else {
+            self.faces[0].covers(scalar)
+        }
+    }
+
+    priv fn covers_at(&self, slot: u32, scalar: u32): bool {
+        if (slot as usize) < self.faces.len() {
+            self.faces[slot as usize].covers(scalar)
+        } else {
+            false
+        }
+    }
+
+    priv fn find_existing(&self, scalar: u32): Option<u32> {
+        let mut i: usize = 0
+        while i < self.faces.len() {
+            if self.faces[i].covers(scalar) {
+                return Option.Some(i as u32)
+            }
+            i += 1
+        }
+        Option.None
+    }
+
+    priv fn discover_scalar(&mut self, scalar: u32): Option<u32> {
+        if !self.discover || scalar == 0 || format_control(scalar) {
+            return Option.None
+        }
+        let mut mi: usize = 0
+        while mi < self.missing.len() {
+            if self.missing[mi] == scalar {
+                return Option.None
+            }
+            mi += 1
+        }
+        if self.missing.len() >= MAX_DISCOVERIES {
+            return Option.None
+        }
+        self.missing.push(scalar)
+        if self.faces.len() >= MAX_FALLBACKS + (if self.has_primary { 1 } else { 0 }) {
+            return Option.None
+        }
+        if let Option.Some((data, index)) = system_font(scalar, self.scale) {
+            if data.len() > MAX_FILE - self.family_bytes {
+                return Option.None
+            }
+            match SfntFace.open(data.as_slice(), self.scale, index as u32) {
+                Result.Ok(face) => {
+                    if face.covers(scalar) {
+                        self.family_bytes += face.bytes.len()
+                        self.faces.push(face)
+                        return Option.Some((self.faces.len() - 1) as u32)
+                    }
+                }
+                Result.Err(_) => {}
+            }
+        }
+        Option.None
+    }
+
+    priv fn select_slot(&mut self, scalar: u32): u32 {
+        if self.covers_self(scalar) {
+            return 0
+        }
+        let mut i: usize = if self.has_primary { 1 } else { 0 }
+        while i < self.faces.len() {
+            if self.faces[i].covers(scalar) {
+                return i as u32
+            }
+            i += 1
+        }
+        if let Option.Some(slot) = self.discover_scalar(scalar) {
+            return slot
+        }
+        if self.has_primary {
+            0
+        } else {
+            u32.MAX
+        }
+    }
+
+    priv fn ensure_slot(&mut self, scalar: u32): Option<u32> {
+        if self.covers_self(scalar) {
+            return Option.Some(0)
+        }
+        if let Option.Some(slot) = self.find_existing(scalar) {
+            return Option.Some(slot)
+        }
+        self.discover_scalar(scalar)
+    }
+
+    priv fn had_glyph(&mut self, scalar: u32): bool {
+        if self.covers_self(scalar) {
+            return true
+        }
+        if self.find_existing(scalar).is_some() {
+            return true
+        }
+        if let Option.Some(slot) = self.discover_scalar(scalar) {
+            let _ = slot
+            return true
+        }
+        false
+    }
+
+    priv fn add_index(&mut self, data: [u8], face_index: u32): i32 {
+        if face_index > 65535 {
+            return 4
+        }
+        if data.is_empty() {
+            return 2
+        }
+        if self.faces.len() >= MAX_FALLBACKS + (if self.has_primary { 1 } else { 0 })
+            || data.len() > MAX_FILE - self.family_bytes {
+            return 3
+        }
+        match SfntFace.open(data, self.scale, face_index) {
+            Result.Ok(face) => {
+                self.family_bytes += face.bytes.len()
+                self.faces.push(face)
+                0
+            }
+            Result.Err(status) => status,
+        }
+    }
+
+    priv fn item(&mut self, scalar: u32, previous: u32): u64 {
+        let script = script_of(scalar)
+        if script == 0 || script == tag4(100, 101, 118, 50) || script == tag4(100, 101, 118, 97) {
+            // keep as is
+        }
+        if script == 0 {
+            // Common and inherited scalars join an adjacent script when possible.
+            if previous != 0 && (previous as usize) < self.faces.len() && self.faces[previous as usize].covers(scalar) {
+                return previous as u64
+            }
+        }
+        let slot = self.select_slot(scalar)
+        ((script as u64) << 32) | (slot as u64)
+    }
+
+    priv fn shape_at(&mut self, slot: u32, text: str, rtl: bool): Option<ShapeResult> {
+        if (slot as usize) >= self.faces.len() {
+            return Option.None
+        }
+        Option.Some(self.faces[slot as usize].shape(text, rtl))
+    }
+
+    priv fn shapes_cluster_at(&mut self, slot: u32, text: str, rtl: bool): bool {
+        if (slot as usize) >= self.faces.len() {
+            return false
+        }
+        let result = self.faces[slot as usize].shape(text, rtl)
+        if result.glyphs.is_empty() {
+            return false
+        }
+        let mut i: usize = 0
+        while i < result.glyphs.len() {
+            if result.glyphs[i].id == 0 {
+                return false
+            }
+            i += 1
+        }
+        true
+    }
+
+    priv fn mark(&mut self, preferred: u32, scalar: u32, text: str, rtl: bool): u32 {
+        if (preferred as usize) > self.faces.len() {
+            return preferred
+        }
+        if !self.has_primary || (self.faces.len() == 1 && !self.discover) {
+            if self.covers_at(preferred, scalar) {
+                return 0xFFFFFFFF
+            }
+            if !self.discover && self.faces.len() <= 1 {
+                return 0xFFFFFFFF
+            }
+        }
+        if format_control(scalar) || self.covers_at(preferred, scalar) {
+            return 0xFFFFFFFF
+        }
+        if self.shapes_cluster_at(preferred, text, rtl) {
+            return preferred
+        }
+        let mut slot: usize = 0
+        while slot <= self.faces.len() {
+            if (slot as u32) != preferred && slot < self.faces.len() && self.shapes_cluster_at(slot as u32, text, rtl) {
+                return slot as u32
+            }
+            slot += 1
+        }
+        let count = self.faces.len()
+        if self.discover {
+            let _ = self.discover_scalar(scalar)
+            let new_len = self.faces.len()
+            if new_len > count && self.shapes_cluster_at((new_len - 1) as u32, text, rtl) {
+                return (new_len - 1) as u32
+            }
+        }
+        preferred
+    }
+
+    priv fn bitmap(&self, id: u32): Option<(usize, usize, i32, i32, List<u8>)> {
+        let slot = id >> 24
+        let gid = id & 0x00FFFFFF
+        if (slot as usize) < self.faces.len() {
+            self.faces[slot as usize].rasterize(gid)
+        } else {
+            Option.None
+        }
+    }
+
+    priv fn bitmap_slot(&self, slot: u32, gid: u32): Option<(usize, usize, i32, i32, List<u8>)> {
+        if (slot as usize) < self.faces.len() {
+            self.faces[slot as usize].rasterize(gid)
+        } else {
+            Option.None
+        }
+    }
+}
+
+priv fn system_font(scalar: u32, scale: i32): Option<(List<u8>, i32)> {
+    let candidates = system_candidates(scalar)
+    let mut i: usize = 0
+    while i < candidates.len() && i < 16 {
+        if let Option.Some(bytes) = read_font_file(candidates[i].as_str()) {
+            if scalar == 0 {
+                if let Result.Ok(_) = SfntFace.open(bytes.as_slice(), scale, 0) {
+                    return Option.Some((bytes, 0))
+                }
+                i += 1
+                continue
+            }
+            // For collections, pick the first face that covers the scalar (bounded scan).
+            let magic = read_u32(bytes.as_slice(), 0)
+            if magic == 0x74746366 {
+                let n = read_u32(bytes.as_slice(), 8)
+                let limit: u32 = if n > 16 { 16 } else { n }
+                let mut idx: u32 = 0
+                while idx < limit {
+                    if let Result.Ok(face) = SfntFace.open(bytes.as_slice(), scale, idx) {
+                        if face.covers(scalar) {
+                            return Option.Some((bytes, idx as i32))
+                        }
+                    }
+                    idx += 1
+                }
+            } else if let Result.Ok(face) = SfntFace.open(bytes.as_slice(), scale, 0) {
+                if face.covers(scalar) {
+                    return Option.Some((bytes, 0))
+                }
+            }
+        }
+        i += 1
+    }
+    Option.None
+}
+
+// Kept public to the package for the native bridge fallback mapping.
+priv fn explicit_provider_override(): bool {
+    for key in ["CARROT_HARFBUZZ_LIBRARY", "CARROT_FREETYPE_LIBRARY"] {
+        if let Option.Some(value) = env.get_bytes(key) {
+            if !value.is_empty() {
+                return true
+            }
+        }
+    }
+    false
+}

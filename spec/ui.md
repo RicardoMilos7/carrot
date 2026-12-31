@@ -202,8 +202,10 @@ and refuses copy and cut. The model still owns sensitive text; do not log it.
 single-line preview. Layout and paint shape at most the first 4096 bytes
 of source, stopping before a split grapheme or hard line break. When the
 preview is shortened, the shaped logical suffix U+2026 appears at the
-visual trailing edge. Width is checked at the active font and device scale.
-If the mark cannot fit, no partial glyph is drawn. The original label,
+visual trailing edge. Width is checked at the active font and device scale,
+with half a physical pixel of snapping slack so a fitting label (including a
+right-aligned or centered one) is not shortened at fractional DPI. If the mark
+cannot fit, no partial glyph is drawn. The original label,
 accessible name and live text stay intact. The default is off. Rich text,
 editors, selectable and secret content are unaffected. Regressions and the
 CPU/GPU reference are in `text_overflow_tests.ct`.
@@ -256,8 +258,9 @@ native windows use, and `DriverOptions.desktop(scale, theme)` requests system
 fonts; both set an explicit palette without querying a display or changing the
 default profile. Layout/editors and renderer share the same `TextFace`, and
 the tree takes the palette's reduced-motion preference. System fonts fall back
-to Carrot Sans when the optional provider is unavailable, so portable pixel
-goldens should use Carrot Mono (the default) or Carrot Sans. Native window and font-provider verification remains
+to Carrot Sans when system face discovery is unavailable (including a failed
+explicit provider override), so portable pixel goldens should use Carrot Mono
+(the default) or Carrot Sans. Native window and font-provider verification remains
 separate from these synthetic configuration tests.
 There is no native window or OS message queue. `find_text`, `find_role` and
 `find_key` return stable IDs; `bounds(id)` and `semantics().get(id)` observe the
@@ -348,14 +351,22 @@ reports an unavailable choice without substituting a family. No catalog
 enumeration, native dialog, or font loading happens in the picker itself.
 
 VideoSurface accepts caller-owned, decoded RGBA8 frames from an optional
-local media provider. It keeps at most three queued frames and one displayed
-frame, each no larger than 4 MiB. The caller drives elapsed time and observes
-available queue capacity; a full queue does not discard an unseen frame.
-Seek returns a generation ticket and rejects results from prior generations.
-The provider supplies the frame covering the requested position, including
-when paused. An app can drive this from a monotonic or audio clock; the module
-does not ship codecs, access files, stream over the network, play audio, or
-make a hardware synchronization guarantee.
+local media provider. `VideoSurface.new()` keeps at most three queued frames
+and one displayed frame, each no larger than 4 MiB (at most 16 MiB resident).
+`VideoSurface.with_budget(max_bytes)` opts into an explicit total resident
+budget shared by queued and displayed frames; a zero budget returns
+`VideoSurfaceError.InvalidBudget`. Frame sizes use checked width x height x 4
+multiplication without overflow. A frame larger than the surface limit is
+`VideoOffer.InvalidFrame`; a valid frame that does not fit the remaining
+resident budget is `VideoOffer.Full` without discarding accepted frames. The
+caller drives elapsed time and observes available queue capacity and
+`retained_bytes()`; a full queue or exhausted byte budget is backpressure, not
+a dropped unseen frame. Seek returns a generation ticket, clears queued and
+displayed pixel storage from the budget, and rejects results from prior
+generations. The provider supplies the frame covering the requested position,
+including when paused. An app can drive this from a monotonic or audio clock;
+the module does not ship codecs, access files, stream over the network, play
+audio, or make a hardware synchronization guarantee.
 
 ## UI8. Compound widgets
 
@@ -453,6 +464,11 @@ remain alive during unmount callbacks; resources are released on return.
   is painted, hit and announced once. Outside a scroll view, or in a row or a
   grid, it has no effect. Virtual lists and tables own their rows and need
   their own headings (`sticky_tests.ct`).
+- **Table virtual rows (#2281).** `DataTable` exposes hidden columns, multi-row
+  selection, tree rows, a draggable virtual scrollbar, and `row_count` /
+  `row_index` semantics for virtualized tables. Rules and tests are in
+  `ui-data.md` (`DW4a`-`DW4d`); platform projection is described in
+  `ui-platform.md`. `data_table_advanced_tests.ct` covers the behavior.
 - **Container widths (#1868).** `adaptive([t0, t1, ...], |class| element)`
   chooses content from the container's own content width, not the window's.
   `class` counts the thresholds reached: 0 below the first, 1 from exactly
@@ -489,7 +505,10 @@ remain alive during unmount callbacks; resources are released on return.
   the hovered one; the nearest declaration wins, up to the modal root or a
   popover. `Runner`, `WindowSet`, `NativeRunner` and the browser runner apply
   `Tree.cursor()` when it changes and otherwise leave the window's cursor alone
-  (`cursor_tests.ct`).
+  (`cursor_tests.ct`). `Desktop.set_cursor_visible` hides or shows the pointer
+  over one window while keeping its selected shape and other windows unchanged;
+  pointer exit, focus loss and window teardown restore visibility
+  (`desktop_cursor_tests.ct`).
 - **Escape order (#1799).** One Escape press goes to the first owner in this
   order and never to two: IME composition, an open editor menu, the active
   modal or popover (through its dismissal policy), a visible tooltip, and
@@ -661,9 +680,14 @@ Issues #2000, #2001 and #2002.
   (`contrast_audit_tests.ct`).
 - **Text face.** `TextFace.Embedded` (Carrot Mono) is the headless default.
   Native windows use `TextFace.Sans`, Carrot Sans, embedded Inter 4.1 in three
-  weights; it needs no provider and never warns. `TextFace.System` asks for the
-  platform font and falls back to Carrot Sans with a single warning. Control
-  labels are Medium (`render_fonts_tests.ct`, `driver_options_tests.ct`).
+  weights; its own glyphs need no provider and it never warns. Scripts Carrot
+  Sans and Carrot Mono lack (Arabic, CJK, Devanagari, Thai and others) are
+  drawn from lazily discovered system faces in the same line through the
+  built-in sfnt engine (or the optional providers when present), widening the
+  line metrics to the fallback face. `TextFace.System` asks for the platform
+  font and falls back to Carrot Sans with a single warning when even built-in
+  discovery fails. Control labels are Medium (`render_fonts_tests.ct`,
+  `driver_options_tests.ct`).
 - **Marks at the device size.** Built-in icons, check marks, icon-button glyphs
   and focus outlines are rasterized at their exact physical size and copied 1:1:
   the square is snapped to whole device pixels at every scale, with no

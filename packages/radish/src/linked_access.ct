@@ -16,6 +16,8 @@ c {
     priv fn accesskit_node_set_selected()
     priv fn accesskit_node_set_expanded()
     priv fn accesskit_node_set_level()
+    priv fn accesskit_node_set_row_count()
+    priv fn accesskit_node_set_row_index()
     priv fn accesskit_node_set_modal()
     priv fn accesskit_node_set_toggled()
     priv fn accesskit_node_set_scroll_x()
@@ -68,6 +70,8 @@ priv unsafe fn linked_accesskit_symbol(name: str): CPtr<CVoid> {
         "accesskit_node_set_selected" => accesskit_node_set_selected as CPtr<CVoid>,
         "accesskit_node_set_expanded" => accesskit_node_set_expanded as CPtr<CVoid>,
         "accesskit_node_set_level" => accesskit_node_set_level as CPtr<CVoid>,
+        "accesskit_node_set_row_count" => accesskit_node_set_row_count as CPtr<CVoid>,
+        "accesskit_node_set_row_index" => accesskit_node_set_row_index as CPtr<CVoid>,
         "accesskit_node_set_modal" => accesskit_node_set_modal as CPtr<CVoid>,
         "accesskit_node_set_toggled" => accesskit_node_set_toggled as CPtr<CVoid>,
         "accesskit_node_set_scroll_x" => accesskit_node_set_scroll_x as CPtr<CVoid>,

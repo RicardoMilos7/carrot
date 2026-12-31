@@ -37,7 +37,9 @@ cross-builds any supported host/mobile `--target <triple>` output form):
 and artifact names, failed/missing builds and refused overwrites.
 `tests/check_provider.py --library <file>` smoke-loads a built host library and
 creates and releases an instance; the WebGPU workflow runs it on Linux, macOS
-and Windows.
+and Windows. On macOS it also checks that the dylib's install name is
+`@rpath/libwgpu_native.dylib`, which the crate's `build.rs` sets on Apple
+targets so the library is relocatable.
 
 No network download is performed by the installer and nothing is built when
 Carrot compiles an ordinary program. Building the provider requires Cargo and
@@ -49,7 +51,11 @@ the executable, in `lib/`, in `providers/`, in `CARROT_HOME/lib/`, in
 `~/.local/state/carrot/lib/`, and in installed toolchains.
 `CARROT_WGPU_LIBRARY` remains available as an explicit override that points
 at a specific library file. The library is loaded with platform loader calls
-from the pure Carrot bridge in `src/ffi.ct`.
+from the pure Carrot bridge in `src/ffi.ct`. Missing-provider and
+ABI-mismatch diagnostics name Carrot's provider (`carrot_gpu_provider`) and
+point to `packages/gpu/tools/provider.py` or a matching `CARROT_WGPU_LIBRARY`;
+the upstream v29.0.1.1 archive lacks required entry points such as
+`wgpuInstanceGetLastError`.
 
 The headers remain the bindgen inputs. Regenerate the checked-in modules from
 a Linux x86-64 checkout with:

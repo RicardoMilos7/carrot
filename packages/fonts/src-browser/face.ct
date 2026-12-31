@@ -5,6 +5,19 @@ priv use unicode
 priv use bitmap.empty_bitmap
 priv use fonts.{Bitmap, ColorBitmap, FontDesignMetrics, FontError, FontInfo, FontMetrics, GlyphRun, Hinting}
 
+priv struct ShapeGlyph : Copy {
+    id: u32,
+    cluster: u32,
+    dx: i32,
+    x_offset: i32,
+    y_offset: i32,
+}
+
+priv struct ShapeResult {
+    glyphs: List<ShapeGlyph>,
+    width: i64,
+}
+
 priv struct Face {
     basic_latin: bool,
     hinting: Hinting,
@@ -98,6 +111,20 @@ Face {
     }
 
     fn rasterize(&self, _id: u32): Bitmap {
+        empty_bitmap()
+    }
+
+    fn enable_system_fallback(&mut self, _size: f64) {}
+    fn sans_has_glyph(&self, _ch: char): bool {
+        false
+    }
+    fn sans_slot(&self, _scalar: u32): u32 {
+        0
+    }
+    fn sans_shape(&self, _slot: u32, _text: str, _rtl: bool): Option<(ShapeResult, i32, i32)> {
+        Option.None
+    }
+    fn system_bitmap(&self, _slot: u32, _gid: u32): Bitmap {
         empty_bitmap()
     }
 }

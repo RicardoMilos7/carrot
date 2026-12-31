@@ -6,6 +6,18 @@ priv use render_text.TextAtlas
 
 priv const BYTE_LIMIT: usize = 4096
 
+// Layout snaps box edges to physical pixels, so a box that does not start at
+// the row's left edge can be fractionally narrower than the shaped advance it
+// was measured from. Accept half a physical pixel of snapping slack plus f64
+// roundoff, while keeping the tolerance below one pixel so a genuinely
+// overflowing label or mark still truncates. Widths, heights and sizes are all
+// physical pixels.
+priv const FIT_TOLERANCE: f64 = 0.5 + 0.000000001
+
+priv fn fits(measured: f64, room: f64): bool {
+    measured <= room + FIT_TOLERANCE
+}
+
 priv fn preview_end(text: str): usize {
     if text.len() > BYTE_LIMIT {
         unicode.previous_grapheme(text, BYTE_LIMIT + 1)
@@ -32,8 +44,8 @@ priv fn first_line_end(text: str): usize {
 // The input is already bounded and the marker fits. Shape the combined
 // candidate as one run, so kerning, fallback and bidi apply to the mark too.
 priv fn fit_tail(atlas: &mut TextAtlas, raw: str, size: f64, width: f64, height: f64, mark: f64): String {
-    let cut = atlas.fit_line(raw, size, width - mark)
-    if cut.width + mark <= width && cut.end > 0 {
+    let cut = atlas.fit_line(raw, size, width - mark + FIT_TOLERANCE)
+    if fits(cut.width + mark, width) && cut.end > 0 {
         let prefix = raw[0..cut.end].trim_end()
         // If the cut removed the first strong character (e.g. "123 שלום"),
         // automatic bidi would now put the marker to the right of the digits.
@@ -44,7 +56,7 @@ priv fn fit_tail(atlas: &mut TextAtlas, raw: str, size: f64, width: f64, height:
             format("{}…", prefix)
         }
         let (w, h) = atlas.metrics(combined.as_str(), size)
-        if w <= width && h <= height {
+        if fits(w, width) && fits(h, height) {
             return combined
         }
     }
@@ -55,11 +67,11 @@ priv fn fit_tail(atlas: &mut TextAtlas, raw: str, size: f64, width: f64, height:
 // Width and size are both physical, as in TextAtlas.line after DPI scaling.
 priv fn shortened_label(atlas: &mut TextAtlas, text: str, size: f64, width: f64): Option<String> {
     let end = first_line_end(text)
-    if end == text.len() && atlas.metrics(text, size).0 <= width {
+    if end == text.len() && fits(atlas.metrics(text, size).0, width) {
         return Option.None
     }
     let (mark, _) = atlas.metrics("…", size)
-    if mark > width {
+    if !fits(mark, width) {
         return Option.Some(String.new())
     }
     Option.Some(fit_tail(atlas, text[0..end], size, width, f64.INFINITY, mark))

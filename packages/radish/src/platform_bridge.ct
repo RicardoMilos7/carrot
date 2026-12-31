@@ -28,6 +28,8 @@ c {
         width: f64,
         height: f64,
         level: usize,
+        row_count: usize,
+        row_index: usize,
     ): i32
     priv fn carrot_ui_access_range(id: u32, minimum: f64, maximum: f64, step: f64)
     priv fn carrot_ui_access_scroll(id: u32, x: f64, y: f64, xmax: f64, ymax: f64, enabled: i32)
@@ -48,6 +50,8 @@ c {
         width: f64,
         height: f64,
         level: usize,
+        row_count: usize,
+        row_index: usize,
     ): i32
     priv fn carrot_ui_native_access_range(id: u64, minimum: f64, maximum: f64, step: f64)
     priv fn carrot_ui_native_access_scroll(id: u64, x: f64, y: f64, xmax: f64, ymax: f64, enabled: i32)
@@ -267,6 +271,8 @@ priv fn role_number(role: Role): i32 {
         Role.MenuItemCheckbox => 34,
         Role.MenuItemRadio => 35,
         Role.Status => 36,
+        Role.TreeGrid => 37,
+        Role.ScrollBar => 38,
     }
 }
 
@@ -302,6 +308,7 @@ priv fn properties(node: &AccessNode): u32 {
             flags = flags | 4096
         }
         if (node.role == Role.TreeItem && node.can_focus)
+            || (node.role == Role.Row && node.can_activate)
             || ((node.role == Role.ComboBox || node.role == Role.Button) && node.can_activate) {
             flags = flags | 8192
         }
@@ -314,6 +321,12 @@ priv fn properties(node: &AccessNode): u32 {
     }
     if node.number.is_some() {
         flags = flags | 128
+    }
+    if node.row_count.is_some() {
+        flags = flags | 65536
+    }
+    if node.row_index.is_some() {
+        flags = flags | 131072
     }
     flags
 }
@@ -347,6 +360,10 @@ AccessProjection {
         let flags = properties(n) | (if invalid { 16384 } else { 0 }) | (if not_modal { 32768 } else { 0 })
         let number = n.number.unwrap_or(0.0)
         let level = n.level.unwrap_or(0)
+        let row_count = n.row_count.unwrap_or(0)
+        // AccessKit's grid indices are zero-based (UI Automation); the public
+        // Radish snapshot keeps one-based aria-rowindex values.
+        let row_index = n.row_index.unwrap_or(1).saturating_sub(1)
         unsafe {
             match self {
                 AccessProjection.Desktop(id) =>
@@ -365,6 +382,8 @@ AccessProjection {
                         bounds.width * scale,
                         bounds.height * scale,
                         level,
+                        row_count,
+                        row_index,
                     ) !=
                     0,
                 AccessProjection.Native(id) =>
@@ -383,6 +402,8 @@ AccessProjection {
                         bounds.width * scale,
                         bounds.height * scale,
                         level,
+                        row_count,
+                        row_index,
                     ) !=
                     0,
             }

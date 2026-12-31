@@ -784,6 +784,7 @@ impl Server {
                 Json::obj().with("globPattern", "**/carrot.foreign.lock"),
                 Json::obj().with("globPattern", "**/rust/*/{editor.json,rust.key,bindings.ct}"),
                 Json::obj().with("globPattern", "**/rust-src/*.ct"),
+                Json::obj().with("globPattern", "**/build.key"),
                 Json::obj().with("globPattern", "**/.carrot/config.toml"),
                 Json::obj().with("globPattern", "**/target/carrot/foreign/v1/*/index.json"),
             ]);
@@ -946,6 +947,10 @@ impl Server {
         let file = Path::new(path);
         // A verified generated source can be outside the package (custom target directory).
         if let Some(i) = self.packages.iter().position(|p| p.foreign.modules.contains_key(path)) {
+            self.touch_package(i);
+            return Some(i);
+        }
+        if let Some(i) = self.packages.iter().position(|p| p.is_build_generated(path)) {
             self.touch_package(i);
             return Some(i);
         }
@@ -1137,6 +1142,18 @@ impl Server {
                 }
             }
             if rust_artifact && name != Some(lockfile::FILE_NAME) {
+                continue;
+            }
+            // Generated modules, their build keys, scripts, and target configuration refresh the package after
+            // revalidating the build output instead of applying a partial text change.
+            let mut build_artifact = false;
+            for p in &self.packages {
+                if p.owns_build_output(&key) {
+                    reload.insert(p.root.clone());
+                    build_artifact = true;
+                }
+            }
+            if build_artifact && name != Some(lockfile::FILE_NAME) {
                 continue;
             }
             let artifact = foreign_cache::project_for_artifact(&path);

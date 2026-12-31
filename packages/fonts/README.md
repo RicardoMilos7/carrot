@@ -76,9 +76,29 @@ a replacement glyph. Explicit OpenType loading from bytes and strict
 system-font lookup return `FontError.BackendUnavailable`; reading a font
 from an OS path is not a browser capability.
 
+## Built-in sfnt engine (no installed libraries needed)
+
+When HarfBuzz and FreeType are not installed and no explicit provider override is set, `packages/fonts/src/sfnt.ct`
+opens TrueType, OpenType CFF and TTC/OTC fonts directly from Carrot. A plain Windows or macOS desktop therefore
+has working `Font.from_bytes`, `Font.open`, `Font.system` and `Font.system_checked` without any DLL or dylib to
+install: it reads the platform's installed font files and shapes Latin ligatures and kerning, Arabic joining and
+lam-alef, Devanagari conjuncts and matras, and GPOS mark placement, then rasterizes TrueType and CFF outlines with
+antialiased coverage. `Font.system` discovers script faces from the Windows fonts directory (`segoeui.ttf`,
+`tahoma.ttf`, `Nirmala.ttc`, `LeelawUI.ttf`, `YuGothM.ttc`, `msyh.ttc`, `malgun.ttf` and others), macOS system
+paths, or Linux Noto/DejaVu/Liberation paths. `Font.sans` uses the same discovery for scalars neither Carrot Sans
+nor Carrot Mono covers, so Arabic, CJK, Devanagari and Thai text appears in the same line with `TextFace.Sans` and
+in Radish `TextAtlas`; metrics expand to the fallback face's ascent/descent and the glyph ids stay local to the
+font. The built-in engine does not implement COLR color glyphs (`rasterize_color` returns `None`), hinting programs
+(its masks are exact outlines), variable instances or the complete set of OpenType script rules; install the
+optional providers below for those.
+
+An explicit nonempty `CARROT_HARFBUZZ_LIBRARY` or `CARROT_FREETYPE_LIBRARY` that fails to load still fails closed
+with `BackendUnavailable` and does not fall through to the built-in engine. The browser target keeps its embedded
+Carrot Mono face and cannot read desktop font files.
+
 ## Native fonts
 
-The `fonts` package loads HarfBuzz and FreeType 2 at runtime directly from Carrot (`src/native.ct`). Applications using `Font.system`, `Font.open`
+The `fonts` package can also load HarfBuzz and FreeType 2 at runtime directly from Carrot (`src/native.ct`). When both libraries are available those providers take priority over the built-in sfnt engine. Applications using `Font.system`, `Font.open`
 or `Font.from_bytes` can use dynamically loaded HarfBuzz and FreeType 2. On Linux the corresponding shared objects
 are `libharfbuzz.so.0` and `libfreetype.so.6`. Fontconfig is optional. On macOS the bridge checks the normal loader
 and Homebrew paths for `libharfbuzz.0.dylib` and `libfreetype.6.dylib`. On Windows put `harfbuzz.dll` and
@@ -104,11 +124,14 @@ required licenses. No Carrot build or runtime downloads these libraries. Radish'
 Use its allowlisted Windows `loader_name` aliases when dependencies import `libharfbuzz-0.dll`/`libfreetype-6.dll`;
 do not arbitrarily rename DLL dependencies. See the [desktop packaging guide](https://github.com/RicardoMilos7/carrot/blob/main/website/src/content/docs/radish/docs/desktop.md).
 
-Run from the repo root:
+Run from the repo root. The vectors now run on desktop builds through the built-in engine even with no
+HarfBuzz or FreeType installed; set `CARROT_FONTS_REQUIRE_NATIVE=1` only when you want to require the optional
+libraries:
 
 ```sh
 carrot test packages/fonts
-CARROT_FONTS_REQUIRE_NATIVE=1 carrot run tests/s3_fonts/vectors
+carrot run tests/s3_fonts/vectors
+CARROT_FONTS_REQUIRE_NATIVE=1 carrot run tests/s3_fonts/vectors   # optional provider check
 ```
 
 The test fonts are not bundled in applications. Reproduce the TrueType subsets and original CFF fixture with

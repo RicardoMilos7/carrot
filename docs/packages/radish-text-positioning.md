@@ -103,5 +103,6 @@ CARROT_UI_REQUIRE_GPU=1 CARROT_UI_TEST_BACKEND=gl carrot run --release packages/
 CARROT_UI_REQUIRE_GPU=1 CARROT_UI_TEST_BACKEND=gl carrot test --release --lib packages/radish
 ```
 
-Configure the pinned wgpu provider as documented in the renderer guide before
+Configure Carrot's wgpu provider (`carrot_gpu_provider`, built with
+`packages/gpu/tools/provider.py`) as documented in the renderer guide before
 requiring GPU. The fixture license remains `tests/s3_fonts/vectors/LICENSE-NOTO.txt`.

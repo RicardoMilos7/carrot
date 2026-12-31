@@ -80,6 +80,38 @@ samples (`VideoWriter`), makes thumbnails and GIFs, copies streams between conta
 graphs, subtitles, and FFmpeg's C API (`video.raw`) for the rest. FFmpeg has its own license, the LGPL or the GPL, which
 applies if you ship its libraries.
 
+## Play a local file
+
+`PlaybackSession` is a bounded, clock-driven player for the pictures and sound of a local file. It does not require
+Radish or an audio device: the caller advances the clock from its audio sink and takes RGBA pictures with millisecond
+timestamps, ready for a Radish `VideoSurface`. Open asynchronously with `open_async`, control the clock with
+`play`/`pause`/`resume`, seek with `seek` (which flushes both queues and makes earlier frames stale), and poll
+`take_event` for end and error notifications. Silent files play too.
+
+```carrot
+use video.{PlaybackOptions, PlaybackSession}
+
+fn main() {
+    match PlaybackSession.open_with("holiday.mp4", PlaybackOptions.default()) {
+        Result.Ok(mut session) => {
+            if let Result.Ok(()) = session.play() {
+                if let Option.Some(frame) = session.take_due_frame() {
+                    println("first picture at {} ms", frame.pts_ms)
+                }
+                if let Option.Some(block) = session.take_audio() {
+                    let _ = session.advance_frames(block.frames())
+                }
+            }
+        }
+        Result.Err(e) => println("{e}"),
+    }
+}
+```
+
+Decoded pictures can also feed Radish: `VideoSurface.new()` accepts frames up to
+4 MiB each, while `VideoSurface.with_budget(bytes)` sets an explicit total resident budget for full-resolution 1080p or
+4K playback; see [present decoded video frames](/radish/docs/rendering/#present-decoded-video-frames).
+
 ## Decode and draw
 
 - [`images`](/api/images/index.html) — decode, resize, and encode images, including progressive and multi-scan

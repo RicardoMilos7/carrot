@@ -5,7 +5,7 @@ const validRoles = new Set([
     "separator", "tablist", "menu", "tooltip", "dialog", "textbox", "list", "listbox",
     "table", "tree", "combobox", "menuitem", "tab", "menubar", "listitem", "rowgroup",
     "row", "columnheader", "cell", "treeitem", "option", "spinbutton", "menuitemcheckbox",
-    "menuitemradio", "heading", "status",
+    "menuitemradio", "heading", "status", "treegrid", "scrollbar",
 ]);
 const maxNodes = 8192;
 const roleAliases = {label: "text", progress: "progressbar", image: "img", radiobutton: "radio",
@@ -75,6 +75,8 @@ export function createAccessibility(document, dispatch, label) {
             attr(child, "aria-selected", typeof n.selected === "boolean" ? n.selected : null);
             attr(child, "aria-expanded", typeof n.expanded === "boolean" ? n.expanded : null);
             attr(child, "aria-level", Number.isFinite(n.level) ? n.level : null);
+            attr(child, "aria-rowcount", Number.isInteger(n.rowCount) ? n.rowCount : null);
+            attr(child, "aria-rowindex", Number.isInteger(n.rowIndex) ? n.rowIndex : null);
             attr(child, "aria-live", n.live ? "polite" : null);
             attr(child, "aria-valuenow", Number.isFinite(n.number) ? n.number : null);
             attr(child, "aria-valuemin", Number.isFinite(n.minimum) ? n.minimum : null);

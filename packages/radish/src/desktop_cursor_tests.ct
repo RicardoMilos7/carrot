@@ -1,0 +1,170 @@
+//! Per-window pointer visibility for Desktop and own-loop apps.
+priv use std.env
+priv use std.target.{Os, os}
+
+priv use window.{CursorIcon, RawWindowHandle, WindowError}
+
+priv use events.Input
+priv use platform.{Desktop, NativeSurface}
+priv use platform_events.{DesktopAction, next_event}
+
+c {
+    priv fn carrot_ui_headless_cursor(id: u32, out: CPtr<i32>): i32
+    priv fn carrot_ui_headless_last_cursor(id: u32, out: CPtr<i32>): i32
+    priv fn carrot_ui_headless_event(id: u32, kind: i32, a: i32): i32
+    priv fn SendMessageW(hwnd: usize, msg: u32, wparam: usize, lparam: isize): isize
+    priv fn GetCursor(): usize
+}
+
+priv fn cursor_state(id: u32): (i32, i32) {
+    let mut state: [i32; 2] = [0; 2]
+    assert_eq(unsafe { carrot_ui_headless_cursor(id, (&mut state[0]) as CPtr<i32>) }, 1)
+    (state[0], state[1])
+}
+
+priv fn last_cursor(id: u32): (i32, i32) {
+    let mut state: [i32; 2] = [0; 2]
+    assert_eq(unsafe { carrot_ui_headless_last_cursor(id, (&mut state[0]) as CPtr<i32>) }, 1)
+    (state[0], state[1])
+}
+
+priv fn drain_cursor_events() {
+    while next_event(0).is_some() {}
+}
+
+priv fn win32_set_cursor(hwnd: u64) {
+    let _ = unsafe { SendMessageW(hwnd as usize, 0x0020, hwnd as usize, 0x02000001 as isize) }
+}
+
+#[
+    only_if(env: "CARROT_UI_TEST_DESKTOP"),
+    pass_env("CARROT_WINDOW_BACKEND"),
+]
+test "desktop cursor visibility keeps the shape and restores on leave, focus loss and close" {
+    if (env.get("CARROT_WINDOW_BACKEND") orelse String.new()) != "headless" {
+        return Result.Ok(())
+    }
+    let mut host = Desktop.open("Cursor visibility", 160, 90).unwrap()
+    let id = host.id().raw as u32
+    drain_cursor_events()
+    assert_eq(cursor_state(id), (0, 1))?
+    host.set_cursor(CursorIcon.Pointer).unwrap()
+    assert_eq(cursor_state(id), (1, 1))?
+    host.set_cursor_visible(false).unwrap()
+    assert_eq(cursor_state(id), (1, 0))?
+    // Changing the shape while hidden keeps it hidden.
+    host.set_cursor(CursorIcon.Text).unwrap()
+    assert_eq(cursor_state(id), (2, 0))?
+    host.set_cursor_visible(true).unwrap()
+    assert_eq(cursor_state(id), (2, 1))?
+
+    // Pointer leave restores visibility with the selected shape.
+    host.set_cursor_visible(false).unwrap()
+    assert_eq(cursor_state(id), (2, 0))?
+    assert_eq(unsafe { carrot_ui_headless_event(id, 10, 0) }, 1)?
+    let leave = next_event(0).unwrap()
+    assert_eq(leave.window_id, host.id())?
+    if let DesktopAction.Input(Input.Leave) = leave.action {} else {
+        assert(false)?
+    }
+    assert_eq(cursor_state(id), (2, 1))?
+
+    // Focus loss restores visibility with the selected shape.
+    host.set_cursor_visible(false).unwrap()
+    assert_eq(unsafe { carrot_ui_headless_event(id, 5, 0) }, 1)?
+    let blur = next_event(0).unwrap()
+    if let DesktopAction.Focused(false) = blur.action {} else {
+        assert(false)?
+    }
+    assert_eq(cursor_state(id), (2, 1))?
+
+    // Closing a hidden window restores visibility before retiring its handle.
+    host.set_cursor_visible(false).unwrap()
+    assert_eq(cursor_state(id), (2, 0))?
+    let keeper = Desktop.open("Cursor keeper", 80, 50).unwrap()
+    let keeper_id = keeper.id().raw as u32
+    unsafe { host.release() }
+    assert_eq(last_cursor(keeper_id), (2, 1))?
+    assert_eq(host.set_cursor_visible(false), Result.Err(WindowError.InvalidHandle))?
+    assert_eq(host.set_cursor(CursorIcon.Pointer), Result.Err(WindowError.InvalidHandle))?
+    drop(keeper)
+}
+
+test "Win32 desktop cursor visibility is per-window and restores on focus loss and leave" {
+    if os != Os.Windows {
+        return Result.Ok(())
+    }
+    let host = match Desktop.open("Cursor smoke", 140, 80) {
+        Result.Ok(value) => value,
+        Result.Err(_) => {
+            skip("Win32 window station unavailable")
+            return Result.Ok(())
+        }
+    }
+    let hwnd = match host.native_surface() {
+        Result.Ok(NativeSurface.Window(RawWindowHandle.Win32 { hwnd, hinstance: _ })) => hwnd,
+        _ => {
+            skip("Win32 backend not selected")
+            return Result.Ok(())
+        }
+    }
+    drain_cursor_events()
+    host.set_cursor(CursorIcon.Pointer).unwrap()
+    win32_set_cursor(hwnd)
+    let pointer = unsafe { GetCursor() }
+    host.set_cursor_visible(false).unwrap()
+    win32_set_cursor(hwnd)
+    let hidden = unsafe { GetCursor() }
+    host.set_cursor_visible(true).unwrap()
+    win32_set_cursor(hwnd)
+    let shown = unsafe { GetCursor() }
+    host.set_cursor(CursorIcon.Text).unwrap()
+    win32_set_cursor(hwnd)
+    let text = unsafe { GetCursor() }
+
+    // Hide, then report focus loss; polling the event restores visibility
+    // without replacing the selected Text cursor.
+    host.set_cursor_visible(false).unwrap()
+    let _ = unsafe { SendMessageW(hwnd as usize, 0x0008, 0, 0) }
+    let mut saw_blur = false
+    for _ in 0..8 {
+        if let Option.Some(event) = next_event(0) {
+            if let DesktopAction.Focused(false) = event.action {
+                saw_blur = true
+                break
+            }
+        } else {
+            break
+        }
+    }
+    win32_set_cursor(hwnd)
+    let after_blur = unsafe { GetCursor() }
+
+    // The same restoration happens when the pointer leaves the window.
+    host.set_cursor_visible(false).unwrap()
+    let _ = unsafe { SendMessageW(hwnd as usize, 0x02A3, 0, 0) }
+    let mut saw_leave = false
+    for _ in 0..8 {
+        if let Option.Some(event) = next_event(0) {
+            if let DesktopAction.Input(Input.Leave) = event.action {
+                saw_leave = true
+                break
+            }
+        } else {
+            break
+        }
+    }
+    win32_set_cursor(hwnd)
+    let after_leave = unsafe { GetCursor() }
+
+    host.set_cursor_visible(true).unwrap()
+    win32_set_cursor(hwnd)
+    assert(pointer != 0)?
+    assert_eq(hidden, 0 as usize)?
+    assert_eq(shown, pointer)?
+    assert(text != 0 && text != pointer)?
+    assert(saw_blur)?
+    assert_eq(after_blur, text)?
+    assert(saw_leave)?
+    assert_eq(after_leave, text)?
+}

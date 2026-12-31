@@ -1366,10 +1366,12 @@ NativeEventLoop {
 
     /// `poll_events`, with a callback that draws a window while the user resizes it.
     ///
-    /// Windows and macOS follow a drag of a window's edge in a loop of their own, and a poll returns only when the
-    /// user lets go. At each new size `draw` is called from inside that loop: query `metrics`, lay out, present, and
-    /// return true. The size is then not reported as an event as well. Return false when nothing was presented. On
-    /// Windows the calls begin at least 16 ms apart, and the last size is always among them.
+    /// On Windows an edge drag is tracked as ordinary messages, so `poll_events` already reports each size and an
+    /// application can present each one from its normal event path. On macOS AppKit follows a drag in a loop of its
+    /// own inside one poll. With this callback, whenever the poll follows a new size `draw` is called: query
+    /// `metrics`, lay out, present, and return true. The size is then not reported as an event as well. Return false
+    /// when nothing was presented. On Windows the calls begin at least 16 ms apart, and the last size is always
+    /// among them.
     ///
     /// The callback may query and present on this loop. It must not poll it, or open or close a window. X11 and
     /// Wayland have no such loop: there every size is an ordinary event.
@@ -2376,8 +2378,9 @@ NativeEventLoop {
         native_checked(unsafe { carrot_window_headless_theme(self.token, if dark { 1 } else { 0 }) })
     }
 
-    /// Pretend that the user drags the window's edge through these client sizes. The next poll runs the whole drag, as
-    /// a desktop does: `poll_events_live` draws each size, and a last size that was not drawn is a resize event.
+    /// Pretend that the user drags the window's edge through these client sizes. `poll_events_live` runs the whole
+    /// drag in the next poll and draws each size; without a live callback each size is applied and reported as its
+    /// own ordinary resize event on successive polls of the next `poll_events` batch.
     fn headless_resize_drag(&mut self, id: WindowId, sizes: [PhysicalSize]): Result<(), WindowError> {
         let mut values: List<i32> = .new()
         for size in sizes {

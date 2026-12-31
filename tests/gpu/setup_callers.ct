@@ -29,10 +29,15 @@ fn main(): Result<()> {
     if args[1].as_str() == "missing" {
         let line = caller_line()
         let failed = failure(Instance.new(Backend.Auto))
-        expect(failed, "Instance.new", line + 1, "wgpu-native not found")
+        expect(failed, "Instance.new", line + 1, "Carrot's wgpu provider (carrot_gpu_provider) not found")
         let line = caller_line()
         let failed = failure(Device.open(Backend.Auto))
-        expect(failed, "Device.open", line + 1, "Instance.new: wgpu-native not found")
+        expect(
+            failed,
+            "Device.open",
+            line + 1,
+            "Instance.new: Carrot's wgpu provider (carrot_gpu_provider) not found",
+        )
     } else {
         assert_eq(args[1].as_str(), "valid")
         let device = Device.open(Backend.Auto)?

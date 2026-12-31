@@ -1,0 +1,1547 @@
+//! Bounded local playback of the pictures and sound of a file.
+//!
+//! The session decodes both tracks ahead of the clock into small bounded queues. The caller drives the clock (for
+//! example from an audio device or a deterministic test sink), takes the due pictures and audio blocks, and polls
+//! events. `seek` flushes both queues and gives every later frame a new generation.
+priv use std.channel.{Channel, TryRecv}
+priv use std.thread
+
+priv use images.Image
+
+priv use decoder.{Decoder, DecoderOptions}
+priv use errors.VideoError
+priv use filter.FilterGraph
+priv use frame.Frame
+priv use hardware.Hardware
+priv use input.{Input, SeekTo, Stream}
+priv use packet.Packet
+priv use reader.upright
+priv use scaler.{Resampler, ScaleQuality, Scaler}
+priv use values.{AudioSpec, MediaKind, PixelFormat, Rational, SampleFormat}
+
+priv const END_EPSILON: f64 = 0.0005
+priv const SKIP_EPSILON: f64 = 0.000000001
+
+/// How to open a `PlaybackSession`.
+///
+/// ```
+/// use video.PlaybackOptions
+/// let options = PlaybackOptions { video_queue: 2, audio_queue: 4, audio_block_frames: 1920, ..PlaybackOptions.default() }
+/// assert_eq((options.video_queue, options.audio_queue), (2, 4))
+/// ```
+struct PlaybackOptions : Clone {
+    /// The size of the pictures. With only one of them, the other follows from the shape of the video.
+    width: Option<u32>,
+    height: Option<u32>,
+    hardware: Hardware,
+    /// Filters for the pictures, such as `yadif` or `crop=100:100`, before their size is changed.
+    filters: Option<String>,
+    /// The number of the video stream, or the one a player would choose.
+    video_stream: Option<usize>,
+    /// The number of the audio stream, or the one a player would choose. A file without sound is played silently.
+    audio_stream: Option<usize>,
+    /// Leaves pictures the way they are stored, for example those of a phone that was turned.
+    keep_rotation: bool,
+    /// The rate of the audio blocks. The source sound is resampled to it.
+    sample_rate: u32,
+    /// The channels of the audio blocks. The source sound is remixed to them.
+    channels: u32,
+    /// The most pictures waiting in the video queue.
+    video_queue: usize,
+    /// The most blocks waiting in the audio queue.
+    audio_queue: usize,
+    /// Frames in one audio block.
+    audio_block_frames: usize,
+}
+
+PlaybackOptions {
+    /// The usual choices: RGBA pictures, 48 kHz stereo sound, three pictures and eight blocks of 1024 frames.
+    ///
+    /// ```
+    /// use video.PlaybackOptions
+    /// let options = PlaybackOptions.default()
+    /// assert_eq(options.sample_rate, 48000)
+    /// assert_eq(options.channels, 2)
+    /// assert_eq(options.video_queue, 3)
+    /// ```
+    fn default(): PlaybackOptions {
+        PlaybackOptions {
+            width: Option.None,
+            height: Option.None,
+            hardware: Hardware.Auto,
+            filters: Option.None,
+            video_stream: Option.None,
+            audio_stream: Option.None,
+            keep_rotation: false,
+            sample_rate: 48000,
+            channels: 2,
+            video_queue: 3,
+            audio_queue: 8,
+            audio_block_frames: 1024,
+        }
+    }
+}
+
+/// One picture of a `PlaybackSession`, with the generation of the seek it belongs to.
+///
+/// ```
+/// use images.{Image, Rgba}
+/// use video.PlaybackFrame
+/// let frame = PlaybackFrame {
+///     generation: 1,
+///     pts_ms: 40,
+///     seconds: 0.04,
+///     image: Image.filled(2, 2, Rgba.black()).unwrap(),
+/// }
+/// assert_eq(frame.pts_ms, 40)
+/// ```
+struct PlaybackFrame : Clone, Debug {
+    /// The seek generation. A frame from another generation is stale and must not be shown.
+    generation: u64,
+    /// When the picture is shown, in milliseconds from the start of the file.
+    pts_ms: u64,
+    /// When the picture is shown, in seconds from the start of the file.
+    seconds: f64,
+    /// The picture in RGBA, at the session's size.
+    image: Image,
+}
+
+/// One block of sound of a `PlaybackSession`, with interleaved samples between -1 and 1.
+///
+/// ```
+/// use video.PlaybackAudio
+/// let block = PlaybackAudio {
+///     generation: 1,
+///     pts_ms: 0,
+///     seconds: 0.0,
+///     sample_rate: 48000,
+///     channels: 2,
+///     samples: List.from([0.0, 0.0, 0.25, 0.25]),
+/// }
+/// assert_eq(block.frames(), 2)
+/// ```
+struct PlaybackAudio : Clone, Debug {
+    /// The seek generation. A block from another generation is stale and must not be played.
+    generation: u64,
+    /// When the block starts, in milliseconds from the start of the file.
+    pts_ms: u64,
+    /// When the block starts, in seconds from the start of the file.
+    seconds: f64,
+    sample_rate: u32,
+    channels: u32,
+    /// Interleaved samples: `frames()` times `channels` numbers.
+    samples: List<f32>,
+}
+
+PlaybackAudio {
+    /// How many frames of sound the block has.
+    ///
+    /// ```
+    /// use video.PlaybackAudio
+    /// let block = PlaybackAudio {
+    ///     generation: 1,
+    ///     pts_ms: 0,
+    ///     seconds: 0.0,
+    ///     sample_rate: 48000,
+    ///     channels: 1,
+    ///     samples: List.from([0.0, 0.5, -0.5]),
+    /// }
+    /// assert_eq(block.frames(), 3)
+    /// ```
+    fn frames(&self): usize {
+        if self.channels == 0 {
+            0
+        } else {
+            self.samples.len() / self.channels as usize
+        }
+    }
+
+    /// How long the block lasts, in seconds.
+    ///
+    /// ```
+    /// use video.PlaybackAudio
+    /// let block = PlaybackAudio {
+    ///     generation: 1,
+    ///     pts_ms: 0,
+    ///     seconds: 0.0,
+    ///     sample_rate: 2,
+    ///     channels: 1,
+    ///     samples: List.from([0.0, 0.0]),
+    /// }
+    /// assert_eq(block.duration_seconds(), 1.0)
+    /// ```
+    fn duration_seconds(&self): f64 {
+        if self.sample_rate == 0 {
+            0.0
+        } else {
+            self.frames() as f64 / self.sample_rate as f64
+        }
+    }
+}
+
+/// What happened during playback that the caller did not ask for directly.
+///
+/// ```
+/// use video.PlaybackEvent
+/// let event = PlaybackEvent.Ended
+/// assert(event == PlaybackEvent.Ended)
+/// ```
+enum PlaybackEvent : Clone, Eq, Debug {
+    /// Every track ended and the clock reached the end of the media.
+    Ended,
+    /// Decoding or seeking failed. The session does not continue after this event.
+    Error(VideoError),
+}
+
+/// A playback session that is opening on another thread.
+///
+/// ```
+/// use video.{PlaybackOptions, PlaybackSession}
+/// let mut opening = PlaybackSession.open_async("no such file.mp4", PlaybackOptions.default())
+/// assert(opening.wait().is_err())
+/// ```
+struct PlaybackOpening {
+    priv result: Channel<Result<PlaybackSession, VideoError>>,
+    priv handle: Option<thread.Thread<()>>,
+    priv taken: bool,
+}
+
+PlaybackOpening {
+    priv fn start(url: String, options: PlaybackOptions): PlaybackOpening {
+        let result: Channel<Result<PlaybackSession, VideoError>> = Channel.bounded(1)
+        let sender = result.clone()
+        let handle = thread.spawn(|| {
+            let opened = PlaybackSession.open_with(url, options)
+            let _ = sender.send(opened)
+        })
+        PlaybackOpening { result, handle: Option.Some(handle), taken: false }
+    }
+
+    /// Looks for the opened session without waiting. `None` while it is still opening.
+    ///
+    /// ```
+    /// use video.{PlaybackOptions, PlaybackSession}
+    /// let mut opening = PlaybackSession.open_async("no such file.mp4", PlaybackOptions.default())
+    /// let mut done = false
+    /// while !done {
+    ///     if let Option.Some(result) = opening.poll() {
+    ///         assert(result.is_err())
+    ///         done = true
+    ///     } else {
+    ///         std.thread.yield_now()
+    ///     }
+    /// }
+    /// ```
+    fn poll(&mut self): Option<Result<PlaybackSession, VideoError>> {
+        if self.taken {
+            return Option.None
+        }
+        match self.result.try_recv() {
+            TryRecv.Value(opened) => {
+                self.taken = true
+                self.finish()
+                Option.Some(opened)
+            }
+            TryRecv.Empty => Option.None,
+            TryRecv.Closed => {
+                self.taken = true
+                self.finish()
+                Option.Some(Result.Err(VideoError.Invalid(String.from("the opening thread stopped"))))
+            }
+        }
+    }
+
+    /// Waits for the opened session. The session, or why it could not open.
+    ///
+    /// ```
+    /// use video.{PlaybackOptions, PlaybackSession}
+    /// let mut opening = PlaybackSession.open_async("no such file.mp4", PlaybackOptions.default())
+    /// assert(opening.wait().is_err())
+    /// ```
+    fn wait(&mut self): Result<PlaybackSession, VideoError> {
+        if self.taken {
+            return Result.Err(VideoError.Invalid(String.from("the opening was already taken")))
+        }
+        self.taken = true
+        let opened = match self.result.recv() {
+            Option.Some(result) => result,
+            Option.None => Result.Err(VideoError.Invalid(String.from("the opening thread stopped"))),
+        }
+        self.finish()
+        opened
+    }
+
+    priv fn finish(&mut self) {
+        if let Option.Some(handle) = self.handle.take() {
+            handle.join()
+        }
+    }
+}
+
+/// A bounded, clock-driven playback session for the pictures and sound of a local file.
+///
+/// The session starts paused. The caller calls `play`, advances the clock with `advance_ms` or `advance_frames`
+/// (for example from an audio device clock), takes due pictures with `take_due_frame`, feeds audio blocks from
+/// `take_audio` to a sink, and polls `take_event`. Pictures are RGBA `images.Image`s with millisecond timestamps and a
+/// seek generation, ready for a Radish `VideoSurface`: call `surface.seek(frame.pts_ms)` and pass the frame with
+/// `surface.offer(session.generation(), frame.pts_ms, Shared.new(frame.image))`.
+///
+/// ```
+/// use video.{PlaybackOptions, PlaybackSession}
+/// if let Result.Ok(session) = PlaybackSession.open_with("holiday.mp4", PlaybackOptions.default()) {
+///     let _ = session.duration()
+/// }
+/// ```
+struct PlaybackSession {
+    priv video_input: Option<Input>,
+    priv audio_input: Option<Input>,
+    priv video: Option<PlaybackVideo>,
+    priv audio: Option<PlaybackAudioTrack>,
+    priv video_index: Option<usize>,
+    priv audio_index: Option<usize>,
+    priv origin: f64,
+    priv duration_seconds: Option<f64>,
+    priv video_queue: List<PlaybackFrame>,
+    priv audio_queue: List<PlaybackAudio>,
+    priv video_capacity: usize,
+    priv audio_capacity: usize,
+    priv generation: u64,
+    priv position: f64,
+    priv playing: bool,
+    priv video_input_ended: bool,
+    priv audio_input_ended: bool,
+    priv ended: bool,
+    priv failed: Option<VideoError>,
+    priv events: List<PlaybackEvent>,
+    priv sample_rate: u32,
+    priv channels: u32,
+    priv video_end: f64,
+    priv audio_end: f64,
+    priv video_pending: bool,
+    priv audio_pending: bool,
+}
+
+unsafe PlaybackSession : Send {}
+
+priv struct PlaybackVideo {
+    decoder: Decoder,
+    filters: String,
+    graph: Option<(FilterGraph, u32, u32, PixelFormat)>,
+    scaler: Option<Scaler>,
+    width: Option<u32>,
+    height: Option<u32>,
+    frame_seconds: f64,
+    ready: List<Frame>,
+    next: usize,
+    ended: bool,
+    skip_to: f64,
+    media_end: f64,
+}
+
+priv struct PlaybackAudioTrack {
+    decoder: Decoder,
+    resampler: Resampler,
+    spec: AudioSpec,
+    rate: u32,
+    channels: usize,
+    origin: f64,
+    block_frames: usize,
+    pending: List<f32>,
+    pending_offset: usize,
+    pending_frames: usize,
+    pending_start: f64,
+    next_position: f64,
+    ended: bool,
+    skip_to: f64,
+    media_end: f64,
+}
+
+PlaybackSession {
+    /// Opens a local file with the default options.
+    ///
+    /// ```
+    /// use video.PlaybackSession
+    /// assert(PlaybackSession.open("no such file.mp4").is_err())
+    /// ```
+    fn open(url: str): Result<PlaybackSession, VideoError> {
+        PlaybackSession.open_with(url, PlaybackOptions.default())
+    }
+
+    /// Opens a local file with options.
+    ///
+    /// ```
+    /// use video.{PlaybackOptions, PlaybackSession}
+    /// assert(PlaybackSession.open_with("no such file.mp4", PlaybackOptions.default()).is_err())
+    /// ```
+    fn open_with(url: str, options: PlaybackOptions): Result<PlaybackSession, VideoError> {
+        if options.video_queue == 0 || options.audio_queue == 0 || options.audio_block_frames == 0 {
+            return errors.invalid("a playback queue of 0")
+        }
+        if options.audio_block_frames > 16384 {
+            return errors.invalid("an audio block of {options.audio_block_frames} frames")
+        }
+        if (options.width orelse 1) == 0 || (options.height orelse 1) == 0 {
+            return errors.invalid("a width or a height of 0")
+        }
+        let spec = AudioSpec.new(options.sample_rate, options.channels, SampleFormat.F32)?
+        let mut input = Input.open(url)?
+        let count = input.streams().len()
+        let video_index = match options.video_stream {
+            Option.Some(index) => {
+                if index >= count || input.streams()[index].kind() != MediaKind.Video {
+                    return errors.invalid("the stream {index} is not video")
+                }
+                Option.Some(index)
+            }
+            Option.None => match input.best(MediaKind.Video) {
+                Option.Some(stream) => Option.Some(stream.index()),
+                Option.None => Option.None,
+            }
+        }
+        let audio_index = match options.audio_stream {
+            Option.Some(index) => {
+                if index >= count || input.streams()[index].kind() != MediaKind.Audio {
+                    return errors.invalid("the stream {index} is not audio")
+                }
+                Option.Some(index)
+            }
+            Option.None => match input.best(MediaKind.Audio) {
+                Option.Some(stream) => Option.Some(stream.index()),
+                Option.None => Option.None,
+            }
+        }
+        if video_index.is_none() && audio_index.is_none() {
+            return errors.invalid("there is no video or audio in the input")
+        }
+        let origin = input.start()
+        let mut duration = input.duration()
+        if let Option.Some(index) = video_index {
+            if let Option.Some(seconds) = input.streams()[index].duration() {
+                duration = match duration {
+                    Option.Some(existing) => Option.Some(existing.max(seconds)),
+                    Option.None => Option.Some(seconds),
+                }
+            }
+        }
+        if let Option.Some(index) = audio_index {
+            if let Option.Some(seconds) = input.streams()[index].duration() {
+                duration = match duration {
+                    Option.Some(existing) => Option.Some(existing.max(seconds)),
+                    Option.None => Option.Some(seconds),
+                }
+            }
+        }
+        let (video, audio, video_input, audio_input) = match (video_index, audio_index) {
+            (Option.Some(vi), Option.Some(ai)) => {
+                for i in 0..count {
+                    input.set_enabled(i, i == vi)
+                }
+                let mut other = Input.open(url)?
+                let other_count = other.streams().len()
+                for i in 0..other_count {
+                    other.set_enabled(i, i == ai)
+                }
+                let video_track = PlaybackVideo.new(
+                    input.streams()[vi].clone(),
+                    options.width,
+                    options.height,
+                    options.hardware.clone(),
+                    options.filters.clone(),
+                    options.keep_rotation,
+                )?
+                let audio_track = PlaybackAudioTrack.new(
+                    other.streams()[ai].clone(),
+                    &spec,
+                    origin,
+                    options.audio_block_frames,
+                )?
+                (Option.Some(video_track), Option.Some(audio_track), Option.Some(input), Option.Some(other))
+            }
+            (Option.Some(vi), Option.None) => {
+                for i in 0..count {
+                    input.set_enabled(i, i == vi)
+                }
+                let video_track = PlaybackVideo.new(
+                    input.streams()[vi].clone(),
+                    options.width,
+                    options.height,
+                    options.hardware.clone(),
+                    options.filters.clone(),
+                    options.keep_rotation,
+                )?
+                (Option.Some(video_track), Option<PlaybackAudioTrack>.None, Option.Some(input), Option<Input>.None)
+            }
+            (Option.None, Option.Some(ai)) => {
+                for i in 0..count {
+                    input.set_enabled(i, i == ai)
+                }
+                let audio_track = PlaybackAudioTrack.new(
+                    input.streams()[ai].clone(),
+                    &spec,
+                    origin,
+                    options.audio_block_frames,
+                )?
+                (Option<PlaybackVideo>.None, Option.Some(audio_track), Option<Input>.None, Option.Some(input))
+            }
+            (Option.None, Option.None) => { return errors.invalid("there is no video or audio in the input") }
+        }
+        Result.Ok(
+            PlaybackSession {
+                video_input,
+                audio_input,
+                video,
+                audio,
+                video_index,
+                audio_index,
+                origin,
+                duration_seconds: duration,
+                video_queue: List<PlaybackFrame>.with_capacity(options.video_queue),
+                audio_queue: List<PlaybackAudio>.with_capacity(options.audio_queue),
+                video_capacity: options.video_queue,
+                audio_capacity: options.audio_queue,
+                generation: 1,
+                position: 0.0,
+                playing: false,
+                video_input_ended: false,
+                audio_input_ended: false,
+                ended: false,
+                failed: Option.None,
+                events: List<PlaybackEvent>.new(),
+                sample_rate: options.sample_rate,
+                channels: options.channels,
+                video_end: 0.0,
+                audio_end: 0.0,
+                video_pending: false,
+                audio_pending: false,
+            },
+        )
+    }
+
+    /// Opens a session in the background. The result is delivered through `PlaybackOpening.poll` or `wait`.
+    ///
+    /// ```
+    /// use video.{PlaybackOptions, PlaybackSession}
+    /// let mut opening = PlaybackSession.open_async("no such file.mp4", PlaybackOptions.default())
+    /// assert(opening.wait().is_err())
+    /// ```
+    fn open_async(url: str, options: PlaybackOptions = PlaybackOptions.default()): PlaybackOpening {
+        PlaybackOpening.start(url.to_string(), options)
+    }
+
+    /// The length in seconds, or none for a live stream.
+    ///
+    /// ```
+    /// use video.PlaybackSession
+    /// if let Result.Ok(session) = PlaybackSession.open("holiday.mp4") {
+    ///     println("{session.duration():?}")
+    /// }
+    /// ```
+    fn duration(&self): Option<f64> {
+        self.duration_seconds
+    }
+
+    /// The length in milliseconds, or none for a live stream.
+    ///
+    /// ```
+    /// use video.PlaybackSession
+    /// if let Result.Ok(session) = PlaybackSession.open("holiday.mp4") {
+    ///     println("{session.duration_ms():?}")
+    /// }
+    /// ```
+    fn duration_ms(&self): Option<u64> {
+        self.duration_seconds.map(|seconds| (seconds.max(0.0) * 1000.0).round() as u64)
+    }
+
+    /// Where playback is, in seconds from the start of the file.
+    ///
+    /// ```
+    /// use video.PlaybackSession
+    /// if let Result.Ok(session) = PlaybackSession.open("holiday.mp4") {
+    ///     assert_eq(session.position(), 0.0)
+    /// }
+    /// ```
+    fn position(&self): f64 {
+        self.position
+    }
+
+    /// Where playback is, in milliseconds from the start of the file.
+    ///
+    /// ```
+    /// use video.PlaybackSession
+    /// if let Result.Ok(session) = PlaybackSession.open("holiday.mp4") {
+    ///     assert_eq(session.position_ms(), 0)
+    /// }
+    /// ```
+    fn position_ms(&self): u64 {
+        (self.position.max(0.0) * 1000.0).round() as u64
+    }
+
+    /// The sample rate of the audio blocks.
+    ///
+    /// ```
+    /// use video.PlaybackSession
+    /// if let Result.Ok(session) = PlaybackSession.open("holiday.mp4") {
+    ///     assert_eq(session.sample_rate(), 48000)
+    /// }
+    /// ```
+    fn sample_rate(&self): u32 {
+        self.sample_rate
+    }
+
+    /// The number of channels of the audio blocks.
+    ///
+    /// ```
+    /// use video.PlaybackSession
+    /// if let Result.Ok(session) = PlaybackSession.open("holiday.mp4") {
+    ///     assert_eq(session.channels(), 2)
+    /// }
+    /// ```
+    fn channels(&self): u32 {
+        self.channels
+    }
+
+    /// Whether the session has a video track.
+    ///
+    /// ```
+    /// use video.PlaybackSession
+    /// if let Result.Ok(session) = PlaybackSession.open("holiday.mp4") {
+    ///     println("{}", session.has_video())
+    /// }
+    /// ```
+    fn has_video(&self): bool {
+        self.video_index.is_some()
+    }
+
+    /// Whether the session has an audio track. Silent files have none and still play.
+    ///
+    /// ```
+    /// use video.PlaybackSession
+    /// if let Result.Ok(session) = PlaybackSession.open("holiday.mp4") {
+    ///     println("{}", session.has_audio())
+    /// }
+    /// ```
+    fn has_audio(&self): bool {
+        self.audio_index.is_some()
+    }
+
+    /// Whether the clock is running.
+    ///
+    /// ```
+    /// use video.PlaybackSession
+    /// if let Result.Ok(session) = PlaybackSession.open("holiday.mp4") {
+    ///     assert(!session.is_playing())
+    /// }
+    /// ```
+    fn is_playing(&self): bool {
+        self.playing
+    }
+
+    /// Whether the media reached its end.
+    ///
+    /// ```
+    /// use video.PlaybackSession
+    /// if let Result.Ok(session) = PlaybackSession.open("holiday.mp4") {
+    ///     assert(!session.is_ended())
+    /// }
+    /// ```
+    fn is_ended(&self): bool {
+        self.ended
+    }
+
+    /// Whether a playback error stopped the session.
+    ///
+    /// ```
+    /// use video.PlaybackSession
+    /// if let Result.Ok(session) = PlaybackSession.open("holiday.mp4") {
+    ///     assert(!session.is_failed())
+    /// }
+    /// ```
+    fn is_failed(&self): bool {
+        self.failed.is_some()
+    }
+
+    /// The error that stopped the session, if one did.
+    ///
+    /// ```
+    /// use video.PlaybackSession
+    /// if let Result.Ok(session) = PlaybackSession.open("holiday.mp4") {
+    ///     assert(session.last_error().is_none())
+    /// }
+    /// ```
+    fn last_error(&self): Option<VideoError> {
+        self.failed.clone()
+    }
+
+    /// The current seek generation. Frames and audio blocks carry it; a different generation is stale.
+    ///
+    /// ```
+    /// use video.PlaybackSession
+    /// if let Result.Ok(session) = PlaybackSession.open("holiday.mp4") {
+    ///     assert(session.generation() >= 1)
+    /// }
+    /// ```
+    fn generation(&self): u64 {
+        self.generation
+    }
+
+    /// Whether a generation belongs to an earlier seek.
+    ///
+    /// ```
+    /// use video.PlaybackSession
+    /// if let Result.Ok(session) = PlaybackSession.open("holiday.mp4") {
+    ///     assert(session.is_stale(session.generation() - 1))
+    /// }
+    /// ```
+    fn is_stale(&self, generation: u64): bool {
+        generation != self.generation
+    }
+
+    /// The number of pictures waiting in the video queue.
+    ///
+    /// ```
+    /// use video.PlaybackSession
+    /// if let Result.Ok(session) = PlaybackSession.open("holiday.mp4") {
+    ///     assert(session.buffered_video() <= 3)
+    /// }
+    /// ```
+    fn buffered_video(&self): usize {
+        self.video_queue.len()
+    }
+
+    /// The number of audio blocks waiting in the audio queue.
+    ///
+    /// ```
+    /// use video.PlaybackSession
+    /// if let Result.Ok(session) = PlaybackSession.open("holiday.mp4") {
+    ///     assert(session.buffered_audio() <= 8)
+    /// }
+    /// ```
+    fn buffered_audio(&self): usize {
+        self.audio_queue.len()
+    }
+
+    /// Starts or resumes playback. A session at the end starts again from the beginning.
+    ///
+    /// ```
+    /// use video.PlaybackSession
+    /// if let Result.Ok(mut session) = PlaybackSession.open("holiday.mp4") {
+    ///     session.play().unwrap()
+    ///     assert(session.is_playing())
+    /// }
+    /// ```
+    fn play(&mut self): Result<(), VideoError> {
+        if let Option.Some(e) = self.failed.clone() {
+            return Result.Err(e)
+        }
+        if self.ended {
+            let _ = self.seek(0.0)?
+        }
+        self.playing = true
+        Result.Ok(())
+    }
+
+    /// Pauses playback without moving the clock or dropping the queues.
+    ///
+    /// ```
+    /// use video.PlaybackSession
+    /// if let Result.Ok(mut session) = PlaybackSession.open("holiday.mp4") {
+    ///     session.play().unwrap()
+    ///     session.pause()
+    ///     assert(!session.is_playing())
+    /// }
+    /// ```
+    fn pause(&mut self) {
+        self.playing = false
+    }
+
+    /// Resumes a paused session.
+    ///
+    /// ```
+    /// use video.PlaybackSession
+    /// if let Result.Ok(mut session) = PlaybackSession.open("holiday.mp4") {
+    ///     session.play().unwrap()
+    ///     session.pause()
+    ///     session.resume().unwrap()
+    ///     assert(session.is_playing())
+    /// }
+    /// ```
+    fn resume(&mut self): Result<(), VideoError> {
+        self.play()
+    }
+
+    /// Advances the clock by a number of milliseconds while playing and decodes more into the queues. Returns true
+    /// if the clock moved.
+    ///
+    /// ```
+    /// use video.PlaybackSession
+    /// if let Result.Ok(mut session) = PlaybackSession.open("holiday.mp4") {
+    ///     session.play().unwrap()
+    ///     assert(session.advance_ms(40))
+    ///     assert(session.position_ms() >= 40)
+    /// }
+    /// ```
+    fn advance_ms(&mut self, milliseconds: u64): bool {
+        if !self.playing || milliseconds == 0 {
+            let _ = self.step()
+            return false
+        }
+        let mut next = self.position + milliseconds as f64 / 1000.0
+        if let Option.Some(duration) = self.duration_seconds {
+            if next > duration {
+                next = duration.max(0.0)
+            }
+        }
+        let moved = next > self.position
+        self.position = next
+        let _ = self.step()
+        moved
+    }
+
+    /// Advances the clock by a number of audio frames at the session's sample rate while playing. A deterministic
+    /// audio sink uses this after consuming an audio block.
+    ///
+    /// ```
+    /// use video.PlaybackSession
+    /// if let Result.Ok(mut session) = PlaybackSession.open("holiday.mp4") {
+    ///     session.play().unwrap()
+    ///     assert(session.advance_frames(1024))
+    /// }
+    /// ```
+    fn advance_frames(&mut self, frames: usize): bool {
+        if !self.playing || frames == 0 || self.sample_rate == 0 {
+            let _ = self.step()
+            return false
+        }
+        let seconds = frames as f64 / self.sample_rate as f64
+        let mut next = self.position + seconds
+        if let Option.Some(duration) = self.duration_seconds {
+            if next > duration {
+                next = duration.max(0.0)
+            }
+        }
+        let moved = next > self.position
+        self.position = next
+        let _ = self.step()
+        moved
+    }
+
+    /// Takes the next decoded picture in presentation order, whether or not its time has come yet. This is what
+    /// feeds a bounded viewport ahead of the clock; check `generation` before showing it.
+    ///
+    /// ```
+    /// use video.PlaybackSession
+    /// if let Result.Ok(mut session) = PlaybackSession.open("holiday.mp4") {
+    ///     if let Option.Some(frame) = session.take_frame() {
+    ///         println("{} ms", frame.pts_ms)
+    ///     }
+    /// }
+    /// ```
+    fn take_frame(&mut self): Option<PlaybackFrame> {
+        let _ = self.step()
+        if self.video_queue.is_empty() {
+            Option.None
+        } else {
+            Option.Some(self.video_queue.remove(0))
+        }
+    }
+
+    /// Takes the next picture whose timestamp has been reached by the clock. `None` when the next picture is still
+    /// in the future or there are none.
+    ///
+    /// ```
+    /// use video.PlaybackSession
+    /// if let Result.Ok(mut session) = PlaybackSession.open("holiday.mp4") {
+    ///     if let Option.Some(frame) = session.take_due_frame() {
+    ///         assert(frame.pts_ms <= session.position_ms())
+    ///     }
+    /// }
+    /// ```
+    fn take_due_frame(&mut self): Option<PlaybackFrame> {
+        let _ = self.step()
+        if self.video_queue.is_empty() {
+            return Option.None
+        }
+        let due = self.video_queue[0].pts_ms <= self.position_ms()
+        if due {
+            Option.Some(self.video_queue.remove(0))
+        } else {
+            Option.None
+        }
+    }
+
+    /// Takes the next audio block in order for the audio sink. The sink advances the clock with
+    /// `advance_frames(block.frames())` after consuming it.
+    ///
+    /// ```
+    /// use video.PlaybackSession
+    /// if let Result.Ok(mut session) = PlaybackSession.open("holiday.mp4") {
+    ///     if let Option.Some(block) = session.take_audio() {
+    ///         println("{} frames at {}", block.frames(), block.seconds)
+    ///     }
+    /// }
+    /// ```
+    fn take_audio(&mut self): Option<PlaybackAudio> {
+        let _ = self.step()
+        if self.audio_queue.is_empty() {
+            Option.None
+        } else {
+            Option.Some(self.audio_queue.remove(0))
+        }
+    }
+
+    /// Takes the next event: the end of the media or an error.
+    ///
+    /// ```
+    /// use video.PlaybackSession
+    /// if let Result.Ok(mut session) = PlaybackSession.open("holiday.mp4") {
+    ///     if let Option.Some(event) = session.take_event() {
+    ///         println("{event:?}")
+    ///     }
+    /// }
+    /// ```
+    fn take_event(&mut self): Option<PlaybackEvent> {
+        let _ = self.step()
+        if self.events.is_empty() {
+            Option.None
+        } else {
+            Option.Some(self.events.remove(0))
+        }
+    }
+
+    /// Seeks to a time in seconds. Both queues are flushed, the decoders are reset, and the generation grows. Frames
+    /// and blocks from an earlier generation are stale. Returns the new generation.
+    ///
+    /// ```
+    /// use video.PlaybackSession
+    /// if let Result.Ok(mut session) = PlaybackSession.open("holiday.mp4") {
+    ///     let generation = session.seek(30.0).unwrap()
+    ///     assert_eq(generation, session.generation())
+    ///     assert_eq(session.buffered_video(), 0)
+    ///     assert_eq(session.buffered_audio(), 0)
+    /// }
+    /// ```
+    fn seek(&mut self, seconds: f64): Result<u64, VideoError> {
+        if !seconds.is_finite() {
+            let e = VideoError.Invalid(String.from("a seek time that is not a number"))
+            self.record_error(e.clone())
+            return Result.Err(e)
+        }
+        if let Option.Some(e) = self.failed.clone() {
+            return Result.Err(e)
+        }
+        if self.generation == u64.MAX {
+            let e = VideoError.Invalid(String.from("seek generation exhausted"))
+            self.record_error(e.clone())
+            return Result.Err(e)
+        }
+        let time = seconds.max(0.0)
+        let place = self.origin + time
+        if let Option.Some(mut input) = self.video_input.take() {
+            let result = input.seek(place, SeekTo.Before)
+            self.video_input = Option.Some(input)
+            if let Result.Err(e) = result {
+                self.record_error(e.clone())
+                return Result.Err(e)
+            }
+        }
+        if let Option.Some(mut input) = self.audio_input.take() {
+            let result = input.seek(place, SeekTo.Before)
+            self.audio_input = Option.Some(input)
+            if let Result.Err(e) = result {
+                self.record_error(e.clone())
+                return Result.Err(e)
+            }
+        }
+        if let Option.Some(mut track) = self.video.take() {
+            let result = track.seek(time)
+            self.video = Option.Some(track)
+            if let Result.Err(e) = result {
+                self.record_error(e.clone())
+                return Result.Err(e)
+            }
+        }
+        if let Option.Some(mut track) = self.audio.take() {
+            let result = track.seek(time)
+            self.audio = Option.Some(track)
+            if let Result.Err(e) = result {
+                self.record_error(e.clone())
+                return Result.Err(e)
+            }
+        }
+        self.video_queue.clear()
+        self.audio_queue.clear()
+        self.position = time
+        self.video_input_ended = false
+        self.audio_input_ended = false
+        self.video_pending = false
+        self.audio_pending = false
+        self.ended = false
+        let mut kept = List<PlaybackEvent>.new()
+        let old = self.events.clone()
+        self.events.clear()
+        for event in old.into_iter() {
+            if event != PlaybackEvent.Ended {
+                kept.push(event)
+            }
+        }
+        self.events = kept
+        self.generation += 1
+        Result.Ok(self.generation)
+    }
+
+    /// Seeks to a time in milliseconds. See `seek`.
+    ///
+    /// ```
+    /// use video.PlaybackSession
+    /// if let Result.Ok(mut session) = PlaybackSession.open("holiday.mp4") {
+    ///     let generation = session.seek_ms(1500).unwrap()
+    ///     assert_eq(session.position_ms(), 1500)
+    ///     assert_eq(generation, session.generation())
+    /// }
+    /// ```
+    fn seek_ms(&mut self, milliseconds: u64): Result<u64, VideoError> {
+        self.seek(milliseconds as f64 / 1000.0)
+    }
+
+    priv fn record_error(&mut self, e: VideoError) {
+        self.playing = false
+        if self.failed.is_none() {
+            self.failed = Option.Some(e.clone())
+        }
+        self.events.push(PlaybackEvent.Error(e))
+    }
+
+    priv fn end_seconds(&self): f64 {
+        let mut end = match self.duration_seconds {
+            Option.Some(seconds) => seconds.max(0.0),
+            Option.None => 0.0,
+        }
+        if self.video_end > end {
+            end = self.video_end
+        }
+        if self.audio_end > end {
+            end = self.audio_end
+        }
+        end
+    }
+
+    priv fn check_end(&mut self) {
+        if self.ended || self.failed.is_some() {
+            return
+        }
+        let video_done = self.video.is_none() || self.video_input_ended
+        let audio_done = self.audio.is_none() || self.audio_input_ended
+        if !video_done || !audio_done {
+            return
+        }
+        if !self.video_queue.is_empty() || !self.audio_queue.is_empty() {
+            return
+        }
+        if self.video_pending || self.audio_pending {
+            return
+        }
+        if self.position + END_EPSILON >= self.end_seconds() {
+            self.ended = true
+            self.playing = false
+            self.events.push(PlaybackEvent.Ended)
+        }
+    }
+
+    priv fn fill_queues(&mut self): Result<(), VideoError> {
+        let origin = self.origin
+        let generation = self.generation
+        let video_capacity = self.video_capacity
+        if let Option.Some(mut track) = self.video.take() {
+            let result = track.fill(&mut self.video_queue, origin, generation, video_capacity)
+            self.video_end = track.media_end
+            self.video_pending = track.has_pending()
+            self.video = Option.Some(track)
+            result?
+        }
+        let audio_capacity = self.audio_capacity
+        if let Option.Some(mut track) = self.audio.take() {
+            let result = track.fill(&mut self.audio_queue, generation, audio_capacity)
+            self.audio_end = track.media_end
+            self.audio_pending = track.has_pending()
+            self.audio = Option.Some(track)
+            result?
+        }
+        Result.Ok(())
+    }
+
+    priv fn step(&mut self): Result<(), VideoError> {
+        if self.failed.is_some() {
+            return Result.Ok(())
+        }
+        let result = self.run_step()
+        if let Result.Err(e) = result {
+            self.record_error(e.clone())
+            return Result.Err(e)
+        }
+        Result.Ok(())
+    }
+
+    priv fn run_step(&mut self): Result<(), VideoError> {
+        self.fill_queues()?
+        self.pump_video()?
+        self.pump_audio()?
+        self.check_end()
+        Result.Ok(())
+    }
+
+    priv fn pump_video(&mut self): Result<(), VideoError> {
+        if self.video.is_none() {
+            self.video_input_ended = true
+            return Result.Ok(())
+        }
+        if let Option.Some(mut input) = self.video_input.take() {
+            let result = self.pump_video_from(&mut input)
+            self.video_input = Option.Some(input)
+            result?
+        } else {
+            self.video_input_ended = true
+        }
+        Result.Ok(())
+    }
+
+    priv fn pump_video_from(&mut self, input: &mut Input): Result<(), VideoError> {
+        loop {
+            if let Option.Some(mut track) = self.video.take() {
+                let origin = self.origin
+                let generation = self.generation
+                let capacity = self.video_capacity
+                let result = track.fill(&mut self.video_queue, origin, generation, capacity)
+                self.video_end = track.media_end
+                self.video_pending = track.has_pending()
+                self.video = Option.Some(track)
+                result?
+            }
+            if self.video_input_ended || self.video_queue.len() >= self.video_capacity {
+                break
+            }
+            match input.read()? {
+                Option.Some(packet) => {
+                    if self.video_index == Option.Some(packet.stream()) {
+                        if let Option.Some(mut track) = self.video.take() {
+                            let result = track.packet(&packet)
+                            self.video = Option.Some(track)
+                            result?
+                        }
+                    }
+                }
+                Option.None => {
+                    self.video_input_ended = true
+                    if let Option.Some(mut track) = self.video.take() {
+                        let result = track.finish()
+                        self.video_end = track.media_end
+                        self.video_pending = track.has_pending()
+                        self.video = Option.Some(track)
+                        result?
+                    }
+                }
+            }
+        }
+        Result.Ok(())
+    }
+
+    priv fn pump_audio(&mut self): Result<(), VideoError> {
+        if self.audio.is_none() {
+            self.audio_input_ended = true
+            return Result.Ok(())
+        }
+        if let Option.Some(mut input) = self.audio_input.take() {
+            let result = self.pump_audio_from(&mut input)
+            self.audio_input = Option.Some(input)
+            result?
+        } else {
+            self.audio_input_ended = true
+        }
+        Result.Ok(())
+    }
+
+    priv fn pump_audio_from(&mut self, input: &mut Input): Result<(), VideoError> {
+        let origin = self.origin
+        loop {
+            if let Option.Some(mut track) = self.audio.take() {
+                let generation = self.generation
+                let capacity = self.audio_capacity
+                let result = track.fill(&mut self.audio_queue, generation, capacity)
+                self.audio_end = track.media_end
+                self.audio_pending = track.has_pending()
+                self.audio = Option.Some(track)
+                result?
+            }
+            if self.audio_input_ended || self.audio_queue.len() >= self.audio_capacity {
+                break
+            }
+            match input.read()? {
+                Option.Some(packet) => {
+                    if self.audio_index == Option.Some(packet.stream()) {
+                        if let Option.Some(mut track) = self.audio.take() {
+                            let result = track.packet(&packet)
+                            self.audio = Option.Some(track)
+                            result?
+                        }
+                    }
+                }
+                Option.None => {
+                    self.audio_input_ended = true
+                    if let Option.Some(mut track) = self.audio.take() {
+                        let result = track.finish(origin)
+                        self.audio_end = track.media_end
+                        self.audio_pending = track.has_pending()
+                        self.audio = Option.Some(track)
+                        result?
+                    }
+                }
+            }
+        }
+        Result.Ok(())
+    }
+}
+
+PlaybackVideo {
+    priv fn new(
+        stream: Stream,
+        width: Option<u32>,
+        height: Option<u32>,
+        hardware: Hardware,
+        filters: Option<String>,
+        keep_rotation: bool,
+    ): Result<PlaybackVideo, VideoError> {
+        let decoder = Decoder.with_options(&stream, DecoderOptions { hardware, ..DecoderOptions.default() })?
+        let mut parts = List<String>.new()
+        if !keep_rotation {
+            let turn = upright(stream.rotation())
+            if !turn.is_empty() {
+                parts.push(turn.to_string())
+            }
+        }
+        if let Option.Some(wanted) = filters {
+            if !wanted.trim().is_empty() {
+                parts.push(wanted)
+            }
+        }
+        let rate = stream.frame_rate().value()
+        Result.Ok(
+            PlaybackVideo {
+                decoder,
+                filters: parts.join(","),
+                graph: Option.None,
+                scaler: Option.None,
+                width,
+                height,
+                frame_seconds: if rate > 0.0 { 1.0 / rate } else { 0.0 },
+                ready: List<Frame>.new(),
+                next: 0,
+                ended: false,
+                skip_to: f64.NEG_INFINITY,
+                media_end: 0.0,
+            },
+        )
+    }
+
+    priv fn has_pending(&self): bool {
+        self.next < self.ready.len()
+    }
+
+    priv fn target(&self, width: u32, height: u32, aspect: Rational): (u32, u32) {
+        let shape = if aspect.num > 0 && aspect.den > 0 { aspect.value() } else { 1.0 }
+        let wide = width as f64 * shape
+        let tall = height as f64
+        match (self.width, self.height) {
+            (Option.Some(w), Option.Some(h)) => (w, h),
+            (Option.Some(w), Option.None) => (w, ((w as f64 * tall / wide).round() as u32).max(1)),
+            (Option.None, Option.Some(h)) => (((h as f64 * wide / tall).round() as u32).max(1), h),
+            (Option.None, Option.None) => ((wide.round() as u32).max(1), height),
+        }
+    }
+
+    priv fn packet(&mut self, packet: &Packet): Result<(), VideoError> {
+        let frames = self.decoder.decode(packet)?
+        for frame in frames.into_iter() {
+            self.add(frame)?
+        }
+        Result.Ok(())
+    }
+
+    priv fn add(&mut self, frame: Frame): Result<(), VideoError> {
+        if self.filters.is_empty() {
+            self.ready.push(frame)
+            return Result.Ok(())
+        }
+        let form = (frame.width(), frame.height(), frame.pixel_format())
+        let same = match self.graph {
+            Option.Some(graph) => graph.1 == form.0 && graph.2 == form.1 && graph.3 == form.2,
+            Option.None => false,
+        }
+        if !same {
+            if let Option.Some(mut graph) = self.graph.take() {
+                self.ready.append(graph.0.finish()?)
+            }
+            self.graph = Option.Some((FilterGraph.for_frame(&frame, self.filters)?, form.0, form.1, form.2))
+        }
+        if let Option.Some(mut graph) = self.graph {
+            self.ready.append(graph.0.filter(&frame)?)
+        }
+        Result.Ok(())
+    }
+
+    priv fn finish(&mut self): Result<(), VideoError> {
+        if self.ended {
+            return Result.Ok(())
+        }
+        let frames = self.decoder.finish()?
+        for frame in frames.into_iter() {
+            self.add(frame)?
+        }
+        if let Option.Some(mut graph) = self.graph.take() {
+            self.ready.append(graph.0.finish()?)
+        }
+        self.ended = true
+        Result.Ok(())
+    }
+
+    priv fn fill(
+        &mut self,
+        queue: &mut List<PlaybackFrame>,
+        origin: f64,
+        generation: u64,
+        capacity: usize,
+    ): Result<(), VideoError> {
+        while queue.len() < capacity && self.next < self.ready.len() {
+            let frame = self.ready[self.next].clone()
+            self.next += 1
+            let time = (frame.seconds() orelse 0.0) - origin
+            if time + self.frame_seconds * 0.999 <= self.skip_to {
+                continue
+            }
+            self.skip_to = f64.NEG_INFINITY
+            let (width, height) = self.target(frame.width(), frame.height(), frame.pixel_aspect())
+            let fits = match self.scaler {
+                Option.Some(scaler) => scaler.width == width && scaler.height == height,
+                Option.None => false,
+            }
+            if !fits {
+                let is_same = width == frame.width() && height == frame.height()
+                let quality = if is_same { ScaleQuality.Bilinear } else { ScaleQuality.Bicubic }
+                self.scaler = Option.Some(Scaler.new(width, height, PixelFormat.rgba(), quality)?)
+            }
+            let image = match self.scaler {
+                Option.Some(mut scaler) => scaler.scale(&frame)?.to_image()?,
+                Option.None => return errors.invalid("no scaler for the picture"),
+            }
+            let seconds = time.max(0.0)
+            let end = time + self.frame_seconds
+            if end > self.media_end {
+                self.media_end = end
+            }
+            queue.push(
+                PlaybackFrame {
+                    generation,
+                    pts_ms: (seconds * 1000.0).round() as u64,
+                    seconds,
+                    image,
+                },
+            )
+        }
+        if self.next >= self.ready.len() {
+            self.ready.clear()
+            self.next = 0
+        }
+        Result.Ok(())
+    }
+
+    priv fn seek(&mut self, time: f64): Result<(), VideoError> {
+        self.decoder.reset()
+        self.graph = Option.None
+        self.ready.clear()
+        self.next = 0
+        self.ended = false
+        self.skip_to = time
+        Result.Ok(())
+    }
+}
+
+PlaybackAudioTrack {
+    priv fn new(
+        stream: Stream,
+        spec: &AudioSpec,
+        origin: f64,
+        block_frames: usize,
+    ): Result<PlaybackAudioTrack, VideoError> {
+        let decoder = Decoder.new(&stream)?
+        let resampler = Resampler.new(spec)?
+        Result.Ok(
+            PlaybackAudioTrack {
+                decoder,
+                resampler,
+                spec: (*spec).clone(),
+                rate: spec.rate,
+                channels: spec.layout.channels() as usize,
+                origin,
+                block_frames,
+                pending: List<f32>.new(),
+                pending_offset: 0,
+                pending_frames: 0,
+                pending_start: 0.0,
+                next_position: 0.0,
+                ended: false,
+                skip_to: f64.NEG_INFINITY,
+                media_end: 0.0,
+            },
+        )
+    }
+
+    priv fn has_pending(&self): bool {
+        self.pending_frames > 0 || self.pending_offset < self.pending.len()
+    }
+
+    priv fn packet(&mut self, packet: &Packet): Result<(), VideoError> {
+        let frames = self.decoder.decode(packet)?
+        for frame in frames.into_iter() {
+            self.take(frame)?
+        }
+        Result.Ok(())
+    }
+
+    priv fn finish(&mut self, origin: f64): Result<(), VideoError> {
+        if self.ended {
+            return Result.Ok(())
+        }
+        self.origin = origin
+        let frames = self.decoder.finish()?
+        for frame in frames.into_iter() {
+            self.take(frame)?
+        }
+        if let Option.Some(rest) = self.resampler.finish()? {
+            self.output(rest)?
+        }
+        self.ended = true
+        Result.Ok(())
+    }
+
+    priv fn take(&mut self, frame: Frame): Result<(), VideoError> {
+        if let Option.Some(out) = self.resampler.convert(&frame)? {
+            self.output(out)?
+        }
+        Result.Ok(())
+    }
+
+    priv fn output(&mut self, frame: Frame): Result<(), VideoError> {
+        let samples = frame.samples()
+        if samples == 0 {
+            return Result.Ok(())
+        }
+        let channels = frame.channels()
+        let rate = frame.sample_rate()
+        if channels != self.channels || rate != self.rate || channels == 0 {
+            return errors.invalid("resampled audio has {channels} channels at {rate} Hz")
+        }
+        let start = match frame.seconds() {
+            Option.Some(seconds) => seconds - self.origin,
+            Option.None => self.next_position,
+        }
+        self.next_position = start + samples as f64 / rate as f64
+        let duration = samples as f64 / rate as f64
+        let mut skipped: usize = 0
+        if self.skip_to > f64.NEG_INFINITY {
+            if start + duration <= self.skip_to + SKIP_EPSILON {
+                return Result.Ok(())
+            }
+            if start < self.skip_to {
+                let wanted = ((self.skip_to - start) * rate as f64).ceil()
+                if wanted >= samples as f64 {
+                    return Result.Ok(())
+                }
+                skipped = wanted as usize
+            }
+            self.skip_to = f64.NEG_INFINITY
+        }
+        let all = frame.to_f32()?
+        let kept_frames = samples - skipped
+        if kept_frames == 0 {
+            return Result.Ok(())
+        }
+        let kept_start = start + skipped as f64 / rate as f64
+        if self.pending_frames == 0 {
+            self.pending.clear()
+            self.pending_offset = 0
+            self.pending_start = kept_start
+        }
+        if skipped == 0 {
+            self.pending.extend_from_slice(all.as_slice())
+        } else {
+            let from = skipped * channels
+            self.pending.extend_from_slice(all[from..all.len()])
+        }
+        self.pending_frames += kept_frames
+        let end = kept_start + kept_frames as f64 / rate as f64
+        if end > self.media_end {
+            self.media_end = end
+        }
+        Result.Ok(())
+    }
+
+    priv fn fill(
+        &mut self,
+        queue: &mut List<PlaybackAudio>,
+        generation: u64,
+        capacity: usize,
+    ): Result<(), VideoError> {
+        while queue.len() < capacity {
+            if self.pending_frames == 0 {
+                self.pending.clear()
+                self.pending_offset = 0
+                break
+            }
+            if !self.ended && self.pending_frames < self.block_frames {
+                break
+            }
+            let mut count = self.block_frames
+            if self.pending_frames < count {
+                count = self.pending_frames
+            }
+            let total = count * self.channels
+            let start = self.pending_offset
+            let end = start + total
+            let samples = self.pending[start..end].to_list()
+            let seconds = self.pending_start
+            queue.push(
+                PlaybackAudio {
+                    generation,
+                    pts_ms: (seconds.max(0.0) * 1000.0).round() as u64,
+                    seconds,
+                    sample_rate: self.rate,
+                    channels: self.channels as u32,
+                    samples,
+                },
+            )
+            self.pending_start += count as f64 / self.rate as f64
+            self.pending_frames -= count
+            self.pending_offset = end
+            if self.pending_frames == 0 {
+                self.pending.clear()
+                self.pending_offset = 0
+            } else if self.pending_offset > 8192 && self.pending_offset * 2 >= self.pending.len() {
+                let rest = self.pending.split_off(self.pending_offset)
+                self.pending = rest
+                self.pending_offset = 0
+            }
+        }
+        Result.Ok(())
+    }
+
+    priv fn seek(&mut self, time: f64): Result<(), VideoError> {
+        self.decoder.reset()
+        self.resampler = Resampler.new(&self.spec)?
+        self.pending.clear()
+        self.pending_offset = 0
+        self.pending_frames = 0
+        self.pending_start = time
+        self.next_position = time
+        self.ended = false
+        self.skip_to = time
+        Result.Ok(())
+    }
+}

@@ -24,6 +24,9 @@ Tests under `packages/radish/src/`:
 - `modal_wheel_tests.ct`: multiple ancestors in one gesture and modal isolation.
 - `disabled_wheel_tests.ct`: disabled routing and popup boundaries.
 - `scrollbar_tests.ct`, `caret_refocus_tests.ct`: scrollbar and editor behavior.
+- `data_table_advanced_tests.ct`: the model-owned table scrollbar paints only
+  for overflowing rows, shows their visible fraction, drags by pointer and
+  handles Up/Down, PageUp/PageDown, Home and End without moving the table wheel path.
 
 CI runs these as part of `carrot test packages/radish`. The user-facing behavior
 is documented in the [Radish styling guide](../website/src/content/docs/radish/docs/styling.md).

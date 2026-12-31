@@ -1,0 +1,11 @@
+//@ compile-fail
+
+// `u128` does not implement `Deserialize` (spec/int128.md, I128-12), so the generic JSON reader refuses it at the
+// call with an unmet interface bound instead of reporting a missing `deserialize_u128` helper inside `json.ct`.
+
+use json
+
+fn main() {
+    let n = json.from_str<u128>("1") //~ E0141
+    println("{}", n.is_ok())
+}
