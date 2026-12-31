@@ -4,6 +4,9 @@
 //> 12
 //> 16
 //> square
+//> 9
+//> 10
+//> 13
 
 use math.{add, mul}
 use geometry.shapes as sh
@@ -13,10 +16,18 @@ fn show(n: i32) {
     println(n.to_string())
 }
 
+struct Local { value: i32 }
+
 fn main() {
     show(add(3, 4))
     show(mul(3, 4))
     let s = Square { side: 4 }
     show(sh.area(&s))              // module-qualified call through the alias
     println(s.label())
+    let a: sh.Wrapper<Local> = sh.Wrapper<Local>.new(Local { value: 9 })
+    let b = sh.Boxed<Local>.new(Local { value: 10 })
+    show(a.value.value)
+    show(b.value.value)
+    let (pair, extra) = geometry.shapes.Pair<Local, i32>.make<i32>(Local { value: 5 }, 6, 2)
+    show(pair.first.value + pair.second + extra)
 }

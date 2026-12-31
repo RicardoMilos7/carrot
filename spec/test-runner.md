@@ -56,9 +56,9 @@ declared, so one bad attribute does not cascade into follow-on diagnostics.
   allocations live is reported with `test leak: <n> allocation(s) leaked, <bytes> byte(s)` and one
   `allocated at <path>:<line>:<column>` line per block, and fails. A test that already failed keeps its own
   verdict. `spec/allocators.md` AL9.
-- One test binary is built per selected package. It contains that package's tests in declaration order; the index on
-  the command line selects one. Only the selected package's tests are declared and checked, so a dependency's tests
-  never leak into the entry package's build.
+- One test binary is built per selected package. Its emitted test bodies remain in declaration order; the index on
+  the command line selects an emitted body. Filtered runs may use a compact dispatcher as described below, but all
+  tests of the selected package are still declared and checked. A dependency's tests never leak into its build.
 - Independent tests run concurrently. `-j N`/`--jobs N` sets the number of test processes at once, then the package's
   `[test]` settings, then `CARROT_JOBS`, then `[build].jobs` in `config.toml`; the default is the number of available
   CPUs. `-j 1` is sequential. A running test holds a slot of the pool the command shares with the processes around it
@@ -189,6 +189,22 @@ positional filter and may repeat; the two are the same.
 
 The *filtered out* count in the summary is the number of discovered tests that the name filters, `--skip`,
 `--failed`, and `--shard` left out. `--ignored` drops the tests that are not ignored without counting them.
+
+### Filtered executable generation
+
+A compiled filtered run still discovers and semantically checks all tests in every selected package, including
+unselected test bodies. After successful checking, explicit name/skip filters, failed records, tags and ignored
+selection can remove nonrunnable *code generation roots*. Helpers reachable only from omitted bodies need not
+be emitted by LLVM or the Cranelift test sidecar. Hooks and other non-test roots remain present. Test identity,
+declaration order, reporting and verdict receipts retain their original discovery index; the runner translates
+that index to the compact dispatcher index, and errors if asked to run a body that was not emitted.
+
+Global selection (including focus, sharding, doc tests and changed-verdict selection) still operates on all
+metadata. These rules can further narrow the emitted candidates; no candidate is omitted on an uncertain global
+selection. Fuzz replay, list mode and an otherwise unfiltered run retain the complete dispatcher. Set
+`CARROT_FULL_TEST_DISPATCH=1` to retain it even for a filtered run. Cache fingerprints include the emitted
+original declaration indices, so equivalent projections can reuse code, but different projections cannot
+reuse an executable with incompatible indices. A test skipped by selection is never reported as passed.
 
 ### Selection order
 
@@ -643,7 +659,7 @@ are those of examples built alone.
 - **Scheduling (#1227):** parallel by default; `--sequential` (`-j 1`), `#[serial]` (global exclusive lock), `#[serial(within_module)]`, `--fail-fast[=N]`, and `--shuffle[=seed]`.
 - **Nested test groups (#1228):** `group "name" { ... }` with inherited annotations (tags accumulate, inner overrides outer), tree paths (`group::test`), JSON `groups` array, and JUnit `classname`. `use` is disallowed inside groups.
 - **Dynamic subtests (#1229):** `test "name" (t: &mut TestContext)` with `t.run(...)`, `t.run_nested(...)`, `t.skip(...)`, `t.cleanup(...)`, and `t.log(...)`.
-- **Skips, assumptions, and conditions (#1230):** `skip(reason)` / `t.skip(reason)`, `assume(cond)` / `assume_eq(a, b)`, compile-time `#[only_if(os/arch)]` & `#[skip_if(...)]`, runtime `#[only_if(env/command)]` & `#[skip_if(...)]`, `#[pass_env("VAR")]`, `--short` + `#[long]`, and `--fail-on-skip`.
+- **Skips, assumptions, and conditions (#1230):** `skip(reason)` / `t.skip(reason)`, `assume(cond)` / `assume_eq(a, b)`, compile-time `#[only_if(os/arch)]` & `#[skip_if(...)]`, runtime `#[only_if(env/command)]` & `#[skip_if(...)]`, `#[pass_env("VAR")]`, `--short` + `#[long]`, and `--fail-on-skip`. For browser WebAssembly, the Node runner records `skip(reason)` through its dedicated host capability, not guest filesystem or environment access. An ordinary process exit with code 10 is still a failure without a skip receipt.
 - **Lifecycle hooks (#1231):** `#[before_each]`, `#[after_each]` (outer-to-inner / inner-to-outer), `t.cleanup(...)` LIFO teardown, and `#[before_all]` / `#[after_all]` with `CARROT_TEST_SHARED` / `testing.shared_file(...)`.
 - **Matchers & async helpers (#1232):** `interface Matcher<T>`, fluent extension methods (`should_be`, `should_not_be`, `should_be_between`, `should_be_positive`, `should_be_close_to`, `should_start_with`, `should_end_with`, `should_contain`, `should_have_len`, `should_be_empty`, `should_be_sorted`, `should_be_some`, `should_be_none`, `should_be_ok`, `should_be_err`), `eventually`, and `continually`.
 - **Caller location tracking (#1233):** `#[track_caller]` on functions and methods propagates the caller's `file:line:col` into assertions and `testing.caller(): Location`.

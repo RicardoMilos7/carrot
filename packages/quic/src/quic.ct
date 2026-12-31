@@ -27,3 +27,28 @@ use recovery
 use recovery.{LossDetector, NewReno, SentPacket}
 use varint
 use varint.{MAX_VARINT, varint_decode, varint_encode}
+use webtransport.{
+    WebTransportConnect,
+    WebTransportDelivery,
+    WebTransportEvent,
+    WebTransportLimits,
+    WebTransportPeer,
+    WebTransportRoute,
+    WebTransportRouter,
+}
+use webtransport_provider.{
+    WebTransportConfig,
+    WebTransportProviderEvent,
+    WebTransportProviderEventKind,
+    WebTransportServer,
+    WebTransportStatus,
+}
+use webtransport_wire.{
+    WebTransportCapsule,
+    webtransport_datagram,
+    webtransport_decode_datagram,
+    webtransport_decode_stream,
+    webtransport_error_decode,
+    webtransport_error_encode,
+    webtransport_stream_header,
+}

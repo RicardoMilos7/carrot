@@ -451,6 +451,20 @@ state tracks changes. If you use `.memo` or `.lazy_children`, pass a model
 revision that changes whenever **any** input to that cached view changes,
 including local overrides. Use the same rule for memoized descendants.
 
+Virtualized lists can instead use `.lazy_content(revision, builder)` on a
+keyed row. Equal content revisions retain the mounted children (including
+focused editors) without executing the builder; the row itself receives
+its new geometry, background, event handlers, focus policy and accessibility
+attributes. Use a changed revision for new cell inputs. The existing
+`.lazy_children` and `.memo` still memoize the **whole** element span.
+Child-only memoization is intended for ordinary layout containers, not
+adaptive branch builders. The virtual table example compares it with an
+extra memoized cell wrapper over a moving window of a 10,000-row data set:
+
+```shell
+carrot run packages/radish/examples/virtual_content.ct
+```
+
 ```shell
 carrot run packages/radish/examples/context_panes.ct
 ```

@@ -140,6 +140,7 @@ carrot-<version>-<target>/
   README.md
   docs/error-codes.md
   docs/lints.md
+  lib/<Draco library> (locked native Draco provider, with LICENSE-DRACO and NOTICE-DRACO.md)
   lib/carrot/       (`std` and the bundle of the official packages, checked and compiled for release, and the hash of
                     the compiler they are for; about 80 MB of the archive, 5 MB of it `std`)
   packages/         (the official packages, spec/packages.md; the compiler finds them beside itself)

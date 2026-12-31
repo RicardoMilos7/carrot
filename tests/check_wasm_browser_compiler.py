@@ -203,7 +203,8 @@ def program_matrix(carrot, node, profile, cwd, env):
     for name, stdout in (("target_facts", b"32-bit browser target\n"),
                          ("dead_native_branch", b"native browser branch omitted\n"),
                          ("zeroed_list", b"zeroed list passed\n"),
-                         ("aggregate_abi", b"drop direct\ndrop closure\ndrop any\naggregate value ABI passed\n")):
+                         ("aggregate_abi", b"drop direct\ndrop closure\ndrop any\naggregate value ABI passed\n"),
+                         ("quic_wire", b"WebTransport wire passed\n")):
         source = FIXTURES / f"{name}.ct"
         artifact = cwd / f"{name}.wasm"
         build(carrot, Case(source, source), profile, artifact, TARGET, cwd, env)
@@ -238,6 +239,29 @@ def failure_paths(carrot, node, profile, cwd, env):
         require(result.returncode > 0 and result.stdout == expected_stdout and diagnostic in result.stderr, describe(result))
 
 
+def runtime_skips(carrot, profile, cwd, env):
+    source = FIXTURES / "runtime_skips.ct"
+    for target in ((), TARGET):
+        command = [carrot, "test", "--offline", "-j", "1", *profile, *target, "--format", "json", source]
+        result = run([*command, "--filter", "skip"], cwd=cwd, env=env)
+        success(result)
+        events = [json.loads(line) for line in result.stdout.splitlines() if line.startswith(b"{")]
+        skipped = [event for event in events if event.get("event") == "test_skipped"]
+        require(len(skipped) == 4 and b"no browser display" in result.stdout
+                and "faltó estado".encode() in result.stdout and b"context was skipped" in result.stdout
+                and any(event.get("event") == "test_passed" for event in events), describe(result))
+        result = run([*command, "--filter", "skip", "--fail-on-skip"], cwd=cwd, env=env)
+        require(result.returncode == 1, describe(result))
+        report = cwd / ("browser-skips.xml" if target else "native-skips.xml")
+        junit = run([*command, "--junit", report, "--filter", "skip"], cwd=cwd, env=env)
+        success(junit)
+        xml = report.read_bytes()
+        require(b"<skipped" in xml and b"no browser display" in xml, describe(junit))
+        result = run([*command, "--filter", "exit without receipt"], cwd=cwd, env=env)
+        require(result.returncode == 1 and b"test_failed" in result.stdout
+                and b"test_skipped" not in result.stdout, describe(result))
+
+
 def direct_cli_runs(carrot, profile, cwd, env):
     for relative in ("m09_stdlib/env_args.ct", "m09_stdlib/exit_code.ct", "m24_stdlib/io_stdout_write_bytes.ct"):
         case = parity_case(relative)
@@ -247,6 +271,14 @@ def direct_cli_runs(carrot, profile, cwd, env):
         path = ROOT / "tests" / relative
         tests_summary(carrot, path, selection, count, profile, (), cwd, env)
         tests_summary(carrot, path, selection, count, profile, TARGET, cwd, env)
+    # Pure Carrot Debug GLB parsing needs more than 64 KiB even without a C library (#2332).
+    # Run an existing uncompressed model and the real optional Draco core fallback, including
+    # a second artifact with an explicit stack size so the test flag travels through linking.
+    gltf = ROOT / "packages" / "gltf"
+    tests_summary(carrot, gltf, "a rich GLB", 1, profile, TARGET, cwd, env)
+    tests_summary(carrot, gltf, "Draco optional", 1, profile, TARGET + ("--wasm-stack-size", "2097152"), cwd, env)
+    tests_summary(carrot, FIXTURES / "font_weights.ct", "browser system fonts", 1, profile, TARGET, cwd, env)
+    runtime_skips(carrot, profile, cwd, env)
     allocator_leak(carrot, profile, (), cwd, env)
     allocator_leak(carrot, profile, TARGET, cwd, env)
 
@@ -276,6 +308,23 @@ def typed_interop(carrot, node, engine, browser, profile, cwd, env):
     if node is not None:
         result = run([node, "--input-type=module", "-e", program], cwd=cwd, env=env)
         compare("typed browser API under Node", result, (0, (expected + "\n").encode(), b""))
+    in_browser(engine, browser, folder, script.name, expected, cwd, env)
+
+
+def bulk_interop(carrot, node, engine, browser, profile, cwd, env):
+    folder = cwd / "bulk-page"
+    folder.mkdir()
+    source = FIXTURES / "bulk.ct"
+    artifact = folder / "bulk.wasm"
+    build(carrot, Case(source, source), profile, artifact, TARGET, cwd, env)
+    shutil.copyfile(ROOT / "packages" / "javascript" / "browser" / "bulk.mjs", folder / "bulk-host.mjs")
+    script = folder / "bulk_browser.mjs"
+    shutil.copyfile(FIXTURES / script.name, script)
+    expected = "4 MiB+ bounded multipart interoperability passed"
+    program = f"import {{verify}} from {json.dumps(script.as_uri())}; console.log(await verify());"
+    if node is not None:
+        result = run([node, "--input-type=module", "-e", program], cwd=cwd, env=env)
+        compare("multipart browser API under Node", result, (0, (expected + "\n").encode(), b""))
     in_browser(engine, browser, folder, script.name, expected, cwd, env)
 
 
@@ -343,12 +392,38 @@ def c_libraries(carrot, node, clang, ar, engine, browser, profile, cwd, env):
     script = "c_abi_browser.mjs"
     shutil.copyfile(FIXTURES / script, page / script)
     in_browser(engine, browser, page, script, BODIES_OUTPUT.decode(), cwd, env)
+    cpp_status_returns(carrot, node, clang, engine, browser, profile, cwd, env)
+
+
+CPP_STATUS_OUTPUT = b"0 8 1\n1 123 2\n2 123 3\n"
+
+
+def cpp_status_returns(carrot, node, clang, engine, browser, profile, cwd, env):
+    """Exception-free C++ returns and ordinary scope cleanup through the C ABI (#2315)."""
+    folder = cwd / "cpp-status-page"
+    folder.mkdir()
+    obj = cwd / "status.o"
+    artifact = folder / "cpp-status.wasm"
+    c_object(clang, C_ABI / "status.cc", obj, cwd, env,
+             "-fno-exceptions", "-fno-rtti", "-fno-threadsafe-statics")
+    success(run([carrot, "build", "--offline", *profile, *TARGET, C_ABI / "status.ct",
+                 "--link-lib", "./status.o", "-o", artifact], cwd=cwd, env=env))
+    if node is not None:
+        compare("freestanding C++ status-return bridge", run([node, "--", artifact.with_suffix(".mjs"), artifact],
+                cwd=cwd, env=env), (0, CPP_STATUS_OUTPUT, b""))
+        success(run([node, FIXTURES / "verify_modules.mjs", artifact], cwd=cwd, env=env))
+    script = "cpp_status_browser.mjs"
+    shutil.copyfile(FIXTURES / script, folder / script)
+    in_browser(engine, browser, folder, script, CPP_STATUS_OUTPUT.decode(), cwd, env)
 
 
 def c_library_refusals(carrot, clang, ar, cwd, env):
     """Every C object the browser module cannot run is refused, and the message says what to change."""
     for target, size in ((TARGET, "0"), (TARGET, "65537"), (TARGET, "4294967296"), ((), "65536")):
         result = run([carrot, "build", *target, "--wasm-stack-size", size, C_ABI / "deep.ct"], cwd=cwd, env=env)
+        require(result.returncode != 0 and b"--wasm-stack-size" in result.stderr, describe(result))
+    for target, size in ((TARGET, "0"), (TARGET, "65537"), (TARGET, "4294967296"), ((), "65536")):
+        result = run([carrot, "test", *target, "--wasm-stack-size", size, ROOT / "packages" / "gltf"], cwd=cwd, env=env)
         require(result.returncode != 0 and b"--wasm-stack-size" in result.stderr, describe(result))
     scalar = C_ABI / "scalar.ct"
     twice = "int twice(int x) { return x * 2; }\n"
@@ -364,6 +439,9 @@ def c_library_refusals(carrot, clang, ar, cwd, env):
          "_Thread_local int last; int twice(int x) { last += x; return last; }", ("needs threads or shared memory",)),
         ("exceptions", "c++", ("-fwasm-exceptions",),
          'extern "C" int twice(int x) { if (x < 0) throw x; return x * 2; }', ("exceptions", "-fno-exceptions")),
+        ("caught-exceptions", "c++", ("-fwasm-exceptions", "-fexceptions"),
+         'extern "C" int twice(int x) { try { if (x == 0) throw 42; return x; } catch (int found) { return found; } }',
+         ("exceptions", "-fno-exceptions")),
         ("constructors", "c", (), "volatile int start; __attribute__((constructor)) void set(void) { start = start + 1; }\n" + twice,
          ("has static constructors",)),
         ("allocator", "c", (), "void *malloc(unsigned long n) { return 0; }\n" + twice,
@@ -500,6 +578,7 @@ def main():
                 failure_paths(carrot, node, profile, work, env)
             browser_hello(carrot, engine, browser, profile, work, env)
             typed_interop(carrot, node, engine, browser, profile, work, env)
+            bulk_interop(carrot, node, engine, browser, profile, work, env)
             c_libraries(carrot, node, executable(args.clang), executable(args.ar), engine, browser, profile, work, env)
             if args.browser_only:
                 print(f"{label}: {engine} hello and typed Promise/DOM interop passed", flush=True)

@@ -5,7 +5,7 @@ description: Decoding, encoding, format detection, resizing, cropping, color con
 
 The official `images` package provides pure-Carrot image decoding, encoding, format detection, safety limits, and
 processing operations. It supports PNG, baseline JPEG, GIF (including animations), lossless WebP, BMP, ICO/CUR, QOI,
-PNM (P1–P7), and baseline TIFF.
+PNM (P1–P7), baseline TIFF, and KTX2 texture decoding.
 
 Runnable example packages live in
 [`packages/images/examples/`](https://github.com/RicardoMilos7/carrot/tree/main/packages/images/examples):
@@ -59,6 +59,30 @@ fn main() {
 
 Each `ApngFrame` carries its RGBA8 `image`, `x_offset`, `y_offset`, `delay_ms()`, `dispose`, and `blend`; the
 animation has `loop_count`, `default_image`, and `default_is_frame`, and `compose()` renders every frame onto a canvas.
+
+## Inspect or decode a KTX2 mip
+
+`ktx2_info(encoded)` returns dimensions, transfer function and validated mip
+ranges into the original bytes. `decode_ktx2(encoded, mip: 1)` reads the second
+stored mip as top-left RGBA8 without applying gamma. `decode(encoded)`
+detects KTX2 and decodes its largest level.
+
+```carrot
+use images.{Image, ImageError, decode_ktx2, ktx2_info}
+
+fn smallest_mip(encoded: [u8]): Result<Image, ImageError> {
+    let info = ktx2_info(encoded)?
+    decode_ktx2(encoded, mip: info.levels.len() - 1)
+}
+```
+
+Raw and Zlib/Zstandard 8-bit KTX2 images run without a provider, including
+WebAssembly. To decode Basis Universal ETC1S or UASTC on native platforms,
+install [Khronos libktx](https://github.com/KhronosGroup/KTX-Software/releases)
+and set `CARROT_KTX_LIBRARY` to its absolute path before decoding. For browser
+Basis textures, load your local libktx_read module and use the
+[Carrot host adapter](https://github.com/RicardoMilos7/carrot/blob/main/packages/images/browser/basis.mjs). Applications
+can use `info.can_decode_rgba()` to select an alternate image when needed.
 
 ## Create, resize, and encode an image
 

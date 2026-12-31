@@ -1,0 +1,91 @@
+use std.int.to_le_bytes
+
+// Real browser-target multipart caller for the official capability adapter.
+use browser
+
+fn main() {}
+
+priv fn pattern(n: usize): List<u8> {
+    let mut data = List<u8>.with_capacity(n)
+    for i in 0..n {
+        data.push(((i * 13 + 19) % 251) as u8)
+    }
+    data
+}
+js fn roundtrip(size: u32): i32 {
+    let data = pattern(size as usize)
+    browser.upload_bytes("test", data.as_slice(), 5 * 1024 * 1024).unwrap()
+    let returned = browser.download_bytes("test", "snapshot".as_bytes(), 5 * 1024 * 1024).unwrap()
+    assert(data == returned)
+    data.len() as i32
+}
+js fn partial(): i32 {
+    let mut transfer = browser.BulkUpload.begin("test", 16, 5 * 1024 * 1024).unwrap()
+    let data = pattern(8)
+    transfer.append(data.as_slice()).unwrap()
+    assert_eq(transfer.written(), 8)
+    if transfer.commit().is_err() && transfer.commit().is_err() {
+        1
+    } else {
+        0
+    }
+}
+js fn cancellation(): i32 {
+    {
+        let mut transfer = browser.BulkUpload.begin("test", 5 * 1024 * 1024, 5 * 1024 * 1024).unwrap()
+        let data = pattern(12)
+        transfer.append(data.as_slice()).unwrap()
+        assert(browser.BulkUpload.begin("test", 1, 100).is_err())
+        // Drop releases the full reservation even with a partial payload.
+    }
+    let mut next = browser.BulkUpload.begin("test", 5 * 1024 * 1024, 5 * 1024 * 1024).unwrap()
+    next.cancel().unwrap()
+    next.cancel().unwrap()
+    1
+}
+js fn denied(): i32 {
+    let data = pattern(4096)
+    if browser.upload_bytes("test", data.as_slice(), 4096).is_err() {
+        1
+    } else {
+        0
+    }
+}
+js fn too_large(): i32 {
+    if browser.BulkUpload.begin("test", 2, 1).is_err()
+        && browser.BulkUpload.begin("test", 6 * 1024 * 1024, 7 * 1024 * 1024).is_err()
+        && browser.BulkDownload.begin("test", "snapshot".as_bytes(), 100).is_err() {
+        1
+    } else {
+        0
+    }
+}
+// Raw requests prove host validation independently from the guest-side guard.
+priv fn raw(name: str, bytes: [u8]): Result<List<u8>, browser.JsError> {
+    let mut pending = browser.request_bytes(name, bytes)?
+    pending.poll_bytes()?.ok_or(browser.JsError.Protocol)
+}
+js fn raw_begin(): u32 {
+    let n = (8 as u32).to_le_bytes()
+    let reply = raw("test.bulk.begin-upload", n[0..4]).unwrap()
+    (reply[0] as u32) | ((reply[1] as u32) << 8) | ((reply[2] as u32) << 16) | ((reply[3] as u32) << 24)
+}
+js fn raw_bad(token: u32): i32 {
+    let id = token.to_le_bytes()
+    let mut bytes = List<u8>.new()
+    bytes.extend_from_slice(id[0..4])
+    bytes.extend_from_slice([1 as u8, 0, 0, 0, 77].to_list().as_slice())
+    if raw("test.bulk.append", bytes.as_slice()).is_err() && raw("test.bulk.commit", id[0..4]).is_err() {
+        1
+    } else {
+        0
+    }
+}
+js fn raw_cancel(token: u32): i32 {
+    let id = token.to_le_bytes()
+    if raw("test.bulk.cancel", id[0..4]).is_ok() {
+        1
+    } else {
+        0
+    }
+}

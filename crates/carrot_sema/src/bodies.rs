@@ -173,7 +173,7 @@ impl Sema<'_> {
                     || ps.ty == tir::Ty::Error
                     || ps.mut_param
                     || self.globals.ty_has_param(&ps.ty)
-                    || !self.globals.materializable(&ps.ty)
+                    || !self.globals.default_materializable_candidate(&ps.ty)
                 {
                     continue;
                 }
@@ -194,10 +194,13 @@ impl Sema<'_> {
         let mut library_failed: Vec<usize> = Vec::new();
         let mut demand = DemandWalker::new(&self.globals, n_fns);
 
+        let stripped_helpers = self.library_test_helper_candidates();
         for i in self.functions_to_check() {
             let item = &self.fn_items[i];
             // A library round checks every body that has code, as the build of any program could need it (CL11).
-            if self.on_demand_fns.contains(&i) {
+            // An artifact's private test helper is not a production root, but any actual production call or
+            // reference below still demands it and checks it with ordinary build assertions.
+            if self.on_demand_fns.contains(&i) || stripped_helpers.contains(&i) {
                 continue;
             }
             if self.is_own_module(item.module) || (self.library && !item.symbolic) {

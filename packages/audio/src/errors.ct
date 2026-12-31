@@ -4,6 +4,8 @@
 error enum AudioError : Clone, Eq, Debug {
     /// Input bytes did not match a supported format or contained malformed data.
     InvalidData(String) "invalid audio data: {0}",
+    /// A cooperatively cancelled file decoder operation.
+    Cancelled "audio decoding cancelled",
     /// Input ended before the header or payload finished.
     UnexpectedEof(String) "unexpected end of audio data: {0}",
     /// A valid format variant, feature, or backend operation is not supported.

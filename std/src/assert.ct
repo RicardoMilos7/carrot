@@ -610,16 +610,24 @@ fn assert_golden(path: str, actual: str): Result<(), AssertError> {
 /// skip("not supported on this host")
 /// ```
 fn skip(reason: str): ! {
-    match get("CARROT_TEST_SKIP") {
-        Option.Some(path) => {
-            match write(path.as_str(), reason.as_bytes()) {
-                Result.Ok(()) => {}
-                Result.Err(_) => {}
-            }
+    if target.os == target.Os.Browser {
+        let bytes = reason.as_bytes()
+        unsafe {
+            let ptr = if bytes.len() == 0 { CPtr<u8>.null() } else { (&bytes[0]) as CPtr<u8> }
+            __browser_test_skip(ptr, bytes.len())
         }
-        Option.None => { eprintln("SKIP: {reason}") }
+    } else {
+        match get("CARROT_TEST_SKIP") {
+            Option.Some(path) => {
+                match write(path.as_str(), reason.as_bytes()) {
+                    Result.Ok(()) => {}
+                    Result.Err(_) => {}
+                }
+            }
+            Option.None => { eprintln("SKIP: {reason}") }
+        }
+        exit(10)
     }
-    exit(10)
 }
 
 /// Skips the current test when `cond` is false (#1230).

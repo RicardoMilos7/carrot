@@ -621,6 +621,45 @@ impl<'p> Interp<'p, '_> {
         Ok(Value::Unit)
     }
 
+    /// The native list implementation operates on a raw buffer. The interpreter retains its element model
+    /// and follows the same order: drop the removed suffix, clone all but the last appended element, then
+    /// move the fill value into the final slot. A fill value that is not used is dropped.
+    pub(crate) fn list_resize(&mut self, args: &'p [Expr], order: &[usize], span: Span) -> R<Value> {
+        let mut place = None;
+        let mut new_len = 0;
+        let mut value = None;
+        for i in carrot_tir::eval_order(args.len(), order) {
+            match i {
+                0 => place = Some(self.eval_place(&args[0])?),
+                1 => new_len = usize::try_from(self.eval(&args[1], Mode::Use)?.int()).unwrap_or(usize::MAX),
+                2 => value = Some(self.eval(&args[2], Mode::Move)?),
+                _ => unreachable!("List.resize argument count"),
+            }
+        }
+        let place = place.expect("List.resize receiver");
+        let value = value.expect("List.resize fill value");
+        let elem = list_elem(self.p, &args[0].ty).unwrap_or_else(|| args[2].ty.clone());
+        let old_len = list_mut(self.place_mut(&place, span)?, span)?.len();
+        if new_len <= old_len {
+            self.charge((old_len - new_len) as u64, span)?;
+            let removed = list_mut(self.place_mut(&place, span)?, span)?.split_off(new_len);
+            for item in removed {
+                self.drop_value(item, &elem, span)?;
+            }
+            self.drop_value(value, &elem, span)?;
+        } else {
+            let count = new_len - old_len;
+            // Spend the budget before allocating any of the requested elements.
+            self.charge(count as u64, span)?;
+            for _ in 1..count {
+                let item = self.clone_value(&value, &elem, span)?;
+                list_mut(self.place_mut(&place, span)?, span)?.push(item);
+            }
+            list_mut(self.place_mut(&place, span)?, span)?.push(value);
+        }
+        Ok(Value::Unit)
+    }
+
     /// `__stdout_write_bytes`/`__stderr_write_bytes`: the elements of `e` as bytes.
     fn write_bytes_value(&mut self, e: &'p Expr, err: bool, span: Span) -> R<Value> {
         let what = if err { "writing to standard error" } else { "writing to standard output" };
@@ -700,7 +739,7 @@ impl<'p> Interp<'p, '_> {
             Builtin::RemoveDir => return Err(impure("removing a directory", span)),
             Builtin::RemoveFile => return Err(impure("removing a file", span)),
             Builtin::RenamePath => return Err(impure("renaming a path", span)),
-            Builtin::Metadata => return Err(impure("reading file metadata", span)),
+            Builtin::Metadata | Builtin::FileMetadata => return Err(impure("reading file metadata", span)),
             Builtin::Canonicalize => return Err(impure("resolving a path", span)),
             Builtin::Clock => return Err(impure("reading the clock", span)),
             Builtin::Entropy => return Err(impure("reading system entropy", span)),

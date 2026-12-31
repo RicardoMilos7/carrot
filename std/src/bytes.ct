@@ -16,6 +16,50 @@ c {
     priv fn memcpy(dst: CPtr<u8>, src: CPtr<u8>, n: usize): CPtr<u8>
 }
 
+/// Copies a caller-owned FFI byte range into an independent `List<u8>`. Zero
+/// length returns an empty list without reading the pointer, even for null.
+/// A null nonempty range or a length larger than `isize.MAX` returns `None`.
+/// The bytes are not interpreted as text, and no borrowed view is returned.
+///
+/// Safety: for an accepted nonempty range, the pointer must name `length`
+/// initialized, readable bytes in one allocation that stays live and is not
+/// written during the copy. A non-null pointer is not checked for validity.
+///
+/// ```
+/// # use std.bytes.copy_from_ptr
+/// let mut owned: [u8; 3] = [8, 0, 255]
+/// let copied = unsafe { copy_from_ptr(&owned[0] as CPtr<u8>, owned.len()) }.unwrap()
+/// owned[0] = 9
+/// assert_eq(copied[0], 8)
+/// assert_eq(copied[2], 255)
+/// ```
+unsafe fn copy_from_ptr(data: CPtr<u8>, length: usize): Option<List<u8>> {
+    if length == 0 {
+        return Option.Some(List<u8>.new())
+    }
+    if data.is_null() || length > isize.MAX as usize {
+        return Option.None
+    }
+    // Nothing aliases this new allocation. Publish no initialized length
+    // until memcpy has written the entire range.
+    let mut out = List<u8>.with_capacity(length)
+    let _ = memcpy(out.ptr, data, length)
+    out.len = length
+    Option.Some(out)
+}
+
+test "the raw FFI copy owns exactly the selected bytes and does not read null" {
+    let mut original: [u8; 4] = [11, 0, 255, 18]
+    let copied = unsafe { copy_from_ptr(&original[1] as CPtr<u8>, 2) }.unwrap()
+    original[1] = 77
+    original[2] = 88
+    assert_eq(copied, List<u8>.from([0, 255]))?
+    let null = unsafe { CPtr<u8>.null() }
+    assert(unsafe { copy_from_ptr(null, 0) }.unwrap().is_empty())?
+    assert(unsafe { copy_from_ptr(null, 1) }.is_none())?
+    assert(unsafe { copy_from_ptr(&original[0] as CPtr<u8>, usize.MAX) }.is_none())?
+}
+
 /// A growable, owned buffer of bytes.
 ///
 /// ```

@@ -3,6 +3,7 @@ priv use app.{App, Effect}
 priv use driver.Driver
 priv use editor_widget.text_input
 priv use events.{Input, Key, Modifiers}
+priv use platform_access
 priv use retained.Tree
 priv use spatial_focus.Direction
 priv use tree.{Align, Element, Track, button, column, grid, row, scroll, stack, text}
@@ -184,4 +185,49 @@ test "a D-pad action moves focus through the effect and enters a region without 
     driver.program.send(Direction.Right)
     let _ = driver.program.frame()
     assert_eq(driver.focused_key(), Option.Some("two"))?
+}
+
+priv fn roving(width: f64, disabled: bool): Element<i32> {
+    row([
+        card("first"),
+        card("second").width(width).tab_order(false).disabled(disabled),
+        card("third"),
+    ]).spatial_focus()
+}
+
+test "off-tab controls retain directional programmatic and accessible focus" {
+    let mut tree = Tree<i32>.new(360.0, 80.0)
+    tree.rebuild(roving(100.0, false))
+    start(&mut tree, "first")
+    assert(tree.next_focus(false))?
+    assert_eq(focused(&tree).as_str(), "third")?
+    assert(tree.next_focus(true))?
+    assert_eq(focused(&tree).as_str(), "first")?
+    arrow(&mut tree, Key.Right)
+    assert_eq(focused(&tree).as_str(), "second")?
+    let id = tree.focus_id
+    tree.rebuild(roving(100.0, false))
+    assert_eq(tree.focus_id, id)?
+    let _ = tree.focus(0)
+    assert(tree.focus(id))?
+    let snapshot = platform_access.accessibility(&tree)
+    let target = snapshot.nodes.iter().find(|node| node.id == id).unwrap()
+    assert(target.can_focus && target.focused)?
+    let _ = tree.focus(0)
+    let _ = platform_access.access_action(&mut tree, id, platform_access.AccessAction.Focus)
+    assert_eq(tree.focus_id, id)?
+    assert(tree.next_focus(false))?
+    assert_eq(focused(&tree).as_str(), "third")?
+    tree.rebuild(roving(100.0, true))
+    assert(!tree.focus(id))?
+    tree.rebuild(roving(0.0, false))
+    assert(!tree.focus(id))?
+}
+
+test "legacy tab_stop false disables focus even after setting tab order" {
+    let mut tree = Tree<i32>.new(100.0, 50.0)
+    tree.rebuild(card("one").tab_stop(false).tab_order(true))
+    let id = tree.nodes[0].id
+    assert(!tree.focus(id))?
+    assert(!tree.next_focus(false))?
 }

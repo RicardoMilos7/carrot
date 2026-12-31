@@ -11,6 +11,7 @@ pub(crate) fn builtin(name: &str) -> Option<Builtin> {
         "__browser_result_read" => Builtin::Browser(BrowserOp::ResultRead),
         "__browser_drop" => Builtin::Browser(BrowserOp::Drop),
         "__browser_parse_f64" => Builtin::Browser(BrowserOp::ParseF64),
+        "__browser_test_skip" => Builtin::Browser(BrowserOp::TestSkip),
         "print" => Builtin::Print,
         "println" => Builtin::Println,
         "eprint" => Builtin::Eprint,
@@ -23,6 +24,7 @@ pub(crate) fn builtin(name: &str) -> Option<Builtin> {
         "__file_write" => Builtin::FileWrite,
         "__file_seek" => Builtin::FileSeek,
         "__file_size" => Builtin::FileSize,
+        "__file_metadata" => Builtin::FileMetadata,
         "__file_sync" => Builtin::FileSync,
         "__file_set_len" => Builtin::FileSetLen,
         "__file_close" => Builtin::FileClose,
@@ -228,9 +230,13 @@ pub(crate) fn builtin_sig(b: Builtin, globals: &Globals) -> Signature {
             BrowserOp::Call => vec![ptr(), len(), ptr(), len()],
             BrowserOp::Poll | BrowserOp::ResultLen | BrowserOp::Drop => vec![handle()],
             BrowserOp::ResultRead => vec![handle(), ptr(), len()],
-            BrowserOp::ParseF64 => vec![ptr(), len()],
+            BrowserOp::ParseF64 | BrowserOp::TestSkip => vec![ptr(), len()],
         };
-        let result = if op == BrowserOp::ParseF64 { Ty::Float(FloatTy::F64) } else { Ty::Int(IntTy::I32) };
+        let result = match op {
+            BrowserOp::ParseF64 => Ty::Float(FloatTy::F64),
+            BrowserOp::TestSkip => Ty::Never,
+            _ => Ty::Int(IntTy::I32),
+        };
         return Signature::new(params, result, false);
     }
     if let Builtin::Rt(op) = b {
@@ -286,7 +292,7 @@ pub(crate) fn builtin_sig(b: Builtin, globals: &Globals) -> Signature {
         }
         // `(size: u64, mode: u64, modified: i64, accessed: i64, flags: u64)`: the raw `stat` fields, which
         // `std` turns into `Metadata`.
-        Builtin::Metadata => globals.result_ty(
+        Builtin::Metadata | Builtin::FileMetadata => globals.result_ty(
             Ty::Tuple(vec![
                 Ty::Int(IntTy::U64),
                 Ty::Int(IntTy::U64),
@@ -464,7 +470,9 @@ pub(crate) fn builtin_sig(b: Builtin, globals: &Globals) -> Signature {
             ParamSig::plain(Ty::Int(IntTy::I64)),
             ParamSig::plain(Ty::Int(IntTy::I32)),
         ],
-        Builtin::FileSync | Builtin::FileClose | Builtin::FileSize => vec![ParamSig::plain(Ty::Int(IntTy::I32))],
+        Builtin::FileSync | Builtin::FileClose | Builtin::FileSize | Builtin::FileMetadata => {
+            vec![ParamSig::plain(Ty::Int(IntTy::I32))]
+        }
         Builtin::FileSetLen => {
             vec![ParamSig::plain(Ty::Int(IntTy::I32)), ParamSig::plain(Ty::Int(IntTy::U64))]
         }

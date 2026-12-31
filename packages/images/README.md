@@ -141,9 +141,85 @@ blocks, not the padded row layout of a GPU copy buffer.
 
 These explicit functions do not add `Format.Dds` or change
 `detect_format`, `decode`, `open`, or `save`. DX10 headers, arrays, cube
-maps, volume textures, other codecs, and KTX2 remain unsupported.
+maps, volume textures and other DDS codecs remain unsupported.
 See Microsoft's [DDS texture layout](https://learn.microsoft.com/en-us/windows/win32/direct3ddds/dds-file-layout-for-textures)
 and [DXT1 block layout](https://learn.microsoft.com/en-us/windows/win32/direct3d9/opaque-and-1-bit-alpha-textures).
+
+## Read KTX2 textures and Basis Universal mips
+
+Read the texture's level ranges without allocating pixels, or request a
+specific stored mip as a top-left RGBA8 image:
+
+```carrot
+use images.{Image, ImageError, decode_ktx2, ktx2_info}
+
+fn smallest_mip(encoded: [u8]): Result<Image, ImageError> {
+    let info = ktx2_info(encoded)?
+    decode_ktx2(encoded, mip: info.levels.len() - 1)
+}
+```
+
+- `images.ktx2_info(bytes, Ktx2Limits.default())` validates header, descriptor,
+  metadata, level offsets/order/alignment, and BasisLZ slice tables. Each level
+  range addresses the original input. Defaults cap encoded bytes and each
+  cumulative expanded/RGBA mip budget at 256 MiB, metadata at 8 MiB, and
+  array lengths and volume depth at 256. Set lower limits for untrusted assets.
+- `images.decode` detects `Format.Ktx2` and returns level 0. `decode_ktx2`
+  decodes R8, RG8, RGB8, RGBA8 and BGRA8, raw or using Zlib/Zstandard, to
+  straight-alpha RGBA8. Read `info.transfer_function` for color space (1 linear,
+  2 sRGB); the conversion never applies gamma. Raster decoding does not flatten
+  arrays, volume textures, cube maps or premultiplied images. KTX2 encoding,
+  GPU block transcoding and automatic mip generation are not provided.
+- Native ETC1S and LDR UASTC use the published
+  [Khronos libktx](https://github.com/KhronosGroup/KTX-Software/releases) shared
+  library (4.4 or newer with the compatible ABI). Install it in the normal
+  system library location, or set `CARROT_KTX_LIBRARY` to its absolute path.
+  Neither decoding nor capability detection fetches anything or runs a
+  subprocess. `images.basis_available()` or `info.can_decode_rgba()` can guide
+  source selection. A missing provider returns `ImageError.Unsupported`
+  instead of treating compressed bytes as pixels.
+- On `wasm32-browser` the byte-based raster and metadata paths work without a
+  provider. For Basis, register `ktxBasisFunctions` from
+  `browser/basis.mjs` with an already initialized Khronos
+  `libktx_read` browser module. The adapter processes input/output in bounded
+  chunks and makes no network requests. Without it, provide a PNG/JPEG
+  alternative when authoring optional KHR_texture_basisu assets for those
+  clients. Browser calls to `images.open` and `images.save` need a host file
+  picker/download path instead; call the byte-based codec functions.
+- Real Khronos-generated ETC1S/UASTC fixtures cover mip offsets, alpha and
+  decoded bytes. To require the provider rather than exercise the unavailable
+  path, run `CARROT_TEST_KTX_PROVIDER=1 carrot test packages/images KTX2` with
+  the native library configured.
+
+In a browser app, load the provider from your own local/bundled assets and
+register it before starting the Carrot guest:
+
+```js
+import { instantiate } from "./app.mjs";
+import { ktxBasisFunctions } from "./basis.mjs";
+import { bundledKtxReadWasmBytes } from "./local-ktx-wasm-bytes.mjs";
+
+// Load Khronos libktx_read.js as a classic script before this module.
+const ktx = await globalThis.createKtxReadModule({
+    wasmBinary: bundledKtxReadWasmBytes,
+});
+const app = await instantiate(undefined, { functions: ktxBasisFunctions(ktx) });
+app.run();
+```
+
+The helper accepts `{ maxBytes }`, default 128 MiB per encoded/expanded/RGBA
+budget. To verify both Node and real Chromium with the official provider,
+extract the pinned `libktx_read` ZIP from the 4.4.2 release and run:
+
+```sh
+python3 tests/check_ktx2_browser.py --carrot /path/to/carrot \
+  --provider /path/to/extracted/libktx_read --chromium /path/to/chrome-headless-shell
+```
+
+The official `KTX-Software-4.4.2-Web-libktx_read.zip` SHA-256 is
+`dbade8edfbbae4a8aa432d98a61b374c906fe062545c43f95ccace78e9af0465`.
+CI verifies this digest before extracting or loading the provider. The
+verification disables fetch after setup and compares the resulting bytes.
 
 ## Export explicit raster pages to PDF
 

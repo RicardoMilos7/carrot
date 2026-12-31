@@ -9,6 +9,7 @@ name = "wgpu_native"
 crate-type = ["cdylib", "staticlib"]
 
 [dependencies]
+carrot_sha256 = { path = "../carrot_sha256" }
 wgpu = { version = "=31.0.1", default-features = false, features = [
   "std",
   "dx12",

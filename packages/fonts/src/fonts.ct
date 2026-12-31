@@ -445,29 +445,33 @@ Font {
     /// let system = Font.system(18.0)
     /// assert(system.measure("Carrot") > 0.0)
     /// ```
-    fn system(size: f64): Font {
+    fn system(size: f64, weight: SansWeight = SansWeight.Regular): Font {
         let px = checked_size(size)
-        Font { size: px, face: Face.system(px), coverage: Option.None, sans: Option.None }
+        Font { size: px, face: Face.system(px, weight), coverage: Option.None, sans: Option.None }
     }
 
     /// Open the platform sans-serif face without silently selecting the bitmap fallback.
+    /// A requested weight prefers an installed matching face; where unavailable,
+    /// native Regular retains glyph coverage and shaping. Fontconfig supports
+    /// weight-aware matching on Linux; Windows prefers installed Segoe UI Semibold.
+    /// Other native providers can retain Regular.
     /// Invalid sizes report InvalidSize; a failed explicit provider override reports BackendUnavailable;
     /// a failed face discovery/initialization reports InvalidFont. Desktop builds use the built-in sfnt engine
     /// when HarfBuzz/FreeType are absent; nonempty CARROT_HARFBUZZ_LIBRARY and CARROT_FREETYPE_LIBRARY
     /// override provider lookup for new fonts, and a failed override never falls back to another provider.
     ///
     /// ```
-    /// use fonts.Font
-    /// match Font.system_checked(16.0) {
+    /// use fonts.{Font, SansWeight}
+    /// match Font.system_checked(16.0, SansWeight.SemiBold) {
     ///     Result.Ok(face) => assert(face.is_native()),
     ///     Result.Err(_) => assert(!Font.system(16.0).is_native()),
     /// }
     /// ```
-    fn system_checked(size: f64): Result<Font, FontError> {
+    fn system_checked(size: f64, weight: SansWeight = SansWeight.Regular): Result<Font, FontError> {
         if size != checked_size(size) {
             return Result.Err(FontError.InvalidSize)
         }
-        let face = Face.system_checked(size)?
+        let face = Face.system_checked(size, weight)?
         Result.Ok(Font { size, face, coverage: Option.None, sans: Option.None })
     }
 

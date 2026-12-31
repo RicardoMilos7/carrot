@@ -1,18 +1,18 @@
 //! Meshes with normals and texture coordinates, materials, textures and images, all still in glTF's own terms.
-priv use document.{Document, Opened, find_asset, open}
+priv use images
+
+priv use document.{Document, Opened, TransformJson, find_asset, open}
 priv use document.Image as ImageJson
 priv use document.Material as MaterialJson
 priv use document.Primitive as PrimitiveJson
 priv use document.Sampler as SamplerJson
+priv use document.Texture as TextureJson
 priv use geometry.{Slot, Span, component, index_at, joint, span, walk}
-priv use gltf.{Asset, GltfError, invalid}
+priv use gltf.{Asset, GltfError, invalid, limit}
+priv use limits.{DecodeBudget, LoadLimits}
 
-priv const MAX_TRIANGLES: usize = 100000
-priv const MAX_VERTICES: usize = 300000
-priv const MAX_IMAGES: usize = 128
-priv const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024
 priv const MAX_TEXCOORD_SETS: usize = 8
-priv const MAX_MORPH_TARGETS: usize = 64
+priv const MAX_COLOR_SETS: usize = 8
 
 /// A loaded glTF scene. The lists keep the file's order, so an index here is the index in the file.
 ///
@@ -50,6 +50,16 @@ struct MorphTarget {
 ///
 /// Vertex `i` of every attribute is element `i` of the file's accessors. Attributes that are
 /// present all have the same length as `positions`.
+/// ```
+/// use gltf.Primitive
+/// fn tint(p: &Primitive, vertex: usize): [f32; 4] {
+///     if p.colors.is_empty() {
+///         [1.0; 4]
+///     } else {
+///         p.colors[0][vertex]
+///     }
+/// }
+/// ```
 struct Primitive {
     /// An index into `Model.materials`. None means glTF's default material: `Material.new()`.
     material: Option<usize>,
@@ -60,6 +70,10 @@ struct Primitive {
     tangents: Option<List<[f32; 4]>>,
     /// TEXCOORD_0, TEXCOORD_1 and so on. Empty when the file has none. The origin is the image's top left.
     texcoords: List<List<[f32; 2]>>,
+    /// Linear RGBA COLOR_0, COLOR_1 and so on. RGB accessors have alpha 1;
+    /// normalized unsigned-byte/short and float accessors share this format.
+    /// The base material factor and texture multiply COLOR_0 componentwise.
+    colors: List<List<[f32; 4]>>,
     /// Three vertex indices per triangle. A file without indices gives 0, 1, 2 and so on.
     indices: List<u32>,
     /// Whether the file had indices.
@@ -91,23 +105,79 @@ enum AlphaMode : Copy, Clone, Eq, Debug {
     Blend,
 }
 
+/// The independent KHR_texture_transform of a texture reference. The order
+/// is scale, rotate (radians), then offset, in glTF's top-left image UVs.
+/// ```
+/// use gltf.TextureTransform
+/// assert_eq(TextureTransform.new().apply([0.25, 0.75]), [0.25, 0.75])
+/// ```
+struct TextureTransform : Copy, Clone, Eq, Debug {
+    offset: [f32; 2],
+    scale: [f32; 2],
+    rotation: f32,
+}
+TextureTransform {
+    /// Identity transform, equivalent to omitting KHR_texture_transform.
+    /// ```
+    /// use gltf.TextureTransform
+    /// assert_eq(TextureTransform.new().scale, [1.0, 1.0])
+    /// ```
+    fn new(): TextureTransform {
+        TextureTransform { offset: [0.0; 2], scale: [1.0; 2], rotation: 0.0 }
+    }
+    /// Transform a local texture coordinate before sampling its image.
+    /// ```
+    /// use gltf.TextureTransform
+    /// let t = TextureTransform { offset: [0.25, 0.5], scale: [2.0, -1.0], rotation: 0.0 }
+    /// assert_eq(t.apply([0.25, 0.25]), [0.75, 0.25])
+    /// ```
+    fn apply(&self, uv: [f32; 2]): [f32; 2] {
+        let u = uv[0] * self.scale[0]
+        let v = uv[1] * self.scale[1]
+        let c = self.rotation.cos()
+        let s = self.rotation.sin()
+        [self.offset[0] + c * u - s * v, self.offset[1] + s * u + c * v]
+    }
+}
+
 /// A texture used by a material, and the texture coordinate set that it samples.
+/// ```
+/// use gltf.{TextureRef, TextureTransform}
+/// let t = TextureRef { texture: 0, texcoord: 1, base_texcoord: 0, override_texcoord: Option.Some(1), transform: TextureTransform.new() }
+/// assert_eq(t.transform.apply([0.5, 0.25]), [0.5, 0.25])
+/// ```
 struct TextureRef : Copy, Clone, Eq, Debug {
     /// An index into `Model.textures`.
     texture: usize,
-    /// An index into `Primitive.texcoords`. Every primitive with the material has this set.
+    /// Effective index into `Primitive.texcoords`, including an extension override.
+    /// Every primitive with the material has this set.
     texcoord: usize,
+    /// The original texCoord from the core texture reference (default zero).
+    base_texcoord: usize,
+    /// KHR_texture_transform.texCoord, when the extension supplied an override.
+    override_texcoord: Option<usize>,
+    transform: TextureTransform,
 }
 
 /// A metallic-roughness material. Each texture multiplies its factor.
+/// When `unlit`, use the base color/texture and vertex color without lighting.
+/// ```
+/// use gltf.Material
+/// let m = Material.new()
+/// assert(!m.unlit && m.emissive_strength == 1.0)
+/// ```
 struct Material : Clone {
     name: Option<String>,
     /// Linear RGBA.
     base_color: [f32; 4],
     metallic: f32,
     roughness: f32,
-    /// Linear RGB.
+    /// Core linear RGB emissive factor.
     emissive: [f32; 3],
+    /// KHR_materials_emissive_strength, a nonnegative finite HDR multiplier.
+    emissive_strength: f32,
+    /// KHR_materials_unlit. Base color and alpha coverage remain in effect.
+    unlit: bool,
     alpha_mode: AlphaMode,
     /// Used only by `AlphaMode.Mask`.
     alpha_cutoff: f32,
@@ -126,11 +196,21 @@ struct Material : Clone {
     emissive_texture: Option<TextureRef>,
 }
 
-/// An image with a way to sample it.
+/// An image with a way to sample it. KHR_texture_basisu preserves both its
+/// alternate KTX2 source and the core PNG/JPEG fallback, if present.
+/// ```
+/// use gltf.Texture
+/// let t = Texture { name: Option.None, image: 0, fallback_image: Option.Some(0), basisu_image: Option.None, sampler: Option.None }
+/// assert_eq(t.image, 0)
+/// ```
 struct Texture : Clone, Debug {
     name: Option<String>,
-    /// An index into `Model.images`.
+    /// Effective index into `Model.images`. Use the Basis source when a native
+    /// or registered browser RGBA decoder is available at model load time;
+    /// otherwise use the core fallback if allowed.
     image: usize,
+    fallback_image: Option<usize>,
+    basisu_image: Option<usize>,
     /// An index into `Model.samplers`. None means `Sampler.new()`.
     sampler: Option<usize>,
 }
@@ -159,17 +239,31 @@ struct Sampler : Copy, Clone, Eq, Debug {
 }
 
 /// The encoding of an image's bytes, found from the bytes themselves.
+/// ```
+/// use gltf.ImageFormat
+/// assert(ImageFormat.Ktx2 != ImageFormat.Png)
+/// ```
 enum ImageFormat : Copy, Clone, Eq, Debug {
     Png,
     Jpeg,
+    Ktx2,
 }
 
 /// An encoded image. The loader does not decode it: `images.decode(image.bytes.as_slice())` does.
+/// ```
+/// use gltf.Image
+/// fn encoded_bytes(image: &Image): usize {
+///     image.bytes.len()
+/// }
+/// ```
 struct Image : Clone, Debug {
     name: Option<String>,
     /// The asset path for an external image, or None for one stored in a buffer.
     uri: Option<String>,
     format: ImageFormat,
+    /// Parsed KTX2 dimensions, format, DFD and full mip-level descriptors.
+    /// No pixel data is allocated by the model loader.
+    ktx2: Option<images.Ktx2Info>,
     bytes: List<u8>,
 }
 
@@ -207,6 +301,8 @@ Material {
             metallic: 1.0,
             roughness: 1.0,
             emissive: [0.0, 0.0, 0.0],
+            emissive_strength: 1.0,
+            unlit: false,
             alpha_mode: AlphaMode.Opaque,
             alpha_cutoff: 0.5,
             double_sided: false,
@@ -218,6 +314,22 @@ Material {
             occlusion_strength: 1.0,
             emissive_texture: Option.None,
         }
+    }
+
+    /// Linear HDR emissive color before multiplication by the emissive texture.
+    /// ```
+    /// use gltf.Material
+    /// let mut m = Material.new()
+    /// m.emissive = [0.25, 0.5, 1.0]
+    /// m.emissive_strength = 4.0
+    /// assert_eq(m.emission(), [1.0, 2.0, 4.0])
+    /// ```
+    fn emission(&self): [f32; 3] {
+        [
+            self.emissive[0] * self.emissive_strength,
+            self.emissive[1] * self.emissive_strength,
+            self.emissive[2] * self.emissive_strength,
+        ]
     }
 
     // Every texture reference, for checking.
@@ -352,16 +464,15 @@ priv fn unit(v: [f32; 3]): [f32; 3] {
     [x / length, y / length, z / length]
 }
 
-/// Loads a static glTF or GLB file with its normals, texture coordinates, materials and textures.
+/// Loads a static glTF or GLB file with its normals, texture coordinates, vertex colors,
+/// materials and textures. `LoadLimits.new()` gives the original input/scene limits and a
+/// cumulative decoded-payload budget; pass a finite custom `LoadLimits` for a larger scene.
+/// Mesh data is counted once even when many instances place it. Check `instances` before
+/// duplicating data for each placement.
 ///
-/// It takes the same bytes and assets as `load`, and has the same limits: 1 MiB of JSON, 32 MiB
-/// of buffers, 4096 nodes and 100,000 triangles. It also allows at most 300,000 vertices, eight
-/// texture coordinate sets, 128 images and 32 MiB of image bytes. The limits count each mesh once;
-/// a file can place one mesh many times, so check `instances` before you copy meshes into the scene.
-///
-/// An external image is looked up in `assets` like a buffer. Vertex colors, skins, morph targets,
-/// animations, cameras, sparse accessors, `data:` URIs, extensions and `extras` are errors. Use
-/// `load_animated` for a file with animations, skins or morph targets.
+/// An external image is looked up in `assets` like a buffer. Supported material extensions
+/// are retained; unknown required ones, cameras, sparse accessors, `data:` URIs and `extras`
+/// remain errors. Use `load_animated` for animations, skins or morph targets.
 ///
 /// ```
 /// use gltf.{Asset, load_model}
@@ -377,13 +488,15 @@ priv fn unit(v: [f32; 3]): [f32; 3] {
 /// assert_eq(shape.positions.len(), 3)
 /// assert(shape.normals.is_none())
 /// ```
-fn load_model(data: [u8], assets: &List<Asset>): Result<Model, GltfError> {
-    let opened = open(data, assets)?
+fn load_model(data: [u8], assets: &List<Asset>, limits: LoadLimits = LoadLimits.new()): Result<Model, GltfError> {
+    let opened = open(data, assets, limits)?
     let doc = &opened.doc
     if has_animated(doc) {
         return Result.Err(invalid("animations, skins and morph targets need load_animated"))
     }
-    let parts = load_parts(&opened, assets, false)?
+    let mut decoded = DecodeBudget.new(limits.decoded_bytes)
+    decoded.take(doc.nodes.len(), 80)?
+    let parts = load_parts(&opened, assets, false, &mut decoded)?
     Result.Ok(
         Model {
             meshes: parts.meshes,
@@ -430,7 +543,10 @@ priv struct Parts {
     images: List<Image>,
 }
 
-priv fn load_parts(opened: &Opened, assets: &List<Asset>, animated: bool): Result<Parts, GltfError> {
+priv fn load_parts(opened: &Opened, assets: &List<Asset>, animated: bool, decoded: &mut DecodeBudget): Result<
+    Parts,
+    GltfError,
+> {
     let doc = &opened.doc
     let mut out = Parts {
         meshes: List<Mesh>.new(),
@@ -442,21 +558,35 @@ priv fn load_parts(opened: &Opened, assets: &List<Asset>, animated: bool): Resul
     for sampler in doc.samplers.iter() {
         out.samplers.push(read_sampler(&sampler)?)
     }
+    let required_basis = doc.required.contains(&"KHR_texture_basisu".to_string())
+    // All valid Basis profiles share one decoder ABI. Probe lazily, once per
+    // model, so thousands of texture objects do not reopen the same library.
+    let mut basis_decoder: Option<bool> = Option.None
     for texture in doc.textures.iter() {
-        if texture.source >= out.images.len() || texture.sampler.is_some_and(|i: &usize| *i >= doc.samplers.len()) {
-            return Result.Err(invalid("texture image or sampler index"))
-        }
-        out.textures.push(Texture { name: texture.name.clone(), image: texture.source, sampler: texture.sampler })
+        out.textures.push(read_texture(&texture, &out.images, doc.samplers.len(), required_basis, &mut basis_decoder)?)
     }
     for material in doc.materials.iter() {
-        out.materials.push(read_material(&material, out.textures.len())?)
+        let loaded = read_material(&material, out.textures.len())?
+        // Both the chosen image and a preserved alternate must be semantically
+        // valid. Color maps use sRGB transfer, non-color maps linear transfer.
+        for used in [loaded.base_color_texture, loaded.emissive_texture] {
+            check_basis_transfer(used, &out.textures, &out.images, 2)?
+        }
+        for used in [loaded.normal_texture, loaded.metallic_roughness_texture, loaded.occlusion_texture] {
+            check_basis_transfer(used, &out.textures, &out.images, 1)?
+        }
+        out.materials.push(loaded)
     }
-    let mut budget = Budget { triangles: MAX_TRIANGLES, vertices: MAX_VERTICES }
+    let mut budget = Budget {
+        triangles: opened.limits.triangles,
+        vertices: opened.limits.vertices,
+        morphs: opened.limits.morph_targets_total,
+    }
     for mesh in doc.meshes.iter() {
         let mut primitives = List<Primitive>.new()
         let mut target_count: Option<usize> = Option.None
         for primitive in mesh.primitives.iter() {
-            let read = read_primitive(opened, &primitive, &out.materials, &mut budget, animated)?
+            let read = read_primitive(opened, &primitive, &out.materials, &mut budget, animated, decoded)?
             match target_count {
                 Option.Some(n) => {
                     if n != read.targets.len() {
@@ -476,6 +606,7 @@ priv fn load_parts(opened: &Opened, assets: &List<Asset>, animated: bool): Resul
             if values.len() != targets {
                 return Result.Err(invalid("mesh morph weight count"))
             }
+            decoded.take(values.len(), 4)?
             for value in values {
                 if !value.is_finite() {
                     return Result.Err(invalid("non-finite morph weight"))
@@ -492,6 +623,7 @@ priv fn load_parts(opened: &Opened, assets: &List<Asset>, animated: bool): Resul
 priv struct Budget {
     triangles: usize,
     vertices: usize,
+    morphs: usize,
 }
 
 priv fn attribute(opened: &Opened, index: Option<&usize>, slot: Slot, count: usize): Result<Option<Span>, GltfError> {
@@ -509,6 +641,7 @@ priv fn read_primitive(
     materials: &List<Material>,
     budget: &mut Budget,
     animated: bool,
+    decoded: &mut DecodeBudget,
 ): Result<Primitive, GltfError> {
     if source.mode.unwrap_or(4) != 4 {
         return Result.Err(invalid("only TRIANGLES mode is supported"))
@@ -526,9 +659,14 @@ priv fn read_primitive(
         Option.Some(s) => s.count,
         Option.None => verts.count,
     }
-    if verts.count > budget.vertices || corners % 3 != 0 || corners / 3 > budget.triangles {
-        return Result.Err(invalid("vertex count, triangle count or model budget"))
+    if corners % 3 != 0 {
+        return Result.Err(invalid("triangle count"))
     }
+    if verts.count > budget.vertices || corners / 3 > budget.triangles {
+        return Result.Err(limit("vertex count, triangle count or model budget"))
+    }
+    decoded.take(verts.count, 12)?
+    decoded.take(corners, 4)?
     budget.vertices -= verts.count
     budget.triangles -= corners / 3
 
@@ -538,6 +676,7 @@ priv fn read_primitive(
         normals: Option.None,
         tangents: Option.None,
         texcoords: List<List<[f32; 2]>>.new(),
+        colors: List<List<[f32; 4]>>.new(),
         indices: List<u32>.with_capacity(corners),
         indexed: indices.is_some(),
         targets: List<MorphTarget>.new(),
@@ -546,21 +685,48 @@ priv fn read_primitive(
     }
     let mut known: usize = 1
     if let Option.Some(s) = attribute(opened, named.get(&"NORMAL".to_string()), Slot.Vec3, verts.count)? {
+        decoded.take(s.count, 12)?
         out.normals = Option.Some(read_vec3(buffers, s)?)
         known += 1
     }
     if let Option.Some(s) = attribute(opened, named.get(&"TANGENT".to_string()), Slot.Vec4, verts.count)? {
+        decoded.take(s.count, 16)?
         out.tangents = Option.Some(read_tangents(buffers, s)?)
         known += 1
     }
     for set in 0..MAX_TEXCOORD_SETS {
         let index = named.get(&"TEXCOORD_{set}")
         let s = attribute(opened, index, Slot.TexCoord, verts.count)? orelse break
+        decoded.take(s.count, 8)?
         let mut list = List<[f32; 2]>.with_capacity(s.count)
         for i in 0..s.count {
             list.push([component(buffers, s, i, 0)?, component(buffers, s, i, 1)?])
         }
         out.texcoords.push(list)
+        known += 1
+    }
+    for set in 0..MAX_COLOR_SETS {
+        let index = named.get(&"COLOR_{set}")
+        let s = attribute(opened, index, Slot.Color, verts.count)? orelse break
+        let width: usize = match s.component {
+            5121 => 1,
+            5123 => 2,
+            _ => 4,
+        }
+        let parts = s.size / width
+        decoded.take(s.count, 16)?
+        let mut list = List<[f32; 4]>.with_capacity(s.count)
+        for i in 0..s.count {
+            let mut color: [f32; 4] = [1.0; 4]
+            for k in 0..parts {
+                color[k] = component(buffers, s, i, k)?
+                if color[k] < 0.0 || color[k] > 1.0 {
+                    return Result.Err(invalid("vertex COLOR values must be in 0..1"))
+                }
+            }
+            list.push(color)
+        }
+        out.colors.push(list)
         known += 1
     }
     let joints_index = named.get(&"JOINTS_0".to_string())
@@ -575,6 +741,7 @@ priv fn read_primitive(
         let ws =
             attribute(opened, weights_index, Slot.Weights, verts.count)?
             orelse return Result.Err(invalid("JOINTS_0 and WEIGHTS_0 must be paired"))
+        decoded.take(s.count, 32)?
         let mut js = List<[u32; 4]>.with_capacity(s.count)
         let mut wl = List<[f32; 4]>.with_capacity(ws.count)
         for i in 0..s.count {
@@ -614,21 +781,25 @@ priv fn read_primitive(
         if !animated {
             return Result.Err(invalid("animations, skins and morph targets need load_animated"))
         }
-        if source.targets.len() > MAX_MORPH_TARGETS {
-            return Result.Err(invalid("morph target count"))
+        if source.targets.len() > opened.limits.morph_targets || source.targets.len() > budget.morphs {
+            return Result.Err(limit("morph target count"))
         }
+        budget.morphs -= source.targets.len()
         for target in source.targets.iter() {
             let mut morph = MorphTarget { positions: Option.None, normals: Option.None, tangents: Option.None }
             let mut used: usize = 0
             if let Option.Some(s) = attribute(opened, target.get(&"POSITION".to_string()), Slot.Vec3, verts.count)? {
+                decoded.take(s.count, 12)?
                 morph.positions = Option.Some(read_vec3(buffers, s)?)
                 used += 1
             }
             if let Option.Some(s) = attribute(opened, target.get(&"NORMAL".to_string()), Slot.Vec3, verts.count)? {
+                decoded.take(s.count, 12)?
                 morph.normals = Option.Some(read_vec3(buffers, s)?)
                 used += 1
             }
             if let Option.Some(s) = attribute(opened, target.get(&"TANGENT".to_string()), Slot.Vec3, verts.count)? {
+                decoded.take(s.count, 12)?
                 morph.tangents = Option.Some(read_vec3(buffers, s)?)
                 used += 1
             }
@@ -641,7 +812,7 @@ priv fn read_primitive(
     if known != named.len() {
         return Result.Err(
             invalid(
-                "only POSITION, NORMAL, TANGENT, JOINTS_0, WEIGHTS_0 and consecutive TEXCOORD_0 to TEXCOORD_7 are supported",
+                "only POSITION, NORMAL, TANGENT, JOINTS_0, WEIGHTS_0 and consecutive TEXCOORD_0 to TEXCOORD_7 and COLOR_0 to COLOR_7 are supported",
             ),
         )
     }
@@ -695,17 +866,47 @@ priv fn factor(value: Option<f32>, fallback: f32, high: f32): Result<f32, GltfEr
     Result.Ok(v)
 }
 
-priv fn reference(index: usize, texcoord: usize, textures: usize): Result<Option<TextureRef>, GltfError> {
-    if index >= textures || texcoord >= MAX_TEXCOORD_SETS {
+priv fn reference(index: usize, texcoord: usize, textures: usize, extension: TransformJson): Result<
+    Option<TextureRef>,
+    GltfError,
+> {
+    let effective = extension.texcoord.unwrap_or(texcoord)
+    if index >= textures || texcoord >= MAX_TEXCOORD_SETS || effective >= MAX_TEXCOORD_SETS {
         return Result.Err(invalid("material texture or texture coordinate index"))
     }
-    Result.Ok(Option.Some(TextureRef { texture: index, texcoord }))
+    for value in [
+        extension.offset[0],
+        extension.offset[1],
+        extension.scale[0],
+        extension.scale[1],
+        extension.rotation,
+    ] {
+        if !value.is_finite() {
+            return Result.Err(invalid("non-finite texture transform"))
+        }
+    }
+    Result.Ok(Option.Some(TextureRef {
+            texture: index,
+            texcoord: effective,
+            base_texcoord: texcoord,
+            override_texcoord: extension.texcoord,
+            transform: TextureTransform {
+                offset: extension.offset,
+                scale: extension.scale,
+                rotation: extension.rotation,
+            },
+        }))
 }
 
 priv fn read_material(source: &MaterialJson, textures: usize): Result<Material, GltfError> {
     let mut out = Material.new()
     out.name = source.name.clone()
     out.double_sided = source.double_sided
+    out.unlit = source.extensions.unlit.present
+    if out.unlit && source.extensions.emission.present {
+        return Result.Err(invalid("KHR_materials_unlit excludes KHR_materials_emissive_strength"))
+    }
+    out.emissive_strength = factor(Option.Some(source.extensions.emission.strength), 1.0, f32.MAX)?
     if let Option.Some(pbr) = source.pbr.clone() {
         if let Option.Some(values) = pbr.color {
             if values.len() != 4 {
@@ -718,10 +919,10 @@ priv fn read_material(source: &MaterialJson, textures: usize): Result<Material, 
         out.metallic = factor(pbr.metallic, 1.0, 1.0)?
         out.roughness = factor(pbr.roughness, 1.0, 1.0)?
         if let Option.Some(t) = pbr.color_texture {
-            out.base_color_texture = reference(t.index, t.texcoord, textures)?
+            out.base_color_texture = reference(t.index, t.texcoord, textures, t.extensions.transform)?
         }
         if let Option.Some(t) = pbr.metallic_roughness_texture {
-            out.metallic_roughness_texture = reference(t.index, t.texcoord, textures)?
+            out.metallic_roughness_texture = reference(t.index, t.texcoord, textures, t.extensions.transform)?
         }
     }
     if let Option.Some(values) = source.emissive_factor.clone() {
@@ -742,18 +943,18 @@ priv fn read_material(source: &MaterialJson, textures: usize): Result<Material, 
     }
     out.alpha_cutoff = factor(source.alpha_cutoff, 0.5, f32.MAX)?
     if let Option.Some(t) = source.normal {
-        out.normal_texture = reference(t.index, t.texcoord, textures)?
+        out.normal_texture = reference(t.index, t.texcoord, textures, t.extensions.transform)?
         out.normal_scale = t.scale.unwrap_or(1.0)
         if !out.normal_scale.is_finite() {
             return Result.Err(invalid("material factor range"))
         }
     }
     if let Option.Some(t) = source.occlusion {
-        out.occlusion_texture = reference(t.index, t.texcoord, textures)?
+        out.occlusion_texture = reference(t.index, t.texcoord, textures, t.extensions.transform)?
         out.occlusion_strength = factor(t.strength, 1.0, 1.0)?
     }
     if let Option.Some(t) = source.emissive {
-        out.emissive_texture = reference(t.index, t.texcoord, textures)?
+        out.emissive_texture = reference(t.index, t.texcoord, textures, t.extensions.transform)?
     }
     Result.Ok(out)
 }
@@ -796,6 +997,102 @@ priv fn read_sampler(source: &SamplerJson): Result<Sampler, GltfError> {
     Result.Ok(out)
 }
 
+priv fn read_texture(
+    source: &TextureJson,
+    images: &List<Image>,
+    samplers: usize,
+    required_basis: bool,
+    decoder: &mut Option<bool>,
+): Result<Texture, GltfError> {
+    if source.sampler.is_some_and(|i: &usize| *i >= samplers) {
+        return Result.Err(invalid("texture image or sampler index"))
+    }
+    let fallback = source.source
+    if let Option.Some(i) = fallback {
+        if i >= images.len() {
+            return Result.Err(invalid("texture image or sampler index"))
+        }
+        if images[i].format == ImageFormat.Ktx2 {
+            return Result.Err(invalid("core texture fallback must be PNG or JPEG"))
+        }
+    }
+    let mut basis: Option<usize> = Option.None
+    if let Option.Some(ext) = source.extensions {
+        if let Option.Some(alternate) = ext.basisu {
+            basis = Option.Some(alternate.source)
+        }
+    }
+    let selected = if let Option.Some(i) = basis {
+        if i >= images.len() {
+            return Result.Err(invalid("KHR_texture_basisu image index"))
+        }
+        if let Option.Some(metadata) = images[i].ktx2 {
+            if !metadata.is_basis() || !metadata.is_gltf_basis() {
+                return Result.Err(invalid("KTX2 is not a valid KHR_texture_basisu profile"))
+            }
+            if fallback.is_none() && !required_basis {
+                return Result.Err(invalid("KHR_texture_basisu without a core fallback must be required"))
+            }
+            let available = match *decoder {
+                Option.Some(ready) => ready,
+                Option.None => {
+                    let ready = metadata.can_decode_rgba()
+                    *decoder = Option.Some(ready)
+                    ready
+                }
+            }
+            if available {
+                i
+            } else if required_basis {
+                return Result.Err(invalid("required KHR_texture_basisu RGBA decoder unavailable"))
+            } else {
+                fallback
+                    orelse return Result.Err(
+                        invalid("KHR_texture_basisu RGBA decoder unavailable and no core fallback"),
+                    )
+            }
+        } else {
+            return Result.Err(invalid("KHR_texture_basisu requires a KTX2 image"))
+        }
+    } else {
+        fallback orelse return Result.Err(invalid("texture image or sampler index"))
+    }
+    Result.Ok(
+        Texture {
+            name: source.name.clone(),
+            image: selected,
+            fallback_image: fallback,
+            basisu_image: basis,
+            sampler: source.sampler,
+        },
+    )
+}
+
+priv fn check_basis_transfer(
+    reference: Option<TextureRef>,
+    textures: &List<Texture>,
+    images: &List<Image>,
+    transfer: u32,
+): Result<(), GltfError> {
+    if let Option.Some(used) = reference {
+        if let Option.Some(i) = textures[used.texture].basisu_image {
+            if let Option.Some(metadata) = images[i].ktx2 {
+                let primaries: u8 = if transfer == 2 { 1 } else { 0 }
+                if metadata.transfer_function as u32 != transfer || metadata.color_primaries != primaries {
+                    return Result.Err(
+                        invalid(
+                            "KHR_texture_basisu transfer function or color primaries do not match color/data texture use",
+                        ),
+                    )
+                }
+            } else {
+                return Result.Err(invalid("KHR_texture_basisu requires a KTX2 image"))
+            }
+        }
+    }
+    Result.Ok(())
+}
+
 priv fn sniff(bytes: [u8]): Option<ImageFormat> {
     let png: [u8; 8] = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
     let jpeg: [u8; 3] = [0xff, 0xd8, 0xff]
@@ -803,6 +1100,8 @@ priv fn sniff(bytes: [u8]): Option<ImageFormat> {
         Option.Some(ImageFormat.Png)
     } else if bytes.starts_with(jpeg[0..3]) {
         Option.Some(ImageFormat.Jpeg)
+    } else if bytes.starts_with([0xab as u8, 0x4b, 0x54, 0x58, 0x20, 0x32, 0x30, 0xbb, 0x0d, 0x0a, 0x1a, 0x0a][0..12]) {
+        Option.Some(ImageFormat.Ktx2)
     } else {
         Option.None
     }
@@ -810,26 +1109,36 @@ priv fn sniff(bytes: [u8]): Option<ImageFormat> {
 
 priv fn read_images(opened: &Opened, assets: &List<Asset>): Result<List<Image>, GltfError> {
     let doc = &opened.doc
-    if doc.images.len() > MAX_IMAGES {
-        return Result.Err(invalid("image count"))
+    if doc.images.len() > opened.limits.images {
+        return Result.Err(limit("image count"))
     }
     let mut out = List<Image>.new()
-    let mut room = MAX_IMAGE_BYTES
+    let mut room = opened.limits.image_bytes
     for source in doc.images.iter() {
         let bytes = image_bytes(opened, &source, assets)?
         // Several images can name the same bytes, so the copies need their own limit.
         if bytes.len() > room {
-            return Result.Err(invalid("image byte limit"))
+            return Result.Err(limit("image byte limit"))
         }
         room -= bytes.len()
-        let format = sniff(bytes) orelse return Result.Err(invalid("an image must be PNG or JPEG"))
+        let format = sniff(bytes) orelse return Result.Err(invalid("an image must be PNG or JPEG or KTX2"))
         if let Option.Some(mime) = source.mime.clone() {
-            let expected = if format == ImageFormat.Png { "image/png" } else { "image/jpeg" }
+            let expected = match format {
+                ImageFormat.Png => "image/png",
+                ImageFormat.Jpeg => "image/jpeg",
+                ImageFormat.Ktx2 => "image/ktx2",
+            }
             if mime.as_str() != expected {
                 return Result.Err(invalid("image MIME type does not match its bytes"))
             }
         }
-        out.push(Image { name: source.name.clone(), uri: source.uri.clone(), format, bytes: bytes.to_list() })
+        let ktx2 = if format == ImageFormat.Ktx2 {
+            let info = images.ktx2_info(bytes).map_err(|why| invalid("KTX2 image: {why}".as_str()))?
+            Option.Some(info)
+        } else {
+            Option.None
+        }
+        out.push(Image { name: source.name.clone(), uri: source.uri.clone(), format, ktx2, bytes: bytes.to_list() })
     }
     Result.Ok(out)
 }

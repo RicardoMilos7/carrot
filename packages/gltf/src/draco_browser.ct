@@ -1,0 +1,141 @@
+//! Synchronous chunked host transport to a caller-initialized, isolated Draco wasm decoder.
+priv use std.browser_host
+
+priv use gltf.{GltfError, invalid, limit}
+
+priv const PROVIDER: str = "carrot.gltf.draco.v1"
+priv const CHUNK_BYTES: usize = 1024 * 1024 - 9
+
+priv fn missing(): GltfError {
+    invalid(
+        "required KHR_draco_mesh_compression decoder unavailable; register the Carrot Draco browser provider before starting the app",
+    )
+}
+
+priv fn request(packet: [u8]): Result<List<u8>, GltfError> {
+    let mut pending = match browser_host.request_bytes(PROVIDER, packet) {
+        Result.Ok(value) => value,
+        Result.Err(browser_host.JsError.Unavailable | browser_host.JsError.NoFunction) => return Result.Err(missing()),
+        Result.Err(browser_host.JsError.TooLarge | browser_host.JsError.Capacity) => return Result.Err(
+            limit("browser Draco transport"),
+        ),
+        Result.Err(problem) => return Result.Err(invalid("{problem}")),
+    }
+    match pending.poll_bytes() {
+        Result.Ok(Option.Some(bytes)) => Result.Ok(bytes),
+        Result.Ok(Option.None) => Result.Err(missing()),
+        Result.Err(problem) => Result.Err(invalid("{problem}")),
+    }
+}
+
+priv fn put_word(packet: &mut List<u8>, word: u32) {
+    let bytes = word.to_le_bytes()
+    packet.extend_from_slice(bytes[0..4])
+}
+
+priv fn read_word(bytes: [u8]): Result<u32, GltfError> {
+    if bytes.len() != 4 {
+        return Result.Err(invalid("invalid browser Draco provider reply"))
+    }
+    Result.Ok((bytes[0] as u32) | ((bytes[1] as u32) << 8) | ((bytes[2] as u32) << 16) | ((bytes[3] as u32) << 24))
+}
+
+priv fn available(): bool {
+    if browser_host.available() {
+        let probe: [u8; 1] = [0]
+        match request(probe[0..1]) {
+            Result.Ok(bytes) => (read_word(bytes.as_slice()).ok() orelse 0) == 1,
+            Result.Err(_) => false,
+        }
+    } else {
+        false
+    }
+}
+
+priv struct Transfer {
+    ticket: u32,
+}
+
+Transfer : Drop {
+    fn drop(&mut self) {
+        if self.ticket != 0 {
+            let word = self.ticket.to_le_bytes()
+            let end: [u8; 5] = [5, word[0], word[1], word[2], word[3]]
+            let _ = request(end[0..5])
+        }
+    }
+}
+
+priv fn decode(source: [u8], wire: [u8], vertices: usize, faces: usize, indexed: bool, bytes: usize): Result<
+    List<u8>,
+    GltfError,
+> {
+    if source.len() > u32.MAX as usize
+        || wire.len() > 33 * 28
+        || vertices > u32.MAX as usize
+        || faces > u32.MAX as usize
+        || bytes > u32.MAX as usize {
+        return Result.Err(limit("browser Draco transfer size"))
+    }
+    let mut packet = List<u8>.with_capacity(25 + wire.len())
+    packet.push(1)
+    for word in [
+        source.len() as u32,
+        bytes as u32,
+        vertices as u32,
+        faces as u32,
+        if indexed { 1 as u32 } else { 0 },
+        wire.len() as u32,
+    ] {
+        put_word(&mut packet, word)
+    }
+    packet.extend_from_slice(wire)
+    let reply = request(packet.as_slice())?
+    let ticket = read_word(reply.as_slice())?
+    if ticket == 0 {
+        return Result.Err(limit("browser Draco provider transfer"))
+    }
+    let mut transfer = Transfer { ticket }
+    let mut sent: usize = 0
+    while sent < source.len() {
+        let count = (source.len() - sent).min(CHUNK_BYTES)
+        packet.clear()
+        packet.push(2)
+        put_word(&mut packet, ticket)
+        put_word(&mut packet, sent as u32)
+        packet.extend_from_slice(source[sent..sent + count])
+        let _ = request(packet.as_slice())?
+        sent += count
+    }
+    packet.clear()
+    packet.push(3)
+    put_word(&mut packet, ticket)
+    let reply = request(packet.as_slice())?
+    let status = read_word(reply.as_slice())?
+    if status != 0 {
+        return Result.Err(
+            if status == 2 {
+                limit("browser Draco decoder expansion budget")
+            } else {
+                invalid("invalid browser Draco mesh or attribute mapping")
+            },
+        )
+    }
+    let mut output = List<u8>.try_with_capacity(bytes).map_err(|_| limit("browser Draco output allocation"))?
+    while output.len() < bytes {
+        let at = output.len()
+        let count = (bytes - at).min(CHUNK_BYTES)
+        packet.clear()
+        packet.push(4)
+        put_word(&mut packet, ticket)
+        put_word(&mut packet, at as u32)
+        put_word(&mut packet, count as u32)
+        let chunk = request(packet.as_slice())?
+        if chunk.len() != count {
+            return Result.Err(invalid("short browser Draco output chunk"))
+        }
+        output.extend_from_slice(chunk.as_slice())
+    }
+    transfer.ticket = 0
+    Result.Ok(output)
+}

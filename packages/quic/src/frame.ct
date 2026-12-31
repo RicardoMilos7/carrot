@@ -75,6 +75,9 @@ enum QuicFrame : Clone, Eq, Debug {
         reason: String,
     },
     HandshakeDone,
+    /// RFC 9221 unreliable application data. The encoder includes a length,
+    /// so another frame may follow. The decoder also accepts type 0x30.
+    Datagram(List<u8>),
 }
 
 priv fn append_bytes(out: &mut List<u8>, src: [u8]) {
@@ -212,6 +215,11 @@ QuicFrame {
                 append_bytes(out, raw)
             }
             QuicFrame.HandshakeDone => { out.push(0x1e) }
+            QuicFrame.Datagram(data) => {
+                out.push(0x31)
+                varint_encode(out, data.len() as u64)?
+                out.extend_from_slice(data.as_slice())
+            }
         }
         Result.Ok(())
     }
@@ -273,20 +281,20 @@ QuicFrame {
         if ftype == 0x06 {
             let (off, p1) = varint_decode(buf, p)?
             let (dlen, p2) = varint_decode(buf, p1)?
-            let end = p2 + (dlen as usize)
-            if end > buf.len() {
+            if dlen > (buf.len() - p2) as u64 {
                 return Result.Err(QuicError.Frame("truncated CRYPTO frame".to_string()))
             }
+            let end = p2 + dlen as usize
             let mut data = List<u8>.new()
             append_bytes(&mut data, buf[p2..end])
             return Result.Ok((QuicFrame.Crypto { offset: off, data: data }, end))
         }
         if ftype == 0x07 {
             let (tlen, p1) = varint_decode(buf, p)?
-            let end = p1 + (tlen as usize)
-            if end > buf.len() {
+            if tlen > (buf.len() - p1) as u64 {
                 return Result.Err(QuicError.Frame("truncated NEW_TOKEN frame".to_string()))
             }
+            let end = p1 + tlen as usize
             let mut tok = List<u8>.new()
             append_bytes(&mut tok, buf[p1..end])
             return Result.Ok((QuicFrame.NewToken { token: tok }, end))
@@ -307,7 +315,10 @@ QuicFrame {
             let end = if has_len {
                 let (dlen, pl) = varint_decode(buf, p)?
                 p = pl
-                p + (dlen as usize)
+                if dlen > (buf.len() - p) as u64 {
+                    return Result.Err(QuicError.Frame("truncated STREAM frame".to_string()))
+                }
+                p + dlen as usize
             } else {
                 buf.len()
             }
@@ -389,10 +400,10 @@ QuicFrame {
             let (err, p1) = varint_decode(buf, p)?
             let (ft, p2) = if !is_app { varint_decode(buf, p1)? } else { (0 as u64, p1) }
             let (rlen, p3) = varint_decode(buf, p2)?
-            let end = p3 + (rlen as usize)
-            if end > buf.len() {
+            if rlen > (buf.len() - p3) as u64 {
                 return Result.Err(QuicError.Frame("truncated CONNECTION_CLOSE reason".to_string()))
             }
+            let end = p3 + rlen as usize
             let mut rbytes = List<u8>.new()
             append_bytes(&mut rbytes, buf[p3..end])
             let reason = match String.from_utf8(rbytes) {
@@ -414,6 +425,39 @@ QuicFrame {
         if ftype == 0x1e {
             return Result.Ok((QuicFrame.HandshakeDone, p))
         }
+        if ftype == 0x30 || ftype == 0x31 {
+            let end = if ftype == 0x31 {
+                let (length, next) = varint_decode(buf, p)?
+                p = next
+                // Check the wire u64 before casting to usize (also on wasm32).
+                if length > (buf.len() - p) as u64 {
+                    return Result.Err(QuicError.Frame("truncated DATAGRAM frame".to_string()))
+                }
+                p + length as usize
+            } else {
+                buf.len()
+            }
+            return Result.Ok((QuicFrame.Datagram(buf[p..end].to_list()), end))
+        }
         Result.Err(QuicError.Frame("unknown QUIC frame type {ftype}"))
     }
+}
+
+test "RFC 9221 DATAGRAM explicit length and implicit packet remainder" {
+    let data = QuicFrame.Datagram([97 as u8, 98].to_list())
+    let mut wire = List<u8>.new()
+    data.encode(&mut wire)?
+    QuicFrame.Ping.encode(&mut wire)?
+    assert_eq(wire, [0x31 as u8, 2, 97, 98, 1].to_list())?
+    let (seen, at) = QuicFrame.decode(wire.as_slice(), 0)?
+    assert_eq((seen, at), (data, 4 as usize))?
+    assert_eq(QuicFrame.decode(wire.as_slice(), at)?, (QuicFrame.Ping, 5 as usize))?
+    let tail = [0x30 as u8, 97, 98, 1]
+    assert_eq(QuicFrame.decode(tail[0..4], 0)?, (QuicFrame.Datagram([97 as u8, 98, 1].to_list()), 4 as usize))?
+    let empty = [0x31 as u8, 0]
+    assert_eq(QuicFrame.decode(empty[0..2], 0)?, (QuicFrame.Datagram(.new()), 2 as usize))?
+    let truncated = [0x31 as u8, 2, 97]
+    assert(QuicFrame.decode(truncated[0..3], 0).is_err())?
+    let huge = [0x31 as u8, 0xc0, 0, 0, 1, 0, 0, 0, 0]
+    assert(QuicFrame.decode(huge[0..9], 0).is_err())?
 }

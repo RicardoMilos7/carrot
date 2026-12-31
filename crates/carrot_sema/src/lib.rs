@@ -41,6 +41,7 @@ mod iterators;
 #[cfg(test)]
 mod lazy_method_tests;
 pub mod library;
+mod library_test_helpers;
 mod markers;
 mod materialize;
 mod methods;
@@ -115,6 +116,10 @@ pub enum EntryMode {
     /// The program's `main` function.
     #[default]
     Build,
+    /// A native/static target (or a source-only library check) with no process
+    /// entry point. Production declarations are checked, but test bodies and
+    /// their target-specific dependencies are not part of this artifact.
+    LibraryArtifact,
     /// The `test` items of the entry package (`carrot test`).
     Test,
     /// The `bench` items of the entry package (`carrot bench`).
@@ -134,6 +139,12 @@ impl EntryMode {
     /// Both the runner and the linter check the entry package's tests, including nested groups.
     pub(crate) fn includes_tests(self) -> bool {
         matches!(self, EntryMode::Test | EntryMode::Lint)
+    }
+
+    /// Whether the entry package's development-only dependencies belong to
+    /// this analysis. An ordinary library artifact is a production build too.
+    pub fn uses_dev_dependencies(self) -> bool {
+        matches!(self, EntryMode::Test | EntryMode::Bench | EntryMode::Fuzz | EntryMode::Lint)
     }
 
     /// Whether `main` is required and called. Test and bench builds replace the entry point with their own

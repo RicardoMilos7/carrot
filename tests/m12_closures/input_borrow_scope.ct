@@ -1,0 +1,10 @@
+//@ compile-fail
+
+fn main() {
+    let read = |x: &String|: str { x.as_str() }
+    let escaped = { //~ E0123
+        let text = "short".to_string()
+        read(&text)
+    }
+    println(escaped)
+}

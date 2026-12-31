@@ -182,6 +182,7 @@ crate::codec_enum!(Builtin {
     121 => Crc32cBlocks,
     122 => PackageVersion,
     130 => ReadDirBytes,
+    131 => FileMetadata,
 });
 crate::codec_enum!(BrowserOp {
     0 => Call,
@@ -190,6 +191,7 @@ crate::codec_enum!(BrowserOp {
     3 => ResultRead,
     4 => Drop,
     5 => ParseF64,
+    6 => TestSkip,
 });
 crate::codec_enum!(SimdOp {
     0 => Validate, 1 => Add, 2 => Sub, 3 => Mul, 4 => Div, 5 => Rem, 6 => Neg,

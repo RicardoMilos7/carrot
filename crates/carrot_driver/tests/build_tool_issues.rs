@@ -462,6 +462,171 @@ fn target_selection_flags() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// Issue #2290: checking a named example uses its owning package context,
+/// not an independent file or every other example, and cannot execute main.
+#[test]
+fn check_named_example_with_owning_library_and_path_dependency() {
+    let root = temp_dir("2290");
+    let home = root.join("home");
+    let lib = root.join("lib");
+    let sibling = root.join("sibling");
+    write_file(
+        &lib.join("carrot.toml"),
+        "[package]\nname = \"sample\"\nversion = \"0.1.0\"\n[dependencies]\nsibling = { path = \"../sibling\" }\n",
+    );
+    write_file(&sibling.join("carrot.toml"), "[package]\nname = \"sibling\"\nversion = \"0.1.0\"\n");
+    write_file(&sibling.join("src/lib.ct"), "fn answer(): i32 { 42 }\n");
+    write_file(
+        &lib.join("src/lib.ct"),
+        "use sibling.answer\nuse math.Vec3f\nfn local(): i32 { answer() + Vec3f.new(1.0, 0.0, 0.0).x as i32 }\n",
+    );
+    write_file(
+        &lib.join("examples/selected.ct"),
+        "use sample.local\nuse sibling.answer\nfn main() { assert_eq(local(), answer() + 1)\n panic(\"must not execute the example\") }\n",
+    );
+    write_file(&lib.join("examples/broken.ct"), "fn main() { deliberately_missing() }\n");
+    let updated = carrot(&["update", "."], &lib, &home);
+    assert!(updated.status.success(), "{}", stderr(&updated));
+    let before = std::fs::read(lib.join("carrot.lock")).unwrap();
+    let selected = carrot(&["check", "--example", "selected", "--locked", "--offline"], &lib, &home);
+    assert!(selected.status.success(), "{}{}", stdout(&selected), stderr(&selected));
+    assert!(!stdout(&selected).contains("must not execute"));
+    assert_eq!(std::fs::read(lib.join("carrot.lock")).unwrap(), before);
+    assert!(!exe(&lib.join("target/carrot/debug/examples/selected")).is_file());
+
+    let broken = carrot(&["check", "--example", "broken", "--locked"], &lib, &home);
+    assert!(!broken.status.success());
+    assert!(stderr(&broken).contains("deliberately_missing"), "{}", stderr(&broken));
+    let missing = carrot(&["check", "--example", "missing"], &lib, &home);
+    assert!(!missing.status.success());
+    assert!(stderr(&missing).contains("available: broken, selected"), "{}", stderr(&missing));
+    for conflict in [&["--all-targets"][..], &["--lib"][..], &["--bin", "bin"][..], &["--tests"][..]] {
+        let mut args = vec!["check", "--example", "selected"];
+        args.extend_from_slice(conflict);
+        let invalid = carrot(&args, &lib, &home);
+        assert_eq!(invalid.status.code(), Some(2), "{args:?}: {}", stderr(&invalid));
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Issue #2319: genuine compiler archive files in an overridden store
+/// can be reported and pruned without removing source or active writers.
+#[test]
+fn shared_archive_maintenance_is_dry_run_safe_and_rebuilds_offline() {
+    use std::fs::{File, OpenOptions};
+    use std::time::{Duration, SystemTime};
+
+    let root = temp_dir("2319");
+    let app = root.join("app");
+    let home = root.join("home");
+    let cache = root.join("archive store");
+    write_file(&app.join("carrot.toml"), "[package]\nname = \"archive_maintenance\"\nversion = \"0.1.0\"\n");
+    write_file(
+        &app.join("src/main.ct"),
+        "use json\nfn main() { let n = 42\n println(\"{json.to_string(&n).unwrap()}\") }\n",
+    );
+    write_file(&app.join("vendor/keep.txt"), "keep source");
+    write_file(&home.join("git/keep.txt"), "keep git checkout");
+    let run = |args: &[&str], cache_dir: &Path| {
+        Command::new(env!("CARGO_BIN_EXE_carrot"))
+            .args(args)
+            .current_dir(&app)
+            .env("CARROT_HOME", &home)
+            .env("CARROT_STD_CACHE_DIR", cache_dir)
+            .env_remove("CARROT_NO_LIBRARY_CODE")
+            .env_remove("CARROT_NO_STD_CACHE")
+            .env_remove("CARROT_MAKE_BUNDLE")
+            .output()
+            .expect("run carrot")
+    };
+    let build = &["run", "--backend", "llvm", "--offline"];
+    let first = run(build, &cache);
+    assert!(first.status.success(), "{}", stderr(&first));
+    assert_eq!(stdout(&first).trim(), "42");
+
+    let libraries = cache.join("libraries");
+    let mut published = Vec::new();
+    for dir in [&cache, &libraries] {
+        for item in std::fs::read_dir(dir).unwrap() {
+            let item = item.unwrap();
+            let path = item.path();
+            let name = path.file_name().unwrap().to_string_lossy();
+            if !name.starts_with('.')
+                && path.is_file()
+                && matches!(
+                    path.extension().and_then(|e| e.to_str()),
+                    Some("ctlib" | "bstd" | "bundle" | "code" | "a" | "lib")
+                )
+            {
+                published.push(path);
+            }
+        }
+    }
+    assert!(published.iter().any(|p| p.extension().unwrap() == "ctlib"), "{published:?}");
+    assert!(published.iter().any(|p| p.extension().unwrap() == "code"), "{published:?}");
+    assert!(
+        published.iter().any(|p| matches!(p.extension().and_then(|e| e.to_str()), Some("a" | "lib"))),
+        "{published:?}"
+    );
+    let old = SystemTime::now() - Duration::from_secs(2 * 60 * 60);
+    for file in &published {
+        OpenOptions::new().write(true).open(file).unwrap().set_modified(old).unwrap();
+    }
+    let recent = cache.join("std-0000000000000000.bstd");
+    let temporary = libraries.join(".99-1.std-0000000000000000.ctlib");
+    let unrelated = libraries.join("user-keep.txt");
+    write_file(&recent, "recent");
+    write_file(&temporary, "writer");
+    write_file(&unrelated, "user");
+
+    let preview = run(&["clean", "--archives", "--dry-run"], &cache);
+    assert!(preview.status.success(), "{}", stderr(&preview));
+    let report = stdout(&preview);
+    assert!(
+        report.contains("archive store")
+            && report.contains("checked snapshots")
+            && report.contains("compiled artifacts")
+            && report.contains("Dry run"),
+        "{report}"
+    );
+    assert!(published.iter().all(|f| f.is_file()));
+    assert!(recent.is_file() && temporary.is_file() && unrelated.is_file());
+
+    let lease = File::options().read(true).write(true).open(cache.join(".archive-cache.lock")).unwrap();
+    lease.lock_shared().unwrap();
+    let busy = run(&["clean", "--archives"], &cache);
+    assert!(!busy.status.success());
+    assert!(stderr(&busy).contains("in use"), "{}", stderr(&busy));
+    assert!(published.iter().all(|f| f.is_file()));
+    drop(lease);
+
+    let pruned = run(&["clean", "--archives"], &cache);
+    assert!(pruned.status.success(), "{}{}", stdout(&pruned), stderr(&pruned));
+    assert!(stdout(&pruned).contains("Removed (logical file bytes)"), "{}", stdout(&pruned));
+    assert!(published.iter().all(|f| !f.exists()), "{published:?}");
+    assert!(recent.is_file() && temporary.is_file() && unrelated.is_file());
+    assert!(app.join("vendor/keep.txt").is_file() && home.join("git/keep.txt").is_file());
+
+    // Force a new compile, not a reuse of the project's executable cache.
+    let _ = std::fs::remove_dir_all(app.join("target"));
+    let rebuilt = run(build, &cache);
+    assert!(rebuilt.status.success(), "{}{}", stdout(&rebuilt), stderr(&rebuilt));
+    assert_eq!(stdout(&rebuilt).trim(), stdout(&first).trim());
+    assert!(published.iter().any(|f| f.is_file()), "no regenerated archive files");
+
+    let shipped = root.join("installed");
+    write_file(&shipped.join("compiler"), "release identity");
+    let release_archive = shipped.join("libraries/std-1234567890123456.ctlib");
+    write_file(&release_archive, "distribution archive");
+    OpenOptions::new().write(true).open(&release_archive).unwrap().set_modified(old).unwrap();
+    let forbidden = run(&["clean", "--archives"], &shipped);
+    assert!(!forbidden.status.success());
+    assert!(stderr(&forbidden).contains("installed distribution"), "{}", stderr(&forbidden));
+    assert_eq!(std::fs::read_to_string(release_archive).unwrap(), "distribution archive");
+    let _ = std::fs::remove_dir_all(root);
+}
+
 #[test]
 fn test_lib_runs_only_the_library_tests() {
     let root = temp_dir("355-lib");
@@ -858,6 +1023,7 @@ fn locked_targets_use_the_lockfile_of_their_package() {
         let commands: &[&[&str]] = &[
             &["check", ".", "--workspace", "--locked"],
             &["check", "p", "--all-targets", "--locked"],
+            &["check", ".", "-p", "p", "--example", "small", "--locked"],
             &["build", "p", "--example", "small", "--locked", "-o", "small_example"],
             &["run", "p", "--example", "small", "--locked"],
             &["test", ".", "-p", "p", "--test", "only", "--locked"],
@@ -1205,4 +1371,180 @@ fn a_workspace_check_says_the_same_with_one_job_and_with_many() {
     for _ in 0..3 {
         assert_eq!(check("8"), one);
     }
+}
+
+#[test]
+fn filtered_tests_project_codegen_but_keep_discovery_and_cache_identity() {
+    let root = temp_dir("2294");
+    let app = root.join("app");
+    let home = root.join("home");
+    const WITNESS: &str = "CARROT_UNSELECTED_CODEGEN_WITNESS_f9241b";
+    library(
+        &app,
+        "filter_codegen_repro",
+        "0.1.0",
+        &format!(
+            r#"
+        test "excluded" {{ println("{WITNESS}") }}
+        test "selected alpha" {{ assert(true)? }}
+        test "selected beta" {{ assert(false)? }}
+    "#
+        ),
+    );
+    let run = |args: &[&str], full: bool| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_carrot"));
+        cmd.args(["test", ".", "--backend", "llvm", "--offline", "-j1"])
+            .args(args)
+            .current_dir(&app)
+            .env("CARROT_HOME", &home)
+            .env("CARROT_NO_VERDICT_CACHE", "1")
+            .env_remove("CARROT_FULL_TEST_DISPATCH");
+        if full {
+            cmd.env("CARROT_FULL_TEST_DISPATCH", "1");
+        }
+        cmd.output().expect("run carrot")
+    };
+    let contains_witness = || {
+        let bytes = std::fs::read(exe(&app.join("target/carrot/debug/test/filter_codegen_repro"))).unwrap();
+        bytes.windows(WITNESS.len()).any(|x| x == WITNESS.as_bytes())
+    };
+    let only_alpha = &["--exact", "--filter", "selected alpha"];
+    let full = run(only_alpha, true);
+    assert!(full.status.success(), "{}{}", stdout(&full), stderr(&full));
+    assert!(contains_witness());
+    let narrowed = run(only_alpha, false);
+    assert!(narrowed.status.success(), "{}{}", stdout(&narrowed), stderr(&narrowed));
+    assert!(stdout(&narrowed).contains("1 passed, 0 failed"));
+    assert!(stdout(&narrowed).contains("2 filtered out"));
+    assert!(!contains_witness());
+    // The failed test originally occupies declaration index 2, not 0. Changing selections cannot hit alpha's binary.
+    let beta = run(&["--exact", "--filter", "selected beta"], false);
+    assert!(!beta.status.success(), "{}{}", stdout(&beta), stderr(&beta));
+    assert!(stdout(&beta).contains("0 passed, 1 failed"));
+    assert!(!contains_witness());
+    let failed = run(&["--failed"], false);
+    assert!(!failed.status.success() && stdout(&failed).contains("0 passed, 1 failed"));
+    let shard = run(&["--filter", "selected", "--skip", "excluded", "--shard", "1/2"], false);
+    assert!(shard.status.success(), "{}{}", stdout(&shard), stderr(&shard));
+    assert!(stdout(&shard).contains("1 passed, 0 failed"));
+    let broad = run(&["--exact", "--filter", "excluded"], false);
+    assert!(broad.status.success() && contains_witness());
+    let narrowed_again = run(only_alpha, false);
+    assert!(narrowed_again.status.success() && !contains_witness());
+    // Even a never-emitted body must retain ordinary semantic diagnostics.
+    write_file(
+        &app.join("src/lib.ct"),
+        "test \"selected\" { assert(true)? }\ntest \"excluded\" { let invalid: i32 = \"wrong\" }\n",
+    );
+    let bad = run(&["--filter", "selected"], false);
+    assert!(!bad.status.success() && stderr(&bad).contains("error"), "{}{}", stdout(&bad), stderr(&bad));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// #2311: artifacts exclude native-only tests. A regular test check and a
+/// real native test retain those bodies. Browser source libraries are supported,
+/// while native static/shared artifact kinds remain rejected by the Wasm ABI.
+#[test]
+fn library_artifact_cross_build_excludes_native_only_tests() {
+    let root = temp_dir("2311");
+    let home = root.join("home");
+    let lib = root.join("portable");
+    let package = "[package]\nname = \"portable\"\nversion = \"0.1.0\"\nedition = \"2027\"\n";
+    let manifest = format!("{package}[lib]\nkind = \"static\"\n");
+    write_file(&lib.join("carrot.toml"), &manifest);
+    let source =
+        "fn answer(): i32 { 42 }\ntest \"native filesystem\" { fs.write(\"proof.txt\", \"ok\".as_bytes()).unwrap() }\n";
+    write_file(&lib.join("src/lib.ct"), source);
+    let cross = "wasm32-browser";
+    let check = carrot(&["check", "--lib", "--no-tests", "--target", cross, "--offline"], &lib, &home);
+    assert!(check.status.success(), "{}", stderr(&check));
+    let native_gate = carrot(&["check", "--lib", "--target", cross, "--offline"], &lib, &home);
+    assert!(!native_gate.status.success() && stderr(&native_gate).contains("E0315"), "{}", stderr(&native_gate));
+    let test_gate = carrot(&["test", "--lib", "--target", cross, "--offline"], &lib, &home);
+    assert!(!test_gate.status.success() && stderr(&test_gate).contains("E0315"), "{}", stderr(&test_gate));
+    let wrong_kind = carrot(&["build", "--lib", "--target", cross, "--offline", "-o", "portable.a"], &lib, &home);
+    assert!(
+        !wrong_kind.status.success() && stderr(&wrong_kind).contains("native library artifacts"),
+        "{}",
+        stderr(&wrong_kind)
+    );
+    assert!(!stderr(&wrong_kind).contains("E0315") && !lib.join("portable.a").exists());
+    let artifact = if cfg!(windows) { "portable.lib" } else { "portable.a" };
+    let native_artifact = carrot(&["build", "--lib", "--offline", "-o", artifact], &lib, &home);
+    assert!(native_artifact.status.success(), "{}", stderr(&native_artifact));
+    assert!(lib.join(artifact).is_file());
+    let native_test = carrot(&["test", "--lib", "--offline", "-j1"], &lib, &home);
+    assert!(native_test.status.success(), "{}\n{}", stdout(&native_test), stderr(&native_test));
+    let conflict = carrot(&["check", "--lib", "--no-tests", "--tests"], &lib, &home);
+    assert_eq!(conflict.status.code(), Some(2));
+
+    // Browser library artifacts use the source-library/ctlib path, not a native
+    // archive containing another Carrot runtime.
+    write_file(&lib.join("carrot.toml"), package);
+    let built = carrot(&["build", "--lib", "--target", cross, "--offline", "-o", "portable.ctlib"], &lib, &home);
+    assert!(built.status.success(), "{}", stderr(&built));
+    assert!(lib.join("portable.ctlib").is_file());
+    let app = root.join("app");
+    write_file(
+        &app.join("carrot.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nportable = { path = \"../portable\" }\n",
+    );
+    write_file(&app.join("src/main.ct"), "use portable\nfn main() { println(\"{portable.answer()}\") }\n");
+    let consumer = carrot(&["build", "--target", cross, "--offline", "-o", "app.wasm"], &app, &home);
+    assert!(consumer.status.success(), "{}", stderr(&consumer));
+    assert!(app.join("app.wasm").is_file());
+
+    // Reachability rules are unchanged: a source library can contain a
+    // target-specific body that no consumer uses, but a consumer calling it
+    // must still fail at that production operation. A browser JS export is
+    // itself a reachable root even when there is no main.
+    write_file(
+        &lib.join("src/lib.ct"),
+        "fn answer(): i32 { fs.write(\"proof.txt\", \"bad\".as_bytes()).unwrap()\n42 }\n",
+    );
+    let production = carrot(&["build", "--target", cross, "--offline", "-o", "invalid.wasm"], &app, &home);
+    assert!(!production.status.success() && stderr(&production).contains("E0315"), "{}", stderr(&production));
+    assert!(!app.join("invalid.wasm").exists());
+    write_file(
+        &lib.join("src/lib.ct"),
+        "js fn direct_bad(): i32 { fs.write(\"proof.txt\", \"bad\".as_bytes()).unwrap()\n42 }\n",
+    );
+    let exported = carrot(&["check", "--lib", "--no-tests", "--target", cross, "--offline"], &lib, &home);
+    assert!(!exported.status.success() && stderr(&exported).contains("E0315"), "{}", stderr(&exported));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Issue #2313: a synchronous borrowed literal has the same heap cost as the loop it replaces.
+#[test]
+fn direct_iterator_callback_records_do_not_allocate_but_escaping_records_do() {
+    let root = temp_dir("2313");
+    let home = root.join("home");
+    let source = include_str!("../../../tests/m12_closures/callback_frame_records.ct");
+    write_file(&root.join("position.ct"), source);
+    for profile in [&[][..], &["--release"][..]] {
+        let mut args = vec!["test", "position.ct", "--metrics", "--format", "json", "--offline", "-j1"];
+        args.extend_from_slice(profile);
+        let out = carrot(&args, &root, &home);
+        let text = stdout(&out);
+        assert!(out.status.success(), "{text}{}", stderr(&out));
+        let counts = |name: &str| {
+            let line = text
+                .lines()
+                .find(|line| line.contains(&format!("\"{name}\"")) && line.contains("\"heap_allocs\":"))
+                .unwrap_or_else(|| panic!("no counts for {name} in {text}"));
+            let count = |key: &str| {
+                let field = format!("\"{key}\":");
+                let start = line.find(&field).unwrap() + field.len();
+                line[start..].chars().take_while(char::is_ascii_digit).collect::<String>().parse::<u64>().unwrap()
+            };
+            (count("heap_allocs"), count("heap_bytes"))
+        };
+        assert_eq!(counts("capturing position"), counts("direct loop"), "{profile:?}: {text}");
+        assert_eq!(counts("mutating position"), (0, 0), "{profile:?}: {text}");
+        // Forwarding is deliberately not proven by this intraprocedural optimization, and owned
+        // escaping values must continue to keep independent records after the making frame is gone.
+        assert_eq!(counts("forwarded literal").0, 1, "{profile:?}: {text}");
+        assert_eq!(counts("escaped closure").0, 2, "{profile:?}: {text}");
+    }
+    let _ = std::fs::remove_dir_all(&root);
 }

@@ -108,6 +108,21 @@ fn main() {
 }
 ```
 
+Sets serialize as sequences (arrays in JSON). The reader rejects duplicate
+members rather than silently discarding them. Set iteration order is unspecified;
+for byte-stable snapshots of comparable scalar values, sort the elements in a list.
+
+```carrot
+use json
+
+fn main() {
+    let ids = json.from_str<Set<i32>>("[7,2,5]").unwrap()
+    let mut stable = ids.into_list()
+    stable.sort()
+    assert_eq(json.to_string(&stable).unwrap().as_str(), "[2,5,7]")
+}
+```
+
 ## Allocators
 
 `List`, `Map`, `Set`, and `Heap` use `Global` by default. Pass an allocator to `new_in` to store it with the

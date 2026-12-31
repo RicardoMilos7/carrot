@@ -1,0 +1,18 @@
+//@ run
+//> 1 2 3 4
+//> 1
+
+fn tick(n: &mut i32): bool {
+    *n = *n + 1
+    false
+}
+
+fn main() {
+    let mut calls = 0
+    let a = if true || tick(&mut calls) { 1 } else { 0 }
+    let b = if false && tick(&mut calls) { 0 } else { 2 }
+    let c = if (true || tick(&mut calls)) && true { 3 } else { 0 }
+    let d = if tick(&mut calls) || true { 4 } else { 0 }
+    println("{a} {b} {c} {d}")
+    println(calls.to_string())
+}

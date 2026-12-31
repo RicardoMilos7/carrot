@@ -662,6 +662,14 @@ using it again is E0100, and calling one held by a read-only parameter is E0101)
 as if every closure parameter were taken by value: a non-Copy argument is moved. A callee of type `Ty::Param` needs an
 `Fn`-family bound; calling it without one is E0141.
 
+A closure literal may return a second-class view (including a view nested inside an aggregate) when its return
+origins prove that it borrows only from its explicit view-typed inputs or static data. It cannot return a view
+of a local, temporary, owned argument's storage, or any capture in the closure environment (E0171). This includes
+captures of references: a result never depends on the lifetime of a closure's record. Returning an input-derived
+view through a generic combinator such as `Option.and_then` keeps the caller's source borrowed, not the closure.
+Across erased or generic closure calls the checker conservatively carries all view-typed input origins; it does
+not infer disjoint mutable results or lifetime-erasing casts.
+
 **CL7 Exclusivity and loans.** Creating a closure with borrow captures takes the same loans as `&`/`&mut` on each
 captured place. The loans are held by the closure value: they last until the closure's last use (RF2), so writing a
 captured place while the closure value is still used is E0111. An `FnMut` call borrows the closure exclusively for
@@ -701,7 +709,11 @@ again, so one closure serves many calls without an allocation. It needs no chang
 - `Scope.spawn(&f)` follows TK7: `f` must be a capture of the scope body.
 
 A closure that captures nothing has no record at all, so passing one never allocates. A closure *literal* that captures and
-is passed by value makes one record for each time it is evaluated. Tests: `m12_closures/unit/src/closure_views.ct`,
+is passed by value normally makes one heap record for each time it is evaluated. A directly passed borrowed literal with
+only borrow captures may instead use its caller's frame when the checked callee uses the parameter only for Fn/FnMut calls
+(including ownership-preserving local bindings). Forwarding it, storing it, returning it, capturing it, consuming it as FnOnce,
+or any unproved use retains the heap record. The optimization does not apply when the caller's cached unit IR would not
+track the callee's body. This changes neither the capture's loans nor the public closure ABI. Tests: `m12_closures/unit/src/closure_views.ct`,
 `s2_shared/unit/src/closure_views_shared.ct`, `m12_closures/closure_view_misuse.ct`, and `crates/carrot_driver/tests/build_tool_issues.rs`
 (`borrowed_downcasts_and_lock_callbacks_do_not_allocate`).
 
@@ -719,9 +731,9 @@ helpers), or a tuple variant constructor may be used where a closure type is exp
 becomes a captureless closure of kind `Fn` whose body forwards its arguments to the function, so CL6's rule applies:
 every closure parameter is owned and each argument is moved into the call. Forwarding uses the function's own
 conventions (a `&T` or `&mut T` parameter is passed by address, a by-value parameter by value). The value is
-first-class and owns nothing. A function whose return type is a view (`str`, `&T`, `[T]`)
-cannot be used this way: the returned view would point into the closure's own argument, which is dropped when the call
-returns (E0171). An `unsafe fn` cannot be used as a value either, because a closure call has no `unsafe` boundary
+first-class and owns nothing. An implicit function-value conversion whose return type is a view (`str`, `&T`,
+`[T]`) still needs an explicit closure literal (E0171), so its input-only origin can be checked under CL6. A view
+of the closure's owned argument cannot escape even through that explicit wrapper. An `unsafe fn` cannot be used as a value either, because a closure call has no `unsafe` boundary
 (E0161); write a closure that calls it in an `unsafe` block. A generic function or an `extern` function as a value is
 E9000 for now.
 

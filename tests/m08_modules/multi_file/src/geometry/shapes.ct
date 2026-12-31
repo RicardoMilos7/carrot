@@ -9,3 +9,27 @@ fn area(s: &Square): i32 {
 Square {
     fn label(&self): str { "square" }
 }
+
+struct Wrapper<T> {
+    value: T
+}
+
+Wrapper<T> {
+    fn new(value: T): Self {
+        Self { value: value }
+    }
+}
+
+type Boxed<T> = Wrapper<T>
+
+
+struct Pair<A, B> {
+    first: A,
+    second: B,
+}
+
+Pair<A, B> {
+    fn make<C>(a: A, b: B, extra: C): (Self, C) {
+        (Self { first: a, second: b }, extra)
+    }
+}

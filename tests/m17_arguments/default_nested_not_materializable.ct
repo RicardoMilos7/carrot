@@ -1,0 +1,22 @@
+//@ compile-fail
+
+struct Picture {
+    width: i32,
+}
+
+struct Param {
+    name: String,
+}
+
+struct Config {
+    params: List<Param>,
+    picture: Option<Picture>,
+}
+
+fn draw(config: Config = Config { params: List<Param>.new(), picture: Option.None }): usize { //~ E0221
+    config.params.len()
+}
+
+fn main() {
+    let _ = draw()
+}

@@ -109,10 +109,10 @@ H3Frame {
     fn decode(buf: [u8], pos: usize): Result<(H3Frame, usize), QuicError> {
         let (ftype, p1) = varint_decode(buf, pos)?
         let (flen, p2) = varint_decode(buf, p1)?
-        let end = p2 + (flen as usize)
-        if end > buf.len() {
+        if flen > (buf.len() - p2) as u64 {
             return Result.Err(QuicError.Http3(H3Error.FrameError, "truncated HTTP/3 frame".to_string()))
         }
+        let end = p2 + flen as usize
         let slice = buf[p2..end]
         if ftype == 0x00 {
             let mut data = List<u8>.new()
@@ -407,4 +407,11 @@ H3Server {
             }
         })
     }
+}
+
+test "HTTP/3 frame length is checked before platform-size narrowing" {
+    let mut huge = List<u8>.new()
+    varint_encode(&mut huge, 0)?
+    varint_encode(&mut huge, 4294967296)?
+    assert(H3Frame.decode(huge.as_slice(), 0).is_err())?
 }

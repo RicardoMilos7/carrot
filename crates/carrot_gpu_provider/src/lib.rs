@@ -16,8 +16,11 @@ mod api_ray_tracing;
 #[allow(dead_code, non_camel_case_types, non_snake_case, non_upper_case_globals)]
 mod bindings;
 mod conv;
+#[cfg(any(target_os = "windows", test))]
+mod dxc;
 mod helpers;
 mod objects;
+mod pipeline_cache;
 mod stubs;
 #[cfg(test)]
 mod tests;

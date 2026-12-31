@@ -20,6 +20,10 @@ priv struct ElementExtra<M> {
     // Announced instead of the tooltip text; empty means none.
     description: String,
     theme: Option<Theme>,
+    // Child-only memoization is optional and carries no per-element closure
+    // allocation until a caller explicitly requests it.
+    content_revision: Option<u64>,
+    content_builder: Option<FnOnce(): List<Element<M>>>,
 }
 
 ElementExtra<M> {
@@ -35,6 +39,8 @@ ElementExtra<M> {
             cursor: Option.None,
             description: String.new(),
             theme: Option.None,
+            content_revision: Option.None,
+            content_builder: Option.None,
         }
     }
 }
@@ -49,6 +55,44 @@ Element<M> {
         edit(&mut *extra)
         out.extra = Option.Some(extra)
         out
+    }
+
+    /// Reconcile this outer element normally while retaining its mounted
+    /// child span when the content version is unchanged. Use for keyed virtual
+    /// rows which move or change their own styling/event handlers independently
+    /// of their cells. `memo` and `lazy_children` still memoize the whole span.
+    /// The builder replaces eager children and should be free of side effects.
+    /// Do not combine with whole-span memoization or adaptive branch builders.
+    ///
+    /// ```
+    /// # use radish.{Tree, Element, Kind, text}
+    /// let mut tree = Tree<i32>.new(120.0, 80.0)
+    /// tree.rebuild(Element<i32>.new(Kind.Column).lazy_content(1, || List.from([text<i32>("Cell").key("cell")])))
+    /// let id = tree.nodes[tree.find_key("cell").unwrap()].id
+    /// tree.rebuild(Element<i32>.new(Kind.Column).width(100.0).lazy_content(1, || panic("unchanged cells")))
+    /// assert_eq(tree.nodes[tree.find_key("cell").unwrap()].id, id)
+    /// ```
+    fn lazy_content(self, version: u64, build: FnOnce(): List<Element<M>>): Element<M> {
+        let mut out = self
+        out.revision = Option.None
+        out.edit_extra(|extra: &mut ElementExtra<M>| {
+            extra.content_revision = Option.Some(version)
+            extra.content_builder = Option.Some(build)
+        })
+    }
+
+    priv fn content_revision(&self): Option<u64> {
+        if let Option.Some(extra) = self.extra {
+            return (*extra).content_revision
+        }
+        Option.None
+    }
+
+    priv fn take_content(&mut self): Option<FnOnce(): List<Element<M>>> {
+        if let Option.Some(mut extra) = self.extra {
+            return (*extra).content_builder.take()
+        }
+        Option.None
     }
 
     /// Paint and measure this element and all its descendants with `theme`.

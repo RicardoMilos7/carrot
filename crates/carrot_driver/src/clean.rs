@@ -4,9 +4,12 @@
 use std::path::Path;
 use std::process::ExitCode;
 
+mod archives;
+pub(crate) use archives::build_lease;
+
 /// `carrot clean [<dir>] [--cache]`. Exit status 1 when `<dir>` is not a package or a path cannot be removed.
 pub(crate) fn run(argv: &[String]) -> ExitCode {
-    let (dir, flags) = match crate::cli::parse_dir_args("clean", argv, &["--cache"]) {
+    let (dir, flags) = match crate::cli::parse_dir_args("clean", argv, &["--cache", "--archives", "--dry-run"]) {
         Ok(Some(parsed)) => parsed,
         Ok(None) => {
             crate::cli::print_help("clean");
@@ -14,6 +17,26 @@ pub(crate) fn run(argv: &[String]) -> ExitCode {
         }
         Err(code) => return code,
     };
+    let archives = flags.iter().any(|f| f == "--archives");
+    let dry_run = flags.iter().any(|f| f == "--dry-run");
+    if archives {
+        if flags.iter().any(|f| f == "--cache") || dir != Path::new(".") {
+            return crate::cli::usage_error(
+                "clean",
+                "`--archives` operates on the shared store without a package directory or `--cache`",
+            );
+        }
+        return match archives::clean(dry_run) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(message) => {
+                eprintln!("error: {message}");
+                ExitCode::from(1)
+            }
+        };
+    }
+    if dry_run {
+        return crate::cli::usage_error("clean", "`--dry-run` needs `--archives`");
+    }
     if !dir.join("carrot.toml").is_file() {
         eprintln!("error: {} is not a package: it has no carrot.toml", carrot_query::package::source_path_text(&dir));
         return ExitCode::from(1);

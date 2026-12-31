@@ -1,0 +1,210 @@
+//! Isolated, bounded RGB lighting layers. The same straight-alpha raster is
+//! sampled by the software and GPU canvas renderers; no blend mode escapes
+//! this layer into adjacent app widgets.
+priv use graphics.{Image, RgbComposite, Rgba, compose_rgb}
+
+priv use render_cpu.backdrop_pixels
+priv use render_list.{DisplayList, Scissor}
+
+priv const MAX_PIXELS: u64 = 16777216
+
+/// A bounded offscreen layer in logical coordinates. Each draw is one isolated
+/// source-over pass, then its result is combined with this layer in painter
+/// order. To accumulate overlapping lamps, draw each lamp in its own AddRgb
+/// pass. Retain the finished shared image across unchanged frames, then use
+/// `DisplayList.image` in an ordinary CPU or GPU canvas.
+///
+/// ```
+/// # use radish.CompositeLayer
+/// # use graphics.RgbComposite
+/// let mut layer = CompositeLayer.new(16.0, 16.0, 0x223344ff).unwrap()
+/// assert(layer.draw(RgbComposite.AddRgb, |frame| frame.rect(0.0, 0.0, 4.0, 4.0, 0.0, 0x99000080)))
+/// let image = layer.finish()
+/// assert_eq(image.get().width(), 16)
+/// ```
+struct CompositeLayer {
+    priv pixels: Image,
+    priv scale: f64,
+}
+CompositeLayer {
+    /// Make a layer at the requested logical dimensions and physical scale.
+    /// Invalid/nonfinite sizes or over 16,777,216 pixels are refused before
+    /// allocation. The initial straight RGBA pixel defines the backdrop and
+    /// alpha coverage against which lighting is applied.
+    ///
+    /// ```
+    /// # use radish.CompositeLayer
+    /// assert(CompositeLayer.new(4.0, 4.0, 0xffffffff, 1.25).is_some())
+    /// assert(CompositeLayer.new(100000.0, 4.0, 0).is_none())
+    /// ```
+    fn new(width: f64, height: f64, background: u32, scale: f64 = 1.0): Option<CompositeLayer> {
+        if !width.is_finite()
+            || !height.is_finite()
+            || !scale.is_finite()
+            || width <= 0.0
+            || height <= 0.0
+            || scale <= 0.0 {
+            return Option.None
+        }
+        let w = (width * scale).ceil()
+        let h = (height * scale).ceil()
+        if w > 16384.0 || h > 16384.0 || w * h > MAX_PIXELS as f64 {
+            return Option.None
+        }
+        let rgba = Rgba.new(
+            (background >> 24) as u8,
+            (background >> 16) as u8,
+            (background >> 8) as u8,
+            background as u8,
+        )
+        let pixels = Image.filled(w as u32, h as u32, rgba) orelse return Option.None
+        Option.Some(CompositeLayer { pixels, scale })
+    }
+
+    /// Rasterize just the union of affected source pixels, then composite that
+    /// isolated pass into this layer. Rectangles, image sprites, paths and
+    /// nested clips use the normal display list. A pass has no access to the
+    /// outer surface. Failure leaves the previous layer untouched.
+    ///
+    /// ```
+    /// # use radish.CompositeLayer
+    /// # use graphics.RgbComposite
+    /// let mut layer = CompositeLayer.new(20.0, 20.0, 0xffffffff).unwrap()
+    /// assert(layer.draw(RgbComposite.MultiplyRgb, |frame| frame.rect(0.0, 0.0, 20.0, 20.0, 0.0, 0x707070ff)))
+    /// ```
+    fn draw(&mut self, mode: RgbComposite, build: FnOnce(&mut DisplayList)): bool {
+        let w = self.pixels.width() as i32
+        let h = self.pixels.height() as i32
+        let mut frame = DisplayList.new(w, h, 0)
+        frame.scale(self.scale)
+        build(&mut frame)
+        if frame.width != w || frame.height != h || frame.background != 0 {
+            return false
+        }
+        let mut region = Scissor.new(0, 0, 0, 0)
+        for command in frame.commands.iter() {
+            region = region.union(command.extent())
+        }
+        if region.empty() {
+            return true
+        }
+        let region = region.intersect(Scissor.new(0, 0, w, h))
+        if region.empty() {
+            return true
+        }
+        let src = backdrop_pixels(&frame, region)
+        let bytes = src.as_bytes()
+        let width = (region.right - region.left) as usize
+        for y in 0..(region.bottom - region.top) as usize {
+            for x in 0..width {
+                let read = (y * width + x) * 4
+                let write = ((y + region.top as usize) * w as usize + x + region.left as usize) * 4
+                let a = bytes[read + 3]
+                if a == 0 {
+                    continue
+                }
+                let s = Rgba.new(bytes[read], bytes[read + 1], bytes[read + 2], a)
+                let d = Rgba.new(
+                    self.pixels.data[write],
+                    self.pixels.data[write + 1],
+                    self.pixels.data[write + 2],
+                    self.pixels.data[write + 3],
+                )
+                let p = compose_rgb(mode, s, d)
+                self.pixels.data[write] = p.r
+                self.pixels.data[write + 1] = p.g
+                self.pixels.data[write + 2] = p.b
+                self.pixels.data[write + 3] = p.a
+            }
+        }
+        true
+    }
+
+    /// Finish the layer as an immutable shared image. Cache it by the model's
+    /// content/lighting revision and the physical scale to avoid repaint work.
+    ///
+    /// ```
+    /// # use radish.{CompositeLayer, DisplayList}
+    /// let image = CompositeLayer.new(4.0, 4.0, 0x556677ff).unwrap().finish()
+    /// let mut frame = DisplayList.new(4, 4, 0)
+    /// frame.image(image, 0.0, 0.0, 4.0, 4.0)
+    /// assert_eq(frame.len(), 1)
+    /// ```
+    fn finish(self): Shared<Image> {
+        Shared.new(self.pixels)
+    }
+}
+DisplayList {
+    /// Draw a fresh bounded isolated layer at the display list's physical
+    /// scale. The callback may apply RGB compositing without affecting any
+    /// preceding or following outer widget. Reuse CompositeLayer.finish and
+    /// image() directly for an unchanged layer. Returns false on invalid size;
+    /// fully clipped layers do no work and return true.
+    ///
+    /// ```
+    /// # use radish
+    /// # use graphics.RgbComposite
+    /// let mut frame = radish.DisplayList.new(16, 8, 0x112233ff)
+    /// assert(frame.composite_layer(0.0, 0.0, 8.0, 8.0, 0x223344ff, |layer| {
+    ///     let _ = layer.draw(RgbComposite.AddRgb, |pass| pass.rect(0.0, 0.0, 4.0, 4.0, 0.0, 0xff000080))
+    /// }))
+    /// ```
+    fn composite_layer(
+        &mut self,
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+        background: u32,
+        build: FnOnce(&mut CompositeLayer),
+    ): bool {
+        if !x.is_finite()
+            || !y.is_finite()
+            || !width.is_finite()
+            || !height.is_finite()
+            || width <= 0.0
+            || height <= 0.0 {
+            return false
+        }
+        if !self.visible(x, y, width, height) {
+            return true
+        }
+        let mut layer = CompositeLayer.new(width, height, background, self.device_scale()) orelse return false
+        build(&mut layer)
+        self.image(layer.finish(), x, y, width, height)
+        true
+    }
+}
+
+test "isolated layer matches RGB oracle clipping alpha and painter order at fractional scale" {
+    let mut layer = CompositeLayer.new(8.0, 4.0, 0x64321e80, 1.5).unwrap()
+    assert(layer.draw(RgbComposite.AddRgb, |frame| {
+            frame.clip(0.0, 0.0, 4.0, 4.0)
+            frame.rect(0.0, 0.0, 8.0, 4.0, 0.0, 0xc8000080)
+        }))?
+    assert(layer.draw(RgbComposite.AddRgb, |frame| frame.rect(2.0, 0.0, 4.0, 4.0, 0.0, 0x006400ff)))?
+    assert(layer.draw(RgbComposite.MultiplyRgb, |frame| frame.rect(2.0, 0.0, 4.0, 4.0, 0.0, 0x808080ff)))?
+    let image = layer.finish()
+    assert_eq(image.get().get_pixel(0, 0).unwrap(), Rgba.new(200, 50, 30, 128))?
+    assert_eq(image.get().get_pixel(4, 0).unwrap(), Rgba.new(100, 75, 15, 128))?
+    assert_eq(image.get().get_pixel(10, 0).unwrap(), Rgba.new(100, 50, 30, 128))?
+    assert(CompositeLayer.new(f64.NAN, 1.0, 0).is_none())?
+    assert(CompositeLayer.new(16384.0, 16384.0, 0).is_none())?
+}
+
+test "an isolated multiply layer cannot affect preceding or following outer controls" {
+    let mut frame = DisplayList.new(12, 4, 0x111111ff)
+    frame.rect(0.0, 0.0, 4.0, 4.0, 0.0, 0xdddd00ff)
+    assert(frame.composite_layer(4.0, 0.0, 4.0, 4.0, 0xf0f0f0ff, |layer| {
+            let _ = layer.draw(RgbComposite.MultiplyRgb, |source| source.rect(0.0, 0.0, 4.0, 4.0, 0.0, 0x808080ff))
+        }))?
+    frame.rect(8.0, 0.0, 4.0, 4.0, 0.0, 0xff00ffff)
+    let mut cpu = render_cpu.Software.new()
+    cpu.paint(frame.clone())
+    let image = cpu.image().unwrap()
+    assert_eq(image.get_pixel(1, 1).unwrap(), Rgba.rgb(221, 221, 0))?
+    assert_eq(image.get_pixel(5, 1).unwrap(), Rgba.rgb(120, 120, 120))?
+    assert_eq(image.get_pixel(9, 1).unwrap(), Rgba.rgb(255, 0, 255))?
+    cpu.paint(frame)
+    assert_eq(cpu.stats.drawn, 0)?
+}

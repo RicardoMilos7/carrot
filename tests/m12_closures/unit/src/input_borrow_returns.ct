@@ -1,0 +1,57 @@
+// Input-derived borrowed closure results keep concrete payloads and lifetimes.
+struct Entry {
+    values: List<i32>,
+}
+
+struct LabelView {
+    title: str,
+    value: &i32,
+}
+
+test "input-derived borrowed closure results keep concrete payloads" {
+    let entry = Entry { values: [7].to_list() }
+    let before = Option.Some(&entry)
+    let old = before.and_then(|e: &Entry| e.values.get(0))
+    assert_eq(*old.unwrap(), 7)?
+    let missing = Option.Some(&entry).and_then(|e: &Entry| {
+            let value = e.values.get(99)?
+            Option.Some(value)
+        })
+    assert(missing.is_none())?
+    let present = Option.Some(&entry).and_then(|e: &Entry| {
+            let value = e.values.get(0)?
+            Option.Some(value)
+        })
+    assert_eq(*present.unwrap(), 7)?
+
+    let text = |s: str|: str { s }
+    assert_eq(text("hello"), "hello")?
+
+    let choose = |value: &mut i32|: &mut i32 { value }
+    let mut counter = 2
+    {
+        let view = choose(&mut counter)
+        *view = 9
+    }
+    assert_eq(counter, 9)?
+    {
+        let maybe = Option.Some(&mut counter)
+        let result = maybe.and_then(|value: &mut i32| Option.Some(value))
+        *result.unwrap() = 11
+    }
+    assert_eq(counter, 11)?
+
+    let erased: Fn(&Entry): Option<&i32> = |e: &Entry| e.values.get(0)
+    assert_eq(*erased(&entry).unwrap(), 7)?
+
+    let first = |items: [i32]|: [i32] { items[0..1] }
+    let numbers = [3, 4]
+    let head = first(numbers[0..2])
+    assert_eq(head[0], 3)?
+
+    let label = |title: str, value: &i32| LabelView { title: title, value: value }
+    let number = 5
+    let pair = label("title", &number)
+    assert_eq(pair.title, "title")?
+    assert_eq(*pair.value, 5)?
+}

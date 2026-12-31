@@ -172,7 +172,7 @@ pub fn load_selected_bin(
     request: &FeatureRequest,
     bin: Option<&str>,
 ) -> Result<Workspace, String> {
-    load_impl(target, mode.wants_main(), mode != EntryMode::Build, request, &HashMap::new(), bin)
+    load_impl(target, mode.wants_main(), mode.uses_dev_dependencies(), request, &HashMap::new(), bin)
 }
 
 /// Loads the target: a `.ct` file, or a directory containing `carrot.toml`. A package directory must have a
@@ -334,7 +334,7 @@ pub fn load_members(dirs: &[PathBuf], mode: EntryMode, request: &FeatureRequest)
     let mut roots = Vec::with_capacity(dirs.len());
     for dir in dirs {
         let root = loader.add_root(dir)?;
-        loader.activate(root, mode != EntryMode::Build, request)?;
+        loader.activate(root, mode.uses_dev_dependencies(), request)?;
         roots.push(root);
     }
     let entry_package = roots[0];
@@ -469,7 +469,7 @@ pub fn load_generated_entry(
     mode: EntryMode,
     request: &FeatureRequest,
 ) -> Result<Workspace, String> {
-    load_entry(dir, true, mode != EntryMode::Build, request, &HashMap::new(), None, Some(file))
+    load_entry(dir, true, mode.uses_dev_dependencies(), request, &HashMap::new(), None, Some(file))
 }
 
 fn load_entry(

@@ -123,12 +123,149 @@ Decoded pictures can also feed Radish: `VideoSurface.new()` accepts frames up to
 - [`fonts`](/api/fonts/index.html) — inspect fonts and work with glyphs, shaping, and text rasterization.
   See the [fonts guide](/packages/fonts/) for the available providers and supported fonts.
 - [`gltf`](/api/gltf/index.html) - load bounded static or animated glTF and GLB scenes. `load_model` keeps
-  indexed meshes, normals, texture coordinates, metallic-roughness materials and encoded images; `load` flattens a
+  indexed meshes, normals, texture coordinates, vertex colors, metallic-roughness materials and encoded images; `load` flattens a
   plain scene into colored triangles; `load_animated` adds typed nodes, animation channels and samplers with
   STEP/LINEAR/CUBICSPLINE interpolation, skins with joint weights and inverse bind matrices, and morph targets with
   deltas and weights. None is a complete 3D scene runtime or renderer.
 - [`audio`](/api/audio/index.html) — decode, encode, resample, and process audio; use supported native devices for
   playback and capture. The [audio guide](/packages/audio/) separates file processing from device I/O.
+
+## Use glTF vertex colors
+
+Both rich glTF loaders return `Primitive.colors`: consecutive `COLOR_0` to
+`COLOR_7` sets containing linear `[f32; 4]` RGBA values indexed alongside
+`positions`, `normals` and `texcoords`. The loader accepts float and normalized
+unsigned-byte/short RGB and RGBA accessors and supplies alpha 1 for RGB.
+Multiply `COLOR_0` by the material's linear base color and base texture in your
+renderer, including alpha; higher color sets are available for custom shading.
+The legacy flattened `gltf.load` refuses per-vertex colors instead of losing them.
+
+```carrot
+use gltf.Primitive
+
+fn vertex_tint(mesh: &Primitive, vertex: usize): [f32; 4] {
+    if mesh.colors.is_empty() {
+        [1.0; 4]
+    } else {
+        mesh.colors[0][vertex]
+    }
+}
+```
+
+## Use glTF material extensions
+
+`load_model` and `load_animated` support the Khronos texture transform, unlit
+and emissive-strength extensions. `TextureRef.texcoord` selects the effective
+UV set, including an override, and `TextureRef.transform.apply(uv)` applies
+scale, rotation in radians, then offset. Each material's five texture references
+have their own transform; coordinates remain top-left-origin glTF UVs.
+
+A renderer uses `Material.unlit` to disable illumination without removing base
+color, vertex color or alpha coverage. `Material.emission()` provides linear
+HDR emission from the core factor and `emissive_strength` before the emissive
+texture. The unlit and emissive-strength extensions cannot coexist on a
+material. Supported extensions can be required; unknown required ones still
+fail, and optional unknown extension objects are ignored.
+
+```carrot
+use gltf.{Material, TextureTransform}
+
+fn example() {
+    let t = TextureTransform { offset: [0.25, 0.5], scale: [2.0, -1.0], rotation: 0.0 }
+    assert_eq(t.apply([0.25, 0.25]), [0.75, 0.25])
+    let mut m = Material.new()
+    m.emissive = [0.25, 0.5, 1.0]
+    m.emissive_strength = 4.0
+    assert_eq(m.emission(), [1.0, 2.0, 4.0])
+}
+```
+
+## Use compressed KTX2 glTF textures
+
+Both rich loaders preserve `KHR_texture_basisu` encoded bytes, dimensions,
+color descriptors and mip ranges. Read `Texture.image` for the effective
+image; `basisu_image` and `fallback_image` preserve both authored indices.
+Call `images.decode` for level zero or `images.decode_ktx2` with `mip:` for
+a stored level as RGBA pixels. Color maps require sRGB descriptors; normal,
+occlusion and metallic-roughness textures use linear data descriptors.
+
+Use the native KTX Software library, or register the [browser Basis
+adapter](https://github.com/RicardoMilos7/carrot/blob/main/packages/images/browser/basis.mjs)
+with your local initialized Khronos `libktx_read` module before starting the
+browser guest. See [the image decoding example](/examples/images/) for the
+provider setup. Without a decoder, an optional extension uses its authored
+PNG/JPEG fallback; required Basis is rejected. No automatic download, GPU
+block-format transcode or streaming is performed.
+
+## Decode meshopt-compressed glTF geometry
+
+The loaders support the ratified `EXT_meshopt_compression` buffer-view
+extension with pure Carrot decoding for attributes, triangle lists and index
+sequences, including octahedral, quaternion and exponential postfilters. Both
+required compressed-only buffers and optional core fallbacks are understood.
+Resolved compressed and expanded bytes share the caller's finite buffer
+budget, and malformed streams, invalid accessors and unsupported required
+extensions fail explicitly. `KHR_mesh_quantization` and the separate
+experimental `KHR_meshopt_compression` extension are not yet supported as
+required features.
+
+## Decode Draco-compressed glTF geometry
+
+The three glTF loaders support `KHR_draco_mesh_compression` for their
+TRIANGLES primitives, including indexed and unindexed geometry, positions,
+normals, UV/color attributes and skin joints/weights. The locked Apache-2.0
+`draco-core` decoder is bundled as a native provider. It validates declared
+geometry and expansion limits; no runtime decoder downloads occur.
+
+Use `gltf.draco_available()` to check whether the provider is installed or
+registered. Browser builds can use the same decoder as a separate freestanding
+Wasm module, initialized from the app's own offline assets with the
+`gltf/browser/draco.mjs` adapter. Build it from a Carrot source checkout:
+
+```sh
+rustup target add wasm32-unknown-unknown
+RUSTFLAGS="-C link-arg=--max-memory=536870912" cargo build --locked --release \
+  -p carrot_draco_provider --target wasm32-unknown-unknown
+```
+
+Register the initialized provider before running the guest:
+
+```javascript
+import { instantiate } from "./app.mjs";
+import { dracoFunctions } from "./draco.mjs";
+const { instance } = await WebAssembly.instantiateStreaming(fetch("./carrot_draco.wasm"), {});
+const app = await instantiate(undefined, { functions: dracoFunctions(instance) });
+app.run();
+```
+
+The browser adapter enforces its own byte quotas and uses bounded chunks.
+When no provider is registered, or on WASI, an optional file with a valid
+uncompressed core representation works; required compressed-only geometry
+reports an unavailable-decoder error.
+
+## Set a finite glTF load budget
+
+All glTF loaders accept an optional `LoadLimits` value. The default retains
+100,000 triangles, 300,000 vertices and 32 MiB of resolved buffer bytes, with
+separate encoded image and cumulative decoded-payload limits. Explicitly
+larger finite limits support larger scenes; repeated source views still count
+the owned decoded copies. Limits distinguish `GltfError.Limit` from malformed
+`GltfError.Invalid` data and reject settings above hard portable ceilings.
+The decoded budget is not total process RSS or a substitute for image-pixel
+or renderer memory budgeting.
+
+```carrot
+use gltf.{Asset, LoadLimits, Model, load_model}
+
+fn load_landscape(data: [u8], assets: &List<Asset>): Result<Model> {
+    let mut limits = LoadLimits.new()
+    limits.triangles = 1000000
+    limits.vertices = 500000
+    limits.buffer_bytes = 128 * 1024 * 1024
+    limits.glb_bytes = 130 * 1024 * 1024
+    Result.Ok(load_model(data, assets, limits)?)
+}
+```
 
 ## Load and sample an animated glTF scene
 

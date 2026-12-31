@@ -521,3 +521,64 @@ fn main(): Result<()> {
     Result.Ok(())
 }
 ```
+
+### WebTransport protocol primitives
+
+The `quic` package includes bounded WebTransport framing and application
+admission/routing helpers for an already authenticated HTTP/3 provider.
+Those helpers follow RFC 9221, RFC 9297 and explicit WebTransport HTTP/3
+draft-17 association and capsule rules. They verify an exact browser Origin
+allowlist and require independent application admission. Reliable receive
+queues preserve the stream offset when full; an unreliable datagram may drop.
+
+```carrot
+use quic
+
+fn main() {
+    let packet = quic.webtransport_datagram(4, "ping".as_bytes(), 1200).unwrap()
+    let (session, start) = quic.webtransport_decode_datagram(packet.as_slice(), 1200).unwrap()
+    println("{session} {start}")
+}
+```
+
+These codecs and queues do not establish TLS or QUIC connections. The
+original local QuicClient/QuicServer synthetic handshake is experimental
+and is not an authenticated, confidential transport. A real WebTransport
+server needs a provider that establishes trusted QUIC/TLS, negotiates HTTP/3
+settings and the client's supported WebTransport version, and owns recovery,
+stream reassembly and transport flow control.
+
+## Secure WebTransport servers
+
+Carrot's optional native WebTransportServer in quic connects real
+browser WebTransport clients over authenticated QUIC/TLS and HTTP/3.
+It is separate from the experimental packet/recovery model: use the
+native provider for secure public sessions, not the experimental
+QuicServer.serve_one transport.
+
+```carrot
+use quic.{WebTransportConfig, WebTransportServer}
+
+fn main() {
+    let config = WebTransportConfig.new(
+        "127.0.0.1:4433", "server.pem", "key.pem",
+        "localhost:4433", "https://localhost:8443", "/game",
+    )
+    // Set an explicit absolute provider path at deployment. A relative path
+    // must not search the current directory or select an insecure fallback.
+    assert(WebTransportServer.open("relative-provider", &config).is_err())
+}
+```
+
+Build the provider with Cargo from the repository's pinned dependency lock,
+using a target directory outside the official package;
+see [the native provider instructions](https://github.com/RicardoMilos7/carrot/tree/main/packages/quic/native/webtransport).
+The host polls the bounded event queue, authenticates the request's
+short-lived app-issued ticket, and explicitly admits it. Stream chunks are
+ordered and reliable; a full queue returns WouldBlock for application retry.
+Datagrams are unordered and may be dropped; cancellation and stream EOF are
+separate. The provider has two runtime workers, independently limited
+sessions/streams/queues and no thread per player. Use an ordinary trusted
+public TLS certificate in production. For local Chromium tests, the standard
+WebTransport serverCertificateHashes option authenticates a short-lived
+leaf when the browser refuses local root additions for QUIC.

@@ -75,18 +75,8 @@ pub(crate) fn check_default_signatures<'t, F>(
             ps.default = Some(placeholder);
             continue;
         }
-        if !globals.materializable(&ps.ty) {
-            let d = diags.error(
-                Code::NOT_MATERIALIZABLE,
-                default.span,
-                format!(
-                    "a default argument of type `{}` cannot be evaluated at compile time: its value is computed by \
-                     the compiler and copied into every call, so it must be a scalar, `str`, `String`, or a struct, \
-                     enum, tuple, array, `Option`, or `Result` of those (spec/arguments.md, AG2; spec/const-eval.md, CE3)",
-                    ps.ty
-                ),
-            );
-            d.label(default.span, "not a materializable compile-time type");
+        if !globals.default_materializable_candidate(&ps.ty) {
+            nonmaterializable_default(&ps.ty, default.span, diags);
             ps.default = Some(placeholder);
             continue;
         }
@@ -98,6 +88,20 @@ pub(crate) fn check_default_signatures<'t, F>(
         let cid = alloc_const(param_idx, param_name, default);
         ps.default = Some(tir::Expr { kind: tir::ExprKind::Const(cid), ty: ps.ty.clone(), span: default.span });
     }
+}
+
+fn nonmaterializable_default(ty: &Ty, span: Span, diags: &mut Diagnostics) {
+    diags
+        .error(
+            Code::NOT_MATERIALIZABLE,
+            span,
+            format!(
+                "a default argument of type `{ty}` cannot be evaluated at compile time: its value is computed by \
+                 the compiler and copied into every call, so it must be a scalar, `str`, `String`, or a struct, \
+                 enum, tuple, array, `Option`, or `Result` of those (spec/arguments.md, AG2; spec/const-eval.md, CE3)"
+            ),
+        )
+        .label(span, "not a materializable compile-time type");
 }
 
 /// Checks one default-argument expression as a compile-time constant in the function's declaration context, with
@@ -131,6 +135,11 @@ pub(crate) fn check_default_const(
     cx.bounds = item.bounds.clone();
     let value = cx.expr(default, Some(want));
     let value = cx.expect_ty(value, want);
+    // Signature collection can encounter an ADT before its generic fields have been populated.
+    // Recheck the resolved type and expression here, including the empty-variant exception.
+    if !globals.default_materializable(want, &value) {
+        nonmaterializable_default(want, default.span, cx.diags);
+    }
     let locals = std::mem::take(&mut cx.locals);
     tir::Const {
         name: format!("default `{param_name}` of `{}`", item.name),

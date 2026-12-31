@@ -65,6 +65,7 @@ use dsp.{
     linear_to_db,
 }
 use errors.AudioError
+use file_decode.{FILE_DECODE_MAX_FRAMES, FileDecoder}
 use flac.{FlacSeekPoint, FlacStreamInfo, decode_flac, parse_flac_headers, parse_vorbis_comment}
 use mixer.{MixBus, Mixer, VoiceId, VoiceState}
 use mp3.decode_mp3

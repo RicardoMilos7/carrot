@@ -237,17 +237,24 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                     tir::BrowserOp::ResultRead => ("result_read", vec![i32_ty.into(), ptr.into(), i32_ty.into()]),
                     tir::BrowserOp::Drop => ("drop", vec![i32_ty.into()]),
                     tir::BrowserOp::ParseF64 => ("parse_f64", vec![ptr.into(), i32_ty.into()]),
+                    tir::BrowserOp::TestSkip => ("test_skip", vec![ptr.into(), i32_ty.into()]),
                 };
-                let signature = if op == tir::BrowserOp::ParseF64 {
-                    self.cx.f64_type().fn_type(&params, false)
-                } else {
-                    i32_ty.fn_type(&params, false)
+                let signature = match op {
+                    tir::BrowserOp::ParseF64 => self.cx.f64_type().fn_type(&params, false),
+                    tir::BrowserOp::TestSkip => self.cx.void_type().fn_type(&params, false),
+                    _ => i32_ty.fn_type(&params, false),
                 };
                 let host = crate::browserrt::import(self.cx, self.module, name, signature);
                 let mut values = Vec::with_capacity(args.len());
                 for arg in args {
                     let value = self.expr_mode(arg, Mode::Use)?;
                     values.push(self.need(value, &arg.ty).into());
+                }
+                if op == tir::BrowserOp::TestSkip {
+                    self.builder.build_call(host, &values, "").map_err(llvm_err)?;
+                    self.builder.build_unreachable().map_err(llvm_err)?;
+                    self.continue_dead();
+                    return Ok(None);
                 }
                 return Ok(self
                     .builder
@@ -1603,13 +1610,17 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                 value = self.builder.build_insert_value(value, status, 2, "").map_err(llvm_err)?.into_struct_value();
                 return Ok(Some(value.into()));
             }
-            Builtin::Metadata => {
-                let (ptr, len) = self.str_parts(&args[0])?;
+            Builtin::Metadata | Builtin::FileMetadata => {
                 let raw = self.alloca(self.cx.i64_type().array_type(5).into(), "meta.raw")?;
-                let call = self
-                    .builder
-                    .build_call(self.rt.metadata, &[ptr.into(), len.into(), raw.into()], "")
-                    .map_err(llvm_err)?;
+                let call = if b == Builtin::FileMetadata {
+                    let fd = self.expr_mode(&args[0], Mode::Use)?;
+                    let fd = self.need_int(fd, &Ty::Int(tir::IntTy::I32));
+                    self.builder.build_call(self.rt.file_metadata, &[fd.into(), raw.into()], "")
+                } else {
+                    let (ptr, len) = self.str_parts(&args[0])?;
+                    self.builder.build_call(self.rt.metadata, &[ptr.into(), len.into(), raw.into()], "")
+                }
+                .map_err(llvm_err)?;
                 let status = call.try_as_basic_value().basic().expect("metadata returns a status").into_int_value();
                 let zero = self.cx.i32_type().const_zero();
                 let ok = self.builder.build_int_compare(IntPredicate::EQ, status, zero, "").map_err(llvm_err)?;

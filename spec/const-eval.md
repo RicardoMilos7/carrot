@@ -69,6 +69,13 @@ the `const` type: "a `const` of type X cannot be evaluated at compile time ...")
 static string literal, so a constant `str` is static wherever it is used (`spec/memory-rules.md` RT2); a `String`
 value becomes a fresh `String.from(literal)` each time the materialized expression runs.
 
+One narrow exception is a default-argument synthetic constant (AG2): a
+direct, typed construction of a payload-free enum variant may be reified
+even when a different variant has non-materializable fields. Reification
+copies the selected tag and no payload. This does not admit runtime
+handles in a populated variant or change ordinary `const`/`static`
+materializability.
+
 The value of an immutable `static` may also hold `std`'s scalar atomics (`spec/globals.md`, GL2). A `const` may not.
 
 ## CE4. Compile-time conditions: conditional compilation with a plain `if`
@@ -97,9 +104,11 @@ if target.os == target.Os.Windows {
 
 Rules:
 
-- Any other `if` is an ordinary run-time `if`. `if let` is never a compile-time condition. A condition that mentions
-  a local, a parameter, `self`, or a call of any function is not one, and is not an error: the `if` runs at run
-  time.
+- A condition with a local, parameter, `self`, or function call normally runs at run time, but the compile-time
+  prefix of a logical `&&`, `||`, or `!` condition may decide the result. For example, on browser targets
+  `target.os == target.Os.Browser || background` keeps only the true branch without evaluating `background`.
+  When the pure prefix is neutral, evaluation continues with the remaining condition. A runtime operand is never
+  skipped merely because a later operand could determine the result. `if let` is never a compile-time condition.
 - Both branches are type-checked and memory-checked exactly as for an ordinary `if`, so the branches must have
   compatible types and every platform's branch must compile on every platform. Only code generation drops the branch
   that is not taken: sema marks the condition, the interpreter evaluates it (CE1), and the untaken branch is removed

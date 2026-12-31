@@ -173,8 +173,9 @@ from a 64-bit build of the same source. Function pointers are indexes of the
 module's own table.
 
 Memory is shared: C sees the program's linear memory, stack included. The stack defaults to 1 MiB
-when linking an object or archive or using the official WebGPU host, and 64 KiB otherwise.
-`carrot build` and `carrot run` accept `--wasm-stack-size <bytes>` only for `wasm32-browser`.
+when linking an object or archive, using the official WebGPU host, or compiling an unoptimized
+(`-O0`, including default dev/test) profile; optimized pure Carrot builds use 64 KiB.
+`carrot build`, `carrot run`, and `carrot test` accept `--wasm-stack-size <bytes>` only for `wasm32-browser`.
 The override is a positive 32-bit byte count divisible by 16 and takes precedence over either default.
 The rules of `unsafe` C calls hold as on a native target. In particular, a buffer
 passed to C must live for the call, C must not keep it unless both sides
@@ -182,12 +183,24 @@ agree, and memory that C allocated is released by the C function made for it.
 A wrapper with an opaque handle, a `Drop`, and buffers owned by the caller is
 the recommended form; `tests/wasm_browser_compiler/c_abi/package` is one.
 
-C++ is not supported as such. An object compiled with `-fno-exceptions
--fno-rtti -fno-threadsafe-statics`, without static constructors, and with no
-use of the C++ library may link through an `extern "C"` wrapper, but only C is
-tested. A physics engine such as Jolt also needs `operator new` and
-`operator delete`, math functions, and its static data initialized by a
-call; those are for its wrapper to provide.
+**Decision (#2315): keep the freestanding exception-free C ABI.** A C++ object
+compiled with `-fno-exceptions -fno-rtti -fno-threadsafe-statics`, without static
+constructors or unsupplied C++ runtime dependencies, can link through an
+`extern "C"` wrapper. Express validation failures as an ordinary status
+return, leave output parameters unchanged on failure, and use ordinary
+scoped destructors to release local resources along each return path. The
+status-return example is tested in the real browser-target guest, including
+cleanup on both success and explicit errors. Even a try/throw/catch wholly
+inside the C++ wrapper is refused: no separately verified freestanding C++
+exception runtime is provided. Do not bypass WB9 or rely on unwinding through
+a Carrot ABI boundary. A physics engine such as Jolt also needs
+`operator new` and `operator delete`, math functions, and its static data
+initialized by a call; those remain the bridge's responsibility.
+
+A future separately enabled exception ABI needs an identified compatible
+runtime, native C++ local unwinding tests, confined C++ catch boundaries,
+real browser interoperability, and all existing host-import checks.
+This decision does not claim that feature today.
 
 `tests/check_wasm_browser_compiler.py` compiles the fixtures of
 `tests/wasm_browser_compiler/c_abi` with clang and runs them under Node and in
@@ -209,3 +222,32 @@ not that the Carrot compiler can emit callers for it.
 The [browser WebGPU backend](gpu-webgpu.md) uses the same loader and
 cooperative completion model. Its graphics and compute work is submitted
 to the browser's GPU implementation, not to WASI or a native provider.
+
+## WB11. Bounded multipart browser capabilities (#2320)
+
+The official `browser` package exposes BulkUpload, BulkDownload and convenience
+upload_bytes/download_bytes; `packages/javascript/browser/bulk.mjs` registers the
+explicit host operations for one application prefix. Ordinary calls retain WB's 1 MiB
+limit. Multipart data chunks are at most 256 KiB; caller and host separately declare
+their total cap (at most 256 MiB), and the host bounds the aggregate live reservation
+per Wasm instance and number of live transfers (at most 32).
+
+The host obtains instance-local ownership through the existing callback object table.
+Accepted transfers use non-recycled positive tokens, strict contiguous offsets and
+checked remaining sizes. The upload owns a single pre-sized buffer, and only a
+complete commit moves it to the synchronous receiver. A download owns one immutable
+snapshot and returns bounded views. A rejected/partial commit, malformed offset with
+a valid token, explicit cancel or successful finish releases the transfer. Guest
+owners are non-cloneable and cancel on drop; disposed loaders release object-table
+state, including abandoned transfers. Terminal host replies are consumed by the
+existing Pending API; the synchronous multipart adapter does not poll pending
+Promises or re-enter the guest. The caller chooses when to schedule the next chunk.
+A callback owns the object after successful commitment; storage quotas and atomic
+durable persistence are independent application policies.
+
+Tests: `tests/wasm_browser_compiler/bulk.ct` and `bulk_browser.mjs`, invoked for debug
+and release by `tests/check_wasm_browser_compiler.py`, use the actual compiled guest
+and generated loader in Node and a real browser. The independent JS oracle checks a
+4 MiB+ byte-exact upload and download, bounded linear chunk counts, quota refusal,
+incomplete commit, explicit and destructor cancellation, malformed offsets, and
+fresh loader-instance ownership.

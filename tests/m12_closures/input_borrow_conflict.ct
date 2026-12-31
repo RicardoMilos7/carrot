@@ -1,0 +1,34 @@
+//@ compile-fail
+
+fn main() {
+    let read = |x: &i32|: &i32 { x }
+    let mut a = 1
+    let got = read(&a)
+    a = 2 //~ E0111
+    println((*got).to_string())
+}
+
+fn generic_result_keeps_source_borrowed() {
+    let mut a = 1
+    let before = Option.Some(&a)
+    let got = before.and_then(|x: &i32| Option.Some(x))
+    a = 2 //~ E0111
+    println((*got.unwrap()).to_string())
+}
+
+fn exclusive_result_keeps_source_borrowed() {
+    let choose = |value: &mut i32|: &mut i32 { value }
+    let mut a = 1
+    let got = choose(&mut a)
+    a = 2 //~ E0111
+    *got = 3
+}
+
+fn two_exclusive_results_conflict() {
+    let identity = |value: &mut i32|: &mut i32 { value }
+    let mut a = 1
+    let first = identity(&mut a)
+    let second = identity(&mut a) //~ E0111
+    *first = 2
+    *second = 3
+}

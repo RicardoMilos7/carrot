@@ -76,7 +76,7 @@ impl Policy {
     pub fn receipt(&self, planned: &Planned, packages: &[CompiledPackage]) -> Option<Receipt> {
         let root = self.root.as_ref()?;
         let case = &planned.case;
-        let Run::Block { exe, index } = &case.run else { return None };
+        let Run::Block { exe, index, .. } = &case.run else { return None };
         let package = packages.iter().find(|p| &p.exe == exe)?;
         let identity = carrot_sha256::hex(format!("{}\0{}\0{}", case.package, case.file, case.local).as_bytes());
         let a = &case.attrs;

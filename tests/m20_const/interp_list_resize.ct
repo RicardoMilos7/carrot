@@ -1,0 +1,65 @@
+//@ run
+//> 154 154
+//> clones: 8 8
+
+struct Fill {
+    number: i32,
+}
+Fill : Clone {
+    fn clone(&self): Self {
+        Self { number: self.number + 1 }
+    }
+}
+
+fn totals(): i32 {
+    let mut list = List<i32>.new()
+    list.resize(3, 42)
+    list.resize(2, 0)
+    list.resize(4, 35)
+    list[0] + list[1] + list[2] + list[3]
+}
+
+fn clones(): i32 {
+    let mut list = List<Fill>.new()
+    list.resize(2, Fill { number: 2 })
+    list.resize(1, Fill { number: 99 })
+    list.resize(3, Fill { number: 2 })
+    list[0].number + list[1].number + list[2].number
+}
+
+const TOTAL: i32 = totals()
+const CLONES: i32 = clones()
+
+fn main() {
+    println("{TOTAL} {totals()}")
+    println("clones: {CLONES} {clones()}")
+}
+
+struct Slot : Clone {
+    owner: String,
+    offset: i32,
+}
+
+test "resize from empty, shrink, clear and regrow owned stage slots" {
+    let mut slots = List<Slot>.new()
+    slots.resize(128, Slot { owner: "layer".to_string(), offset: 42 })
+    assert_eq(slots.len(), 128)?
+    assert_eq(slots[127].owner.as_str(), "layer")?
+    slots.resize(3, Slot { owner: "unused".to_string(), offset: 0 })
+    assert_eq(slots[2].offset, 42)?
+    slots.clear()
+    slots.resize(2, Slot { owner: "new".to_string(), offset: 9 })
+    assert_eq(slots[0].owner.as_str(), "new")?
+    assert_eq(slots[1].offset, 9)?
+}
+
+test "resize primitive zero length and custom clones" {
+    let mut xs = List<i32>.new()
+    xs.resize(3, 42)
+    assert_eq(xs.len(), 3)?
+    assert_eq(xs[2], 42)?
+    xs.resize(0, 7)
+    xs.resize(2, 8)
+    assert_eq(xs[1], 8)?
+    assert_eq(clones(), 8)?
+}

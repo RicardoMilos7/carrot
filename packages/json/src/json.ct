@@ -29,6 +29,7 @@ use document.{
     parse_document_with_limits,
     pointer_tokens,
 }
+use document_writer.write_value
 use names.Names
 
 // ----- the writer ----------------------------------------------------------------------------------------------
@@ -1884,6 +1885,38 @@ test "options, lists, and maps" {
     let back = from_str<Map<String, i32>>(r#"{"a": 1, "b": 2}"#).unwrap()
     assert_eq(back.len(), 2)?
     assert_eq(*back.get(&String.from("b")).unwrap(), 2)?
+}
+
+priv struct SetEntry : Eq, Debug, Serialize, Deserialize {
+    label: String,
+    count: i32,
+}
+priv struct SetConfig : Eq, Debug, Serialize, Deserialize {
+    entries: List<Set<SetEntry>>,
+}
+
+test "sets are typed sequences including sets in derived fields" {
+    assert_eq(to_string(&Set<i32>.new()).unwrap().as_str(), "[]")?
+    assert(from_str<Set<i32>>("[]").unwrap().is_empty())?
+    let input = r#"{"entries":[[{"label":"port","count":3},{"label":"field","count":1}],[]]}"#
+    let value = from_str<SetConfig>(input).unwrap()
+    assert_eq(value.entries.len(), 2)?
+    assert_eq(value.entries[0].len(), 2)?
+    assert(value.entries[0].contains(&SetEntry { label: "port".to_string(), count: 3 }))?
+    let saved = to_string(&value).unwrap()
+    assert_eq(from_str<SetConfig>(saved.as_str()).unwrap(), value)?
+    let mut ordered = from_str<Set<i32>>("[7,2,5]").unwrap().into_list()
+    ordered.sort()
+    assert_eq(to_string(&ordered).unwrap().as_str(), "[2,5,7]")?
+}
+
+test "set decode rejects duplicates, wrong members and malformed sequences" {
+    let duplicate = from_str<Set<i32>>("[9,3,9]").unwrap_err()
+    assert(format("{}", duplicate).contains("duplicate set element"))?
+    assert(format("{}", duplicate).contains("[2]"))?
+    assert(format("{}", from_str<Set<i32>>(r#"[1,"bad"]"#).unwrap_err()).contains("[1]"))?
+    assert(from_str<Set<i32>>("[1,").is_err())?
+    assert(from_str<Set<i32>>(r#"{}"#).is_err())?
 }
 
 test "structs and every kind of variant" {

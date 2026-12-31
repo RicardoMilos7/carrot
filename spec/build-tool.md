@@ -248,12 +248,17 @@ see the package's `[dependencies]`, `[dev-dependencies]`, target-specific depend
   `src/bin/` targets, else `src/main.ct`), or its artifact when it is a library package (a `.ctlib` by default, [LB2](library.md)). `run` runs
   exactly one program. `check` checks the default target. `test` runs the unit tests, the integration tests of
   BT10, and the doc tests.
+- **`check --example <name>`.** Check just the named example (BT10) through the
+  same staged wrapper and lockfile as `run --example`, including package-library
+  and sibling dependencies, without lowering, linking, or executing it. Other
+  examples are not checked. An unknown name lists the available examples.
 - **`--bin <name>` / existence errors.** `build --bin`, `run --bin`, and `check --bin` act on one named binary
   target; an unknown name lists the package's binaries with the closest suggested (PKG58). `build --bins` and
   `check --bins` take every binary (for `build` that is also the default when there are several).
 - **`--lib`.** `build --lib` builds only a library package's artifact and refuses a package that is not a library.
   A standalone `.ct` file instead produces a static archive without a process entry point ([LB3](library.md));
-  `check --lib` checks only the library the way `--tests` checks a library; `test --lib` runs only the
+  `check --lib` checks only the library the way `--tests` checks a library; `check --lib --no-tests` excludes test blocks
+  and development-only dependencies like an ordinary artifact build; `test --lib` runs only the
   library's own `test` blocks, skipping integration and doc tests. `test --doc` and `test --test <name>` keep
   their meanings (BT10).
 - **`-p` with one target.** A workspace selection (`-p <member>`) and a target selection compose: `test -p <member>
@@ -269,7 +274,8 @@ see the package's `[dependencies]`, `[dev-dependencies]`, target-specific depend
   run ends with `error: \`carrot build --all-targets\`: <n> of <total> targets failed: <labels>` (likewise for
   `check`), exiting 1. `-o` cannot combine with `--all-targets`.
 - **Conflicts are usage errors (exit 2).** `--bin` with `--bins`, either with `--example`/`--examples`,
-  `--all-targets` with any single-kind selector, `--lib` with `--bin`/`--bins`, `run` with `--bins`,
+  `--all-targets` with any single-kind selector, `--lib` with `--bin`/`--bins`,
+  `check --example` with `--lib`, `--tests` or `--entry-append`, `run` with `--bins`,
   `--all-targets`, or `--lib`, and `test --lib` with `--doc`/`--test` cannot be combined.
 - **Workspace selection composes.** With `-p`/`--workspace`, the selection flags apply to every selected
   member in workspace order.

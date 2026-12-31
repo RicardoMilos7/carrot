@@ -870,6 +870,7 @@ fn test() -> Command {
                     offline(),
                     sanitize(),
                     wasm_execution_target(),
+                    wasm_stack_size(),
                     jobs("Run at most n tests at once, and compile on at most n threads (default: the number of CPUs)"),
                     const_steps(),
                     instantiation_depth(),
@@ -1003,11 +1004,12 @@ fn check() -> Command {
                 "file",
                 "Append a generated entry to a .ct file using its original package context and source locations",
             ))
-            .arg(option("example", "name", "Build and run the named example under examples/"))
+            .arg(option("example", "name", "Check only the named example under examples/ (without linking or running)"))
             .args([
                 option("bin", "name", "Check only the named binary target (spec/build-tool.md, BT11)"),
                 flag("bins", "Check every binary target"),
-                flag("lib", "Check only the library target, as `--tests` checks a library (BT11)"),
+                flag("lib", "Check only the library target, including tests by default (BT11)"),
+                flag("no-tests", "With --lib, check only production declarations and dependencies"),
                 flag(
                     "all-targets",
                     "Check every target: the binaries, examples, integration tests, and benches (BT11)",
@@ -1413,10 +1415,15 @@ fn remove() -> Command {
 fn clean() -> Command {
     Command::new("clean")
         .about("Remove a package's build output, and with --cache its caches")
-        .override_usage("carrot clean [<dir>] [--cache]")
+        .override_usage("carrot clean [<dir>] [--cache]\n       carrot clean --archives [--dry-run]")
         .args([
             package_dir(),
             flag("cache", "Also remove the caches under the Carrot home: compiled scripts and the git cache"),
+            flag(
+                "archives",
+                "Prune unused files in the writable shared archive store, without removing package output",
+            ),
+            flag("dry-run", "With --archives: report checked and compiled bytes that would be removed"),
         ])
         .after_help(
             "Removes <dir>/target, which holds everything a build writes. It never removes vendor/, which an offline \

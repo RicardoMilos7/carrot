@@ -32,6 +32,71 @@ The example prints the actual adapter, compares a WGSL matrix multiply
 with `math.Matrix`, reduces eight values and reads back two tiny images.
 For a software Vulkan adapter use `-- Vulkan software` with Mesa lavapipe.
 
+## Persistent pipeline caches
+
+Persistent driver caches are optional, not part of portable WebGPU. Request
+`Features.pipeline_cache` only if the adapter advertises it. Current
+wgpu-backed persistence is Vulkan-only where the driver and provider support
+it; DX12, Metal, GL, browser WebGPU and older providers without the private
+cache extension use normal uncached pipeline construction. DXC availability
+does not mean DX12 persistence is implemented. In the pinned wgpu-hal 31.0.1
+DX12 backend, `Device::create_pipeline_cache` returns the empty
+`PipelineCache` marker and ignores its descriptor; destruction is a no-op.
+Actual D3D12 pipeline-library or PSO blob persistence would require a backend
+implementation (with driver/adapter validation), not merely exposing this
+marker or changing the feature bit. Carrot therefore reports it unavailable
+and uses the regular validated pipeline path.
+
+```carrot
+use gpu.{Instance, Features, Device, ShaderModule, GpuError, ComputePipeline}
+
+fn open(): Result<Device, GpuError> {
+    let adapter = Instance.new()?.request_adapter()?
+    let mut features = Features.none()
+    features.pipeline_cache = adapter.features().pipeline_cache
+    adapter.request_device(features)
+}
+
+fn compile(device: &Device, shader: &ShaderModule): Result<ComputePipeline, GpuError> {
+    if let Result.Ok(cache) = device.pipeline_cache() {
+        let pipeline = device.compute_pipeline_cached(shader, &cache)?
+        let _bytes = cache.export_bytes()?
+        // Persist bytes only in app-owned trusted storage, keyed by
+        // device.pipeline_cache_identity(). Empty means nothing to store.
+        Result.Ok(pipeline)
+    } else {
+        device.compute_pipeline(shader)
+    }
+}
+```
+
+Retain one cache while constructing multiple pipelines. The explicit
+`compute_pipeline_with_layout_cached`, `render_pipeline_cached` and
+`render_pipeline_with_layout_cached` methods accept the same shader, layout
+and render configuration as ordinary methods. A cache cannot be used with a
+different device, even when it has the same compatibility identity.
+
+`Device.pipeline_cache_identity()` returns an optional 32-byte key including
+adapter/backend, driver, provider/wgpu version and enabled features. Different
+shader source, entry points and descriptors still go through normal provider
+pipeline validation. `PipelineCache.export_bytes()` returns an opaque
+integrity-checked envelope of at most 16 MiB plus 80 bytes; the empty list
+means the provider has nothing to persist. Store this under the identity in
+a location that only your application can write (use bounded reads and atomic
+replacement). Loading is explicitly **unsafe**:
+`device.pipeline_cache_from_trusted(bytes.as_slice())` requires a prior export
+from trusted application-controlled storage. Never pass downloaded, mod,
+user-supplied, or unauthenticated cache bytes. A checksum detects accidental
+corruption, not an attacker able to recompute it. Oversize, stale, truncated
+and wrong-identity exports fall back to an empty cache. `import_accepted()`
+only reports envelope admission, not a driver cache hit or performance gain.
+If provenance is uncertain, create an empty cache instead.
+
+The native correctness gate `tests/check_gpu.py` starts two separate
+processes and checks compute and pixel outputs, changed entry points/shaders,
+explicit layouts, wrong device and rejected malformed cache envelopes.
+Observed cold/warm construction times are not promises of a speedup.
+
 ## Draw without a display
 
 ```carrot
@@ -270,10 +335,63 @@ record `encoder.begin_ray_tracing()?`, `set_pipeline`, `set_bind_group`,
 and `Features.ray_hit_vertex_return` advertise the other optional pipeline
 capabilities. On DX12, ray queries and pipelines require DXC
 (`dxcompiler.dll`) and Shader Model 6.5 or newer; the provider discovers DXC at
-runtime (`WGPU_DXC_PATH`/`CARROT_DXC_PATH`, `PATH`, Windows Kits, System32) or
-uses the additive `WGPUInstanceExtras` compiler/path/shader-model overrides
-instead of linking DXC statically. Missing support produces a clear error or
-skip reason naming DXC and SM6.5.
+runtime instead of linking DXC statically. An application can place a
+matching `dxcompiler.dll` and `dxil.dll` in the executable directory. The
+search order is explicit `WGPUInstanceExtras.dxcPath` / `WGPU_DXC_PATH` /
+`CARROT_DXC_PATH`, the executable directory, absolute PATH directories,
+Windows Kits (newest numeric version for the process architecture), then
+System32. Automatic discovery never searches the current directory or a
+relative PATH entry. Both files must have matching PE architecture and be
+in the same resolved directory, and the initial Windows load probe restricts
+dependency lookup to the chosen DLL directory and System32. This verifies
+architecture and proximity, not a publisher signature or exact release version.
+A failed DXC load or initialization tries the next validated pair and then
+FXC; ordinary DX12 rendering can still work without ray-query support. Set
+`CARROT_GPU_LOG_DXC=1` to see skipped candidates and the compiler actually
+initialized. Use only a trusted, licensed DXC distribution; no binaries are
+fetched or redistributed automatically. Missing ray support still reports DXC
+and SM6.5 explicitly.
+
+
+### Read depth texels on OpenGL as well as native WebGPU backends
+
+`AdapterInfo.supports_depth_texture_load()`, `Adapter.supports_depth_texture_load()`
+and `Device.supports_depth_texture_load()` expose the conservative backend
+capability for WGSL `textureLoad` of `texture_depth_2d`. The current OpenGL
+GLSL translation rejects that operation even on adapters supporting depth
+attachments and comparison sampling. Vulkan, Metal, DX12 and browser WebGPU
+retain the ordinary direct-depth shader path; unknown identities fail closed.
+Choose the shader once when setting up the renderer.
+
+On GL, render a depth-tested prepass into an ordinary linear `Rgba8Unorm`
+color attachment alongside the real depth attachment. Write fragment depth
+using the following packing function (the same culling, masking/discards,
+viewport and depth test as the main pass). Clear to white for depth 1, use
+replace blending, and sample the color texture with `textureLoad`, not
+filtered sampling or sRGB conversion.
+
+```wgsl
+fn pack_depth(z: f32) -> vec4f {
+    let bits = min(16777215u, u32(round(clamp(z, 0.0, 1.0) * 16777215.0)));
+    let rgb = vec3u((bits >> 16u) & 255u, (bits >> 8u) & 255u, bits & 255u);
+    return vec4f(vec3f(rgb) / 255.0, 1.0);
+}
+fn unpack_depth(rgba: vec4f) -> f32 {
+    let rgb = vec3u(round(rgba.rgb * 255.0));
+    return f32((rgb.x << 16u) | (rgb.y << 8u) | rgb.z) / 16777215.0;
+}
+```
+
+This explicit fallback preserves the same normalized depth to 24-bit
+precision and avoids an invalid GL depth texture load. It is not a copy of an
+already rendered depth buffer: applications must emit matching geometry to
+produce it (or use an additional matching color target). Hardware depth tests
+still decide visibility. Comparison samplers remain an independent feature;
+this capability does not disable them. The real `depth-tested packed color
+fallback matches direct depth loads when available` package test checks
+near/far overlap and four readback texels, plus direct depth load where
+supported. On GL it requires the packed path and checks that an unsupported
+direct pipeline is rejected rather than rendering silently wrong depth.
 
 `Features` also maps the applicable WebGPU and `WGPUNativeFeature_*` bits
 (subgroups, binding arrays, pipeline statistics, polygon modes, conservative

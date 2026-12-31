@@ -74,6 +74,73 @@ fn called_only(closures: &[tir::Closure], body: &tir::Block) -> HashMap<tir::Loc
     uses.bound
 }
 
+/// A conservative intraprocedural no-escape proof for a by-value closure argument. Moving the
+/// parameter into an ordinary `let` preserves its identity; the only other permitted use is as
+/// the callee of an Fn/FnMut call. Anything retained, forwarded, assigned, borrowed through an
+/// unknown alias, captured, returned, consumed, or placed in an aggregate keeps the heap ABI.
+fn callback_called_only(callee: &tir::Function, param: tir::LocalId) -> bool {
+    use tir::ExprKind as K;
+    use tir::visit::{Visit, walk_expr};
+    struct Uses<'p> {
+        locals: &'p [tir::Local],
+        aliases: HashSet<tir::LocalId>,
+        budget: usize,
+        safe: bool,
+    }
+    impl Visit for Uses<'_> {
+        fn block(&mut self, body: &tir::Block) {
+            for stmt in &body.stmts {
+                if !self.safe || self.budget == 0 {
+                    self.safe = false;
+                    return;
+                }
+                self.budget -= 1;
+                match stmt {
+                    tir::Stmt::Let(tir::Pat::Binding(id, tir::BindMode::Move), init, None)
+                        if matches!(init.kind, K::Local(src) if self.aliases.contains(&src))
+                            && self.locals[id.0].kind == LocalKind::Owned
+                            && matches!(self.locals[id.0].ty, Ty::Fn { .. }) =>
+                    {
+                        self.aliases.insert(*id);
+                    }
+                    tir::Stmt::Let(_, init, other) => {
+                        self.expr(init);
+                        if let Some(other) = other {
+                            self.block(other);
+                        }
+                    }
+                    tir::Stmt::Expr(expr) => self.expr(expr),
+                }
+            }
+            if let Some(tail) = &body.tail {
+                self.expr(tail);
+            }
+        }
+        fn expr(&mut self, expr: &tir::Expr) {
+            if !self.safe || self.budget == 0 {
+                self.safe = false;
+                return;
+            }
+            self.budget -= 1;
+            match &expr.kind {
+                K::Local(id) if self.aliases.contains(id) => self.safe = false,
+                K::Closure { captures, .. } if captures.iter().any(|c| self.aliases.contains(&c.local)) => {
+                    self.safe = false;
+                }
+                K::ClosureCall { callee, kind, args }
+                    if *kind != FnKind::FnOnce && matches!(callee.kind, K::Local(id) if self.aliases.contains(&id)) =>
+                {
+                    args.iter().for_each(|arg| self.expr(arg));
+                }
+                _ => walk_expr(self, expr),
+            }
+        }
+    }
+    let mut uses = Uses { locals: &callee.locals, aliases: HashSet::from([param]), budget: 512, safe: true };
+    uses.block(&callee.body);
+    uses.safe
+}
+
 impl<'ctx, 'a> Codegen<'ctx, 'a> {
     /// Expose a bounded number of likely comparator bodies to LLVM. An erased FnMut still
     /// carries its environment and a dynamic target: functions supplied by an archive or a
@@ -353,6 +420,35 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         }
         let Some(body) = self.body else { return false };
         self.local_closures.get_or_insert_with(|| called_only(&program.closures, body)).contains_key(&local)
+    }
+
+    /// A borrowed literal passed directly to a proven synchronous call-only parameter can lend
+    /// its own frame record. A call in a loop reuses that slot only after the previous invocation
+    /// returned. The existing closure-view ABI handles its null destructor; no owned destructor
+    /// is suppressed. Archive/IR-cache lowering must not speculate on a non-fingerprinted callee.
+    pub(super) fn call_local_closure(&self, callee: &tir::Function, param: tir::LocalId, value: &tir::Expr) -> bool {
+        let tir::ExprKind::Closure { closure, captures } = &value.kind else { return false };
+        let local = &callee.locals[param.0];
+        let clos = &self.program.closures[*closure];
+        if !callee.body_checked
+            || callee.symbolic
+            || callee.exported
+            || local.kind != LocalKind::OwnParam
+            || local.by_ref
+            || local.ref_param
+            || !matches!(value.ty, Ty::Fn { borrowed: true, .. })
+            || !matches!(local.ty, Ty::Fn { borrowed: true, .. })
+            || clos.kind == FnKind::FnOnce
+            || clos.sig.ret.is_second_class()
+            || callee.ret.is_second_class()
+            || captures.is_empty()
+            || captures.iter().any(|capture| capture.mode.owns())
+            || self.partition.is_some_and(|(plan, _)| plan.caches_unit_ir())
+            || self.library
+        {
+            return false;
+        }
+        callback_called_only(callee, param)
     }
 
     /// Builds a closure value: makes its capture record, fills it, and pairs it with the body and its destructor.

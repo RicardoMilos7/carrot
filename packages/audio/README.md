@@ -120,3 +120,76 @@ carrot test packages/audio
 carrot test --release packages/audio
 target/carrot_test_driver check_audio
 ```
+
+### Streaming from a file
+
+For long native WAV, FLAC, MP3 and Ogg Vorbis sources, use `FileDecoder` on a producer thread rather
+than loading the entire song with `decode_file`. The decoder works at the
+source sample rate, writes finite interleaved `f32` samples, and retains only
+32 KiB of encoded scratch regardless of WAV duration. FLAC retains a bounded
+encoded frame (at most 16 MiB), one decoded block (at most 65,535 frames ×
+8 channels), and at most 4,096 seek points. Accurate FLAC seeks verify frame
+headers and CRC; without a seek table, backwards seeks replay from the beginning.
+FLAC streams with unknown duration are scanned at open. MP3 retains one
+MPEG frame, bounded bit reservoir and synthesis history; it reads Xing/LAME
+encoder delay and padding. Ogg Vorbis validates every Ogg page CRC and
+sequence, retains packets up to 1 MiB and bounds expanded codebook storage
+to 128 MiB; final granule sets the end boundary. Chained/multiplexed Ogg
+streams and format changes within MP3 are refused. MP3 and Vorbis duration
+scans never retain the complete source; backward seeks replay from the beginning
+so their CPU cost grows with distance. Run seeks on the feeder, not the callback. The caller can keep
+one output list and reuse its allocation. A read is bounded to 16,384 frames.
+
+```carrot
+use audio.FileDecoder
+
+fn main(): Result<()> {
+    let mut decoder = FileDecoder.open("theme.wav")?
+    let mut block = List<f32>.with_capacity(1024 * decoder.channels() as usize)
+    decoder.seek(decoder.sample_rate() as u64 * 30)?
+    let read = decoder.read(&mut block, 1024, looping: true)?
+    println("Read {read} frames from {} Hz", decoder.sample_rate())
+    Result.Ok(())
+}
+```
+
+Reads distinguish errors from short/zero EOF; a looping read wraps at the
+exact source-frame boundary. Use `FileDecoder.open_cancellable(path, &token)`
+for scans at open and `decoder.read_cancellable(&mut block, 1024, &token)`
+for bounded blocks and compressed seek-history replay. The shared
+`std.task.CancellationToken` can be cancelled by another task. A cancelled
+operation returns `AudioError.Cancelled`; a cancelled read empties the output
+and retains the original logical cursor, so a fresh token can retry. Normal
+EOF is still a successful short/zero read. `seek` changes the logical frame
+in O(1); the next read performs any required I/O or history replay. Cancellation
+is cooperative at metadata/chunk/page/packet/frame and bounded I/O
+checkpoints, not a hard deadline or forced interruption of an OS syscall.
+No worker is started by the API.
+
+These are synchronous seekable regular-file APIs, not real-time audio callbacks.
+Use the ring-buffer APIs to deliver decoded PCM to the device. Source probing
+and decoding share one already-opened file descriptor. Truncated file reads
+return `UnexpectedEof`, and malformed data (including CRC-valid invalid
+Vorbis comment headers) is rejected. Unsupported containers/codec variants
+return an error rather than invoking the unbounded whole-file decoder.
+
+The checked-in `examples/stream_file.ct` prints the source duration and reads
+eight 1,024-frame blocks. A Linux x86-64 Release smoke measurement used generated
+8 kHz mono silence (FFmpeg `anullsrc`, 60 s and 3,600 s), with the process peak
+resident set measured by `wait4`. These are single-run process RSS observations,
+not allocator or device playback benchmarks:
+
+| format | 60 s peak RSS (KiB) | 3,600 s peak RSS (KiB) |
+| --- | ---: | ---: |
+| FLAC | 1,032 | 1,028 |
+| MP3 | 1,160 | 1,288 |
+| Vorbis | 1,288 | 1,336 |
+
+All three reported 480,000 and 28,800,000 source frames respectively and
+read 8,192 frames. For reproduction, create local fixtures with
+`ffmpeg -f lavfi -i anullsrc=r=8000:cl=mono -t 60 -c:a flac short.flac`
+(and repeat with `-t 3600`, `libmp3lame`/MP3, or `libvorbis`/Ogg).
+Build the example with `carrot build --release packages/audio --example stream_file`
+and point the resulting executable at each fixture. Exact file sizes and timing
+depend on encoder settings. Real-time device and non-Linux behavior require
+their own validation.

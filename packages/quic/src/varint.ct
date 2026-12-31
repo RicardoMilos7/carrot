@@ -46,7 +46,7 @@ fn varint_decode(buf: [u8], pos: usize): Result<(u64, usize), QuicError> {
     let first = buf[pos]
     let tag = first >> 6
     let len: usize = (1 as usize) << (tag as usize)
-    if pos + len > buf.len() {
+    if len > buf.len() - pos {
         return Result.Err(QuicError.InvalidVarint("truncated multi-byte varint".to_string()))
     }
     let mut val: u64 = (first & 0x3f) as u64

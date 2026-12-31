@@ -26,6 +26,7 @@ use drawing.{
     TextureViewDimension,
 }
 use mask.{R8Mask, Rg8Texture}
+use pipeline_cache.PipelineCache
 use pipelines.{
     BindGroup,
     BindGroupBuilder,
@@ -345,6 +346,8 @@ struct Features : Copy, Clone, Eq, Debug {
     acceleration_structure_binding_array: bool,
     memory_decoration_coherent: bool,
     memory_decoration_volatile: bool,
+    /// Optional native persistent driver cache; unsupported on browser WebGPU.
+    pipeline_cache: bool,
 }
 
 Features {
@@ -446,6 +449,9 @@ Features {
         if self.memory_decoration_volatile {
             flags = flags | 134217728
         }
+        if self.pipeline_cache {
+            flags = flags | 268435456
+        }
         flags
     }
 }
@@ -480,6 +486,7 @@ priv fn features(flags: u32): Features {
         acceleration_structure_binding_array: flags & 33554432 != 0,
         memory_decoration_coherent: flags & 67108864 != 0,
         memory_decoration_volatile: flags & 134217728 != 0,
+        pipeline_cache: flags & 268435456 != 0,
     }
 }
 
@@ -585,6 +592,22 @@ struct AdapterInfo : Clone, Eq, Debug {
     name: String,
     backend: Backend,
     software: bool,
+}
+
+AdapterInfo {
+    /// Whether this backend supports WGSL `textureLoad` of `texture_depth_2d`.
+    /// OpenGL's GLSL translation lacks that operation even when depth sampling
+    /// and comparison samplers are supported. Choose a color depth prepass
+    /// there (see the GPU guide); other native backends and WebGPU keep direct
+    /// loads. Unknown backend identities fail closed.
+    /// ```
+    /// use gpu.{AdapterInfo, Backend}
+    /// let gl = AdapterInfo { name: "GL".to_string(), backend: Backend.GL, software: true }
+    /// assert(!gl.supports_depth_texture_load())
+    /// ```
+    fn supports_depth_texture_load(&self): bool {
+        self.backend != Backend.GL && self.backend != Backend.Auto
+    }
 }
 
 priv fn info(ptr: CPtr<CVoid>): AdapterInfo {
@@ -919,6 +942,18 @@ Adapter {
         unsafe { info(self.handle.ptr) }
     }
 
+    /// Whether direct WGSL depth texel loads are available on this adapter.
+    /// Query once during renderer setup, before creating dependent pipelines.
+    /// ```
+    /// use gpu.Instance
+    /// if let Result.Ok(instance) = Instance.new() {
+    ///     if let Result.Ok(adapter) = instance.request_adapter() { let _ = adapter.supports_depth_texture_load() }
+    /// }
+    /// ```
+    fn supports_depth_texture_load(&self): bool {
+        self.info().supports_depth_texture_load()
+    }
+
     /// Supported features.
     ///
     /// ```
@@ -999,6 +1034,15 @@ Device {
     /// ```
     fn info(&self): AdapterInfo {
         unsafe { info(self.handle.ptr) }
+    }
+
+    /// Whether direct WGSL depth texel loads are available on the selected backend.
+    /// ```
+    /// use gpu.Device
+    /// if let Result.Ok(device) = Device.open() { let _ = device.supports_depth_texture_load() }
+    /// ```
+    fn supports_depth_texture_load(&self): bool {
+        self.info().supports_depth_texture_load()
     }
 
     /// Features enabled on this device.
@@ -1218,12 +1262,12 @@ test "portable features do not implicitly enable optional capabilities" {
     assert(!features(63).ray_query)?
     assert_eq(features(64).flags(), 64)?
     assert_eq(features(64).ray_query, true)?
-    for bit in 0..28 {
+    for bit in 0..29 {
         let value: u32 = 1 << (bit as u32)
         assert_eq(features(value).flags(), value)?
     }
-    let all = features(0x0fffffff)
-    assert_eq(all.flags(), 0x0fffffff)?
+    let all = features(0x1fffffff)
+    assert_eq(all.flags(), 0x1fffffff)?
     assert(all.texture_component_swizzle)?
     assert(all.ray_tracing_pipelines)?
     assert(all.ray_tracing_pipelines_indirect)?
@@ -1245,6 +1289,8 @@ test "portable features do not implicitly enable optional capabilities" {
     assert(all.acceleration_structure_binding_array)?
     assert(all.memory_decoration_coherent)?
     assert(all.memory_decoration_volatile)?
+    assert(all.pipeline_cache)?
+    assert(!Features.none().pipeline_cache)?
     let swizzle = features(128)
     assert(swizzle.texture_component_swizzle)?
     assert(!swizzle.ray_query)?

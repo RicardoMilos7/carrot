@@ -1,0 +1,114 @@
+//! Exercise the real glTF loaders through the explicitly registered browser decoder.
+use std.browser_host
+
+use gltf.{Asset, LoadLimits, draco_available, load, load_animated, load_model}
+
+fn fixture(name: str): Result<List<u8>> {
+    let mut pending = browser_host.request_text("carrot.test.draco_fixture", name)?
+    Result.Ok(pending.poll_bytes()?.unwrap())
+}
+
+fn same<const N: usize>(a: &List<[f32; N]>, b: &List<[f32; N]>): Result<()> {
+    assert(a.len() == b.len())
+    for row in 0..a.len() {
+        for col in 0..N {
+            assert((a[row][col] - b[row][col]).abs() < 0.00001)
+        }
+    }
+    Result.Ok(())
+}
+
+fn decoded(name: str): Result<()> {
+    let c = fixture("{name}.glb")?
+    let p = fixture("{name}-plain.glb")?
+    let a = load_animated(c.as_slice(), &List<Asset>.new())?
+    let b = load_animated(p.as_slice(), &List<Asset>.new())?
+    let x = &a.meshes[0].primitives[0]
+    let y = &b.meshes[0].primitives[0]
+    same(&x.positions, &y.positions)?
+    assert(x.indices == y.indices && x.indexed == y.indexed && x.joints == y.joints)
+    if let Option.Some(n) = x.normals.as_ref() {
+        same(n, y.normals.as_ref().unwrap())?
+    }
+    if let Option.Some(w) = x.joint_weights.as_ref() {
+        same(w, y.joint_weights.as_ref().unwrap())?
+    }
+    assert(x.colors.len() == y.colors.len() && x.texcoords.len() == y.texcoords.len())
+    for i in 0..x.colors.len() {
+        same(&x.colors[i], &y.colors[i])?
+    }
+    for i in 0..x.texcoords.len() {
+        same(&x.texcoords[i], &y.texcoords[i])?
+    }
+    Result.Ok(())
+}
+
+fn check_registered(): Result<()> {
+    assert(draco_available())
+    for name in ["draco-sequential", "draco-edge", "draco-unindexed", "draco-flat"] {
+        decoded(name)?
+    }
+    // Independent Google decoder oracle: the 32.9 KiB grid expands beyond one host message.
+    let large = fixture("draco-large.glb")?
+    let model = load_model(large.as_slice(), &List<Asset>.new())?
+    let grid = &model.meshes[0].primitives[0]
+    assert_eq(grid.positions.len(), 50176)
+    assert_eq(grid.indices.len(), 298374)
+    let mut positions: u64 = 0
+    let mut indices: u64 = 0
+    for p in grid.positions.iter() {
+        for i in 0..3 {
+            positions += p[i as usize].round() as u64
+        }
+    }
+    for i in grid.indices.iter() {
+        indices += i as u64
+    }
+    assert_eq(positions, 11189248 as u64)
+    let expected_indices: u64 = 7441125997
+    assert_eq(indices, expected_indices)
+    let flat = fixture("draco-flat.glb")?
+    assert_eq(load(flat.as_slice(), &List<Asset>.new())?.triangles.len(), 2)
+    let mut source = fixture("draco-sequential.glb")?
+    let start = 28 + (source[12] as usize) + ((source[13] as usize) << 8)
+    source[start] = 0
+    assert(load_model(source.as_slice(), &List<Asset>.new()).is_err())
+    let source = fixture("draco-sequential.glb")?
+    let mut limits = LoadLimits.new()
+    limits.decoded_bytes = 16
+    assert(load_model(source.as_slice(), &List<Asset>.new(), limits).is_err())
+    // Corruption/refusal leaves no outstanding transfer and the next valid asset works.
+    decoded("draco-sequential")?
+    Result.Ok(())
+}
+
+fn check_absent(): Result<()> {
+    assert(!draco_available())
+    let data = fixture("draco-optional.glb")?
+    assert(load_model(data.as_slice(), &List<Asset>.new()).is_ok())
+    let required = fixture("draco-sequential.glb")?
+    assert(load_model(required.as_slice(), &List<Asset>.new()).is_err())
+    Result.Ok(())
+}
+
+fn main() {}
+
+js fn verify_registered(): i32 {
+    match check_registered() {
+        Result.Ok(_) => 1,
+        Result.Err(problem) => {
+            println("{problem}")
+            0
+        }
+    }
+}
+
+js fn verify_absent(): i32 {
+    match check_absent() {
+        Result.Ok(_) => 1,
+        Result.Err(problem) => {
+            println("{problem}")
+            0
+        }
+    }
+}

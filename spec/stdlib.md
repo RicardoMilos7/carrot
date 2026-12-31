@@ -1092,6 +1092,12 @@ back, `to_list` allocates once and copies in bulk, while `into_list` (on `BytesM
 `split_at` that is reversed or past the end panics with `Bytes slice out of bounds`. The encodings of the previous
 section take `as_slice()`.
 
+`unsafe bytes.copy_from_ptr(data: CPtr<u8>, length: usize): Option<List<u8>>` is for native FFI and pointers in
+the program's own memory. It copies into a fresh list with one allocation and one bulk copy, without interpreting
+the bytes as text. An empty range returns `Some(empty)` without touching the pointer. A null nonempty range or
+length above `isize.MAX` returns `None`. The caller must guarantee an accepted nonempty range is initialized and
+readable from one live allocation without simultaneous writes. The returned list is independent of that allocation.
+
 ## Allocators
 
 ```
@@ -1486,6 +1492,10 @@ fn is_disjoint(&self, other: &Set<T>): bool
 `Iterable<&T>`, and, for the default allocator, `FromIterator<T>` (issue #708). `MapEntries<&Map<K, V>>` is the type of the iterator `map.iter()` returns, which a library type can
 wrap. Operations that copy elements need `Clone`; they return a set that uses the default allocator.
 
+A set whose elements implement `Serialize` writes as a sequence in unspecified order. A set of
+`Deserialize` elements reads a sequence into the default allocator and rejects duplicate elements
+at their positions. To write stable array bytes for ordered elements, serialize a sorted list instead.
+
 `insert` hashes the element once and probes once: it is the map's `insert`, which keeps the stored element of a key
 that is already there and drops the new one (issue #1029). Every constructor and operation whose size is known
 reserves the table first, so `from_list`, `from`, `to_list`, `into_list`, `clone`, and the four set operations
@@ -1712,6 +1722,7 @@ fn create_dir(path: str): Result<(), IoError>          fn create_dir_all(path: s
 fn remove_dir(path: str): Result<(), IoError>          fn remove_dir_all(path: str): Result<(), IoError>
 fn remove_file(path: str): Result<(), IoError>
 fn rename(from: str, to: str): Result<(), IoError>
+fn rename_new(from: str, to: str): Result<(), IoError>
 fn hard_link(original: str, link: str): Result<(), IoError>
 fn metadata(path: str): Result<Metadata, IoError>
 fn canonicalize(path: str): Result<String, IoError>
@@ -1765,9 +1776,15 @@ in the error. `remove_dir_all` on a path that is not a directory has kind `NotAD
   when the size or the times are needed. Opening, errors, and dropping are `read_dir_iter`'s, including the batched
   refill and `next_batch` (issue #1458): the entries of one batch are built on the helper the one `offload` paid
   for.
+- `rename_new` atomically moves a name without replacing a destination (issue #2298). A final symlink is moved, not
+  followed. This is a same-filesystem operation using `renameat2(RENAME_NOREPLACE)` via the syscall on Linux/Android,
+  `renamex_np(RENAME_EXCL)` on Apple platforms, and `MoveFileExW` without replace/copy on Windows. Losing a race returns
+  `AlreadyExists`; unsupported targets, kernels, filesystems, or cross-filesystem moves are not retried as a replacement,
+  copy, or link/unlink. The error preserves the OS code when available.
 - `hard_link` gives a file a second name (issue #2055): `linkat` on Unix, which links a symbolic link itself, and
   `CreateHardLinkW` on Windows. Both names must be on one file system, `link` must not exist, and a directory is
-  refused. The error names `link`.
+  refused. The error names `link` and captures the failing native call's OS code on its own thread; an occupied name
+  gives `AlreadyExists` without changing either file (including competing creates; issue #2296). Wasm is unsupported.
 - `create_dir` creates one directory and requires the parent to exist; an existing directory is an error.
   `create_dir_all` creates every missing parent, treats an existing directory as success, and reports a path that
   exists as a file.
@@ -1831,6 +1848,7 @@ struct OpenOptions {
     fn read(&mut self, on: bool)                fn write(&mut self, on: bool)
     fn append(&mut self, on: bool)              fn truncate(&mut self, on: bool)
     fn create(&mut self, on: bool)              fn create_new(&mut self, on: bool)
+    fn no_follow(&mut self, on: bool)
     fn open(&self, path: str): Result<File, IoError>
 }
 
@@ -1838,6 +1856,7 @@ struct File {
     fn open(path: str): Result<File, IoError>          // `read` only
     fn create(path: str): Result<File, IoError>        // write, create, and truncate
     fn sync_all(&self): Result<(), IoError>
+    fn metadata(&self): Result<Metadata, IoError>
     fn set_len(&mut self, size: u64): Result<(), IoError>
     fn set_modified(&self, time: SystemTime): Result<(), IoError>
     fn copy_range_to(&mut self, source_offset: u64, destination: &mut File,
@@ -1864,6 +1883,14 @@ fn exists(path: str): bool
   implies `create` and fails when the file exists. A handle opened only for appending is opened for writing, and
   every write through it goes to the end whatever the position. Descriptors opened this way are private to the
   parent unless it explicitly redirects one into a child.
+- `no_follow(true)` (issue #2301) refuses a symbolic link or Windows reparse point in the last path component;
+  pathname resolution of parent components is unchanged. No check of the pathname is used to prove an open safe:
+  POSIX `O_NOFOLLOW` checks during open, and Win32 opens the reparse object itself and checks the resulting handle
+  before any requested truncation. A trailing filename separator is invalid in this mode; an unsupported target
+  returns `Unsupported`. This is not a rooted traversal policy.
+- `File.metadata()` uses the open descriptor, not the saved path, and returns the same fields as path metadata.
+  If a publisher moves or replaces the filename, an existing reader sees the old opened object's size and times;
+  a new open sees the replacement. Win32 descriptors allow other handles to request deletion or renaming.
 - A system failure is `IoError.Read` when the options only read and `IoError.Write` otherwise, and names the path
   the handle was opened with; a seek before the start is `IoError.Seek`.
 - `read` appends up to `max` bytes to the caller's list, growing it, and returns how many bytes it appended; `0` is
@@ -2297,7 +2324,7 @@ A by-value `self` consumes the value, so `Option<String>.map(...)` moves the pay
 
 ```
 Option<T>:     map, and_then, or_else, or, and, xor, zip, unwrap_or, unwrap_or_else, unwrap_or_default, map_or, map_or_else,
-               ok_or, ok_or_else, filter, is_some_and, is_none_or, take, replace
+               ok_or, ok_or_else, filter, as_ref, is_some_and, is_none_or, take, replace
 Option<Option<T>>: flatten
 Result<T, E>:  map, map_err, and_then, or_else, unwrap_or, unwrap_or_else, map_or, ok, err, unwrap_err,
                is_ok_and, is_err_and
@@ -2306,12 +2333,10 @@ Result<T, E>:  map, map_err, and_then, or_else, unwrap_or, unwrap_or_else, map_o
 The error-conversion helpers are `map_err` (apply a conversion to the error), `ok_or`/`ok_or_else` (an absent value
 becomes an error), `ok`/`err` (drop one side), and the `?` operator, which keeps converting through `From`. `Option<T>.unwrap_or_default()` (for a `T` that is `Default`; `T.default()` is the built-in default of `derives.md`) and
 `Option<Option<T>>.flatten()` are provided (issue #930): an extension receiver may nest a type parameter, and
-`Option<Option<T>>` is one. `Option.as_ref` is **not provided**, and the reason is a compiler bug, not a limit of
-extensions. A binding of a borrowed `match` scrutinee is a read-only place (MV8), but the code generator copies its value
-into the binding's own slot, so `Option.Some(&v)` in `fn Option<T>.as_ref(&self): Option<&T>` passes the return-origin check
-(RT2) and returns a pointer into that slot, which is dead when the function returns. A plain function with the same body,
-`fn f<T>(o: Option<T>): Option<&T> { match o { Option.Some(v) => Option.Some(&v), Option.None => Option.None } }`, returns garbage too. `as_ref`
-stays out until a view of a binding aliases the scrutinee's part; then it is the extension over `Option.Some(v) => Option.Some(&v)`.
+`Option<Option<T>>` is one. `Option.as_ref(&self): Option<&T>` (issue #2314) borrows `Some`'s original payload
+without moving or cloning it, and returns `None` for `None`. The borrowed match projects the payload in its owner (MV8),
+not a temporary holding a copy. The result retains the owner loan until its last use (RT2), so it cannot outlive or
+overlap a conflicting mutation of the owner.
 A closure whose result mentions a type parameter that only the closure fixes
 (`and_then(|x| Option.Some(x))`, `F: FnOnce(T): Option<U>`) is typed from its body; a body that cannot say every part of the
 type by itself (`or_else(|e| Result.Err(e.len()))`, which leaves the `Result.Ok` type open) needs a named function or a typed

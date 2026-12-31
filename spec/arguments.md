@@ -31,8 +31,12 @@ CE2-CE3, CE6-CE9). The function's parameters, `self`, and locals are not in scop
 it is evaluated once at compile time at the declaration (E0222 on panic, E0224 on an impure operation, E0225 on
 budget exhaustion, E0009 on a cycle), and a call that omits the argument inserts its materialized value at the
 call site, every time, with no side effects and no captured state. A parameter whose type is not materializable
-(such as `List<T>`, `Map<K, V>`, `Heap<T>`, `any`, a closure, or a reference) cannot have a default (E0221), and
-a parameter whose type mentions a type parameter cannot have a default (E0213): the value is materialized at a
+(such as `List<T>`, `Map<K, V>`, `Heap<T>`, `any`, a closure, or a reference) cannot have a default (E0221),
+except for a directly constructed payload-free enum variant: for example,
+`packet: Option<Shared<i32>> = Option.None` is legal since that selected
+variant owns no shared cell. A call returning that enum, or a constructor
+carrying a non-materializable payload, does not get this exception. A
+parameter whose type mentions a type parameter cannot have a default (E0213): the value is materialized at a
 concrete call, and inference does not use defaults. When a default declaration is rejected, the parameter is
 still treated as having a default so calls that omit it do not report a misleading E0004.
 

@@ -7,6 +7,8 @@ priv use std.env
 priv use std.fs
 priv use std.target.{Os, os}
 
+priv use sans.SansWeight
+
 priv const MAX_FILE: usize = 268435456
 priv const MAX_EDGE: u32 = 4096
 priv const MAX_COLOR_EDGE: u32 = 1024
@@ -550,7 +552,7 @@ priv fn windows_directory(): Option<String> {
     }
 }
 
-priv fn fontconfig_font(scalar: u32): Option<(List<u8>, i32)> {
+priv fn fontconfig_font(scalar: u32, weight: SansWeight): Option<(List<u8>, i32)> {
     let lib = match LoadedLib.load("libfontconfig.so.1") {
         Option.Some(l) => l,
         Option.None => return Option.None,
@@ -578,10 +580,16 @@ priv fn fontconfig_font(scalar: u32): Option<(List<u8>, i32)> {
         }
         let mut out: Option<(List<u8>, i32)> = Option.None
         let config = config_create()
+        // Fontconfig weights: Regular 80, Medium 100, Demibold 180.
+        let wanted = match weight {
+            SansWeight.Regular => 80,
+            SansWeight.Medium => 100,
+            SansWeight.SemiBold => 180,
+        }
         let query = if scalar != 0 {
-            format("sans-serif:charset={scalar:x}:scalable=true")
+            format("sans-serif:charset={scalar:x}:scalable=true:weight={wanted}")
         } else {
-            String.from("sans-serif")
+            format("sans-serif:weight={wanted}")
         }
         let mut query_bytes = query.as_bytes().to_list()
         query_bytes.push(0)
@@ -694,11 +702,17 @@ priv fn open_provider_3(variable: str, n0: str, n1: str, n2: str): Option<Loaded
     LoadedLib.load(n2)
 }
 
-priv fn read_system_font(scalar: u32): Option<(List<u8>, i32)> {
+priv fn read_system_font(scalar: u32, weight: SansWeight): Option<(List<u8>, i32)> {
     if os == Os.Windows {
         let dir = match windows_directory() {
             Option.Some(d) => d,
             Option.None => return Option.None,
+        }
+        if scalar == 0 && weight == SansWeight.SemiBold {
+            let bold = format("{dir}\\Fonts\\seguisb.ttf")
+            if let Option.Some(bytes) = read_font_file(bold.as_str()) {
+                return Option.Some((bytes, 0))
+            }
         }
         let suffix = if scalar >= 0x0900 && scalar < 0x0E00 {
             "\\Fonts\\Nirmala.ttf"
@@ -738,7 +752,7 @@ priv fn read_system_font(scalar: u32): Option<(List<u8>, i32)> {
         }
     } else {
         if os == Os.Linux {
-            if let Option.Some(found) = fontconfig_font(scalar) {
+            if let Option.Some(found) = fontconfig_font(scalar, weight) {
                 return Option.Some(found)
             }
         }
@@ -829,6 +843,7 @@ priv struct NativeFace {
     fallbacks: List<NativeFace>,
     family_bytes: usize,
     discover: bool,
+    weight: SansWeight,
     missing: List<u32>,
 }
 
@@ -858,7 +873,13 @@ NativeFace : Drop {
 }
 
 NativeFace {
-    priv fn open(bytes: Option<[u8]>, scale: i32, scalar: u32, requested_index: u32): Result<NativeFace, i32> {
+    priv fn open(
+        bytes: Option<[u8]>,
+        scale: i32,
+        scalar: u32,
+        requested_index: u32,
+        weight: SansWeight = SansWeight.Regular,
+    ): Result<NativeFace, i32> {
         let from_bytes = bytes.is_some()
         if requested_index > 65535 || (!from_bytes && requested_index != 0) {
             return Result.Err(4)
@@ -883,7 +904,7 @@ NativeFace {
                 }
                 owned_bytes = slice.to_list()
             }
-            Option.None => match read_system_font(scalar) {
+            Option.None => match read_system_font(scalar, weight) {
                 Option.Some((data, found_index)) => {
                     owned_bytes = data
                     index = found_index
@@ -907,6 +928,7 @@ NativeFace {
             fallbacks: List<NativeFace>.new(),
             family_bytes,
             discover: !from_bytes && scalar == 0,
+            weight,
             missing: List<u32>.new(),
         }
         unsafe {
@@ -1185,14 +1207,25 @@ NativeFace {
             }
         }
         self.missing.push(scalar)
-        let candidate = match NativeFace.open(Option.None, self.scale, scalar, 0) {
-            Result.Ok(c) => c,
-            Result.Err(_) => return 0,
+        // Prefer the requested style, but a provider may select a weighted
+        // face that lacks this script. Retry the ordinary native family rather
+        // than sacrificing language coverage solely for weight.
+        match NativeFace.open(Option.None, self.scale, scalar, 0, self.weight) {
+            Result.Ok(candidate) => {
+                if candidate.covers_self(scalar) {
+                    return self.add_candidate(candidate)
+                }
+            }
+            Result.Err(_) => {}
         }
-        if !candidate.covers_self(scalar) {
-            return 0
+        if self.weight != SansWeight.Regular {
+            if let Result.Ok(candidate) = NativeFace.open(Option.None, self.scale, scalar, 0) {
+                if candidate.covers_self(scalar) {
+                    return self.add_candidate(candidate)
+                }
+            }
         }
-        self.add_candidate(candidate)
+        0
     }
 
     priv fn has_glyph(&mut self, scalar: u32): bool {

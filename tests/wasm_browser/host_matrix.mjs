@@ -175,5 +175,24 @@ export async function testLoader(sdk, source, page = null) {
     await rejects(() => app.callExport("carrot_start"), "reserved");
     app.dispose();
     await rejects(() => app.callExport("sum", 1, 0), "closed");
+    for (const [command, expected] of [["!skip", "skip 雪"], ["!empty", ""], ["!bare", undefined]]) {
+        const receipts = [];
+        const session = await instantiate(source, {stdout() {}, stderr() {}, testSkip: bytes => receipts.push(readText.decode(bytes))});
+        same(session.run([command]), 10, "test skip exit status");
+        same(receipts, expected === undefined ? [] : [expected], "dedicated receipt, not arbitrary exit 10");
+        session.dispose();
+    }
+    for (const command of ["!invalid", "!oversized"]) {
+        const receipts = [];
+        const session = await instantiate(source, {stdout() {}, stderr() {}, testSkip: bytes => receipts.push(bytes)});
+        await rejects(() => session.run([command]), "Invalid or oversized Carrot test skip reason");
+        same(receipts, [], "invalid skip never writes a receipt");
+        session.dispose();
+    }
+    const fallbackErrors = [];
+    const fallback = await instantiate(source, {stdout() {}, stderr: bytes => fallbackErrors.push(...bytes)});
+    same(fallback.run(["!skip"]), 10, "fallback browser exit");
+    same(fallbackErrors.slice(3), [...text.encode("SKIP: skip 雪\n")], "fallback text reports reason");
+    fallback.dispose();
     return "loader ABI passed";
 }

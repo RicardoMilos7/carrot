@@ -454,6 +454,20 @@ impl<'a> Checker<'a> {
         use tir::ExprKind as K;
         match &e.kind {
             K::DerefRef(base) | K::Field(base, _) => self.reference_origin(base),
+            K::ClosureCall { args, .. } if e.ty.is_second_class() => {
+                let mut places = Vec::new();
+                for arg in args.iter().filter(|arg| arg.ty.is_second_class()) {
+                    let arg = match &arg.kind {
+                        K::Ref { place, .. } => &**place,
+                        _ => arg,
+                    };
+                    match carrot_tir::place::tir_place(arg) {
+                        Some((root, path, _)) => places.push((root, path)),
+                        None => places.extend(self.reference_origin(arg)),
+                    }
+                }
+                places
+            }
             K::Call(f, args, _) => {
                 let Some(sig) = self.env.sigs.get(f.0) else { return Vec::new() };
                 // A chainable view (`xs.iter()`, `xs.as_slice()`) takes its loan where its receiver is a place, and
@@ -1030,11 +1044,10 @@ impl<'a> Checker<'a> {
                         }
                     }
                 }
-                // A view returned by the closure derives from the closure value it was called through.
-                if e.ty.is_second_class() {
-                    let mutable = matches!(e.ty, Ty::Ref { mutable: true, .. });
-                    self.add_loan(callee, mutable);
-                } else {
+                // CL6 guarantees that a returned view derives from an explicit borrowed input or static data.
+                // Keep the argument loans for a second-class result (the binding takes them over), rather
+                // than borrowing the closure record, which can disappear at the end of an FnOnce call.
+                if !e.ty.is_second_class() {
                     // A first-class result cannot hold a borrow, so temporary loans made for the
                     // arguments end when the call returns (RF2).
                     self.end_unheld_loans(loans_before);

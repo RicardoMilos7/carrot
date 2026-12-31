@@ -74,7 +74,9 @@ Tests: `err_syntax_declared.ct` (a broken function is not reported, and neither 
 `--tests` the package is loaded the way `carrot test` loads it: the `test` blocks and their attributes are checked, and a
 package without `src/main.ct` is accepted (a library package; its entry module is the one other packages import, or its
 first module). A library (`spec/library.md`, LB2 and LB3) has no `main` to look up, so it is always checked this way, with
-or without `--tests`; a package with neither a program nor a root module needs the flag. In this mode `main` is not looked up, so a wrong
+or without `--tests` by default. To check a library's production declarations and dependencies without checking its
+test blocks (for example, when its tests use native filesystem facilities and the target is browser Wasm), use
+`carrot check --lib --no-tests`. It cannot combine with `--tests`. A package with neither a program nor a root module needs the flag. In this mode `main` is not looked up, so a wrong
 signature of `main` is not reported; check without `--tests` for that.
 Tests: `lib_tests` (the same with and without the flag) and `tests_error` packages, the `test-compile-fail` and `carrot-test` conformance tests.
 
@@ -103,6 +105,11 @@ Tests: the exit status of every fixture, the missing target, the usage-error che
 INS12-INS15) to standard output; `--format json` makes it one JSON object. A check with errors prints the diagnostics and
 no report, and `--format` without `--print-instances` is a usage error.
 Tests: `carrot_test_driver check_inspect` (`check_print_instances`).
+
+A package's one auxiliary example can be checked with
+`carrot check <package> --example <name>`. This uses the same package-context
+wrapper as `run --example` (BT10–BT11), including the parent lockfile and target
+features, but stops before code generation; unrelated examples are not checked.
 
 ## Ownership events and annotations
 
@@ -194,6 +201,10 @@ standard library, official packages, and path or git dependencies) are checked o
 package — through calls, method calls, function values, constants, default arguments, exported functions, `any`
 vtables, allocator hooks, `Drop`/`Eq`/`Ord`/`Clone` methods of types mentioned in checked bodies, or `blocking` extern
 shims. Checking or testing a package directly makes it the entry package, so all of its bodies are checked eagerly.
+A production-only library artifact may omit a private top-level helper named exclusively by stripped test, bench,
+or fuzz bodies from its initial roots (#2327). It is still checked with ordinary build assertions if a production
+reference demands it. Symbolic references conservatively preserve candidates, and unrelated private functions
+keep the normal eager check. No test assertion behavior is enabled in a production body.
 Code generation asserts that every reachable function it emits was body-checked (issue #1119).
 This says what a run reports. A dependency is first checked whole, once, as a library (`spec/ctlib.md`, CL11), and later
 runs reuse that; when the check reports anything, the dependency is checked on demand with the program, as above.

@@ -7,12 +7,13 @@
 // are impure: a constant evaluation that reaches one fails with E0224.
 
 use anyerror.Error
+use channel.Channel
 use cstring.{CString, WideCString}
 use encoding.{from_utf8, hex_encode, to_utf8}
 use fmt.{Debug, Display, Formatter}
 use glob.{Glob, GlobCase, GlobError, compile_ignore}
 use int.{div_euclid, rem_euclid}
-use io.{IoError, IoErrorKind, read_to_string, write_file}
+use io.{IoError, IoErrorKind, last_os_error, read_to_string, write_file}
 use iter.Iterator
 use list.reverse
 use path.Path
@@ -20,7 +21,7 @@ use reactor.{RawFd, offload}
 use rw.{BufReader, BufWriter, COPY_CHUNK, Read, Seek, SeekFrom, Write}
 use sort.sort_by
 use sync.Shared
-use target.{Os, os}
+use target.{Arch, Os, arch, os}
 use task.{JoinHandle, spawn}
 use text.{contains, ends_with, is_empty, lines, replace, strip_prefix, truncate}
 use time.SystemTime
@@ -310,9 +311,147 @@ fn rename(from: str, to: str): Result<(), IoError> {
     }
 }
 
+/// Atomically moves a file, directory or symbolic link to an unused name on
+/// the same filesystem. An occupied destination is not replaced, including
+/// when another writer installs it concurrently. The final symlink is moved
+/// as a name, not followed. No copy or link-and-unlink fallback is used.
+///
+/// Native Linux, Android, Apple and Windows targets use their no-replace OS
+/// operation. Unsupported systems, filesystems, or cross-filesystem moves are
+/// reported as `Unsupported` with the available native code. Some kernels use
+/// `InvalidInput` when a filesystem rejects the no-replace flag.
+///
+/// ```
+/// write("old-slot", "save".as_bytes()).unwrap()
+/// rename_new("old-slot", "new-slot").unwrap()
+/// assert(!exists("old-slot"))
+/// assert_eq(read_to_string("new-slot").unwrap().as_str(), "save")
+/// remove_file("new-slot").unwrap()
+/// ```
+fn rename_new(from: str, to: str): Result<(), IoError> {
+    if from.is_empty() || to.is_empty() || from.contains("\u{0}") || to.contains("\u{0}") {
+        return Result.Err(IoError.Write { path: to.to_string(), kind: IoErrorKind.InvalidInput, os_code: Option.None })
+    }
+    if from == to {
+        return Result.Err(IoError.Write { path: to.to_string(), kind: IoErrorKind.AlreadyExists, os_code: Option.None })
+    }
+    if os == Os.Wasi || os == Os.Browser {
+        return Result.Err(IoError.Write { path: to.to_string(), kind: IoErrorKind.Unsupported, os_code: Option.None })
+    }
+    let result = offload(||: Result<(), i32> {
+        if os == Os.Windows {
+            let source = WideCString.from_path(from)
+            let target = WideCString.from_path(to)
+            // Neither MOVEFILE_REPLACE_EXISTING nor MOVEFILE_COPY_ALLOWED.
+            if unsafe { MoveFileExW(source.as_ptr(), target.as_ptr(), 0) } != 0 {
+                Result.Ok(())
+            } else {
+                Result.Err(unsafe { GetLastError() as i32 })
+            }
+        } else {
+            let source = CString.from(from)
+            let target = CString.from(to)
+            let done = unsafe {
+                if os == Os.MacOs || os == Os.Ios {
+                    // Darwin RENAME_EXCL.
+                    renamex_np(source.as_ptr(), target.as_ptr(), 4) == 0
+                } else {
+                    // Linux/Android renameat2, AT_FDCWD and RENAME_NOREPLACE.
+                    // Do not require a newer libc symbol than the platform's SDK.
+                    let number: isize = if arch == Arch.Aarch64 { 276 } else { 316 }
+                    syscall(number, -100 as i32, source.as_ptr(), -100 as i32, target.as_ptr(), 1 as u32) == 0
+                }
+            }
+            if done {
+                Result.Ok(())
+            } else {
+                Result.Err(last_os_error().os_code() orelse 0)
+            }
+        }
+    })
+    result.map_err(|code| IoError.Write {
+        path: to.to_string(),
+        kind: rename_new_kind(code),
+        os_code: io_error_code(code),
+    })
+}
+
+priv fn rename_new_kind(code: i32): IoErrorKind {
+    let unsupported = if os == Os.Windows {
+        // ERROR_NOT_SAME_DEVICE, ERROR_NOT_SUPPORTED, ERROR_CALL_NOT_IMPLEMENTED.
+        code == 17 || code == 50 || code == 120
+    } else if os == Os.MacOs || os == Os.Ios {
+        // EXDEV, ENOTSUP, ENOSYS, EOPNOTSUPP.
+        code == 18 || code == 45 || code == 78 || code == 102
+    } else {
+        // EXDEV, ENOSYS, EOPNOTSUPP.
+        code == 18 || code == 38 || code == 95
+    }
+    if unsupported {
+        IoErrorKind.Unsupported
+    } else {
+        io_error_kind(code)
+    }
+}
+
+test "atomic no-replace rename handles Unicode names and keeps an occupied slot" {
+    write("ancienne-🌱", "first".as_bytes()).unwrap()
+    write("occupé-λ", "second".as_bytes()).unwrap()
+    assert_eq(rename_new("ancienne-🌱", "occupé-λ").unwrap_err().kind(), IoErrorKind.AlreadyExists)?
+    assert_eq(read_to_string("ancienne-🌱").unwrap().as_str(), "first")?
+    assert_eq(read_to_string("occupé-λ").unwrap().as_str(), "second")?
+    assert_eq(rename_new("missing", "new").unwrap_err().kind(), IoErrorKind.NotFound)?
+    assert_eq(rename_new("ancienne-🌱", "bad\u{0}path").unwrap_err().kind(), IoErrorKind.InvalidInput)?
+    rename_new("ancienne-🌱", "nouvelle-🌱").unwrap()
+    assert(!exists("ancienne-🌱"))?
+    assert_eq(read_to_string("nouvelle-🌱").unwrap().as_str(), "first")?
+}
+
+test "competing atomic no-replace renames install one winner and keep the losing source" {
+    write("left", "one".as_bytes()).unwrap()
+    write("right", "two".as_bytes()).unwrap()
+    let start = Channel<()>.bounded(2)
+    let (a, b) = (start.clone(), start.clone())
+    let first = thread.spawn(|| {
+        a.recv().unwrap()
+        rename_new("left", "slot")
+    })
+    let second = thread.spawn(|| {
+        b.recv().unwrap()
+        rename_new("right", "slot")
+    })
+    start.send(()).unwrap()
+    start.send(()).unwrap()
+    let (left, right) = (first.join(), second.join())
+    assert(left.is_ok() != right.is_ok())?
+    let (source, kept, gone, winner, loser) = if left.is_ok() {
+        ("right", "two", "left", "one", right)
+    } else {
+        ("left", "one", "right", "two", left)
+    }
+    assert_eq(loser.unwrap_err().kind(), IoErrorKind.AlreadyExists)?
+    assert(!exists(gone))?
+    assert_eq(read_to_string(source).unwrap().as_str(), kept)?
+    assert_eq(read_to_string("slot").unwrap().as_str(), winner)?
+}
+
+test "atomic no-replace rename moves a Unix symlink without following it" {
+    if os == Os.Linux || os == Os.Android || os == Os.MacOs || os == Os.Ios {
+        let absent = CString.from("not-present")
+        let name = CString.from("old-link")
+        assert_eq(unsafe { symlink(absent.as_ptr(), name.as_ptr()) }, 0)?
+        rename_new("old-link", "new-link").unwrap()
+        assert(metadata("old-link").is_err())?
+        assert(metadata("new-link").unwrap().is_symlink())?
+        assert(!exists("not-present"))?
+    }
+}
+
 /// Gives the file `original` a second name, `link`. Both names are then the same file: a write through one shows
 /// through the other, and the contents stay until the last name is removed. The two paths must be on one file system,
 /// `link` must not exist, and a directory cannot be linked. The error names `link`.
+/// On Unix, a final symbolic link is linked itself, not followed. Exists errors
+/// leave both names untouched. This operation is not available on Wasm.
 ///
 /// ```
 /// write("carrot-doc-link-from.txt", "same".as_bytes()).unwrap()
@@ -322,32 +461,220 @@ fn rename(from: str, to: str): Result<(), IoError> {
 /// remove_file("carrot-doc-link-to.txt").unwrap()
 /// ```
 fn hard_link(original: str, link: str): Result<(), IoError> {
-    let code: i32 = offload(|| {
+    if os == Os.Wasi || os == Os.Browser {
+        return Result.Err(IoError.Write { path: link.to_string(), kind: IoErrorKind.Unsupported, os_code: Option.None })
+    }
+    let result = offload(||: Result<(), i32> {
         if os == Os.Windows {
             let from = WideCString.from_path(original)
             let to = WideCString.from_path(link)
             if unsafe { CreateHardLinkW(to.as_ptr(), from.as_ptr(), 0) } != 0 {
-                0
+                Result.Ok(())
             } else {
-                unsafe { GetLastError() as i32 }
+                Result.Err(unsafe { GetLastError() as i32 })
             }
         } else {
             let from = CString.from(original)
             let to = CString.from(link)
-            // `AT_FDCWD`: relative paths start at the working directory. Without a flag, a symbolic link is itself
-            // linked, not followed.
-            let here = if os == Os.MacOs { -2 } else { -100 }
+            // AT_FDCWD; the final link itself is used without AT_SYMLINK_FOLLOW.
+            let here = if os == Os.MacOs || os == Os.Ios { -2 } else { -100 }
             if unsafe { linkat(here, from.as_ptr(), here, to.as_ptr(), 0) } == 0 {
-                0
+                Result.Ok(())
             } else {
-                __file_error()
+                // This is a raw libc call. The compiler's __file_error
+                // slot only tracks its own primitives, not libc errno.
+                Result.Err(last_os_error().os_code() orelse 0)
             }
         }
     })
-    if code == 0 {
-        return Result.Ok(())
+    result.map_err(|code| IoError.Write {
+        path: link.to_string(),
+        kind: io_error_kind(code),
+        os_code: io_error_code(code),
+    })
+}
+
+priv struct RenameFixture : C {
+    flags: u32,
+    root: isize,
+    name_bytes: u32,
+    name: [u16; 5],
+}
+
+test "opened file metadata describes its descriptor after the name is replaced" {
+    write("slot", "prior".as_bytes()).unwrap()
+    let mut before = File.open("slot").unwrap()
+    assert_eq(before.metadata().unwrap().size, 5)?
+    write("incoming", "new contents".as_bytes()).unwrap()
+    if os == Os.Windows {
+        // The standard Windows rename does not promise to replace a name
+        // held open by another handle. Exercise the descriptor contract with
+        // the Win32 POSIX replacement operation in this fixture instead.
+        let name = WideCString.from_path("incoming")
+        let handle = unsafe { CreateFileW(name.as_ptr(), 0x10000, 7, CPtr<CVoid>.null(), 3, 0x80, 0) }
+        assert(handle != -1)?
+        let mut rename = RenameFixture { flags: 3, root: 0, name_bytes: 8, name: [115, 108, 111, 116, 0] }
+        let changed = unsafe {
+            SetFileInformationByHandle(
+                handle,
+                22,
+                &mut rename as CPtr<RenameFixture> as CPtr<CVoid>,
+                RenameFixture.size() as u32,
+            )
+        }
+        unsafe { CloseHandle(handle) }
+        assert(changed != 0)?
+    } else {
+        rename("incoming", "slot").unwrap()
     }
-    Result.Err(IoError.Write { path: link.to_string(), kind: io_error_kind(code), os_code: io_error_code(code) })
+    assert_eq(before.metadata().unwrap().size, 5)?
+    assert(before.metadata().unwrap().is_file())?
+    let mut old = List<u8>.new()
+    assert_eq(before.read(&mut old, 60).unwrap(), 5)?
+    assert_eq(from_utf8(old.as_slice()).unwrap().as_str(), "prior")?
+    before.close().unwrap()
+    let mut now = File.open("slot").unwrap()
+    assert_eq(now.metadata().unwrap().size, 12)?
+    let mut next = List<u8>.new()
+    assert_eq(now.read(&mut next, 60).unwrap(), 12)?
+    assert_eq(from_utf8(next.as_slice()).unwrap().as_str(), "new contents")?
+    now.close().unwrap()
+}
+
+// Two independent descriptors and OS threads, not serialized writes through one File.
+test "competing append descriptors preserve every record after seeking to zero" {
+    if os != Os.Browser && os != Os.Wasi {
+        write("append-race", "prefix".as_bytes()).unwrap()
+        let start = Channel<()>.bounded(2)
+        let (a, b) = (start.clone(), start.clone())
+        let left = thread.spawn(|| {
+            a.recv().unwrap()
+            append_records("AAAA")
+        })
+        let right = thread.spawn(|| {
+            b.recv().unwrap()
+            append_records("BBBB")
+        })
+        start.send(()).unwrap()
+        start.send(()).unwrap()
+        left.join()
+        right.join()
+        let bytes = read("append-race").unwrap()
+        assert_eq(bytes.len(), 6 + 512 * 4)?
+        assert_eq(from_utf8(bytes[0..6]).unwrap().as_str(), "prefix")?
+        let mut acount: usize = 0
+        let mut bcount: usize = 0
+        for record in 0..(512 as usize) {
+            let at = 6 + record * 4
+            match from_utf8(bytes[at..at + 4]).unwrap().as_str() {
+                "AAAA" => acount = acount + 1,
+                "BBBB" => bcount = bcount + 1,
+                _ => panic("a record was overwritten or torn"),
+            }
+        }
+        assert_eq(acount, 256)?
+        assert_eq(bcount, 256)?
+    }
+}
+
+priv fn append_records(record: str) {
+    let mut options = OpenOptions.new()
+    options.read(true)
+    options.append(true)
+    options.no_follow(true)
+    let mut file = options.open("append-race").unwrap()
+    assert(file.metadata().unwrap().is_file())
+    for _ in 0..256 {
+        file.seek(SeekFrom.Start(0)).unwrap()
+        file.write_all(record.as_bytes()).unwrap()
+    }
+    file.close().unwrap()
+}
+
+test "no-follow open refuses a final symbolic link before reading or truncating" {
+    if os == Os.Linux || os == Os.Android || os == Os.MacOs || os == Os.Ios || os == Os.Windows {
+        write("target", "must survive".as_bytes()).unwrap()
+        if os == Os.Windows {
+            let link = WideCString.from_path("shortcut")
+            let target = WideCString.from_path("target")
+            if unsafe { CreateSymbolicLinkW(link.as_ptr(), target.as_ptr(), 2) } == 0 {
+                // Developer Mode or symlink creation privilege is not present
+                // on every CI worker; do not require it to run other cases.
+                let code = unsafe { GetLastError() }
+                assert(code == 1314 || code == 87)?
+                return Result.Ok(())
+            }
+        } else {
+            let link = CString.from("shortcut")
+            let target = CString.from("target")
+            assert_eq(unsafe { symlink(target.as_ptr(), link.as_ptr()) }, 0)?
+        }
+        assert_eq(read_to_string("shortcut").unwrap().as_str(), "must survive")?
+        let mut options = OpenOptions.new()
+        options.read(true)
+        options.no_follow(true)
+        assert(options.open("shortcut").is_err())?
+        options.write(true)
+        options.truncate(true)
+        assert(options.open("shortcut").is_err())?
+        assert_eq(read_to_string("target").unwrap().as_str(), "must survive")?
+        options.truncate(false)
+        let opened = options.open("target").unwrap()
+        assert_eq(opened.metadata().unwrap().size, 12)?
+        opened.close().unwrap()
+    }
+}
+
+test "a hard link cannot report success on an occupied destination" {
+    write("source", "first".as_bytes()).unwrap()
+    write("occupied", "second".as_bytes()).unwrap()
+    let refused = hard_link("source", "occupied").unwrap_err()
+    assert_eq(refused.kind(), IoErrorKind.AlreadyExists)?
+    assert(refused.os_code().is_some())?
+    assert_eq(read_to_string("source").unwrap().as_str(), "first")?
+    assert_eq(read_to_string("occupied").unwrap().as_str(), "second")?
+    assert_eq(hard_link("missing", "new").unwrap_err().kind(), IoErrorKind.NotFound)?
+    hard_link("source", "alias").unwrap()
+    write("alias", "updated".as_bytes()).unwrap()
+    assert_eq(read_to_string("source").unwrap().as_str(), "updated")?
+}
+
+test "competing hard links preserve both sources and install one complete destination" {
+    write("left", "left bytes".as_bytes()).unwrap()
+    write("right", "right bytes".as_bytes()).unwrap()
+    let first = spawn(|| hard_link("left", "destination"))
+    let second = spawn(|| hard_link("right", "destination"))
+    let left = first.join()
+    let right = second.join()
+    assert(left.is_ok() != right.is_ok())?
+    let expected = if left.is_ok() { "left bytes" } else { "right bytes" }
+    let losing = if left.is_err() { left } else { right }
+    assert_eq(losing.unwrap_err().kind(), IoErrorKind.AlreadyExists)?
+    assert_eq(read_to_string("destination").unwrap().as_str(), expected)?
+    assert_eq(read_to_string("left").unwrap().as_str(), "left bytes")?
+    assert_eq(read_to_string("right").unwrap().as_str(), "right bytes")?
+}
+
+test "Unix hard links leave symlink targets alone and keep a permission failure" {
+    if os == Os.Linux || os == Os.Android || os == Os.MacOs || os == Os.Ios {
+        let absent = CString.from("not-present")
+        let name = CString.from("link-itself")
+        assert_eq(unsafe { symlink(absent.as_ptr(), name.as_ptr()) }, 0)?
+        hard_link("link-itself", "another-link").unwrap()
+        assert(metadata("another-link").unwrap().is_symlink())?
+        assert(!exists("not-present"))?
+
+        if unsafe { geteuid() } != 0 {
+            write("source", "keep".as_bytes()).unwrap()
+            create_dir("protected").unwrap()
+            set_permissions("protected", 0o555).unwrap()
+            let denied = hard_link("source", "protected/alias")
+            set_permissions("protected", 0o755).unwrap()
+            assert_eq(denied.unwrap_err().kind(), IoErrorKind.PermissionDenied)?
+            assert(!exists("protected/alias"))?
+            assert_eq(read_to_string("source").unwrap().as_str(), "keep")?
+        }
+    }
 }
 
 /// What the system reports about `path`. The entry itself is read (`lstat` on Unix), so a symbolic link reports
@@ -1897,13 +2224,14 @@ priv fn io_error_code(code: i32): Option<i32> {
 /// options.read(true)
 /// assert(options.open("carrot-doc-missing-file.txt").is_err())
 /// ```
-struct OpenOptions {
+struct OpenOptions : Copy, Clone {
     priv read: bool,
     priv write: bool,
     priv append: bool,
     priv truncate: bool,
     priv create: bool,
     priv create_new: bool,
+    priv no_follow: bool,
 }
 
 OpenOptions {
@@ -1914,7 +2242,15 @@ OpenOptions {
     /// assert(options.open("carrot-doc-no-access.txt").is_err())
     /// ```
     fn new(): OpenOptions {
-        OpenOptions { read: false, write: false, append: false, truncate: false, create: false, create_new: false }
+        OpenOptions {
+            read: false,
+            write: false,
+            append: false,
+            truncate: false,
+            create: false,
+            create_new: false,
+            no_follow: false,
+        }
     }
 
     /// Allows reading.
@@ -2009,6 +2345,26 @@ OpenOptions {
         self.create_new = on
     }
 
+    /// Refuses a symbolic link or Windows reparse point in the final path
+    /// component. Parent components follow the operating system's defaults.
+    /// Pathnames with a trailing separator are refused in this mode, so a
+    /// final name cannot turn into a parent traversal. This does not confine
+    /// traversal to a root directory. On targets without
+    /// a native no-follow open, the request fails with `Unsupported`.
+    ///
+    /// ```
+    /// write("original.txt", "data".as_bytes()).unwrap()
+    /// let mut options = OpenOptions.new()
+    /// options.read(true)
+    /// options.no_follow(true)
+    /// let opened = options.open("original.txt").unwrap()
+    /// opened.close().unwrap()
+    /// remove_file("original.txt").unwrap()
+    /// ```
+    fn no_follow(&mut self, on: bool) {
+        self.no_follow = on
+    }
+
     /// Opens `path` with these options. A set with no access mode, `truncate` without write or append access, and
     /// `append` with `truncate` are `IoError.InvalidInput`. A failure of the system call is `IoError.Read` when the
     /// options only read, and `IoError.Write` otherwise.
@@ -2022,7 +2378,7 @@ OpenOptions {
     /// remove_file("carrot-doc-options-open.txt").unwrap()
     /// ```
     fn open(&self, path: str): Result<File, IoError> {
-        if !self.read && !self.write && !self.append {
+        if path.is_empty() || path.contains("\u{0}") || !self.read && !self.write && !self.append {
             return Result.Err(IoError.InvalidInput)
         }
         if self.truncate && !self.write && !self.append {
@@ -2031,33 +2387,154 @@ OpenOptions {
         if self.truncate && self.append {
             return Result.Err(IoError.InvalidInput)
         }
-        let read = self.read
-        let write = self.write
-        let append = self.append
-        let truncate = self.truncate
-        let create = self.create
-        let create_new = self.create_new
-        match offload(|| {
-            __file_open(path, read, write, append, truncate, create, create_new).map_err(|_| __file_error())
-        }) {
+        if self.no_follow && (path.ends_with("/") || os == Os.Windows && path.ends_with("\\")) {
+            return Result.Err(IoError.InvalidInput)
+        }
+        let changes = self.write || self.append || self.truncate || self.create || self.create_new
+        if self.no_follow && (os == Os.Wasi || os == Os.Browser) {
+            return Result.Err(open_failure(path, changes, IoErrorKind.Unsupported, 0))
+        }
+        let opts = *self
+        match offload(|| opts.open_descriptor(path)) {
             Result.Ok(fd) => Result.Ok(File { fd: fd, path: path.to_string() }),
             Result.Err(code) => {
-                let changes = self.write || self.append || self.truncate || self.create || self.create_new
-                if changes {
-                    Result.Err(IoError.Write {
-                        path: path.to_string(),
-                        kind: io_error_kind(code),
-                        os_code: io_error_code(code),
-                    })
+                let link_code = if os == Os.Windows { 1920 } else if os == Os.MacOs || os == Os.Ios { 62 } else { 40 }
+                let kind = if self.no_follow && code == link_code {
+                    IoErrorKind.InvalidInput
                 } else {
-                    Result.Err(IoError.Read {
-                        path: path.to_string(),
-                        kind: io_error_kind(code),
-                        os_code: io_error_code(code),
-                    })
+                    io_error_kind(code)
                 }
+                Result.Err(open_failure(path, changes, kind, code))
             }
         }
+    }
+
+    priv fn open_descriptor(&self, path: str): Result<i32, i32> {
+        if os == Os.Windows {
+            return self.open_win32(path)
+        }
+        if os == Os.Linux || os == Os.Android || os == Os.MacOs || os == Os.Ios {
+            if self.no_follow {
+                return self.open_posix_nofollow(path)
+            }
+        }
+        __file_open(path, self.read, self.write, self.append, self.truncate, self.create, self.create_new).map_err(
+            |_| __file_error(),
+        )
+    }
+
+    priv fn open_posix_nofollow(&self, path: str): Result<i32, i32> {
+        let apple = os == Os.MacOs || os == Os.Ios
+        let write = self.write || self.append
+        let mut flags = if write {
+            if self.read {
+                2
+            } else {
+                1
+            }
+        } else {
+            0
+        }
+        // O_CLOEXEC and O_NOFOLLOW. The Linux arm64 UAPI keeps the ARM flag
+        // value for compatibility, unlike the x86-64 generic fcntl layout.
+        flags =
+            flags |
+            if apple { 0x01000000 | 0x0100 } else { 0x80000 | if arch == Arch.Aarch64 { 0x8000 } else { 0x20000 } }
+        if self.append {
+            flags = flags | if apple { 0x0008 } else { 0o2000 }
+        }
+        if self.truncate {
+            flags = flags | if apple { 0x0400 } else { 0o1000 }
+        }
+        if self.create || self.create_new {
+            flags = flags | if apple { 0x0200 } else { 0o100 }
+        }
+        if self.create_new {
+            flags = flags | if apple { 0x0800 } else { 0o200 }
+        }
+        let name = CString.from(path)
+        let fd = unsafe { open(name.as_ptr(), flags, 0o666 as i32) }
+        if fd < 0 {
+            Result.Err(last_os_error().os_code() orelse 0)
+        } else {
+            Result.Ok(fd)
+        }
+    }
+
+    priv fn open_win32(&self, path: str): Result<i32, i32> {
+        let name = WideCString.from_path(path)
+        let write = self.write || self.append
+        // Open with FILE_APPEND_DATA but not FILE_WRITE_DATA: the kernel
+        // selects EOF atomically, even when separate handles write together.
+        // SYNCHRONIZE permits synchronous I/O and READ_ATTRIBUTES supports fstat.
+        let write_access: u32 = if self.append { 0x00100084 } else if write { 0x40000000 } else { 0 }
+        let access: u32 = (if self.read { 0x80000000 } else { 0 }) | write_access
+        let create: u32 = if self.create_new {
+            1
+        } else if self.create {
+            if self.truncate && !self.no_follow {
+                2
+            } else {
+                4
+            }
+        } else if self.truncate && !self.no_follow {
+            5
+        } else {
+            3
+        }
+        let attributes: u32 = 0x80 | if self.no_follow { 0x00200000 } else { 0 }
+        // Share delete as well as read/write so a publisher can atomically
+        // replace a name even though a reader still owns the old file.
+        let handle = unsafe { CreateFileW(name.as_ptr(), access, 7, CPtr<CVoid>.null(), create, attributes, 0) }
+        if handle == -1 {
+            return Result.Err(unsafe { GetLastError() as i32 })
+        }
+        if self.no_follow {
+            let mut info: [u32; 2] = [0, 0]
+            // FileAttributeTagInfo on the already-open handle, not the path.
+            if unsafe { GetFileInformationByHandleEx(handle, 9, &mut info[0] as CPtr<u32>, 8) } == 0 {
+                let code = unsafe { GetLastError() as i32 }
+                unsafe { CloseHandle(handle) }
+                return Result.Err(code)
+            }
+            if info[0] & 0x400 != 0 {
+                unsafe { CloseHandle(handle) }
+                // ERROR_CANT_ACCESS_FILE: refuse a final reparse point.
+                return Result.Err(1920)
+            }
+            // Opening with TRUNCATE_EXISTING would modify a reparse point
+            // before inspection. Truncate only the accepted, still-open file.
+            if self.truncate && unsafe { SetEndOfFile(handle) } == 0 {
+                let code = unsafe { GetLastError() as i32 }
+                unsafe { CloseHandle(handle) }
+                return Result.Err(code)
+            }
+        }
+        let access_bits = if write {
+            if self.read {
+                2
+            } else {
+                1
+            }
+        } else {
+            0
+        }
+        let flags = (0x8000 | 0x0080 | access_bits) | if self.append { 0x0008 } else { 0 }
+        // The CRT descriptor takes ownership only on success.
+        let fd = unsafe { _open_osfhandle(handle, flags) }
+        if fd < 0 {
+            unsafe { CloseHandle(handle) }
+            return Result.Err(0)
+        }
+        Result.Ok(fd)
+    }
+}
+
+priv fn open_failure(path: str, changes: bool, kind: IoErrorKind, code: i32): IoError {
+    if changes {
+        IoError.Write { path: path.to_string(), kind, os_code: io_error_code(code) }
+    } else {
+        IoError.Read { path: path.to_string(), kind, os_code: io_error_code(code) }
     }
 }
 
@@ -2091,6 +2568,30 @@ File {
         let mut options = OpenOptions.new()
         options.read(true)
         options.open(path)
+    }
+
+    /// Gets metadata from this open file's descriptor. Renaming or replacing
+    /// the path used to open it does not change the object this method queries.
+    ///
+    /// ```
+    /// write("opened.txt", "original".as_bytes()).unwrap()
+    /// let opened = File.open("opened.txt").unwrap()
+    /// assert_eq(opened.metadata().unwrap().size, 8)
+    /// opened.close().unwrap()
+    /// remove_file("opened.txt").unwrap()
+    /// ```
+    fn metadata(&self): Result<Metadata, IoError> {
+        let fd = self.fd
+        match offload(|| __file_metadata(fd)) {
+            Result.Ok((size, mode, modified, accessed, flags)) => Result.Ok(Metadata {
+                size,
+                mode: mode as u32,
+                modified,
+                accessed,
+                kind: file_kind(flags),
+            }),
+            Result.Err(code) => Result.Err(open_failure(self.path.as_str(), false, io_error_kind(code), code)),
+        }
     }
 
     /// Opens `path` for writing, creating it when it is missing and emptying it when it exists.
@@ -2546,8 +3047,29 @@ c {
     priv fn chmod(path: CPtr<CChar>, mode: u32): i32
     /// Windows CRT: sets the read/write mode of a path. Returns 0 or -1.
     priv fn _wchmod(path: CPtr<u16>, mode: i32): i32
+    priv fn open(path: CPtr<CChar>, flags: i32, ...): i32
+    priv fn CreateFileW(
+        name: CPtr<u16>,
+        access: u32,
+        sharing: u32,
+        security: CPtr<CVoid>,
+        disposition: u32,
+        attributes: u32,
+        template: isize,
+    ): isize
+    priv fn GetFileInformationByHandleEx(file: isize, class: i32, info: CPtr<u32>, bytes: u32): i32
+    priv fn SetFileInformationByHandle(file: isize, class: i32, info: CPtr<CVoid>, bytes: u32): i32
+    priv fn SetEndOfFile(file: isize): i32
+    priv fn CloseHandle(file: isize): i32
+    priv fn _open_osfhandle(file: isize, flags: i32): i32
+    priv fn CreateSymbolicLinkW(link: CPtr<u16>, target: CPtr<u16>, flags: u32): u8
     /// Unix: gives an existing file a second name. Returns 0 or -1.
     priv fn linkat(from_dir: i32, from: CPtr<CChar>, to_dir: i32, to: CPtr<CChar>, flags: i32): i32
+    priv fn symlink(target: CPtr<CChar>, link: CPtr<CChar>): i32
+    priv fn geteuid(): u32
+    priv fn syscall(number: isize, ...): isize
+    priv fn renamex_np(from: CPtr<CChar>, to: CPtr<CChar>, flags: u32): i32
+    priv fn MoveFileExW(from: CPtr<u16>, to: CPtr<u16>, flags: u32): i32
     /// Windows: gives an existing file a second name. Returns 0 on failure.
     priv fn CreateHardLinkW(link: CPtr<u16>, original: CPtr<u16>, security: usize): i32
     /// Unix: sets the access and the modification time, two pairs of seconds and nanoseconds. Returns 0 or -1.

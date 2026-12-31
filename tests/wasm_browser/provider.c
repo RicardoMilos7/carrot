@@ -9,6 +9,7 @@ IMPORT(write) int host_write(int fd, const Byte *address, int size);
 IMPORT(clock) double host_clock(int kind);
 IMPORT(math) double host_math(int op, double a, double b, double c);
 IMPORT(exit) void host_exit(int code);
+IMPORT(test_skip) void host_test_skip(const Byte *address, int size);
 IMPORT(entropy) int host_entropy(Byte *address, int size);
 IMPORT(format_float) int host_format(double number, int precision, int single, Byte *address, int size);
 IMPORT(call) int host_call(const Byte *name, int name_len, const Byte *bytes, int len);
@@ -46,6 +47,17 @@ EXPORT(carrot_start) int start(int argc, const Byte **argv) {
     host_write(2, stderr_bytes, 3);
     if (argc < 1 || argv[argc] || !argv[0][0]) return 99;
     if (argc == 1) return 0;
+    if (argv[1][0] == '!') {
+        const Byte skip_reason[] = "skip 雪";
+        switch (argv[1][1]) {
+            case 's': host_test_skip(skip_reason, sizeof(skip_reason) - 1); break;
+            case 'e': host_test_skip((const Byte *)0, 0); break;
+            case 'b': host_exit(10); break;
+            case 'i': host_test_skip((const Byte *)-1, 1); break;
+            case 'o': host_test_skip(heap, sizeof(heap)); break;
+        }
+        return 101; /* Every recognized host exit must unwind the guest. */
+    }
     if (argv[1][0] == '-') host_exit(25);
     host_write(1, argv[1], length(argv[1]));
     host_write(1, flag + 11, 1);

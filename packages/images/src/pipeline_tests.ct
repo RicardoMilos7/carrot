@@ -378,6 +378,34 @@ test "bad parameters are errors, not panics" {
     }
 }
 
+test "padding checks exact dimension bounds and both overflow axes" {
+    let source = Image.filled(1, 1, Rgba.new(9, 29, 47, 127)).unwrap()
+    let horizontal = cpu(Pipeline.new().pad(65534, 0, 0, 0), &source)
+    assert_eq((horizontal.width(), horizontal.height()), (65535, 1))?
+    assert_eq(horizontal.get_pixel(65534, 0), source.get_pixel(0, 0))?
+    let vertical = cpu(Pipeline.new().pad(0, 0, 0, 65534), &source)
+    assert_eq((vertical.width(), vertical.height()), (1, 65535))?
+    assert_eq(vertical.get_pixel(0, 0), source.get_pixel(0, 0))?
+    if usize.size() == 4 {
+        let over_address_space = Pipeline.new().pad(65534, 65534, 0, 0).on(Accelerator.Cpu).run(&source)
+        match over_address_space {
+            Result.Err(ImageError.InvalidParameter(_)) => {}
+            other => panic("expected InvalidParameter for unaddressable RGBA raster, got {other:?}"),
+        }
+    }
+    for plan in [
+        Pipeline.new().pad(65535, 0, 0, 0),
+        Pipeline.new().pad(0, 65535, 0, 0),
+        Pipeline.new().pad(u32.MAX, 0, 1, 0),
+        Pipeline.new().pad(0, u32.MAX, 0, 1),
+    ] {
+        match plan.clone().on(Accelerator.Cpu).run(&source) {
+            Result.Err(ImageError.InvalidParameter(_)) => {}
+            other => panic("expected InvalidParameter for padded dimensions, got {other:?}"),
+        }
+    }
+}
+
 #[pass_env("CARROT_WGPU_LIBRARY"), pass_env("LD_LIBRARY_PATH"), pass_env("LIBGL_ALWAYS_SOFTWARE")]
 test "choosing where to run" {
     let before = accelerator()

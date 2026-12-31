@@ -426,7 +426,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
                 flag_without_value(a, inline)?;
                 args.asm_syntax = carrot_codegen::AsmSyntax::Att;
             }
-            "--wasm-stack-size" if matches!(args.command.as_str(), "build" | "run") => {
+            "--wasm-stack-size" if matches!(args.command.as_str(), "build" | "run" | "test") => {
                 let value = option_value(&mut it, inline, a, "a byte count")?;
                 let Some(size) = value.parse::<u32>().ok().filter(|n| *n > 0 && n.is_multiple_of(16)) else {
                     return Err(format!(
@@ -1305,7 +1305,11 @@ fn driver_main() -> ExitCode {
         Err(code) => return code,
     };
     args.profile = profile;
-    args.profile.wasm_stack_size = args.wasm_stack_size;
+    args.profile.wasm_stack_size = profile::wasm_stack_size(
+        args.wasm_stack_size,
+        args.cross.is_some_and(|target| target.is_browser()),
+        args.profile.opt_level,
+    );
     let verbose = args.verbose && matches!(args.command.as_str(), "build" | "run");
     let status = matches!(args.command.as_str(), "build" | "run")
         .then(|| progress::settings(&args.diagnostics, verbose))
@@ -2076,6 +2080,8 @@ pub(crate) struct CompileOptions<'a> {
 pub(crate) struct Compiled {
     pub(crate) exe: PathBuf,
     pub(crate) tests: Vec<carrot_tir::TestEntry>,
+    /// Original discovery index to compact executable index, or identity when `None`.
+    pub(crate) test_dispatch: Option<Vec<Option<usize>>>,
     pub(crate) test_proofs: Vec<Option<String>>,
     /// Where each test is declared, in the order of `tests`.
     pub(crate) test_sites: Vec<Site>,
@@ -2098,6 +2104,7 @@ impl Compiled {
         Compiled {
             exe,
             tests: Vec::new(),
+            test_dispatch: None,
             test_sites: Vec::new(),
             test_proofs: Vec::new(),
             test_hooks: Vec::new(),
@@ -2346,7 +2353,7 @@ fn incremental_file(
         return None;
     }
     let name = &loaded.packages[loaded.entry_package].name;
-    let kind = if query.mode == EntryMode::Build { "build" } else { "test" };
+    let kind = if matches!(query.mode, EntryMode::Build | EntryMode::LibraryArtifact) { "build" } else { "test" };
     let checks = carrot_query::Options { jobs: 0, ..query.clone() };
     let triple = carrot_tir::target::current().triple();
     let way = carrot_sha256::hex(format!("{checks:?}\n{:?}\n{bin:?}\n{triple}", options.features).as_bytes());
@@ -2388,10 +2395,12 @@ pub(crate) fn open_front_end_impl(
     dependencies_synced: bool,
     turn: Option<std::sync::MutexGuard<'_, usize>>,
 ) -> Result<Opened, ExitCode> {
-    // A library is checked the way `carrot check --tests` checks one: its `main` is not required, and its tests are
-    // checked (`spec/library.md`, LB3). Only a build or a check asks for that; `test`, `bench`, and `fuzz` already do.
+    // A static/shared artifact has no process entry point. Do not select test
+    // mode merely to avoid requiring main: it also checks native-only test
+    // bodies and loads dev-dependencies into otherwise portable artifacts.
+    // The check command retains its explicit test mode by default (CK5).
     let mode = if bin.is_none() && options.mode == EntryMode::Build && library::dir_is_library(target) {
-        EntryMode::Test
+        EntryMode::LibraryArtifact
     } else {
         options.mode
     };
@@ -2746,7 +2755,7 @@ fn compile_bin_with_policy(
     automatic_cranelift: bool,
     script_library: bool,
 ) -> Result<Compiled, ExitCode> {
-    compile_under_policy(target, output_dir, output, options, bin, automatic_cranelift, script_library, None)
+    compile_under_policy(target, output_dir, output, options, bin, automatic_cranelift, script_library, None, None)
 }
 
 /// The test policy applies to ordinary package tests only. It must not leak into benchmarks,
@@ -2761,6 +2770,7 @@ fn compile_under_policy(
     automatic_cranelift: bool,
     script_library: bool,
     test_policy: Option<dev_backend::TestPolicy>,
+    test_wanted: Option<&dyn Fn(&carrot_tir::TestEntry) -> bool>,
 ) -> Result<Compiled, ExitCode> {
     let unit_options = progress::with_progress(options, "Compiling", target);
     let options = &unit_options;
@@ -2823,9 +2833,13 @@ fn compile_under_policy(
         progress::finish(options);
         return Ok(Compiled::program(out_path));
     }
+    // Explicit shared archive maintenance must not remove an archive
+    // between lookup and linking. A pre-check executable hit above needs
+    // no lease; this one lives only through compilation/relink.
+    let _archive_lease = clean::build_lease();
     let opened = if script_library {
         // A standalone library keeps the script loader (including source-relative paths), but needs no main.
-        let library_options = CompileOptions { mode: EntryMode::Test, ..options.clone() };
+        let library_options = CompileOptions { mode: EntryMode::LibraryArtifact, ..options.clone() };
         open_front_end(target, &library_options, &SourceOverrides::new(), bin)?
     } else {
         let opened = open_front_end(target, options, &SourceOverrides::new(), bin)?;
@@ -2947,6 +2961,28 @@ fn compile_under_policy(
             write_artifact(&emit.path(&output, emit::EmitKind::Tir), &text)?;
         }
     }
+    // The full checked graph is retained: diagnostics, discovery and verdict proofs must see it. Only
+    // project the executable's test roots, preserving all other roots (including hooks).
+    let (all_tests, test_dispatch) = if let Some(wanted) = test_wanted {
+        let mut kept = Vec::new();
+        let mut dispatch = Vec::with_capacity(program.tests.len());
+        for test in &program.tests {
+            dispatch.push(if wanted(test) {
+                let index = kept.len();
+                kept.push(test.clone());
+                Some(index)
+            } else {
+                None
+            });
+        }
+        if kept.len() == program.tests.len() {
+            (None, None)
+        } else {
+            (Some(std::mem::replace(&mut program.tests, kept)), Some(dispatch))
+        }
+    } else {
+        (None, None)
+    };
     let libraries = library_code::Libraries { checked: &libraries, parsed: &parsed };
     match &library {
         Some(library) if script_library => {
@@ -2986,7 +3022,11 @@ fn compile_under_policy(
             &libraries,
             automatic_cranelift,
             test_policy,
+            test_dispatch.as_deref(),
         )?,
+    }
+    if let Some(tests) = all_tests {
+        program.tests = tests;
     }
     if let Some(header) = library.as_ref().and_then(|library| library.c_header.as_deref()) {
         write_c_header(target, header, options)?;
@@ -3032,6 +3072,7 @@ fn compile_under_policy(
             Vec::new()
         },
         tests: std::mem::take(&mut program.tests),
+        test_dispatch,
         test_sites,
         test_hooks: std::mem::take(&mut program.test_hooks),
         benches: std::mem::take(&mut program.benches),
@@ -3062,6 +3103,7 @@ fn write_executable(
     libraries: &library_code::Libraries<'_>,
     automatic: bool,
     test_policy: Option<dev_backend::TestPolicy>,
+    dispatch: Option<&[Option<usize>]>,
 ) -> Result<(), ExitCode> {
     // Use the ordinary package fingerprint and atomic publication regardless of which
     // backend accepts this checked graph. A rejected automatic trial emits no executable.
@@ -3100,7 +3142,7 @@ fn write_executable(
     if test_policy.is_some_and(|p| p.strict) {
         return emit(output, None, None);
     }
-    let Some(plan) = artifact::Plan::for_build(
+    let Some(mut plan) = artifact::Plan::for_build(
         loaded,
         files,
         sources,
@@ -3113,6 +3155,9 @@ fn write_executable(
         let objects = artifact::unlinked_objects(loaded, options, false);
         return emit(output, objects, None);
     };
+    if let Some(dispatch) = dispatch {
+        plan.with_test_selection(dispatch);
+    }
     let blocked = |error| antivirus_error(&plan.exe, error);
     if plan.is_fresh().map_err(blocked)? {
         if options.verbose {
@@ -4958,6 +5003,18 @@ mod tests {
     fn parse(words: &[&str]) -> Result<Args, String> {
         let argv: Vec<String> = words.iter().map(|word| word.to_string()).collect();
         parse_args(&argv)
+    }
+
+    #[test]
+    fn browser_tests_accept_the_validated_stack_override() {
+        let options = parse(&["test", "app", "--target", "wasm32-browser", "--wasm-stack-size", "2097152"]).unwrap();
+        assert_eq!(options.wasm_stack_size, Some(2097152));
+        for value in ["0", "65537", "4294967296", "-16"] {
+            let error = parse(&["test", "app", "--target", "wasm32-browser", "--wasm-stack-size", value]);
+            assert!(error.is_err(), "{value} must be rejected");
+        }
+        assert!(parse(&["test", "app", "--wasm-stack-size", "65536"]).is_err());
+        assert!(parse(&["test", "app", "--target", "wasm32-wasi", "--wasm-stack-size", "65536"]).is_err());
     }
 
     #[test]

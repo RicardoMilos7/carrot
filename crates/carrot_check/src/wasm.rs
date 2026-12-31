@@ -293,6 +293,7 @@ impl Visit for Walk<'_> {
                 | Builtin::RemoveFile
                 | Builtin::RenamePath
                 | Builtin::Metadata
+                | Builtin::FileMetadata
                 | Builtin::Canonicalize
                 | Builtin::EnvGet
                 | Builtin::EnvSet

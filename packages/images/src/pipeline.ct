@@ -151,6 +151,11 @@ priv fn checked_size(w: usize, h: usize): Result<(usize, usize), ImageError> {
     if w == 0 || h == 0 || w > MAX_SIDE || h > MAX_SIDE {
         return Result.Err(bad("an image must be from 1x1 to {MAX_SIDE}x{MAX_SIDE}, not {w}x{h}"))
     }
+    // Every pipeline step may need packed RGBA8, even when the final
+    // requested output has fewer channels.
+    if (w as u64) * (h as u64) > (isize.MAX as u64) / 4 {
+        return Result.Err(bad("the RGBA raster for {w}x{h} cannot be addressed on this target"))
+    }
     Result.Ok((w, h))
 }
 
@@ -359,9 +364,14 @@ priv fn lower(op: &Op, w: usize, h: usize, out: &mut List<Step>): Result<(), Ima
             out.push(relocate(to_w as usize, to_h as usize, [1, 0, x as i32, 0, 1, y as i32]))
         }
         Op.Pad { left, top, right, bottom, color } => {
-            let nw = w + left as usize + right as usize
-            let nh = h + top as usize + bottom as usize
-            let _ = checked_size(nw, nh)?
+            // The input size is already checked. Widen all three addends so
+            // malformed u32 extents cannot wrap before validation on wasm32.
+            let wide_w = w as u64 + left as u64 + right as u64
+            let wide_h = h as u64 + top as u64 + bottom as u64
+            if wide_w > MAX_SIDE as u64 || wide_h > MAX_SIDE as u64 {
+                return Result.Err(bad("an image must be from 1x1 to {MAX_SIDE}x{MAX_SIDE}, not {wide_w}x{wide_h}"))
+            }
+            let (nw, nh) = checked_size(wide_w as usize, wide_h as usize)?
             let mut f: [f32; 12] = [0.0; 12]
             f[0] = 1.0
             f[2] = -(left as f32)

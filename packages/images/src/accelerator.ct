@@ -1,5 +1,6 @@
 //! Where image processing runs: the process-wide choice and the shared GPU device.
 
+priv use std.alloc.Global
 priv use std.atomic.{AtomicBool, AtomicU32, AtomicU64}
 priv use std.target.{Arch, arch}
 
@@ -238,8 +239,7 @@ priv const BUFFERS: usize = 6
 // Pipelines of `with_gpu_pipeline`; the oldest makes room.
 priv const CUSTOM: usize = 8
 
-// Lives in C memory for the rest of the process (or until `release_gpu`), like the provider library itself, and owns
-// nothing on the Carrot heap.
+// Owns one stable allocation until release_gpu, with GPU handles in the same record.
 priv struct Engine {
     device: Device,
     queue: Queue,
@@ -251,11 +251,6 @@ priv struct Engine {
     custom: [Option<ComputePipeline>; CUSTOM],
     custom_keys: [u64; CUSTOM],
     next_custom: usize,
-}
-
-c {
-    priv fn calloc(count: usize, size: usize): CPtr<u8>
-    priv fn free(pointer: CPtr<u8>)
 }
 
 priv fn engine(): Result<CPtr<Engine>, GpuError> {
@@ -332,7 +327,16 @@ priv fn native_engine(): Result<CPtr<Engine>, GpuError> {
             Option.None,
             Option.None,
         ]
-        let at = calloc(1, Engine.size()) as CPtr<Engine>
+        let mut allocator = Global {}
+        let at = allocator.allocate(Engine.size(), Engine.align()) as CPtr<Engine>
+        if at.is_null() {
+            return Result.Err(
+                GpuError {
+                    operation: String.from("open"),
+                    message: String.from("could not allocate the image GPU engine"),
+                },
+            )
+        }
         __write(
             at,
             Engine {
@@ -369,6 +373,7 @@ priv fn native_close() {
         ENGINE = 0
         OPENED.store(false)
         drop(__read(at))
-        free(at as CPtr<u8>)
+        let mut allocator = Global {}
+        allocator.deallocate(at as CPtr<u8>, Engine.size(), Engine.align())
     }
 }

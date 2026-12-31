@@ -1,0 +1,26 @@
+use std.testing.TestContext
+
+test "direct skip" {
+    skip("no browser display")
+}
+
+test "assumption skip" {
+    assume(false, "faltó estado")?
+}
+
+test "empty skip" {
+    skip("")
+}
+
+test "exit without receipt" {
+    process.exit(10)
+}
+
+test "context skip" (t: &mut TestContext) {
+    t.cleanup(|| eprintln("cleanup ran"))
+    t.skip("context was skipped")
+}
+
+test "verify isolation after skip" {
+    assert_eq(1 + 1, 2)?
+}

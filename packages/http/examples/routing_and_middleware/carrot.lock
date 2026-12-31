@@ -17,6 +17,13 @@ checksum = "sha256:d37a92f63e65b55557a7e764329429119e0a10a43e3a74aad1c27d5ad81a2
 dependencies = ["proxy", "quic", "tls"]
 
 [[package]]
+name = "json"
+version = "0.1.0"
+source = "official"
+checksum = "sha256:3f4a1c47f187efd0bc6c4d43012067cf00c11584b96f4939eb2fc9d8142e6551"
+dependencies = []
+
+[[package]]
 name = "openssl_link"
 version = "0.1.0"
 dependencies = []
@@ -32,8 +39,8 @@ dependencies = []
 name = "quic"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:fd87e9c7969792e14e4fcc928366ba506767d7b34c23205036fcc3c3ba78f008"
-dependencies = ["crypto"]
+checksum = "sha256:ec4e2f8bdc17758b47fb994e1c79ac71e45025e4c686d7f53168cb780b1b6976"
+dependencies = ["crypto", "json"]
 
 [[package]]
 name = "routing_and_middleware"

@@ -148,3 +148,25 @@ a private cache per driver. Complete test-loop medians: main **1381.73 ms**, can
 automatic Cranelift **1036.18 ms** (**25.0% lower**); all five pairs improved. Candidate
 verbose logs showed six Cranelift executables per run. This measures docs that qualify for its
 uninstrumented scalar subset, not ordinary test blocks or all official package documentation.
+
+## Filtered test dispatcher (#2294)
+
+The same native Linux x86-64 dev compiler (integration `c93b232c`, LLVM 23.1.9)
+compiled a synthetic package with 601 tests and selected one by exact name.
+Compared with `CARROT_FULL_TEST_DISPATCH=1`, both lanes used LLVM, -j1,
+complete semantic checking, a fresh package target and warm shared archives.
+All six alternating-order measurements reported 1 passed and 600 filtered out;
+the excluded body's marker was absent only in the projected dispatchers.
+
+| Median of 3 samples | Complete dispatcher | Projected dispatcher | Reduction |
+|---|---:|---:|---:|
+| End-to-end wall | 4.179 s | 0.397 s | 90.5% |
+| Peak RSS (Linux `wait4`, KiB) | 174,840 | 156,920 | 10.2% |
+| Linked executable bytes | 5,145,456 | 226,816 | 95.6% |
+
+These are build/test-run measurements on a shared cloud host, not application
+runtime gains or a claim that checking unselected tests is free. The compiler
+still checks excluded bodies; the memory retained by the front end explains
+why the RSS reduction is smaller than the wall-time reduction. To reproduce,
+run `python3 crates/carrot_bench/compare_test_dispatch.py --carrot /path/to/carrot
+--output /path/to/new-empty-directory` on Linux with the matching compiler SDK.

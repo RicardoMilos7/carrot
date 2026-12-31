@@ -1,3 +1,4 @@
+priv use render_style.Style
 priv use tree.{Align, Kind, Rect, Track, button, checkbox, column, grid, row, text}
 
 priv enum CounterMsg : Clone, Eq, Debug {
@@ -607,4 +608,60 @@ test "spanned grid diagnostics report aggregate then child minimum without mutat
     let diagnostics = scene.grid_constraints(root)
     assert_eq(diagnostics.len(), 1)?
     assert_eq(diagnostics[0].child_id, Option.Some(scene.nodes[2].id))?
+}
+
+test "child-only lazy rows reconcile moved outer geometry and preserve their focused child" {
+    let mut scene = Tree<i32>.new(240.0, 160.0)
+    let first = Element<i32>
+        .new(Kind.Stack)
+        .key("row")
+        .at(0.0, 0.0)
+        .width(120.0)
+        .height(36.0)
+        .named("Row before")
+        .on_press(10)
+        .lazy_content(1, || List.from([button("Cell").on_press(5).key("cell")]))
+    scene.rebuild(stack([first, text<i32>("Other").key("other").at(0.0, 40.0)]))
+    let outer = scene.nodes[scene.find_key("row").unwrap()].id
+    let child = scene.nodes[scene.find_key("cell").unwrap()].id
+    assert(scene.focus(child))?
+    let moved = Element<i32>
+        .new(Kind.Stack)
+        .key("row")
+        .at(0.0, 80.0)
+        .width(180.0)
+        .height(36.0)
+        .named("Row after")
+        .on_press(11)
+        .tab_order(false)
+        .styled(Style.new().background(0xff336699))
+        .lazy_content(1, || panic("equal content revision must not build children"))
+    scene.rebuild(stack([text<i32>("Other").key("other").at(0.0, 40.0), moved]))
+    let index = scene.find_key("row").unwrap()
+    assert_eq(scene.nodes[index].id, outer)?
+    assert_eq((scene.nodes[index].bounds.y, scene.nodes[index].bounds.width), (80.0, 180.0))?
+    assert_eq(scene.nodes[index].element.accessible_name.as_str(), "Row after")?
+    assert_eq(scene.nodes[scene.find_key("cell").unwrap()].id, child)?
+    assert_eq(scene.focus_id, child)?
+    assert(scene.memo_hits > 0)?
+    assert(scene.focus(outer))?
+    assert_eq(scene.dispatch(Input.KeyDown(Key.Enter, Modifiers.none())), Option.Some(11))?
+    assert(scene.focus(child))?
+    assert_eq(scene.dispatch(Input.KeyDown(Key.Enter, Modifiers.none())), Option.Some(5))?
+    scene.rebuild(
+        stack(
+            [
+                Element<i32>
+                    .new(Kind.Stack)
+                    .key("row")
+                    .at(0.0, 0.0)
+                    .width(100.0)
+                    .height(36.0)
+                    .lazy_content(2, || List.from([button("New cell").on_press(6).key("cell")])),
+            ],
+        ),
+    )
+    let index = scene.find_key("cell").unwrap()
+    assert_eq(scene.nodes[index].id, child)?
+    assert_eq(scene.nodes[index].element.label.as_str(), "New cell")?
 }

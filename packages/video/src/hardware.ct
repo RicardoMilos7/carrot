@@ -89,12 +89,13 @@ Device {
             if let Option.Some(file) = missing_library(device.name) {
                 return errors.unsupported("the {device.name} device without {file}")
             }
-            let mut settings = Options.new()
-            if os == Os.Linux && device.name == "vaapi" {
-                // Without a card to open, FFmpeg would go on to X11.
-                if !library.is_installed("libX11.so.6") || !library.is_installed("libva-x11.so.2") {
-                    settings.set("connection_type", "drm")
-                }
+            // Without a card to open, FFmpeg would go on to X11.
+            let settings = if os == Os.Linux
+                && device.name == "vaapi"
+                && (!library.is_installed("libX11.so.6") || !library.is_installed("libva-x11.so.2")) {
+                Options.new().with("connection_type", "drm")
+            } else {
+                Options.new()
             }
             let dictionary = Dictionary.from(&settings)?
             let code = raw.av_hwdevice_ctx_create(at(&mut device.raw), kind, CPtr.null(), dictionary.pointer, 0)

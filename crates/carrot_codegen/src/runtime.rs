@@ -359,6 +359,8 @@ pub(crate) struct Runtime<'ctx> {
     /// `(path, path_len, out: *RawMetadata) -> i32`: the entry's size, mode, times, and kind; 0, or the OS error
     /// code.
     pub metadata: FunctionValue<'ctx>,
+    /// `(fd, out: *RawMetadata) -> i32`: the same fields, from the open descriptor.
+    pub file_metadata: FunctionValue<'ctx>,
     /// `(path, path_len, out: *String) -> i32`: the absolute, normalized path; 0, or the OS error code.
     pub canonicalize: FunctionValue<'ctx>,
     /// `(out: *List<String>)`: the process arguments, program name first.
@@ -1881,7 +1883,8 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
             remove_dir: self.remove_dir()?,
             remove_file: self.remove_file()?,
             rename: self.rename()?,
-            metadata: self.metadata()?,
+            metadata: self.metadata(false)?,
+            file_metadata: self.metadata(true)?,
             canonicalize: self.canonicalize(&h)?,
             args: if self.windows { self.windows_args(&h)? } else { self.args(argc, argv, alloc_string)? },
             clock,
@@ -6882,32 +6885,46 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
 
     /// `metadata(path, path_len, out: *RawMetadata) -> i32`: five 8-byte words, `{ size, mode, modified,
     /// accessed, flags }`. The entry itself is read (`lstat` on Unix), so a symbolic link reports its own kind.
-    fn metadata(&mut self) -> GenResult<FunctionValue<'ctx>> {
+    fn metadata(&mut self, descriptor: bool) -> GenResult<FunctionValue<'ctx>> {
         let (usize_ty, ptr_ty, i32_ty, i64_ty) = (self.usize_ty, self.ptr_ty, self.i32(), self.i64());
         let malloc = libc(self.module, "malloc", ptr_ty.fn_type(&[usize_ty.into()], false));
         let free = libc(self.module, "free", self.cx.void_type().fn_type(&[ptr_ty.into()], false));
-        let symbol = if self.windows {
-            "_wstat64"
-        } else if self.darwin && !self.aarch64 {
-            // The modern 64-bit-inode layout; plain `stat` is the legacy struct on Intel macOS.
-            "lstat$INODE64"
-        } else {
-            "lstat"
+        let symbol = match (descriptor, self.windows, self.darwin && !self.aarch64) {
+            (true, true, _) => "_fstat64",
+            (false, true, _) => "_wstat64",
+            (true, false, true) => "fstat$INODE64",
+            (false, false, true) => "lstat$INODE64",
+            (true, false, false) => "fstat",
+            (false, false, false) => "lstat",
         };
-        let stat = libc(self.module, symbol, i32_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
-        let params = [ptr_ty.into(), usize_ty.into(), ptr_ty.into()];
-        let f = self.function("carrot_rt_metadata", i32_ty.fn_type(&params, false));
-        let (path, plen, out) = (Self::ptr_param(f, 0), Self::int_param(f, 1), Self::ptr_param(f, 2));
-        let cpath = self.fs_path(path, plen, malloc, None, None)?;
+        let source_type = if descriptor { i32_ty.into() } else { ptr_ty.into() };
+        let stat = libc(self.module, symbol, i32_ty.fn_type(&[source_type, ptr_ty.into()], false));
+        let (f, input, cpath, out) = if descriptor {
+            let f = self.function("carrot_rt_file_metadata", i32_ty.fn_type(&[i32_ty.into(), ptr_ty.into()], false));
+            (f, Self::int_param(f, 0).into(), None, Self::ptr_param(f, 1))
+        } else {
+            let params = [ptr_ty.into(), usize_ty.into(), ptr_ty.into()];
+            let f = self.function("carrot_rt_metadata", i32_ty.fn_type(&params, false));
+            let (path, plen, out) = (Self::ptr_param(f, 0), Self::int_param(f, 1), Self::ptr_param(f, 2));
+            let cpath = self.fs_path(path, plen, malloc, None, None)?;
+            (f, cpath.into(), Some(cpath), out)
+        };
         let buf = self.b.build_alloca(i64_ty.array_type(self.sys.stat_words), "stat.buf").map_err(llvm_err)?;
-        let status = self.call(stat, &[cpath.into(), buf.into()])?.expect("stat returns an int").into_int_value();
+        let status = self.call(stat, &[input, buf.into()])?.expect("stat returns an int").into_int_value();
         let ok = self.b.build_int_compare(IntPredicate::EQ, status, i32_ty.const_zero(), "").map_err(llvm_err)?;
         let fill = self.block(f, "meta.fill");
         let fail = self.block(f, "meta.fail");
         self.b.build_conditional_branch(ok, fill, fail).map_err(llvm_err)?;
         self.b.position_at_end(fail);
         let code = self.last_error(true)?;
-        self.call(free, &[cpath.into()])?;
+        let missing_code = self
+            .b
+            .build_int_compare(IntPredicate::EQ, code, i32_ty.const_zero(), "stat.code.missing")
+            .map_err(llvm_err)?;
+        let code = self.b.build_select(missing_code, i32_ty.const_all_ones(), code, "stat.code").map_err(llvm_err)?;
+        if let Some(cpath) = cpath {
+            self.call(free, &[cpath.into()])?;
+        }
         self.b.build_return(Some(&code)).map_err(llvm_err)?;
 
         self.b.position_at_end(fill);
@@ -6926,8 +6943,9 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
             self.b.build_int_compare(IntPredicate::EQ, kind, i64_ty.const_int(S_IFREG, false), "").map_err(llvm_err)?;
         let is_dir =
             self.b.build_int_compare(IntPredicate::EQ, kind, i64_ty.const_int(S_IFDIR, false), "").map_err(llvm_err)?;
-        let is_symlink = if self.windows {
-            // `_wstat64` has the same layout as `_stat64` and follows a link, so read the entry's attributes too.
+        let is_symlink = if let Some(cpath) = cpath.filter(|_| self.windows) {
+            // `_wstat64` follows a link, so when a path was given read the entry's attributes too. A descriptor
+            // already names its open object; inspecting the original path may give a different file's attributes.
             let attributes = libc(self.module, "GetFileAttributesW", i32_ty.fn_type(&[ptr_ty.into()], false));
             let attrs =
                 self.call(attributes, &[cpath.into()])?.expect("GetFileAttributesW returns an int").into_int_value();
@@ -6957,7 +6975,9 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
             let at = self.offset(out, usize_ty.const_int(offset, false))?;
             self.b.build_store(at, value).map_err(llvm_err)?;
         }
-        self.call(free, &[cpath.into()])?;
+        if let Some(cpath) = cpath {
+            self.call(free, &[cpath.into()])?;
+        }
         self.b.build_return(Some(&i32_ty.const_zero())).map_err(llvm_err)?;
         Ok(f)
     }

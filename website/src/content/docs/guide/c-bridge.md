@@ -470,3 +470,38 @@ gets `malloc`, `free`, `memcpy`, and the other memory functions from Carrot. It 
 no C++ exceptions, and no static constructors, and it cannot import functions from JavaScript or WASI. Carrot checks each
 object before it links and says what to change. Pointers and `usize` have 32 bits in the browser, so do not assume the
 record layout of your 64-bit machine.
+
+
+### Exception-free C++ in browser Wasm
+
+An ordinary native C++ archive is not a browser object. For a freestanding wrapper,
+compile the C++ source for the browser target and expose only a C ABI:
+
+```sh
+clang --target=wasm32-unknown-unknown -ffreestanding -fno-exceptions -fno-rtti -fno-threadsafe-statics -O2 -c bridge.cc -o bridge.o
+carrot build app.ct --target wasm32-browser --link-lib ./bridge.o
+```
+
+Return an explicit status on failure and use caller-owned output parameters or
+ordinary return values. For example, a small C++ scope guard releases its local
+resource along both success and error returns:
+
+```cpp
+struct Scope {
+    int *cleaned;
+    ~Scope() noexcept { ++*cleaned; }
+};
+extern "C" int adjust(int value, int *out, int *cleaned) noexcept {
+    Scope guard{cleaned};
+    if (value < 0 || value == 2147483647) return 1;
+    *out = value + 1;
+    return 0;
+}
+```
+
+The compatible subset is deliberately exception-free. C++ try/throw/catch is rejected
+even if a wrapper catches the exception internally, because Carrot does not ship a
+compatible freestanding C++ exception runtime. Do not unwind through a Carrot C ABI
+call. A C++ library may additionally need its own compatible allocator wrappers,
+math functions or explicit static initialization; the supported C ABI does not make
+host-native runtime symbols available in a browser.

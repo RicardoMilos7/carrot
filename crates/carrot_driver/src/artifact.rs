@@ -41,7 +41,7 @@ pub(crate) fn cached_kind(
     match mode {
         EntryMode::Build => Some("bin"),
         EntryMode::Test => Some("test"),
-        EntryMode::Bench | EntryMode::Fuzz | EntryMode::Lint | EntryMode::Library => None,
+        EntryMode::Bench | EntryMode::Fuzz | EntryMode::Lint | EntryMode::Library | EntryMode::LibraryArtifact => None,
     }
 }
 
@@ -180,6 +180,15 @@ impl Plan {
         let mut plan = Plan::new(dir, &loaded.stem, body);
         plan.warnings = warnings.to_string();
         Some(plan)
+    }
+
+    /// Distinct dispatcher projections cannot reuse each other's executable, even with identical sources.
+    /// Record the declaration indices instead of filter spellings: equivalent selections share the cache.
+    pub(crate) fn with_test_selection(&mut self, dispatch: &[Option<usize>]) {
+        let indices = dispatch.iter().enumerate().filter_map(|(i, slot)| slot.map(|_| i.to_string()));
+        self.body.push_str("test-dispatch ");
+        self.body.push_str(&indices.collect::<Vec<_>>().join(","));
+        self.body.push('\n');
     }
 
     /// The text every input of the build is listed in.

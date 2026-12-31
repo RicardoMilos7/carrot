@@ -14,6 +14,7 @@ use fmt.{Debug, Formatter}
 use heap.PriorityHeap
 use iter.{FromIterator, Iterable, Iterator}
 use map.MapEntries
+use serialize.{DeError, Deserialize, Deserializer, Serialize, Serializer}
 
 /// A set of distinct values.
 ///
@@ -460,6 +461,53 @@ Set<T> : Debug where T: Eq + Debug {
             key.debug(f)
         }
         f.write_str("}}")
+    }
+}
+
+Set<T, A> : Serialize
+where
+    T: Eq + Serialize,
+    A: Allocator,
+{
+    /// Writes a sequence in the set's unspecified iteration order.
+    ///
+    /// ```
+    /// # use std.serialize.TextSerializer
+    /// let mut writer = TextSerializer.new()
+    /// Set<i32>.from([3]).serialize(&mut writer).unwrap()
+    /// assert_eq(writer.finish().as_str(), "[3]")
+    /// ```
+    fn serialize<S: Serializer>(&self, writer: &mut S): Result<(), DeError> {
+        writer.begin_seq(self.len())?
+        for (index, item) in self.iter().enumerate() {
+            item.serialize(writer).map_err(|why| why.index(index))?
+        }
+        writer.end_seq()
+    }
+}
+
+Set<T> : Deserialize where T: Eq + Deserialize {
+    /// Reads a sequence, rejecting a duplicate at its position in that sequence.
+    ///
+    /// ```
+    /// # use std.serialize.TextDeserializer
+    /// let mut reader = TextDeserializer.new("[2, 3]")
+    /// let set = Set<i32>.deserialize(&mut reader).unwrap()
+    /// assert_eq(set, Set<i32>.from([3, 2]))
+    /// ```
+    fn deserialize<D: Deserializer>(reader: &mut D): Result<Set<T>, DeError> {
+        reader.begin_seq()?
+        let mut out = Set<T>.new()
+        let mut index: usize = 0
+        while reader.has_next_seq_element()? {
+            let item = T.deserialize(reader).map_err(|why| why.index(index))?
+            if !out.insert(item) {
+                return Result.Err(DeError.new("duplicate set element").index(index))
+            }
+            index += 1
+        }
+        reader.end_seq()?
+        Result.Ok(out)
     }
 }
 

@@ -1,0 +1,387 @@
+//! Bounded multipart transfers over explicitly registered browser callbacks.
+//! A transfer owns an instance-local handle; dropping it cancels unfinished work.
+priv use std.browser_host.{JsError, request_bytes}
+priv use std.int.to_le_bytes
+
+/// The largest data chunk (exclusive of the eight-byte protocol header).
+///
+/// ```
+/// use browser
+/// assert_eq(browser.BULK_CHUNK_BYTES, 262144)
+/// ```
+const BULK_CHUNK_BYTES: usize = 256 * 1024
+
+/// The maximum explicitly requested total-byte budget for this protocol.
+///
+/// ```
+/// use browser
+/// assert_eq(browser.MAX_BULK_BYTES, 268435456)
+/// ```
+const MAX_BULK_BYTES: usize = 256 * 1024 * 1024
+
+priv fn name(prefix: str, operation: str): String {
+    "{prefix}.bulk.{operation}"
+}
+// All registered multipart callbacks finish synchronously. A Pending is
+// consumed exactly once, or dropped on failure; no polling loop/re-entry.
+priv fn call(prefix: str, operation: str, data: [u8]): Result<List<u8>, JsError> {
+    let mut pending = request_bytes(name(prefix, operation).as_str(), data)?
+    pending.poll_bytes()?.ok_or(JsError.Protocol)
+}
+priv fn ack(prefix: str, operation: str, data: [u8]): Result<(), JsError> {
+    if !call(prefix, operation, data)?.is_empty() {
+        return Result.Err(JsError.Protocol)
+    }
+    Result.Ok(())
+}
+priv fn word(data: [u8], at: usize): u32 {
+    (data[at] as u32) | ((data[at + 1] as u32) << 8) | ((data[at + 2] as u32) << 16) | ((data[at + 3] as u32) << 24)
+}
+priv fn put(out: &mut List<u8>, n: u32) {
+    let bytes = n.to_le_bytes()
+    out.extend_from_slice(bytes[0..4])
+}
+priv fn header(token: u32, at: usize, n: Option<usize>): List<u8> {
+    let mut out = List<u8>.with_capacity(if n.is_some() { 12 } else { 8 })
+    put(&mut out, token)
+    put(&mut out, at as u32)
+    if let Option.Some(n) = n {
+        put(&mut out, n as u32)
+    }
+    out
+}
+priv fn cancel(prefix: str, token: u32): Result<(), JsError> {
+    if token == 0 {
+        return Result.Ok(())
+    }
+    let bytes = token.to_le_bytes()
+    ack(prefix, "cancel", bytes[0..4])
+}
+priv fn admitted(prefix: str, bytes: [u8], limit: usize): Result<(u32, usize), JsError> {
+    if bytes.len() != 8 {
+        if bytes.len() >= 4 {
+            let _ = cancel(prefix, word(bytes, 0))
+        }
+        return Result.Err(JsError.Protocol)
+    }
+    let token = word(bytes, 0)
+    let size = word(bytes, 4) as usize
+    if token == 0 || token > i32.MAX as u32 || size > limit {
+        if token > 0 {
+            let _ = cancel(prefix, token)
+        }
+        return Result.Err(JsError.Protocol)
+    }
+    Result.Ok((token, size))
+}
+
+/// One guest-owned upload. Only complete, explicitly committed bytes reach
+/// the registered host receiver. Dropping the owner cancels the transfer.
+///
+/// ```
+/// use browser
+/// if browser.available() {
+///     let mut upload = browser.BulkUpload.begin("app", 3, 4096).unwrap()
+///     upload.append([1 as u8, 2, 3].to_list().as_slice()).unwrap()
+///     upload.commit().unwrap()
+/// }
+/// ```
+struct BulkUpload {
+    priv prefix: String,
+    priv token: u32,
+    priv total: usize,
+    priv offset: usize,
+}
+BulkUpload : Drop {
+    fn drop(&mut self) {
+        let _ = self.cancel()
+    }
+}
+BulkUpload {
+    /// Reserve exactly `total` bytes using both caller and host budgets.
+    ///
+    /// ```
+    /// use browser
+    /// if browser.available() {
+    ///     let _ = browser.BulkUpload.begin("app", 100, 4096).unwrap()
+    /// }
+    /// ```
+    fn begin(prefix: str, total: usize, max_bytes: usize): Result<BulkUpload, JsError> {
+        if max_bytes == 0 || max_bytes > MAX_BULK_BYTES || total > max_bytes {
+            return Result.Err(JsError.TooLarge)
+        }
+        let bytes = (total as u32).to_le_bytes()
+        let response = call(prefix, "begin-upload", bytes[0..4])?
+        let (token, size) = admitted(prefix, response.as_slice(), total)?
+        if size != total {
+            let _ = cancel(prefix, token)
+            return Result.Err(JsError.Protocol)
+        }
+        Result.Ok(BulkUpload { prefix: prefix.to_string(), token, total, offset: 0 })
+    }
+    /// The number of bytes accepted by the host but not yet committed.
+    ///
+    /// ```
+    /// use browser
+    /// if browser.available() {
+    ///     let upload = browser.BulkUpload.begin("app", 100, 4096).unwrap()
+    ///     assert_eq(upload.written(), 0)
+    /// }
+    /// ```
+    fn written(&self): usize {
+        self.offset
+    }
+    /// Send the next nonempty chunk, no more than BULK_CHUNK_BYTES. Reuse an
+    /// existing caller-owned byte slice rather than copying the whole payload.
+    ///
+    /// ```
+    /// use browser
+    /// if browser.available() {
+    ///     let mut upload = browser.BulkUpload.begin("app", 1, 4096).unwrap()
+    ///     let bytes: [u8; 1] = [42]
+    ///     upload.append(bytes[0..1]).unwrap()
+    /// }
+    /// ```
+    fn append(&mut self, data: [u8]): Result<(), JsError> {
+        if self.token == 0 {
+            return Result.Err(JsError.InvalidTicket)
+        }
+        if data.is_empty() || data.len() > BULK_CHUNK_BYTES || data.len() > self.total - self.offset {
+            return Result.Err(JsError.TooLarge)
+        }
+        let mut bytes = List<u8>.try_with_capacity(8 + data.len()).map_err(|_| JsError.Allocation)?
+        put(&mut bytes, self.token)
+        put(&mut bytes, self.offset as u32)
+        bytes.extend_from_slice(data)
+        let result = ack(self.prefix.as_str(), "append", bytes.as_slice())
+        if result.is_err() {
+            let _ = self.cancel()
+            return result
+        }
+        self.offset += data.len()
+        Result.Ok(())
+    }
+    /// Publish once, only when every byte has been acknowledged. A failing
+    /// receiver is reported and the transfer cannot be committed a second time.
+    ///
+    /// ```
+    /// use browser
+    /// if browser.available() {
+    ///     let mut upload = browser.BulkUpload.begin("app", 0, 4096).unwrap()
+    ///     upload.commit().unwrap()
+    /// }
+    /// ```
+    fn commit(&mut self): Result<(), JsError> {
+        if self.token == 0 {
+            return Result.Err(JsError.InvalidTicket)
+        }
+        if self.offset != self.total {
+            let _ = self.cancel()
+            return Result.Err(JsError.Protocol)
+        }
+        let bytes = self.token.to_le_bytes()
+        let result = ack(self.prefix.as_str(), "commit", bytes[0..4])
+        if result.is_err() {
+            let _ = self.cancel()
+        } else {
+            self.token = 0
+        }
+        result
+    }
+    /// Discard unfinished bytes. Explicit and idempotent.
+    ///
+    /// ```
+    /// use browser
+    /// if browser.available() {
+    ///     let mut upload = browser.BulkUpload.begin("app", 10, 4096).unwrap()
+    ///     upload.cancel().unwrap()
+    /// }
+    /// ```
+    fn cancel(&mut self): Result<(), JsError> {
+        let result = cancel(self.prefix.as_str(), self.token)
+        if result.is_ok() {
+            self.token = 0
+        }
+        result
+    }
+}
+
+/// One bounded host-owned snapshot delivery. Only the current chunk is copied
+/// per step. Dropping the owner releases the remaining snapshot.
+///
+/// ```
+/// use browser
+/// if browser.available() {
+///     let transfer = browser.BulkDownload.begin("app", "key".as_bytes(), 4096).unwrap()
+///     assert(transfer.remaining() <= 4096)
+/// }
+/// ```
+struct BulkDownload {
+    priv prefix: String,
+    priv token: u32,
+    priv total: usize,
+    priv offset: usize,
+}
+BulkDownload : Drop {
+    fn drop(&mut self) {
+        let _ = self.cancel()
+    }
+}
+BulkDownload {
+    /// Request a named application's snapshot, up to an explicit byte cap.
+    /// The selector is opaque to this protocol, and has its own chunk bound.
+    ///
+    /// ```
+    /// use browser
+    /// if browser.available() {
+    ///     let _ = browser.BulkDownload.begin("app", "key".as_bytes(), 4096).unwrap()
+    /// }
+    /// ```
+    fn begin(prefix: str, selector: [u8], max_bytes: usize): Result<BulkDownload, JsError> {
+        if max_bytes == 0 || max_bytes > MAX_BULK_BYTES || selector.len() > BULK_CHUNK_BYTES {
+            return Result.Err(JsError.TooLarge)
+        }
+        let mut bytes = List<u8>.try_with_capacity(4 + selector.len()).map_err(|_| JsError.Allocation)?
+        put(&mut bytes, max_bytes as u32)
+        bytes.extend_from_slice(selector)
+        let response = call(prefix, "begin-download", bytes.as_slice())?
+        let (token, total) = admitted(prefix, response.as_slice(), max_bytes)?
+        Result.Ok(BulkDownload { prefix: prefix.to_string(), token, total, offset: 0 })
+    }
+    /// Number of bytes not yet delivered.
+    ///
+    /// ```
+    /// use browser
+    /// if browser.available() {
+    ///     let download = browser.BulkDownload.begin("app", "key".as_bytes(), 4096).unwrap()
+    ///     assert(download.remaining() <= 4096)
+    /// }
+    /// ```
+    fn remaining(&self): usize {
+        self.total - self.offset
+    }
+    /// Receive one bounded nonempty chunk. The caller chooses when to call
+    /// again; it can process the bytes without retaining the whole snapshot.
+    ///
+    /// ```
+    /// use browser
+    /// if browser.available() {
+    ///     let mut download = browser.BulkDownload.begin("app", "key".as_bytes(), 4096).unwrap()
+    ///     if download.remaining() > 0 {
+    ///         let amount = download.remaining()
+    ///         let data = download.read(amount).unwrap()
+    ///         assert(data.len() <= 4096)
+    ///     }
+    /// }
+    /// ```
+    fn read(&mut self, amount: usize): Result<List<u8>, JsError> {
+        if self.token == 0 {
+            return Result.Err(JsError.InvalidTicket)
+        }
+        if amount == 0 || amount > BULK_CHUNK_BYTES || amount > self.remaining() {
+            return Result.Err(JsError.TooLarge)
+        }
+        let bytes = header(self.token, self.offset, Option.Some(amount))
+        let result = call(self.prefix.as_str(), "read", bytes.as_slice())
+        let data = match result {
+            Result.Ok(data) if data.len() == amount => data,
+            Result.Ok(_) => {
+                let _ = self.cancel()
+                return Result.Err(JsError.Protocol)
+            }
+            Result.Err(why) => {
+                let _ = self.cancel()
+                return Result.Err(why)
+            }
+        }
+        self.offset += amount
+        Result.Ok(data)
+    }
+    /// Release the host snapshot after all its bytes are received.
+    ///
+    /// ```
+    /// use browser
+    /// if browser.available() {
+    ///     let mut download = browser.BulkDownload.begin("app", "key".as_bytes(), 4096).unwrap()
+    ///     while download.remaining() != 0 {
+    ///         let amount = download.remaining()
+    ///         let _ = download.read(amount).unwrap()
+    ///     }
+    ///     download.finish().unwrap()
+    /// }
+    /// ```
+    fn finish(&mut self): Result<(), JsError> {
+        if self.token == 0 {
+            return Result.Err(JsError.InvalidTicket)
+        }
+        if self.remaining() != 0 {
+            let _ = self.cancel()
+            return Result.Err(JsError.Protocol)
+        }
+        let bytes = self.token.to_le_bytes()
+        let result = ack(self.prefix.as_str(), "finish", bytes[0..4])
+        if result.is_err() {
+            let _ = self.cancel()
+        } else {
+            self.token = 0
+        }
+        result
+    }
+    /// Release an unfinished snapshot without consuming the remaining bytes.
+    ///
+    /// ```
+    /// use browser
+    /// if browser.available() {
+    ///     let mut download = browser.BulkDownload.begin("app", "key".as_bytes(), 4096).unwrap()
+    ///     download.cancel().unwrap()
+    /// }
+    /// ```
+    fn cancel(&mut self): Result<(), JsError> {
+        let result = cancel(self.prefix.as_str(), self.token)
+        if result.is_ok() {
+            self.token = 0
+        }
+        result
+    }
+}
+
+/// Convenience for a small enough synchronous transfer in one guest call.
+/// For frame-by-frame work, use BulkUpload and append one chunk each frame.
+///
+/// ```
+/// use browser
+/// if browser.available() {
+///     browser.upload_bytes("app", "data".as_bytes(), 4096).unwrap()
+/// }
+/// ```
+fn upload_bytes(prefix: str, data: [u8], max_bytes: usize): Result<(), JsError> {
+    let mut transfer = BulkUpload.begin(prefix, data.len(), max_bytes)?
+    while transfer.written() < data.len() {
+        let at = transfer.written()
+        let n = (data.len() - at).min(BULK_CHUNK_BYTES)
+        transfer.append(data[at..at + n])?
+    }
+    transfer.commit()
+}
+
+/// Convenience for an owned byte snapshot. Reserve its final size once; each
+/// transient chunk is dropped as soon as it has been copied into the list.
+///
+/// ```
+/// use browser
+/// if browser.available() {
+///     let data = browser.download_bytes("app", "key".as_bytes(), 4096).unwrap()
+///     assert(data.len() <= 4096)
+/// }
+/// ```
+fn download_bytes(prefix: str, selector: [u8], max_bytes: usize): Result<List<u8>, JsError> {
+    let mut transfer = BulkDownload.begin(prefix, selector, max_bytes)?
+    let mut out = List<u8>.try_with_capacity(transfer.remaining()).map_err(|_| JsError.Allocation)?
+    while transfer.remaining() > 0 {
+        let amount = transfer.remaining().min(BULK_CHUNK_BYTES)
+        let chunk = transfer.read(amount)?
+        out.extend_from_slice(chunk.as_slice())
+    }
+    transfer.finish()?
+    Result.Ok(out)
+}

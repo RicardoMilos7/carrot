@@ -1,0 +1,128 @@
+//! Optional browser Basis transport to the caller's initialized libktx_read adapter.
+
+priv use std.browser_host
+use errors.ImageError
+
+priv const PROVIDER: str = "carrot.images.ktx2"
+priv const CHUNK_BYTES: usize = 1024 * 1024 - 9
+
+priv fn missing(): ImageError {
+    ImageError.Unsupported(String.from("register the libktx_read KTX2 host adapter before starting the browser app"))
+}
+
+priv fn request(packet: [u8]): Result<List<u8>, ImageError> {
+    let mut pending = match browser_host.request_bytes(PROVIDER, packet) {
+        Result.Ok(value) => value,
+        Result.Err(browser_host.JsError.Unavailable | browser_host.JsError.NoFunction) => return Result.Err(missing()),
+        Result.Err(browser_host.JsError.TooLarge | browser_host.JsError.Capacity) => {
+            return Result.Err(
+                ImageError.LimitExceeded(String.from("the browser KTX2 bridge exceeded its transport limits")),
+            )
+        }
+        Result.Err(fail) => return Result.Err(ImageError.InvalidData(fail.to_string())),
+    }
+    match pending.poll_bytes() {
+        Result.Ok(Option.Some(bytes)) => Result.Ok(bytes),
+        Result.Ok(Option.None) => Result.Err(missing()),
+        Result.Err(fail) => Result.Err(ImageError.InvalidData(fail.to_string())),
+    }
+}
+
+priv fn put_word(packet: &mut List<u8>, word: u32) {
+    let bytes = word.to_le_bytes()
+    packet.extend_from_slice(bytes[0..4])
+}
+
+priv fn word_reply(bytes: [u8]): Result<u32, ImageError> {
+    if bytes.len() != 4 {
+        return Result.Err(ImageError.InvalidData(String.from("invalid browser KTX2 provider response")))
+    }
+    Result.Ok((bytes[0] as u32) | ((bytes[1] as u32) << 8) | ((bytes[2] as u32) << 16) | ((bytes[3] as u32) << 24))
+}
+
+fn browser_basis_available(): bool {
+    if browser_host.available() {
+        let probe: [u8; 1] = [0]
+        match request(probe[0..1]) {
+            Result.Ok(bytes) => (word_reply(bytes.as_slice()).ok() orelse 0) == 1,
+            Result.Err(_) => false,
+        }
+    } else {
+        false
+    }
+}
+
+priv struct Upload {
+    ticket: u32,
+}
+
+Upload : Drop {
+    fn drop(&mut self) {
+        if self.ticket != 0 {
+            let word = self.ticket.to_le_bytes()
+            let end: [u8; 5] = [5, word[0], word[1], word[2], word[3]]
+            let _ = request(end[0..5])
+        }
+    }
+}
+
+fn transcode_browser(data: [u8], mip: u32, expected: usize): Result<List<u8>, ImageError> {
+    if !browser_host.available() {
+        return Result.Err(missing())
+    }
+    if data.len() > u32.MAX as usize || expected > u32.MAX as usize {
+        return Result.Err(
+            ImageError.LimitExceeded(String.from("the KTX2 provider cannot address this browser texture")),
+        )
+    }
+    let mut packet = List<u8>.with_capacity(13)
+    packet.push(1)
+    put_word(&mut packet, data.len() as u32)
+    put_word(&mut packet, mip)
+    put_word(&mut packet, expected as u32)
+    let reply = request(packet.as_slice())?
+    let ticket = word_reply(reply.as_slice())?
+    if ticket == 0 {
+        return Result.Err(
+            ImageError.LimitExceeded(
+                String.from("the browser KTX2 provider refused a texture of this size or is busy"),
+            ),
+        )
+    }
+    let mut transfer = Upload { ticket: ticket }
+    let mut sent: usize = 0
+    while sent < data.len() {
+        let count = (data.len() - sent).min(CHUNK_BYTES)
+        packet.clear()
+        packet.push(2)
+        put_word(&mut packet, ticket)
+        put_word(&mut packet, sent as u32)
+        packet.extend_from_slice(data[sent..sent + count])
+        let _ = request(packet.as_slice())?
+        sent = sent + count
+    }
+    packet.clear()
+    packet.push(3)
+    put_word(&mut packet, ticket)
+    let _ = request(packet.as_slice())?
+    let mut pixels = List<u8>
+        .try_with_capacity(expected)
+        .map_err(|_| ImageError.LimitExceeded(String.from("cannot allocate browser KTX2 raster")))?
+    while pixels.len() < expected {
+        let at = pixels.len()
+        let count = (expected - at).min(CHUNK_BYTES)
+        packet.clear()
+        packet.push(4)
+        put_word(&mut packet, ticket)
+        put_word(&mut packet, at as u32)
+        put_word(&mut packet, count as u32)
+        let chunk = request(packet.as_slice())?
+        if chunk.len() != count {
+            return Result.Err(ImageError.InvalidData(String.from("short browser KTX2 RGBA chunk")))
+        }
+        pixels.extend_from_slice(chunk.as_slice())
+    }
+    // A valid final chunk releases the remote transfer. Drop cancels all error paths.
+    transfer.ticket = 0
+    Result.Ok(pixels)
+}

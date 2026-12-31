@@ -8,9 +8,9 @@ use std.serialize.DeError
 
 use names.Names
 
-/// Resource limits for parsing a JSON document.
+/// Resource limits for reading or writing a JSON document.
 ///
-/// `max_bytes` is the input length in UTF-8 bytes, `max_depth` is the nesting depth of arrays and objects (the root
+/// `max_bytes` is the input or output length in UTF-8 bytes, `max_depth` is the nesting depth of arrays and objects (the root
 /// container is depth 1), and `max_nodes` is the number of value nodes, scalars and containers alike, the root
 /// included.
 ///
@@ -21,7 +21,7 @@ use names.Names
 /// assert_eq(limits.max_nodes, 100000)
 /// ```
 struct Limits : Copy, Clone, Eq, Debug {
-    /// Maximum input length in UTF-8 bytes.
+    /// Maximum input or output length in UTF-8 bytes.
     max_bytes: usize,
     /// Maximum nesting depth of arrays and objects.
     max_depth: usize,

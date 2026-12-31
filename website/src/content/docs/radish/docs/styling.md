@@ -281,6 +281,13 @@ fn main() {
 
 ## Show focus on actionable labels
 
+For a roving keyboard cursor, keep a control focusable but exclude it from
+sequential Tab navigation with `.tab_order(false)`. Arrow navigation in a
+spatial region, pointer activation, accessibility focus actions and explicit
+focus effects can still target that control. A disabled or unrevealably
+hidden control cannot receive focus. The existing `.tab_stop(false)` instead
+turns off focus entirely; it is appropriate for pointer-only decorations.
+
 A label with `on_press`, an event handler, or an explicit `tab_stop()` gets
 keyboard-focus feedback without becoming a button-shaped filled surface.
 This includes unselected `TreeView` rows and `DataTable` cells. Passive labels

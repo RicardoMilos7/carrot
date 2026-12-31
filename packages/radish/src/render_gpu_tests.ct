@@ -3,8 +3,10 @@
 priv use std.env
 
 priv use gpu.{Backend, Device, Texture}
+priv use graphics
 priv use graphics.{ColorType, Image, Paint, Path, Rgba, compare_images}
 
+priv use composite_layer
 priv use render.Renderer
 priv use render_canvas.picture
 priv use render_cpu.Software
@@ -771,4 +773,62 @@ test "GPU render target matches software: atlas switches, damage, alpha, paths, 
             skip("No GPU adapter; use CARROT_UI_REQUIRE_GPU=1 to require the parity test")
         }
     }
+}
+
+priv fn light_map(change: bool): Shared<Image> {
+    let mut layer = composite_layer.CompositeLayer.new(16.0, 12.0, 0x44302099, 1.25).unwrap()
+    assert(
+        layer.draw(graphics.RgbComposite.AddRgb, |pass| {
+            pass.path(&Path.circle(5.0, 5.0, 4.0), &Paint.rgb(125, 45, 0))
+        }),
+    )
+    let color = if change { 0x22778880 as u32 } else { 0x44224480 as u32 }
+    assert(layer.draw(graphics.RgbComposite.AddRgb, |pass| { pass.rect(5.0, 0.0, 8.0, 10.0, 2.0, color) }))
+    assert(layer.draw(graphics.RgbComposite.MultiplyRgb, |pass| {
+            pass.clip(3.0, 1.0, 12.0, 10.0)
+            pass.rect(0.0, 0.0, 16.0, 12.0, 0.0, 0x8899ccbb)
+        }))
+    layer.finish()
+}
+priv fn light_fixture(image: Shared<Image>): DisplayList {
+    let mut frame = DisplayList.new(64, 40, 0x122334ff)
+    frame.scale(1.25)
+    frame.rect(0.0, 0.0, 8.0, 20.0, 0.0, 0xffaa00ff)
+    frame.save()
+    frame.clip(9.0, 3.0, 15.0, 11.0)
+    frame.image(image, 8.0, 2.0, 16.0, 12.0)
+    frame.restore()
+    frame.rect(29.0, 0.0, 8.0, 20.0, 0.0, 0x00ffffff)
+    frame
+}
+
+#[
+    pass_env("CARROT_UI_REQUIRE_GPU"),
+    pass_env("CARROT_WGPU_LIBRARY"),
+    pass_env("VK_DRIVER_FILES"),
+    pass_env("LD_LIBRARY_PATH"),
+    pass_env("XDG_RUNTIME_DIR"),
+]
+test "scoped composite layer agrees on GPU and CPU at fractional scale with damage" {
+    let mut device = match Device.open(Backend.Auto) {
+        Result.Ok(d) => d,
+        Result.Err(why) => {
+            if env.get("CARROT_UI_REQUIRE_GPU").is_some() {
+                panic(format("GPU required: {}", why).as_str())
+            }
+            skip("No GPU adapter for isolated composite layer")
+            return Result.Ok(())
+        }
+    }
+    let target = device.render_target(64, 40).unwrap()
+    let mut gpu = GpuPainter.new()
+    let mut cpu = Software.new()
+    let base = light_map(false)
+    for frame in [light_fixture(base.clone()), light_fixture(base), light_fixture(light_map(true))] {
+        cpu.paint(frame.clone())
+        gpu.paint(frame.clone(), &mut device, &target).unwrap()
+        assert_eq(gpu.stats.damage, cpu.stats.damage)?
+        compare_frame(&device, &target, cpu.image().unwrap())
+    }
+    assert(gpu.stats.damage.left >= 10 && gpu.stats.damage.right <= 30)?
 }

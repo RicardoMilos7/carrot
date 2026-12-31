@@ -1,0 +1,45 @@
+// Inferred Option and Result propagation preserves concrete payloads.
+fn make_source(): Map<String, String> {
+    let mut source = Map<String, String>.new()
+    source.insert("key".to_string(), "found".to_string())
+    source
+}
+
+test "inferred Option and Result propagation preserves concrete payloads" {
+    let source = make_source()
+    let missing = Option.Some(17).and_then(|_: i32| {
+            let region = source.get(&"missing".to_string())?
+            Option.Some((*region).clone())
+        })
+    assert(missing.is_none())?
+    let source = make_source()
+    let found = Option.Some(17).and_then(|_: i32| {
+            let region = source.get(&"key".to_string())?
+            Option.Some((*region).clone())
+        })
+    assert_eq(found.unwrap(), "found".to_string())?
+    let failed = Result<i32, String>.Ok(1).and_then(|_: i32| {
+            let n = Result<i32, String>.Err("bad".to_string())?
+            Result<String, String>.Ok(n.to_string())
+        })
+    assert(failed.is_err())?
+    let success = Result<i32, String>.Ok(1).and_then(|_: i32| {
+            let n = Result<i32, String>.Ok(42)?
+            Result<String, String>.Ok(n.to_string())
+        })
+    assert_eq(success.unwrap(), "42".to_string())?
+}
+
+fn owning(some: bool): Option<String> {
+    Option.Some(1).and_then(|_: i32| {
+            let scratch = "owned cleanup".to_string()
+            let input: Option<String> = if some { Option.Some("yes".to_string()) } else { Option.None }
+            let text = input?
+            Option.Some(text + scratch.as_str())
+        })
+}
+
+test "inferred Option propagation drops owned locals and preserves concrete payloads" {
+    assert(owning(false).is_none())?
+    assert_eq(owning(true).unwrap(), "yesowned cleanup".to_string())?
+}

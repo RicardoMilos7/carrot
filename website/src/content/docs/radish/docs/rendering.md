@@ -53,7 +53,13 @@ quiet and do not probe the optional providers.
 For strict typography, call `Font.system_checked(size)` before launching; it
 returns a native face or an explicit error instead of silently selecting the
 bitmap. `Font.system(size).is_native()` also distinguishes native from fallback.
-System-font tests need a fixed font/provider environment, unlike embedded-font
+When using `TextFace.System`, Regular, Medium and SemiBold all request native
+faces. Fontconfig matches weight on Linux, and Windows prefers installed Segoe
+UI Semibold. If a matching face or a weighted script fallback is unavailable,
+native Regular preserves shaping and glyph coverage instead of substituting an
+embedded font that may not cover the script. Only missing native providers
+select the embedded Carrot Sans face. System-font tests need a fixed
+font/provider environment, unlike embedded-font
 pixel goldens. See [native text setup](../desktop/#native-text-providers).
 
 ## Draw in the space you receive
@@ -931,3 +937,44 @@ between pick and apply returns `FontApply.Unavailable` without substituting
 another family.
 
 ![Radish optional font picker panel with family search, list of faces, and live preview card](/radish/font-picker.png)
+
+## Isolated additive and multiply lighting
+
+Use `CompositeLayer` to combine a map, sprite or canvas with colored lights
+and a darkening mask. `RgbComposite.AddRgb` adds source RGB weighted by source
+alpha, clamping each output channel; `RgbComposite.MultiplyRgb` interpolates
+between identity and RGB multiplication. Both preserve destination alpha and
+leave completely uncovered pixels alone. The operations use encoded sRGB
+bytes with documented integer rounding, not linear-light HDR. SourceOver is
+the normal Porter-Duff mode. Each `draw` flattens one ordinary source-over
+pass, then applies the selected composition; draw overlapping lamps separately
+to add both contributions.
+
+```carrot
+use radish.{CompositeLayer, DisplayList}
+use graphics.RgbComposite
+
+fn main() {
+    let mut layer = CompositeLayer.new(16.0, 16.0, 0x223344ff).unwrap()
+    assert(layer.draw(RgbComposite.AddRgb, |light| {
+        light.rect(0.0, 0.0, 8.0, 8.0, 0.0, 0xff800080)
+    }))
+    let image = layer.finish()
+    let mut frame = DisplayList.new(16, 16, 0)
+    frame.image(image, 0.0, 0.0, 16.0, 16.0)
+}
+```
+
+The layer rasterizes only affected source bounds in physical pixels and caps
+allocation at 16,777,216 pixels. Its result is a shared straight-alpha image
+drawn by the normal software, native WebGPU or browser WebGPU renderer. Color
+composition itself is performed on the CPU; this deliberately keeps masked
+alpha and translucent painter-order behavior identical rather than using an
+incompatible fixed-function GPU blend. Cache the finished image when the
+content, lighting and physical scale are unchanged. The convenience method
+`DisplayList.composite_layer` uses the current display scale automatically
+and cannot multiply surrounding UI. The lighting example writes a PNG:
+
+```shell
+carrot run packages/radish/examples/night_layer.ct
+```

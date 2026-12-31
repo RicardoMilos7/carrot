@@ -1,0 +1,12 @@
+use fonts.{Font, FontError, SansWeight}
+test "browser system fonts accept each weight and retain fallback" {
+    for weight in [SansWeight.Regular, SansWeight.Medium, SansWeight.SemiBold] {
+        let font = Font.system(16.0, weight)
+        assert(!font.is_native())?
+        assert(font.measure("Carrot") > 0.0)?
+        match Font.system_checked(16.0, weight) {
+            Result.Err(reason) => assert_eq(reason, FontError.BackendUnavailable)?,
+            Result.Ok(_) => panic("unexpected native face"),
+        }
+    }
+}

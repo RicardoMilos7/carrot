@@ -641,3 +641,24 @@ Cranelift builds the reachable pure 32/64-bit integer helpers it supports, and t
 calls those functions. Strings, structured test failures, timeouts, snapshots and leak checks keep the normal
 runtime. The verbose report says how many helpers used Cranelift. If none qualify, an explicit request
 reports that instead of silently passing with LLVM. Use `--backend llvm` as a comparison.
+
+### Production-only library checks
+
+A static or shared library artifact contains the library's production declarations and
+dependencies, not its `test` blocks or development-only dependencies. This matters when
+a library is portable but its tests use the filesystem or another host facility:
+
+```sh
+carrot check . --lib --no-tests --target wasm32-browser
+# For a source library (no native static/shared [lib] kind):
+carrot build . --lib --target wasm32-browser -o library.ctlib
+carrot test . --lib
+```
+
+The first command checks the production library without linking, and the second builds
+its supported source-library artifact. Native static/shared library artifact kinds remain
+unsupported by the browser target: convert a portable Carrot dependency to a source library
+and link it into the browser program instead. The last runs the library's tests on the host. A regular
+`carrot check --lib` still checks the test declarations as before; adding `--no-tests`
+does not permit native-only operations reached from a browser export or from a consuming
+browser program. The ordinary reachability-based capability rules still apply.

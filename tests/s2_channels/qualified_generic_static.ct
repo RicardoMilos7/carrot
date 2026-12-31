@@ -1,0 +1,16 @@
+//@ run
+//> 42
+
+priv use std.channel
+
+fn main() {
+    let queue = channel.Channel<i32>.bounded(1)
+    queue.send(42).unwrap()
+    match queue.try_recv() {
+        channel.TryRecv.Value(v) => println(v.to_string()),
+        _ => panic("missing value"),
+    }
+    let unit = std.channel.Channel<()>.bounded(1)
+    unit.send(()).unwrap()
+    assert(unit.recv().is_some())
+}

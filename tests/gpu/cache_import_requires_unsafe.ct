@@ -1,0 +1,9 @@
+// expect: E0161
+// A cache envelope checksum cannot establish trusted provenance.
+use gpu.Device
+
+fn main() {
+    let device = Device.open().unwrap()
+    let bytes: [u8; 1] = [1]
+    let _ = device.pipeline_cache_from_trusted(bytes[0..1])
+}

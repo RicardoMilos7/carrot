@@ -177,6 +177,8 @@ pub(crate) enum ListModel {
     Method(Method),
     /// `List.eq`, which `==` calls.
     ListEq,
+    /// `List.resize` clones the fill value or drops the truncated tail.
+    ListResize,
     /// `std.serialize.list_to_array`: the elements of a list as an array.
     ListToArray,
 }
@@ -216,6 +218,8 @@ impl<'p, 'c> Interp<'p, 'c> {
                 "clear" => ListModel::Method(Method::Clear),
                 _ => return self.no_list_model(f),
             })
+        } else if name.starts_with("std.list.ext.List<") && method == "resize" {
+            Some(ListModel::ListResize)
         } else if name.starts_with("std.list.List<") {
             Some(match method {
                 "new" => ListModel::Builtin(Builtin::ListNew),
@@ -246,6 +250,7 @@ impl<'p, 'c> Interp<'p, 'c> {
                 "last_mut" => ListModel::Method(Method::ListLastMut),
                 "clear" => ListModel::Method(Method::Clear),
                 "truncate" => ListModel::Method(Method::ListTruncate),
+                "resize" => ListModel::ListResize,
                 "insert" => ListModel::Method(Method::ListInsert),
                 "remove" => ListModel::Method(Method::ListRemove),
                 "swap" => ListModel::Method(Method::ListSwap),
@@ -1227,6 +1232,7 @@ impl<'p, 'c> Interp<'p, 'c> {
                     let b = self.eval(&args[1], Mode::Use)?;
                     Ok(Value::Bool(self.eq_values(&a, &b, &args[0].ty, span)?))
                 }
+                ListModel::ListResize => self.list_resize(args, order, span),
                 ListModel::ListToArray => match self.eval(&args[0], Mode::Move)? {
                     Value::List(items) => Ok(Value::Array(items)),
                     _ => Err(Fault::Internal("a list is not a list value".into(), span).into()),

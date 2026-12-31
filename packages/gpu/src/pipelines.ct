@@ -3,6 +3,7 @@ use commands.{Buffer, BufferUsage, CommandEncoder, MapMode}
 use drawing.{Sampler, TextureView}
 use ffi
 use gpu.{Device, GpuError, Handle, checked, failed, handle, invalid}
+use pipeline_cache.PipelineCache
 use ray_tracing.{
     RayTracingIntersection,
     RayTracingStage,
@@ -335,7 +336,7 @@ Device {
     }
 
     #[track_caller]
-    priv unsafe fn compute(&self, shader: &ShaderModule, entry: str, layout: CPtr<CVoid>): Result<
+    priv unsafe fn compute(&self, shader: &ShaderModule, entry: str, layout: CPtr<CVoid>, cache: usize = 0): Result<
         ComputePipeline,
         GpuError,
     > {
@@ -349,6 +350,7 @@ Device {
             &bytes[0] as CPtr<u8>,
             entry.len(),
             layout,
+            cache,
         )
         Result.Ok(ComputePipeline { handle: handle(ptr, "Device.compute_pipeline")? })
     }
@@ -380,6 +382,35 @@ Device {
         GpuError,
     > {
         unsafe { self.compute(shader, entry, layout.handle.ptr) }
+    }
+
+    /// Compile into a persistent native cache. The cache and shader must
+    /// belong to this device; a device recreated after loss needs a new cache.
+    ///
+    /// ```
+    /// use gpu.{Device, PipelineCache, ShaderModule}
+    /// fn example(device: &Device, shader: &ShaderModule, cache: &PipelineCache) {
+    ///     let _ = device.compute_pipeline_cached(shader, cache)
+    /// }
+    /// ```
+    #[track_caller]
+    fn compute_pipeline_cached(&self, shader: &ShaderModule, cache: &PipelineCache, entry: str = "main"): Result<
+        ComputePipeline,
+        GpuError,
+    > {
+        unsafe { self.compute(shader, entry, CPtr.null(), cache.handle.ptr as usize) }
+    }
+
+    /// Compile into a persistent native cache using explicit resource layouts.
+    #[track_caller]
+    fn compute_pipeline_with_layout_cached(
+        &self,
+        shader: &ShaderModule,
+        layout: &PipelineLayout,
+        cache: &PipelineCache,
+        entry: str = "main",
+    ): Result<ComputePipeline, GpuError> {
+        unsafe { self.compute(shader, entry, layout.handle.ptr, cache.handle.ptr as usize) }
     }
 
     #[track_caller]

@@ -2,7 +2,7 @@
 
 priv use std.env
 
-priv use fonts.Font
+priv use fonts.{Font, SansWeight}
 
 priv use app.App
 priv use driver.Driver
@@ -40,6 +40,29 @@ test "native font fallback diagnostics identify setup without leaking paths or b
     let mut driver = Driver<FallbackModel, i32>.new(FallbackModel {}, 100.0, 32.0)
     assert_eq(driver.program.tree.text_face, TextFace.Embedded)?
     assert(driver.screenshot().is_some())?
+}
+
+test "native weighted System preserves installed glyph coverage and shaped raster" {
+    let regular = TextFace.System.font(24.0, SansWeight.Regular)
+    for weight in [SansWeight.Medium, SansWeight.SemiBold] {
+        let font = TextFace.System.font(24.0, weight)
+        assert_eq(font.info().native, regular.info().native)?
+        for character in ['A', 'م', '漢', 'क'] {
+            if regular.has_glyph(character) {
+                assert(font.has_glyph(character))?
+            }
+        }
+        if regular.info().native && regular.has_glyph('م') {
+            let run = font.shape("مرحبا")
+            assert(!run.glyphs.is_empty())?
+            let mut ink = false
+            for glyph in run.glyphs.iter() {
+                let pixels = font.rasterize(glyph.id)
+                ink = ink || pixels.coverage.iter().any(|alpha| alpha > 0)
+            }
+            assert(ink)?
+        }
+    }
 }
 
 test "Carrot Sans TextAtlas draws system fallback scripts on the same line" {

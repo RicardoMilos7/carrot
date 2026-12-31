@@ -1,0 +1,14 @@
+//@ run
+//> true true
+
+// File handles are a native capability: the default constructs only None,
+// never a file. The portable enum fixture separately exercises both Wasm targets.
+priv use std.fs
+
+fn absent(value: Option<fs.File> = .None): bool {
+    value.is_none()
+}
+
+fn main() {
+    println("{absent()} {absent(Option.None)}")
+}

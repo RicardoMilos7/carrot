@@ -19,21 +19,26 @@ enum TextFace : Copy, Clone, Eq, Debug {
     /// same pixels on every platform, in Regular, Medium and SemiBold.
     Sans,
     /// The platform's sans-serif face through HarfBuzz and FreeType. Without those providers,
-    /// text uses Carrot Sans. Weights other than Regular use Carrot Sans too.
+    /// text uses Carrot Sans. Native weighted faces retain native script fallback.
     System,
 }
 
 TextFace {
     /// The font for one physical pixel size and weight under this policy.
+    /// System requests preserve native shaping and glyph coverage even when
+    /// the provider cannot supply the requested weight.
+    ///
+    /// ```
+    /// # use fonts.SansWeight
+    /// # use radish.TextFace
+    /// assert(TextFace.System.font(18.0, SansWeight.SemiBold).measure("Hello") > 0.0)
+    /// ```
     fn font(self, size: f64, weight: SansWeight = SansWeight.Regular): Font {
         match self {
             TextFace.Embedded => Font.fallback(size),
             TextFace.Sans => Font.sans(size, weight),
             TextFace.System => {
-                if weight != SansWeight.Regular {
-                    return Font.sans(size, weight)
-                }
-                match Font.system_checked(size) {
+                match Font.system_checked(size, weight) {
                     Result.Ok(font) => font,
                     Result.Err(_) => Font.sans(size, weight),
                 }
@@ -41,7 +46,7 @@ TextFace {
         }
     }
 
-    /// The weight a face of this policy distinguishes: only Carrot Sans has weights of its own.
+    /// Embedded Mono is weight-neutral; other policies cache each requested weight.
     priv fn weight_key(self, weight: SansWeight): SansWeight {
         if self == TextFace.Embedded {
             SansWeight.Regular

@@ -34,6 +34,7 @@ use calendar_labels.CalendarLabels
 use close_guard.{CloseEvent, CloseGuard, ClosePhase, CloseTicket}
 use close_prompt.ClosePrompt
 use color_picker.{ColorEvent, ColorPicker, ColorPickerError, ColorPreset}
+use composite_layer.CompositeLayer
 use contrast_audit.{ContrastFinding, ContrastPart, ContrastReport, ContrastState, ContrastStatus, contrast_ratio}
 use data_combo.{ComboBox, ComboEvent}
 use data_combo.Choice as ComboChoice

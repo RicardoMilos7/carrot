@@ -4,6 +4,7 @@ priv use unicode
 
 priv use bitmap.empty_bitmap
 priv use fonts.{Bitmap, ColorBitmap, FontDesignMetrics, FontError, FontInfo, FontMetrics, GlyphRun, Hinting}
+priv use sans.SansWeight
 
 priv struct ShapeGlyph : Copy {
     id: u32,
@@ -35,11 +36,11 @@ Face {
         }
     }
 
-    fn system(size: f64): Face {
+    fn system(size: f64, _weight: SansWeight = SansWeight.Regular): Face {
         Face.fallback(size)
     }
 
-    fn system_checked(_size: f64): Result<Face, FontError> {
+    fn system_checked(_size: f64, _weight: SansWeight = SansWeight.Regular): Result<Face, FontError> {
         Result.Err(FontError.BackendUnavailable)
     }
 

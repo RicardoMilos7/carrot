@@ -566,7 +566,7 @@ for byte; the domain of `str` is open, so it never makes a `match` exhaustive wi
    parses (types, const arguments, and the punctuation around them, so `a < b && c > (d)` is never one) and its closing
    `>` is followed by `.`, `(`, or `{` after an identifier that starts with an uppercase letter, or by `(` after one that
    starts with a lowercase letter (`f<i32>(x)`; `arguments.md`, TA1). Otherwise it is a comparison. This is why
-   `List<i32>.new()` and `Stack<i32>.new().push(1)` parse, and `Level.Low < Level.High` is a comparison. The one shape
+   `List<i32>.new()`, `std.channel.Channel<i32>.bounded(1)` and `Stack<i32>.new().push(1)` parse, and `Level.Low < Level.High` is a comparison. The type arguments of a module-qualified receiver or type are resolved in the calling module. The one shape
    that reads as a list by mistake is `f(a < b, c > (d))`: parenthesize the first comparison (`arguments.md`, TA6).
 3. **Paths in expressions** are parsed as an identifier followed by field accesses. Whether `a.b.c` is a module path,
    an associated function, a variant, or a field access is decided during name resolution, not parsing.

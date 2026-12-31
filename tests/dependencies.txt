@@ -245,3 +245,6 @@ windows-threading	0.2.1	MIT OR Apache-2.0	carrot_gpu_provider: wgpu backend depe
 xml-rs	0.8.29	MIT	carrot_gpu_provider: wgpu backend dependency for the gpu package
 zerocopy	0.8.66	BSD-2-Clause OR Apache-2.0 OR MIT	carrot_gpu_provider: wgpu backend dependency for the gpu package
 zerocopy-derive	0.8.66	BSD-2-Clause OR Apache-2.0 OR MIT	carrot_gpu_provider: wgpu backend dependency for the gpu package
+
+# Optional native Draco decoder provider for the glTF package (#2305).
+draco-core	2.7.0	Apache-2.0	carrot_draco_provider: decode KHR_draco_mesh_compression geometry under explicit bounds; encode independent provider test inputs

@@ -135,7 +135,8 @@ def package_tests(args, env, tmp):
     # Name every required case: a removed or renamed fixture must not turn
     # a missing compile-fail test into an empty successful glob.
     for name in ("drop_while_mapped", "unmap_while_mapped", "unmap_typed_while_mapped",
-                 "write_while_mapped", "submit_twice", "finish_twice", "device_send", "unsafe_raw"):
+                 "write_while_mapped", "submit_twice", "finish_twice", "device_send", "unsafe_raw",
+                 "cache_import_requires_unsafe"):
         path = FIXTURES / f"{name}.ct"
         expected = re.match(r"// expect: (E\d+)\n", path.read_text(encoding="utf-8"))
         if not expected:
@@ -177,13 +178,40 @@ def package_tests(args, env, tmp):
     print(f"PASS {ran} library tests with provider environment")
 
 
+def pipeline_cache_matrix(args, env, tmp, available):
+    """Cold and warm processes share only an app-owned cache from this run."""
+    exe = tmp / ("pipeline_cache" + EXE)
+    mode = ["--release"] if args.release else []
+    run([args.carrot, "build", FIXTURES / "pipeline_cache.ct", "-o", exe, *mode], env)
+    for name in sorted(set(available.values())):
+        blob = tmp / (name + ".cache")
+        cold = run([exe, name, "cold", blob], env, timeout=120)
+        if f"UNSUPPORTED {name}" in cold:
+            print(f"PASS {name}: optional persistent cache unavailable; ordinary compute works")
+            continue
+        if "PASS cache cold " not in cold or not blob.is_file():
+            raise AssertionError(cold)
+        warm = run([exe, name, "warm", blob], env, timeout=120)
+        if "PASS cache warm " not in warm:
+            raise AssertionError(warm)
+        identities = [re.search(r"^identity ([a-f0-9]{64})$", out, re.MULTILINE) for out in (cold, warm)]
+        if not all(identities) or identities[0][1] != identities[1][1]:
+            raise AssertionError(f"unstable process cache identity: {cold}\n{warm}")
+        times = [re.search(r"^pipeline_us (\d+)$", out, re.MULTILINE) for out in (cold, warm)]
+        if not all(times) or not 80 < blob.stat().st_size <= 16 * 1024 * 1024 + 80:
+            raise AssertionError(f"bad cache receipt: {cold}\n{warm}")
+        print(f"PASS {name}: {blob.stat().st_size} bytes, independent cold/warm "
+              f"pipeline construction {times[0][1]}/{times[1][1]} us; timing is observational")
+
+
 def check():
     args = options(__doc__)
     env = environment(args)
     with tempfile.TemporaryDirectory(prefix="carrot-gpu-") as directory:
         tmp = Path(directory)
         package_tests(args, env, tmp)
-        matrix(args, env, build_example(args, tmp, env))
+        available = matrix(args, env, build_example(args, tmp, env))
+        pipeline_cache_matrix(args, env, tmp, available)
 
 
 if __name__ == "__main__":

@@ -951,3 +951,52 @@ test "native scheduling crosses Cranelift and canonical task runtime" {
         );
     }
 }
+
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn selected_dispatch_omits_other_cranelift_leaves_and_preserves_jit_identity() {
+    let source = r#"priv fn omitted(n: i64): i64 { n ^ 99 }
+priv fn selected(n: i64): i64 { n ^ 73 }
+
+test "excluded" { assert(omitted(9) == 106)? }
+test "selected" { assert(selected(9) == 64)? }
+"#;
+    let t = fixture(source);
+    let run = |arg: &str, full: bool| {
+        let mut cmd = t.driver();
+        cmd.env("CARROT_NO_VERDICT_CACHE", "1").env_remove("CARROT_FULL_TEST_DISPATCH").args([
+            "test",
+            "--lib",
+            "--offline",
+            "-v",
+            "-j1",
+            arg,
+            "main.ct",
+            "--exact",
+            "--filter",
+            "selected",
+        ]);
+        if full {
+            cmd.env("CARROT_FULL_TEST_DISPATCH", "1");
+        }
+        if arg == "--jit" {
+            cmd.env("CARROT_CC", t.0.join("no-such-linker"));
+        }
+        let out = cmd.output().unwrap();
+        (out.status.code(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+    };
+    for arg in ["--backend=cranelift", "--jit"] {
+        for (full, leaves) in [(true, 2), (false, 1)] {
+            let (code, text) = run(arg, full);
+            assert_eq!(code, Some(0), "{arg}: {text}");
+            assert!(text.contains("1 passed, 0 failed") && text.contains("1 filtered out"), "{text}");
+            assert!(text.contains(&format!("{leaves} test leaves; LLVM test harness")), "{text}");
+        }
+    }
+    std::fs::write(t.0.join("main.ct"), source.replace("== 64", "== 65")).unwrap();
+    for arg in ["--backend=cranelift", "--jit"] {
+        let (code, text) = run(arg, false);
+        assert_eq!(code, Some(1), "{arg}: {text}");
+        assert!(text.contains("selected(9) == 65") && text.contains("0 passed, 1 failed"), "{text}");
+    }
+}

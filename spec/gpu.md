@@ -475,3 +475,24 @@ tolerance 1e-5), shared-memory reduction, staging, an 8×8 triangle and a
 textured quad with a clipped overlay. Golden files store one row of eight
 RGBA words per line, one byte of tolerance per channel. All sample centers
 miss the triangle's sloped edge. See [the fixture notes](../tests/gpu/README.md).
+
+## Optional persistent native pipeline caches (#2289)
+
+**GPU-PC1.** `Features.pipeline_cache` is bit 28 of the package feature mask.
+It is advertised only when both the selected native adapter and the complete
+optional provider cache extension support it; require it at device request
+time. Ordinary pipelines are unchanged. Browser WebGPU never advertises it.
+The current wgpu cache implementation supports Vulkan; DX12, Metal and GL
+have no native persistent cache through this implementation.
+
+**GPU-PC2.** `Device.pipeline_cache()` creates an empty owned cache;
+`pipeline_cache_identity()` returns the provider-compatible 32-byte identity
+or None. Cached compute/render constructors validate normal descriptors and
+the cache's device ownership. Export returns an opaque envelope bounded to
+16 MiB plus 80 bytes, or an empty list if no bytes are available. An imported
+cache must be from trusted application-owned storage; only
+`unsafe Device.pipeline_cache_from_trusted` accepts serialized bytes.
+Wrong identity, invalid size, checksum failures and truncated envelopes
+become empty caches. Checksums are not authentication, and a valid envelope
+does not prove a driver cache hit. Recreated devices require fresh cache
+owners even if their identities agree.

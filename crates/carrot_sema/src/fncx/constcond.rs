@@ -5,28 +5,18 @@
 use super::{FnCx, mk};
 use carrot_syntax::ast;
 use carrot_tir::FxHashMap as HashMap;
+use carrot_tir::visit::has_const_condition_prefix;
 use carrot_tir::{self as tir, ExprKind as K, Ty};
 
 impl FnCx<'_> {
-    /// Wraps `cond` in [`tir::ExprKind::ConstCond`] when it is a compile-time condition. Any other condition is
-    /// returned as it is, and the `if` is an ordinary run-time `if`.
+    /// Marks a compile-time condition or a potentially decisive compile-time short-circuit prefix.
+    /// Other conditions remain ordinary run-time conditions.
     pub(super) fn mark_const_condition(&self, cond: tir::Expr) -> tir::Expr {
-        if !self.is_const_condition(&cond) {
+        if !has_const_condition_prefix(&cond) {
             return cond;
         }
         let (ty, span) = (cond.ty.clone(), cond.span);
         mk(K::ConstCond(Box::new(cond)), ty, span)
-    }
-
-    /// Whether `e` is built only from the forms CE4 lists. A literal alone is one, so `if true { ... }` is too.
-    fn is_const_condition(&self, e: &tir::Expr) -> bool {
-        match &e.kind {
-            K::Bool(_) | K::Int(_) | K::Float(_) | K::Char(_) | K::Str(_) | K::Unit | K::Const(_) => true,
-            K::Unary(_, x) | K::Cast(x) => self.is_const_condition(x),
-            K::Binary(_, a, b) => self.is_const_condition(a) && self.is_const_condition(b),
-            K::Variant(_, fields) => fields.iter().all(|(_, f)| self.is_const_condition(f)),
-            _ => false,
-        }
     }
 }
 

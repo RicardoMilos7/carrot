@@ -1,0 +1,174 @@
+//! Independent-process cache oracle. The Python driver owns the fresh
+// temporary directory; never supply an untrusted cache file to this fixture.
+use std.{env, fs}
+use std.time.Instant
+
+use gpu.{
+    Backend,
+    Binding,
+    BindingType,
+    BufferUsage,
+    ComputePipeline,
+    Device,
+    Features,
+    Instance,
+    MapMode,
+    PipelineCache,
+    RenderConfig,
+    RenderPipeline,
+    ShaderStage,
+}
+
+fn compute_read(device: &Device, pipeline: &ComputePipeline): Result<u32> {
+    let buffer = device.buffer(4, BufferUsage.storage())?
+    let mut staging = device.buffer(4, BufferUsage.readback())?
+    let mut bindings = pipeline.bind_group_layout(0)?.bindings()?
+    bindings.buffer(0, &buffer)?
+    let group = bindings.finish()?
+    let mut pass = device.command_encoder()?.begin_compute()?
+    pass.set_pipeline(pipeline)?
+    pass.set_bind_group(0, &group)?
+    pass.dispatch(1)?
+    let mut encoder = pass.end()?
+    encoder.copy_buffer(&buffer, 0, &staging, 0, 4)?
+    device.queue()?.submit(encoder.finish()?)?
+    staging.map_async(MapMode.Read)?
+    let value = staging.mapped_u32()[0]
+    staging.unmap()?
+    Result.Ok(value)
+}
+
+fn pixels(device: &Device, pipeline: &RenderPipeline): Result<List<u8>> {
+    let target = device.render_target(2, 2)?
+    let mut pass = device.command_encoder()?.begin_render(&target, 0x000000ff)?
+    pass.set_pipeline(pipeline)?
+    pass.draw(3)?
+    device.queue()?.submit(pass.end()?.finish()?)?
+    Result.Ok(device.read_rgba_raw(&target)?)
+}
+
+fn run_pipelines(device: &Device, cache: &PipelineCache): Result<()> {
+    let compute = device.shader(
+        "
+        @group(0) @binding(0) var<storage, read_write> data: array<u32>;
+        @compute @workgroup_size(1) fn main() {{ data[0] = 42u; }}
+        @compute @workgroup_size(1) fn other() {{ data[0] = 43u; }}
+    ",
+    )?
+    let render = device.shader(
+        "
+        @vertex fn vs(@builtin(vertex_index) n: u32) -> @builtin(position) vec4f {{
+            let p = array(vec2f(-1, -1), vec2f(3, -1), vec2f(-1, 3));
+            return vec4f(p[n], 0, 1);
+        }}
+        @fragment fn fs() -> @location(0) vec4f {{ return vec4f(1, 0, 0, 1); }}
+        @fragment fn green() -> @location(0) vec4f {{ return vec4f(0, 1, 0, 1); }}
+    ",
+    )?
+    let mut config = RenderConfig.new()
+    let started = Instant.now()
+    let cp = device.compute_pipeline_cached(&compute, cache)?
+    let rp = device.render_pipeline_cached(&render, &config, cache)?
+    let micros = started.elapsed().as_micros()
+    assert_eq(compute_read(device, &cp)?, 42)
+    let red = pixels(device, &rp)?
+    assert_eq(red[0], 255)
+    assert_eq(red[1], 0)
+    assert_eq(red, pixels(device, &device.render_pipeline(&render, &config)?)?)
+    assert_eq(compute_read(device, &device.compute_pipeline(&compute)?)?, 42)
+
+    // Same cache, other entry points and fresh shader text must not reuse
+    // incompatible state. Explicit resource layouts exercise both paths.
+    let bindings = [Binding.new(0, BindingType.Storage, ShaderStage.Compute)]
+    let groups = [device.bind_group_layout(bindings[0..1])?]
+    let layout = device.pipeline_layout(groups[0..1])?
+    let other = device.compute_pipeline_with_layout_cached(&compute, &layout, cache, "other")?
+    assert_eq(compute_read(device, &other)?, 43)
+    let new_shader = device.shader(
+        "
+        @group(0) @binding(0) var<storage, read_write> data: array<u32>;
+        @compute @workgroup_size(1) fn main() {{ data[0] = 91u; }}
+    ",
+    )?
+    assert_eq(compute_read(device, &device.compute_pipeline_cached(&new_shader, cache)?)?, 91)
+    let none: [gpu.BindGroupLayout; 0] = []
+    let empty = device.pipeline_layout(none[0..0])?
+    config.fragment_entry = "green".to_string()
+    let green = pixels(device, &device.render_pipeline_with_layout_cached(&render, &config, &empty, cache)?)?
+    assert_eq(green[0], 0)
+    assert_eq(green[1], 255)
+    assert_eq(green, pixels(device, &device.render_pipeline(&render, &config)?)?)
+    println("pipeline_us {micros}")
+    Result.Ok(())
+}
+
+fn main(): Result<()> {
+    let args = env.args()
+    assert_eq(args.len(), 4)
+    let backend = match args[1].as_str() {
+        "Vulkan" => Backend.Vulkan,
+        "Metal" => Backend.Metal,
+        "Dx12" => Backend.Dx12,
+        "GL" => Backend.GL,
+        _ => panic("expected explicit backend"),
+    }
+    let warm = args[2].as_str() == "warm"
+    let path = args[3].as_str()
+    let instance = Instance.new(backend)?
+    let adapter = instance.request_adapter()?
+    let portable = adapter.request_device()?
+    assert(!portable.features().pipeline_cache)
+    assert(portable.pipeline_cache_identity().is_none())
+    assert(portable.pipeline_cache().is_err())
+    // All backends retain a fully functional uncached path even if a native
+    // cache cannot be requested.
+    let plain = portable.shader("@compute @workgroup_size(1) fn main() {{}}")?
+    let _ = portable.compute_pipeline(&plain)?
+    if !adapter.features().pipeline_cache {
+        println("UNSUPPORTED {:?}", backend)
+        return Result.Ok(())
+    }
+    let mut required = Features.none()
+    required.pipeline_cache = true
+    let device = adapter.request_device(required)?
+    let key = device.pipeline_cache_identity().unwrap()
+    assert(device.features().pipeline_cache)
+    let mut prior = List<u8>.new()
+    if warm {
+        prior = fs.read(path)?
+        assert(prior.len() > 80 && prior.len() <= 16 * 1024 * 1024 + 80)
+    }
+    let cache = if warm {
+        unsafe { device.pipeline_cache_from_trusted(prior.as_slice()) }?
+    } else {
+        device.pipeline_cache()?
+    }
+    assert_eq(cache.import_accepted(), warm)
+    println("identity {}", std.encoding.hex_encode(key[0..32]))
+    run_pipelines(&device, &cache)?
+    // An owning cache is tied to one device even if adapter identity matches.
+    assert(portable.compute_pipeline_cached(&plain, &cache).is_err())
+    let blob = cache.export_bytes()?
+    assert(blob.len() > 80 && blob.len() <= 16 * 1024 * 1024 + 80)
+    if warm {
+        let short = unsafe { device.pipeline_cache_from_trusted(prior[0..79]) }?
+        assert(!short.import_accepted())
+        prior[8] ^= 1
+        let wrong = unsafe { device.pipeline_cache_from_trusted(prior.as_slice()) }?
+        assert(!wrong.import_accepted())
+        prior[8] ^= 1
+        prior[80] ^= 1
+        let corrupt = unsafe { device.pipeline_cache_from_trusted(prior.as_slice()) }?
+        assert(!corrupt.import_accepted())
+        let mut oversized = List<u8>.new()
+        oversized.resize(16 * 1024 * 1024 + 81, 0)
+        let over = unsafe { device.pipeline_cache_from_trusted(oversized.as_slice()) }?
+        assert(!over.import_accepted())
+        // Fallback objects must still produce accurate native results.
+        run_pipelines(&device, &corrupt)?
+    } else {
+        fs.write(path, blob.as_slice())?
+    }
+    println("PASS cache {} bytes {}", if warm { "warm" } else { "cold" }, blob.len())
+    Result.Ok(())
+}

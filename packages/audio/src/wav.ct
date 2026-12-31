@@ -41,7 +41,7 @@ priv fn cstring_trimmed(data: [u8], off: usize, len: usize): String {
     }
 }
 
-priv fn resolve_wav_format(format_tag: u16, bits: u16): Result<SampleFormat, AudioError> {
+fn resolve_wav_format(format_tag: u16, bits: u16): Result<SampleFormat, AudioError> {
     if format_tag == 1 {
         if bits == 8 {
             return Result.Ok(SampleFormat.U8)

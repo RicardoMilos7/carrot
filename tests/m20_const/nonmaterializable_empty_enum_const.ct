@@ -1,0 +1,7 @@
+//@ compile-fail
+
+// AG2's narrow exception for synthetic default constants does not relax the
+// ordinary global const/static materialization rule (CE3).
+const EMPTY: Option<Shared<i32>> = Option.None //~ E0221
+
+fn main() {}
