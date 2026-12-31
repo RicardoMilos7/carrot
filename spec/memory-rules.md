@@ -701,7 +701,11 @@ again, so one closure serves many calls without an allocation. It needs no chang
 - `Scope.spawn(&f)` follows TK7: `f` must be a capture of the scope body.
 
 A closure that captures nothing has no record at all, so passing one never allocates. A closure *literal* that captures and
-is passed by value makes one record for each time it is evaluated. Tests: `m12_closures/unit/src/closure_views.ct`,
+is passed by value normally makes one heap record for each time it is evaluated. A directly passed borrowed literal with
+only borrow captures may instead use its caller's frame when the checked callee uses the parameter only for Fn/FnMut calls
+(including ownership-preserving local bindings). Forwarding it, storing it, returning it, capturing it, consuming it as FnOnce,
+or any unproved use retains the heap record. The optimization does not apply when the caller's cached unit IR would not
+track the callee's body. This changes neither the capture's loans nor the public closure ABI. Tests: `m12_closures/unit/src/closure_views.ct`,
 `s2_shared/unit/src/closure_views_shared.ct`, `m12_closures/closure_view_misuse.ct`, and `crates/carrot_driver/tests/build_tool_issues.rs`
 (`borrowed_downcasts_and_lock_callbacks_do_not_allocate`).
 

@@ -1492,3 +1492,85 @@ fn library_artifact_cross_build_excludes_native_only_tests() {
     assert!(!lib.join("invalid.ctlib").exists());
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Issue #2313: a synchronous borrowed literal has the same heap cost as the loop it replaces.
+#[test]
+fn direct_iterator_callback_records_do_not_allocate_but_escaping_records_do() {
+    let root = temp_dir("2313");
+    let home = root.join("home");
+    let source = r#"
+priv fn predicate(fields: &List<String>, name: str): Option<usize> {
+    fields.iter().position(|field| field.as_str() == name)
+}
+priv fn direct(fields: &List<String>, name: str): Option<usize> {
+    for (i, field) in fields.iter().enumerate() {
+        if field.as_str() == name { return Option.Some(i) }
+    }
+    Option.None
+}
+priv fn keep(f: Fn(i32): i32): Fn(i32): i32 { f }
+priv fn escape(n: i32): Fn(i32): i32 { keep(|x| x + n) }
+priv fn forward<F: Fn(i32): bool>(f: F, n: i32): bool { f(n) }
+priv fn indirect<F: Fn(i32): bool>(f: F, n: i32): bool { forward(f, n) }
+
+test "capturing position" {
+    let fields = ["shell".to_string(), "speed".to_string()].to_list()
+    for i in 0..256 {
+        let name = if i % 2 == 0 { "shell" } else { "speed" }
+        assert_eq(predicate(&fields, name), Option.Some((i % 2) as usize))?
+    }
+}
+test "direct loop" {
+    let fields = ["shell".to_string(), "speed".to_string()].to_list()
+    for i in 0..256 {
+        let name = if i % 2 == 0 { "shell" } else { "speed" }
+        assert_eq(direct(&fields, name), Option.Some((i % 2) as usize))?
+    }
+}
+test "mutating position" {
+    let mut calls = 0
+    for _ in 0..256 {
+        assert_eq([3, 5].into_iter().position(|n| { calls += 1
+            n == 5 }), Option.Some(1usize))?
+    }
+    assert_eq(calls, 512)?
+}
+test "forwarded literal" {
+    let target: i32 = 7
+    assert(indirect(|x| x == target, 7))?
+}
+test "escaped closure" {
+    let add = escape(17)
+    let add2 = escape(31)
+    assert_eq(add(5), 22)?
+    assert_eq(add2(6), 37)?
+}
+"#;
+    write_file(&root.join("position.ct"), source);
+    for profile in [&[][..], &["--release"][..]] {
+        let mut args = vec!["test", "position.ct", "--metrics", "--format", "json", "--offline", "-j1"];
+        args.extend_from_slice(profile);
+        let out = carrot(&args, &root, &home);
+        let text = stdout(&out);
+        assert!(out.status.success(), "{text}{}", stderr(&out));
+        let counts = |name: &str| {
+            let line = text
+                .lines()
+                .find(|line| line.contains(&format!("\"{name}\"")) && line.contains("\"heap_allocs\":"))
+                .unwrap_or_else(|| panic!("no counts for {name} in {text}"));
+            let count = |key: &str| {
+                let field = format!("\"{key}\":");
+                let start = line.find(&field).unwrap() + field.len();
+                line[start..].chars().take_while(char::is_ascii_digit).collect::<String>().parse::<u64>().unwrap()
+            };
+            (count("heap_allocs"), count("heap_bytes"))
+        };
+        assert_eq!(counts("capturing position"), counts("direct loop"), "{profile:?}: {text}");
+        assert_eq!(counts("mutating position"), (0, 0), "{profile:?}: {text}");
+        // Forwarding is deliberately not proven by this intraprocedural optimization, and owned
+        // escaping values must continue to keep independent records after the making frame is gone.
+        assert_eq!(counts("forwarded literal").0, 1, "{profile:?}: {text}");
+        assert_eq!(counts("escaped closure").0, 2, "{profile:?}: {text}");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}

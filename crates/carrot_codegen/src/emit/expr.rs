@@ -165,7 +165,14 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             return Ok(Some(ptr.into()));
         }
         let m = if callee.locals[p.0].kind == LocalKind::OwnParam { Mode::Move } else { Mode::Use };
-        let v = self.expr_mode(a, m)?;
+        let v = if let tir::ExprKind::Closure { closure, captures } = &a.kind
+            && self.call_local_closure(callee, *p, a)
+        {
+            self.debug_at(a.span);
+            self.closure_value(*closure, captures, true)?
+        } else {
+            self.expr_mode(a, m)?
+        };
         if self.llvm_ty(&callee.locals[p.0].ty).is_none() {
             return Ok(None);
         }
