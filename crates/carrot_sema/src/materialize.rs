@@ -26,6 +26,11 @@ impl Globals {
             Ty::Tuple(ts) => ts.iter().all(|t| self.materializable_in(t, seen)),
             Ty::Array(t, _) => self.materializable_in(t, seen),
             Ty::Struct(a) | Ty::Enum(a) => {
+                // Lists/maps are runtime allocations even if an instance is registered before its fields
+                // have been populated. Their empty values are not compile-time literals either.
+                if self.list_parts(ty).is_some() || self.map_parts(ty).is_some() {
+                    return false;
+                }
                 let key = (matches!(ty, Ty::Enum(_)), a.id);
                 // A type that reaches itself does so through a `Heap` or a `List`, which is rejected there.
                 if seen.contains(&key) {
