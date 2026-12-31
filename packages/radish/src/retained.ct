@@ -358,6 +358,14 @@ priv fn explain<M>(old: &List<Node<M>>, candidate: usize, matched: bool, element
     }
 }
 
+// Child-only memoization never hides new outer attributes. Adaptive
+// adoption may independently claim a descendant, so it must visit the
+// builder normally rather than reusing an entire child span wholesale.
+priv fn same_content<M>(element: &Element<M>, before: &Element<M>): bool {
+    let version = element.content_revision()
+    version.is_some() && version == before.content_revision() && !element.is_adaptive()
+}
+
 priv fn prepare<M>(old: &List<Node<M>>, candidate: usize, element: &mut Element<M>, plan: &mut Plan): bool {
     let absent = old.len()
     let mut previous = absent
@@ -403,6 +411,18 @@ priv fn prepare<M>(old: &List<Node<M>>, candidate: usize, element: &mut Element<
                 plan.entrances.insert(plan.slots.len() - 1, entrance)
             }
         }
+    }
+    let content = element.take_content()
+    if plan.whole_spans && previous < absent && same_content(&*element, &old[previous].element) {
+        // The root's reveal/entrance metadata was still evaluated above. Its
+        // new event handlers, geometry, theme and semantics will be committed
+        // normally, but no child builder is evaluated on this path.
+        element.children.clear()
+        plan.capacity += old[previous].end - previous - 1
+        return true
+    }
+    if let Option.Some(build) = content {
+        element.children = build()
     }
     if element.is_adaptive() {
         // Keep the mounted branch until layout knows the new width. A fresh
@@ -739,6 +759,7 @@ Tree<M> {
             self.reuse(old, previous, parent, ordinal, plan)
             return
         }
+        let reuse_content = plan.whole_spans && retain && same_content(&element, &old[previous].element)
         let mut view = element
         let children = mem.take(&mut view.children)
         let mut phase = Phase.Mount
@@ -798,6 +819,14 @@ Tree<M> {
         self.nodes.push(node)
         let mut cursor = start
         let mut child_ordinal: usize = 0
+        if reuse_content {
+            while cursor < limit {
+                let next = old[cursor].end
+                self.reuse(old, cursor, index, child_ordinal, plan)
+                cursor = next
+                child_ordinal += 1
+            }
+        }
         for child in children.into_iter() {
             let child_index = self.nodes.len()
             let moved = plan.slots[plan.cursor] != cursor

@@ -175,6 +175,14 @@ priv fn map_extra<M, N>(extra: Option<Heap<ElementExtra<M>>>, route: &Shared<Fn(
         }
         Option.None => Option.None,
     }
+    let content: Option<FnOnce(): List<Element<N>>> = match item.content_builder {
+        Option.Some(build) => {
+            let router = (*route).clone()
+            let mapped: FnOnce(): List<Element<N>> = || map_list(build(), &router)
+            Option.Some(mapped)
+        }
+        Option.None => Option.None,
+    }
     Option.Some(Heap.new(ElementExtra<N> {
             ratio: item.ratio,
             sticky: item.sticky,
@@ -186,5 +194,7 @@ priv fn map_extra<M, N>(extra: Option<Heap<ElementExtra<M>>>, route: &Shared<Fn(
             cursor: item.cursor,
             description: item.description,
             theme: item.theme,
+            content_revision: item.content_revision,
+            content_builder: content,
         }))
 }
