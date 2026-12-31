@@ -218,6 +218,8 @@ impl<'p, 'c> Interp<'p, 'c> {
                 "clear" => ListModel::Method(Method::Clear),
                 _ => return self.no_list_model(f),
             })
+        } else if name.starts_with("std.list.ext.List<") && method == "resize" {
+            Some(ListModel::ListResize)
         } else if name.starts_with("std.list.List<") {
             Some(match method {
                 "new" => ListModel::Builtin(Builtin::ListNew),

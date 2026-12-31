@@ -17,11 +17,11 @@ fn main() {
         Option.Some((*region).clone())
     })
     println(found.unwrap())
-    let error = Result<i32, String>.Ok(1).and_then(|_: i32| {
+    let failed = Result<i32, String>.Ok(1).and_then(|_: i32| {
         let n = Result<i32, String>.Err("bad".to_string())?
         Result.Ok(n.to_string())
     })
-    println(error.is_err().to_string())
+    println(failed.is_err().to_string())
     let success = Result<i32, String>.Ok(1).and_then(|_: i32| {
         let n = Result<i32, String>.Ok(42)?
         Result.Ok(n.to_string())
