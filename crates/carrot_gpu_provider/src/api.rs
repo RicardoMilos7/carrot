@@ -46,64 +46,83 @@ pub extern "C" fn wgpuGetVersion() -> u32 {
     0x1d00_0101
 }
 
-/// Find a usable `dxcompiler.dll` for runtime DXC loading.
-///
-/// Runtime discovery avoids shipping or statically linking DXC, keeping the
-/// provider's size and license footprint unchanged. We check an explicit
-/// override, PATH, the Windows SDK directories and System32.
-#[cfg(target_os = "windows")]
-fn discover_dxc() -> Option<String> {
-    use std::path::{Path, PathBuf};
-    fn has_dxc(dir: &Path) -> Option<String> {
-        let candidate = dir.join("dxcompiler.dll");
-        if candidate.is_file() { Some(candidate.to_string_lossy().into_owned()) } else { None }
-    }
-    for key in ["WGPU_DXC_PATH", "CARROT_DXC_PATH"] {
-        if let Ok(path) = std::env::var(key)
-            && !path.is_empty()
-        {
-            let p = PathBuf::from(&path);
-            if p.is_file() {
-                return Some(path);
-            }
-            if let Some(found) = has_dxc(&p) {
-                return Some(found);
-            }
-        }
-    }
-    if let Ok(path) = std::env::var("PATH") {
-        for entry in std::env::split_paths(&path) {
-            if let Some(found) = has_dxc(&entry) {
-                return Some(found);
-            }
-        }
-    }
-    let mut roots: Vec<PathBuf> = Vec::new();
-    for key in ["ProgramFiles(x86)", "ProgramFiles"] {
-        if let Ok(base) = std::env::var(key) {
-            let kits = PathBuf::from(base.clone()).join("Windows Kits").join("10").join("bin");
-            if let Ok(entries) = std::fs::read_dir(&kits) {
-                let mut versions: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-                versions.sort();
-                versions.reverse();
-                for version in versions {
-                    for arch in ["x64", "x86", "arm64"] {
-                        roots.push(version.join(arch));
-                    }
-                }
-            }
-            roots.push(PathBuf::from(base).join("Windows Kits").join("10").join("bin").join("x64"));
-        }
-    }
-    if let Ok(system_root) = std::env::var("SystemRoot") {
-        roots.push(PathBuf::from(system_root).join("System32"));
-    }
-    roots.into_iter().find_map(|root| has_dxc(&root))
+fn native_instance(backends: w::Backends, flags: w::InstanceFlags, backend_options: w::BackendOptions) -> w::Instance {
+    w::Instance::new(w::InstanceDescriptor {
+        backends,
+        flags,
+        memory_budget_thresholds: Default::default(),
+        backend_options,
+        display: None,
+    })
 }
 
-#[cfg(not(target_os = "windows"))]
-fn discover_dxc() -> Option<String> {
-    None
+#[cfg(target_os = "windows")]
+fn windows_instance(
+    backends: w::Backends,
+    flags: w::InstanceFlags,
+    mut options: w::BackendOptions,
+    requested: Option<b::WGPUDx12Compiler>,
+    requested_path: &str,
+) -> w::Instance {
+    let explicit_fxc = requested.is_some_and(|x| x == b::WGPUDx12Compiler_Fxc);
+    let explicit_dxc = requested.is_some_and(|x| x == b::WGPUDx12Compiler_Dxc);
+    let verbose = std::env::var_os("CARROT_GPU_LOG_DXC").is_some();
+    if !backends.contains(w::Backends::DX12) || explicit_fxc {
+        options.dx12.shader_compiler = w::Dx12Compiler::Fxc;
+        if verbose && explicit_fxc {
+            eprintln!("carrot gpu: DX12 using explicitly requested FXC");
+        }
+        return native_instance(backends, flags, options);
+    }
+    let discovery = crate::dxc::process_candidates(explicit_dxc.then_some(requested_path));
+    if verbose {
+        for reason in &discovery.rejected {
+            eprintln!("carrot gpu: skipped DXC {reason}");
+        }
+    }
+    // Merely finding files or checking PE headers is not compiler
+    // initialization. A validated pair can still fail to load or expose
+    // an older COM API. Try the next candidate instead of losing DX12.
+    for candidate in discovery.candidates {
+        let Ok(_loaded) = crate::dxc::windows_loader::probe(&candidate).inspect_err(|error| {
+            if verbose {
+                eprintln!("carrot gpu: skipped DXC {}: {error}", candidate.compiler.display());
+            }
+        }) else {
+            continue;
+        };
+        let Some(path) = candidate.compiler.to_str() else {
+            if verbose {
+                eprintln!("carrot gpu: skipped DXC non-Unicode path");
+            }
+            continue;
+        };
+        options.dx12.shader_compiler = w::Dx12Compiler::DynamicDxc { dxc_path: path.to_owned() };
+        let instance = native_instance(backends, flags, options.clone());
+        // This is a read of wgpu's backend presence, not a transfer or
+        // destruction of the native instance. DynamicDxc doesn't itself
+        // silently fall back in wgpu 31; a live DX12 instance proves its
+        // chosen compiler initialized successfully.
+        if unsafe { instance.as_hal::<w::hal::api::Dx12>() }.is_some() {
+            if verbose {
+                eprintln!("carrot gpu: DX12 using DXC {} ({})", path, candidate.origin);
+            }
+            return instance;
+        }
+        if verbose {
+            eprintln!("carrot gpu: DXC {} did not initialize DX12; trying the next pair", path);
+        }
+    }
+    options.dx12.shader_compiler = w::Dx12Compiler::Fxc;
+    let instance = native_instance(backends, flags, options);
+    if verbose || explicit_dxc {
+        if unsafe { instance.as_hal::<w::hal::api::Dx12>() }.is_some() {
+            eprintln!("carrot gpu: DX12 using FXC; no matching DXC pair initialized successfully");
+        } else {
+            eprintln!("carrot gpu: DX12 unavailable after DXC and FXC initialization attempts");
+        }
+    }
+    instance
 }
 
 fn dxc_max_shader_model(value: b::WGPUDxcMaxShaderModel) -> w::DxcShaderModel {
@@ -157,34 +176,18 @@ pub extern "C" fn wgpuCreateInstance(descriptor: *const b::WGPUInstanceDescripto
         flags |= w::InstanceFlags::STRICT_WEBGPU_COMPLIANCE;
     }
     let mut backend_options = w::BackendOptions::default();
-    let discovered = discover_dxc();
-    let compiler = match requested_compiler.map(|c| c as u32) {
-        Some(x) if x == b::WGPUDx12Compiler_Fxc as u32 => w::Dx12Compiler::Fxc,
-        Some(x) if x == b::WGPUDx12Compiler_Dxc as u32 => {
-            let path = if !requested_dxc_path.is_empty() {
-                requested_dxc_path
-            } else {
-                discovered.unwrap_or_else(|| "dxcompiler.dll".to_string())
-            };
-            w::Dx12Compiler::DynamicDxc { dxc_path: path }
-        }
-        _ => match discovered {
-            Some(path) => w::Dx12Compiler::DynamicDxc { dxc_path: path },
-            None => w::Dx12Compiler::Fxc,
-        },
-    };
-    backend_options.dx12.shader_compiler = compiler;
     if let Some(model) = requested_max_model {
         backend_options.dx12.force_shader_model =
             unsafe { w::ForceShaderModelToken::with_shader_model(dxc_max_shader_model(model)) };
     }
-    let instance = w::Instance::new(w::InstanceDescriptor {
-        backends,
-        flags,
-        memory_budget_thresholds: Default::default(),
-        backend_options,
-        display: None,
-    });
+    #[cfg(target_os = "windows")]
+    let instance = windows_instance(backends, flags, backend_options, requested_compiler, &requested_dxc_path);
+    #[cfg(not(target_os = "windows"))]
+    let instance = {
+        // DX12 cannot be selected here, but the descriptor remains portable.
+        let _ = (requested_compiler, requested_dxc_path);
+        native_instance(backends, flags, backend_options)
+    };
     new_handle::<b::WGPUInstanceImpl>(Object {
         label: Mutex::new(String::new()),
         inner: Inner::Instance(InstanceData { instance, backends }),

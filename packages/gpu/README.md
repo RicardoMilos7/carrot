@@ -266,10 +266,22 @@ record `encoder.begin_ray_tracing()?`, `set_pipeline`, `set_bind_group`,
 and `Features.ray_hit_vertex_return` advertise the other optional pipeline
 capabilities. On DX12, ray queries and pipelines require DXC
 (`dxcompiler.dll`) and Shader Model 6.5 or newer; the provider discovers DXC at
-runtime (`WGPU_DXC_PATH`/`CARROT_DXC_PATH`, `PATH`, Windows Kits, System32) or
-uses the additive `WGPUInstanceExtras` compiler/path/shader-model overrides
-instead of linking DXC statically. Missing support produces a clear error or
-skip reason naming DXC and SM6.5.
+runtime instead of linking DXC statically. An application can place a
+matching `dxcompiler.dll` and `dxil.dll` in the executable directory. The
+search order is explicit `WGPUInstanceExtras.dxcPath` / `WGPU_DXC_PATH` /
+`CARROT_DXC_PATH`, the executable directory, absolute PATH directories,
+Windows Kits (newest numeric version for the process architecture), then
+System32. Automatic discovery never searches the current directory or a
+relative PATH entry. Both files must have matching PE architecture and be
+in the same resolved directory, and the initial Windows load probe restricts
+dependency lookup to the chosen DLL directory and System32. This verifies
+architecture and proximity, not a publisher signature or exact release version.
+A failed DXC load or initialization tries the next validated pair and then
+FXC; ordinary DX12 rendering can still work without ray-query support. Set
+`CARROT_GPU_LOG_DXC=1` to see skipped candidates and the compiler actually
+initialized. Use only a trusted, licensed DXC distribution; no binaries are
+fetched or redistributed automatically. Missing ray support still reports DXC
+and SM6.5 explicitly.
 
 
 ### Read depth texels on OpenGL as well as native WebGPU backends

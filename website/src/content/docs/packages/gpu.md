@@ -392,12 +392,20 @@ and the indirect feature), and finally `end()` to get the encoder back. WGSL
 ray tracing shaders enable `wgpu_ray_tracing_pipeline`.
 
 On Windows, DX12 ray queries and pipelines need DXC (`dxcompiler.dll`) and
-Shader Model 6.5 or newer. The provider discovers DXC at runtime from
-`WGPU_DXC_PATH`/`CARROT_DXC_PATH`, `PATH`, Windows Kits or System32 instead of
-linking it into the library; the additive `WGPUInstanceExtras` fields
-`dx12ShaderCompiler`, `dxcPath` and `dxcMaxShaderModel` can select or override
-it. Without DXC the adapter reports ray-query support as unavailable and the
-ray tests report a clear skip/error naming DXC and SM6.5.
+Shader Model 6.5 or newer. Place a trusted matching `dxcompiler.dll` and
+`dxil.dll` pair next to the executable for application-local discovery. The
+provider first checks explicit compiler paths (`WGPUInstanceExtras.dxcPath`,
+`WGPU_DXC_PATH`, `CARROT_DXC_PATH`), then the executable directory, absolute
+PATH directories, same-architecture Windows SDK versions in numeric descending
+order, and System32. A pair must have the process's PE machine type and share
+a resolved directory; automatic discovery excludes the working directory and
+relative PATH entries. The initial DXC load uses a restricted dependency
+search; failed candidates fall back to another tested pair and then FXC.
+`CARROT_GPU_LOG_DXC=1` reports the actual initialized compiler and reasons for
+failed candidates. Discovery neither downloads DXC nor grants redistribution
+rights, and PE validation is not publisher-signature validation. Without a
+working DXC and SM6.5 the ordinary renderer may still use FXC, while ray
+queries report their unavailability.
 
 
 ### Read depth texels on OpenGL as well as native WebGPU backends
