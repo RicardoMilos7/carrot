@@ -8,6 +8,41 @@ use carrot_diag::{Code, Span};
 use carrot_syntax::ast;
 use carrot_tir::{self as tir, CaptureMode, FnKind, FnSig, LocalId, LocalKind, Ty};
 
+/// Retype early constructors that carry no evidence of the callback's success type (GM3).
+fn finish_open_returns(globals: &Globals, contextual: &Ty, concrete: &Ty, block: &mut tir::Block) {
+    use carrot_tir::visit::{VisitMut, walk_expr_mut};
+
+    struct Finish<'a> {
+        contextual: &'a Ty,
+        concrete: &'a Ty,
+        option: bool,
+        result: bool,
+    }
+
+    impl VisitMut for Finish<'_> {
+        fn expr(&mut self, e: &mut tir::Expr) {
+            if let tir::ExprKind::Return(Some(value)) = &mut e.kind
+                && &value.ty == self.contextual
+                && let tir::ExprKind::Variant(variant, fields) = &value.kind
+                && (self.option && *variant == 0 && fields.is_empty()
+                    || self.result && *variant == 1 && fields.len() == 1)
+            {
+                value.ty = self.concrete.clone();
+            }
+            walk_expr_mut(self, e);
+        }
+    }
+
+    let option = globals.option_payload(contextual).is_some() && globals.option_payload(concrete).is_some();
+    let result = globals
+        .result_parts(contextual)
+        .zip(globals.result_parts(concrete))
+        .is_some_and(|((_, old), (_, new))| old == new);
+    if option || result {
+        Finish { contextual, concrete, option, result }.block(block);
+    }
+}
+
 /// A local of the enclosing function that a closure body may capture.
 pub(super) struct OuterLocal {
     name: String,
@@ -468,6 +503,15 @@ impl FnCx<'_> {
                 }
             }
         };
+        // A propagation or explicit empty/error return checked before the callback result was inferred
+        // still carries the contextual Option<U>/Result<U, E> type. Finalize that constructor before
+        // ownership analysis and code generation; its concrete enum layout is the closure's ABI.
+        if open_return
+            && let Some(contextual) = declared_ret.as_ref()
+            && !child.globals.ty_has_param(&ret_ty)
+        {
+            finish_open_returns(child.globals, contextual, &ret_ty, &mut block);
+        }
         if !compatible(&body_ty, &ret_ty) {
             let at = if open_return { block.tail.as_ref().map_or(body.span, |tail| tail.span) } else { body.span };
             child.mismatch(at, &ret_ty, &body_ty);
