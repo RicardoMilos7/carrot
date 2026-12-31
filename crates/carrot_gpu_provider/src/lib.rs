@@ -18,6 +18,7 @@ mod bindings;
 mod conv;
 mod helpers;
 mod objects;
+mod pipeline_cache;
 mod stubs;
 #[cfg(test)]
 mod tests;

@@ -731,12 +731,37 @@ pub unsafe extern "C" fn wgpuDeviceCreateComputePipeline(
     device: b::WGPUDevice,
     descriptor: *const b::WGPUComputePipelineDescriptor,
 ) -> b::WGPUComputePipeline {
+    unsafe { create_compute_pipeline(device, descriptor, std::ptr::null_mut()) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn carrotGpuCreateComputePipelineCached(
+    device: b::WGPUDevice,
+    descriptor: *const b::WGPUComputePipelineDescriptor,
+    cache: *mut c_void,
+) -> b::WGPUComputePipeline {
+    unsafe { create_compute_pipeline(device, descriptor, cache) }
+}
+
+unsafe fn create_compute_pipeline(
+    device: b::WGPUDevice,
+    descriptor: *const b::WGPUComputePipelineDescriptor,
+    cache_handle: *mut c_void,
+) -> b::WGPUComputePipeline {
     let Some(d) = (unsafe { as_device(device) }) else {
         return std::ptr::null_mut();
     };
     if descriptor.is_null() {
         return std::ptr::null_mut();
     }
+    let cache = if cache_handle.is_null() {
+        None
+    } else {
+        let Some(cache) = (unsafe { crate::pipeline_cache::for_device(cache_handle, d) }) else {
+            return std::ptr::null_mut();
+        };
+        Some(cache)
+    };
     let desc = unsafe { &*descriptor };
     let label = unsafe { conv::opt_str_view(desc.label) };
     let layout = if desc.layout.is_null() { None } else { unsafe { as_pipeline_layout(desc.layout) } };
@@ -771,7 +796,7 @@ pub unsafe extern "C" fn wgpuDeviceCreateComputePipeline(
             constants: &constants,
             zero_initialize_workgroup_memory: true,
         },
-        cache: None,
+        cache,
     });
     new_handle::<b::WGPUComputePipelineImpl>(Object {
         label: Mutex::new(String::new()),
@@ -784,12 +809,37 @@ pub unsafe extern "C" fn wgpuDeviceCreateRenderPipeline(
     device: b::WGPUDevice,
     descriptor: *const b::WGPURenderPipelineDescriptor,
 ) -> b::WGPURenderPipeline {
+    unsafe { create_render_pipeline(device, descriptor, std::ptr::null_mut()) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn carrotGpuCreateRenderPipelineCached(
+    device: b::WGPUDevice,
+    descriptor: *const b::WGPURenderPipelineDescriptor,
+    cache: *mut c_void,
+) -> b::WGPURenderPipeline {
+    unsafe { create_render_pipeline(device, descriptor, cache) }
+}
+
+unsafe fn create_render_pipeline(
+    device: b::WGPUDevice,
+    descriptor: *const b::WGPURenderPipelineDescriptor,
+    cache_handle: *mut c_void,
+) -> b::WGPURenderPipeline {
     let Some(d) = (unsafe { as_device(device) }) else {
         return std::ptr::null_mut();
     };
     if descriptor.is_null() {
         return std::ptr::null_mut();
     }
+    let cache = if cache_handle.is_null() {
+        None
+    } else {
+        let Some(cache) = (unsafe { crate::pipeline_cache::for_device(cache_handle, d) }) else {
+            return std::ptr::null_mut();
+        };
+        Some(cache)
+    };
     let desc = unsafe { &*descriptor };
     let label = unsafe { conv::opt_str_view(desc.label) };
     let layout = if desc.layout.is_null() { None } else { unsafe { as_pipeline_layout(desc.layout) } };
@@ -923,7 +973,7 @@ pub unsafe extern "C" fn wgpuDeviceCreateRenderPipeline(
                 targets,
             }),
             multiview_mask: None,
-            cache: None,
+            cache,
         })
     } else {
         d.device.create_render_pipeline(&w::RenderPipelineDescriptor {
@@ -943,7 +993,7 @@ pub unsafe extern "C" fn wgpuDeviceCreateRenderPipeline(
             multisample,
             fragment: None,
             multiview_mask: None,
-            cache: None,
+            cache,
         })
     };
     new_handle::<b::WGPURenderPipelineImpl>(Object {

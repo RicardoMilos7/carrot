@@ -133,6 +133,7 @@ pub struct DeviceCallbacks {
 }
 
 pub struct DeviceData {
+    pub cache_identity: Option<[u8; 32]>,
     pub device: w::Device,
     pub queue: w::Queue,
     pub handle: AtomicPtr<b::WGPUDeviceImpl>,

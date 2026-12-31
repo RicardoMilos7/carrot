@@ -644,7 +644,9 @@ pub unsafe extern "C" fn wgpuAdapterRequestDevice(
             };
             let handle_slot = Arc::new(AtomicPtr::<b::WGPUDeviceImpl>::new(std::ptr::null_mut()));
             install_device_callbacks(&device, callbacks, Arc::clone(&handle_slot));
-            let data = DeviceData { device, queue, handle: AtomicPtr::new(std::ptr::null_mut()), callbacks };
+            let cache_identity = crate::pipeline_cache::identity(&adapter.get_info(), device.features());
+            let data =
+                DeviceData { device, queue, handle: AtomicPtr::new(std::ptr::null_mut()), callbacks, cache_identity };
             let raw = new_handle::<b::WGPUDeviceImpl>(Object {
                 label: Mutex::new(String::new()),
                 inner: Inner::Device(data),

@@ -264,6 +264,7 @@ dependencies = [
 name = "carrot_gpu_provider"
 version = "0.14.0"
 dependencies = [
+ "carrot_sha256",
  "pollster",
  "raw-window-handle",
  "wgpu",
