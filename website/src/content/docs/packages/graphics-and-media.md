@@ -91,12 +91,34 @@ applies if you ship its libraries.
 - [`fonts`](/api/fonts/index.html) — inspect fonts and work with glyphs, shaping, and text rasterization.
   See the [fonts guide](/packages/fonts/) for the available providers and supported fonts.
 - [`gltf`](/api/gltf/index.html) - load bounded static or animated glTF and GLB scenes. `load_model` keeps
-  indexed meshes, normals, texture coordinates, metallic-roughness materials and encoded images; `load` flattens a
+  indexed meshes, normals, texture coordinates, vertex colors, metallic-roughness materials and encoded images; `load` flattens a
   plain scene into colored triangles; `load_animated` adds typed nodes, animation channels and samplers with
   STEP/LINEAR/CUBICSPLINE interpolation, skins with joint weights and inverse bind matrices, and morph targets with
   deltas and weights. None is a complete 3D scene runtime or renderer.
 - [`audio`](/api/audio/index.html) — decode, encode, resample, and process audio; use supported native devices for
   playback and capture. The [audio guide](/packages/audio/) separates file processing from device I/O.
+
+## Use glTF vertex colors
+
+Both rich glTF loaders return `Primitive.colors`: consecutive `COLOR_0` to
+`COLOR_7` sets containing linear `[f32; 4]` RGBA values indexed alongside
+`positions`, `normals` and `texcoords`. The loader accepts float and normalized
+unsigned-byte/short RGB and RGBA accessors and supplies alpha 1 for RGB.
+Multiply `COLOR_0` by the material's linear base color and base texture in your
+renderer, including alpha; higher color sets are available for custom shading.
+The legacy flattened `gltf.load` refuses per-vertex colors instead of losing them.
+
+```carrot
+use gltf.Primitive
+
+fn vertex_tint(mesh: &Primitive, vertex: usize): [f32; 4] {
+    if mesh.colors.is_empty() {
+        [1.0; 4]
+    } else {
+        mesh.colors[0][vertex]
+    }
+}
+```
 
 ## Load and sample an animated glTF scene
 

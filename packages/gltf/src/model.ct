@@ -12,6 +12,7 @@ priv const MAX_VERTICES: usize = 300000
 priv const MAX_IMAGES: usize = 128
 priv const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024
 priv const MAX_TEXCOORD_SETS: usize = 8
+priv const MAX_COLOR_SETS: usize = 8
 priv const MAX_MORPH_TARGETS: usize = 64
 
 /// A loaded glTF scene. The lists keep the file's order, so an index here is the index in the file.
@@ -50,6 +51,16 @@ struct MorphTarget {
 ///
 /// Vertex `i` of every attribute is element `i` of the file's accessors. Attributes that are
 /// present all have the same length as `positions`.
+/// ```
+/// use gltf.Primitive
+/// fn tint(p: &Primitive, vertex: usize): [f32; 4] {
+///     if p.colors.is_empty() {
+///         [1.0; 4]
+///     } else {
+///         p.colors[0][vertex]
+///     }
+/// }
+/// ```
 struct Primitive {
     /// An index into `Model.materials`. None means glTF's default material: `Material.new()`.
     material: Option<usize>,
@@ -60,6 +71,10 @@ struct Primitive {
     tangents: Option<List<[f32; 4]>>,
     /// TEXCOORD_0, TEXCOORD_1 and so on. Empty when the file has none. The origin is the image's top left.
     texcoords: List<List<[f32; 2]>>,
+    /// Linear RGBA COLOR_0, COLOR_1 and so on. RGB accessors have alpha 1;
+    /// normalized unsigned-byte/short and float accessors share this format.
+    /// The base material factor and texture multiply COLOR_0 componentwise.
+    colors: List<List<[f32; 4]>>,
     /// Three vertex indices per triangle. A file without indices gives 0, 1, 2 and so on.
     indices: List<u32>,
     /// Whether the file had indices.
@@ -538,6 +553,7 @@ priv fn read_primitive(
         normals: Option.None,
         tangents: Option.None,
         texcoords: List<List<[f32; 2]>>.new(),
+        colors: List<List<[f32; 4]>>.new(),
         indices: List<u32>.with_capacity(corners),
         indexed: indices.is_some(),
         targets: List<MorphTarget>.new(),
@@ -561,6 +577,29 @@ priv fn read_primitive(
             list.push([component(buffers, s, i, 0)?, component(buffers, s, i, 1)?])
         }
         out.texcoords.push(list)
+        known += 1
+    }
+    for set in 0..MAX_COLOR_SETS {
+        let index = named.get(&"COLOR_{set}")
+        let s = attribute(opened, index, Slot.Color, verts.count)? orelse break
+        let width: usize = match s.component {
+            5121 => 1,
+            5123 => 2,
+            _ => 4,
+        }
+        let parts = s.size / width
+        let mut list = List<[f32; 4]>.with_capacity(s.count)
+        for i in 0..s.count {
+            let mut color: [f32; 4] = [1.0; 4]
+            for k in 0..parts {
+                color[k] = component(buffers, s, i, k)?
+                if color[k] < 0.0 || color[k] > 1.0 {
+                    return Result.Err(invalid("vertex COLOR values must be in 0..1"))
+                }
+            }
+            list.push(color)
+        }
+        out.colors.push(list)
         known += 1
     }
     let joints_index = named.get(&"JOINTS_0".to_string())
@@ -641,7 +680,7 @@ priv fn read_primitive(
     if known != named.len() {
         return Result.Err(
             invalid(
-                "only POSITION, NORMAL, TANGENT, JOINTS_0, WEIGHTS_0 and consecutive TEXCOORD_0 to TEXCOORD_7 are supported",
+                "only POSITION, NORMAL, TANGENT, JOINTS_0, WEIGHTS_0 and consecutive TEXCOORD_0 to TEXCOORD_7 and COLOR_0 to COLOR_7 are supported",
             ),
         )
     }

@@ -114,7 +114,11 @@ priv fn flat_only(doc: &Document): bool {
 /// URI slots only look up caller-supplied bytes by a checked, relative ASCII path.
 ///
 /// The result is world-space triangles with a base color. A file with normals, texture
-/// coordinates or textures is an error here: use `load_model` for it.
+/// coordinates, vertex colors or textures is an error here: use `load_model` for it.
+/// ```
+/// use gltf.{Asset, load}
+/// assert(load([0 as u8; 4][0..4], &List<Asset>.new()).is_err())
+/// ```
 fn load(data: [u8], assets: &List<Asset>): Result<Scene, GltfError> {
     let opened = open(data, assets)?
     let doc = &opened.doc
@@ -123,7 +127,7 @@ fn load(data: [u8], assets: &List<Asset>): Result<Scene, GltfError> {
         return Result.Err(invalid("animations, skins and morph targets need load_animated"))
     }
     if !flat_only(doc) {
-        return Result.Err(invalid("normals, texture coordinates and material textures need load_model"))
+        return Result.Err(invalid("normals, texture coordinates, vertex colors and material textures need load_model"))
     }
     let mut out = Scene { triangles: List<Triangle>.new() }
     for placed in walk(doc)?.iter() {

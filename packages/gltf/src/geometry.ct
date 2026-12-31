@@ -145,6 +145,7 @@ priv struct Span : Copy {
 priv enum Slot : Copy, Eq {
     Index,
     TexCoord,
+    Color,
     Vec3,
     Vec4,
     Scalar,
@@ -173,6 +174,13 @@ priv fn span(doc: &Document, index: usize, slot: Slot): Result<Span, GltfError> 
     let (kind, parts, allowed, normalized_ok, vertex) = match slot {
         Slot.Index => ("SCALAR", 1 as usize, a.component != 5126, !a.normalized, false),
         Slot.TexCoord => ("VEC2", 2, a.component != 5125, a.normalized == (a.component != 5126), true),
+        Slot.Color => (
+            if a.kind.as_str() == "VEC3" { "VEC3" } else { "VEC4" },
+            if a.kind.as_str() == "VEC3" { 3 } else { 4 },
+            a.component == 5121 || a.component == 5123 || a.component == 5126,
+            a.normalized == (a.component != 5126),
+            true,
+        ),
         Slot.Vec3 => ("VEC3", 3, a.component == 5126, !a.normalized, true),
         Slot.Vec4 => ("VEC4", 4, a.component == 5126, !a.normalized, true),
         Slot.Scalar => ("SCALAR", 1, a.component == 5126, !a.normalized, false),

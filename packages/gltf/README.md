@@ -6,16 +6,16 @@ every returned list and string, so the input bytes and asset list may be
 dropped after loading. They do not open files, make network requests, or create
 GPU resources. Supply an explicit asset list for external relative buffers and
 images; the embedded GLB BIN chunk needs no separate asset. This is not a full
-glTF implementation: vertex colors, sparse accessors, `data:` URIs, extensions
-and `extras` are errors.
+glTF implementation: sparse accessors, `data:` URIs, extensions and `extras`
+are errors.
 
 There are three loaders with the same input and limits:
 
 - `load` flattens the scene into world-space triangles with one color each. It
-  refuses a file with normals, texture coordinates, textures or any animated
+  refuses a file with normals, texture coordinates, vertex colors, textures or any animated
   field, because its result cannot hold them.
 - `load_model` keeps the static file's structure: meshes with indices, normals,
-  tangents and texture coordinates, node transforms, metallic-roughness
+  tangents, texture coordinates and vertex colors, node transforms, metallic-roughness
   materials, samplers, and the encoded images. Animations, skins and morph
   targets are explicitly refused with a `load_animated` hint rather than
   dropped.
@@ -51,9 +51,18 @@ fn show(glb: [u8]): Result<()> {
 Mesh data is in local coordinates and is stored once; an `Instance` holds the
 transform. `Instance.normal` stays correct under a non-uniform scale, and
 `Instance.mirrored` says when front faces turn clockwise. An attribute that the
-file lacks is `None` (or an empty `texcoords` list): the loader never invents
+file lacks is `None` (or an empty `texcoords` or `colors` list): the loader never invents
 one. Vertex `i` is element `i` of the file's accessors, and `indices` always has
 three entries per triangle.
+
+`Primitive.colors` preserves consecutive `COLOR_0` through `COLOR_7` sets as
+linear RGBA values, one per local vertex. Core glTF float and normalized
+unsigned-byte/short RGB or RGBA accessors are supported; RGB has alpha 1.
+Color set zero multiplies the linear material base factor and decoded base
+texture componentwise, including alpha for a masked or blended material.
+Other sets are returned for applications that use them. Gaps, mismatched
+counts, invalid normalization/stride and nonfinite or out-of-range values are
+rejected; the flattened loader refuses per-vertex color.
 
 Decode an image with the `images` package: `images.decode(image.bytes.as_slice())`.
 Base color and emissive images are sRGB; the others are linear. A texture without

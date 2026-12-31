@@ -11,3 +11,10 @@ files written by `animated.py` and copied unchanged from
 The first animates one node's translation from x=0 to x=2 and samples x=1 at t=0.5. The second
 adds one skin joint, identity inverse bind, and one morph target; at t=0.5 its top vertex is
 (1, 1.25, 0) in world space.
+
+`colors.glb` and `colors-skinned.glb` are original CC0 fixtures generated
+by `colors.py`. Two indexed triangles share four vertices with normals, UVs,
+all six core RGB/RGBA float/normalized integer encodings (including padded
+byte/short RGB strides), and a masked material. The second includes a joint
+and weights. The test decoder independently asserts their exact channel
+values, including zero alpha.
