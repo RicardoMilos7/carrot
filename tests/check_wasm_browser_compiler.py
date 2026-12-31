@@ -277,6 +277,7 @@ def direct_cli_runs(carrot, profile, cwd, env):
     gltf = ROOT / "packages" / "gltf"
     tests_summary(carrot, gltf, "a rich GLB", 1, profile, TARGET, cwd, env)
     tests_summary(carrot, gltf, "Draco optional", 1, profile, TARGET + ("--wasm-stack-size", "2097152"), cwd, env)
+    tests_summary(carrot, FIXTURES / "font_weights.ct", "browser system fonts", 1, profile, TARGET, cwd, env)
     runtime_skips(carrot, profile, cwd, env)
     allocator_leak(carrot, profile, (), cwd, env)
     allocator_leak(carrot, profile, TARGET, cwd, env)
