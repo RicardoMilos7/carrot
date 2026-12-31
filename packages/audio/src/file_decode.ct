@@ -3,9 +3,10 @@
 priv use std.fs.File
 priv use std.rw.SeekFrom
 
-priv use bits.{read_u16_le, read_u32_le}
+priv use bits.{BitReaderMsb, read_u16_be, read_u16_le, read_u24_be, read_u32_le, read_u64_be}
 priv use convert.read_sample_f32
 priv use errors.AudioError
+priv use flac.{FlacSeekPoint, FlacStreamInfo, decode_flac_frame, parse_flac_headers}
 priv use types.{AudioFormat, SampleFormat}
 priv use wav.resolve_wav_format
 
@@ -133,86 +134,38 @@ WaveFile {
         bytes.clear()
         Result.Ok(WaveFile { file, start, frames, frame: 0, stride, channels, rate, sample, bytes })
     }
-}
-
-/// An owned bounded-memory decoder for a seekable file. Output is finite,
-/// normalized interleaved f32 at the file's native rate and channel count.
-/// Native filesystem I/O is not suitable for a real-time callback; read
-/// small blocks on a feeder thread and use a ring to deliver them.
-///
-/// See the streaming decoder example in the audio package.
-struct FileDecoder {
-    priv wave: WaveFile,
-}
-FileDecoder {
-    /// Open a regular RIFF/WAVE file without reading the whole encoded file.
-    /// Supports classic PCM, IEEE float, A-law/mu-law and supported extensible
-    /// WAV. Other codecs are explicitly refused until a bounded decoder exists.
-    fn open(path: str): Result<FileDecoder, AudioError> {
-        Result.Ok(FileDecoder { wave: WaveFile.open(path)? })
-    }
-    /// Encoded source format.
-    fn format(&self): AudioFormat {
-        AudioFormat.Wav
-    }
-    /// Source PCM sample rate, in Hz.
-    fn sample_rate(&self): u32 {
-        self.wave.rate
-    }
-    /// Number of interleaved channels per source frame.
-    fn channels(&self): u16 {
-        self.wave.channels
-    }
-    /// Total source frames, without counting channels.
-    fn frame_count(&self): u64 {
-        self.wave.frames
-    }
-    /// Frame of the next read. EOF is exactly frame_count().
-    fn position(&self): u64 {
-        self.wave.frame
-    }
-    /// Seek to a source frame including EOF. Invalid positions leave state intact.
-    fn seek(&mut self, frame: u64): Result<(), AudioError> {
-        if frame > self.wave.frames {
-            return Result.Err(AudioError.InvalidParameter("file seek exceeds duration".to_string()))
-        }
-        self.wave.frame = frame
-        Result.Ok(())
-    }
-    /// Replace the caller-owned interleaved block with up to max_frames. Reuse its
-    /// allocation between calls; one decoder retains only 32 KiB of input bytes.
-    /// Short/zero reads indicate normal EOF (empty source also returns zero).
-    /// A looping read wraps exactly at source frame boundaries. If an I/O or
-    /// sample error occurs, discard output and retain the original logical cursor.
-    /// No background work is started: callers may cancel between bounded reads.
-    fn read(&mut self, out: &mut List<f32>, max_frames: usize, looping: bool = false): Result<usize, AudioError> {
+    priv fn read(&mut self, out: &mut List<f32>, max_frames: usize, looping: bool = false): Result<usize, AudioError> {
         if max_frames > FILE_DECODE_MAX_FRAMES {
             return Result.Err(AudioError.InvalidParameter("file decoder block exceeds 16384 frames".to_string()))
         }
-        let w = &mut self.wave
-        let mut next = w.frame
+        let mut next = self.frame
         let mut left = max_frames
-        let channels = w.channels as usize
+        let channels = self.channels as usize
         out.clear()
-        if w.frames == 0 {
+        if self.frames == 0 {
             return Result.Ok(0)
         }
         while left > 0 {
-            if next == w.frames {
+            if next == self.frames {
                 if !looping {
                     break
                 }
                 next = 0
             }
-            let n = (w.frames - next).min(left.min(CACHE_BYTES / w.stride) as u64) as usize
-            if let Result.Err(e) = read_at(&mut w.file, w.start + next * w.stride as u64, &mut w.bytes, n * w.stride) {
+            let n = (self.frames - next).min(left.min(CACHE_BYTES / self.stride) as u64) as usize
+            if let Result.Err(e) = read_at(
+                &mut self.file,
+                self.start + next * self.stride as u64,
+                &mut self.bytes,
+                n * self.stride,
+            ) {
                 out.clear()
                 return Result.Err(e)
             }
-            let bps = w.sample.bytes_per_sample()
+            let bps = self.sample.bytes_per_sample()
             for f in 0..n {
                 for c in 0..channels {
-                    let v = read_sample_f32(w.bytes.as_slice(), f * w.stride + c * bps, w.sample)
+                    let v = read_sample_f32(self.bytes.as_slice(), f * self.stride + c * bps, self.sample)
                     if !v.is_finite() {
                         out.clear()
                         return Result.Err(invalid("WAV contains a nonfinite floating sample"))
@@ -223,8 +176,366 @@ FileDecoder {
             left -= n
             next += n as u64
         }
-        w.frame = if looping && next == w.frames { 0 } else { next }
+        self.frame = if looping && next == self.frames { 0 } else { next }
         Result.Ok(max_frames - left)
+    }
+}
+
+priv const MAX_FLAC_FRAME: usize = 16777216
+priv const MAX_FLAC_SEEKS: usize = 4096
+
+// A FLAC frame is independently CRC-verified. Keep one encoded frame and one
+// decoded interleaved block, not a byte or PCM buffer proportional to duration.
+priv struct FlacFile {
+    file: File,
+    size: u64,
+    audio_start: u64,
+    info: FlacStreamInfo,
+    seeks: List<FlacSeekPoint>,
+    cursor: u64,
+    block_start: u64,
+    next_frame: u64,
+    next_byte: u64,
+    pcm: List<f32>,
+    bytes: List<u8>,
+}
+FlacFile {
+    priv fn open(path: str): Result<FlacFile, AudioError> {
+        let mut file = File.open(path).map_err(|e| AudioError.Io(format("FLAC open: {}", e)))?
+        let size = file.seek(SeekFrom.End(0)).map_err(|e| AudioError.Io(format("FLAC size: {}", e)))?
+        let mut bytes = List<u8>.with_capacity(CACHE_BYTES)
+        read_at(&mut file, 0, &mut bytes, 42)?
+        let head = bytes.as_slice()
+        if !tag(head, 0, "fLaC") || head[4] & 127 != 0 || read_u24_be(head, 5) != 34 {
+            return Result.Err(invalid("FLAC must begin with a 34-byte STREAMINFO"))
+        }
+        let mut last = (head[4] & 128) != 0
+        // Reuse the normal STREAMINFO parser without reading unrelated metadata
+        // (e.g. arbitrarily large embedded artwork).
+        bytes[4] = 128
+        let (info, _, _, _) = parse_flac_headers(bytes.as_slice())?
+        if info.max_block_size < 16 || info.min_block_size > info.max_block_size || info.channels > 8 {
+            return Result.Err(invalid("invalid FLAC STREAMINFO block size or channels"))
+        }
+        let mut at = 42 as u64
+        let mut chunks = 1 as usize
+        let mut seeks = List<FlacSeekPoint>.new()
+        while !last {
+            if at > size || size - at < 4 || chunks == MAX_CHUNKS {
+                return Result.Err(invalid("truncated or excessive FLAC metadata"))
+            }
+            chunks += 1
+            read_at(&mut file, at, &mut bytes, 4)?
+            let kind = bytes[0] & 127
+            last = (bytes[0] & 128) != 0
+            let count = read_u24_be(bytes.as_slice(), 1) as u64
+            at += 4
+            if count > size - at || kind == 0 || kind == 127 {
+                return Result.Err(invalid("invalid FLAC metadata block"))
+            }
+            if kind == 3 && seeks.is_empty() {
+                if count % 18 != 0 {
+                    return Result.Err(invalid("partial FLAC seek point"))
+                }
+                let entries = count / 18
+                let step = (entries + MAX_FLAC_SEEKS as u64 - 1) / MAX_FLAC_SEEKS as u64
+                if entries > 0 {
+                    let mut k = 0 as u64
+                    while k < entries {
+                        read_at(&mut file, at + k * 18, &mut bytes, 18)?
+                        let sample = read_u64_be(bytes.as_slice(), 0)
+                        let offset = read_u64_be(bytes.as_slice(), 8)
+                        let frames = read_u16_be(bytes.as_slice(), 16)
+                        if sample != u64.MAX {
+                            if !seeks.is_empty()
+                                && (
+                                    sample <= seeks[seeks.len() - 1].sample_number
+                                        || offset <= seeks[seeks.len() - 1].stream_offset
+                                ) {
+                                return Result.Err(invalid("unordered FLAC seek points"))
+                            }
+                            if frames == 0 || (info.total_samples > 0 && sample >= info.total_samples) {
+                                return Result.Err(invalid("invalid FLAC seek point"))
+                            }
+                            seeks.push(
+                                FlacSeekPoint { sample_number: sample, stream_offset: offset, frame_samples: frames },
+                            )
+                        }
+                        k += step
+                    }
+                }
+            }
+            at += count
+        }
+        for point in seeks.iter() {
+            if point.stream_offset >= size - at {
+                return Result.Err(invalid("FLAC seek point outside audio data"))
+            }
+        }
+        bytes.clear()
+        let mut stream = FlacFile {
+            file,
+            size,
+            audio_start: at,
+            info,
+            seeks,
+            cursor: 0,
+            block_start: 0,
+            next_frame: 0,
+            next_byte: at,
+            pcm: .new(),
+            bytes,
+        }
+        if stream.info.total_samples == 0 {
+            // A legal stream may omit total_samples. Determine duration by one
+            // bounded CRC-checked pass instead of claiming unknown EOF is zero.
+            while stream.next_byte < stream.size {
+                stream.decode_next()?
+            }
+            stream.info.total_samples = stream.next_frame
+            let start = stream.audio_start
+            stream.reset(0, start)
+        }
+        Result.Ok(stream)
+    }
+
+    priv fn rewind(&mut self) {
+        let start = self.audio_start
+        self.reset(0, start)
+    }
+    priv fn reset(&mut self, frame: u64, byte: u64) {
+        self.block_start = frame
+        self.next_frame = frame
+        self.next_byte = byte
+        self.pcm.clear()
+    }
+
+    priv fn decode_next(&mut self): Result<(), AudioError> {
+        if self.next_byte >= self.size {
+            return Result.Err(AudioError.UnexpectedEof("FLAC ended before its declared samples".to_string()))
+        }
+        let mut limit = if self.info.max_frame_size > 0 { self.info.max_frame_size as usize } else { CACHE_BYTES }
+        let available = (self.size - self.next_byte).min(MAX_FLAC_FRAME as u64) as usize
+        let info = self.info
+        loop {
+            let count = limit.min(available)
+            read_at(&mut self.file, self.next_byte, &mut self.bytes, count)?
+            let mut reader = BitReaderMsb.from_list(mem.replace(&mut self.bytes, .new()), 0)
+            self.pcm.clear()
+            let decoded = decode_flac_frame(&mut reader, info, &mut self.pcm)
+            let consumed = reader.aligned_byte_pos()
+            self.bytes = reader.bytes
+            match decoded {
+                Result.Ok((rate, channels, block, number, variable)) => {
+                    let first = if variable { number as u128 } else { number as u128 * info.max_block_size as u128 }
+                    if rate != info.sample_rate
+                        || channels != info.channels
+                        || block > info.max_block_size as usize
+                        || consumed == 0
+                        || consumed > count
+                        || first != self.next_frame as u128
+                        || (info.total_samples > 0 && block as u64 > info.total_samples - self.next_frame) {
+                        self.pcm.clear()
+                        return Result.Err(invalid("FLAC frame disagrees with STREAMINFO or seek point"))
+                    }
+                    self.block_start = self.next_frame
+                    self.next_frame += block as u64
+                    self.next_byte += consumed as u64
+                    if info.total_samples > 0 && self.next_frame == info.total_samples && self.next_byte != self.size {
+                        self.pcm.clear()
+                        self.rewind()
+                        return Result.Err(invalid("FLAC has data after its declared samples"))
+                    }
+                    return Result.Ok(())
+                }
+                Result.Err(e) => {
+                    self.pcm.clear()
+                    if let AudioError.UnexpectedEof(_) = e {
+                        if info.max_frame_size == 0 && count < available {
+                            limit = (limit * 2).min(MAX_FLAC_FRAME)
+                            continue
+                        }
+                    }
+                    return Result.Err(e)
+                }
+            }
+        }
+    }
+
+    priv fn ensure(&mut self, target: u64): Result<(), AudioError> {
+        if !self.pcm.is_empty() && target >= self.block_start && target < self.next_frame {
+            return Result.Ok(())
+        }
+        // Select the latest validated-index candidate before the target.
+        // Confirm the coded frame/sample number when it is actually read.
+        let mut frame = 0 as u64
+        let mut byte = self.audio_start
+        for point in self.seeks.iter() {
+            if point.sample_number > target {
+                break
+            }
+            frame = point.sample_number
+            byte = self.audio_start + point.stream_offset
+        }
+        if target < self.next_frame || frame > self.next_frame {
+            self.reset(frame, byte)
+        }
+        while self.pcm.is_empty() || target >= self.next_frame {
+            self.decode_next()?
+        }
+        Result.Ok(())
+    }
+
+    priv fn read(&mut self, out: &mut List<f32>, max_frames: usize, looping: bool): Result<usize, AudioError> {
+        let mut next = self.cursor
+        let mut left = max_frames
+        let channels = self.info.channels as usize
+        out.clear()
+        if self.info.total_samples == 0 {
+            return Result.Ok(0)
+        }
+        while left > 0 {
+            if next == self.info.total_samples {
+                if !looping {
+                    break
+                }
+                next = 0
+            }
+            if let Result.Err(e) = self.ensure(next) {
+                out.clear()
+                self.rewind()
+                return Result.Err(e)
+            }
+            let n = (self.next_frame - next).min(left as u64) as usize
+            let start = (next - self.block_start) as usize * channels
+            for sample in self.pcm.as_slice()[start..start + n * channels] {
+                out.push(sample)
+            }
+            next += n as u64
+            left -= n
+        }
+        self.cursor = if looping && next == self.info.total_samples { 0 } else { next }
+        Result.Ok(max_frames - left)
+    }
+}
+
+priv enum FileCodec {
+    Empty,
+    Wav(WaveFile),
+    Flac(FlacFile),
+}
+
+/// An owned bounded-memory decoder for a seekable WAV or FLAC file.
+/// Output is finite, normalized interleaved f32 at the native rate and
+/// channel count. Feed small blocks off the real-time audio callback.
+struct FileDecoder {
+    priv codec: FileCodec,
+    priv kind: AudioFormat,
+    priv rate: u32,
+    priv channel_count: u16,
+    priv frames: u64,
+    priv cursor: u64,
+}
+FileDecoder {
+    /// Open a regular RIFF/WAVE or FLAC file without loading the complete PCM.
+    /// Supports classic PCM, IEEE float, A-law/mu-law, supported extensible
+    /// WAV and bounded FLAC frames. FLAC with unknown duration takes a bounded
+    /// memory scan at open. Other codecs are explicitly refused.
+    fn open(path: str): Result<FileDecoder, AudioError> {
+        let mut file = File.open(path).map_err(|e| AudioError.Io(format("audio open: {}", e)))?
+        let mut head = List<u8>.with_capacity(4)
+        file.read_exact(&mut head, 4).map_err(|e| AudioError.Io(format("audio signature: {}", e)))?
+        drop(file)
+        if tag(head.as_slice(), 0, "RIFF") {
+            let wave = WaveFile.open(path)?
+            let rate = wave.rate
+            let channel_count = wave.channels
+            let frames = wave.frames
+            return Result.Ok(
+                FileDecoder {
+                    codec: FileCodec.Wav(wave),
+                    kind: AudioFormat.Wav,
+                    rate,
+                    channel_count,
+                    frames,
+                    cursor: 0,
+                },
+            )
+        }
+        if tag(head.as_slice(), 0, "fLaC") {
+            let flac = FlacFile.open(path)?
+            let rate = flac.info.sample_rate
+            let channel_count = flac.info.channels
+            let frames = flac.info.total_samples
+            return Result.Ok(
+                FileDecoder {
+                    codec: FileCodec.Flac(flac),
+                    kind: AudioFormat.Flac,
+                    rate,
+                    channel_count,
+                    frames,
+                    cursor: 0,
+                },
+            )
+        }
+        Result.Err(AudioError.Unsupported("unsupported seekable audio codec".to_string()))
+    }
+    /// Encoded source format.
+    fn format(&self): AudioFormat {
+        self.kind
+    }
+    /// Source PCM sample rate, in Hz.
+    fn sample_rate(&self): u32 {
+        self.rate
+    }
+    /// Number of interleaved channels per source frame.
+    fn channels(&self): u16 {
+        self.channel_count
+    }
+    /// Total source frames, without counting channels.
+    fn frame_count(&self): u64 {
+        self.frames
+    }
+    /// Frame of the next read. EOF is exactly frame_count().
+    fn position(&self): u64 {
+        self.cursor
+    }
+    /// Seek to a source frame including EOF. Invalid positions leave state intact.
+    fn seek(&mut self, frame: u64): Result<(), AudioError> {
+        if frame > self.frames {
+            return Result.Err(AudioError.InvalidParameter("file seek exceeds duration".to_string()))
+        }
+        self.cursor = frame
+        Result.Ok(())
+    }
+    /// Replace the caller-owned interleaved block with up to max_frames. Reuse its
+    /// allocation between calls; decoder memory is bounded by the current frame.
+    /// Short/zero reads indicate normal EOF (empty source also returns zero).
+    /// A looping read wraps exactly at source frame boundaries. If an I/O or
+    /// sample error occurs, discard output and retain the original logical cursor.
+    /// No background work is started: callers may cancel between bounded reads.
+    fn read(&mut self, out: &mut List<f32>, max_frames: usize, looping: bool = false): Result<usize, AudioError> {
+        if max_frames > FILE_DECODE_MAX_FRAMES {
+            return Result.Err(AudioError.InvalidParameter("file decoder block exceeds 16384 frames".to_string()))
+        }
+        let codec = mem.replace(&mut self.codec, FileCodec.Empty)
+        match codec {
+            FileCodec.Wav(mut wave) => {
+                wave.frame = self.cursor
+                let result = wave.read(out, max_frames, looping)
+                self.cursor = wave.frame
+                self.codec = FileCodec.Wav(wave)
+                result
+            }
+            FileCodec.Flac(mut flac) => {
+                flac.cursor = self.cursor
+                let result = flac.read(out, max_frames, looping)
+                self.cursor = flac.cursor
+                self.codec = FileCodec.Flac(flac)
+                result
+            }
+            FileCodec.Empty => Result.Err(invalid("file decoder has no codec")),
+        }
     }
 }
 
@@ -295,10 +606,56 @@ test "hour of sparse WAV seeks near its end with bounded scratch and checks sour
     assert_eq(reader.read(&mut block, 3, looping: true)?, 3)?
     assert_eq(block, [0.5 as f32, -0.5, 0.0, 0.0, 0.0, 0.0].to_list())?
     assert_eq(reader.position(), 2)?
-    assert(reader.wave.bytes.capacity() <= CACHE_BYTES)?
+    let codec = mem.replace(&mut reader.codec, FileCodec.Empty)
+    assert(
+        match codec {
+            FileCodec.Wav(w) => w.bytes.capacity() <= CACHE_BYTES,
+            _ => false,
+        },
+    )?
     drop(reader)
     std.fs.remove_file("hour.wav")?
     // The full declared body is required, not just the first PCM sample.
     std.fs.write("truncated.wav", bytes.as_slice())?
     assert(FileDecoder.open("truncated.wav").is_err())?
+}
+
+#[skip_if(arch: "wasm32")]
+test "bounded FLAC file decode, seek and looping match the in-memory decoder" {
+    let encoded: [u8; 16888] = embed("fixtures/stream_stereo.flac")
+    std.fs.write("stream.flac", encoded.to_list().as_slice())?
+    let expected = flac.decode_flac(encoded.to_list().as_slice())?
+    let mut reader = FileDecoder.open("stream.flac")?
+    assert_eq(reader.channels(), expected.channels)?
+    assert_eq(reader.sample_rate(), expected.sample_rate)?
+    assert_eq(reader.frame_count(), 11025)?
+    let mut out = List<f32>.with_capacity(1500)
+    let mut frame = 0 as usize
+    loop {
+        let n = reader.read(&mut out, 751)?
+        if n == 0 {
+            break
+        }
+        for i in 0 as usize..n * 2 {
+            assert(out[i] == expected.samples[frame * 2 + i])?
+        }
+        frame += n
+    }
+    assert_eq(frame, 11025)?
+    reader.seek(4512)?
+    assert_eq(reader.read(&mut out, 700)?, 700)?
+    for i in 0 as usize..1400 {
+        assert(out[i] == expected.samples[9024 + i])?
+    }
+    reader.seek(11024)?
+    assert_eq(reader.read(&mut out, 2, looping: true)?, 2)?
+    assert_eq(out[0], expected.samples[22048])?
+    assert_eq(out[1], expected.samples[22049])?
+    assert_eq(out[2], expected.samples[0])?
+    assert_eq(out[3], expected.samples[1])?
+    assert_eq(reader.position(), 1)?
+    assert(reader.seek(11026).is_err())?
+    assert_eq(reader.position(), 1)?
+    drop(reader)
+    std.fs.remove_file("stream.flac")?
 }

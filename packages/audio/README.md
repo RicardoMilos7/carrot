@@ -123,10 +123,14 @@ target/carrot_test_driver check_audio
 
 ### Streaming from a file
 
-For long native WAV sources, use `FileDecoder` on a producer thread rather
+For long native WAV and FLAC sources, use `FileDecoder` on a producer thread rather
 than loading the entire song with `decode_file`. The decoder works at the
 source sample rate, writes finite interleaved `f32` samples, and retains only
-32 KiB of encoded scratch regardless of WAV duration. The caller can keep
+32 KiB of encoded scratch regardless of WAV duration. FLAC retains a bounded
+encoded frame (at most 16 MiB), one decoded block (at most 65,535 frames ×
+8 channels), and at most 4,096 seek points. Accurate FLAC seeks verify frame
+headers and CRC; without a seek table, backwards seeks replay from the beginning.
+FLAC streams with unknown duration are scanned at open. The caller can keep
 one output list and reuse its allocation. A read is bounded to 16,384 frames.
 
 ```carrot
@@ -146,5 +150,5 @@ Reads distinguish errors from short/zero EOF; a looping read wraps at the
 exact source-frame boundary. Stop requesting blocks to cancel a producer.
 These are synchronous seekable-file APIs, not real-time audio callbacks.
 Use the ring-buffer APIs to deliver decoded PCM to the device.
-Compressed streaming is a separate capability; unsupported sources return
+Other compressed codecs are not yet supported; unsupported sources return
 an error rather than invoking the unbounded whole-file decoder.
