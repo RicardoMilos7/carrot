@@ -399,6 +399,47 @@ linking it into the library; the additive `WGPUInstanceExtras` fields
 it. Without DXC the adapter reports ray-query support as unavailable and the
 ray tests report a clear skip/error naming DXC and SM6.5.
 
+
+### Read depth texels on OpenGL as well as native WebGPU backends
+
+`AdapterInfo.supports_depth_texture_load()`, `Adapter.supports_depth_texture_load()`
+and `Device.supports_depth_texture_load()` expose the conservative backend
+capability for WGSL `textureLoad` of `texture_depth_2d`. The current OpenGL
+GLSL translation rejects that operation even on adapters supporting depth
+attachments and comparison sampling. Vulkan, Metal, DX12 and browser WebGPU
+retain the ordinary direct-depth shader path; unknown identities fail closed.
+Choose the shader once when setting up the renderer.
+
+On GL, render a depth-tested prepass into an ordinary linear `Rgba8Unorm`
+color attachment alongside the real depth attachment. Write fragment depth
+using the following packing function (the same culling, masking/discards,
+viewport and depth test as the main pass). Clear to white for depth 1, use
+replace blending, and sample the color texture with `textureLoad`, not
+filtered sampling or sRGB conversion.
+
+```wgsl
+fn pack_depth(z: f32) -> vec4f {
+    let bits = min(16777215u, u32(round(clamp(z, 0.0, 1.0) * 16777215.0)));
+    let rgb = vec3u((bits >> 16u) & 255u, (bits >> 8u) & 255u, bits & 255u);
+    return vec4f(vec3f(rgb) / 255.0, 1.0);
+}
+fn unpack_depth(rgba: vec4f) -> f32 {
+    let rgb = vec3u(round(rgba.rgb * 255.0));
+    return f32((rgb.x << 16u) | (rgb.y << 8u) | rgb.z) / 16777215.0;
+}
+```
+
+This explicit fallback preserves the same normalized depth to 24-bit
+precision and avoids an invalid GL depth texture load. It is not a copy of an
+already rendered depth buffer: applications must emit matching geometry to
+produce it (or use an additional matching color target). Hardware depth tests
+still decide visibility. Comparison samplers remain an independent feature;
+this capability does not disable them. The real `depth-tested packed color
+fallback matches direct depth loads when available` package test checks
+near/far overlap and four readback texels, plus direct depth load where
+supported. On GL it requires the packed path and checks that an unsupported
+direct pipeline is rejected rather than rendering silently wrong depth.
+
 `Features` maps the applicable WebGPU and `WGPUNativeFeature_*` bits, including
 subgroups, texture and buffer binding arrays, pipeline statistics queries,
 polygon line/point modes, conservative rasterization, clear texture, multiview,
