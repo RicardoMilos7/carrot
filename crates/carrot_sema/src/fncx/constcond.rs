@@ -9,8 +9,8 @@ use carrot_tir::{self as tir, ExprKind as K, Ty};
 use carrot_tir::visit::has_const_condition_prefix;
 
 impl FnCx<'_> {
-    /// Wraps `cond` in [`tir::ExprKind::ConstCond`] when it has a compile-time condition or a short-circuit prefix. Other conditions are
-    /// returned as it is, and the `if` is an ordinary run-time `if`.
+    /// Marks a compile-time condition or a potentially decisive compile-time short-circuit prefix.
+    /// Other conditions remain ordinary run-time conditions.
     pub(super) fn mark_const_condition(&self, cond: tir::Expr) -> tir::Expr {
         if !has_const_condition_prefix(&cond) {
             return cond;
@@ -18,8 +18,6 @@ impl FnCx<'_> {
         let (ty, span) = (cond.ty.clone(), cond.span);
         mk(K::ConstCond(Box::new(cond)), ty, span)
     }
-
-
 }
 
 impl FnCx<'_> {

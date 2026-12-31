@@ -34,3 +34,18 @@ fn main() {
     })
     println(success.unwrap())
 }
+
+
+fn owning(some: bool): Option<String> {
+    Option.Some(1).and_then(|_: i32| {
+        let scratch = "owned cleanup".to_string()
+        let input: Option<String> = if some { Option.Some("yes".to_string()) } else { Option.None }
+        let text = input?
+        Option.Some(text + scratch.as_str())
+    })
+}
+
+test "inferred Option propagation drops owned locals and preserves concrete payloads" {
+    assert(owning(false).is_none())?
+    assert_eq(owning(true).unwrap(), "yesowned cleanup".to_string())?
+}

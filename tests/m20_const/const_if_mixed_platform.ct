@@ -1,0 +1,21 @@
+//@ run
+//> portable
+
+priv use std.channel.Channel
+
+fn choose(background: bool): i32 {
+    if target.arch == target.Arch.Wasm32 || !background {
+        1
+    } else {
+        let queue = Channel<i32>.bounded(1)
+        queue.send(2).unwrap()
+        queue.recv().unwrap()
+    }
+}
+
+fn main() {
+    assert_eq(choose(false), 1)
+    let expected = if target.arch == target.Arch.Wasm32 { 1 } else { 2 }
+    assert_eq(choose(true), expected)
+    println("portable")
+}

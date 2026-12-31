@@ -45,6 +45,8 @@ PROGRAMS = (
     "m19_operators/arith_ops.ct",
     "m19_operators/index_closure.ct",
     "m20_const/const_values.ct",
+    "m20_const/const_if_short_circuit.ct",
+    "m20_const/const_if_mixed_platform.ct",
     "m20_const/static_values.ct",
     "m21_reflect/annotations.ct",
     "m21_reflect/reflect_construct.ct",
