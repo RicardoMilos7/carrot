@@ -53,7 +53,13 @@ quiet and do not probe the optional providers.
 For strict typography, call `Font.system_checked(size)` before launching; it
 returns a native face or an explicit error instead of silently selecting the
 bitmap. `Font.system(size).is_native()` also distinguishes native from fallback.
-System-font tests need a fixed font/provider environment, unlike embedded-font
+When using `TextFace.System`, Regular, Medium and SemiBold all request native
+faces. Fontconfig matches weight on Linux, and Windows prefers installed Segoe
+UI Semibold. If a matching face or a weighted script fallback is unavailable,
+native Regular preserves shaping and glyph coverage instead of substituting an
+embedded font that may not cover the script. Only missing native providers
+select the embedded Carrot Sans face. System-font tests need a fixed
+font/provider environment, unlike embedded-font
 pixel goldens. See [native text setup](../desktop/#native-text-providers).
 
 ## Draw in the space you receive

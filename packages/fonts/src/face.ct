@@ -6,6 +6,7 @@ priv use unicode
 priv use bitmap.empty_bitmap
 priv use fonts.{Bitmap, ColorBitmap, FontDesignMetrics, FontError, FontInfo, FontMetrics, Glyph, GlyphRun, Hinting}
 priv use native.{NativeFace, Shape}
+priv use sans.SansWeight
 
 priv const SLOT_MASK: u64 = 0xFFFFFFFF
 priv const NO_MARK_MATCH: u32 = 0xFFFFFFFF
@@ -36,15 +37,19 @@ Face {
         }
     }
 
-    fn system(size: f64): Face {
-        match Face.system_checked(size) {
+    fn system(size: f64, weight: SansWeight = SansWeight.Regular): Face {
+        match Face.system_checked(size, weight) {
             Result.Ok(face) => face,
             Result.Err(_) => Face.fallback(size),
         }
     }
 
-    fn system_checked(size: f64): Result<Face, FontError> {
-        open_face(Option.None, size, 0)
+    fn system_checked(size: f64, weight: SansWeight = SansWeight.Regular): Result<Face, FontError> {
+        match open_face(Option.None, size, 0, weight) {
+            Result.Ok(face) => Result.Ok(face),
+            Result.Err(_) if weight != SansWeight.Regular => open_face(Option.None, size, 0),
+            Result.Err(reason) => Result.Err(reason),
+        }
     }
 
     fn load_index(bytes: [u8], size: f64, face_index: u32): Result<Face, FontError> {
@@ -385,9 +390,12 @@ priv fn append_item(
     (start_width + out.width as f64 / 64.0, ascent, descent)
 }
 
-priv fn open_face(bytes: Option<[u8]>, size: f64, face_index: u32): Result<Face, FontError> {
+priv fn open_face(bytes: Option<[u8]>, size: f64, face_index: u32, weight: SansWeight = SansWeight.Regular): Result<
+    Face,
+    FontError,
+> {
     let scale = (size * 64.0).round() as i32
-    let native = match NativeFace.open(bytes, scale, 0, face_index) {
+    let native = match NativeFace.open(bytes, scale, 0, face_index, weight) {
         Result.Ok(n) => n,
         Result.Err(status) => {
             return Result.Err(
