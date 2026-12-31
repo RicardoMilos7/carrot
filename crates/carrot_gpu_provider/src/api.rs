@@ -133,7 +133,7 @@ fn install_simulator_icb_guard() {
     type Imp = *const c_void;
 
     #[link(name = "objc")]
-    extern "C" {
+    unsafe extern "C" {
         fn objc_getClass(name: *const c_char) -> ObjcId;
         fn sel_registerName(name: *const c_char) -> Sel;
         fn class_getInstanceMethod(class: ObjcId, selector: Sel) -> *mut c_void;
