@@ -1,5 +1,5 @@
 //! Meshes with normals and texture coordinates, materials, textures and images, all still in glTF's own terms.
-priv use document.{Document, Opened, find_asset, open}
+priv use document.{Document, Opened, TransformJson, find_asset, open}
 priv use document.Image as ImageJson
 priv use document.Material as MaterialJson
 priv use document.Primitive as PrimitiveJson
@@ -106,23 +106,79 @@ enum AlphaMode : Copy, Clone, Eq, Debug {
     Blend,
 }
 
+/// The independent KHR_texture_transform of a texture reference. The order
+/// is scale, rotate (radians), then offset, in glTF's top-left image UVs.
+/// ```
+/// use gltf.TextureTransform
+/// assert_eq(TextureTransform.new().apply([0.25, 0.75]), [0.25, 0.75])
+/// ```
+struct TextureTransform : Copy, Clone, Eq, Debug {
+    offset: [f32; 2],
+    scale: [f32; 2],
+    rotation: f32,
+}
+TextureTransform {
+    /// Identity transform, equivalent to omitting KHR_texture_transform.
+    /// ```
+    /// use gltf.TextureTransform
+    /// assert_eq(TextureTransform.new().scale, [1.0, 1.0])
+    /// ```
+    fn new(): TextureTransform {
+        TextureTransform { offset: [0.0; 2], scale: [1.0; 2], rotation: 0.0 }
+    }
+    /// Transform a local texture coordinate before sampling its image.
+    /// ```
+    /// use gltf.TextureTransform
+    /// let t = TextureTransform { offset: [0.25, 0.5], scale: [2.0, -1.0], rotation: 0.0 }
+    /// assert_eq(t.apply([0.25, 0.25]), [0.75, 0.25])
+    /// ```
+    fn apply(&self, uv: [f32; 2]): [f32; 2] {
+        let u = uv[0] * self.scale[0]
+        let v = uv[1] * self.scale[1]
+        let c = self.rotation.cos()
+        let s = self.rotation.sin()
+        [self.offset[0] + c * u - s * v, self.offset[1] + s * u + c * v]
+    }
+}
+
 /// A texture used by a material, and the texture coordinate set that it samples.
+/// ```
+/// use gltf.{TextureRef, TextureTransform}
+/// let t = TextureRef { texture: 0, texcoord: 1, base_texcoord: 0, override_texcoord: Option.Some(1), transform: TextureTransform.new() }
+/// assert_eq(t.transform.apply([0.5, 0.25]), [0.5, 0.25])
+/// ```
 struct TextureRef : Copy, Clone, Eq, Debug {
     /// An index into `Model.textures`.
     texture: usize,
-    /// An index into `Primitive.texcoords`. Every primitive with the material has this set.
+    /// Effective index into `Primitive.texcoords`, including an extension override.
+    /// Every primitive with the material has this set.
     texcoord: usize,
+    /// The original texCoord from the core texture reference (default zero).
+    base_texcoord: usize,
+    /// KHR_texture_transform.texCoord, when the extension supplied an override.
+    override_texcoord: Option<usize>,
+    transform: TextureTransform,
 }
 
 /// A metallic-roughness material. Each texture multiplies its factor.
+/// When `unlit`, use the base color/texture and vertex color without lighting.
+/// ```
+/// use gltf.Material
+/// let m = Material.new()
+/// assert(!m.unlit && m.emissive_strength == 1.0)
+/// ```
 struct Material : Clone {
     name: Option<String>,
     /// Linear RGBA.
     base_color: [f32; 4],
     metallic: f32,
     roughness: f32,
-    /// Linear RGB.
+    /// Core linear RGB emissive factor.
     emissive: [f32; 3],
+    /// KHR_materials_emissive_strength, a nonnegative finite HDR multiplier.
+    emissive_strength: f32,
+    /// KHR_materials_unlit. Base color and alpha coverage remain in effect.
+    unlit: bool,
     alpha_mode: AlphaMode,
     /// Used only by `AlphaMode.Mask`.
     alpha_cutoff: f32,
@@ -222,6 +278,8 @@ Material {
             metallic: 1.0,
             roughness: 1.0,
             emissive: [0.0, 0.0, 0.0],
+            emissive_strength: 1.0,
+            unlit: false,
             alpha_mode: AlphaMode.Opaque,
             alpha_cutoff: 0.5,
             double_sided: false,
@@ -233,6 +291,22 @@ Material {
             occlusion_strength: 1.0,
             emissive_texture: Option.None,
         }
+    }
+
+    /// Linear HDR emissive color before multiplication by the emissive texture.
+    /// ```
+    /// use gltf.Material
+    /// let mut m = Material.new()
+    /// m.emissive = [0.25, 0.5, 1.0]
+    /// m.emissive_strength = 4.0
+    /// assert_eq(m.emission(), [1.0, 2.0, 4.0])
+    /// ```
+    fn emission(&self): [f32; 3] {
+        [
+            self.emissive[0] * self.emissive_strength,
+            self.emissive[1] * self.emissive_strength,
+            self.emissive[2] * self.emissive_strength,
+        ]
     }
 
     // Every texture reference, for checking.
@@ -734,17 +808,47 @@ priv fn factor(value: Option<f32>, fallback: f32, high: f32): Result<f32, GltfEr
     Result.Ok(v)
 }
 
-priv fn reference(index: usize, texcoord: usize, textures: usize): Result<Option<TextureRef>, GltfError> {
-    if index >= textures || texcoord >= MAX_TEXCOORD_SETS {
+priv fn reference(index: usize, texcoord: usize, textures: usize, extension: TransformJson): Result<
+    Option<TextureRef>,
+    GltfError,
+> {
+    let effective = extension.texcoord.unwrap_or(texcoord)
+    if index >= textures || texcoord >= MAX_TEXCOORD_SETS || effective >= MAX_TEXCOORD_SETS {
         return Result.Err(invalid("material texture or texture coordinate index"))
     }
-    Result.Ok(Option.Some(TextureRef { texture: index, texcoord }))
+    for value in [
+        extension.offset[0],
+        extension.offset[1],
+        extension.scale[0],
+        extension.scale[1],
+        extension.rotation,
+    ] {
+        if !value.is_finite() {
+            return Result.Err(invalid("non-finite texture transform"))
+        }
+    }
+    Result.Ok(Option.Some(TextureRef {
+            texture: index,
+            texcoord: effective,
+            base_texcoord: texcoord,
+            override_texcoord: extension.texcoord,
+            transform: TextureTransform {
+                offset: extension.offset,
+                scale: extension.scale,
+                rotation: extension.rotation,
+            },
+        }))
 }
 
 priv fn read_material(source: &MaterialJson, textures: usize): Result<Material, GltfError> {
     let mut out = Material.new()
     out.name = source.name.clone()
     out.double_sided = source.double_sided
+    out.unlit = source.extensions.unlit.present
+    if out.unlit && source.extensions.emission.present {
+        return Result.Err(invalid("KHR_materials_unlit excludes KHR_materials_emissive_strength"))
+    }
+    out.emissive_strength = factor(Option.Some(source.extensions.emission.strength), 1.0, f32.MAX)?
     if let Option.Some(pbr) = source.pbr.clone() {
         if let Option.Some(values) = pbr.color {
             if values.len() != 4 {
@@ -757,10 +861,10 @@ priv fn read_material(source: &MaterialJson, textures: usize): Result<Material, 
         out.metallic = factor(pbr.metallic, 1.0, 1.0)?
         out.roughness = factor(pbr.roughness, 1.0, 1.0)?
         if let Option.Some(t) = pbr.color_texture {
-            out.base_color_texture = reference(t.index, t.texcoord, textures)?
+            out.base_color_texture = reference(t.index, t.texcoord, textures, t.extensions.transform)?
         }
         if let Option.Some(t) = pbr.metallic_roughness_texture {
-            out.metallic_roughness_texture = reference(t.index, t.texcoord, textures)?
+            out.metallic_roughness_texture = reference(t.index, t.texcoord, textures, t.extensions.transform)?
         }
     }
     if let Option.Some(values) = source.emissive_factor.clone() {
@@ -781,18 +885,18 @@ priv fn read_material(source: &MaterialJson, textures: usize): Result<Material, 
     }
     out.alpha_cutoff = factor(source.alpha_cutoff, 0.5, f32.MAX)?
     if let Option.Some(t) = source.normal {
-        out.normal_texture = reference(t.index, t.texcoord, textures)?
+        out.normal_texture = reference(t.index, t.texcoord, textures, t.extensions.transform)?
         out.normal_scale = t.scale.unwrap_or(1.0)
         if !out.normal_scale.is_finite() {
             return Result.Err(invalid("material factor range"))
         }
     }
     if let Option.Some(t) = source.occlusion {
-        out.occlusion_texture = reference(t.index, t.texcoord, textures)?
+        out.occlusion_texture = reference(t.index, t.texcoord, textures, t.extensions.transform)?
         out.occlusion_strength = factor(t.strength, 1.0, 1.0)?
     }
     if let Option.Some(t) = source.emissive {
-        out.emissive_texture = reference(t.index, t.texcoord, textures)?
+        out.emissive_texture = reference(t.index, t.texcoord, textures, t.extensions.transform)?
     }
     Result.Ok(out)
 }

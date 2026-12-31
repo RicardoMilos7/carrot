@@ -320,3 +320,77 @@ test "malformed color attributes are rejected rather than read past validated ra
     assets[0].bytes[131] = 127
     assert(load_model(json.as_bytes(), &assets).is_err())?
 }
+
+priv fn extension_asset(): [u8] {
+    embed("fixtures/material-extensions.glb")
+}
+priv fn close_uv(actual: [f32; 2], wanted: [f32; 2]): bool {
+    (actual[0] - wanted[0]).abs() < 0.000001 && (actual[1] - wanted[1]).abs() < 0.000001
+}
+
+test "a GLB accepts required material extensions and independent texture transforms" {
+    let model = load_model(extension_asset(), &List<Asset>.new())?
+    let leaf = &model.materials[0]
+    let unlit = &model.materials[1]
+    let plain = &model.materials[2]
+    assert(!leaf.unlit && unlit.unlit && !plain.unlit)?
+    assert_eq((unlit.alpha_mode, unlit.alpha_cutoff), (AlphaMode.Mask, 0.6))?
+    assert(unlit.base_color_texture.is_some())?
+    assert_eq((leaf.emissive_strength, plain.emissive_strength), (8.0, 1.0))?
+    assert(same(leaf.emissive, [0.25, 0.5, 1.0]))?
+    assert(same(leaf.emission(), [2.0, 4.0, 8.0]))?
+    assert(same(plain.emission(), [0.0; 3]))?
+    assert_eq((leaf.alpha_mode, leaf.alpha_cutoff), (AlphaMode.Mask, 0.4))?
+    assert_eq(model.meshes[0].primitives[0].texcoords.len(), 2)?
+    let base = leaf.base_color_texture.unwrap()
+    assert_eq((base.texture, base.base_texcoord, base.texcoord, base.override_texcoord), (0, 0, 1, Option.Some(1)))?
+    assert(close_uv(base.transform.apply([0.25, 0.5]), [0.75, 1.0]))?
+    let mr = leaf.metallic_roughness_texture.unwrap()
+    assert_eq((mr.texture, mr.texcoord, mr.override_texcoord), (0, 0, Option.None))?
+    assert(close_uv(mr.transform.apply([0.25, 0.5]), [1.25, 2.5]))?
+    assert_eq(leaf.normal_scale, 0.75)?
+    assert(close_uv(leaf.normal_texture.unwrap().transform.apply([0.25, 0.5]), [0.5, -0.25]))?
+    assert_eq(leaf.occlusion_strength, 0.25)?
+    assert(close_uv(leaf.occlusion_texture.unwrap().transform.apply([0.25, 0.5]), [-0.5, 1.5]))?
+    assert(close_uv(leaf.emissive_texture.unwrap().transform.apply([0.25, 0.5]), [0.25, 0.5]))?
+    let animated = animated.load_animated(extension_asset(), &List<Asset>.new())?
+    assert(animated.materials[1].unlit)?
+    assert(same(animated.materials[0].emission(), [2.0, 4.0, 8.0]))?
+}
+
+test "material extensions retain defaults and reject invalid metadata or required unknown names" {
+    let data = extension_asset()
+    let length = (data[12] as usize) | ((data[13] as usize) << 8)
+    let json = str
+        .from_utf8(data[20..20 + length])
+        .unwrap()
+        .replace("\"buffers\":[{{", "\"buffers\":[{{\"uri\":\"material.bin\",")
+    let assets = List<Asset>.from(
+        [Asset { uri: "material.bin".to_string(), bytes: data[28 + length..data.len()].to_list() }],
+    )
+    let required = "\"extensionsRequired\":[\"KHR_texture_transform\",\"KHR_materials_unlit\",\"KHR_materials_emissive_strength\"]"
+    // The same known payloads work as optional extensions, with unknown ones ignored.
+    let optional = json.replace(required, "\"extensionsRequired\":[]")
+    let model = load_model(optional.as_bytes(), &assets)?
+    assert(model.materials[1].unlit && model.materials[0].emissive_strength == 8.0)?
+    let model = load_model(json.replace("\"emissiveStrength\":8", "").as_bytes(), &assets)?
+    assert_eq(model.materials[0].emissive_strength, 1.0)?
+    let model = load_model(json.replace("\"emissiveStrength\":8", "\"emissiveStrength\":0").as_bytes(), &assets)?
+    assert(same(model.materials[0].emission(), [0.0; 3]))?
+    bad_color(json.as_str(), &assets, required, "\"extensionsRequired\":[\"EXAMPLE_vendor_note\"]", "extension")?
+    bad_color(json.as_str(), &assets, "\"emissiveStrength\":8", "\"emissiveStrength\":-1", "factor range")?
+    bad_color(
+        json.as_str(),
+        &assets,
+        "\"extensions\":{{\"KHR_materials_emissive_strength\"",
+        "\"extensions\":{{\"KHR_materials_unlit\":{{}},\"KHR_materials_emissive_strength\"",
+        "excludes",
+    )?
+    bad_color(json.as_str(), &assets, "\"emissiveStrength\":8", "\"emissiveStrength\":1e100", "JSON")?
+    bad_color(json.as_str(), &assets, "\"emissiveStrength\":8", "\"emissiveStrength\":null", "JSON")?
+    bad_color(json.as_str(), &assets, "\"KHR_materials_unlit\":{{}}", "\"KHR_materials_unlit\":true", "JSON")?
+    bad_color(json.as_str(), &assets, "\"scale\":[2,-1]", "\"scale\":[2]", "JSON")?
+    bad_color(json.as_str(), &assets, "\"offset\":[0.25,0.5]", "\"offset\":[0,1e100]", "JSON")?
+    bad_color(json.as_str(), &assets, "\"texCoord\":1", "\"texCoord\":2", "lacks")?
+    bad_color(json.as_str(), &assets, "\"texCoord\":1", "\"texCoord\":8", "texture coordinate index")?
+}

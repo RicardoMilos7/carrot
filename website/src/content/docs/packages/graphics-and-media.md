@@ -120,6 +120,34 @@ fn vertex_tint(mesh: &Primitive, vertex: usize): [f32; 4] {
 }
 ```
 
+## Use glTF material extensions
+
+`load_model` and `load_animated` support the Khronos texture transform, unlit
+and emissive-strength extensions. `TextureRef.texcoord` selects the effective
+UV set, including an override, and `TextureRef.transform.apply(uv)` applies
+scale, rotation in radians, then offset. Each material's five texture references
+have their own transform; coordinates remain top-left-origin glTF UVs.
+
+A renderer uses `Material.unlit` to disable illumination without removing base
+color, vertex color or alpha coverage. `Material.emission()` provides linear
+HDR emission from the core factor and `emissive_strength` before the emissive
+texture. The unlit and emissive-strength extensions cannot coexist on a
+material. Supported extensions can be required; unknown required ones still
+fail, and optional unknown extension objects are ignored.
+
+```carrot
+use gltf.{Material, TextureTransform}
+
+fn example() {
+    let t = TextureTransform { offset: [0.25, 0.5], scale: [2.0, -1.0], rotation: 0.0 }
+    assert_eq(t.apply([0.25, 0.25]), [0.75, 0.25])
+    let mut m = Material.new()
+    m.emissive = [0.25, 0.5, 1.0]
+    m.emissive_strength = 4.0
+    assert_eq(m.emission(), [1.0, 2.0, 4.0])
+}
+```
+
 ## Load and sample an animated glTF scene
 
 `gltf.load_animated` returns typed channels (`TargetPath.Translation`, `Rotation`, `Scale` or

@@ -35,6 +35,7 @@ use model.{
     Sampler,
     Texture,
     TextureRef,
+    TextureTransform,
     Wrap,
     load_model,
 }
@@ -93,7 +94,9 @@ priv fn flat_only(doc: &Document): bool {
         }
     }
     for material in doc.materials.iter() {
-        if material.normal.is_some()
+        if material.extensions.unlit.present
+            || material.extensions.emission.strength != 1.0
+            || material.normal.is_some()
             || material.occlusion.is_some()
             || material.emissive.is_some()
             || material.emissive_factor.is_some()

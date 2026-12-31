@@ -1,5 +1,5 @@
 //! The accepted part of the glTF 2.0 JSON schema, and the bounded GLB, buffer and asset lookup.
-priv use std.serialize.{DeError, Deserialize, Deserializer, default, rename}
+priv use std.serialize.{DeError, Deserialize, Deserializer, default, rename, skip}
 priv use std.text.split_char
 
 priv use json
@@ -22,6 +22,7 @@ priv struct Document : Deserialize {
     #[default] animations: List<Animation>,
     #[default] skins: List<Skin>,
     #[default, rename("extensionsRequired")] required: List<String>,
+    #[default, rename("extensionsUsed")] used: List<String>,
 }
 
 priv struct Metadata : Deserialize {
@@ -99,6 +100,68 @@ priv struct Material : Deserialize {
     #[default, rename("emissiveFactor")] emissive_factor: Option<List<f32>>,
     #[default, rename("alphaMode")] alpha_mode: Option<String>,
     #[default, rename("alphaCutoff")] alpha_cutoff: Option<f32>,
+    #[default("plain_material_extensions")] extensions: MaterialExtensions,
+}
+
+// The unlit extension is an empty object. Reading it explicitly rejects null
+// and non-object values, while its missing-field default is distinguishable.
+priv struct UnlitFlag : Copy, Clone {
+    present: bool,
+}
+priv fn absent_unlit(): UnlitFlag {
+    UnlitFlag { present: false }
+}
+UnlitFlag : Deserialize {
+    fn deserialize<D: Deserializer>(d: &mut D): Result<UnlitFlag, DeError> {
+        d.begin_map()?
+        if d.has_next_map_entry()? {
+            return Result.Err(DeError.new("KHR_materials_unlit must be an empty object"))
+        }
+        d.end_map()?
+        Result.Ok(UnlitFlag { present: true })
+    }
+}
+priv fn one(): f32 {
+    1.0
+}
+priv fn present(): bool {
+    true
+}
+priv struct EmissiveExtension : Deserialize, Copy, Clone {
+    #[default("one"), rename("emissiveStrength")] strength: f32,
+    #[skip, default("present")] present: bool,
+}
+priv fn plain_emission(): EmissiveExtension {
+    EmissiveExtension { strength: 1.0, present: false }
+}
+priv struct MaterialExtensions : Deserialize, Copy, Clone {
+    #[default("absent_unlit"), rename("KHR_materials_unlit")] unlit: UnlitFlag,
+    #[default("plain_emission"), rename("KHR_materials_emissive_strength")] emission: EmissiveExtension,
+}
+priv fn plain_material_extensions(): MaterialExtensions {
+    MaterialExtensions { unlit: absent_unlit(), emission: plain_emission() }
+}
+
+priv fn zero_uv(): [f32; 2] {
+    [0.0, 0.0]
+}
+priv fn one_uv(): [f32; 2] {
+    [1.0, 1.0]
+}
+priv struct TransformJson : Deserialize, Copy, Clone {
+    #[default("zero_uv")] offset: [f32; 2],
+    #[default("one_uv")] scale: [f32; 2],
+    #[default] rotation: f32,
+    #[default, rename("texCoord")] texcoord: Option<usize>,
+}
+priv fn no_transform(): TransformJson {
+    TransformJson { offset: zero_uv(), scale: one_uv(), rotation: 0.0, texcoord: Option.None }
+}
+priv struct TextureExtensions : Deserialize, Copy, Clone {
+    #[default("no_transform"), rename("KHR_texture_transform")] transform: TransformJson,
+}
+priv fn plain_texture_extensions(): TextureExtensions {
+    TextureExtensions { transform: no_transform() }
 }
 
 priv struct Pbr : Deserialize, Clone {
@@ -112,18 +175,21 @@ priv struct Pbr : Deserialize, Clone {
 priv struct TextureInfo : Deserialize, Copy, Clone {
     index: usize,
     #[default, rename("texCoord")] texcoord: usize,
+    #[default("plain_texture_extensions")] extensions: TextureExtensions,
 }
 
 priv struct NormalInfo : Deserialize, Copy, Clone {
     index: usize,
     #[default, rename("texCoord")] texcoord: usize,
     #[default] scale: Option<f32>,
+    #[default("plain_texture_extensions")] extensions: TextureExtensions,
 }
 
 priv struct OcclusionInfo : Deserialize, Copy, Clone {
     index: usize,
     #[default, rename("texCoord")] texcoord: usize,
     #[default] strength: Option<f32>,
+    #[default("plain_texture_extensions")] extensions: TextureExtensions,
 }
 
 priv struct Texture : Deserialize {
@@ -227,6 +293,90 @@ priv struct Opened {
 }
 
 // Parse a glTF or GLB container and resolve every buffer, within the package's limits.
+// Supported names are shared by required-extension validation and optional
+// metadata filtering. Unknown required names are never removed from the list.
+priv fn supported_extension(name: str): bool {
+    name == "KHR_texture_transform" || name == "KHR_materials_unlit" || name == "KHR_materials_emissive_strength"
+}
+
+// The normal typed parser is fast and strict. Its fallback is used only when
+// optional unknown extensions need ignoring; the bounded DOM verifies syntax
+// and duplicate keys before re-emitting exactly the core data and known extension
+// objects. Other unknown schema fields still fail the typed parser.
+priv fn known_json(value: &json.Value, out: &mut String): Result<(), DeError> {
+    match *value {
+        json.Value.Null => out.push_str("null"),
+        json.Value.Bool(flag) => out.push_str(if flag { "true" } else { "false" }),
+        json.Value.Number(number) => out.push_str(number.text()),
+        json.Value.String(text) => out.push_str(json.to_string(&text)?.as_str()),
+        json.Value.Array(items) => {
+            out.push('[')
+            for i in 0..items.len() {
+                if i != 0 {
+                    out.push(',')
+                }
+                known_json(&items[i], out)?
+            }
+            out.push(']')
+        }
+        json.Value.Object(entries) => {
+            out.push('{')
+            let mut first = true
+            for (key, item) in entries.iter() {
+                if key.as_str() == "extensions" {
+                    let Option.Some(extensions) = item.as_object() else {
+                        return Result.Err(DeError.new("extensions must be an object"))
+                    }
+                    let mut known = String.new()
+                    for (name, data) in extensions.iter() {
+                        if data.kind() != json.ValueKind.Object {
+                            return Result.Err(DeError.new("extension must be an object"))
+                        }
+                        if supported_extension(name.as_str()) {
+                            if !known.is_empty() {
+                                known.push(',')
+                            }
+                            known.push_str(json.to_string(&name)?.as_str())
+                            known.push(':')
+                            known_json(&data, &mut known)?
+                        }
+                    }
+                    if known.is_empty() {
+                        continue
+                    }
+                    if !first {
+                        out.push(',')
+                    }
+                    out.push_str("\"extensions\":{{")
+                    out.push_str(known.as_str())
+                    out.push('}')
+                } else {
+                    if !first {
+                        out.push(',')
+                    }
+                    out.push_str(json.to_string(&key)?.as_str())
+                    out.push(':')
+                    known_json(&item, out)?
+                }
+                first = false
+            }
+            out.push('}')
+        }
+    }
+    Result.Ok(())
+}
+priv fn parse_document(text: str): Result<Document, GltfError> {
+    if let Result.Ok(doc) = json.from_str<Document>(text) {
+        return Result.Ok(doc)
+    }
+    let raw = json.Document
+        .parse_with_limits(text, json.Limits.new(1024 * 1024, 100, 100000))
+        .map_err(|_| invalid("JSON schema or unsupported fields"))?
+    let mut filtered = String.new()
+    known_json(raw.root(), &mut filtered).map_err(|_| invalid("JSON schema or invalid extensions"))?
+    json.from_str<Document>(filtered.as_str()).map_err(|_| invalid("JSON schema or unsupported fields"))
+}
+
 priv fn open(data: [u8], assets: &List<Asset>): Result<Opened, GltfError> {
     let mut json_bytes = data
     let mut bin = data[0..0]
@@ -258,15 +408,12 @@ priv fn open(data: [u8], assets: &List<Asset>): Result<Opened, GltfError> {
         return Result.Err(invalid("JSON or asset limit"))
     }
     let doc = match str.from_utf8(json_bytes) {
-        Result.Ok(value) => match json.from_str<Document>(value) {
-            Result.Ok(parsed) => parsed,
-            Result.Err(_) => return Result.Err(invalid("JSON schema or unsupported fields")),
-        }
+        Result.Ok(value) => parse_document(value)?,
         Result.Err(_) => return Result.Err(invalid("JSON is not UTF-8")),
     }
     if doc.asset.version.as_str() != "2.0"
         || doc.asset.minimum.is_some() && doc.asset.minimum.clone().unwrap().as_str() != "2.0"
-        || !doc.required.is_empty()
+        || doc.required.iter().any(|name| !supported_extension(name.as_str()) || !doc.used.contains(name))
         || doc.scene >= doc.scenes.len()
         || doc.nodes.len() > 4096
         || doc.buffers.len() > 128 {

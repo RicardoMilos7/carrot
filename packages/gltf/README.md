@@ -6,8 +6,9 @@ every returned list and string, so the input bytes and asset list may be
 dropped after loading. They do not open files, make network requests, or create
 GPU resources. Supply an explicit asset list for external relative buffers and
 images; the embedded GLB BIN chunk needs no separate asset. This is not a full
-glTF implementation: sparse accessors, `data:` URIs, extensions and `extras`
-are errors.
+glTF implementation: sparse accessors, `data:` URIs, `extras`, and unknown
+required extensions are errors. Optional unknown extension objects are ignored
+so a core representation remains usable.
 
 There are three loaders with the same input and limits:
 
@@ -63,6 +64,27 @@ texture componentwise, including alpha for a masked or blended material.
 Other sets are returned for applications that use them. Gaps, mismatched
 counts, invalid normalization/stride and nonfinite or out-of-range values are
 rejected; the flattened loader refuses per-vertex color.
+
+### Material extensions
+
+`KHR_texture_transform` is preserved on each individual material texture
+reference, including base color, metallic-roughness, normal, occlusion and
+emissive. `TextureRef.texcoord` is the effective UV set, `base_texcoord` the
+core fallback, `override_texcoord` the optional extension override, and
+`transform.apply(uv)` applies scale, then rotation in radians, then offset in
+glTF's top-left image UV coordinates. Negative scales are allowed. The loader
+checks the transform and the effective referenced UV set, including overrides.
+
+`KHR_materials_unlit` sets `Material.unlit`: use the material's base color,
+base texture and vertex color without illumination, retaining alpha coverage.
+`KHR_materials_emissive_strength` supplies `Material.emissive_strength` (1 by
+default), and `Material.emission()` multiplies the core linear emissive factor
+without clipping to an LDR range. A renderer multiplies the result by the
+emissive texture. These extensions are mutually exclusive on a material as
+required by the Khronos specification. Both rich loaders accept each supported
+extension as optional or required; the flattened loader refuses material
+extensions it cannot represent. This is model metadata, not an automatic
+shader implementation.
 
 Decode an image with the `images` package: `images.decode(image.bytes.as_slice())`.
 Base color and emissive images are sRGB; the others are linear. A texture without
