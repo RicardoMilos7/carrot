@@ -68,3 +68,33 @@ Lua errors include tracebacks. The optional native worker bridge lets Lua
 call a registered Carrot executable; worker panics and timeouts become Lua
 errors without ending the host. Only evaluate source and register native
 workers you trust; process isolation here is not a security sandbox.
+
+### Large owned byte payloads in browser Wasm
+
+The `browser` package's `BulkUpload` and `BulkDownload` transfer a bounded snapshot
+in chunks of at most 256 KiB through the explicit, registered callback protocol.
+The JavaScript companion `packages/javascript/browser/bulk.mjs` exports
+`bulkFunctions(prefix, {maxBytes, maxTransfers, receive, provide})`.
+It reserves the caller's declared total, enforces both byte and transfer quotas
+per instance, rejects out-of-order chunks, and publishes only a completed upload.
+Use `append` or `read` once per presentation frame if an application needs to remain
+responsive. Dropping a transfer or calling `cancel` discards unfinished work.
+
+```carrot
+use browser
+
+fn main() {
+    if browser.available() {
+        browser.upload_bytes("app", "hello".as_bytes(), 8 * 1024 * 1024).unwrap()
+        let copy = browser.download_bytes("app", "snapshot".as_bytes(), 8 * 1024 * 1024).unwrap()
+        println(copy.len())
+    }
+}
+```
+
+Register the matching host callbacks before executing the guest. The receiver
+gets a complete owned byte array, and the provider returns a snapshot within the
+requested limit. The adapter is synchronous per chunk (it never waits on or
+re-enters Wasm for a Promise). It grants no storage, network or filesystem access.
+A successful transport commit does not guarantee independent browser storage
+quotas or durable persistence: your receiver must provide that policy.

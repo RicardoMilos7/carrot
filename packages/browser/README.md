@@ -68,3 +68,59 @@ module into bytes and pass those to `instantiate`.
 The [complete example](https://github.com/RicardoMilos7/carrot/tree/main/packages/browser/examples/web) exercises explicit exports, byte and text
 round trips, typed numbers, a genuinely pending Promise, and object ownership.
 Its verifier runs from either a browser page or Node against the emitted loader.
+
+## Bounded multipart byte transfers
+
+Use the companion `packages/javascript/browser/bulk.mjs` adapter if your application
+owns a larger snapshot, archive or texture. Register only its explicit capabilities
+in your instance's function registry:
+
+```javascript
+import {bulkFunctions} from "./bulk.mjs";
+import {instantiate} from "./app.mjs";
+
+let snapshot;
+const functions = bulkFunctions("app", {
+  maxBytes: 8 * 1024 * 1024,
+  maxTransfers: 2,
+  receive(bytes) { snapshot = bytes; },
+  provide(selector, limit) {
+    if (new TextDecoder().decode(selector) !== "checkpoint" ||
+        !snapshot || snapshot.length > limit) throw Error("No matching snapshot");
+    return snapshot;
+  },
+});
+const app = await instantiate("./app.wasm", {functions});
+```
+
+```carrot
+use browser
+
+fn main() {
+    if browser.available() {
+        let data = "example".as_bytes()
+        browser.upload_bytes("app", data, 8 * 1024 * 1024).unwrap()
+        let copy = browser.download_bytes("app", "checkpoint".as_bytes(), 8 * 1024 * 1024).unwrap()
+        println(copy.len())
+    }
+}
+```
+
+The convenience calls allocate the final output at most once and pass at most 256 KiB
+of data per call, plus the small header. The ordinary 1 MiB per-call guard is unchanged.
+For a frame-driven application, hold a `BulkUpload` or `BulkDownload` and append/read
+one chunk at a time; they are owned, non-cloneable resources. An upload's `commit()`
+publishes only when all bytes are acknowledged. A download's `finish()` releases its
+snapshot after all bytes are read. `cancel()` (or dropping the transfer) discards
+unfinished work; the host object table releases abandoned state on loader disposal.
+
+The adapter enforces the explicit byte budget across **all active transfers of each
+Wasm instance**, and a separate transfer-count quota (up to 32). Neither caller nor
+host may specify more than 256 MiB per instance. The download source is copied once
+when accepted to isolate the snapshot from application mutation; reads thereafter use
+bounded views. Host callbacks must be synchronous; this protocol never spins waiting
+for a Promise or enters the guest from a callback. Application storage publication,
+IndexedDB transactions, authentication, and browser quota policies remain the
+embedder's responsibility: the receive callback must publish atomically or reject
+without replacing its old object. An ordinary loader's other asynchronous capabilities
+retain their existing Pending/Ticket behavior.

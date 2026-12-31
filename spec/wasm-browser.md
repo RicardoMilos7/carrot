@@ -209,3 +209,32 @@ not that the Carrot compiler can emit callers for it.
 The [browser WebGPU backend](gpu-webgpu.md) uses the same loader and
 cooperative completion model. Its graphics and compute work is submitted
 to the browser's GPU implementation, not to WASI or a native provider.
+
+## WB11. Bounded multipart browser capabilities (#2320)
+
+The official `browser` package exposes BulkUpload, BulkDownload and convenience
+upload_bytes/download_bytes; `packages/javascript/browser/bulk.mjs` registers the
+explicit host operations for one application prefix. Ordinary calls retain WB's 1 MiB
+limit. Multipart data chunks are at most 256 KiB; caller and host separately declare
+their total cap (at most 256 MiB), and the host bounds the aggregate live reservation
+per Wasm instance and number of live transfers (at most 32).
+
+The host obtains instance-local ownership through the existing callback object table.
+Accepted transfers use non-recycled positive tokens, strict contiguous offsets and
+checked remaining sizes. The upload owns a single pre-sized buffer, and only a
+complete commit moves it to the synchronous receiver. A download owns one immutable
+snapshot and returns bounded views. A rejected/partial commit, malformed offset with
+a valid token, explicit cancel or successful finish releases the transfer. Guest
+owners are non-cloneable and cancel on drop; disposed loaders release object-table
+state, including abandoned transfers. Terminal host replies are consumed by the
+existing Pending API; the synchronous multipart adapter does not poll pending
+Promises or re-enter the guest. The caller chooses when to schedule the next chunk.
+A callback owns the object after successful commitment; storage quotas and atomic
+durable persistence are independent application policies.
+
+Tests: `tests/wasm_browser_compiler/bulk.ct` and `bulk_browser.mjs`, invoked for debug
+and release by `tests/check_wasm_browser_compiler.py`, use the actual compiled guest
+and generated loader in Node and a real browser. The independent JS oracle checks a
+4 MiB+ byte-exact upload and download, bounded linear chunk counts, quota refusal,
+incomplete commit, explicit and destructor cancellation, malformed offsets, and
+fresh loader-instance ownership.

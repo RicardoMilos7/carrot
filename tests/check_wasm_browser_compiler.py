@@ -279,6 +279,23 @@ def typed_interop(carrot, node, engine, browser, profile, cwd, env):
     in_browser(engine, browser, folder, script.name, expected, cwd, env)
 
 
+def bulk_interop(carrot, node, engine, browser, profile, cwd, env):
+    folder = cwd / "bulk-page"
+    folder.mkdir()
+    source = FIXTURES / "bulk.ct"
+    artifact = folder / "bulk.wasm"
+    build(carrot, Case(source, source), profile, artifact, TARGET, cwd, env)
+    shutil.copyfile(ROOT / "packages" / "javascript" / "browser" / "bulk.mjs", folder / "bulk-host.mjs")
+    script = folder / "bulk_browser.mjs"
+    shutil.copyfile(FIXTURES / script.name, script)
+    expected = "4 MiB+ bounded multipart interoperability passed"
+    program = f"import {{verify}} from {json.dumps(script.as_uri())}; console.log(await verify());"
+    if node is not None:
+        result = run([node, "--input-type=module", "-e", program], cwd=cwd, env=env)
+        compare("multipart browser API under Node", result, (0, (expected + "\n").encode(), b""))
+    in_browser(engine, browser, folder, script.name, expected, cwd, env)
+
+
 C_ABI = FIXTURES / "c_abi"
 # The output of the same C and Carrot sources built natively (x86-64, no floating-point contraction).
 C_ABI_OUTPUT = b"""3 4.5 7
@@ -500,6 +517,7 @@ def main():
                 failure_paths(carrot, node, profile, work, env)
             browser_hello(carrot, engine, browser, profile, work, env)
             typed_interop(carrot, node, engine, browser, profile, work, env)
+            bulk_interop(carrot, node, engine, browser, profile, work, env)
             c_libraries(carrot, node, executable(args.clang), executable(args.ar), engine, browser, profile, work, env)
             if args.browser_only:
                 print(f"{label}: {engine} hello and typed Promise/DOM interop passed", flush=True)

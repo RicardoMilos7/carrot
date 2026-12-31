@@ -10,3 +10,5 @@ use std.browser_host.{
     request_object,
     request_text,
 }
+
+use bulk.{BULK_CHUNK_BYTES, BulkDownload, BulkUpload, MAX_BULK_BYTES, download_bytes, upload_bytes}
