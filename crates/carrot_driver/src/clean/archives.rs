@@ -15,7 +15,7 @@ const LEASE: &str = ".archive-cache.lock";
 /// Native compilation (including relink) retains archive paths until the
 /// linker has consumed them. An explicit prune cannot run in that interval.
 pub(crate) fn build_lease() -> Option<File> {
-    let root = carrot_sema::library::writable_cache_root()?;
+    let root = carrot_query::library::writable_cache_root()?;
     if protected(&root) {
         return None;
     }
@@ -67,7 +67,7 @@ fn protected(root: &Path) -> bool {
     if fs::symlink_metadata(root.join("compiler")).is_ok() {
         return true;
     }
-    carrot_sema::library::distribution_cache_root().is_some_and(|install| {
+    carrot_query::library::distribution_cache_root().is_some_and(|install| {
         let canonical = install.canonicalize().unwrap_or(install);
         root.starts_with(&canonical) || canonical.starts_with(root)
     })
@@ -200,7 +200,7 @@ fn scan(root: &Path) -> io::Result<Vec<Entry>> {
 /// With dry_run, create and delete nothing, even when the cache is absent.
 pub(super) fn clean(dry_run: bool) -> Result<(), String> {
     // A command that has switched caching off may still inspect its store.
-    let selected = carrot_sema::library::cache_root_for_maintenance();
+    let selected = carrot_query::library::cache_root_for_maintenance();
     println!("Archive cache: {}", selected.display());
     let root = match selected.canonicalize() {
         Ok(root) => root,
