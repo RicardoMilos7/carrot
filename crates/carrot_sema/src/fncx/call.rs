@@ -243,8 +243,11 @@ impl FnCx<'_> {
                         }
                         Some(b @ Builtin::Browser(op)) => {
                             let module = &self.globals.modules[self.module];
-                            let trusted_module =
-                                if matches!(op, carrot_tir::BrowserOp::ParseF64) { "float" } else { "browser_host" };
+                            let trusted_module = match op {
+                                carrot_tir::BrowserOp::ParseF64 => "float",
+                                carrot_tir::BrowserOp::TestSkip => "assert",
+                                _ => "browser_host",
+                            };
                             if !self.globals.std_modules.contains(&self.module)
                                 || module.path.as_slice() != [trusted_module]
                             {

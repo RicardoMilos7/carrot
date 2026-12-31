@@ -496,6 +496,15 @@ export async function instantiate(source = DEFAULT_SOURCE, options = {}) {
             return text.length;
         },
         exit(code) { throw new GuestExit(code); },
+        test_skip(ptr, len) {
+            const bytes = span(ptr, len);
+            if (bytes === null) throw new RangeError("Invalid Carrot test skip reason");
+            // Only a runner that explicitly supplied its own receipt sink can record a skipped test.
+            // There is no guest filesystem path or environment operation.
+            if (typeof options.testSkip === "function") options.testSkip(bytes.slice());
+            else stderr.write(encoder.encode("SKIP: " + decoder.decode(bytes) + "\n"));
+            throw new GuestExit(10);
+        },
         call,
         poll(id) { return tasks.get(id)?.status ?? INVALID_HANDLE; },
         result_len(id) {
@@ -659,9 +668,12 @@ export async function runCli(file, args = []) {
     const {pathToFileURL, fileURLToPath} = await import("node:url");
     const {basename} = await import("node:path");
     const url = file ? pathToFileURL(file) : DEFAULT_SOURCE;
+    const skipPath = process.env.CARROT_TEST_SKIP;
+    const recordSkip = skipPath ? (await import("node:fs")).writeFileSync : null;
     const session = await instantiate(url, {
         stdout: bytes => process.stdout.write(bytes),
         stderr: bytes => process.stderr.write(bytes),
+        ...(recordSkip ? {testSkip: bytes => recordSkip(skipPath, bytes)} : {}),
     });
     try { return session.run(args, basename(fileURLToPath(url))); }
     finally { session.dispose(); }

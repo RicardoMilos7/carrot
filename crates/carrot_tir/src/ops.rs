@@ -59,6 +59,8 @@ pub enum BrowserOp {
     ResultRead,
     Drop,
     ParseF64,
+    /// Record a test skip reason on the runner-owned channel and end the guest.
+    TestSkip,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

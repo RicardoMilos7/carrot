@@ -237,17 +237,24 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                     tir::BrowserOp::ResultRead => ("result_read", vec![i32_ty.into(), ptr.into(), i32_ty.into()]),
                     tir::BrowserOp::Drop => ("drop", vec![i32_ty.into()]),
                     tir::BrowserOp::ParseF64 => ("parse_f64", vec![ptr.into(), i32_ty.into()]),
+                    tir::BrowserOp::TestSkip => ("test_skip", vec![ptr.into(), i32_ty.into()]),
                 };
-                let signature = if op == tir::BrowserOp::ParseF64 {
-                    self.cx.f64_type().fn_type(&params, false)
-                } else {
-                    i32_ty.fn_type(&params, false)
+                let signature = match op {
+                    tir::BrowserOp::ParseF64 => self.cx.f64_type().fn_type(&params, false),
+                    tir::BrowserOp::TestSkip => self.cx.void_type().fn_type(&params, false),
+                    _ => i32_ty.fn_type(&params, false),
                 };
                 let host = crate::browserrt::import(self.cx, self.module, name, signature);
                 let mut values = Vec::with_capacity(args.len());
                 for arg in args {
                     let value = self.expr_mode(arg, Mode::Use)?;
                     values.push(self.need(value, &arg.ty).into());
+                }
+                if op == tir::BrowserOp::TestSkip {
+                    self.builder.build_call(host, &values, "").map_err(llvm_err)?;
+                    self.builder.build_unreachable().map_err(llvm_err)?;
+                    self.continue_dead();
+                    return Ok(None);
                 }
                 return Ok(self
                     .builder
