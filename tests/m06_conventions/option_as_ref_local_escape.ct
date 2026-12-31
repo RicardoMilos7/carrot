@@ -1,0 +1,8 @@
+//@ compile-fail
+
+fn invalid(): Option<&String> {
+    let short = Option.Some("local only".to_string())
+    short.as_ref() //~ E0122
+}
+
+fn main() {}

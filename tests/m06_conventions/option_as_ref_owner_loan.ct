@@ -1,0 +1,8 @@
+//@ compile-fail
+
+fn main() {
+    let mut option = Option.Some("keep it".to_string())
+    let view = option.as_ref().unwrap()
+    option = Option.None //~ E0111
+    println("{view.as_str()}")
+}

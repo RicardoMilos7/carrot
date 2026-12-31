@@ -55,6 +55,19 @@ Use them when a missing value is a bug, not a normal case. `is_some()` and `is_n
 `unwrap_or_default()` gives the value, or the type's default when there is none. `flatten()` turns an
 `Option<Option<T>>` into an `Option<T>`.
 
+Use `as_ref()` to inspect an `Option` without consuming it. The resulting
+`Option<&T>` borrows the original value, so the owner can still be used after
+the view's last use.
+
+```carrot
+fn main() {
+    let input = Option.Some("ready".to_string())
+    let view = input.as_ref().unwrap()
+    assert_eq(view.as_str(), "ready")
+    assert_eq(input.unwrap().len(), 5)
+}
+```
+
 ## Result: an operation that may fail
 
 `Result<T, E>` is `Result.Ok(value)` or `Result.Err(error)`. A function that can fail says so in its return type:

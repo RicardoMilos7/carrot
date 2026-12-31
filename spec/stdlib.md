@@ -2314,7 +2314,7 @@ A by-value `self` consumes the value, so `Option<String>.map(...)` moves the pay
 
 ```
 Option<T>:     map, and_then, or_else, or, and, xor, zip, unwrap_or, unwrap_or_else, unwrap_or_default, map_or, map_or_else,
-               ok_or, ok_or_else, filter, is_some_and, is_none_or, take, replace
+               ok_or, ok_or_else, filter, as_ref, is_some_and, is_none_or, take, replace
 Option<Option<T>>: flatten
 Result<T, E>:  map, map_err, and_then, or_else, unwrap_or, unwrap_or_else, map_or, ok, err, unwrap_err,
                is_ok_and, is_err_and
@@ -2323,12 +2323,10 @@ Result<T, E>:  map, map_err, and_then, or_else, unwrap_or, unwrap_or_else, map_o
 The error-conversion helpers are `map_err` (apply a conversion to the error), `ok_or`/`ok_or_else` (an absent value
 becomes an error), `ok`/`err` (drop one side), and the `?` operator, which keeps converting through `From`. `Option<T>.unwrap_or_default()` (for a `T` that is `Default`; `T.default()` is the built-in default of `derives.md`) and
 `Option<Option<T>>.flatten()` are provided (issue #930): an extension receiver may nest a type parameter, and
-`Option<Option<T>>` is one. `Option.as_ref` is **not provided**, and the reason is a compiler bug, not a limit of
-extensions. A binding of a borrowed `match` scrutinee is a read-only place (MV8), but the code generator copies its value
-into the binding's own slot, so `Option.Some(&v)` in `fn Option<T>.as_ref(&self): Option<&T>` passes the return-origin check
-(RT2) and returns a pointer into that slot, which is dead when the function returns. A plain function with the same body,
-`fn f<T>(o: Option<T>): Option<&T> { match o { Option.Some(v) => Option.Some(&v), Option.None => Option.None } }`, returns garbage too. `as_ref`
-stays out until a view of a binding aliases the scrutinee's part; then it is the extension over `Option.Some(v) => Option.Some(&v)`.
+`Option<Option<T>>` is one. `Option.as_ref(&self): Option<&T>` (issue #2314) borrows `Some`'s original payload
+without moving or cloning it, and returns `None` for `None`. The borrowed match projects the payload in its owner (MV8),
+not a temporary holding a copy. The result retains the owner loan until its last use (RT2), so it cannot outlive or
+overlap a conflicting mutation of the owner.
 A closure whose result mentions a type parameter that only the closure fixes
 (`and_then(|x| Option.Some(x))`, `F: FnOnce(T): Option<U>`) is typed from its body; a body that cannot say every part of the
 type by itself (`or_else(|e| Result.Err(e.len()))`, which leaves the `Result.Ok` type open) needs a named function or a typed

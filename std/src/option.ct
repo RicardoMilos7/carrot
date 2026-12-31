@@ -336,6 +336,42 @@ fn Option<T>.filter<F: FnOnce(&T): bool>(self, f: F): Option<T> {
     }
 }
 
+/// Borrows the payload of `Some`, or returns `None`. The owner is not consumed
+/// or cloned, and stays borrowed for as long as the returned view is used.
+///
+/// ```
+/// let stored = Option.Some("existing text".to_string())
+/// let view = stored.as_ref().unwrap()
+/// assert_eq(view.as_str(), "existing text")
+/// assert_eq(stored.unwrap().as_str(), "existing text")
+/// ```
+fn Option<T>.as_ref(&self): Option<&T> {
+    match *self {
+        Option.Some(value) => Option.Some(&value),
+        Option.None => Option.None,
+    }
+}
+
+priv struct RefWitness {
+    title: String,
+    points: List<i32>,
+}
+
+test "option as_ref aliases the owner without copying a non-Copy payload" {
+    let owner = Option.Some(RefWitness { title: "workbench".to_string(), points: [3, 5].to_list() })
+    let pair = &owner
+    let stored = match *pair {
+        Option.Some(value) => unsafe { &value as CPtr<RefWitness> as usize }
+        Option.None => 0,
+    }
+    let view = owner.as_ref().unwrap()
+    assert_eq(unsafe { view as CPtr<RefWitness> as usize }, stored)?
+    assert_eq(view.points[1], 5)?
+    assert_eq(owner.unwrap().title.as_str(), "workbench")?
+    let missing: Option<RefWitness> = Option.None
+    assert(missing.as_ref().is_none())?
+}
+
 /// Whether `self` is a `Some` whose value `f` accepts.
 ///
 /// ```
