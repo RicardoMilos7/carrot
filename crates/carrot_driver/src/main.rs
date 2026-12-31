@@ -2349,7 +2349,7 @@ fn incremental_file(
         return None;
     }
     let name = &loaded.packages[loaded.entry_package].name;
-    let kind = if query.mode == EntryMode::Build { "build" } else { "test" };
+    let kind = if matches!(query.mode, EntryMode::Build | EntryMode::LibraryArtifact) { "build" } else { "test" };
     let checks = carrot_query::Options { jobs: 0, ..query.clone() };
     let triple = carrot_tir::target::current().triple();
     let way = carrot_sha256::hex(format!("{checks:?}\n{:?}\n{bin:?}\n{triple}", options.features).as_bytes());
@@ -2391,10 +2391,12 @@ pub(crate) fn open_front_end_impl(
     dependencies_synced: bool,
     turn: Option<std::sync::MutexGuard<'_, usize>>,
 ) -> Result<Opened, ExitCode> {
-    // A library is checked the way `carrot check --tests` checks one: its `main` is not required, and its tests are
-    // checked (`spec/library.md`, LB3). Only a build or a check asks for that; `test`, `bench`, and `fuzz` already do.
+    // A static/shared artifact has no process entry point. Do not select test
+    // mode merely to avoid requiring main: it also checks native-only test
+    // bodies and loads dev-dependencies into otherwise portable artifacts.
+    // The check command retains its explicit test mode by default (CK5).
     let mode = if bin.is_none() && options.mode == EntryMode::Build && library::dir_is_library(target) {
-        EntryMode::Test
+        EntryMode::LibraryArtifact
     } else {
         options.mode
     };
@@ -2833,7 +2835,7 @@ fn compile_under_policy(
     let _archive_lease = clean::build_lease();
     let opened = if script_library {
         // A standalone library keeps the script loader (including source-relative paths), but needs no main.
-        let library_options = CompileOptions { mode: EntryMode::Test, ..options.clone() };
+        let library_options = CompileOptions { mode: EntryMode::LibraryArtifact, ..options.clone() };
         open_front_end(target, &library_options, &SourceOverrides::new(), bin)?
     } else {
         let opened = open_front_end(target, options, &SourceOverrides::new(), bin)?;

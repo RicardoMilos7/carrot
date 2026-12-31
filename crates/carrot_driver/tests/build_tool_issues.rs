@@ -1437,3 +1437,58 @@ fn filtered_tests_project_codegen_but_keep_discovery_and_cache_identity() {
     assert!(!bad.status.success() && stderr(&bad).contains("error"), "{}{}", stdout(&bad), stderr(&bad));
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// #2311: artifacts exclude native-only tests. A regular test check and a
+/// real native test retain those bodies. Browser source libraries are supported,
+/// while native static/shared artifact kinds remain rejected by the Wasm ABI.
+#[test]
+fn library_artifact_cross_build_excludes_native_only_tests() {
+    let root = temp_dir("2311");
+    let home = root.join("home");
+    let lib = root.join("portable");
+    let package = "[package]\nname = \"portable\"\nversion = \"0.1.0\"\nedition = \"2027\"\n";
+    let manifest = format!("{package}[lib]\nkind = \"static\"\n");
+    write_file(&lib.join("carrot.toml"), &manifest);
+    let source = "fn answer(): i32 { 42 }\ntest \"native filesystem\" { fs.write(\"proof.txt\", \"ok\".as_bytes()).unwrap() }\n";
+    write_file(&lib.join("src/lib.ct"), source);
+    let cross = "wasm32-browser";
+    let check = carrot(&["check", "--lib", "--no-tests", "--target", cross, "--offline"], &lib, &home);
+    assert!(check.status.success(), "{}", stderr(&check));
+    let native_gate = carrot(&["check", "--lib", "--target", cross, "--offline"], &lib, &home);
+    assert!(!native_gate.status.success() && stderr(&native_gate).contains("E0315"), "{}", stderr(&native_gate));
+    let test_gate = carrot(&["test", "--lib", "--target", cross, "--offline"], &lib, &home);
+    assert!(!test_gate.status.success() && stderr(&test_gate).contains("E0315"), "{}", stderr(&test_gate));
+    let wrong_kind = carrot(&["build", "--lib", "--target", cross, "--offline", "-o", "portable.a"], &lib, &home);
+    assert!(!wrong_kind.status.success() && stderr(&wrong_kind).contains("native library artifacts"), "{}", stderr(&wrong_kind));
+    assert!(!stderr(&wrong_kind).contains("E0315") && !lib.join("portable.a").exists());
+    let artifact = if cfg!(windows) { "portable.lib" } else { "portable.a" };
+    let native_artifact = carrot(&["build", "--lib", "--offline", "-o", artifact], &lib, &home);
+    assert!(native_artifact.status.success(), "{}", stderr(&native_artifact));
+    assert!(lib.join(artifact).is_file());
+    let native_test = carrot(&["test", "--lib", "--offline", "-j1"], &lib, &home);
+    assert!(native_test.status.success(), "{}\n{}", stdout(&native_test), stderr(&native_test));
+    let conflict = carrot(&["check", "--lib", "--no-tests", "--tests"], &lib, &home);
+    assert_eq!(conflict.status.code(), Some(2));
+
+    // Browser library artifacts use the source-library/ctlib path, not a native
+    // archive containing another Carrot runtime.
+    write_file(&lib.join("carrot.toml"), package);
+    let built = carrot(&["build", "--lib", "--target", cross, "--offline", "-o", "portable.ctlib"], &lib, &home);
+    assert!(built.status.success(), "{}", stderr(&built));
+    assert!(lib.join("portable.ctlib").is_file());
+    let app = root.join("app");
+    write_file(&app.join("carrot.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nportable = { path = \"../portable\" }\n");
+    write_file(&app.join("src/main.ct"), "use portable\nfn main() { println(portable.answer()) }\n");
+    let consumer = carrot(&["build", "--target", cross, "--offline", "-o", "app.wasm"], &app, &home);
+    assert!(consumer.status.success(), "{}", stderr(&consumer));
+    assert!(app.join("app.wasm").is_file());
+
+    // The source-only path must never make a production filesystem use legal.
+    write_file(&lib.join("src/lib.ct"), "fn answer(): i32 { fs.write(\"proof.txt\", \"bad\".as_bytes()).unwrap()\n42 }\n");
+    let production = carrot(&["check", "--lib", "--no-tests", "--target", cross, "--offline"], &lib, &home);
+    assert!(!production.status.success() && stderr(&production).contains("E0315"), "{}", stderr(&production));
+    let built_bad = carrot(&["build", "--lib", "--target", cross, "--offline", "-o", "invalid.ctlib"], &lib, &home);
+    assert!(!built_bad.status.success() && stderr(&built_bad).contains("E0315"), "{}", stderr(&built_bad));
+    assert!(!lib.join("invalid.ctlib").exists());
+    let _ = std::fs::remove_dir_all(&root);
+}

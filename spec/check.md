@@ -74,7 +74,9 @@ Tests: `err_syntax_declared.ct` (a broken function is not reported, and neither 
 `--tests` the package is loaded the way `carrot test` loads it: the `test` blocks and their attributes are checked, and a
 package without `src/main.ct` is accepted (a library package; its entry module is the one other packages import, or its
 first module). A library (`spec/library.md`, LB2 and LB3) has no `main` to look up, so it is always checked this way, with
-or without `--tests`; a package with neither a program nor a root module needs the flag. In this mode `main` is not looked up, so a wrong
+or without `--tests` by default. To check a library's production declarations and dependencies without checking its
+test blocks (for example, when its tests use native filesystem facilities and the target is browser Wasm), use
+`carrot check --lib --no-tests`. It cannot combine with `--tests`. A package with neither a program nor a root module needs the flag. In this mode `main` is not looked up, so a wrong
 signature of `main` is not reported; check without `--tests` for that.
 Tests: `lib_tests` (the same with and without the flag) and `tests_error` packages, the `test-compile-fail` and `carrot-test` conformance tests.
 

@@ -51,8 +51,10 @@ struct CheckArgs {
     bin_target: Option<String>,
     /// `--bins`: check every binary target (BT11).
     bins: bool,
-    /// `--lib`: check only the library target (BT11); checked like `--tests`.
+    /// `--lib`: check only the library target (BT11); checked like `--tests` unless `--no-tests`.
     lib_only: bool,
+    /// `--no-tests`: production-only library check, also for cross targets.
+    no_tests: bool,
     /// `--locked`: refuse to update `carrot.lock`.
     locked: bool,
     /// `--features`, `--no-default-features`, and `--all-features` (`spec/packages.md`, PKG31).
@@ -121,6 +123,7 @@ fn parse(argv: &[String]) -> Result<CheckArgs, String> {
                 crate::profile::set_opt_level(&mut args.opt_level, crate::profile::parse_opt_level(&value)?)?;
             }
             "--tests" => args.tests = flag_without_value(a, inline)?,
+            "--no-tests" => args.no_tests = flag_without_value(a, inline)?,
             "--all-targets" => args.all_targets = flag_without_value(a, inline)?,
             "--example" => {
                 let name = option_value(&mut it, inline, a, "an example name")?;
@@ -198,6 +201,9 @@ fn parse(argv: &[String]) -> Result<CheckArgs, String> {
     }
     if args.verbose && args.diagnostics.quiet {
         return Err("`--quiet` and `--verbose` conflict: choose one".to_string());
+    }
+    if args.no_tests && (!args.lib_only || args.tests) {
+        return Err("`--no-tests` needs `--lib` and cannot combine with `--tests`".to_string());
     }
     // Target selection (BT11, issue #355).
     if args.example.is_some()
@@ -297,7 +303,13 @@ pub(crate) fn run(argv: &[String]) -> ExitCode {
         entry_append: args.entry_append.as_deref(),
         incremental: true,
         link_libs: &[],
-        mode: if args.tests || args.lib_only { EntryMode::Test } else { EntryMode::Build },
+        mode: if args.no_tests {
+            EntryMode::LibraryArtifact
+        } else if args.tests || args.lib_only {
+            EntryMode::Test
+        } else {
+            EntryMode::Build
+        },
         diagnostics: &args.diagnostics,
         const_steps: args.const_steps,
         instantiation_depth: args.instantiation_depth,
@@ -564,6 +576,7 @@ fn check_one_bin(
     // Resolve the CLI profile/target first. Keep lockfile resolution and its diagnostics in this
     // process; a refused/dead daemon must not repeat downloads, warnings or manifest updates.
     let supports_resident = options.entry_append.is_none()
+        && !args.no_tests
         && crate::daemon::enabled()
         && !args.selects()
         && bin.is_none()

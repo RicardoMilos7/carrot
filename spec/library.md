@@ -66,9 +66,11 @@ dependencies and exports its C ABI definitions without requiring or emitting a p
 `carrot check --lib bridge.ct` to check such a source without linking or archiving.
 
 For packages, `kind = "static"` or `"shared"` makes `carrot build` (and `carrot build -p` and a
-workspace build, LB10) write the artifact. Such a package is checked the way `carrot check --tests` checks a library
-(no `main` is required, and its tests are checked), `carrot check` and `carrot test` accept it, and `carrot test` runs
-its tests. `carrot run` refuses it with "has no entry point", since a library has nothing to run. A build writes the
+workspace build, LB10) write the artifact. Such a package's artifact checks production declarations and dependencies without requiring a `main` or
+declaring its test blocks (including host-only tests on a different target). `carrot check` and `carrot test` accept
+it and check its tests; `carrot test` runs them. `carrot check --lib --no-tests` checks the same production surface
+without generating the artifact. Native static/shared artifact kinds remain unavailable on WebAssembly;
+portable Carrot source libraries use LB2 instead. `carrot run` refuses it with "has no entry point", since a library has nothing to run. A build writes the
 artifact into `target/carrot/<profile>/bin/`, where a program's executable is cached, and copies it to where the
 executable would go: the current directory for a single package, or the path `-o` names. Its file name is the package
 name `NAME`:

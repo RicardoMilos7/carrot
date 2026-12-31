@@ -257,7 +257,8 @@ see the package's `[dependencies]`, `[dev-dependencies]`, target-specific depend
   `check --bins` take every binary (for `build` that is also the default when there are several).
 - **`--lib`.** `build --lib` builds only a library package's artifact and refuses a package that is not a library.
   A standalone `.ct` file instead produces a static archive without a process entry point ([LB3](library.md));
-  `check --lib` checks only the library the way `--tests` checks a library; `test --lib` runs only the
+  `check --lib` checks only the library the way `--tests` checks a library; `check --lib --no-tests` excludes test blocks
+  and development-only dependencies like an ordinary artifact build; `test --lib` runs only the
   library's own `test` blocks, skipping integration and doc tests. `test --doc` and `test --test <name>` keep
   their meanings (BT10).
 - **`-p` with one target.** A workspace selection (`-p <member>`) and a target selection compose: `test -p <member>

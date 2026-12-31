@@ -332,6 +332,7 @@ carrot_ctlib::codec_enum!(EntryMode {
     3 => Fuzz,
     4 => Lint,
     5 => Library,
+    6 => LibraryArtifact,
 });
 carrot_ctlib::codec_struct!(Start {
     module,

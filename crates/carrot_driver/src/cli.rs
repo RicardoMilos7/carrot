@@ -1007,7 +1007,8 @@ fn check() -> Command {
             .args([
                 option("bin", "name", "Check only the named binary target (spec/build-tool.md, BT11)"),
                 flag("bins", "Check every binary target"),
-                flag("lib", "Check only the library target, as `--tests` checks a library (BT11)"),
+                flag("lib", "Check only the library target, including tests by default (BT11)"),
+                flag("no-tests", "With --lib, check only production declarations and dependencies"),
                 flag(
                     "all-targets",
                     "Check every target: the binaries, examples, integration tests, and benches (BT11)",
