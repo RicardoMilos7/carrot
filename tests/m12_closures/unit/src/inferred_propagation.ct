@@ -1,38 +1,33 @@
-//@ run
-//> true
-//> found
-//> true
-//> 42
-
+// Inferred Option and Result propagation preserves concrete payloads.
 fn make_source(): Map<String, String> {
     let mut source = Map<String, String>.new()
     source.insert("key".to_string(), "found".to_string())
     source
 }
 
-fn main() {
+test "inferred Option and Result propagation preserves concrete payloads" {
     let source = make_source()
     let missing = Option.Some(17).and_then(|_: i32| {
             let region = source.get(&"missing".to_string())?
             Option.Some((*region).clone())
         })
-    println(missing.is_none().to_string())
+    assert(missing.is_none())?
     let source = make_source()
     let found = Option.Some(17).and_then(|_: i32| {
             let region = source.get(&"key".to_string())?
             Option.Some((*region).clone())
         })
-    println(found.unwrap())
+    assert_eq(found.unwrap(), "found".to_string())?
     let failed = Result<i32, String>.Ok(1).and_then(|_: i32| {
             let n = Result<i32, String>.Err("bad".to_string())?
             Result<String, String>.Ok(n.to_string())
         })
-    println(failed.is_err().to_string())
+    assert(failed.is_err())?
     let success = Result<i32, String>.Ok(1).and_then(|_: i32| {
             let n = Result<i32, String>.Ok(42)?
             Result<String, String>.Ok(n.to_string())
         })
-    println(success.unwrap())
+    assert_eq(success.unwrap(), "42".to_string())?
 }
 
 fn owning(some: bool): Option<String> {
