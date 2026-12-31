@@ -360,6 +360,29 @@ def c_libraries(carrot, node, clang, ar, engine, browser, profile, cwd, env):
     script = "c_abi_browser.mjs"
     shutil.copyfile(FIXTURES / script, page / script)
     in_browser(engine, browser, page, script, BODIES_OUTPUT.decode(), cwd, env)
+    cpp_status_returns(carrot, node, clang, engine, browser, profile, cwd, env)
+
+
+CPP_STATUS_OUTPUT = b"0 8 1\n1 123 2\n2 123 3\n"
+
+
+def cpp_status_returns(carrot, node, clang, engine, browser, profile, cwd, env):
+    """Exception-free C++ returns and ordinary scope cleanup through the C ABI (#2315)."""
+    folder = cwd / "cpp-status-page"
+    folder.mkdir()
+    obj = cwd / "status.o"
+    artifact = folder / "cpp-status.wasm"
+    c_object(clang, C_ABI / "status.cc", obj, cwd, env,
+             "-fno-exceptions", "-fno-rtti", "-fno-threadsafe-statics")
+    success(run([carrot, "build", "--offline", *profile, *TARGET, C_ABI / "status.ct",
+                 "--link-lib", "./status.o", "-o", artifact], cwd=cwd, env=env))
+    if node is not None:
+        compare("freestanding C++ status-return bridge", run([node, "--", artifact.with_suffix(".mjs"), artifact],
+                cwd=cwd, env=env), (0, CPP_STATUS_OUTPUT, b""))
+        success(run([node, FIXTURES / "verify_modules.mjs", artifact], cwd=cwd, env=env))
+    script = "cpp_status_browser.mjs"
+    shutil.copyfile(FIXTURES / script, folder / script)
+    in_browser(engine, browser, folder, script, CPP_STATUS_OUTPUT.decode(), cwd, env)
 
 
 def c_library_refusals(carrot, clang, ar, cwd, env):
@@ -381,6 +404,9 @@ def c_library_refusals(carrot, clang, ar, cwd, env):
          "_Thread_local int last; int twice(int x) { last += x; return last; }", ("needs threads or shared memory",)),
         ("exceptions", "c++", ("-fwasm-exceptions",),
          'extern "C" int twice(int x) { if (x < 0) throw x; return x * 2; }', ("exceptions", "-fno-exceptions")),
+        ("caught-exceptions", "c++", ("-fwasm-exceptions", "-fexceptions"),
+         'extern "C" int twice(int x) { try { if (x == 0) throw 42; return x; } catch (int found) { return found; } }',
+         ("exceptions", "-fno-exceptions")),
         ("constructors", "c", (), "volatile int start; __attribute__((constructor)) void set(void) { start = start + 1; }\n" + twice,
          ("has static constructors",)),
         ("allocator", "c", (), "void *malloc(unsigned long n) { return 0; }\n" + twice,

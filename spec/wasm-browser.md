@@ -182,12 +182,24 @@ agree, and memory that C allocated is released by the C function made for it.
 A wrapper with an opaque handle, a `Drop`, and buffers owned by the caller is
 the recommended form; `tests/wasm_browser_compiler/c_abi/package` is one.
 
-C++ is not supported as such. An object compiled with `-fno-exceptions
--fno-rtti -fno-threadsafe-statics`, without static constructors, and with no
-use of the C++ library may link through an `extern "C"` wrapper, but only C is
-tested. A physics engine such as Jolt also needs `operator new` and
-`operator delete`, math functions, and its static data initialized by a
-call; those are for its wrapper to provide.
+**Decision (#2315): keep the freestanding exception-free C ABI.** A C++ object
+compiled with `-fno-exceptions -fno-rtti -fno-threadsafe-statics`, without static
+constructors or unsupplied C++ runtime dependencies, can link through an
+`extern "C"` wrapper. Express validation failures as an ordinary status
+return, leave output parameters unchanged on failure, and use ordinary
+scoped destructors to release local resources along each return path. The
+status-return example is tested in the real browser-target guest, including
+cleanup on both success and explicit errors. Even a try/throw/catch wholly
+inside the C++ wrapper is refused: no separately verified freestanding C++
+exception runtime is provided. Do not bypass WB9 or rely on unwinding through
+a Carrot ABI boundary. A physics engine such as Jolt also needs
+`operator new` and `operator delete`, math functions, and its static data
+initialized by a call; those remain the bridge's responsibility.
+
+A future separately enabled exception ABI needs an identified compatible
+runtime, native C++ local unwinding tests, confined C++ catch boundaries,
+real browser interoperability, and all existing host-import checks.
+This decision does not claim that feature today.
 
 `tests/check_wasm_browser_compiler.py` compiles the fixtures of
 `tests/wasm_browser_compiler/c_abi` with clang and runs them under Node and in

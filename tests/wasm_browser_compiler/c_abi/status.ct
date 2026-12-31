@@ -1,0 +1,13 @@
+// Linked with the exception-free status.cc object.
+c fn adjust(value: i32, out: CPtr<i32>, cleaned: CPtr<i32>): i32
+
+fn main() {
+    let mut cleaned = 0
+    let mut out = 123
+    for value in [7, -1, i32.MAX] {
+        out = 123
+        // Both locals are caller-owned, and C++ only accesses them synchronously.
+        let status = unsafe { adjust(value, (&mut out) as CPtr<i32>, (&mut cleaned) as CPtr<i32>) }
+        println("{status} {out} {cleaned}")
+    }
+}
