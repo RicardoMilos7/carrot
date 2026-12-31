@@ -438,6 +438,35 @@ impl<'a> FnCx<'a> {
         if let Some(ty) = self.reflect_type_path(e) {
             return Some(PathTy::Ty(ty));
         }
+        // The parser represents arguments attached to a member as TypeArgs(Field(...)).
+        // Resolve a module-qualified generic receiver before treating it as a value member.
+        if let ast::ExprKind::TypeArgs(base, args) = &e.kind {
+            let path = Self::flat_path(base)?;
+            if path.len() < 2 || !self.starts_with_module(&path) {
+                return None;
+            }
+            let prefix: Vec<String> = path[..path.len() - 1].iter().map(|i| i.name.clone()).collect();
+            let module = self.globals.resolve_module_path(self.module, &prefix)?;
+            let name = path.last().expect("nonempty path");
+            let found = self.globals.exported_type(module, &name.name)?;
+            self.check_type_visibility(module, &name.name, name.span);
+            let self_ty = self.self_ty.clone();
+            let ty = match found {
+                TypeName::GenericAdt(g) => self.globals.generic_adt_type(
+                    g, name.span, args, self_ty.as_ref(), &self.subst, &self.bounds, self.module, self.diags,
+                ),
+                TypeName::GenericAlias(a) => self.globals.generic_alias_type(
+                    a, name.span, args, self_ty.as_ref(), &self.subst, &self.bounds, self.module, self.diags,
+                ),
+                _ => {
+                    self.diags.error(
+                        Code::NOT_A_GENERIC_TYPE, name.span, format!("`{}` is not a generic type", name.name),
+                    );
+                    Ty::Error
+                }
+            };
+            return Some(PathTy::Ty(ty));
+        }
         let ast::ExprKind::Name { name, args } = &e.kind else { return None };
         if name.name == "Self" {
             if !args.is_empty() {

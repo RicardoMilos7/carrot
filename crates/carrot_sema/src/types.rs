@@ -253,7 +253,7 @@ impl Globals {
                         format!("type `{}` is `priv` in another package", last.name.name),
                     );
                 }
-                self.resolve_exported_segment(target, last, ty.span, self_ty, subst, bounds, diags)
+                self.resolve_exported_segment(target, last, ty.span, self_ty, subst, bounds, module, diags)
             }
             ast::TypeKind::Ref { mutable, ty: inner } => {
                 let inner = self.resolve_type_bounded(inner, self_ty, subst, bounds, module, diags);
@@ -592,15 +592,16 @@ impl Globals {
         self_ty: Option<&Ty>,
         subst: &[(String, Ty)],
         bounds: &[(String, Vec<crate::generics::Bound>)],
+        caller: usize,
         diags: &mut Diagnostics,
     ) -> Ty {
         let name = seg.name.name.as_str();
         match self.exported_type(target, name) {
             Some(TypeName::GenericAdt(g)) => {
-                self.generic_adt_type(g, span, &seg.args, self_ty, subst, bounds, target, diags)
+                self.generic_adt_type(g, span, &seg.args, self_ty, subst, bounds, caller, diags)
             }
             Some(TypeName::GenericAlias(a)) => {
-                self.generic_alias_type(a, span, &seg.args, self_ty, subst, bounds, target, diags)
+                self.generic_alias_type(a, span, &seg.args, self_ty, subst, bounds, caller, diags)
             }
             Some(TypeName::Struct(_) | TypeName::Enum(_) | TypeName::Alias(_)) => {
                 if !seg.args.is_empty() {

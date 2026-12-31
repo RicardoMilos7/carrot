@@ -1,0 +1,10 @@
+//@ run
+//> 42
+
+priv use std.channel
+
+fn main() {
+    let queue = channel.Channel<i32>.bounded(1)
+    queue.send(42)
+    println(queue.recv().unwrap().to_string())
+}
