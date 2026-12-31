@@ -1,0 +1,16 @@
+// The same wire length checks must not silently truncate on wasm32.
+use quic
+
+fn main() {
+    let frame = [0x31 as u8, 0xc0, 0, 0, 1, 0, 0, 0, 0]
+    assert(quic.QuicFrame.decode(frame[0..9], 0).is_err())
+    let h3 = [0 as u8, 0xc0, 0, 0, 1, 0, 0, 0, 0]
+    assert(quic.H3Frame.decode(h3[0..9], 0).is_err())
+    let datagram = quic.webtransport_datagram(256, "ab".as_bytes(), 4).unwrap()
+    assert_eq(datagram, [0x40 as u8, 0x40, 97, 98].to_list())
+    assert_eq(quic.webtransport_decode_datagram(datagram.as_slice(), 4).unwrap(), (256 as u64, 2 as usize))
+    let close = quic.WebTransportCapsule.Close { code: 7, reason: "finished".to_string() }
+    let bytes = close.encode().unwrap()
+    assert_eq(quic.WebTransportCapsule.decode(bytes.as_slice(), 0).unwrap().0, close)
+    println("WebTransport wire passed")
+}

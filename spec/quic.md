@@ -47,3 +47,48 @@ in pure Carrot on top of `std.net.UdpSocket` and `crypto`.
 - Unit tests: `packages/quic/src/tests.ct` (`carrot test packages/quic`)
 - Fixtures: `tests/quic/vectors.tsv`
 - Driver check: `carrot_test_driver check_quic` (`tests/driver/src/programs/quic.txt`)
+
+## WebTransport protocol layer (#2306)
+
+**Transport boundary.** The current local QuicClient/QuicServer synthetic
+hello exchange is not TLS 1.3 QUIC authentication. Its Initial-key packet
+protection does not establish private application traffic keys. The new
+wire codecs and router below do not turn it into an authenticated WebTransport
+server. The old connection explicitly refuses DATAGRAM send/receive, because
+it has not negotiated RFC 9221's transport parameter.
+
+- RFC 9221 DATAGRAM codec: type 0x31 includes a varint length; type 0x30
+  consumes the packet remainder. Lengths are validated in the wire integer
+  width before platform-size narrowing. The same check applies to HTTP/3,
+  CRYPTO, NEW_TOKEN, STREAM and CONNECTION_CLOSE payload sizes.
+- RFC 9297 HTTP/3 Datagram Data prefixes the session CONNECT stream ID divided
+  by four. Decode returns the original stream ID and payload offset, refusing
+  overflow and the actual negotiated datagram payload cap.
+- [draft-ietf-webtrans-http3-17](https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17)
+  stream prefixes distinguish bidirectional and unidirectional streams and
+  use a full client-initiated bidirectional CONNECT stream ID; close/drain
+  capsules obey length, UTF-8 and codepoint checks. Unknown capsules may be
+  skipped without copying. Application stream errors map to and from the
+  reserved HTTP/3 range, excluding reserved values.
+- Extended CONNECT parsing takes the raw ordered QPACK field section, not
+  the legacy H3Request's last-value-wins representation. All required
+  pseudo-headers occur exactly once and precede regular fields. The browser
+  Origin is required, exact authority/path/Origin policy is verified, and
+  an independent application authorization callback must accept admission.
+  The router only accepts facts supplied by a protected provider: authenticated
+  QUIC, actual negotiated datagram payload budget, HTTP/3 DATAGRAM setting,
+  and RESET_STREAM_AT negotiation as required by draft-17. This is not a
+  certificate validator and must not be fed facts invented from the old peer.
+- Application queue limits independently cap sessions, streams, reliable
+  messages/bytes and datagrams/bytes. Reliable contiguous offset or FIN
+  does not advance when the queue is blocked. A saturated or unknown
+  unreliable association drops. Session retirement removes its associations
+  and queued bytes, preserving other sessions; the provider owns actual
+  stream IDs, resets, SETTINGS/flow-control and reassembly.
+
+Tests in the quic source package exercise raw wire vectors, abnormal lengths,
+UTF-8, strict negotiation/header/Origin refusals, admission, independent queue
+limits, retry after reliable backpressure, datagram drops and session
+retirement. A separate browser-target wire fixture validates 32-bit narrowing
+and byte-exact associations under the actual Wasm loader. These are protocol
+tests, not real browser WebTransport network interoperability.

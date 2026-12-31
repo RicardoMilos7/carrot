@@ -131,6 +131,20 @@ QuicConnection {
 
     /// Encodes and encrypts one QUIC packet carrying `frames`.
     fn build_packet(&mut self, ptype: PacketType, frames: [QuicFrame]): Result<List<u8>, QuicError> {
+        // This experimental transport has no authenticated QUIC TLS parameter
+        // negotiation. The DATAGRAM codec is reusable, but this connection
+        // must never claim or expose negotiated WebTransport datagrams.
+        if frames.iter().any(|frame| match *frame {
+                QuicFrame.Datagram(_) => true,
+                _ => false,
+            }) {
+            return Result.Err(
+                QuicError.Transport(
+                    TransportError.ProtocolViolation,
+                    "DATAGRAM is not negotiated by this transport".to_string(),
+                ),
+            )
+        }
         let pn = self.next_pn
         self.next_pn = self.next_pn + 1
         let mut plaintext = List<u8>.new()
@@ -185,6 +199,14 @@ QuicConnection {
         let mut pos: usize = 0
         while pos < pt.len() {
             let (f, next) = QuicFrame.decode(pt.as_slice(), pos)?
+            if let QuicFrame.Datagram(_) = f {
+                return Result.Err(
+                    QuicError.Transport(
+                        TransportError.ProtocolViolation,
+                        "DATAGRAM is not negotiated by this transport".to_string(),
+                    ),
+                )
+            }
             frames.push(f)
             pos = next
         }
@@ -234,7 +256,9 @@ priv fn make_cid(seed: u8): List<u8> {
     cid
 }
 
-/// QUIC v1 UDP client.
+/// Experimental QUIC-shaped UDP client. The synthetic hello and Initial
+/// keys are for local protocol exercises, not a standard authenticated TLS
+/// or confidential network connection.
 struct QuicClient {
     socket: UdpSocket,
     peer: String,
@@ -242,7 +266,8 @@ struct QuicClient {
 }
 
 QuicClient {
-    /// Connects to a QUIC server at `addr` (e.g. `"127.0.0.1:4433"`) and performs the Initial + Handshake exchange.
+    /// Connects the experimental protocol peer at `addr` (e.g. `"127.0.0.1:4433"`).
+    /// Its synthetic handshake does not authenticate a certificate or derive TLS application keys.
     fn connect(addr: str): Result<QuicClient, QuicError> {
         let mut sock = match UdpSocket.bind("127.0.0.1:0") {
             Result.Ok(s) => s,
@@ -251,7 +276,7 @@ QuicClient {
         let peer = addr.to_string()
         let mut conn = QuicConnection.new_client(make_cid(0x83), make_cid(0x11))?
 
-        // Send Initial packet with TLS 1.3 ClientHello CRYPTO frame.
+        // Experimental synthetic hello, not a TLS 1.3 ClientHello.
         let mut ch = List<u8>.new()
         let ch_bytes = "TLS13-CH-h3".as_bytes()
         let mut i: usize = 0
@@ -348,7 +373,8 @@ QuicClient {
     }
 }
 
-/// QUIC v1 UDP server.
+/// Experimental local QUIC-shaped UDP responder. No authenticated TLS
+/// handshake has been established; do not expose this as a secure service.
 struct QuicServer {
     socket: UdpSocket,
 }
@@ -380,7 +406,7 @@ QuicServer {
         let mut conn = QuicConnection.new_server(init_hdr.dcid, init_hdr.scid, make_cid(0x42))?
         let _ = conn.parse_packet(buf.as_slice())?
 
-        // Send Initial + HANDSHAKE_DONE
+        // Experimental synthetic reply, not a TLS ServerHello.
         let mut sh = List<u8>.new()
         let sh_bytes = "TLS13-SH-h3".as_bytes()
         let mut i: usize = 0
@@ -434,4 +460,11 @@ QuicServer {
         }
         Result.Ok(())
     }
+}
+
+test "unnegotiated experimental QUIC connection refuses DATAGRAM transport" {
+    let mut conn = QuicConnection.new_client(make_cid(1), make_cid(2)).unwrap()
+    let frames = [QuicFrame.Datagram([1 as u8].to_list())].to_list()
+    assert(conn.build_packet(PacketType.Initial, frames.as_slice()).is_err())?
+    assert(conn.build_packet(PacketType.OneRtt, frames.as_slice()).is_err())?
 }

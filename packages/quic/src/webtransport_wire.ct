@@ -1,0 +1,276 @@
+//! Wire primitives for WebTransport over an already-authenticated HTTP/3
+//! connection. RFC 9297 and draft-ietf-webtrans-http3-17, not the experimental
+//! local UDP request/response transport in conn.ct.
+priv use errors.{H3Error, QuicError}
+priv use varint.{MAX_VARINT, varint_decode, varint_encode}
+
+priv const STREAM_BIDI: u64 = 0x41
+priv const STREAM_UNI: u64 = 0x54
+priv const CLOSE_SESSION: u64 = 0x2843
+priv const DRAIN_SESSION: u64 = 0x78ae
+priv const MAX_CLOSE: usize = 1024
+priv const ERROR_FIRST: u64 = 0x52e4a40fa8db
+priv const ERROR_LAST: u64 = 0x52e5ac983162
+
+priv fn invalid(why: str): QuicError {
+    QuicError.Http3(H3Error.MessageError, why.to_string())
+}
+priv fn session_id(id: u64): bool {
+    id <= MAX_VARINT && id % 4 == 0
+}
+
+/// Encode the prefix of a WebTransport data stream (draft-17 section 4).
+/// A session is the full client-initiated bidirectional CONNECT stream ID.
+/// The initiator writes this once; subsequent stream bytes are application data.
+///
+/// ```
+/// use quic
+/// let header = quic.webtransport_stream_header(4, true).unwrap()
+/// assert_eq(header, [0x40 as u8, 0x41, 4].to_list())
+/// ```
+fn webtransport_stream_header(session: u64, bidi: bool): Result<List<u8>, QuicError> {
+    if !session_id(session) {
+        return Result.Err(invalid("invalid WebTransport CONNECT stream ID"))
+    }
+    let mut out = List<u8>.with_capacity(10)
+    varint_encode(&mut out, if bidi { STREAM_BIDI } else { STREAM_UNI })?
+    varint_encode(&mut out, session)?
+    Result.Ok(out)
+}
+
+/// Read the first bytes of a WebTransport stream. Returns its associated
+/// session and the offset of application data (no copy of that data).
+///
+/// ```
+/// use quic
+/// let header = quic.webtransport_stream_header(8, false).unwrap()
+/// assert_eq(quic.webtransport_decode_stream(header.as_slice(), false).unwrap(), (8 as u64, 3 as usize))
+/// ```
+fn webtransport_decode_stream(bytes: [u8], bidi: bool): Result<(u64, usize), QuicError> {
+    let (kind, at) = varint_decode(bytes, 0)?
+    if kind != (if bidi { STREAM_BIDI } else { STREAM_UNI }) {
+        return Result.Err(invalid("unexpected WebTransport stream prefix"))
+    }
+    let (session, next) = varint_decode(bytes, at)?
+    if !session_id(session) {
+        return Result.Err(invalid("invalid WebTransport session association"))
+    }
+    Result.Ok((session, next))
+}
+
+/// Encode the RFC 9297 HTTP/3 Datagram Data field. The transport must already
+/// have negotiated QUIC DATAGRAM; `maximum` is its payload budget after frame overhead.
+///
+/// ```
+/// use quic
+/// let data = quic.webtransport_datagram(16, "x".as_bytes(), 1200).unwrap()
+/// assert_eq(data, [4 as u8, 120].to_list())
+/// ```
+fn webtransport_datagram(session: u64, payload: [u8], maximum: usize): Result<List<u8>, QuicError> {
+    if !session_id(session) || maximum == 0 || payload.len() >= maximum {
+        return Result.Err(invalid("invalid or oversized HTTP datagram"))
+    }
+    let mut out = List<u8>.new()
+    varint_encode(&mut out, session / 4)?
+    if out.len() > maximum || payload.len() > maximum - out.len() {
+        return Result.Err(invalid("HTTP datagram exceeds negotiated budget"))
+    }
+    out.extend_from_slice(payload)
+    Result.Ok(out)
+}
+
+/// Decode a datagram's quarter-stream ID and return the full session ID and
+/// payload offset. Oversized or overflowing associations are refused.
+///
+/// ```
+/// use quic
+/// let data = quic.webtransport_datagram(16, "x".as_bytes(), 1200).unwrap()
+/// assert_eq(quic.webtransport_decode_datagram(data.as_slice(), 1200).unwrap(), (16 as u64, 1 as usize))
+/// ```
+fn webtransport_decode_datagram(bytes: [u8], maximum: usize): Result<(u64, usize), QuicError> {
+    if bytes.len() > maximum || maximum == 0 {
+        return Result.Err(invalid("HTTP datagram exceeds negotiated budget"))
+    }
+    let (quarter, at) = varint_decode(bytes, 0)?
+    if quarter > MAX_VARINT / 4 {
+        return Result.Err(invalid("HTTP datagram association overflows a stream ID"))
+    }
+    Result.Ok((quarter * 4, at))
+}
+
+/// One control capsule defined by WebTransport draft-17. Unknown capsules
+/// may be skipped by their length. Close reasons are UTF-8 and at most 1024 bytes.
+///
+/// ```
+/// use quic
+/// let capsule = quic.WebTransportCapsule.Close { code: 3, reason: "bye".to_string() }
+/// let bytes = capsule.encode().unwrap()
+/// assert_eq(quic.WebTransportCapsule.decode(bytes.as_slice(), 0).unwrap().0, capsule)
+/// ```
+enum WebTransportCapsule : Clone, Eq, Debug {
+    Close {
+        code: u32,
+        reason: String,
+    },
+    Drain,
+    Unknown(u64),
+}
+WebTransportCapsule {
+    /// Encode a Close or Drain capsule. Unknown capsules can only be decoded.
+    ///
+    /// ```
+    /// use quic
+    /// let bytes = quic.WebTransportCapsule.Drain.encode().unwrap()
+    /// assert_eq(bytes.len(), 5)
+    /// ```
+    fn encode(&self): Result<List<u8>, QuicError> {
+        let mut out = List<u8>.new()
+        match *self {
+            WebTransportCapsule.Close { code, reason } => {
+                if reason.len() > MAX_CLOSE {
+                    return Result.Err(invalid("WebTransport close reason exceeds 1024 bytes"))
+                }
+                varint_encode(&mut out, CLOSE_SESSION)?
+                varint_encode(&mut out, (4 + reason.len()) as u64)?
+                out.push((code >> 24) as u8)
+                out.push((code >> 16) as u8)
+                out.push((code >> 8) as u8)
+                out.push(code as u8)
+                out.extend_from_slice(reason.as_bytes())
+            }
+            WebTransportCapsule.Drain => {
+                varint_encode(&mut out, DRAIN_SESSION)?
+                varint_encode(&mut out, 0)?
+            }
+            WebTransportCapsule.Unknown(_) => return Result.Err(invalid("cannot encode an unknown capsule")),
+        }
+        Result.Ok(out)
+    }
+    /// Decode one complete capsule and the next offset. Validates the length
+    /// before casting/allocating; unknown capsules are skipped without copying.
+    ///
+    /// ```
+    /// use quic
+    /// let bytes = quic.WebTransportCapsule.Drain.encode().unwrap()
+    /// assert_eq(quic.WebTransportCapsule.decode(bytes.as_slice(), 0).unwrap(), (quic.WebTransportCapsule.Drain, bytes.len()))
+    /// ```
+    fn decode(bytes: [u8], from: usize): Result<(WebTransportCapsule, usize), QuicError> {
+        let (kind, next) = varint_decode(bytes, from)?
+        let (size, at) = varint_decode(bytes, next)?
+        if size > (bytes.len() - at) as u64 {
+            return Result.Err(invalid("truncated WebTransport capsule"))
+        }
+        let end = at + size as usize
+        if kind == CLOSE_SESSION {
+            if size < 4 || size > (MAX_CLOSE + 4) as u64 {
+                return Result.Err(invalid("invalid WebTransport close reason length"))
+            }
+            let code =
+                ((bytes[at] as u32) << 24) |
+                ((bytes[at + 1] as u32) << 16) |
+                ((bytes[at + 2] as u32) << 8) |
+                bytes[at + 3] as u32
+            let reason = str
+                .from_utf8(bytes[at + 4..end])
+                .map_err(|_| invalid("invalid UTF-8 WebTransport close reason"))?
+            return Result.Ok((WebTransportCapsule.Close { code, reason: reason.to_string() }, end))
+        }
+        if kind == DRAIN_SESSION {
+            if size != 0 {
+                return Result.Err(invalid("nonempty WebTransport drain capsule"))
+            }
+            return Result.Ok((WebTransportCapsule.Drain, end))
+        }
+        Result.Ok((WebTransportCapsule.Unknown(kind), end))
+    }
+}
+
+/// Map an application stream error code into the reserved HTTP/3 range,
+/// skipping the HTTP/3 reserved codepoints (draft-17 section 4.4).
+///
+/// ```
+/// use quic
+/// assert_eq(quic.webtransport_error_encode(0), 0x52e4a40fa8db)
+/// ```
+fn webtransport_error_encode(code: u32): u64 {
+    ERROR_FIRST + code as u64 + code as u64 / 30
+}
+
+/// Inverse mapping, refusing unknown or reserved HTTP/3 error values.
+///
+/// ```
+/// use quic
+/// assert_eq(quic.webtransport_error_decode(quic.webtransport_error_encode(u32.MAX)), Option.Some(u32.MAX))
+/// ```
+fn webtransport_error_decode(wire: u64): Option<u32> {
+    if wire < ERROR_FIRST || wire > ERROR_LAST || wire % 31 == 2 {
+        return Option.None
+    }
+    let shift = wire - ERROR_FIRST
+    let code = shift - shift / 31
+    if code > u32.MAX as u64 || webtransport_error_encode(code as u32) != wire {
+        return Option.None
+    }
+    Option.Some(code as u32)
+}
+
+test "RFC 9297 quarter stream ID and draft-17 prefixes match wire bytes" {
+    assert_eq(webtransport_stream_header(4, true).unwrap(), [0x40 as u8, 0x41, 4].to_list())?
+    assert_eq(webtransport_stream_header(8, false).unwrap(), [0x40 as u8, 0x54, 8].to_list())?
+    assert(webtransport_stream_header(1, true).is_err())?
+    assert(webtransport_decode_stream([0x40 as u8, 0x54, 8].to_list().as_slice(), true).is_err())?
+    let packet = webtransport_datagram(256, "ab".as_bytes(), 4).unwrap()
+    assert_eq(packet, [0x40 as u8, 0x40, 97, 98].to_list())?
+    assert_eq(webtransport_decode_datagram(packet.as_slice(), 4).unwrap(), (256 as u64, 2 as usize))?
+    assert(webtransport_datagram(256, "ab".as_bytes(), 3).is_err())?
+    assert(webtransport_decode_datagram(packet.as_slice(), 3).is_err())?
+    let max_stream = MAX_VARINT - 3
+    let extreme = webtransport_datagram(max_stream, "".as_bytes(), 8).unwrap()
+    assert_eq(webtransport_decode_datagram(extreme.as_slice(), 8).unwrap().0, max_stream)?
+    let mut invalid = List<u8>.new()
+    varint_encode(&mut invalid, MAX_VARINT / 4 + 1)?
+    assert(webtransport_decode_datagram(invalid.as_slice(), 8).is_err())?
+    for n in 0..extreme.len() {
+        assert(webtransport_decode_datagram(extreme[0..n], 8).is_err())?
+    }
+}
+
+test "close and drain capsules follow exact bytes and reject malformed lengths and UTF-8" {
+    let close = WebTransportCapsule.Close { code: 3, reason: "bye".to_string() }
+    let bytes = close.encode().unwrap()
+    assert_eq(bytes, [0x68 as u8, 0x43, 7, 0, 0, 0, 3, 98, 121, 101].to_list())?
+    assert_eq(WebTransportCapsule.decode(bytes.as_slice(), 0).unwrap(), (close, bytes.len()))?
+    for n in 0..bytes.len() {
+        assert(WebTransportCapsule.decode(bytes[0..n], 0).is_err())?
+    }
+    let drain = WebTransportCapsule.Drain.encode().unwrap()
+    assert_eq(drain, [0x80 as u8, 0, 0x78, 0xae, 0].to_list())?
+    assert_eq(WebTransportCapsule.decode(drain.as_slice(), 0).unwrap(), (WebTransportCapsule.Drain, 5 as usize))?
+    let invalid = [0x68 as u8, 0x43, 5, 0, 0, 0, 1, 0xff]
+    assert(WebTransportCapsule.decode(invalid[0..8], 0).is_err())?
+    let unknown = [9 as u8, 2, 1, 2, 77]
+    assert_eq(WebTransportCapsule.decode(unknown[0..5], 0).unwrap(), (WebTransportCapsule.Unknown(9), 4 as usize))?
+    assert(WebTransportCapsule.Close { code: 0, reason: "x".repeat(1025) }.encode().is_err())?
+    let mut oversized = List<u8>.new()
+    varint_encode(&mut oversized, CLOSE_SESSION)?
+    varint_encode(&mut oversized, MAX_VARINT)?
+    assert(WebTransportCapsule.decode(oversized.as_slice(), 0).is_err())?
+}
+
+test "WebTransport application errors skip reserved codes and map exact endpoints" {
+    assert_eq(webtransport_error_encode(0), ERROR_FIRST)?
+    assert_eq(webtransport_error_encode(u32.MAX), ERROR_LAST)?
+    assert(webtransport_error_decode(ERROR_FIRST - 1).is_none())?
+    assert(webtransport_error_decode(ERROR_LAST + 1).is_none())?
+    for code in 0..1000 {
+        let wire = webtransport_error_encode(code as u32)
+        assert(wire % 31 != 2)?
+        assert_eq(webtransport_error_decode(wire), Option.Some(code as u32))?
+    }
+    for wire in ERROR_FIRST..ERROR_FIRST + 1000 {
+        if wire % 31 == 2 {
+            assert(webtransport_error_decode(wire).is_none())?
+        }
+    }
+    assert_eq(webtransport_error_decode(ERROR_LAST), Option.Some(u32.MAX))?
+}

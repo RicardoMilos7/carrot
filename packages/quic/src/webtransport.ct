@@ -1,0 +1,672 @@
+//! Bounded WebTransport admission and application-side receive queues.
+//! This is an adapter surface for an actual authenticated HTTP/3 transport,
+//! not a UDP server; the experimental QuicServer cannot establish one.
+priv use errors.{H3Error, QuicError}
+priv use qpack.QpackHeader
+priv use varint.MAX_VARINT
+priv use webtransport_wire.{webtransport_decode_datagram, webtransport_decode_stream}
+
+priv fn refused(why: str): QuicError {
+    QuicError.Http3(H3Error.RequestRejected, why.to_string())
+}
+priv fn malformed(why: str): QuicError {
+    QuicError.Http3(H3Error.MessageError, why.to_string())
+}
+priv fn origin_text(value: str): bool {
+    let rest = value.strip_prefix("https://") orelse (value.strip_prefix("http://") orelse return false)
+    !rest.is_empty()
+        && !rest.as_bytes().iter().any(|b| b <= 32 || b >= 127)
+        && !rest.contains("/")
+        && !rest.contains("?")
+        && !rest.contains("#")
+        && !rest.contains("@")
+}
+priv fn field_name(value: str): bool {
+    if value.is_empty() {
+        return false
+    }
+    for b in value.as_bytes() {
+        if !(b >= 97 && b <= 122 || b >= 48 && b <= 57 || "!#$%&'*+-.^_`|~".as_bytes().contains(&b)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Extended CONNECT request from an already decoded HTTP/3 header section.
+/// All required pseudo-headers occur exactly once and precede regular fields.
+///
+/// ```
+/// use quic
+/// let headers = [quic.QpackHeader.new(":method", "GET")].to_list()
+/// assert(quic.WebTransportConnect.parse(headers.as_slice()).is_err())
+/// ```
+struct WebTransportConnect {
+    authority: String,
+    path: String,
+    origin: String,
+    headers: List<QpackHeader>,
+}
+WebTransportConnect {
+    /// Validate the draft-17 `webtransport-h3` CONNECT token and browser
+    /// Origin. Do not treat Origin itself as client authentication.
+    ///
+    /// ```
+    /// use quic
+    /// let headers = [
+    ///     quic.QpackHeader.new(":method", "CONNECT"),
+    ///     quic.QpackHeader.new(":scheme", "https"),
+    ///     quic.QpackHeader.new(":authority", "example.test"),
+    ///     quic.QpackHeader.new(":path", "/play"),
+    ///     quic.QpackHeader.new(":protocol", "webtransport-h3"),
+    ///     quic.QpackHeader.new("origin", "https://example.test"),
+    /// ].to_list()
+    /// assert_eq(quic.WebTransportConnect.parse(headers.as_slice()).unwrap().path.as_str(), "/play")
+    /// ```
+    fn parse(headers: [QpackHeader]): Result<WebTransportConnect, QuicError> {
+        if headers.len() > 128 {
+            return Result.Err(malformed("too many WebTransport headers"))
+        }
+        let mut pseudo = Map<String, String>.new()
+        let mut ordinary = List<QpackHeader>.new()
+        let mut origin = Option<String>.None
+        let mut bytes: usize = 0
+        let mut regular = false
+        for item in headers {
+            if item.name.len() > 65536 - bytes {
+                return Result.Err(malformed("WebTransport header budget exceeded"))
+            }
+            bytes += item.name.len()
+            if item.value.len() > 65536 - bytes {
+                return Result.Err(malformed("WebTransport header budget exceeded"))
+            }
+            bytes += item.value.len()
+            let key = item.name.as_str()
+            if item.value.as_bytes().iter().any(|b| b < 32 || b == 127) {
+                return Result.Err(malformed("control character in WebTransport header"))
+            }
+            if key.starts_with(":") {
+                if regular
+                    || ![":method", ":scheme", ":authority", ":path", ":protocol"].contains(&key)
+                    || pseudo.contains_key(&item.name) {
+                    return Result.Err(malformed("invalid, duplicate or late CONNECT pseudo-header"))
+                }
+                pseudo.insert(item.name.clone(), item.value.clone())
+            } else {
+                regular = true
+                if !field_name(key)
+                    || [
+                        "connection",
+                        "transfer-encoding",
+                        "upgrade",
+                        "keep-alive",
+                        "proxy-connection",
+                        "content-length",
+                    ].contains(&key) {
+                    return Result.Err(malformed("invalid WebTransport header name"))
+                }
+                if key == "origin" {
+                    if origin.is_some() || !origin_text(item.value.as_str()) {
+                        return Result.Err(malformed("invalid or duplicate browser Origin"))
+                    }
+                    origin = Option.Some(item.value.clone())
+                } else {
+                    ordinary.push(item.clone())
+                }
+            }
+        }
+        let get = |key: str|: String { pseudo.get(&key.to_string()).map(|value| (*value).clone()) orelse String.new() }
+        let authority = get(":authority")
+        let path = get(":path")
+        let origin = origin orelse return Result.Err(malformed("browser Origin required"))
+        if get(":method").as_str() != "CONNECT"
+            || get(":scheme").as_str() != "https"
+            || get(":protocol").as_str() != "webtransport-h3"
+            || authority.is_empty()
+            || !path.starts_with("/")
+            || path.contains("#") {
+            return Result.Err(malformed("not a supported WebTransport extended CONNECT"))
+        }
+        Result.Ok(WebTransportConnect { authority, path, origin, headers: ordinary })
+    }
+}
+
+/// Facts supplied by an authenticated QUIC/HTTP3 provider, not a credential
+/// derived from an untrusted request. The experimental UdpSocket QUIC server
+/// cannot produce these facts. Draft-17 requires HTTP Datagrams, a negotiated
+/// nonzero QUIC datagram parameter and RESET_STREAM_AT.
+///
+/// ```
+/// use quic
+/// let settings = [(0x33 as u64, 1 as u64)].to_list()
+/// assert(quic.WebTransportPeer.checked(settings.as_slice(), 1200, true, false).is_err())
+/// ```
+struct WebTransportPeer {
+    priv datagram_payload: usize,
+}
+WebTransportPeer {
+    /// Validate a protected transport's negotiation. `datagram_payload` is
+    /// the provider's actual data budget *after* QUIC framing and MTU limits.
+    ///
+    /// ```
+    /// use quic
+    /// let settings = [(0x33 as u64, 1 as u64)].to_list()
+    /// assert(quic.WebTransportPeer.checked(settings.as_slice(), 1200, true, true).is_ok())
+    /// ```
+    fn checked(settings: [(u64, u64)], datagram_payload: usize, reset_stream_at: bool, authenticated: bool): Result<
+        WebTransportPeer,
+        QuicError,
+    > {
+        if !authenticated || !reset_stream_at || datagram_payload == 0 || datagram_payload > 65535 {
+            return Result.Err(refused("authenticated QUIC datagram and RESET_STREAM_AT negotiation required"))
+        }
+        if settings.len() > 128 {
+            return Result.Err(QuicError.Http3(H3Error.SettingsError, "too many HTTP/3 settings".to_string()))
+        }
+        let mut seen = Set<u64>.new()
+        let mut datagram = false
+        for (key, value) in settings {
+            if key > MAX_VARINT || value > MAX_VARINT || !seen.insert(key) {
+                return Result.Err(
+                    QuicError.Http3(H3Error.SettingsError, "invalid or duplicate HTTP/3 setting".to_string()),
+                )
+            }
+            if key == 0x33 {
+                if value > 1 {
+                    return Result.Err(
+                        QuicError.Http3(H3Error.SettingsError, "invalid HTTP/3 DATAGRAM setting".to_string()),
+                    )
+                }
+                datagram = value == 1
+            }
+        }
+        if !datagram {
+            return Result.Err(refused("HTTP/3 DATAGRAM setting required"))
+        }
+        Result.Ok(WebTransportPeer { datagram_payload })
+    }
+}
+
+/// Explicit authority/path/origin policy for an application. An additional
+/// authorization callback is always required when admitting a session.
+///
+/// ```
+/// use quic
+/// let policy = quic.WebTransportRoute.new("example.test", "/play", ["https://example.test".to_string()].to_list()).unwrap()
+/// assert_eq(policy.path.as_str(), "/play")
+/// ```
+struct WebTransportRoute {
+    authority: String,
+    path: String,
+    priv origins: List<String>,
+}
+WebTransportRoute {
+    /// Construct an exact-match origin allowlist, without a wildcard/null origin.
+    ///
+    /// ```
+    /// use quic
+    /// assert(quic.WebTransportRoute.new("example.test", "/play", ["*".to_string()].to_list()).is_err())
+    /// ```
+    fn new(authority: str, path: str, origins: List<String>): Result<WebTransportRoute, QuicError> {
+        if authority.is_empty()
+            || authority.len() > 255
+            || !path.starts_with("/")
+            || path.len() > 4096
+            || origins.is_empty()
+            || origins.len() > 128
+            || origins.iter().any(|v| !origin_text(v.as_str()) || v.len() > 1024) {
+            return Result.Err(refused("invalid WebTransport route or Origin allowlist"))
+        }
+        Result.Ok(WebTransportRoute { authority: authority.to_string(), path: path.to_string(), origins })
+    }
+    /// Exact routing and Origin gate. This is separate from application authentication.
+    ///
+    /// ```
+    /// use quic
+    /// let route = quic.WebTransportRoute.new("example.test", "/play", ["https://example.test".to_string()].to_list()).unwrap()
+    /// assert_eq(route.authority.as_str(), "example.test")
+    /// ```
+    fn permits(&self, req: &WebTransportConnect): bool {
+        req.authority == self.authority && req.path == self.path && self.origins.contains(&req.origin)
+    }
+}
+
+/// Independent admission, reliable-queue and datagram limits for an adapter.
+/// All are capped at construction; a datagram queue cannot exhaust the reliable queue.
+///
+/// ```
+/// use quic
+/// let limits = quic.WebTransportLimits.standard()
+/// assert_eq(limits.sessions, 8)
+/// ```
+struct WebTransportLimits : Copy {
+    sessions: usize,
+    streams_per_session: usize,
+    reliable_bytes: usize,
+    reliable_messages: usize,
+    datagram_bytes: usize,
+    datagram_messages: usize,
+}
+WebTransportLimits {
+    /// Conservative defaults for a connection's application-side queues.
+    ///
+    /// ```
+    /// use quic
+    /// let _ = quic.WebTransportRouter.new(quic.WebTransportLimits.standard()).unwrap()
+    /// ```
+    fn standard(): WebTransportLimits {
+        WebTransportLimits {
+            sessions: 8,
+            streams_per_session: 32,
+            reliable_bytes: 1024 * 1024,
+            reliable_messages: 256,
+            datagram_bytes: 128 * 1024,
+            datagram_messages: 128,
+        }
+    }
+}
+/// Result of a receive operation. Reliable backpressure does not advance the
+/// stream offset and must be retried; unreliable traffic may drop.
+///
+/// ```
+/// use quic
+/// assert_eq(quic.WebTransportDelivery.Blocked, quic.WebTransportDelivery.Blocked)
+/// ```
+enum WebTransportDelivery : Copy, Eq, Debug {
+    Accepted,
+    Blocked,
+    Dropped,
+}
+/// Ordered stream data or an unordered datagram delivered to a particular session.
+///
+/// ```
+/// use quic
+/// let event = quic.WebTransportEvent.Datagram { session: 4, data: [1 as u8].to_list() }
+/// assert_eq(event, quic.WebTransportEvent.Datagram { session: 4, data: [1 as u8].to_list() })
+/// ```
+enum WebTransportEvent : Clone, Eq, Debug {
+    Stream {
+        session: u64,
+        stream: u64,
+        offset: u64,
+        fin: bool,
+        data: List<u8>,
+    },
+    Datagram {
+        session: u64,
+        data: List<u8>,
+    },
+}
+WebTransportEvent {
+    priv fn session(&self): u64 {
+        match *self {
+            WebTransportEvent.Stream { session, .. } => session,
+            WebTransportEvent.Datagram { session, .. } => session,
+        }
+    }
+    priv fn bytes(&self): usize {
+        match *self {
+            WebTransportEvent.Stream { data, .. } => data.len(),
+            WebTransportEvent.Datagram { data, .. } => data.len(),
+        }
+    }
+}
+priv struct Session {
+    datagram_payload: usize,
+    streams: usize,
+}
+priv struct Stream {
+    session: u64,
+    offset: u64,
+    finished: bool,
+}
+
+/// Pure connection-local WebTransport application adapter. The caller must
+/// supply ordered/reassembled QUIC stream bytes and must apply actual QUIC
+/// flow-control and session negotiation. This performs no socket operations,
+/// starts no threads, and is not an authenticated network server itself.
+///
+/// ```
+/// use quic
+/// let mut router = quic.WebTransportRouter.new(quic.WebTransportLimits.standard()).unwrap()
+/// assert(router.poll_reliable().is_none())
+/// ```
+struct WebTransportRouter {
+    priv limits: WebTransportLimits,
+    priv sessions: Map<u64, Session>,
+    priv streams: Map<u64, Stream>,
+    priv reliable: Deque<WebTransportEvent>,
+    priv datagrams: Deque<WebTransportEvent>,
+    priv reliable_bytes: usize,
+    priv datagram_bytes: usize,
+}
+WebTransportRouter {
+    /// Construct independently bounded session, stream and delivery queues.
+    ///
+    /// ```
+    /// use quic
+    /// let _ = quic.WebTransportRouter.new(quic.WebTransportLimits.standard()).unwrap()
+    /// ```
+    fn new(limits: WebTransportLimits): Result<WebTransportRouter, QuicError> {
+        if limits.sessions == 0
+            || limits.sessions > 64
+            || limits.streams_per_session == 0
+            || limits.streams_per_session > 256
+            || limits.reliable_bytes == 0
+            || limits.reliable_bytes > 16 * 1024 * 1024
+            || limits.reliable_messages == 0
+            || limits.reliable_messages > 4096
+            || limits.datagram_bytes == 0
+            || limits.datagram_bytes > 16 * 1024 * 1024
+            || limits.datagram_messages == 0
+            || limits.datagram_messages > 4096 {
+            return Result.Err(refused("unsupported WebTransport application limits"))
+        }
+        Result.Ok(
+            WebTransportRouter {
+                limits,
+                sessions: .new(),
+                streams: .new(),
+                reliable: .new(),
+                datagrams: .new(),
+                reliable_bytes: 0,
+                datagram_bytes: 0,
+            },
+        )
+    }
+    /// Admit after the authenticated provider, exact route and application
+    /// authorization have all accepted. Never use the Origin as a credential.
+    ///
+    /// ```
+    /// use quic
+    /// let router = quic.WebTransportRouter.new(quic.WebTransportLimits.standard()).unwrap()
+    /// assert_eq(router.session_count(), 0)
+    /// ```
+    fn admit<F: Fn(&WebTransportConnect): bool>(
+        &mut self,
+        id: u64,
+        peer: &WebTransportPeer,
+        req: &WebTransportConnect,
+        route: &WebTransportRoute,
+        authorize: F,
+    ): Result<(), QuicError> {
+        if id > MAX_VARINT
+            || id % 4 != 0
+            || self.sessions.contains_key(&id)
+            || self.streams.contains_key(&id)
+            || self.sessions.len() >= self.limits.sessions
+            || !route.permits(req)
+            || !authorize(req) {
+            return Result.Err(refused("WebTransport session admission refused"))
+        }
+        self.sessions.insert(id, Session { datagram_payload: peer.datagram_payload, streams: 0 })
+        Result.Ok(())
+    }
+    /// Number of active admitted sessions.
+    ///
+    /// ```
+    /// use quic
+    /// let router = quic.WebTransportRouter.new(quic.WebTransportLimits.standard()).unwrap()
+    /// assert_eq(router.session_count(), 0)
+    /// ```
+    fn session_count(&self): usize {
+        self.sessions.len()
+    }
+    /// Associate a new authenticated QUIC data stream. Returns its application
+    /// prefix length (the data stream header is not delivered as payload).
+    ///
+    /// ```
+    /// use quic
+    /// let mut router = quic.WebTransportRouter.new(quic.WebTransportLimits.standard()).unwrap()
+    /// let header = quic.webtransport_stream_header(0, true).unwrap()
+    /// assert(router.open_stream(4, header.as_slice()).is_err())
+    /// ```
+    fn open_stream(&mut self, id: u64, header: [u8]): Result<usize, QuicError> {
+        if id > MAX_VARINT || self.streams.contains_key(&id) || self.sessions.contains_key(&id) {
+            return Result.Err(refused("invalid or duplicate WebTransport stream ID"))
+        }
+        let bidi = (id & 2) == 0
+        let (session, at) = webtransport_decode_stream(header, bidi)?
+        let state = self.sessions.get_mut(&session) orelse return Result.Err(refused("unknown WebTransport session"))
+        if state.streams >= self.limits.streams_per_session {
+            return Result.Err(refused("WebTransport stream limit"))
+        }
+        state.streams += 1
+        self.streams.insert(id, Stream { session, offset: 0, finished: false })
+        Result.Ok(at)
+    }
+    /// Offer contiguous application bytes. A Blocked delivery consumes no
+    /// bytes nor FIN; retry after polling. Never silently drop reliable data.
+    ///
+    /// ```
+    /// use quic
+    /// let mut router = quic.WebTransportRouter.new(quic.WebTransportLimits.standard()).unwrap()
+    /// assert(router.stream_data(4, 0, false, "x".as_bytes()).is_err())
+    /// ```
+    fn stream_data(&mut self, id: u64, offset: u64, fin: bool, bytes: [u8]): Result<WebTransportDelivery, QuicError> {
+        let stream = self.streams.get_mut(&id) orelse return Result.Err(refused("unknown WebTransport data stream"))
+        if stream.finished
+            || offset != stream.offset
+            || offset > MAX_VARINT
+            || bytes.len() as u64 > MAX_VARINT - offset
+            || bytes.is_empty() && !fin {
+            return Result.Err(malformed("invalid WebTransport stream offset or FIN"))
+        }
+        if bytes.len() > self.limits.reliable_bytes {
+            return Result.Err(QuicError.FlowControl("stream chunk exceeds receive queue size".to_string()))
+        }
+        if self.reliable.len() >= self.limits.reliable_messages
+            || bytes.len() > self.limits.reliable_bytes - self.reliable_bytes {
+            return Result.Ok(WebTransportDelivery.Blocked)
+        }
+        self.reliable.push_back(
+            WebTransportEvent.Stream { session: stream.session, stream: id, offset, fin, data: bytes.to_list() },
+        )
+        stream.offset += bytes.len() as u64
+        stream.finished = fin
+        self.reliable_bytes += bytes.len()
+        Result.Ok(WebTransportDelivery.Accepted)
+    }
+    /// Route an HTTP datagram by its quarter-stream ID. An unknown session or
+    /// a full/unavailable unreliable queue drops rather than blocking a stream.
+    ///
+    /// ```
+    /// use quic
+    /// let mut router = quic.WebTransportRouter.new(quic.WebTransportLimits.standard()).unwrap()
+    /// let data = quic.webtransport_datagram(0, "x".as_bytes(), 1200).unwrap()
+    /// assert_eq(router.datagram(data.as_slice()).unwrap(), quic.WebTransportDelivery.Dropped)
+    /// ```
+    fn datagram(&mut self, bytes: [u8]): Result<WebTransportDelivery, QuicError> {
+        // Decode without allocating; apply the individual negotiated budget
+        // before any application payload is copied into the queue.
+        let (id, at) = webtransport_decode_datagram(bytes, 65535)?
+        let session = self.sessions.get(&id) orelse return Result.Ok(WebTransportDelivery.Dropped)
+        let size = bytes.len() - at
+        if bytes.len() > session.datagram_payload
+            || self.datagrams.len() >= self.limits.datagram_messages
+            || size > self.limits.datagram_bytes - self.datagram_bytes {
+            return Result.Ok(WebTransportDelivery.Dropped)
+        }
+        self.datagrams.push_back(WebTransportEvent.Datagram { session: id, data: bytes[at..bytes.len()].to_list() })
+        self.datagram_bytes += size
+        Result.Ok(WebTransportDelivery.Accepted)
+    }
+    /// Nonblocking reliable FIFO pop, releasing its byte reservation.
+    ///
+    /// ```
+    /// use quic
+    /// let mut router = quic.WebTransportRouter.new(quic.WebTransportLimits.standard()).unwrap()
+    /// assert(router.poll_reliable().is_none())
+    /// ```
+    fn poll_reliable(&mut self): Option<WebTransportEvent> {
+        let event = self.reliable.pop_front()?
+        self.reliable_bytes -= event.bytes()
+        Option.Some(event)
+    }
+    /// Nonblocking unreliable FIFO pop, separate from reliable backpressure.
+    ///
+    /// ```
+    /// use quic
+    /// let mut router = quic.WebTransportRouter.new(quic.WebTransportLimits.standard()).unwrap()
+    /// assert(router.poll_datagram().is_none())
+    /// ```
+    fn poll_datagram(&mut self): Option<WebTransportEvent> {
+        let event = self.datagrams.pop_front()?
+        self.datagram_bytes -= event.bytes()
+        Option.Some(event)
+    }
+    /// Release a fully closed/reset data stream when its transport retires it.
+    /// The transport must ensure never to reuse retired QUIC stream IDs.
+    ///
+    /// ```
+    /// use quic
+    /// let mut router = quic.WebTransportRouter.new(quic.WebTransportLimits.standard()).unwrap()
+    /// assert(!router.close_stream(4))
+    /// ```
+    fn close_stream(&mut self, id: u64): bool {
+        let stream = self.streams.remove(&id) orelse return false
+        if let Option.Some(session) = self.sessions.get_mut(&stream.session) {
+            session.streams -= 1
+        }
+        true
+    }
+    /// Retire a session and all its associations and queued payload. A transport
+    /// separately resets/closes the actual QUIC streams and CONNECT stream.
+    ///
+    /// ```
+    /// use quic
+    /// let mut router = quic.WebTransportRouter.new(quic.WebTransportLimits.standard()).unwrap()
+    /// assert(!router.close_session(4))
+    /// ```
+    fn close_session(&mut self, id: u64): bool {
+        if self.sessions.remove(&id).is_none() {
+            return false
+        }
+        let mut streams = List<u64>.new()
+        for (stream, state) in self.streams.iter() {
+            if state.session == id {
+                streams.push(*stream)
+            }
+        }
+        for stream in streams {
+            let _ = self.streams.remove(&stream)
+        }
+        // Filter bounded queues in order; no per-frame scan or allocation.
+        let reliable = self.reliable.len()
+        for _ in 0..reliable {
+            let event = self.reliable.pop_front().unwrap()
+            if event.session() == id {
+                self.reliable_bytes -= event.bytes()
+            } else {
+                self.reliable.push_back(event)
+            }
+        }
+        let datagrams = self.datagrams.len()
+        for _ in 0..datagrams {
+            let event = self.datagrams.pop_front().unwrap()
+            if event.session() == id {
+                self.datagram_bytes -= event.bytes()
+            } else {
+                self.datagrams.push_back(event)
+            }
+        }
+        true
+    }
+}
+
+priv fn request(origin: str): List<QpackHeader> {
+    [
+        QpackHeader.new(":method", "CONNECT"),
+        QpackHeader.new(":scheme", "https"),
+        QpackHeader.new(":authority", "example.test"),
+        QpackHeader.new(":path", "/play"),
+        QpackHeader.new(":protocol", "webtransport-h3"),
+        QpackHeader.new("origin", origin),
+        QpackHeader.new("authorization", "example"),
+    ].to_list()
+}
+
+test "WebTransport rejects ambiguous CONNECT, origin and incomplete authenticated settings" {
+    let valid = WebTransportConnect.parse(request("https://example.test").as_slice()).unwrap()
+    let route = WebTransportRoute.new("example.test", "/play", ["https://example.test".to_string()].to_list()).unwrap()
+    assert(route.permits(&valid))?
+    assert(!route.permits(&WebTransportConnect.parse(request("https://other.test").as_slice()).unwrap()))?
+    for origin in ["null", "*", "https://example.test/", "https://user@example.test"] {
+        assert(WebTransportConnect.parse(request(origin).as_slice()).is_err())?
+    }
+    let mut duplicate = request("https://example.test")
+    duplicate.push(QpackHeader.new("origin", "https://example.test"))
+    assert(WebTransportConnect.parse(duplicate.as_slice()).is_err())?
+    let mut late = request("https://example.test")
+    late.push(QpackHeader.new(":method", "CONNECT"))
+    assert(WebTransportConnect.parse(late.as_slice()).is_err())?
+    let mut wrong = request("https://example.test")
+    wrong[4] = QpackHeader.new(":protocol", "webtransport")
+    assert(WebTransportConnect.parse(wrong.as_slice()).is_err())?
+    let mut missing = request("https://example.test")
+    let _ = missing.remove(5)
+    assert(WebTransportConnect.parse(missing.as_slice()).is_err())?
+    let settings = [(0x33 as u64, 1 as u64)].to_list()
+    assert(WebTransportPeer.checked(settings.as_slice(), 1200, true, true).is_ok())?
+    assert(WebTransportPeer.checked(settings.as_slice(), 1200, true, false).is_err())?
+    assert(WebTransportPeer.checked(settings.as_slice(), 1200, false, true).is_err())?
+    assert(WebTransportPeer.checked(settings.as_slice(), 0, true, true).is_err())?
+    let repeated = [(0x33 as u64, 1 as u64), (0x33 as u64, 1 as u64)].to_list()
+    assert(WebTransportPeer.checked(repeated.as_slice(), 1200, true, true).is_err())?
+    let invalid = [(0x33 as u64, 2 as u64)].to_list()
+    assert(WebTransportPeer.checked(invalid.as_slice(), 1200, true, true).is_err())?
+}
+
+test "WebTransport session routing has independent bounded reliable and unreliable queues" {
+    let req = WebTransportConnect.parse(request("https://example.test").as_slice()).unwrap()
+    let settings = [(0x33 as u64, 1 as u64)].to_list()
+    let peer = WebTransportPeer.checked(settings.as_slice(), 1200, true, true).unwrap()
+    let route = WebTransportRoute.new("example.test", "/play", ["https://example.test".to_string()].to_list()).unwrap()
+    let limits = WebTransportLimits {
+        sessions: 2,
+        streams_per_session: 1,
+        reliable_bytes: 6,
+        reliable_messages: 1,
+        datagram_bytes: 3,
+        datagram_messages: 1,
+    }
+    let mut router = WebTransportRouter.new(limits).unwrap()
+    assert(router.admit(0, &peer, &req, &route, |_: &WebTransportConnect| false).is_err())?
+    assert(router.admit(1, &peer, &req, &route, |_: &WebTransportConnect| true).is_err())?
+    assert_eq(router.session_count(), 0)?
+    router.admit(0, &peer, &req, &route, |r: &WebTransportConnect| r.headers[0].value.as_str() == "example")?
+    router.admit(4, &peer, &req, &route, |_: &WebTransportConnect| true)?
+    assert(router.admit(8, &peer, &req, &route, |_: &WebTransportConnect| true).is_err())?
+    let bidi = webtransport_wire.webtransport_stream_header(0, true).unwrap()
+    let uni = webtransport_wire.webtransport_stream_header(4, false).unwrap()
+    assert_eq(router.open_stream(8, bidi.as_slice())?, 3)?
+    assert_eq(router.open_stream(2, uni.as_slice())?, 3)?
+    assert(router.open_stream(12, bidi.as_slice()).is_err())?
+    assert(router.open_stream(4, bidi.as_slice()).is_err())?
+    assert(router.open_stream(6, bidi.as_slice()).is_err())?
+    assert_eq(router.stream_data(8, 0, false, "abc".as_bytes())?, WebTransportDelivery.Accepted)?
+    assert_eq(router.stream_data(8, 3, true, "de".as_bytes())?, WebTransportDelivery.Blocked)?
+    assert(router.stream_data(8, 5, false, "q".as_bytes()).is_err())?
+    let packet = webtransport_wire.webtransport_datagram(4, "xyz".as_bytes(), 1200).unwrap()
+    assert_eq(router.datagram(packet.as_slice())?, WebTransportDelivery.Accepted)?
+    assert_eq(router.datagram(packet.as_slice())?, WebTransportDelivery.Dropped)?
+    assert_eq(
+        router.poll_reliable().unwrap(),
+        WebTransportEvent.Stream { session: 0, stream: 8, offset: 0, fin: false, data: "abc".as_bytes().to_list() },
+    )?
+    assert_eq(router.stream_data(8, 3, true, "de".as_bytes())?, WebTransportDelivery.Accepted)?
+    assert(router.stream_data(8, 5, false, "q".as_bytes()).is_err())?
+    assert(router.close_session(0))?
+    assert(router.poll_reliable().is_none())?
+    assert_eq(
+        router.poll_datagram().unwrap(),
+        WebTransportEvent.Datagram { session: 4, data: "xyz".as_bytes().to_list() },
+    )?
+    assert_eq(router.stream_data(2, 0, true, "abc".as_bytes())?, WebTransportDelivery.Accepted)?
+    assert_eq(router.datagram(packet.as_slice())?, WebTransportDelivery.Accepted)?
+    assert(router.close_session(4))?
+    assert(router.poll_reliable().is_none() && router.poll_datagram().is_none())?
+    assert_eq(router.datagram(packet.as_slice())?, WebTransportDelivery.Dropped)?
+    assert_eq(router.session_count(), 0)?
+    router.admit(12, &peer, &req, &route, |_: &WebTransportConnect| true)?
+}

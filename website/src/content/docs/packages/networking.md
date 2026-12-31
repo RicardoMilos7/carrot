@@ -521,3 +521,29 @@ fn main(): Result<()> {
     Result.Ok(())
 }
 ```
+
+### WebTransport protocol primitives
+
+The `quic` package includes bounded WebTransport framing and application
+admission/routing helpers for an already authenticated HTTP/3 provider.
+Those helpers follow RFC 9221, RFC 9297 and explicit WebTransport HTTP/3
+draft-17 association and capsule rules. They verify an exact browser Origin
+allowlist and require independent application admission. Reliable receive
+queues preserve the stream offset when full; an unreliable datagram may drop.
+
+```carrot
+use quic
+
+fn main() {
+    let packet = quic.webtransport_datagram(4, "ping".as_bytes(), 1200).unwrap()
+    let (session, start) = quic.webtransport_decode_datagram(packet.as_slice(), 1200).unwrap()
+    println("{session} {start}")
+}
+```
+
+These codecs and queues do not establish TLS or QUIC connections. The
+original local QuicClient/QuicServer synthetic handshake is experimental
+and is not an authenticated, confidential transport. A real WebTransport
+server needs a provider that establishes trusted QUIC/TLS, negotiates HTTP/3
+settings and the client's supported WebTransport version, and owns recovery,
+stream reassembly and transport flow control.

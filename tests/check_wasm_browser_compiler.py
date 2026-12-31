@@ -203,7 +203,8 @@ def program_matrix(carrot, node, profile, cwd, env):
     for name, stdout in (("target_facts", b"32-bit browser target\n"),
                          ("dead_native_branch", b"native browser branch omitted\n"),
                          ("zeroed_list", b"zeroed list passed\n"),
-                         ("aggregate_abi", b"drop direct\ndrop closure\ndrop any\naggregate value ABI passed\n")):
+                         ("aggregate_abi", b"drop direct\ndrop closure\ndrop any\naggregate value ABI passed\n"),
+                         ("quic_wire", b"WebTransport wire passed\n")):
         source = FIXTURES / f"{name}.ct"
         artifact = cwd / f"{name}.wasm"
         build(carrot, Case(source, source), profile, artifact, TARGET, cwd, env)
