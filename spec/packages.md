@@ -124,14 +124,14 @@ a lockfile. Tests: `carrot_test_driver check_packages`, `resolve.rs` (`a_path_gr
 **PKG7. Pinning and the checksum.** A git dependency whose repository and reference the lockfile records builds
 that commit: it is checked out if the cache does not have it (fetching it if needed), and a moved branch changes
 nothing until the lockfile no longer pins it. The checksum is `sha256:` and the hexadecimal SHA-256 of every file of
-the checkout except the top-level `.git` and `target`, the `target/` directory beside any nested `carrot.toml`
+the checkout except the top-level `.git` and `target`, the `target/` directory beside any nested `carrot.toml` or `Cargo.toml`
 (build output), and the `carrot.lock` of the
 package or of any nested package (generated metadata, not source; leaving it out means refreshing one lockfile does
 not change the checksums other lockfiles record for that package). A `data/target/` without a sibling manifest,
 or a nested regular file named `target`, remains source. Included files are hashed in byte order of their `/`-separated relative
 paths, each contributing its path, a NUL, its length in decimal, a NUL, and its bytes. A checkout whose checksum
 differs from the lockfile's is an error, with or without `--locked`, that says to delete the checkout so it is fetched
-again. For an already pinned commit, Carrot also recognizes an exact checksum under either historical rule: including
+again. For an already pinned commit, Carrot also recognizes an exact checksum under historical rules: including nested Cargo `target/` directories only, including all
 nested `target/` directories, or including both those directories and package lockfiles. The next unlocked build
 rewrites that pin to the current checksum; with
 `--locked` it is reported as out of date. Tests: `carrot_test_driver check_packages`, `crates/carrot_pkg/tests/git.rs`,
@@ -348,7 +348,8 @@ without one the command exits 1 and says so. The archive holds regular files onl
 files is an error that names it. Tests: `carrot_test_driver check_package_tools`, `archive.rs` (`tar_header_layout`).
 
 **PKG21. Which files are packaged.** Without `[package] include`, every file under the package directory is selected
-except the top-level `.git`, `target`, and `vendor` directories. With `include = [...]`, only the files matching one of
+except the top-level `.git`, `target`, and `vendor` directories and generated `target/`
+directories immediately beside nested `Cargo.toml` manifests. With `include = [...]`, only the files matching one of
 its patterns are selected, and the top-level directories above are then not excluded by default (a pattern names
 them). `exclude = [...]` removes the files matching one of its patterns from the selection. `carrot.toml` is always
 selected, and `target/package/` never is. A pattern is a `/`-separated path relative to the package: `*` matches any
@@ -370,7 +371,7 @@ modification times change gives the same checksum).
 **PKG23. `carrot vendor`.** `carrot vendor [<dir>]` resolves the package's graph as a build does (writing
 `carrot.lock` when it is missing or out of date), then copies every git package of the lockfile in full into
 `<dir>/vendor/<name>/`: the files PKG7 hashes, excluding the top-level `.git` and `target` and
-package `target/` directories and `carrot.lock` files. Each copy's checksum must equal the lockfile's before the command succeeds. Official packages are not copied, because they ship
+Carrot/Cargo project `target/` directories and Carrot package `carrot.lock` files. Each copy's checksum must equal the lockfile's before the command succeeds. Official packages are not copied, because they ship
 with the compiler, and path packages are read where they are, as always. The directory `vendor/` is carrot's: the
 file `vendor/carrot-vendor.txt` lists the names it wrote (a header comment, then one name per line). A run removes the
 directories that file lists and writes the current set. A `vendor/<name>` directory that the file does not list is an

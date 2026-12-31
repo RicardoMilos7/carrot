@@ -878,7 +878,7 @@ impl Walker<'_> {
 }
 
 /// `sha256:<hex>` of the package's source (PKG7, PKG17). Exclude top-level `.git` and `target`,
-/// each package's `carrot.lock` and `target/` directory, and generated foreign caches. Hash sorted
+/// each Carrot package's `carrot.lock`, Carrot/Cargo project `target/` directories, and generated foreign caches. Hash sorted
 /// relative paths separated by `/`, each followed by NUL, decimal byte length, NUL, and contents.
 pub fn checksum(dir: &Path) -> Result<String, String> {
     checksum_files(dir, CheckoutFiles::Current)
@@ -888,6 +888,7 @@ pub fn checksum(dir: &Path) -> Result<String, String> {
 /// checksum must not let an ordinary source modification through.
 fn checksum_matches_legacy(dir: &Path, expected: &str, sum: &str) -> Result<bool, String> {
     Ok(expected == sum
+        || checksum_files(dir, CheckoutFiles::BeforeCargoTargets)? == expected
         || checksum_files(dir, CheckoutFiles::BeforeNestedTargets)? == expected
         || checksum_files(dir, CheckoutFiles::BeforeLockfiles)? == expected)
 }
@@ -895,6 +896,7 @@ fn checksum_matches_legacy(dir: &Path, expected: &str, sum: &str) -> Result<bool
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CheckoutFiles {
     Current,
+    BeforeCargoTargets,
     BeforeNestedTargets,
     BeforeLockfiles,
 }
@@ -908,7 +910,10 @@ impl CheckoutFiles {
         if name == "carrot.lock" {
             return self != Self::BeforeLockfiles && (top || dir.join("carrot.toml").is_file());
         }
-        self == Self::Current && name == "target" && dir.join("carrot.toml").is_file() && dir.join(name).is_dir()
+        matches!(self, Self::Current | Self::BeforeCargoTargets)
+            && name == "target"
+            && (dir.join("carrot.toml").is_file() || self == Self::Current && dir.join("Cargo.toml").is_file())
+            && dir.join(name).is_dir()
     }
 }
 
@@ -1280,6 +1285,40 @@ mod tests {
         let prior = checksum(&copied).unwrap();
         fs::write(copied.join("examples/a/target"), "source data").unwrap();
         assert_ne!(checksum(&copied).unwrap(), prior);
+    }
+
+    #[test]
+    fn nested_cargo_build_outputs_are_not_package_source() {
+        let s = Scratch::new("sum-cargo-target");
+        let dir = s.package("lib", "[package]\nname = \"lib\"\n");
+        let rust = dir.join("native");
+        fs::create_dir_all(rust.join("src")).unwrap();
+        fs::write(rust.join("Cargo.toml"), "[package]\nname = \"shim\"\nversion = \"0.1.0\"\n").unwrap();
+        fs::write(rust.join("Cargo.lock"), "version = 4\n").unwrap();
+        fs::write(rust.join("src/lib.rs"), "pub fn answer() -> i32 { 42 }").unwrap();
+        let initial = checksum(&dir).unwrap();
+        fs::create_dir_all(rust.join("target/debug/deps")).unwrap();
+        fs::write(rust.join("target/debug/deps/shim"), b"compiled").unwrap();
+        assert_eq!(checksum(&dir).unwrap(), initial);
+        let old_sum = checksum_files(&dir, CheckoutFiles::BeforeCargoTargets).unwrap();
+        assert_ne!(old_sum, initial);
+        assert!(checksum_matches_legacy(&dir, &old_sum, &initial).unwrap());
+        let copied = s.0.join("vendor");
+        crate::vendor::copy_tree(&dir, &copied).unwrap();
+        assert!(!copied.join("native/target").exists());
+        assert_eq!(checksum(&copied).unwrap(), initial);
+        assert!(copied.join("native/Cargo.lock").is_file());
+        fs::write(rust.join("Cargo.lock"), "version = 4\n# source pin changed").unwrap();
+        let changed = checksum(&dir).unwrap();
+        assert_ne!(changed, initial);
+        assert!(!checksum_matches_legacy(&dir, &old_sum, &changed).unwrap());
+        // Ordinary assets named target and regular files are still source.
+        fs::create_dir_all(dir.join("assets/target")).unwrap();
+        fs::write(dir.join("assets/target/data"), b"data").unwrap();
+        assert_ne!(checksum(&dir).unwrap(), changed);
+        let before = checksum(&copied).unwrap();
+        fs::write(copied.join("native/target"), b"deliberate file").unwrap();
+        assert_ne!(checksum(&copied).unwrap(), before);
     }
 
     #[test]

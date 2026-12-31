@@ -59,7 +59,7 @@ pub fn package(dir: &Path) -> Result<Packaged, String> {
 /// path (PKG21). `carrot.toml` is always selected, and the archive directory never is.
 pub fn selected_files(dir: &Path, manifest: &Manifest) -> Result<Vec<(String, PathBuf)>, String> {
     let mut found = Vec::new();
-    walk(dir, "", &mut found)?;
+    walk(dir, "", manifest.include.is_none(), &mut found)?;
     found.sort();
     let mut selected = Vec::new();
     for (relative, path, is_link) in found {
@@ -97,7 +97,12 @@ fn keep(manifest: &Manifest, relative: &str) -> bool {
 }
 
 /// Every file under `dir`, as `(relative path, path, is a symbolic link)`. Directories are walked, never listed.
-fn walk(dir: &Path, prefix: &str, found: &mut Vec<(String, PathBuf, bool)>) -> Result<(), String> {
+fn walk(
+    dir: &Path,
+    prefix: &str,
+    omit_generated: bool,
+    found: &mut Vec<(String, PathBuf, bool)>,
+) -> Result<(), String> {
     if carrot_query::package::foreign_cache::cache_owner(dir).is_some_and(|owner| owner.join("carrot.toml").is_file()) {
         return Ok(());
     }
@@ -112,7 +117,10 @@ fn walk(dir: &Path, prefix: &str, found: &mut Vec<(String, PathBuf, bool)>) -> R
         let file_type =
             entry.file_type().map_err(|e| format!("cannot read {}: {e}", source_path_text(&entry.path())))?;
         if file_type.is_dir() {
-            walk(&entry.path(), &relative, found)?;
+            if omit_generated && name == "target" && dir.join("Cargo.toml").is_file() {
+                continue;
+            }
+            walk(&entry.path(), &relative, omit_generated, found)?;
         } else {
             found.push((relative, entry.path(), file_type.is_symlink()));
         }
@@ -370,6 +378,24 @@ thing = "1"
         );
         // The archive directory is never selected, even when a pattern names it.
         assert!(!selected(&s, "include = [\"target/**\"]\n").iter().any(|f| f.starts_with("target/package")));
+    }
+
+    #[test]
+    fn default_archive_excludes_nested_cargo_build_output() {
+        let s = Scratch::new("nested-cargo-archive");
+        s.write("carrot.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n");
+        s.write("native/Cargo.toml", "[package]\nname = \"shim\"\n");
+        s.write("native/Cargo.lock", "version = 4");
+        s.write("native/src/lib.rs", "");
+        s.write("assets/target/data", "asset");
+        let first = package(&s.0).unwrap();
+        s.write("native/target/debug/shim", "compiled");
+        let second = package(&s.0).unwrap();
+        assert_eq!(first.checksum, second.checksum);
+        assert!(second.names.contains(&"native/Cargo.lock".to_string()));
+        assert!(second.names.contains(&"assets/target/data".to_string()));
+        assert!(!second.names.contains(&"native/target/debug/shim".to_string()));
+        assert!(selected(&s, "include = [\"native/target/**\"]\n").contains(&"native/target/debug/shim".to_string()));
     }
 
     #[test]
