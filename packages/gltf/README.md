@@ -127,6 +127,16 @@ with conservative node/channel/joint charges. It is not a process peak or a
 promise of RAM availability: list capacity, parser metadata, transient input,
 and image-pixel decoding by `images` require their own memory budgeting.
 
+The runnable `large_load` example (`carrot run packages/gltf --example large_load
+--release`) exercises 100,001 triangles stored with only three POSITION
+vertices and a 300,039-byte source buffer. The explicit decoded-payload limit
+is 1,200,128 bytes. On the pinned Linux x86-64 Release build, three independent
+processes loaded it in 2.571, 4.009 and 3.835 ms with observed whole-process
+peak RSS of 3,596–3,636 KiB (`wait4`); three `empty` process controls peaked at
+3,240–3,432 KiB. These are small cloud-process observations, not a hard memory
+bound or target-hardware benchmark; the exact budget tests independently
+check allocation refusal before decoding output arrays.
+
 ## Sample animations, skinning and morph targets
 
 ```carrot

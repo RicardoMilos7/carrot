@@ -1,0 +1,42 @@
+//! A bounded 100,001-triangle mesh reuses just three position vertices.
+//! Invoke with `empty` to measure the same process without loading the scene.
+use gltf.{Asset, LoadLimits, load_model}
+
+fn main(): Result<()> {
+    let args = std.env.args()
+    if args.len() > 1 && args[1].as_str() == "empty" {
+        println("no model loaded")
+        return Result.Ok(())
+    }
+    let triangles: usize = 100001
+    let count = triangles * 3
+    let mut bytes = List<u8>.with_capacity(36 + count)
+    bytes.resize(36, 0)
+    for _ in 0..triangles {
+        bytes.push(0)
+        bytes.push(1)
+        bytes.push(2)
+    }
+    let size = bytes.len()
+    let json = "{{\"asset\":{{\"version\":\"2.0\"}},\"scene\":0,\"scenes\":[{{\"nodes\":[0]}}],\"nodes\":[{{\"mesh\":0}}],\"meshes\":[{{\"primitives\":[{{\"attributes\":{{\"POSITION\":0}},\"indices\":1}}]}}],\"buffers\":[{{\"uri\":\"large.bin\",\"byteLength\":{size}}}],\"bufferViews\":[{{\"buffer\":0,\"byteLength\":36}},{{\"buffer\":0,\"byteOffset\":36,\"byteLength\":{count}}}],\"accessors\":[{{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"}},{{\"bufferView\":1,\"componentType\":5121,\"count\":{count},\"type\":\"SCALAR\"}}]}}"
+    let assets = List<Asset>.from([Asset { uri: "large.bin".to_string(), bytes }])
+    let mut limits = LoadLimits.new()
+    limits.triangles = triangles
+    limits.vertices = 3
+    limits.buffer_bytes = size
+    limits.decoded_bytes = 80 + 36 + count * 4
+    let start = std.time.Instant.now()
+    let model = load_model(json.as_bytes(), &assets, limits)?
+    let elapsed = start.elapsed().as_micros()
+    let shape = &model.meshes[0].primitives[0]
+    assert_eq(shape.positions.len(), 3)
+    assert_eq(shape.indices.len(), count)
+    assert_eq(shape.indices[count - 1], 2 as u32)
+    println(
+        "{triangles} triangles, {} vertices, source {} bytes, decoded numeric budget {} bytes, load {elapsed} us",
+        shape.positions.len(),
+        size,
+        limits.decoded_bytes,
+    )
+    Result.Ok(())
+}

@@ -1452,7 +1452,8 @@ fn library_artifact_cross_build_excludes_native_only_tests() {
     let package = "[package]\nname = \"portable\"\nversion = \"0.1.0\"\nedition = \"2027\"\n";
     let manifest = format!("{package}[lib]\nkind = \"static\"\n");
     write_file(&lib.join("carrot.toml"), &manifest);
-    let source = "fn answer(): i32 { 42 }\ntest \"native filesystem\" { fs.write(\"proof.txt\", \"ok\".as_bytes()).unwrap() }\n";
+    let source =
+        "fn answer(): i32 { 42 }\ntest \"native filesystem\" { fs.write(\"proof.txt\", \"ok\".as_bytes()).unwrap() }\n";
     write_file(&lib.join("src/lib.ct"), source);
     let cross = "wasm32-browser";
     let check = carrot(&["check", "--lib", "--no-tests", "--target", cross, "--offline"], &lib, &home);
@@ -1462,7 +1463,11 @@ fn library_artifact_cross_build_excludes_native_only_tests() {
     let test_gate = carrot(&["test", "--lib", "--target", cross, "--offline"], &lib, &home);
     assert!(!test_gate.status.success() && stderr(&test_gate).contains("E0315"), "{}", stderr(&test_gate));
     let wrong_kind = carrot(&["build", "--lib", "--target", cross, "--offline", "-o", "portable.a"], &lib, &home);
-    assert!(!wrong_kind.status.success() && stderr(&wrong_kind).contains("native library artifacts"), "{}", stderr(&wrong_kind));
+    assert!(
+        !wrong_kind.status.success() && stderr(&wrong_kind).contains("native library artifacts"),
+        "{}",
+        stderr(&wrong_kind)
+    );
     assert!(!stderr(&wrong_kind).contains("E0315") && !lib.join("portable.a").exists());
     let artifact = if cfg!(windows) { "portable.lib" } else { "portable.a" };
     let native_artifact = carrot(&["build", "--lib", "--offline", "-o", artifact], &lib, &home);
@@ -1480,7 +1485,10 @@ fn library_artifact_cross_build_excludes_native_only_tests() {
     assert!(built.status.success(), "{}", stderr(&built));
     assert!(lib.join("portable.ctlib").is_file());
     let app = root.join("app");
-    write_file(&app.join("carrot.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nportable = { path = \"../portable\" }\n");
+    write_file(
+        &app.join("carrot.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nportable = { path = \"../portable\" }\n",
+    );
     write_file(&app.join("src/main.ct"), "use portable\nfn main() { println(\"{portable.answer()}\") }\n");
     let consumer = carrot(&["build", "--target", cross, "--offline", "-o", "app.wasm"], &app, &home);
     assert!(consumer.status.success(), "{}", stderr(&consumer));
@@ -1490,11 +1498,17 @@ fn library_artifact_cross_build_excludes_native_only_tests() {
     // target-specific body that no consumer uses, but a consumer calling it
     // must still fail at that production operation. A browser JS export is
     // itself a reachable root even when there is no main.
-    write_file(&lib.join("src/lib.ct"), "fn answer(): i32 { fs.write(\"proof.txt\", \"bad\".as_bytes()).unwrap()\n42 }\n");
+    write_file(
+        &lib.join("src/lib.ct"),
+        "fn answer(): i32 { fs.write(\"proof.txt\", \"bad\".as_bytes()).unwrap()\n42 }\n",
+    );
     let production = carrot(&["build", "--target", cross, "--offline", "-o", "invalid.wasm"], &app, &home);
     assert!(!production.status.success() && stderr(&production).contains("E0315"), "{}", stderr(&production));
     assert!(!app.join("invalid.wasm").exists());
-    write_file(&lib.join("src/lib.ct"), "js fn direct_bad(): i32 { fs.write(\"proof.txt\", \"bad\".as_bytes()).unwrap()\n42 }\n");
+    write_file(
+        &lib.join("src/lib.ct"),
+        "js fn direct_bad(): i32 { fs.write(\"proof.txt\", \"bad\".as_bytes()).unwrap()\n42 }\n",
+    );
     let exported = carrot(&["check", "--lib", "--no-tests", "--target", cross, "--offline"], &lib, &home);
     assert!(!exported.status.success() && stderr(&exported).contains("E0315"), "{}", stderr(&exported));
     let _ = std::fs::remove_dir_all(&root);

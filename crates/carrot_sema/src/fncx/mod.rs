@@ -479,7 +479,11 @@ impl<'a> FnCx<'a> {
                     self.diags,
                 ),
                 _ => {
-                    self.diags.error(Code::NOT_A_GENERIC_TYPE, name.span, format!("`{}` is not a generic type", name.name));
+                    self.diags.error(
+                        Code::NOT_A_GENERIC_TYPE,
+                        name.span,
+                        format!("`{}` is not a generic type", name.name),
+                    );
                     Ty::Error
                 }
             };

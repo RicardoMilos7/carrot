@@ -23,3 +23,12 @@ fn exclusive_result_keeps_source_borrowed() {
     a = 2 //~ E0111
     *got = 3
 }
+
+fn two_exclusive_results_conflict() {
+    let identity = |value: &mut i32|: &mut i32 { value }
+    let mut a = 1
+    let first = identity(&mut a)
+    let second = identity(&mut a) //~ E0111
+    *first = 2
+    *second = 3
+}

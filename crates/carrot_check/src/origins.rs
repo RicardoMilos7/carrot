@@ -427,9 +427,11 @@ impl<'a> Analyzer<'a> {
     fn param_index(&self, id: LocalId) -> usize {
         // The extra index represents the closure environment. Retain its caller-owned storage behavior for
         // tracking stores, but never confuse it with explicit input 0 (especially for a capturing closure).
-        self.f.params.iter().position(|p| *p == id).unwrap_or_else(|| {
-            if self.closure && self.f.ret.is_second_class() { self.f.params.len() } else { 0 }
-        })
+        self.f
+            .params
+            .iter()
+            .position(|p| *p == id)
+            .unwrap_or_else(|| if self.closure && self.f.ret.is_second_class() { self.f.params.len() } else { 0 })
     }
 
     /// The origin of a local's value: a view binding stands for the storage it views. The value of a second-class
@@ -658,9 +660,10 @@ impl<'a> Analyzer<'a> {
         let param = |local: LocalId| {
             self.f.params.iter().position(|&id| id == local).or_else(|| {
                 let made_from = &self.bindings[local.0].as_ref()?.params;
-                made_from.iter().copied().find(|&p| {
-                    self.f.params.get(p).is_some_and(|id| keeps_views(&self.f.locals[id.0].ty))
-                })
+                made_from
+                    .iter()
+                    .copied()
+                    .find(|&p| self.f.params.get(p).is_some_and(|id| keeps_views(&self.f.locals[id.0].ty)))
             })
         };
         match &callback.kind {

@@ -3,9 +3,17 @@
 //> hello
 //> 9
 //> 11
+//> 7
+//> 3
+//> title 5
 
 struct Entry {
     values: List<i32>,
+}
+
+struct LabelView {
+    title: str,
+    value: &i32,
 }
 
 fn main() {
@@ -13,6 +21,16 @@ fn main() {
     let before = Option.Some(&entry)
     let old = before.and_then(|e: &Entry| e.values.get(0))
     println((*old.unwrap()).to_string())
+    let missing = Option.Some(&entry).and_then(|e: &Entry| {
+            let value = e.values.get(99)?
+            Option.Some(value)
+        })
+    assert(missing.is_none())
+    let present = Option.Some(&entry).and_then(|e: &Entry| {
+            let value = e.values.get(0)?
+            Option.Some(value)
+        })
+    assert_eq(*present.unwrap(), 7)
 
     let text = |s: str|: str { s }
     println(text("hello"))
@@ -30,4 +48,17 @@ fn main() {
         *result.unwrap() = 11
     }
     println(counter.to_string())
+
+    let erased: Fn(&Entry): Option<&i32> = |e: &Entry| e.values.get(0)
+    println((*erased(&entry).unwrap()).to_string())
+
+    let first = |items: [i32]|: [i32] { items[0..1] }
+    let numbers = [3, 4]
+    let head = first(numbers[0..2])
+    println(head[0].to_string())
+
+    let label = |title: str, value: &i32| LabelView { title: title, value: value }
+    let number = 5
+    let pair = label("title", &number)
+    println("{} {}", pair.title, *pair.value)
 }

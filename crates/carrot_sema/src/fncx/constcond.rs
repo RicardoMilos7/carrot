@@ -5,8 +5,8 @@
 use super::{FnCx, mk};
 use carrot_syntax::ast;
 use carrot_tir::FxHashMap as HashMap;
-use carrot_tir::{self as tir, ExprKind as K, Ty};
 use carrot_tir::visit::has_const_condition_prefix;
+use carrot_tir::{self as tir, ExprKind as K, Ty};
 
 impl FnCx<'_> {
     /// Marks a compile-time condition or a potentially decisive compile-time short-circuit prefix.

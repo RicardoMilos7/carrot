@@ -1,11 +1,18 @@
 //@ compile-fail
 
 // Captured or owned storage cannot escape through a callback result (CL6, E0171).
+struct Mixed {
+    borrowed: &i32,
+    owned: i32,
+}
+
 fn main() {
     let owned = |s: String|: str { s.as_str() } //~ E0171
     let text = "capture".to_string()
     let captured = |_: &String|: str { text.as_str() } //~ E0171
     let captured_ref = |_: &String|: Option<&String> { Option.Some(&text) } //~ E0171
+    let temporary = |_: &String|: str { "temp".to_string().as_str() } //~ E0171
+    let field_of_owned_aggregate = |value: Mixed|: &i32 { &value.owned } //~ E0171
     let local = |_: &String|: str {
         let value = "local".to_string()
         value.as_str() //~ E0171
