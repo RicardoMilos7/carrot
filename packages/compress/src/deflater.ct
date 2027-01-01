@@ -229,6 +229,16 @@ Deflater {
         self.bw.put(0xffff, 16)
     }
 
+    // One-shot wrappers can start with their header already in the bit writer, then take its allocation without
+    // copying the compressed stream. The streaming writer continues to drain reusable scratch storage.
+    fn prefix(&mut self, header: List<u8>) {
+        self.bw.out = header
+    }
+
+    fn into_output(self): List<u8> {
+        self.bw.out
+    }
+
     /// Takes the compressed bytes written so far.
     fn take_output(&mut self, dst: &mut List<u8>) {
         dst.extend_from_slice(self.bw.out.as_slice())
@@ -286,7 +296,8 @@ Deflater {
         if max_len > MAX_MATCH {
             max_len = MAX_MATCH
         }
-        if max_len < MIN_MATCH || cur + 2 >= w.len() {
+        // An existing lazy match at least as long as all the remaining input cannot be beaten.
+        if max_len <= best || max_len < MIN_MATCH || cur + 2 >= w.len() {
             return (0, 0)
         }
         let mut best_len = best
@@ -297,12 +308,22 @@ Deflater {
         }
         let floor = if cur > WSIZE { cur - WSIZE } else { 0 }
         let mut cand = self.head[self.hash_at(cur)] as usize
+        let prev = self.prev.as_slice()
+        let first = w[cur]
+        let second = w[cur + 1]
+        let mut tail = w[cur + best_len]
+        let mut before_tail = w[cur + best_len - 1]
         while cand > 0 && chain > 0 {
             let c = cand - 1
             if c < floor || c >= cur {
                 break
             }
-            if best_len < max_len && w[c + best_len] == w[cur + best_len] && w[c] == w[cur] && w[c + 1] == w[cur + 1] {
+            // To beat the current best, the candidate must match both bytes around its end as well as
+            // the first two bytes. Rejects most colliding hash-chain entries before walking their prefix.
+            if w[c + best_len] == tail
+                && w[c] == first
+                && w[c + 1] == second
+                && (best_len == 2 || w[c + best_len - 1] == before_tail) {
                 let mut l: usize = 2
                 while l < max_len && w[c + l] == w[cur + l] {
                     l = l + 1
@@ -313,9 +334,11 @@ Deflater {
                     if l >= self.nice || l >= max_len {
                         break
                     }
+                    tail = w[cur + l]
+                    before_tail = w[cur + l - 1]
                 }
             }
-            cand = self.prev[c & self.prev_mask] as usize
+            cand = prev[c & self.prev_mask] as usize
             chain = chain - 1
         }
         if best_dist == 0 {
@@ -721,4 +744,75 @@ priv fn rle_lengths(lens: [u8]): List<u32> {
         i = i + run
     }
     out
+}
+
+// The unoptimized match walk is an independent scalar oracle for the necessary tail-byte filters.
+priv fn scalar_match_reference(enc: &Deflater, cur: usize, best: usize, end: usize): (usize, usize) {
+    let w = enc.win.as_slice()
+    let mut max_len = end - cur
+    if max_len > MAX_MATCH {
+        max_len = MAX_MATCH
+    }
+    if max_len < MIN_MATCH || cur + 2 >= w.len() {
+        return (0, 0)
+    }
+    let mut best_len = best
+    let mut best_dist: usize = 0
+    let mut chain = enc.chain
+    if best >= enc.good {
+        chain = chain >> 2
+    }
+    let floor = if cur > WSIZE { cur - WSIZE } else { 0 }
+    let mut cand = enc.head[enc.hash_at(cur)] as usize
+    while cand > 0 && chain > 0 {
+        let c = cand - 1
+        if c < floor || c >= cur {
+            break
+        }
+        if best_len < max_len && w[c + best_len] == w[cur + best_len] && w[c] == w[cur] && w[c + 1] == w[cur + 1] {
+            let mut l: usize = 2
+            while l < max_len && w[c + l] == w[cur + l] {
+                l = l + 1
+            }
+            if l > best_len {
+                best_len = l
+                best_dist = cur - c
+                if l >= enc.nice || l >= max_len {
+                    break
+                }
+            }
+        }
+        cand = enc.prev[c & enc.prev_mask] as usize
+        chain = chain - 1
+    }
+    if best_dist == 0 {
+        return (0, 0)
+    }
+    (best_len, best_dist)
+}
+
+test "deflate match filters preserve every scalar choice near the window edge" {
+    let mut w = List<u8>.with_capacity(33040)
+    let mut state: u32 = 1234567
+    for i in 0..33040 {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223)
+        // Repeated and irregular runs make both valid matches and colliding short prefixes.
+        let b: u8 = if i % 53 < 41 { (i % 7) as u8 } else { (state >> 24) as u8 }
+        w.push(b)
+    }
+    let end = w.len()
+    let mut enc = Deflater.sized(9, end)
+    enc.win = w
+    for cur in 0..(800 as usize) {
+        enc.insert_upto(cur)
+        for best in [2 as usize, 3, 5, 7, 16, 31, 128, 257] {
+            assert_eq(enc.longest_match(cur, best, end), scalar_match_reference(&enc, cur, best, end))?
+        }
+    }
+    for cur in [32767 as usize, 32768, 32769, 32900, 33036, 33037, 33038, 33039] {
+        enc.insert_upto(cur)
+        for best in [2 as usize, 3, 5, 7, 16, 31, 128, 257] {
+            assert_eq(enc.longest_match(cur, best, end), scalar_match_reference(&enc, cur, best, end))?
+        }
+    }
 }

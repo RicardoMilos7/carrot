@@ -1,0 +1,7 @@
+encoder,implementation,heap_allocs,heap_bytes,buffer_copies
+deflate,baseline,124,602714,160
+gzip,baseline,126,733866,165
+zlib,baseline,126,733836,165
+deflate,candidate,123,537158,163
+gzip,candidate,123,537246,164
+zlib,candidate,123,537172,164

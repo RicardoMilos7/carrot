@@ -967,6 +967,9 @@ jobs:
       - name: Check the compress package
         if: matrix.part == 'tools-pkg-native'
         run: target/carrot_test_driver check_compress
+      - name: Smoke-test DEFLATE throughput and reference decoding
+        if: matrix.part == 'tools-pkg-native'
+        run: python benches/deflate/measure.py --carrot target/ci/carrot --smoke
       - name: Check the archive package
         if: matrix.part == 'tools-pkg-native'
         run: target/carrot_test_driver check_archive
@@ -1950,6 +1953,9 @@ jobs:
       - name: Check the compress package
         if: matrix.part == 'tools-pkg-native'
         run: target/carrot_test_driver check_compress
+      - name: Smoke-test DEFLATE throughput and reference decoding
+        if: matrix.part == 'tools-pkg-native'
+        run: python benches/deflate/measure.py --carrot target/ci/carrot --smoke
       - name: Check the archive package
         if: matrix.part == 'tools-pkg-native'
         run: target/carrot_test_driver check_archive
@@ -2924,6 +2930,9 @@ jobs:
       - name: Check the compress package
         if: matrix.part == 'tools-pkg-native'
         run: target/carrot_test_driver check_compress
+      - name: Smoke-test DEFLATE throughput and reference decoding
+        if: matrix.part == 'tools-pkg-native'
+        run: python benches/deflate/measure.py --carrot target/ci/carrot.exe --smoke
       - name: Check the archive package
         if: matrix.part == 'tools-pkg-native'
         run: target/carrot_test_driver check_archive
