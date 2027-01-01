@@ -51,9 +51,10 @@ fn main() {
 }
 ```
 
-It covers Latin, Greek and Cyrillic. Characters it lacks use Carrot Mono when that face covers them (Hebrew and
-common symbols), and otherwise are shaped by an installed system face in the same line: Arabic words join, CJK
-and Thai letters are drawn, and Devanagari conjuncts and vowel signs are placed. This works through the optional
+It covers Latin, Greek and Cyrillic. Hebrew letters prefer a proportional installed system face when one covers
+them, and other common symbols use Carrot Mono; remaining characters are shaped by an installed system face in
+the same line: Arabic words join, CJK and Thai letters are drawn, and Devanagari conjuncts and vowel signs are
+placed. This works through the optional
 HarfBuzz/FreeType providers when present and through the built-in sfnt engine otherwise, including `TextFace.Sans`
 and Radish's `TextAtlas`. A line containing fallback glyphs grows to the fallback face's ascent and descent. On a
 machine with no face for a script, the deterministic Carrot Mono replacement glyph remains.
@@ -139,7 +140,8 @@ without installing HarfBuzz or FreeType on desktop platforms. A font loaded from
 nominal character lookup with `font.has_glyph(ch)` can help select a face covering a script. Without FreeType,
 `rasterize_color` returns `None`, hinting requests render exact outlines, and complex scripts outside the built-in
 shaper (Latin, Arabic and Devanagari rules plus mark positioning) keep the mask path rather than full HarfBuzz
-layout.
+layout. Horizontal shaping skips vertical-writing alternates, scales GPOS values and anchors to the pixel size, and
+handles mark-to-base, mark-to-mark and RTL marks before rasterizing.
 Do not assume that each Unicode character produces exactly one glyph: a ligature may represent several.
 
 ## Select a collection face and query its metrics

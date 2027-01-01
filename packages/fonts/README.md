@@ -66,6 +66,10 @@ and 200%. Look at enlarged renders too after changing the fitting: even weight i
 See [LICENSE-INTER.txt](https://github.com/RicardoMilos7/carrot/blob/main/packages/fonts/LICENSE-INTER.txt) for the
 SIL Open Font License that covers these outlines.
 
+`src/shaping_fixture.ttf` is an original tiny face for the built-in sfnt shaper tests in `src/shaping_tests.ct`
+(vertical feature exclusion, GPOS unit scaling, mark attachment in LTR and RTL, and Indic syllable boundaries).
+Regenerate it with FontTools using `python3 packages/fonts/generate_shaping_fixture.py`.
+
 ## Browser WebAssembly
 
 On `wasm32-browser`, `Font.system` uses embedded Carrot Mono, with the
@@ -86,7 +90,7 @@ lam-alef, Devanagari conjuncts and matras, and GPOS mark placement, then rasteri
 antialiased coverage. `Font.system` discovers script faces from the Windows fonts directory (`segoeui.ttf`,
 `tahoma.ttf`, `Nirmala.ttc`, `LeelawUI.ttf`, `YuGothM.ttc`, `msyh.ttc`, `malgun.ttf` and others), macOS system
 paths, or Linux Noto/DejaVu/Liberation paths. `Font.sans` uses the same discovery for scalars neither Carrot Sans
-nor Carrot Mono covers, so Arabic, CJK, Devanagari and Thai text appears in the same line with `TextFace.Sans` and
+nor Carrot Mono covers and for Hebrew letters, so Arabic, CJK, Devanagari, Thai and Hebrew text appears in the same line with `TextFace.Sans` and
 in Radish `TextAtlas`; metrics expand to the fallback face's ascent/descent and the glyph ids stay local to the
 font. The built-in engine does not implement COLR color glyphs (`rasterize_color` returns `None`), hinting programs
 (its masks are exact outlines), variable instances or the complete set of OpenType script rules; install the

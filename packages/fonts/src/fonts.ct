@@ -394,14 +394,16 @@ Font {
 
     /// Carrot Sans, the embedded proportional UI face (derived from Inter 4.1, SIL OFL 1.1), in Regular,
     /// Medium or SemiBold. Its own outlines are rasterized in Carrot: no HarfBuzz, FreeType or system font is
-    /// needed, and the same text gives the same pixels on every platform. Characters neither Carrot Sans nor
-    /// Carrot Mono covers (Arabic, CJK, Devanagari, Thai and others) are shaped and drawn from lazily discovered
-    /// system faces in the same line when the host has them; the line's metrics widen to the selected face.
+    /// needed, and the same text gives the same pixels on every platform. Missing scripts (Arabic, CJK, Devanagari,
+    /// Thai and others) are shaped and drawn from lazily discovered system faces in the same line when the host has
+    /// them; Hebrew letters prefer a proportional system face and use Carrot Mono only when none covers them. The
+    /// line's metrics widen to the selected face.
     /// `Hinting.Default`, which this font
     /// starts with, puts the baseline, x-height, cap height and vertical stems on whole pixels, so small
     /// text is sharp and its stems are even. `Hinting.Light` fits the heights only, and `Hinting.None`
     /// keeps the exact outline. Advances are the same in all three.
-    /// Latin, Greek and Cyrillic come from Carrot Sans with pair kerning; other scalars use Carrot Mono.
+    /// Latin, Greek and Cyrillic come from Carrot Sans with pair kerning; symbols and whatever else Carrot Sans lacks
+    /// fall back to Carrot Mono, except Hebrew letters, which use a proportional system face when available.
     /// Sizes outside 1–512 pixels (including non-finite sizes) select the 16-pixel default.
     ///
     /// ```
@@ -915,6 +917,11 @@ Font {
         result
     }
 
+    // Hebrew letters are a script, not symbols: prefer a proportional system face over Carrot Mono when one exists.
+    priv fn prefers_system_in_sans(cp: u32): bool {
+        cp >= 0x0590 && cp <= 0x05FF
+    }
+
     priv fn plan_sans_grapheme(&self, weight: SansWeight, chars: str, rtl: bool): GraphemePlan {
         let scale = self.size / sans_design(weight)[7]
         let mut cp = mono_glyph(chars)
@@ -948,7 +955,7 @@ Font {
         }
         let mut fallback_slot: u32 = 0
         let probe = if composed != 0 { composed } else { lead }
-        if !mono_supports(probe) {
+        if !mono_supports(probe) || Font.prefers_system_in_sans(probe) {
             fallback_slot = self.face.sans_slot(probe)
         }
         GraphemePlan {

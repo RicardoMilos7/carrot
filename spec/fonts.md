@@ -32,8 +32,9 @@ the legacy 24px path. Advances, bearings, glyph ids, and invalid-size handling a
 tests run independently of installed fonts.
 
 `Font.sans(size, weight)` is Carrot Sans, embedded outlines rasterized at the exact size. Its glyphs cover Latin,
-Greek and Cyrillic; characters it lacks use Carrot Mono when that face has them, and otherwise lazily discovered
-system faces in the same line (FONT10), with the run's ascent/descent widened to the selected face. Radish's
+Greek and Cyrillic; Hebrew letters prefer a proportional lazily discovered system face in the same line (FONT10) and
+otherwise use Carrot Mono, while other characters it lacks use Carrot Mono when that face has them and otherwise a
+system face. The run's ascent/descent widens to the selected face. Radish's
 `TextFace.Sans` and its `TextAtlas` use this same path. Its hinting is
 `Hinting.Default` unless the caller chooses another, and `RasterOptions.new()` says `Light`:
 
@@ -140,6 +141,9 @@ pass it with the built-in sfnt engine even when HarfBuzz and FreeType are absent
 override still fails closed. Set `CARROT_FONTS_REQUIRE_NATIVE=1` to fail when the two optional runtime libraries are
 missing. `packages/fonts/src/tests.ct` additionally covers system fallback through `Font.sans` and `Font.system`
 when the host has the scripts installed, including mixed lines, wrapping and mask coverage.
+`packages/fonts/src/shaping_tests.ct` uses the original `shaping_fixture.ttf` to pin the built-in shaper's vertical
+feature exclusion, GPOS design-unit scaling, mark-to-base and mark-to-mark attachment (including RTL), and Indic
+syllable boundaries on every host.
 
 ## FONT5. Coverage cache
 
@@ -260,7 +264,10 @@ kerning (GSUB single/ligature/contextual substitutions and GPOS pair/single/mark
 (initial, medial, final and isolated forms with ZWJ/ZWNJ, required lam-alef ligature and RTL visual order), and
 Devanagari (akhn/half/pres/abvs conversions, conjuncts, pre-base matra reordering, mark attachment and cluster
 merging) for clusters, measuring, wrapping and drawing. Thai and other scripts use the available GSUB/GPOS
-substitutions and mark positioning. It is not a full OpenType layout implementation: language tailoring,
+substitutions and mark positioning. Vertical-writing GSUB features (`vert`, `vrt2` and the other `v*` alternates)
+are skipped for horizontal text, GPOS values and anchors scale from design units into 26.6 pixels, mark-to-base
+stops at an uncovered base instead of reaching an earlier one, mark-to-mark adds the offset of the mark underneath,
+and a new Indic consonant starts a new syllable after a preceding vowel sign. It is not a full OpenType layout implementation: language tailoring,
 variation selectors, contextual positioning chains beyond the supported lookups and other complex shaping rules
 can differ from HarfBuzz.
 
@@ -269,5 +276,6 @@ Segoe UI, Tahoma, Nirmala, LeelawUI, Yu Gothic, Microsoft YaHei, Malgun Gothic a
 macOS system and supplemental fonts, and Linux Noto/DejaVu/Liberation/WenQuanYi/Droid paths (Fontconfig remains
 part of the optional HarfBuzz path). A missing face or scalar leaves the initial face's replacement glyph, and all
 searches are bounded by the same 15-face, 32-discovery and 256 MiB family limits. `Font.sans` delegates missing
-scalars to this discovery only when Carrot Mono does not cover them; real glyphs, advances, masks and metric growth
+scalars to this discovery when Carrot Mono does not cover them, and for Hebrew letters when a system face covers
+them; real glyphs, advances, masks and metric growth
 use the same `Font` APIs and therefore the same Radish `TextAtlas` and wrapping code.

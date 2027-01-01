@@ -1,0 +1,81 @@
+//! Built-in sfnt shaping checks against the original `shaping_fixture.ttf`.
+
+priv use fonts.Font
+
+priv fn fixture(): Font {
+    Font.from_bytes(embed("shaping_fixture.ttf"), 25.0).unwrap()
+}
+
+test "built-in shaper skips vertical features and keeps other active GSUB features" {
+    let font = fixture()
+    let run = font.shape("中，文。")
+    assert_eq(run.glyphs.len(), 4)?
+    // mset still applies, while vert must not replace horizontal punctuation.
+    assert_eq(run.glyphs[0].id, 12)?
+    assert_eq(run.glyphs[1].id, 8)?
+    assert_eq(run.glyphs[2].id, 19)?
+    assert_eq(run.glyphs[3].id, 9)?
+}
+
+test "built-in GPOS scales design units into 26.6 pixels" {
+    let font = fixture()
+    let kern = font.shape("AV")
+    assert_eq(kern.width, 22.5)?
+    assert_eq(kern.glyphs[0].advance, 10.0)?
+    assert_eq(kern.glyphs[1].x, 10.0)?
+    let mark = font.shape("A\u{301}")
+    assert_eq(mark.glyphs[1].x, 6.25)?
+    assert_eq(mark.glyphs[1].y, -12.5)?
+    assert_eq(font.shape("B\u{301}").glyphs[1].x, 7.5)?
+}
+
+test "mark attachment stops at an uncovered base and still crosses intervening marks" {
+    let font = fixture()
+    // C is not in the base coverage, so the acute must not reach back to A.
+    let uncovered = font.shape("AC\u{301}")
+    assert_eq(uncovered.glyphs[2].x, 25.0)?
+    assert_eq(uncovered.glyphs[2].y, 0.0)?
+    // The acute stands between the diaeresis and A, and is skipped for both marks.
+    let stacked = font.shape("A\u{301}\u{308}")
+    assert_eq(stacked.glyphs[1].x, 6.25)?
+    assert_eq(stacked.glyphs[2].x, 6.25)?
+    assert_eq(stacked.glyphs[2].y, -12.5)?
+}
+
+test "mark to mark includes the offset of the mark underneath" {
+    let font = fixture()
+    let run = font.shape("A\u{301}\u{302}")
+    assert_eq(run.glyphs[1].x, 6.25)?
+    assert_eq(run.glyphs[1].y, -12.5)?
+    assert_eq(run.glyphs[2].x, 8.75)?
+    assert_eq(run.glyphs[2].y, -27.5)?
+}
+
+test "right to left marks are measured from the reversed visual origin" {
+    let font = fixture()
+    let run = font.shape("\u{633}\u{64E}")
+    assert_eq(run.width, 12.5)?
+    assert_eq(run.glyphs[0].id, 21)?
+    assert_eq(run.glyphs[0].x, 7.5)?
+    assert_eq(run.glyphs[0].y, -10.0)?
+    assert_eq(run.glyphs[1].id, 20)?
+    assert_eq(run.glyphs[1].x, 0.0)?
+}
+
+test "Devanagari syllables restart at a consonant after a vowel sign" {
+    let font = fixture()
+    let split = font.shape("किति")
+    assert_eq(split.glyphs.len(), 4)?
+    assert_eq(split.glyphs[0].id, 15)?
+    assert_eq(split.glyphs[1].id, 14)?
+    assert_eq(split.glyphs[2].id, 15)?
+    assert_eq(split.glyphs[3].id, 16)?
+    let word = font.shape("चिंतित")
+    assert_eq(word.glyphs.len(), 6)?
+    assert_eq(word.glyphs[0].id, 15)?
+    assert_eq(word.glyphs[1].id, 18)?
+    assert_eq(word.glyphs[2].id, 17)?
+    assert_eq(word.glyphs[3].id, 15)?
+    assert_eq(word.glyphs[4].id, 16)?
+    assert_eq(word.glyphs[5].id, 16)?
+}

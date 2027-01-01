@@ -237,6 +237,8 @@ just the header. Header generation does not build the artifact.
 
 For faster rebuilds after a change to an export, shared libraries reuse compiled dependencies
 and unchanged codegen units. A build with `-g` keeps its own unit cache and still runs the linker.
+On macOS, `-g` also writes `<output>.dSYM` beside the output library (with `-o` too), with the DWARF file
+named after the output, so lldb can find debug information next to the loaded image.
 Static archives stay self-contained.
 
 On Apple platforms, Carrot libraries write directly to standard output, including text without a

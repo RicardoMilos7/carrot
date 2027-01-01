@@ -48,7 +48,7 @@ dependencies = ["linux", "macos", "windows"]
 name = "fonts"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:bbdfa3ed601b6ebf2763e7f657f23d6ae5600143d909c2b3e09f24b179d11442"
+checksum = "sha256:c14c5f47cba8f0666e86671f329a3db5e45f9f2e6f36369620737ee45eac1d8c"
 dependencies = ["collections", "unicode"]
 
 [[package]]

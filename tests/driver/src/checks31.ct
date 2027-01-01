@@ -594,6 +594,40 @@ fn check_library(_args: &List<String>): i32 {
         }
     }
 
+    if platform_name().as_str() == "macos" {
+        let debug_dir = format("{}/shared-debug", work_path)
+        copy_fixture31(fixtures.as_str(), "static_ok", debug_dir.as_str())
+        write_text(format("{}/carrot.toml", debug_dir).as_str(), lib_manifest31("shared", "").as_str())
+        let out_dir = format("{}/dsym-out", work_path)
+        let _ = fs.create_dir_all(out_dir.as_str())
+        let output = format("{}/game.dylib", out_dir)
+        let debug_result = build31(
+            &debug_dir,
+            &List<String>.from(["-g".to_string(), "-o".to_string(), output.clone()]),
+            "build",
+        )
+        checker.check(
+            debug_result.code == Option.Some(0),
+            format(
+                "`carrot build -g -o` of a shared library exited {}: {}",
+                code31(debug_result.code),
+                output31(&debug_result),
+            ).as_str(),
+        )
+        if debug_result.code == Option.Some(0) {
+            let bundle = format("{}.dSYM", output)
+            checker.check(is_file(output.as_str()), "the `-o` shared library was not written")
+            checker.check(
+                is_file(format("{}/Contents/Resources/DWARF/game.dylib", bundle).as_str()),
+                "the shared library's `.dSYM` was not written beside `-o` with a `game.dylib` DWARF file",
+            )
+            checker.check(
+                !is_dir(format("{}/target/carrot/debug/bin/libgreet.dylib.dSYM", debug_dir).as_str()),
+                "the shared library left its `.dSYM` beside the staged copy in the target directory",
+            )
+        }
+    }
+
     for spec in [
         (
             "an unknown key",

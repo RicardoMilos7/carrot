@@ -120,8 +120,10 @@ written when the library is built, after the artifact; a header that fails leave
 build. A header with no exports is written and a warning says so, as `--export` does.
 
 **LB9. Options.** The `[lib]` table is the same in every profile (`spec/profiles.md`). `--release`, `-g`, `--strip`,
-`-o`, `--emit`, and `-v` apply to a library as to a program. `--lto`, `--pgo-generate`, `--pgo-use`, and `--sanitize`
-do not: a library build with one of them is a usage error (exit status 2) that names the option. `--emit` and
+`-o`, `--emit`, and `-v` apply to a library as to a program. On macOS a `-g` shared library writes its `.dSYM`
+beside the output, named `<output>.dSYM` with its DWARF file named after the output, even though the link runs in
+`target/carrot/<profile>/bin/` before the library is copied to `-o`. `--lto`, `--pgo-generate`, `--pgo-use`, and
+`--sanitize` do not: a library build with one of them is a usage error (exit status 2) that names the option. `--emit` and
 `--emit-ir` do not apply to a `source` library either, and `-g` or per-package flags leave out its code archive (CL14).
 
 **LB10. Workspaces.** `carrot build` of a workspace builds every selected member that has a program or is a library of any
