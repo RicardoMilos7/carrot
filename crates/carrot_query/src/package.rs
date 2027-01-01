@@ -899,6 +899,7 @@ fn implicit_uses_with(
             Kind::Npm => &["javascript"],
             Kind::Pypi => &["python"],
             Kind::Maven => &["kotlin"],
+            Kind::Nuget => &["csharp"],
             Kind::Crates => &[],
             Kind::SwiftPm => &["json"],
         };
@@ -2619,6 +2620,7 @@ pub fn parse_manifest_text(text: &str, path: &Path) -> Result<Manifest, String> 
                     "swift",
                     "swift.packages",
                     "foreign.swiftpm",
+                    "foreign.nuget",
                     "fmt",
                     "test",
                     "workspace",
@@ -3108,6 +3110,7 @@ pub fn parse_manifest_text(text: &str, path: &Path) -> Result<Manifest, String> 
             foreign::Kind::Npm => adapter_names.extend(["browser", "javascript", "json"]),
             foreign::Kind::Pypi => adapter_names.extend(["python"]),
             foreign::Kind::Maven => adapter_names.extend(["kotlin"]),
+            foreign::Kind::Nuget => adapter_names.extend(["csharp"]),
             foreign::Kind::Crates => {}
             foreign::Kind::SwiftPm => adapter_names.extend(["json"]),
         }

@@ -1,0 +1,12 @@
+use jsonnet
+use jsonnet.JsonConvert
+
+fn main(): Result<()> {
+    let mut session = jsonnet.open_session()?
+    assert_eq(JsonConvert.to_string(&mut session, true)?, String.from("true"))
+    let number = JsonConvert.to_string_5(&mut session, 42)?
+    assert_eq(number, String.from("42"))
+    println(number)
+    session.close()?
+    Result.Ok(())
+}

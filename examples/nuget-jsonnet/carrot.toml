@@ -1,0 +1,5 @@
+[package]
+name = "nuget_jsonnet"
+
+[foreign.nuget]
+jsonnet = { package = "Newtonsoft.Json", version = "[13.0.3]", classes = ["Newtonsoft.Json.JsonConvert"] }

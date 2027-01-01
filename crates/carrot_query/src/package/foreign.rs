@@ -12,6 +12,7 @@ pub enum Kind {
     Crates,
     Maven,
     SwiftPm,
+    Nuget,
 }
 
 impl Kind {
@@ -22,6 +23,7 @@ impl Kind {
             "crates" => Some(Self::Crates),
             "maven" => Some(Self::Maven),
             "swiftpm" => Some(Self::SwiftPm),
+            "nuget" => Some(Self::Nuget),
             _ => None,
         }
     }
@@ -33,6 +35,7 @@ impl Kind {
             Self::Crates => "crates",
             Self::Maven => "maven",
             Self::SwiftPm => "swiftpm",
+            Self::Nuget => "nuget",
         }
     }
 
@@ -46,6 +49,10 @@ impl Kind {
     pub fn supports_target(self, triple: &str) -> bool {
         if self == Self::SwiftPm {
             return carrot_tir::target::Target::parse(triple).is_ok_and(|target| target.os_name() == "linux");
+        }
+        if self == Self::Nuget {
+            return carrot_tir::target::Target::parse(triple)
+                .is_ok_and(|t| matches!(t.os_name(), "linux" | "macos" | "windows"));
         }
         !triple.starts_with("wasm32-") || self == Self::Npm && triple == "wasm32-unknown-unknown"
     }
@@ -71,7 +78,7 @@ pub fn parse_section(section: &str) -> Option<Result<(Option<Platform>, Kind), S
     let kind_name = parts.next().unwrap_or("");
     if kind_name.is_empty() || parts.next().is_some() {
         return Some(Err(format!(
-            "`[{section}]`: a target foreign table is `[target.<platform>.foreign.<registry>]` with registry `npm`, `pypi`, `crates`, `maven`, or `swiftpm`"
+            "`[{section}]`: a target foreign table is `[target.<platform>.foreign.<registry>]` with registry `npm`, `pypi`, `crates`, `maven`, `swiftpm`, or `nuget`"
         )));
     }
     let platform = match Platform::parse(platform_name) {
@@ -80,7 +87,7 @@ pub fn parse_section(section: &str) -> Option<Result<(Option<Platform>, Kind), S
     };
     let Some(kind) = Kind::from_name(kind_name) else {
         return Some(Err(format!(
-            "`[{section}]`: unknown foreign registry `{kind_name}`: expected `npm`, `pypi`, `crates`, `maven`, or `swiftpm`"
+            "`[{section}]`: unknown foreign registry `{kind_name}`: expected `npm`, `pypi`, `crates`, `maven`, `swiftpm`, or `nuget`"
         )));
     };
     Some(Ok((Some(platform), kind)))
@@ -249,6 +256,7 @@ fn valid_name(kind: Kind, name: &str) -> bool {
             }
         }
         Kind::Pypi | Kind::Crates | Kind::SwiftPm => component(name),
+        Kind::Nuget => name.len() <= 100 && component(name) && !name.contains("..") && !name.ends_with('.'),
         Kind::Maven => name.split_once(':').is_some_and(|(group, artifact)| component(group) && component(artifact)),
     }
 }
@@ -307,7 +315,7 @@ mod tests {
 
     #[test]
     fn native_helpers_are_not_eligible_for_wasm() {
-        for kind in [Kind::Npm, Kind::Pypi, Kind::Crates, Kind::Maven] {
+        for kind in [Kind::Npm, Kind::Pypi, Kind::Crates, Kind::Maven, Kind::Nuget, Kind::SwiftPm] {
             assert!(kind.supports_target("x86_64-unknown-linux-gnu"));
             assert!(!kind.supports_target("wasm32-wasi"));
             assert_eq!(kind.supports_target("wasm32-unknown-unknown"), kind == Kind::Npm);

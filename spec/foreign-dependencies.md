@@ -1,6 +1,6 @@
 # Foreign registry dependencies
 
-A Carrot package can declare libraries published to npm, PyPI, crates.io, a Maven repository, or SwiftPM source packages. The compiler
+A Carrot package can declare libraries published to npm, PyPI, crates.io, a Maven repository, NuGet, or SwiftPM source packages. The compiler
 prepares a generated Carrot module for each declaration, using the existing foreign-runtime bridges. These declarations
 are not Carrot package dependencies: they do not behave like `[dependencies]`, and the ordinary Carrot lock and
 feature selection remain independent. The ordinary lock records bundled Carrot runtime adapters and their
@@ -8,8 +8,8 @@ transitive packages for all supported targets, regardless of which generated bin
 
 ## FD1. Declaration and target
 
-In `carrot.toml`, use one of `[foreign.npm]`, `[foreign.pypi]`, `[foreign.crates]`, or `[foreign.maven]` — or their
-`[swift.packages]` (SwiftPM) or target-specific forms `[target.<platform>.foreign.<registry>]` where `<platform>` is `windows`, `linux`, `macos`,
+In `carrot.toml`, use `[foreign.npm]`, `[foreign.pypi]`, `[foreign.crates]`, `[foreign.maven]`, `[foreign.nuget]`,
+`[swift.packages]` (SwiftPM), or the target-specific forms `[target.<platform>.foreign.<registry>]` where `<platform>` is `windows`, `linux`, `macos`,
 `wasi`, `browser`, `android`, `ios`, or `unix` (PKG27).
 The key is the Carrot module name. The short form uses that name as the registry package name. The inline form gives
 the external `package` name, a `version` requirement, and registry-specific options.
@@ -44,6 +44,7 @@ derived from the distribution name, is passed to `use`. Legacy path-only `[rust.
 | crates.io | Native Rust shims; same target as installed host toolchain | `registry`, `features`, `default-features`; exact `[rust] toolchain` |
 | Maven | Native JVM | `repository`, `classifier`, `variant`, `exclusions`, `classes`, `jdk` |
 | SwiftPM | Confined native Linux host, exact Swift SDK and bubblewrap | `url` or `path`, `product`, `module`; exact `[swift] toolchain` |
+| NuGet | Native desktop host, .NET 8 | `feeds`, `framework`, `sdk`, `classes`, `exclusions`, `token-env` (NG1–NG4, [NuGet dependencies](nuget-deps.md)) |
 
 WASI has no foreign runtime bridge. Browser WebAssembly only admits browser-compatible npm packages. A native npm
 package can use the native JavaScript bridge, but it does not thereby become browser compatible. Unsupported declarations
@@ -88,6 +89,7 @@ carrot add express --foreign npm --version '^5.0.0'
 carrot add fastapi --foreign pypi --version 0.116.1 --foreign-option 'python="3.12.16"'
 # After pinning [rust] toolchain in carrot.toml:
 carrot add tnoodle --foreign crates --package tnoodle-rs --version "=0.1.1"
+carrot add jsonnet --foreign nuget --package Newtonsoft.Json --version '[13.0.3]'
 carrot remove express --foreign npm
 ```
 
@@ -124,8 +126,8 @@ a skipped declaration must not generate a guessed wrapper. Existing explicit int
 APIs continue to work. A generated module is part of the owning package, not automatically a public re-export.
 
 The CLI publishes a target-specific binding index after preparation. The standalone editor loads verified module bytes and
-optional declaration coordinates from that index. The driver-provided SwiftPM offline worker may prepare missing native bindings
-from cached or local sources without blocking editor requests, but never downloads a package while typing or links a shim (FD7). A stale, missing, or
+optional declaration coordinates from that index. The driver-provided offline worker may prepare missing native SwiftPM or NuGet
+bindings from cached or local sources without blocking editor requests, but never downloads a package while typing or links a shim (FD7, NG4). A stale, missing, or
 corrupt index keeps the workspace available, reports the affected declaration and preparation command, and provides
 syntax services and completions for unaffected sources. Prepare new dependencies with `carrot fetch` (or build)
 and review `carrot.foreign.lock`. A cold Rust registry fetch resolves and verifies archives without executing Cargo.

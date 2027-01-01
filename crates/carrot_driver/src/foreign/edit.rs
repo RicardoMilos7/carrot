@@ -43,7 +43,8 @@ fn parse(argv: &[String], add: bool) -> Result<Option<Args>, String> {
         match opt {
             "-h" | "--help" if inline.is_none() => return Ok(None),
             "--foreign" if args.kind.is_none() => {
-                args.kind = Some(Kind::from_name(value()?).ok_or("expected npm, pypi, crates, maven, or swiftpm")?);
+                args.kind =
+                    Some(Kind::from_name(value()?).ok_or("expected npm, pypi, crates, maven, swiftpm, or nuget")?);
             }
             "--package" if add && args.package.is_none() => args.package = Some(value()?.into()),
             "--version" if add && args.version.is_none() => args.version = Some(value()?.into()),
@@ -94,7 +95,7 @@ fn parse(argv: &[String], add: bool) -> Result<Option<Args>, String> {
         return Err(format!("`{alias}` is not a Carrot module identifier"));
     }
     if args.kind.is_none() {
-        return Err("select a registry with --foreign npm|pypi|crates|maven|swiftpm".into());
+        return Err("select a registry with --foreign npm|pypi|crates|maven|swiftpm|nuget".into());
     }
     if add && args.version.is_none() {
         return Err("give a version requirement with --version".into());

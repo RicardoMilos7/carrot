@@ -910,7 +910,7 @@ string for the *entry* package; these are distinct APIs.
 
 ## Foreign registry packages
 
-See [Foreign registry dependencies](foreign-dependencies.md) (FD1–FD6) for the separate npm, PyPI, crates.io, and Maven declarations, artifact lock, and editor cache.
+See [Foreign registry dependencies](foreign-dependencies.md) (FD1–FD7 and NG1–NG4) for the separate npm, PyPI, crates.io, Maven, SwiftPM and NuGet declarations, artifact lock, and editor cache.
 
 ## Concurrent package edits (#2345)
 

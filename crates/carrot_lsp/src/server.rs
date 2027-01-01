@@ -1034,7 +1034,10 @@ impl Server {
                 };
                 if manifest.foreign.iter().any(|d| {
                     d.alias == issue.alias
-                        && d.kind == carrot_query::package::foreign::Kind::SwiftPm
+                        && matches!(
+                            d.kind,
+                            carrot_query::package::foreign::Kind::SwiftPm | carrot_query::package::foreign::Kind::Nuget
+                        )
                         && d.active_on(&target)
                 }) {
                     candidate = Some((key, stamp));

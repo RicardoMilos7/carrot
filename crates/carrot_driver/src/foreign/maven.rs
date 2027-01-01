@@ -388,7 +388,14 @@ impl Resolve<'_, '_> {
         self.cached_paths.insert(source.clone(), path);
         self.artifacts.insert(
             source.clone(),
-            Artifact { package, version: coord.version.clone(), source, sha256: actual, dependencies: Vec::new() },
+            Artifact {
+                package,
+                version: coord.version.clone(),
+                source,
+                sha256: actual,
+                dependencies: Vec::new(),
+                nuget: None,
+            },
         );
         Ok(Some(bytes))
     }

@@ -20,6 +20,7 @@ mod file_uri;
 pub(crate) use file_uri::{file_path_url, file_url_path};
 mod maven;
 mod npm;
+mod nuget;
 mod prepare_txn;
 mod pypi;
 mod swiftpm;
@@ -52,6 +53,17 @@ pub(super) struct Artifact {
     pub source: String,
     pub sha256: String,
     pub dependencies: Vec<String>,
+    pub nuget: Option<NugetPin>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub(super) struct NugetPin {
+    pub feed: String,
+    pub sha512: String,
+    pub reference_framework: String,
+    pub runtime_framework: String,
+    pub reference_assets: Vec<String>,
+    pub runtime_assets: Vec<String>,
 }
 
 #[derive(Default)]
@@ -180,12 +192,29 @@ fn fingerprint(dep: &Dependency) -> String {
 }
 
 fn locked_artifact(a: &Artifact) -> Json {
-    Json::obj()
+    let value = Json::obj()
         .with("package", a.package.as_str())
         .with("version", a.version.as_str())
         .with("source", a.source.as_str())
         .with("sha256", a.sha256.as_str())
-        .with("dependencies", Json::Arr(a.dependencies.iter().map(|dep| Json::from(dep.as_str())).collect()))
+        .with("dependencies", Json::Arr(a.dependencies.iter().map(|dep| Json::from(dep.as_str())).collect()));
+    if let Some(n) = &a.nuget {
+        value.with(
+            "nuget",
+            Json::obj()
+                .with("feed", n.feed.as_str())
+                .with("sha512", n.sha512.as_str())
+                .with("reference_framework", n.reference_framework.as_str())
+                .with("runtime_framework", n.runtime_framework.as_str())
+                .with(
+                    "reference_assets",
+                    Json::Arr(n.reference_assets.iter().map(|s| Json::from(s.as_str())).collect()),
+                )
+                .with("runtime_assets", Json::Arr(n.runtime_assets.iter().map(|s| Json::from(s.as_str())).collect())),
+        )
+    } else {
+        value
+    }
 }
 
 fn lock_text(lock: &Lock) -> String {
@@ -285,6 +314,7 @@ fn read_lock(bytes: &[u8]) -> Result<Lock, String> {
                 source: json_text(row, "source")?.to_owned(),
                 sha256: json_text(row, "sha256")?.to_owned(),
                 dependencies,
+                nuget: if kind == Kind::Nuget { Some(nuget::parse_pin(row.get("nuget"))?) } else { None },
             });
         }
         canonical_graph(&mut artifacts)?;
@@ -435,6 +465,7 @@ fn resolve_provider(dep: &Dependency, context: &Context<'_>) -> Result<Prepared,
         Kind::Crates => crates::prepare(dep, context),
         Kind::Maven => maven::prepare(dep, context),
         Kind::SwiftPm => swiftpm::prepare(dep, context),
+        Kind::Nuget => nuget::prepare(dep, context),
     }
 }
 
@@ -447,15 +478,15 @@ pub(super) fn prepare_project(
     prepare_with(project, manifest, target, mode, resolve_provider)
 }
 
-/// Prepare cached/local Swift source bindings without blocking the LSP request
+/// Prepare cached/local Swift and NuGet bindings without blocking the LSP request
 /// worker. The callback never executes a registry Rust build script and never
 /// links an application or shim. Swift manifest and module discovery are confined.
 pub(super) fn prepare_foreign_editor(project: &Path, target: &str) -> Result<(), String> {
     let manifest = carrot_query::package::parse_manifest(&project.join("carrot.toml"))?;
     if target != carrot_tir::target::Target::host().triple()
-        || !manifest.foreign.iter().any(|d| d.kind == Kind::SwiftPm && d.active_on(target))
+        || !manifest.foreign.iter().any(|d| matches!(d.kind, Kind::SwiftPm | Kind::Nuget) && d.active_on(target))
     {
-        return Err("no native SwiftPM declaration for this editor target".into());
+        return Err("no native SwiftPM or NuGet declaration for this editor target".into());
     }
     let mode =
         Mode { offline: true, locked: false, build: false, release: false, sync_native: false, immutable: false };
@@ -1140,6 +1171,7 @@ mod tests {
             source: format!("https://example.invalid/{package}.tgz"),
             sha256: digest(package.as_bytes()),
             dependencies: dependencies.iter().map(|name| (*name).into()).collect(),
+            nuget: None,
         }
     }
 

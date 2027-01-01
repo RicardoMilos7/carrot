@@ -318,6 +318,13 @@ real typed native calls, refused plugin/binary/unsafe settings, and background
 loading in a live LSP without a prior application build (FD1–FD7). The gate is
 opt-in; missing Swift is not reported as a successful runtime test.
 
+The pinned .NET 8 SDK gate `tests/check_nuget_deps.py --carrot <compiler> --dotnet <installed-sdk>`
+exercises [NG1–NG4](../spec/nuget-deps.md): offline feed and nearest-framework graph, exact SHA-256/SHA-512
+pins, rejection without manifest edits, malicious archives and ignored package MSBuild code, metadata-only
+bindings, real CLR calls and handle disposal, typed errors, deadline cleanup, independent sessions, deterministic
+rebuilds, and cold/reloaded LSP completion, hover, signature, XML definition and diagnostics. The example
+[`examples/nuget-jsonnet`](../examples/nuget-jsonnet/README.md) calls the real public Newtonsoft.Json package.
+
 CI runs every finished milestone in both profiles, so a milestone is done only when its folder passes in debug and
 release. The release run skips tests marked `//@ debug-only`, and a debug run skips tests marked `//@ release-only`.
 The `carrot test` features themselves (attributes,
@@ -535,7 +542,7 @@ unassigned, stale, or owned by a milestone that has shipped.
 | E0313 | A reachable native dynamic-library, terminal or memory-map operation on WebAssembly (WA6) |
 | E0314 | A native C ABI declaration, call, or library linkage on WebAssembly (WA6), or a C function that no object linked into a browser module defines (WB8) |
 | E0315 | An OS file, environment, console input or synchronous sleep operation on browser WebAssembly (WB6) |
-| E0316 | A foreign registry dependency cannot be prepared or used on this target (FD1–FD6) |
+| E0316 | A foreign registry dependency cannot be prepared or used on this target (FD1–FD7, NG1–NG4) |
 | E0317 | `__cpuid` or `__xgetbv` remains in code after folding target guards on a non-x86-64 architecture (CPU1) |
 | E0318 | `std.realtime.project_pcm` or `route_pcm` does not receive a literal, bounded PCM frame projection (#1298) |
 
@@ -554,7 +561,7 @@ here names an unknown code, a code that already has a test, or no reason.
 | E0215 | A warning, so compilation continues. `m18_extension/shadowed_method.ct`, `shadowed_builtin_method.ct`, and `shadowed_interface_method.ct` assert it with `//@ stderr: warning[E0215]`. |
 | E0263 | Reported by `carrot bindgen --export`, which checks a package after the compiler is done; the conformance runner only builds and runs programs. `carrot_test_driver check_bindgen` runs the fixture in `tests/bindgen/export_invalid` and checks every report. |
 | E0265 | Reported by `carrot build` and `carrot check` from the package's manifest, before any source is checked for a library (spec/library.md, LB1 and LB4). The conformance runner builds programs, not library packages. `carrot_test_driver check_library` runs the fixtures in `tests/library/with_main` and the invalid manifests and checks every report. |
-| E0316 | A foreign dependency diagnostic points into `carrot.toml`, not a standalone Carrot source file. `tests/check_foreign_dependency_flow.py` checks the manifest and target refusal; the multi-file E0316 example is verified by `check_error_docs`. |
+| E0316 | A foreign dependency diagnostic points into `carrot.toml`, not a standalone Carrot source file. `tests/check_foreign_dependency_flow.py` checks the manifest and target refusal, and `tests/check_nuget_deps.py` checks NuGet resolution, SDK, integrity and framework errors; the multi-file E0316 example is verified by `check_error_docs`. |
 
 ### Codes with suggestions
 

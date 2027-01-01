@@ -2476,7 +2476,7 @@ asynchronous timer result through the browser bridge.
 
 The target does not have the requested foreign runtime, or a foreign registry dependency cannot be
 resolved, verified, or bound. The diagnostic names the manifest declaration. A rejected download
-does not replace its lockfile pin (FD1–FD7).
+does not replace its lockfile pin (FD1–FD7). NuGet reports missing or mismatched .NET SDK, unsupported framework/assets, and invalid package hashes through this same diagnostic (NG1–NG4).
 
 <!-- error-example: E0316 target=app mode=wasm-wasi -->
 ```carrot

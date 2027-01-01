@@ -157,6 +157,7 @@ pub(super) fn prepare(dep: &Dependency, cx: &Context<'_>) -> Result<Prepared, St
                 .iter()
                 .map(|j| text_value(j).map(str::to_owned))
                 .collect::<Result<_, _>>()?,
+            nuget: None,
         });
     }
     let inputs = json_array(&response, "inputs", 769)?

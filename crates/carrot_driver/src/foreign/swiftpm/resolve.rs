@@ -133,6 +133,7 @@ impl Graph {
                     source: n.source_key.clone(),
                     sha256: n.hash.clone(),
                     dependencies,
+                    nuget: None,
                 }
             })
             .collect()

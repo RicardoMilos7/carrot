@@ -150,6 +150,7 @@ pub(super) fn prepare(dep: &Dependency, cx: &Context<'_>) -> Result<Prepared, St
             source: registry.archive_url(&item.release)?,
             sha256: item.release.checksum.clone(),
             dependencies: item.dependencies.clone(),
+            nuget: None,
         });
     }
     artifacts.sort();

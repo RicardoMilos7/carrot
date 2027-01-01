@@ -149,8 +149,9 @@ Changing `features`, `noDefaultFeatures`, or `allFeatures` reloads the open pack
 generated `features` module reflect the new selection; standalone files outside any package ignore feature settings.
 Changing `target` likewise reloads live packages. Generated foreign dependency modules offer completion, hover,
 signature help, and navigation from the same verified snapshot the compiler reads. Definition can include an upstream
-declaration when a generated binding carries a verified source map. The server never resolves or installs foreign
-packages or runs generators. For a new dependency, `carrot add --foreign npm escape --package escape-string-regexp
+declaration when a generated binding carries a verified source map. The standalone server never installs foreign packages or executes their code. The normal driver schedules
+static offline SwiftPM or NuGet preparation for a stale native binding (FD7, NG4), in a single background worker with progress;
+a cache miss requiring network access needs an explicit `carrot fetch`. For a new dependency, `carrot add --foreign npm escape --package escape-string-regexp
 --version 5.0.0` updates the manifest and prepares its bindings together. For an existing manifest, refresh the local
 bindings with `carrot fetch` (using the same `--target`, if set). An explicit native
 `carrot add <alias> --foreign crates --version <req>` generates and publishes its verified Rust bindings before
@@ -159,7 +160,7 @@ on a cold cache or a `[rust.crates]` path dependency needs a trusted native `car
 it prefers a valid debug build and falls back to release. It verifies the module against the generated
 declaration, build key, manifest, pinned Rust toolchain, host and crate inputs. Missing or stale output is
 reported on the declaration. New unsaved modules under `src/` can use these bindings before the first save.
-The editor never starts Cargo or writes the generated module. Changes to the manifest, lockfile, binding index,
+The editor never starts Cargo or writes generated Rust modules. Changes to the manifest, lockfile, binding index,
 or config that selects a target directory refresh open packages. Workspace members keep their own generated
 bindings even when multiple members use the same Rust dependency alias.
 Clients that miss watch events (for example by excluding `target/`) catch up on later editor requests using bounded
