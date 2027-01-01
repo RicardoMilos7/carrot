@@ -45,6 +45,20 @@ inferred types after `let` names and the parameter names before positional argum
 `carrot.noDefaultFeatures`, and `carrot.allFeatures` to control which package features and optional dependencies the
 language server activates.
 
+### Testing view
+
+In a trusted workspace, open **Testing** (the beaker icon) and expand a Carrot package. Its source test blocks
+are listed by their full paths, with links to their declarations. Use **Refresh Tests** to discover saved
+changes. Run, rerun failures, or debug one test or a selection using the Testing view's built-in controls;
+Test Results shows the runner's status, durations, diagnostics, and captured output. Stop cancels the owned
+runner and its test processes or the selected debug session.
+
+The view uses the compiler's existing structured test discovery and reports, rather than scanning source text.
+It runs package-source tests with the native default test configuration; for doc tests, stand-alone integration
+suites, custom profiles, targets, or feature overrides, use [the command-line runner](../../guide/testing/).
+Debug uses `carrot dap`; a stopped debug session or a special expected-failure/panic test needs a normal run
+for its final test verdict. The view skips ignored tests when debugging.
+
 ## Zed
 
 The repository also has a Zed extension in `editors/zed`. Install it with **zed: install dev extension** from the command

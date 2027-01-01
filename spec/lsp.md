@@ -843,6 +843,24 @@ Manual checklist (VS Code; repeat the relevant items in Zed, Neovim, and Helix):
 6. Click `▶ Run test` above a test; the result lens appears.
 7. Turn off `carrot.inlayHints.types`; the type hints go away without a restart.
 
+The VS Code **Testing view** (issue #1855) uses the existing version-1 JSON runner protocol in
+`spec/test-runner.md`. It resolves saved package-source test blocks on expansion or refresh with
+`carrot test <package> --lib --list --format json`; an item is identified by its package root and the reported
+package and full test path, with the reported source file and line as its location. Selected tests are run with
+`--lib --format json --verbose --exact` and literal full-path filters (an entire selected package can omit the
+filter); ignored, skipped and unselected tests are not reported as passing. Runner stderr is streamed, and
+captured stdout/stderr are attached to the test when its completion event arrives. The run is cancelled by
+terminating its owned process tree. Debug starts the existing `carrot dap` adapter with the exact full path,
+relays its output and stops only the session owned by that request. A debug session without a known ordinary
+exit verdict can be rerun through the runner. Multiple manifests are expanded separately; a virtual workspace
+with multiple packages can be expanded through its member roots. Doctests and integration targets are outside
+this milestone; the view discovers and runs in the native default test configuration and only in trusted workspaces.
+
+Additional manual checklist: expand a package in Testing, select a test with a similarly named neighbour, run it,
+click the source link, refresh after moving its declaration, debug it, and cancel a slow test. A headless regression
+`editors/vscode/test/testing.cjs` runs the real compiler and exercises the Testing and DAP client API boundary;
+`carrot_test_driver check_lsp` also invokes it.
+
 ## Tests and commands
 
 ```

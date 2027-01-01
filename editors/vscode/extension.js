@@ -7,11 +7,12 @@ const fs = require("fs");
 const path = require("path");
 const vscode = require("vscode");
 const { LanguageClient } = require("vscode-languageclient/node");
+const { registerTesting } = require("./testing");
 
 let client;
 
-function carrotPath() {
-  const configured = vscode.workspace.getConfiguration("carrot").get("path");
+function carrotPath(uri) {
+  const configured = vscode.workspace.getConfiguration("carrot", uri).get("path");
   return configured && configured.length > 0 ? configured : "carrot";
 }
 
@@ -64,8 +65,10 @@ async function debug(launch) {
 // The `carrot` debug type is `carrot dap`, which speaks DAP on standard input and output and forwards to lldb-dap
 // (`spec/debug.md`, DBG11).
 class CarrotDebugAdapterFactory {
-  createDebugAdapterDescriptor() {
-    return new vscode.DebugAdapterExecutable(carrotPath(), ["dap"]);
+  createDebugAdapterDescriptor(session) {
+    const target = session.configuration.target;
+    const uri = typeof target === "string" && path.isAbsolute(target) ? vscode.Uri.file(target) : session.workspaceFolder?.uri;
+    return new vscode.DebugAdapterExecutable(carrotPath(uri), ["dap"]);
   }
 }
 
@@ -243,6 +246,7 @@ async function moveItem() {
 
 function activate(context) {
   context.subscriptions.push(
+    registerTesting(vscode, carrotPath),
     vscode.commands.registerCommand("carrot.run", run),
     vscode.commands.registerCommand("carrot.debug", debug),
     vscode.commands.registerCommand("carrot.searchReplace", searchReplace),
