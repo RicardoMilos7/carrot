@@ -36,6 +36,12 @@ fn main() {
 }
 ```
 
+## Decode PNG images
+
+`images.decode` and `images.decode_png` return `ImageError.InvalidData` if a PNG has a misplaced or duplicate IHDR
+chunk or uses a bit depth its color type does not support. Grayscale accepts 1, 2, 4, 8 and 16 bits.
+Indexed color accepts 1, 2, 4 and 8 bits. RGB, grayscale with alpha, and RGBA accept 8 and 16 bits.
+
 ## Decode APNG frames
 
 `images.decode_apng` reads an animated PNG. It is a named decoder rather than part of the GIF API: the default image
