@@ -3,6 +3,7 @@
 //! - #346: `carrot update`, `carrot tree`, and `carrot metadata`
 //! - #347: `carrot login`, `carrot publish`, `carrot yank`, and `carrot search`
 //! - #1783: doc tests reuse the package's pinned git dependency and honor `--offline`/`--locked`/`--frozen`
+//! - #1794: doc-test dependency paths round trip through generated TOML manifests
 //! - #1817: `carrot tree --format dot` deterministic Graphviz export
 
 use std::path::{Path, PathBuf};
@@ -572,6 +573,37 @@ fn issue_1783_doc_tests_reuse_pinned_dependencies() {
     assert!(missing_err.contains("--offline fetches nothing"), "missing cache error was:\n{missing_err}");
     assert_eq!(std::fs::read_to_string(app.join("carrot.lock")).unwrap(), pinned_lock);
 
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn issue_1794_doc_tests_escape_dependency_paths() {
+    let root = temp_dir("1794");
+    let home = root.join("home");
+    // Quote and backslash are legal filename characters on POSIX, not Windows separators. A common regression
+    // fixture runs on every platform, including a non-ASCII path with spaces. The POSIX case also includes the
+    // characters which could otherwise change the generated TOML table or start a comment.
+    let names = ["ordinary", "checkout é space"];
+    #[cfg(unix)]
+    let names = [names[0], names[1], r#"checkout-"é, #quote\literal"#];
+    for name in names {
+        let app = root.join(name);
+        write_file(&app.join("carrot.toml"), "[package]\nname = \"app\"\n");
+        write_file(
+            &app.join("src/lib.ct"),
+            "/// ```carrot\n/// use app.{answer}\n/// assert_eq(answer(), 42)\n/// ```\n///\n/// ```carrot\n/// use app.{answer}\n/// assert_eq(answer() + 1, 43)\n/// ```\n///\n/// ```carrot,standalone\n/// use app.{answer}\n/// assert_eq(answer(), 42)\n/// ```\nfn answer(): i32 { 42 }\n",
+        );
+        // Both the compatible merged examples and the standalone program import the actual documented package.
+        for profile in ["test", "release"] {
+            let out = carrot(&["test", ".", "--doc", "--profile", profile], &app, &home, &[]);
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                out.status.success() && stdout.contains("test result: 3 passed, 0 failed"),
+                "doc tests in {name:?} {profile} failed:\nstdout: {stdout}\nstderr: {stderr}"
+            );
+        }
+    }
     let _ = std::fs::remove_dir_all(&root);
 }
 

@@ -506,7 +506,9 @@ This is a doc test with a program of its own; [Merged doc tests](#merged-doc-tes
   the doc tests are for. A package with no importable root module (`src/<name>.ct` or `src/lib.ct`) cannot be
   imported by its examples; the runner says so once on standard error and the examples still run, standing alone. A
   one-file target is a package of one module: it is copied into a package of the build directory (when its stem is
-  an identifier), so an example imports it by its own stem.
+  an identifier), so an example imports it by its own stem. The generated manifest escapes dependency paths
+  as TOML strings, so spaces, non-ASCII characters, and legal POSIX filename characters such as quotes and
+  backslashes survive the round trip (#1794). Windows keeps its forward-slash path spelling.
 - The generated package of an example that depends on the documented package is seeded from that package's pinned
   resolution: the project lockfile (at the package's workspace root, or its own) supplies the git commits, and the
   example's graph is resolved against it into a temporary `carrot.lock` inside the build directory, without
@@ -615,6 +617,7 @@ are those of examples built alone.
 | Doc-test attributes: `ignore`, `no_run`, `should_panic`, `compile_fail`, `compile_fail E0003`, unknown warns (#651) | `tests/runner/doctests/`, unit tests in `doc_tests.rs` |
 | Hidden `# ` setup lines are compiled and hidden (#652) | `crates/carrot_doc/src/markdown.rs` (unit tests), `tests/doc/geometry`, `carrot_test_driver check_doc`, `carrot_test_driver check_test_runner` |
 | Doc tests: `--doc`, one-file targets, a package without an importable root | `tests/runner/doctest_one.ct`, `tests/runner/doctests-bin/`, `carrot_test_driver check_test_runner` |
+| Doc tests: dependency path escaping for ordinary, Unicode, and quoted POSIX checkouts (#1794) | `crates/carrot_driver/tests/build_tool_pkgs.rs` (`issue_1794_doc_tests_escape_dependency_paths`), unit tests in `doc_tests.rs` |
 | Doc tests reuse the project's pinned git dependency and honor `--locked`/`--offline`/`--frozen` (#1783) | `crates/carrot_driver/tests/build_tool_pkgs.rs` (`issue_1783_doc_tests_reuse_pinned_dependencies`) |
 | Official package doc-test linkage and no embedded C shims: installed-style lookup, selected/copy targets, no name-only dependency exception (#1729, #1769) | `crates/carrot_driver/tests/library_code.rs` (`official_doc_tests_keep_the_tested_entry_identity`, `official_packages_do_not_embed_c_shims`) |
 | The `carrot doc` fixture's example runs green | `carrot_test_driver check_test_runner` (the `tests/doc/geometry` doc test) |

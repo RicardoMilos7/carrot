@@ -123,7 +123,8 @@ documentation cannot go out of date. Doc tests reuse the package's pinned depend
 on the commit in `carrot.lock` even if the branch moves, and `--locked`, `--offline`, and `--frozen` apply to doc tests
 the same way as to ordinary tests. Under `--offline`/`--frozen`, a missing cached dependency is a setup failure rather
 than a compile error that a `compile_fail` example could accept. The project's `carrot.lock` is never rewritten by a
-doc test.
+doc test. Generated dependency paths are escaped in the temporary manifest, so examples also work from checkouts
+with spaces, non-ASCII characters, and quotes in directory names on POSIX.
 
 Each example runs in its own process, but examples are compiled together when they can be, which makes them much faster to
 build. They may declare the same names. Add the `standalone` attribute (<code>```carrot,standalone</code>) to an example
