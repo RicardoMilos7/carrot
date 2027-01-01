@@ -737,11 +737,7 @@ fn ensure_parent_dirs(arc_path: &str, seen_dirs: &mut BTreeSet<String>) {
     }
 }
 
-fn build_entries_from_pairs(
-    root: &str,
-    dir_list: &[String],
-    file_pairs: &[(String, String, u32)],
-) -> Result<Vec<TarEntry>, String> {
+fn build_entries_from_pairs(root: &str, dir_list: &[String], file_pairs: &[(String, String, u32)]) -> Vec<TarEntry> {
     let mut dir_map = BTreeSet::new();
     dir_map.insert(root.to_string());
     for dir in dir_list {
@@ -763,13 +759,17 @@ fn build_entries_from_pairs(
     for key in keys {
         if let Some(&index) = file_map.get(&key) {
             let (arc, src, mode) = &file_pairs[index];
-            let data = fs::read(src).map_err(|e| format!("cannot read {src}: {e}"))?;
-            entries.push(TarEntry { arcname: arc.clone(), data, is_dir: false, mode: *mode });
+            entries.push(TarEntry { arcname: arc.clone(), source: Some(PathBuf::from(src)), mode: *mode });
         } else {
-            entries.push(TarEntry { arcname: key, data: Vec::new(), is_dir: true, mode: 493 });
+            entries.push(TarEntry { arcname: key, source: None, mode: 493 });
         }
     }
-    Ok(entries)
+    entries
+}
+
+struct Archive {
+    path: String,
+    digest: String,
 }
 
 fn package_component(
@@ -780,7 +780,7 @@ fn package_component(
     target: &str,
     lsp: &str,
     epoch: u64,
-) -> Result<String, String> {
+) -> Result<Archive, String> {
     let root = format!("carrot-{component}-{version}-{target}");
     let archive = dir_string(&Path::new(out).join(format!("{root}.tar.gz")));
     let mut dirs = Vec::new();
@@ -808,9 +808,9 @@ fn package_component(
         }
     }
     eprintln!("packaging component {component} ({} files)", pairs.len());
-    let entries = build_entries_from_pairs(&root, &dirs, &pairs)?;
-    write_tar_gz(&entries, Path::new(&archive), epoch)?;
-    Ok(archive)
+    let entries = build_entries_from_pairs(&root, &dirs, &pairs);
+    let digest = write_tar_gz(&entries, Path::new(&archive), epoch)?;
+    Ok(Archive { path: archive, digest })
 }
 
 struct PackageOptions<'a> {
@@ -831,7 +831,7 @@ struct PackageOptions<'a> {
     full_build: bool,
 }
 
-fn package_binary(options: &PackageOptions<'_>) -> Result<String, String> {
+fn package_binary(options: &PackageOptions<'_>) -> Result<Archive, String> {
     let PackageOptions {
         repo,
         binary,
@@ -923,14 +923,15 @@ fn package_binary(options: &PackageOptions<'_>) -> Result<String, String> {
     }
 
     eprintln!("packaging {name} ({} files)", pairs.len());
-    let entries = build_entries_from_pairs(&root, &dirs, &pairs)?;
-    write_tar_gz(&entries, Path::new(&archive), epoch)?;
+    let entries = build_entries_from_pairs(&root, &dirs, &pairs);
+    let digest = write_tar_gz(&entries, Path::new(&archive), epoch)?;
 
     if !is_file(&archive) {
         return Err(format!("the archive is empty: {archive}"));
     }
 
-    let mut archives = vec![archive.clone()];
+    let main_archive = Archive { path: archive, digest };
+    let mut archives = Vec::new();
     let mut selected = Vec::new();
     if components {
         selected.push("debuggers".to_string());
@@ -945,13 +946,13 @@ fn package_binary(options: &PackageOptions<'_>) -> Result<String, String> {
         archives.push(package_component(repo, component, out, version, target, lsp, epoch)?);
     }
 
-    let mut by_name: BTreeMap<String, String> = BTreeMap::new();
-    for path in &archives {
-        by_name.insert(base_name(path), path.clone());
+    let mut by_name: BTreeMap<String, &Archive> = BTreeMap::new();
+    for archive in std::iter::once(&main_archive).chain(&archives) {
+        by_name.insert(base_name(&archive.path), archive);
     }
     let mut sums_lines = String::new();
-    for (bn, path) in &by_name {
-        let digest = sha256_file(path)?;
+    for (bn, archive) in &by_name {
+        let Archive { path, digest } = archive;
         let line = format!("{digest}  {bn}\n");
         write_text(&Path::new(out).join(format!("{bn}.sha256")), &line)?;
         sums_lines.push_str(&line);
@@ -959,7 +960,7 @@ fn package_binary(options: &PackageOptions<'_>) -> Result<String, String> {
         eprintln!("sha256:  {digest}");
     }
     write_text(&Path::new(out).join(format!("SHA256SUMS.{target}")), &sums_lines)?;
-    Ok(archive)
+    Ok(main_archive)
 }
 
 fn find_llvm_dll() -> String {
@@ -1299,12 +1300,13 @@ pub fn run(args: &[String]) -> i32 {
             };
             let archive_b = package_binary(&options_b)?;
 
-            let hash_a = sha256_file(&archive_a)?;
-            let hash_b = sha256_file(&archive_b)?;
-            if hash_a != hash_b {
-                return Err(format!("archives differ: {hash_a} ({archive_a}) vs {hash_b} ({archive_b})"));
+            if archive_a.digest != archive_b.digest {
+                return Err(format!(
+                    "archives differ: {} ({}) vs {} ({})",
+                    archive_a.digest, archive_a.path, archive_b.digest, archive_b.path
+                ));
             }
-            println!("reproducible: {hash_a}");
+            println!("reproducible: {}", archive_a.digest);
             return Ok(Some(0));
         }
 
@@ -1389,6 +1391,174 @@ mod tests {
         assert!(is_valid_version("0.13.2-dev.abc"));
         assert!(!is_valid_version("0.13"));
         assert!(!is_valid_version("0.13.2+build_1"));
+    }
+
+    /// Rehearsal-sized archive memory probe; run at two library counts and compare max RSS.
+    /// Real official source packages plus synthetic 8 MiB library artifacts (each with one MiB
+    /// of deterministic high-entropy bytes followed by a sparse, zero-filled tail).
+    #[test]
+    #[ignore = "release-sized packaging memory rehearsal"]
+    fn release_sized_archive_memory_probe() {
+        use std::io::Write;
+        let count =
+            env::var("CARROT_RELEASE_PROBE_LIBRARIES").unwrap_or_else(|_| "128".into()).parse::<usize>().unwrap();
+        assert!((1..=128).contains(&count));
+        let dir = TempDir::new().unwrap();
+        let library_dir = dir.path().join("lib");
+        fs::create_dir(&library_dir).unwrap();
+        let mut data = vec![0u8; 1024 * 1024];
+        let mut state = 0x1234_5678u32;
+        for byte in &mut data {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            *byte = state as u8;
+        }
+        for i in 0..count {
+            let mut file = fs::File::create(library_dir.join(format!("library-{i:03}.ctlib"))).unwrap();
+            file.write_all(&data).unwrap();
+            file.set_len(8 * 1024 * 1024).unwrap();
+        }
+        drop(data);
+        let mut dirs = Vec::new();
+        let mut raw = Vec::new();
+        let packages = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages");
+        walk_collect(&packages, "root/packages", true, &mut dirs, &mut raw);
+        walk_collect(&library_dir, "root/lib/carrot", false, &mut dirs, &mut raw);
+        assert!(raw.len() > count);
+        let pairs = raw.into_iter().map(|(arc, file)| (arc, file, 420)).collect::<Vec<_>>();
+        let entries = build_entries_from_pairs("root", &dirs, &pairs);
+        let archive = dir.path().join("release-sized.tar.gz");
+        let digest = write_tar_gz(&entries, &archive, 315532800).unwrap();
+        assert_eq!(digest, sha256_file(&dir_string(&archive)).unwrap());
+        eprintln!("{count} libraries, {} entries, sha256: {digest}", entries.len());
+    }
+
+    // Spawn in a fresh test process so fixture PATH and release environment never affect
+    // unrelated tests (process environment mutation is unsafe in a multithreaded Rust program).
+    #[cfg(unix)]
+    #[test]
+    fn release_reproducibility_child() {
+        let Ok(expected) = env::var("CARROT_RELEASE_FIXTURE_EXPECTED") else { return };
+        let args = [
+            "--verify-reproducible",
+            "--target",
+            "x86_64-unknown-linux-gnu",
+            "--version",
+            "9.9.9",
+            "--channel",
+            "dev",
+            "--skip-wgpu",
+            "--skip-smoke",
+        ]
+        .map(str::to_string);
+        assert_eq!(run(&args), expected.parse::<i32>().unwrap());
+    }
+
+    /// Run the actual reproducibility command, staging, compiler checksum, package bundle and
+    /// archive writer twice on differently rooted fixture checkouts. Only the costly compiler
+    /// build and compiler-produced library bytes are replaced by deterministic fixture tools.
+    #[cfg(unix)]
+    #[test]
+    fn release_reproducibility_command_accepts_equal_archives_and_rejects_differences() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("checkout-1");
+        let path_dir = tmp.path().join("tools");
+        fs::create_dir_all(&path_dir).unwrap();
+        let files = [
+            "LICENSE",
+            "README.md",
+            "docs/error-codes.md",
+            "docs/lints.md",
+            "spec/toolchain.md",
+            "std/src/list.ct",
+            "debuggers/gdb/carrot_printers.py",
+            "packages/sample/carrot.toml",
+            "packages/sample/src/sample.ct",
+            "crates/carrot_draco_provider/LICENSE-DRACO",
+            "crates/carrot_draco_provider/NOTICE.md",
+            "tests/driver/src/main.ct",
+        ];
+        for path in files {
+            let dest = repo.join(path);
+            fs::create_dir_all(dest.parent().unwrap()).unwrap();
+            write_text(&dest, path).unwrap();
+        }
+        let fixture_compiler = r#"#!/bin/sh
+set -eu
+if [ "$*" = '--version' ]; then
+    printf 'carrot 9.9.9\nchannel: dev\ntarget: x86_64-unknown-linux-gnu\n'
+    exit 0
+fi
+[ -s "$CARROT_STD_CACHE_DIR/compiler" ]
+if [ "$*" = 'build --backend=llvm --release main.ct -o main' ]; then
+    printf 'fixture std' > "$CARROT_STD_CACHE_DIR/std.ctlib"
+elif [ "$*" = 'build --backend=llvm --release bundle.ct -o bundle' ]; then
+    [ "$(cat "$CARROT_STD_CACHE_DIR/std.ctlib")" = 'fixture std' ]
+    grep -qx 'use sample' bundle.ct
+    printf 'fixture official package' > "$CARROT_STD_CACHE_DIR/official.ctlib"
+else
+    exit 3
+fi
+"#;
+        write_text(&repo.join("fixture-compiler"), fixture_compiler).unwrap();
+        let fixture_cargo = r#"#!/bin/sh
+set -eu
+[ "$CARROT_VERSION" = 9.9.9 ]
+[ "$CARROT_CHANNEL" = dev ]
+[ "$SOURCE_DATE_EPOCH" = 315532800 ]
+[ "$CARGO_INCREMENTAL" = 0 ]
+case "$RUSTFLAGS" in
+    *"--remap-path-prefix="*"=/carrot "*"--remap-path-prefix=$CARGO_TARGET_DIR=/carrot/target"*) ;;
+    *) exit 4 ;;
+esac
+[ "$1" = build ]
+[ "$2" = --release ]
+[ "$3" = --locked ]
+out="$CARGO_TARGET_DIR/release"
+mkdir -p "$out"
+cp fixture-compiler "$out/carrot"
+chmod +x "$out/carrot"
+printf 'fixture manager' > "$out/carrot-toolchain"
+printf 'fixture lsp' > "$out/carrot-lsp"
+printf 'fixture draco' > "$out/libcarrot_draco.so"
+if [ "${CARROT_RELEASE_FIXTURE_DIVERGE:-0}" = 1 ] && [ "${PWD##*/}" = source ]; then
+    printf 'different second checkout' >> "$out/libcarrot_draco.so"
+fi
+"#;
+        let cargo = path_dir.join("cargo");
+        write_text(&cargo, fixture_cargo).unwrap();
+        fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut paths = vec![path_dir];
+        paths.extend(env::split_paths(&env::var_os("PATH").unwrap()));
+        let path = env::join_paths(paths).unwrap();
+        for expected in ["0", "1"] {
+            let output = Command::new(env::current_exe().unwrap())
+                .args(["--exact", "tests::release_reproducibility_child", "--nocapture"])
+                .env("CARROT_RELEASE_FIXTURE_EXPECTED", expected)
+                .env("CARROT_RELEASE_FIXTURE_DIVERGE", expected)
+                .env("CARROT_TESTS_DIR", repo.join("tests"))
+                .env("CARROT_STATIC_LLVM", "0")
+                .env("CARROT_COMMIT", "fixture")
+                .env("SOURCE_DATE_EPOCH", "315532800")
+                .env("PATH", &path)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{stdout}\n{stderr}");
+            assert!(stderr.contains("reproducibility run 2 (different checkout path)"), "{stderr}");
+            if expected == "0" {
+                let hash = stdout.lines().find_map(|line| line.strip_prefix("reproducible: ")).unwrap();
+                assert_eq!(hash.len(), 64);
+                assert!(hash.bytes().all(|byte| byte.is_ascii_hexdigit()));
+                assert_eq!(stderr.matches(&format!("sha256:  {hash}")).count(), 2);
+            } else {
+                assert!(stderr.contains("archives differ:"), "{stderr}");
+                assert!(!stdout.contains("reproducible:"), "{stdout}");
+            }
+        }
     }
 
     #[cfg(unix)]
