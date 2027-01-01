@@ -1,0 +1,42 @@
+//@ run
+//@ keep-run: Check observable temporary lifetime under native and interpreted execution (#2347).
+//> read
+//> drop
+//> Some(42)
+//> drop
+//> None
+
+struct Owner {
+    value: i32,
+    present: bool,
+}
+
+Owner : Drop {
+    fn drop(&mut self) {
+        println("drop")
+    }
+}
+
+Owner {
+    fn view(&self): Option<&i32> {
+        if self.present {
+            Option.Some(&self.value)
+        } else {
+            Option.None
+        }
+    }
+}
+
+fn read(value: &i32): Option<i32> {
+    println("read")
+    Option.Some(*value)
+}
+
+fn run(present: bool): Option<i32> {
+    read(Owner { value: 42, present }.view()?)
+}
+
+fn main() {
+    println("{:?}", run(true))
+    println("{:?}", run(false))
+}
