@@ -153,6 +153,10 @@
                 "type": "string",
                 "description": "Debug this `test` block instead of `main`: its name (matched like `carrot test`'s filters) or its index."
               },
+              "testExact": {
+                "type": "boolean",
+                "description": "Interpret test as an exact full path (including numeric names), not an index or substring."
+              },
               "program": {
                 "type": "string",
                 "description": "An already-built executable to debug instead of a `target`."

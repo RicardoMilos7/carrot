@@ -418,6 +418,14 @@ component to Visual Studio.
 `CARROT_LD` names a linker, and `CARROT_LD=platform` goes back to the platform's own. `CARROT_CC` names the C compiler
 driver to link through (`cc` by default; Windows uses none unless you set it).
 
+## Debugging individual tests
+
+`carrot debug --test parser.parse .` selects an exact test path before considering longer paths.
+If no full path matches, a unique substring is accepted; ambiguous substrings list the matching
+qualified paths and indices without starting a debugger. Numeric selectors still name a zero-based
+index. Add `--test-exact` to require the literal path, including a numeric test name. Grouped test
+paths use the same qualifiers as `carrot test --list`. The editor's Debug test lens uses exact paths.
+
 ## All commands
 
 Every subcommand listed by `carrot --help` (run `carrot help <command>` for its flags):

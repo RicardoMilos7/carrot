@@ -175,8 +175,8 @@ pub struct AnyVTable {
 pub struct TestEntry {
     pub name: String,
     /// The dotted path of the module the test is declared in, relative to its package (`geometry.shapes`). It is
-    /// empty for the package's entry file (`src/main.ct`, `src/lib.ct`) and for a single-file target, so the full
-    /// path of a test is `<module>.<name>`, or just `<name>` when the module is empty (spec/test-runner.md).
+    /// empty for the package's entry file (`src/main.ct`, `src/lib.ct`) and for a single-file target. See
+    /// [`TestEntry::path`] for the full selection path (spec/test-runner.md).
     pub module: String,
     /// The enclosing `group "name"` chain from outermost to innermost (issue #1228); empty for top-level tests.
     pub groups: Vec<String>,
@@ -189,6 +189,25 @@ pub struct TestEntry {
     pub body: FuncId,
     /// The validated attributes of the test item (spec/test-runner.md).
     pub attrs: TestAttrs,
+}
+
+impl TestEntry {
+    /// A test's name including enclosing groups, as the test runner reports it.
+    pub fn grouped_name(&self) -> String {
+        if self.groups.is_empty() { self.name.clone() } else { format!("{}::{}", self.groups.join("::"), self.name) }
+    }
+
+    /// The module-qualified path used by test selection and editor debug lenses.
+    pub fn path(&self) -> String {
+        let name = self.grouped_name();
+        if self.module.is_empty() {
+            name
+        } else if self.groups.is_empty() {
+            format!("{}.{name}", self.module)
+        } else {
+            format!("{}::{name}", self.module)
+        }
+    }
 }
 
 /// Process-level `#[before_all]` or `#[after_all]` hook (issue #1231).

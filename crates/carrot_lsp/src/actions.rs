@@ -573,6 +573,7 @@ pub fn code_lenses(server: &mut Server, params: &Json) -> Reply {
             .with("name", format!("Debug test {}", t.path))
             .with("target", root_text.as_str())
             .with("test", t.path.as_str())
+            .with("testExact", true)
             .with("cwd", cwd.as_str());
         lenses.push(lens(server, &path, lo, hi, "Debug", "carrot.debug", Some(debug)));
         if let Some(result) = server.tests.get(&(root.clone(), t.path.clone())) {

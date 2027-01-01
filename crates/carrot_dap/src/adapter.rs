@@ -237,19 +237,41 @@ fn forward(
         return Ok(());
     }
     let command = message.get("command").as_str().unwrap_or_default().to_string();
-    let id = message.get("id").clone();
+    // DAP (unlike LSP) correlates responses by `seq`. Older in-process clients supplied `id` too, so
+    // keep their explicit id, but real editor requests have only `seq`.
+    let id = match message.get("id") {
+        Json::Null => message.get("seq").clone(),
+        id => id.clone(),
+    };
     match command.as_str() {
         "launch" | "attach" => {
-            let Some(prepared) = launch::prepare(message.get("arguments"), &session.dir)? else {
-                let seq = session.write_backend(backend, message)?;
-                session.pending.insert(seq, Pending { id, command });
-                return Ok(());
+            let prepared = match launch::prepare(message.get("arguments"), &session.dir) {
+                Ok(Some(prepared)) => prepared,
+                Ok(None) => {
+                    let seq = session.write_backend(backend, message)?;
+                    session.pending.insert(seq, Pending { id, command });
+                    return Ok(());
+                }
+                Err(error) => {
+                    // A bad selector or failed build is a failed launch response, not a broken DAP connection.
+                    // Do not forward a request that could start the wrong program.
+                    return session.write_client(
+                        Json::obj()
+                            .with("type", "response")
+                            .with("request_seq", id)
+                            .with("success", false)
+                            .with("command", command)
+                            .with("message", error),
+                        out,
+                    );
+                }
             };
             // `target` and `test` are the adapter's own fields: the backend only understands the executable.
             {
                 let mut arguments = message.get("arguments").clone();
                 arguments.remove("target");
                 arguments.remove("test");
+                arguments.remove("testExact");
                 message.set("arguments", arguments);
             }
             if let Some(program) = prepared.program {

@@ -112,7 +112,7 @@ pub struct TestInfo {
     pub name: String,
     /// The dotted module path, empty for the package's entry file (`spec/test-runner.md`).
     pub module: String,
-    /// The full path `carrot test --exact` takes inside the package: `<module>.<name>`, or `<name>`.
+    /// The full path `carrot test --exact` takes inside the package, including any enclosing groups.
     pub path: String,
     /// The test's name string.
     pub location: Location,
@@ -280,7 +280,7 @@ impl Analysis {
             .map(|test| TestInfo {
                 name: test.name.clone(),
                 module: test.module.clone(),
-                path: if test.module.is_empty() { test.name.clone() } else { format!("{}.{}", test.module, test.name) },
+                path: test.path(),
                 location: self.loc(test.span),
                 ignored: test.attrs.ignore,
             })

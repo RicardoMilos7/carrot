@@ -1788,7 +1788,9 @@ fn debug() -> Command {
             )
             .args([
                 option("debugger", "name | path", "gdb, lldb, cdb, or a program to start instead"),
-                option("test", "name | index", "Debug one `test` block, resolved like `carrot test`'s filters"),
+                option("test", "name | index", "Debug one test by index, full path, or unique substring"),
+                flag("test-exact", "Treat --test as an exact full path (even a numeric name)"),
+                option("prepare-test", "path", "Build and select a test for the DAP adapter").hide(true),
                 flag("break-on-panic", "Start with a breakpoint on the panic hook, before the panic prints"),
                 release("Debug an optimized build"),
                 profile_option(),

@@ -1039,16 +1039,7 @@ fn run_interpreted(args: &Args) -> ExitCode {
 /// The same names are used for executable projection and final global selection. In particular groups
 /// use `::` separators while ordinary module-qualified tests use `.`.
 fn test_names(test: &TestEntry) -> (String, String) {
-    let grouped_name =
-        if test.groups.is_empty() { test.name.clone() } else { format!("{}::{}", test.groups.join("::"), test.name) };
-    let local = if test.module.is_empty() {
-        grouped_name.clone()
-    } else if test.groups.is_empty() {
-        format!("{}.{}", test.module, test.name)
-    } else {
-        format!("{}::{grouped_name}", test.module)
-    };
-    (grouped_name, local)
+    (test.grouped_name(), test.path())
 }
 
 /// Every test of the compiled packages, in build order and then declaration order. When more than one package runs,
