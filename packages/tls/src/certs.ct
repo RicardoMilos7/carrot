@@ -1,4 +1,8 @@
 use errors.TlsError
+priv use crypto.HashAlg
+priv use x509
+
+priv use native_config.{MAX_CERTIFICATE_BYTES, MAX_TRUST_BYTES, native_bad_certificate, native_bad_key, native_read_pem}
 // Certificates, private keys, and trust stores (spec/tls.md, TLS3 and TLS4).
 //
 // A `Certificate` and a `PrivateKey` own an OpenSSL object each and free it when dropped. Both are loaded from memory
@@ -60,6 +64,9 @@ use schannel.{
 
 /// The bytes of a file as text.
 priv fn read_text(path: str): Result<String, TlsError> {
+    if features.native_tls13 {
+        return native_read_pem(path, MAX_TRUST_BYTES)
+    }
     let bytes = fs.read(path)?
     Result.Ok(String.from_utf8_lossy(bytes[0..bytes.len()]))
 }
@@ -77,24 +84,95 @@ priv fn read_text(path: str): Result<String, TlsError> {
 /// ```
 struct Certificate {
     priv handle: CPtr<X509>,
+    priv native: Option<Heap<x509.Certificate>>,
 }
 
 // An X.509 object that nobody mutates is safe to share between threads (its reference count is atomic).
 unsafe Certificate : Send {}
 unsafe Certificate : Sync {}
 
+priv fn native_certificate(cert: x509.Certificate): Certificate {
+    Certificate { handle: unsafe { CPtr.null() }, native: Option.Some(Heap.new(cert)) }
+}
+
+priv fn native_certificates(pem: str): Result<List<Certificate>, TlsError> {
+    if pem.len() > MAX_TRUST_BYTES {
+        return Result.Err(TlsError.BadCertificate("certificate PEM exceeds the byte limit".to_string()))
+    }
+    let blocks = x509.pem_decode(pem).map_err(native_bad_certificate)?
+    let mut list = List<Certificate>.new()
+    for block in blocks.as_slice() {
+        if block.label.as_str() == "TRUSTED CERTIFICATE" {
+            return Result.Err(
+                TlsError.Unsupported("native TLS cannot interpret auxiliary certificate trust policy".to_string()),
+            )
+        }
+        if block.label.as_str() != "CERTIFICATE" {
+            // The public certificate API has always scanned mixed PEM files
+            // for ordinary certificates. If there are none, report BadCertificate.
+            continue
+        }
+        if block.data.len() > MAX_CERTIFICATE_BYTES {
+            return Result.Err(TlsError.BadCertificate("certificate exceeds the byte limit".to_string()))
+        }
+        list.push(native_certificate(x509.Certificate.from_der(block.data.as_slice()).map_err(native_bad_certificate)?))
+    }
+    if list.is_empty() {
+        return Result.Err(TlsError.BadCertificate("no certificate found in the PEM text".to_string()))
+    }
+    Result.Ok(list)
+}
+
+priv fn native_name_text(name: &x509.Name): String {
+    let mut out = String.new()
+    for rdn in name.rdns.iter() {
+        for (i, attr) in rdn.iter().enumerate() {
+            out.push(if i == 0 { '/' } else { '+' })
+            let short = match attr.oid.as_str() {
+                "2.5.4.3" => "CN",
+                "2.5.4.6" => "C",
+                "2.5.4.7" => "L",
+                "2.5.4.8" => "ST",
+                "2.5.4.10" => "O",
+                "2.5.4.11" => "OU",
+                "1.2.840.113549.1.9.1" => "emailAddress",
+                _ => attr.oid.as_str(),
+            }
+            out.push_str(short)
+            out.push('=')
+            for ch in attr.value.chars() {
+                if ch == '/' || ch == '\\' || ch == '+' {
+                    out.push('\\')
+                }
+                if ch < ' ' || ch == '\x7f' {
+                    out.push_str(format("\\x{:02x}", ch as u32).as_str())
+                } else {
+                    out.push(ch)
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn native_time_text(time: x509.DateTime): String {
+    let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    let month = months[time.month as usize - 1]
+    format("{} {:2} {:02}:{:02}:{:02} {:04} GMT", month, time.day, time.hour, time.minute, time.second, time.year)
+}
+
 /// Every certificate in a PEM text, in order. Text with no certificate gives an empty list.
 priv fn read_pem_certificates(pem: str): List<Certificate> {
-    if target.os == target.Os.Windows {
+    if target.os == target.Os.Windows && features.openssl && !features.native_tls13 {
         let mut found = List<Certificate>.new()
         unsafe {
             let contexts = certs_from_pem(pem)
             for i in 0..contexts.len() {
-                found.push(Certificate { handle: contexts[i] as CPtr<X509> })
+                found.push(Certificate { handle: contexts[i] as CPtr<X509>, native: Option.None })
             }
         }
         found
-    } else if features.openssl {
+    } else if features.openssl && !features.native_tls13 {
         let mut found = List<Certificate>.new()
         let bytes = pem.as_bytes()
         if bytes.len() == 0 {
@@ -110,7 +188,7 @@ priv fn read_pem_certificates(pem: str): List<Certificate> {
                 if handle.is_null() {
                     break
                 }
-                found.push(Certificate { handle: handle })
+                found.push(Certificate { handle: handle, native: Option.None })
             }
             let _ = BIO_free(bio)
         }
@@ -134,6 +212,13 @@ Certificate {
     /// assert(Certificate.from_pem("not a certificate").is_err())
     /// ```
     fn from_pem(pem: str): Result<Certificate, TlsError> {
+        if features.native_tls13 {
+            let all = native_certificates(pem)?
+            for cert in all.into_iter() {
+                return Result.Ok(cert)
+            }
+            return Result.Err(TlsError.BadCertificate("no certificate found in the PEM text".to_string()))
+        }
         let all = read_pem_certificates(pem)
         for cert in all.into_iter() {
             return Result.Ok(cert)
@@ -153,6 +238,9 @@ Certificate {
     /// assert_eq(leaf.subject(), "/CN=localhost".to_string())
     /// ```
     fn chain_from_pem(pem: str): Result<List<Certificate>, TlsError> {
+        if features.native_tls13 {
+            return native_certificates(pem)
+        }
         let all = read_pem_certificates(pem)
         if all.is_empty() {
             return Result.Err(TlsError.BadCertificate("no certificate found in the PEM text".to_string()))
@@ -171,7 +259,13 @@ Certificate {
     /// assert_eq(cert.subject(), "/CN=localhost".to_string())
     /// ```
     fn from_der(data: [u8]): Result<Certificate, TlsError> {
-        if target.os == target.Os.Windows {
+        if features.native_tls13 {
+            if data.len() > MAX_CERTIFICATE_BYTES {
+                return Result.Err(TlsError.BadCertificate("certificate exceeds the byte limit".to_string()))
+            }
+            return Result.Ok(native_certificate(x509.Certificate.from_der(data).map_err(native_bad_certificate)?))
+        }
+        if target.os == target.Os.Windows && features.openssl && !features.native_tls13 {
             if data.len() == 0 {
                 return Result.Err(TlsError.BadCertificate("the DER input is empty".to_string()))
             }
@@ -180,9 +274,9 @@ Certificate {
                 if handle.is_null() {
                     return Result.Err(TlsError.BadCertificate("the bytes are not a DER certificate".to_string()))
                 }
-                Result.Ok(Certificate { handle: handle as CPtr<X509> })
+                Result.Ok(Certificate { handle: handle as CPtr<X509>, native: Option.None })
             }
-        } else if features.openssl {
+        } else if features.openssl && !features.native_tls13 {
             if data.len() == 0 {
                 return Result.Err(TlsError.BadCertificate("the DER input is empty".to_string()))
             }
@@ -193,7 +287,7 @@ Certificate {
                     clear_errors()
                     return Result.Err(TlsError.BadCertificate("the bytes are not a DER certificate".to_string()))
                 }
-                Result.Ok(Certificate { handle: handle })
+                Result.Ok(Certificate { handle: handle, native: Option.None })
             }
         } else {
             Result.Err(no_openssl())
@@ -235,17 +329,23 @@ Certificate {
     /// assert_eq(copy.fingerprint(), cert.fingerprint())
     /// ```
     fn duplicate(&self): Certificate {
-        if target.os == target.Os.Windows {
+        if features.native_tls13 {
+            return native_certificate((**self.native.as_ref().unwrap()).clone())
+        }
+        if target.os == target.Os.Windows && features.openssl && !features.native_tls13 {
             unsafe {
-                Certificate { handle: CertDuplicateCertificateContext(self.handle as CPtr<CertContext>) as CPtr<X509> }
+                Certificate {
+                    handle: CertDuplicateCertificateContext(self.handle as CPtr<CertContext>) as CPtr<X509>,
+                    native: Option.None,
+                }
             }
-        } else if features.openssl {
+        } else if features.openssl && !features.native_tls13 {
             unsafe {
                 let _ = X509_up_ref(self.handle)
-                Certificate { handle: self.handle }
+                Certificate { handle: self.handle, native: Option.None }
             }
         } else {
-            unsafe { Certificate { handle: CPtr.null() } }
+            unsafe { Certificate { handle: CPtr.null(), native: Option.None } }
         }
     }
 
@@ -260,9 +360,12 @@ Certificate {
     /// assert_eq(der[0], 48)
     /// ```
     fn to_der(&self): List<u8> {
-        if target.os == target.Os.Windows {
+        if features.native_tls13 {
+            return (**self.native.as_ref().unwrap()).to_der()
+        }
+        if target.os == target.Os.Windows && features.openssl && !features.native_tls13 {
             unsafe { cert_der(self.handle as CPtr<CertContext>) }
-        } else if features.openssl {
+        } else if features.openssl && !features.native_tls13 {
             let mut out = List<u8>.new()
             unsafe {
                 let size = i2d_X509(self.handle, CPtr.null())
@@ -291,9 +394,12 @@ Certificate {
     /// assert_eq(cert.subject(), "/CN=localhost".to_string())
     /// ```
     fn subject(&self): String {
-        if target.os == target.Os.Windows {
+        if features.native_tls13 {
+            return native_name_text(&(**self.native.as_ref().unwrap()).subject)
+        }
+        if target.os == target.Os.Windows && features.openssl && !features.native_tls13 {
             unsafe { cert_subject(self.handle as CPtr<CertContext>) }
-        } else if features.openssl {
+        } else if features.openssl && !features.native_tls13 {
             unsafe { name_text(X509_get_subject_name(self.handle)) }
         } else {
             String.new()
@@ -310,9 +416,12 @@ Certificate {
     /// assert_eq(cert.issuer(), "/CN=localhost".to_string())
     /// ```
     fn issuer(&self): String {
-        if target.os == target.Os.Windows {
+        if features.native_tls13 {
+            return native_name_text(&(**self.native.as_ref().unwrap()).issuer)
+        }
+        if target.os == target.Os.Windows && features.openssl && !features.native_tls13 {
             unsafe { cert_issuer(self.handle as CPtr<CertContext>) }
-        } else if features.openssl {
+        } else if features.openssl && !features.native_tls13 {
             unsafe { name_text(X509_get_issuer_name(self.handle)) }
         } else {
             String.new()
@@ -329,9 +438,12 @@ Certificate {
     /// assert(cert.not_before().len() > 0)
     /// ```
     fn not_before(&self): String {
-        if target.os == target.Os.Windows {
+        if features.native_tls13 {
+            return native_time_text((**self.native.as_ref().unwrap()).not_before)
+        }
+        if target.os == target.Os.Windows && features.openssl && !features.native_tls13 {
             unsafe { cert_not_before(self.handle as CPtr<CertContext>) }
-        } else if features.openssl {
+        } else if features.openssl && !features.native_tls13 {
             unsafe { time_text(X509_get0_notBefore(self.handle)) }
         } else {
             String.new()
@@ -348,9 +460,12 @@ Certificate {
     /// assert(cert.not_after().len() > 0)
     /// ```
     fn not_after(&self): String {
-        if target.os == target.Os.Windows {
+        if features.native_tls13 {
+            return native_time_text((**self.native.as_ref().unwrap()).not_after)
+        }
+        if target.os == target.Os.Windows && features.openssl && !features.native_tls13 {
             unsafe { cert_not_after(self.handle as CPtr<CertContext>) }
-        } else if features.openssl {
+        } else if features.openssl && !features.native_tls13 {
             unsafe { time_text(X509_get0_notAfter(self.handle)) }
         } else {
             String.new()
@@ -367,9 +482,12 @@ Certificate {
     /// assert_eq(cert.fingerprint().len(), 64)
     /// ```
     fn fingerprint(&self): String {
-        if target.os == target.Os.Windows {
+        if features.native_tls13 {
+            return (**self.native.as_ref().unwrap()).fingerprint(HashAlg.Sha256).to_hex()
+        }
+        if target.os == target.Os.Windows && features.openssl && !features.native_tls13 {
             unsafe { cert_fingerprint(self.handle as CPtr<CertContext>) }
-        } else if features.openssl {
+        } else if features.openssl && !features.native_tls13 {
             let mut digest = List<u8>.new()
             for _ in 0..32 {
                 digest.push(0)
@@ -390,13 +508,13 @@ Certificate {
 
 Certificate : Drop {
     fn drop(&mut self) {
-        if target.os == target.Os.Windows {
+        if target.os == target.Os.Windows && features.openssl && !features.native_tls13 {
             unsafe {
                 if !self.handle.is_null() {
                     let _ = CertFreeCertificateContext(self.handle as CPtr<CertContext>)
                 }
             }
-        } else if features.openssl {
+        } else if features.openssl && !features.native_tls13 {
             unsafe {
                 if !self.handle.is_null() {
                     X509_free(self.handle)
@@ -455,10 +573,15 @@ priv unsafe fn time_text(time: CPtr<Asn1Time>): String {
 /// ```
 struct PrivateKey {
     priv handle: CPtr<EvpPkey>,
+    priv native: Option<Heap<x509.PrivateKey>>,
 }
 
 unsafe PrivateKey : Send {}
 unsafe PrivateKey : Sync {}
+
+priv fn native_private_key(key: x509.PrivateKey): PrivateKey {
+    PrivateKey { handle: unsafe { CPtr.null() }, native: Option.Some(Heap.new(key)) }
+}
 
 PrivateKey {
     /// Reads a PEM private key (PKCS#8, or the older RSA and EC forms). An encrypted key is `TlsError.BadKey`: the
@@ -472,7 +595,13 @@ PrivateKey {
     /// assert(PrivateKey.from_pem("not a key").is_err())
     /// ```
     fn from_pem(pem: str): Result<PrivateKey, TlsError> {
-        if target.os == target.Os.Windows {
+        if features.native_tls13 {
+            if pem.len() > MAX_CERTIFICATE_BYTES || pem.contains("ENCRYPTED") {
+                return Result.Err(TlsError.BadKey("private key exceeds the byte limit or is encrypted".to_string()))
+            }
+            return Result.Ok(native_private_key(x509.PrivateKey.from_pem(pem).map_err(native_bad_key)?))
+        }
+        if target.os == target.Os.Windows && features.openssl && !features.native_tls13 {
             if pem.as_bytes().len() == 0 {
                 return Result.Err(TlsError.BadKey("no private key found in the PEM text".to_string()))
             }
@@ -493,7 +622,7 @@ PrivateKey {
                 Option.Some(key) => Result.Ok(key),
                 Option.None => Result.Err(TlsError.BadKey("no private key found in the PEM text".to_string())),
             }
-        } else if features.openssl {
+        } else if features.openssl && !features.native_tls13 {
             let bytes = pem.as_bytes()
             if bytes.len() == 0 {
                 return Result.Err(TlsError.BadKey("no private key found in the PEM text".to_string()))
@@ -514,7 +643,7 @@ PrivateKey {
                     clear_errors()
                     return Result.Err(TlsError.BadKey("no private key found in the PEM text".to_string()))
                 }
-                Result.Ok(PrivateKey { handle: handle })
+                Result.Ok(PrivateKey { handle: handle, native: Option.None })
             }
         } else {
             Result.Err(no_openssl())
@@ -531,7 +660,22 @@ PrivateKey {
     /// let _key = PrivateKey.from_der(der.as_slice()).unwrap()
     /// ```
     fn from_der(data: [u8]): Result<PrivateKey, TlsError> {
-        if target.os == target.Os.Windows {
+        if features.native_tls13 {
+            if data.len() > MAX_CERTIFICATE_BYTES {
+                return Result.Err(TlsError.BadKey("private key exceeds the byte limit".to_string()))
+            }
+            if let Result.Ok(key) = x509.PrivateKey.from_pkcs8_der(data) {
+                return Result.Ok(native_private_key(key))
+            }
+            if let Result.Ok(key) = x509.RsaPrivateKey.from_pkcs1_der(data) {
+                return Result.Ok(native_private_key(x509.PrivateKey.Rsa(key)))
+            }
+            if let Result.Ok(key) = x509.EcPrivateKey.from_sec1_der(data) {
+                return Result.Ok(native_private_key(x509.PrivateKey.Ec(key)))
+            }
+            return Result.Err(TlsError.BadKey("the bytes are not a supported DER private key".to_string()))
+        }
+        if target.os == target.Os.Windows && features.openssl && !features.native_tls13 {
             if data.len() == 0 {
                 return Result.Err(TlsError.BadKey("the DER input is empty".to_string()))
             }
@@ -539,7 +683,7 @@ PrivateKey {
                 Option.Some(key) => Result.Ok(key),
                 Option.None => Result.Err(TlsError.BadKey("the bytes are not a DER private key".to_string())),
             }
-        } else if features.openssl {
+        } else if features.openssl && !features.native_tls13 {
             if data.len() == 0 {
                 return Result.Err(TlsError.BadKey("the DER input is empty".to_string()))
             }
@@ -550,7 +694,7 @@ PrivateKey {
                     clear_errors()
                     return Result.Err(TlsError.BadKey("the bytes are not a DER private key".to_string()))
                 }
-                Result.Ok(PrivateKey { handle: handle })
+                Result.Ok(PrivateKey { handle: handle, native: Option.None })
             }
         } else {
             Result.Err(no_openssl())
@@ -559,7 +703,7 @@ PrivateKey {
 
     /// The key CNG accepts from DER in any common form (Windows). `None` when the bytes are no usable key.
     priv fn __from_der(data: [u8]): Option<PrivateKey> {
-        if target.os == target.Os.Windows {
+        if target.os == target.Os.Windows && features.openssl && !features.native_tls13 {
             let pkcs8 = key_to_pkcs8(data)
             if pkcs8.is_none() {
                 return Option.None
@@ -582,7 +726,7 @@ PrivateKey {
                 let _ = memcpy(der, bytes_at(pkcs8[0..pkcs8.len()]), pkcs8.len())
                 (*block).der = der
                 (*block).len = pkcs8.len()
-                Option.Some(PrivateKey { handle: block as CPtr<EvpPkey> })
+                Option.Some(PrivateKey { handle: block as CPtr<EvpPkey>, native: Option.None })
             }
         } else {
             Option.None
@@ -604,7 +748,7 @@ PrivateKey {
 
 PrivateKey : Drop {
     fn drop(&mut self) {
-        if target.os == target.Os.Windows {
+        if target.os == target.Os.Windows && features.openssl && !features.native_tls13 {
             unsafe {
                 if !self.handle.is_null() {
                     let block = self.handle as CPtr<KeyBlock>
@@ -615,7 +759,7 @@ PrivateKey : Drop {
                     free(block as CPtr<u8>)
                 }
             }
-        } else if features.openssl {
+        } else if features.openssl && !features.native_tls13 {
             unsafe {
                 if !self.handle.is_null() {
                     EVP_PKEY_free(self.handle)

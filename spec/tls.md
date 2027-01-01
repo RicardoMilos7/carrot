@@ -2,9 +2,9 @@
 
 The `tls` package (stage 3, issue #262, with #322 the backend decision and binding, #323 the client, and #324 the
 server and the tests; `packages/tls`). It is an ordinary official package (`spec/packages.md`, PKG15-PKG18) whose
-engine is OpenSSL 3, called through the C bridge (`spec/stdlib.md`, "C interop"; `spec/bindgen.md`) and written as
+default engine is OpenSSL 3 or SChannel, called through the C bridge (`spec/stdlib.md`, "C interop"; `spec/bindgen.md`) and written as
 hand-made `c` declarations. This page says what the package is built on, what it exposes, and which test
-witnesses each rule. The rule IDs are TLS1-TLS8. Phase A (issue #322) landed TLS1, TLS2, and TLS7 and the bindings; phase B (#323, #324)
+witnesses each rule. The rule IDs are TLS1-TLS11. Phase A (issue #322) landed TLS1, TLS2, and TLS7 and the bindings; phase B (#323, #324)
 landed TLS3-TLS6: certificates and keys, the client and server configurations, the stream, and the in-process tests.
 
 > **This is an experiment, not a security claim.** Carrot is a personal, AI-assisted language experiment. The package
@@ -13,7 +13,7 @@ landed TLS3-TLS6: certificates and keys, the client and server configurations, t
 
 ## TLS1. The backend per platform (decision, issues #322 and #878)
 
-TLS is provided by the operating system's TLS stack on each platform, reached through a hand-written binding and one
+By default TLS is provided by the system TLS stack on each platform, reached through a hand-written binding and one
 engine interface (TLS2). The bindings declare the functions they use by hand, with `CPtr<T>` handles and `unsafe` at
 every call; the safe layer is Carrot code on top of them. The compiler gains no TLS code.
 
@@ -31,16 +31,16 @@ except where TLS1a names a difference. The package reports its stack through `tl
 on Linux and macOS the OpenSSL version text, which starts with `OpenSSL 3`.
 
 The macOS Secure Transport backend is planned and not yet implemented; until it lands, macOS keeps OpenSSL 3. Native TLS
-written in Carrot is #884.
+written in Carrot is an opt-in TLS 1.3-only backend (TLS9–TLS11, #884).
 
 Tests: `tests/s3_tls/conformance` runs on every platform (the same expected output); `tests/s3_tls/link_windows` checks
 that the Windows build reports the SChannel backend through `tls.backend()`.
 
-**TLS1a. Windows: where SChannel differs.** The rules below are the Windows exceptions to the rest of this page. Each one
+**TLS1a. Windows: where SChannel differs.** The rules below are the Windows default-provider exceptions to the rest of this page. Each one
 is either a behavior that matches the other platforms or a named limit with its `TlsError`.
 
 - The Windows build links `secur32`, `crypt32`, and `ncrypt` and no OpenSSL library; the `tls` package's `openssl_link`
-  dependency is declared for platforms other than Windows (PKG27), so the `openssl` feature has no effect on Windows.
+  dependency is declared for platforms other than Windows (PKG27), so the default `openssl` feature selects the system provider and activates the platform-specific `schannel_link` helper on Windows.
 - The trust store of `ClientConfig.new()` is the Windows root store. A `TrustStore` with its own roots (`with_trust`,
   `require_client_certificate`) verifies a chain against those roots only: the Windows root store is not consulted, as
   with OpenSSL.
@@ -55,7 +55,7 @@ is either a behavior that matches the other platforms or a named limit with its 
 
 ## TLS2. The engine model: memory BIOs
 
-A connection is an OpenSSL `SSL` object whose two `BIO`s are **memory BIOs** (`BIO_s_mem`, installed with
+For OpenSSL, a connection is an `SSL` object whose two `BIO`s are **memory BIOs** (`BIO_s_mem`, installed with
 `SSL_set_bio`). OpenSSL never sees a socket descriptor. The Carrot side moves the bytes:
 
 - bytes read from the `TcpStream` are written into the connection's *input* BIO with `BIO_write`;
@@ -267,37 +267,27 @@ package never swallows an error to retry as an insecure connection.
 
 Tests: `tests/s3_tls/conformance` prints a message or a variant for each failure above, produced by real failures.
 
-## TLS7. Linking, installing, and the optional OpenSSL
+## TLS7. Linking, installing, and provider selection
 
-The native libraries are declared by a package of their own, `openssl_link` (`packages/tls/openssl_link`), which is an
-optional dependency of `tls`:
+The system-provider libraries are declared by platform-specific optional packages,
+`openssl_link` on Unix and `schannel_link` on Windows. They are selected by the
+historical default feature named `openssl`. With it enabled, Windows continues
+to use SChannel and Unix uses OpenSSL 3. Disable it in a native-only build:
+the root project's `carrot.toml` can select an official package's features for
+the entire resolved graph (PKG66), including implicit users of `tls`:
 
 ```toml
-[dependencies]
-openssl_link = { path = "openssl_link", optional = true }
-
-[features]
-default = ["openssl"]
-openssl = ["dep:openssl_link"]
+[official-features.tls]
+default-features = false
+features = ["native_tls13"]
 ```
 
-Its manifest holds the `[link]` table (PKG34): `ssl` and `crypto` on Unix. The package is declared only for platforms
-other than Windows (PKG27), since Windows links SChannel (TLS1). A package's libraries reach the link only when the
-package is in the active graph (PKG34), so the `openssl` feature decides whether a build links OpenSSL at all. The
-feature is on by default, and a dependent package cannot turn it off: `use tls` loads the package with its default
-features. The switch remains for the package's own builds (its `--no-default-features` path) and for a future
-mechanism; on Windows it has no effect (TLS1a).
-
-**The `openssl` feature is a compile-time switch.** Every function of `tls` that calls an OpenSSL symbol is written as
-`if features.openssl { ... } else { ... }` (a compile-time condition, CE4). With the feature on, the body is the real one. With it off,
-the body is a failure: a function that returns a `Result` returns `TlsError.Unsupported` ("no OpenSSL in this build: the
-`openssl` feature of the tls package is off"), and any other function returns an empty value (an empty string or list,
-`Option.None`, zero, or nothing). The declarations and the safe types still compile, so the package's code is the same either
-way. A build with the feature off references no OpenSSL symbol, so it links and runs on a machine with no OpenSSL
-installed.
-
-Why a feature and not a link-time error: the link is what fails. The package's own no-OpenSSL build should link, and a
-real build should get OpenSSL's real libraries, not a stub.
+For the `tls` package itself use `--no-default-features --features=native_tls13`.
+Selecting both providers is a configuration error. Selecting neither returns
+`TlsError.Unsupported` for operations that need a provider. Native-only builds
+do not link libssl, libcrypto, secur32, or Security.framework, and never retry
+a failed connection through the system provider. Operating-system entropy and
+ordinary system I/O are still used by the underlying runtime.
 
 | Platform | What is installed | What the program needs |
 | --- | --- | --- |
@@ -305,7 +295,7 @@ real build should get OpenSSL's real libraries, not a stub.
 | macOS | `brew install openssl@3` | `LIBRARY_PATH=$(brew --prefix openssl@3)/lib` so the linker finds `libssl.dylib`; the dylibs are not in a default path |
 | Windows | nothing: the backend is SChannel, which ships with the system | nothing |
 
-**Windows links no OpenSSL (TLS1).** The Windows backend is SChannel, so a program that uses `tls` on Windows links
+**Windows default links no OpenSSL (TLS1).** The Windows default backend is SChannel, so a program that uses `tls` on Windows links
 `secur32`, `crypt32`, and `ncrypt`, which ship with the system. The driver does not search for OpenSSL, does not copy
 OpenSSL DLLs, and does not download anything for `tls` on Windows. The OpenSSL discovery and download that #878 first
 added are withdrawn: the Windows backend no longer uses OpenSSL.
@@ -329,10 +319,9 @@ Tests: `tests/s3_tls/link` (Linux and macOS: links the system OpenSSL through th
 `tests/s3_tls/link_windows` (Windows: links SChannel through the manifest alone and reports it through `tls.backend()`);
 the `[link]` table itself: `carrot_test_driver check_link`; the OpenSSL link and the feature-off branch: `carrot_test_driver check_tls`
 (a program that uses `tls` links `-lssl` and `-lcrypto` and configures TLS, and the package itself checks with
-`--tests --no-default-features`). On Windows the feature has no effect (TLS1a), so the link-line check runs on Unix
-only.
+`--tests --no-default-features`). The native-only link/import check runs on each hosted platform through `tests/check_native_tls.py`.
 
-## TLS8. What is not provided
+## TLS8. What is not provided by the default stack
 
 - **SNI-based certificate selection.** A server serves one certificate per configuration. An encrypted private key
   (a password callback) is refused (TLS4).
@@ -366,3 +355,87 @@ with `openssl ca`, which takes both dates) until 100 years after it, so a machin
 still verifies them; `carrot_test_driver check_tls` checks that each starts at least 300 days in the past. The `http` package's tests
 (`tests/s3_http/tls`, `spec/http-client.md`, HC17) keep copies of the files they use, which the script writes too and
 `carrot_test_driver check_tls` compares.
+
+## TLS9. Optional provider-free TLS 1.3
+
+The native_tls13 feature is a TLS 1.3-only backend; the existing TLS 1.2/1.3
+platform providers remain the default. A native configuration with no overlap
+with TLS 1.3 fails closed; neither an alert nor a failed negotiation retries a
+different provider/version. This deliberately does not implement TLS 1.2, PSK,
+session resumption or early data (RFC 8446 sections 2, 4.2 and 7; RFC 9846).
+A transport-independent state machine implements the authenticated full-handshake
+path with X25519 and P-256 ephemeral key agreement, negotiated TLS_AES_128_GCM_SHA256,
+TLS_AES_256_GCM_SHA384 and TLS_CHACHA20_POLY1305_SHA256; HKDF-Expand-Label adds the
+literal "tls13 " prefix, and CertificateVerify includes its role-specific context.
+No application plaintext is released before peer authentication and Finished. The explicitly named insecure_skip_verify switch skips chain and hostname verification only, never proof of key possession or Finished; a server which requires client certificates still verifies them. ClientHello sends X25519 initially and advertises P-256, responding to a valid HelloRetryRequest with only the requested P-256 key share. An HRR cannot change the originally offered fields except as allowed by RFC 8446 section 4.1.2; a second HRR is fatal.
+
+## TLS10. Native record and message bounds
+
+RFC 8446 sections 5.1–5.4 and 7.3 govern the native record layer. Plaintext is
+limited to 16384 bytes, protected ciphertext to 16640 bytes. A record nonce is
+the 12-byte traffic IV XOR the left-zero-padded big-endian sequence number.
+Sequence numbers never wrap; keys expire conservatively before the AES-GCM
+usage bound. Invalid tags, all-padding inner records, disallowed content types,
+oversized records and malformed length-prefixed messages are errors, never
+partially delivered plaintext. Per-connection handshake and queue limits prevent
+unbounded memory retention. KeyUpdate changes only one traffic direction and
+resets its sequence number. close_notify denotes a clean end; bare TCP end is
+truncation.
+
+## TLS11. Native independent vectors
+
+RFC 8448 full-handshake derivation and record bytes (sections 3, 5, 6, 7)
+are independent known-answer tests, not self-generated round-trip vectors.
+The backend never selects PSK resumption; it may ignore a PSK offer and
+perform a fresh authenticated handshake. Early data is refused, not emulated
+(section 4's resumed 0-RTT trace is outside the chosen native scope).
+The existing crypto/X.509 code is experimental; choosing the native backend is not a security audit or production
+assurance.
+
+**Native trust and identity.** `SSL_CERT_FILE`, if present, is an authoritative
+bounded ordinary PEM CA file; malformed or missing files fail closed and
+`SSL_CERT_DIR` is refused. Linux may use standard distribution PEM exports
+only with no override. macOS and Windows require an explicit PEM bundle or
+pinned `TrustStore` because native platform policy cannot be faithfully
+represented without those platform APIs. There is no system-provider fallback.
+The ordered leaf-first chain is bounded and verifies signature path, SAN host
+or IP, validity, path constraints, certificate purpose and digitalSignature.
+CertificateVerify uses ECDSA curve-bound SHA-256/384/512, Ed25519 or RSAE-PSS
+digest-sized salt SHA-256/384/512; RSA keys must be 2048–8192 bits and legacy
+certificate signatures below the trust anchor are rejected. The separate
+signature_algorithms_cert extension allows RSA PKCS#1 SHA-2 certificates,
+not legacy handshake signatures.
+
+**Tests:** `tests/check_native_tls.py` selects native TLS at the build root
+without editing the existing TLS/HTTPS conformance source, in Debug and
+Release; native-specific diagnostics are explicit oracle alternatives.
+TLS 1.2 success cases remain in the unchanged default-provider conformance,
+while native tests confirm TLS 1.2 version setters refuse the unsupported
+protocol. The script checks real binary imports on Linux, macOS and Windows.
+RFC 8448 vectors in `packages/tls/src/native_record.ct` cover the simple
+full handshake (section 3; both hellos, HKDF secrets, both Finished MACs,
+encrypted server flight, client Finished, ticket, application and close
+records), the HelloRetryRequest P-256 transcript with synthetic
+message_hash (section 5), mutual authentication (section 6), and compatibility
+mode with CCS omitted from the transcript (section 7). The record tests also
+authenticate deliberately malformed inner plaintext, exercise all three suites,
+preserve application zero octets, reject replay and oversized/auth-invalid
+records, and enforce nonce exhaustion and key updates.
+
+
+**External interoperability:** `carrot_test_driver check_tls` also runs
+`tests/check_tls_native.py --carrot <compiler>` in Debug and Release. It builds
+`tests/tls_native/interop` with the native-only feature, checks the executable's
+platform import table for the absence of OpenSSL, SChannel and Security.framework,
+and uses independent loopback OpenSSL socket peers in both client and server
+roles. Python's OpenSSL-backed `ssl` implementation verifies exact 70,000-byte
+binary transfers, authenticated certificate fingerprints, SNI and ALPN, clean
+close and bare-TCP truncation, ECDSA/RSA-PSS/Ed25519 identities, mutual TLS,
+and wrong-host, untrusted, expired and missing-intermediate certificates.
+The OpenSSL CLI pins each TLS 1.3 cipher suite and X25519/P-256 groups; its
+handshake trace contains the standardized HelloRetryRequest random when the
+peer requires a different supported share. These tests are independent of the
+native engine's own in-memory handshake and published-vector tests; all use
+only repository test identities and local sockets. They require Python with
+OpenSSL TLS 1.3 and an OpenSSL 3 command-line test peer, not an OpenSSL dependency
+in the native application.

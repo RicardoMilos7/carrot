@@ -279,7 +279,8 @@ fn check_tls(_args: &List<String>): i32 {
     }
     checker.check(tls_name_ok, "packages/tls does not declare `name = \"tls\"`")
     checker.check(
-        manifest_text.contains("openssl = [\"dep:openssl_link\"]") && manifest_text.contains("default = [\"openssl\"]"),
+        manifest_text.contains("openssl = [\"dep:openssl_link\", \"dep:schannel_link\"]")
+            && manifest_text.contains("default = [\"openssl\"]"),
         "packages/tls/carrot.toml does not declare the openssl feature on by default",
     )
     let link_manifest = read_text(format("{}/packages/tls/openssl_link/carrot.toml", root).as_str())
@@ -291,7 +292,36 @@ fn check_tls(_args: &List<String>): i32 {
         !link_manifest.contains("[target.windows.link]"),
         "packages/tls/openssl_link declares a Windows [link] table, but Windows links SChannel (TLS1)",
     )
-    for name in ["tls", "openssl", "errors", "certs", "config", "engine", "stream", "ffi"] {
+    let windows_link = read_text(format("{}/packages/tls/schannel_link/carrot.toml", root).as_str())
+    checker.check(
+        windows_link.contains("[target.windows.link]")
+            && windows_link.contains("\"secur32\"")
+            && windows_link.contains("\"crypt32\"")
+            && windows_link.contains("\"ncrypt\"")
+            && !windows_link.contains("\"ssl\""),
+        "SChannel default feature must select the Windows-only system libraries",
+    )
+    checker.check(
+        manifest_text.contains("native_tls13 = []") && !manifest_text.contains("[target.windows.link]"),
+        "native TLS must not unconditionally link the system-provider libraries",
+    )
+    for name in [
+        "tls",
+        "openssl",
+        "errors",
+        "certs",
+        "config",
+        "engine",
+        "stream",
+        "ffi",
+        "native_engine",
+        "native_keys",
+        "native_record",
+        "native_hello",
+        "native_wire",
+        "native_auth",
+        "native_config",
+    ] {
         checker.check(
             is_file(format("{}/packages/tls/src/{}.ct", root, name).as_str()),
             format("packages/tls has no src/{}.ct", name).as_str(),
@@ -952,6 +982,36 @@ fn check_tls(_args: &List<String>): i32 {
             head_text(err_of(&locked_again).as_str(), 300),
         ).as_str(),
     )
+
+    // TLS11: a native-only executable talks to independent OpenSSL socket peers in both directions. The
+    // Python harness pins the TLS1.3 groups/ciphers, checks HRR traces and exact binary transfers, and audits
+    // the executable's platform import table in Debug and Release. Never substitute a self-round-trip.
+    let mut python = which("python3")
+    if python.is_empty() {
+        python = which("python")
+    }
+    if python.is_empty() {
+        checker.check(false, "Python 3 with OpenSSL TLS 1.3 is required for native TLS interop")
+    } else {
+        let interop = run_command(
+            python.as_str(),
+            &List<String>.from([
+                "-B".to_string(),
+                format("{}/tests/check_tls_native.py", root),
+                "--carrot".to_string(),
+                carrot.clone(),
+            ]),
+            root.as_str(),
+            &List<String>.new(),
+            "",
+            1800,
+        )
+        print("{}", out_of(&interop))
+        checker.check(
+            interop.code == Option.Some(0),
+            format("native TLS 1.3 OpenSSL interoperability failed:\n{}", err_of(&interop)).as_str(),
+        )
+    }
 
     println("Checked the tls package ({} checks)", checker.checks)
     if report_problems(&checker.problems, true) == 1 {

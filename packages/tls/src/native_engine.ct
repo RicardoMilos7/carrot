@@ -1,0 +1,1001 @@
+// TLS9/TLS10. Socket-free native full handshake and application record engine.
+use crypto
+use x509
+
+use engine.Step
+use errors.TlsError
+use native_auth.{
+    build_certificate,
+    build_certificate_request,
+    build_certificate_verify,
+    build_finished,
+    parse_certificate,
+    parse_certificate_request,
+    verify_certificate_verify,
+    verify_finished,
+}
+use native_config.{NativeConfig, native_verify_peer}
+use native_hello.{
+    ClientHello,
+    Ephemeral,
+    HRR_RANDOM,
+    KeyShare,
+    P256,
+    X25519,
+    build_client_hello,
+    build_encrypted_extensions,
+    build_server_hello,
+    parse_client_hello,
+    parse_encrypted_extensions,
+    parse_server_hello,
+}
+use native_keys
+use native_keys.{Suite, derive_secret, handshake_secret, master_secret, native_error, wipe_list}
+use native_record.{MAX_CIPHER, MAX_PLAIN, MAX_RECORDS, Traffic, record_header}
+use native_wire.{WireReader, handshake_message}
+
+priv const MAX_HANDSHAKE: usize = 2 * 1024 * 1024
+priv const MAX_INPUT: usize = 4 * (MAX_CIPHER + 5)
+priv const MAX_OUTPUT: usize = MAX_HANDSHAKE + 65536
+priv enum Phase : Eq, Copy, Clone {
+    Start,
+    ClientHello,
+    ServerHello,
+    Extensions,
+    ServerCertificate,
+    ServerVerify,
+    ServerFinished,
+    ClientCertificate,
+    ClientVerify,
+    ClientFinished,
+    Ready,
+    Failed,
+}
+
+priv struct NativeEngine {
+    config: NativeConfig,
+    phase: Phase,
+    suite: Suite,
+    host: String,
+    sni: String,
+    alpn: Option<String>,
+    random: List<u8>,
+    session: List<u8>,
+    keys: List<Ephemeral>,
+    retry: bool,
+    retry_group: u16,
+    retry_invariant: List<u8>,
+    transcript: List<u8>,
+    signatures: List<u16>,
+    peer: List<x509.Certificate>,
+    requested_cert: bool,
+    client_hs: List<u8>,
+    server_hs: List<u8>,
+    master: List<u8>,
+    client_app: List<u8>,
+    server_app: List<u8>,
+    incoming: List<u8>,
+    outgoing: List<u8>,
+    pending: List<u8>,
+    read_key: Option<Traffic>,
+    write_key: Option<Traffic>,
+    app: List<u8>,
+    closed: bool,
+    peer_closed: bool,
+}
+
+NativeEngine {
+    priv fn new(config: NativeConfig): Result<NativeEngine, TlsError> {
+        if config.min_version > 0x0304 || config.max_version < 0x0304 {
+            return Result.Err(TlsError.Unsupported("native TLS supports only TLS1.3".to_string()))
+        }
+        let phase = if config.server { Phase.ClientHello } else { Phase.Start }
+        Result.Ok(NativeEngine {
+            config,
+            phase,
+            suite: Suite.Aes128,
+            host: String.new(),
+            sni: String.new(),
+            alpn: Option.None,
+            random: List<u8>.new(),
+            session: List<u8>.new(),
+            keys: List<Ephemeral>.new(),
+            retry: false,
+            retry_group: 0,
+            retry_invariant: List<u8>.new(),
+            transcript: List<u8>.new(),
+            signatures: List<u16>.new(),
+            peer: List<x509.Certificate>.new(),
+            requested_cert: false,
+            client_hs: List<u8>.new(),
+            server_hs: List<u8>.new(),
+            master: List<u8>.new(),
+            client_app: List<u8>.new(),
+            server_app: List<u8>.new(),
+            incoming: List<u8>.new(),
+            outgoing: List<u8>.new(),
+            pending: List<u8>.new(),
+            read_key: Option.None,
+            write_key: Option.None,
+            app: List<u8>.new(),
+            closed: false,
+            peer_closed: false,
+        })
+    }
+
+    priv fn set_server_name(&mut self, host: str, verify: bool): Result<(), TlsError> {
+        if host.is_empty() || host.len() > 253 || host.contains("\0") {
+            return Result.Err(TlsError.Config("invalid TLS hostname".to_string()))
+        }
+        if verify != self.config.verify {
+            return Result.Err(TlsError.Config("inconsistent native verification setting".to_string()))
+        }
+        self.host = host.to_string()
+        // IP address literals are verified but never sent as SNI.
+        let mut ipv4 = true
+        for b in host.bytes() {
+            if b != 46 && (b < 48 || b > 57) {
+                ipv4 = false
+            }
+        }
+        if !host.contains(":") && !ipv4 {
+            self.sni = host.to_string()
+        }
+        Result.Ok(())
+    }
+
+    priv fn append_transcript(&mut self, message: [u8]): Result<(), TlsError> {
+        if message.len() > MAX_HANDSHAKE - self.transcript.len() {
+            return Result.Err(native_error("handshake transcript exceeds limit"))
+        }
+        self.transcript.extend_from_slice(message)
+        Result.Ok(())
+    }
+
+    priv fn retry_transcript(&mut self): Result<(), TlsError> {
+        let digest = self.suite.hash().digest(self.transcript.as_slice())
+        self.transcript = handshake_message(254, digest.as_slice())?
+        Result.Ok(())
+    }
+
+    priv fn feed(&mut self, data: [u8]): Result<(), TlsError> {
+        if self.phase == Phase.Failed {
+            return Result.Err(TlsError.Closed)
+        }
+        if data.len() > MAX_INPUT - self.incoming.len() {
+            return Result.Err(self.fail(native_error("incoming TLS buffer exceeds limit")))
+        }
+        self.incoming.extend_from_slice(data)
+        Result.Ok(())
+    }
+
+    priv fn drain(&mut self, out: &mut List<u8>): usize {
+        let n = self.outgoing.len()
+        out.extend_from_slice(self.outgoing.as_slice())
+        self.outgoing.clear()
+        n
+    }
+
+    priv fn send_record(&mut self, kind: u8, data: [u8], initial: bool): Result<(), TlsError> {
+        if self.phase == Phase.Failed {
+            return Result.Err(TlsError.Closed)
+        }
+        if data.len() > MAX_PLAIN || data.len() + 22 > MAX_OUTPUT - self.outgoing.len() {
+            return Result.Err(native_error("outgoing plaintext record too large"))
+        }
+        let key = mem.replace(&mut self.write_key, Option.None)
+        let result = match key {
+            Option.Some(mut traffic) => {
+                let wire = traffic.seal(kind, data)
+                self.write_key = Option.Some(traffic)
+                wire
+            }
+            Option.None => {
+                let mut wire = record_header(kind, if initial { 0x0301 } else { 0x0303 }, data.len())
+                wire.extend_from_slice(data)
+                Result.Ok(wire)
+            }
+        }
+        let wire = result?
+        self.outgoing.extend_from_slice(wire.as_slice())
+        Result.Ok(())
+    }
+
+    priv fn send_handshake(&mut self, message: [u8], initial: bool): Result<(), TlsError> {
+        self.append_transcript(message)?
+        let mut offset: usize = 0
+        while offset < message.len() {
+            let end = (offset + MAX_PLAIN).min(message.len())
+            self.send_record(22, message[offset..end], initial)?
+            offset = end
+        }
+        Result.Ok(())
+    }
+
+    priv fn record(&mut self): Result<Option<(u8, List<u8>)>, TlsError> {
+        if self.phase == Phase.Failed {
+            return Result.Err(TlsError.Closed)
+        }
+        if self.incoming.len() < 5 {
+            return Result.Ok(Option.None)
+        }
+        let kind = self.incoming[0]
+        let version = ((self.incoming[1] as u16) << 8) | self.incoming[2] as u16
+        let n = ((self.incoming[3] as usize) << 8) | self.incoming[4] as usize
+        if n > MAX_CIPHER
+            || (kind != 23 && n > MAX_PLAIN)
+            || (version != 0x0303 && !(version == 0x0301 && self.phase == Phase.ClientHello && !self.retry)) {
+            return Result.Err(native_error("invalid TLS record header"))
+        }
+        if self.incoming.len() < n + 5 {
+            return Result.Ok(Option.None)
+        }
+        let record = self.incoming[0..(5 + n)].to_list()
+        let _ = self.incoming.drain(0..(n + 5))
+        // Compatibility CCS may arrive between ClientHello and peer Finished only.
+        if kind == 20 {
+            if self.phase == Phase.Ready
+                || self.transcript.is_empty()
+                || !self.pending.is_empty()
+                || version != 0x0303
+                || n != 1
+                || record[5] != 1 {
+                return Result.Err(native_error("invalid compatibility change_cipher_spec"))
+            }
+            return Result.Ok(Option.Some((20, List<u8>.new())))
+        }
+        let key = mem.replace(&mut self.read_key, Option.None)
+        match key {
+            Option.Some(mut traffic) => {
+                let opened = traffic.open(record.as_slice())
+                self.read_key = Option.Some(traffic)
+                let value = opened?
+                Result.Ok(Option.Some(value))
+            }
+            Option.None => {
+                if kind != 22 && kind != 21 {
+                    return Result.Err(native_error("unexpected plaintext record type"))
+                }
+                Result.Ok(Option.Some((kind, record[5..record.len()].to_list())))
+            }
+        }
+    }
+
+    priv fn establish_handshake(&mut self, shared: [u8]): Result<(), TlsError> {
+        let hash = self.suite.hash()
+        let mut secret = handshake_secret(hash, shared)?
+        self.client_hs = derive_secret(hash, secret.as_slice(), "c hs traffic", self.transcript.as_slice())?
+        self.server_hs = derive_secret(hash, secret.as_slice(), "s hs traffic", self.transcript.as_slice())?
+        self.master = master_secret(hash, secret.as_slice())?
+        wipe_list(&mut secret)
+        let read = if self.config.server { self.client_hs.as_slice() } else { self.server_hs.as_slice() }
+        let write = if self.config.server { self.server_hs.as_slice() } else { self.client_hs.as_slice() }
+        self.read_key = Option.Some(Traffic.new(self.suite, read)?)
+        self.write_key = Option.Some(Traffic.new(self.suite, write)?)
+        self.keys.clear()
+        Result.Ok(())
+    }
+
+    priv fn establish_app(&mut self): Result<(), TlsError> {
+        let hash = self.suite.hash()
+        self.client_app = derive_secret(hash, self.master.as_slice(), "c ap traffic", self.transcript.as_slice())?
+        self.server_app = derive_secret(hash, self.master.as_slice(), "s ap traffic", self.transcript.as_slice())?
+        wipe_list(&mut self.master)
+        if self.config.server {
+            self.write_key = Option.Some(Traffic.new(self.suite, self.server_app.as_slice())?)
+        } else {
+            self.read_key = Option.Some(Traffic.new(self.suite, self.server_app.as_slice())?)
+        }
+        Result.Ok(())
+    }
+
+    priv fn ready(&mut self): Result<(), TlsError> {
+        if self.config.server {
+            self.read_key = Option.Some(Traffic.new(self.suite, self.client_app.as_slice())?)
+        } else {
+            self.write_key = Option.Some(Traffic.new(self.suite, self.client_app.as_slice())?)
+        }
+        wipe_list(&mut self.client_hs)
+        wipe_list(&mut self.server_hs)
+        wipe_list(&mut self.client_app)
+        wipe_list(&mut self.server_app)
+        self.transcript.clear()
+        self.phase = Phase.Ready
+        Result.Ok(())
+    }
+
+    priv fn start_client(&mut self): Result<(), TlsError> {
+        self.random = crypto.random_bytes(32)
+        self.session = crypto.random_bytes(32)
+        self.keys.push(Ephemeral.new(X25519)?)
+        let hello = build_client_hello(
+            self.random.as_slice(),
+            self.session.as_slice(),
+            self.sni.as_str(),
+            self.config.alpn.as_slice(),
+            self.keys.as_slice(),
+            "".as_bytes(),
+        )?
+        self.send_handshake(hello.as_slice(), true)?
+        self.phase = Phase.ServerHello
+        Result.Ok(())
+    }
+
+    priv fn server_hello(&mut self, msg: [u8], body: [u8]): Result<(), TlsError> {
+        let hello = parse_client_hello(body)?
+        if self.retry {
+            if hello.retry_invariant != self.retry_invariant
+                || hello.shares.len() != 1
+                || hello.shares[0].group != self.retry_group
+                || !hello.cookie.is_empty() {
+                return Result.Err(native_error("invalid second ClientHello"))
+            }
+        } else {
+            if !hello.cookie.is_empty() {
+                return Result.Err(native_error("unsolicited ClientHello cookie"))
+            }
+            let mut selected = false
+            for suite in [Suite.Aes128, Suite.ChaCha, Suite.Aes256] {
+                if hello.suites.contains(&suite.id()) {
+                    self.suite = suite
+                    selected = true
+                    break
+                }
+            }
+            if !selected {
+                return Result.Err(native_error("no common TLS1.3 cipher suite"))
+            }
+            self.session = hello.session.clone()
+            self.random = hello.random.clone()
+            self.sni = hello.host.clone()
+            self.signatures = hello.signatures.clone()
+            self.retry_invariant = hello.retry_invariant.clone()
+        }
+        self.append_transcript(msg)?
+        let mut chosen: Option<usize> = Option.None
+        for preferred in [X25519, P256] {
+            for i in 0..hello.shares.len() {
+                if hello.shares[i].group == preferred {
+                    chosen = Option.Some(i)
+                    break
+                }
+            }
+            if chosen.is_some() {
+                break
+            }
+        }
+        let index = match chosen {
+            Option.Some(i) => i,
+            Option.None => {
+                if self.retry {
+                    return Result.Err(native_error("second ClientHello missing key share"))
+                }
+                for group in [X25519, P256] {
+                    if hello.groups.contains(&group) {
+                        self.retry_group = group
+                        break
+                    }
+                }
+                if self.retry_group == 0 {
+                    return Result.Err(native_error("no common key exchange group"))
+                }
+                self.retry = true
+                self.retry_transcript()?
+                let requested = KeyShare { group: self.retry_group, public: List<u8>.new() }
+                let response = build_server_hello(
+                    self.suite,
+                    HRR_RANDOM[0..32],
+                    self.session.as_slice(),
+                    &requested,
+                    true,
+                )?
+                self.send_handshake(response.as_slice(), false)?
+                return Result.Ok(())
+            }
+        }
+        let local = Ephemeral.new(hello.shares[index].group)?
+        let mut shared = local.agree(&hello.shares[index])?
+        let random = crypto.random_bytes(32)
+        let response = build_server_hello(self.suite, random.as_slice(), self.session.as_slice(), &local.share, false)?
+        self.send_handshake(response.as_slice(), false)?
+        let result = self.establish_handshake(shared.as_slice())
+        wipe_list(&mut shared)
+        result?
+        for preferred in self.config.alpn.as_slice() {
+            if hello.alpn.contains(&preferred) {
+                self.alpn = Option.Some(preferred.clone())
+                break
+            }
+        }
+        if !self.config.alpn.is_empty() && !hello.alpn.is_empty() && self.alpn.is_none() {
+            return Result.Err(native_error("no common application protocol"))
+        }
+        self.server_flight()?
+        Result.Ok(())
+    }
+
+    priv fn server_flight(&mut self): Result<(), TlsError> {
+        let message = build_encrypted_extensions(self.sni.as_str(), self.alpn.clone())?
+        self.send_handshake(message.as_slice(), false)?
+        if self.config.require_client_cert {
+            let request = build_certificate_request()?
+            self.send_handshake(request.as_slice(), false)?
+        }
+        let cert = build_certificate(self.config.chain.as_slice())?
+        self.send_handshake(cert.as_slice(), false)?
+        let proof = match self.config.key.as_ref() {
+            Option.Some(key) => build_certificate_verify(
+                self.suite,
+                true,
+                key,
+                self.signatures.as_slice(),
+                self.transcript.as_slice(),
+            )?,
+            Option.None => return Result.Err(native_error("server identity unavailable")),
+        }
+        self.send_handshake(proof.as_slice(), false)?
+        let finished = build_finished(self.suite, self.server_hs.as_slice(), self.transcript.as_slice())?
+        self.send_handshake(finished.as_slice(), false)?
+        self.establish_app()?
+        self.phase = if self.config.require_client_cert { Phase.ClientCertificate } else { Phase.ClientFinished }
+        Result.Ok(())
+    }
+
+    priv fn client_hello_response(&mut self, message: [u8], body: [u8]): Result<(), TlsError> {
+        let hello = parse_server_hello(body)?
+        if hello.session != self.session || (self.retry && hello.suite != self.suite) {
+            return Result.Err(native_error("invalid ServerHello session or suite"))
+        }
+        self.suite = hello.suite
+        if hello.retry {
+            if self.retry {
+                return Result.Err(native_error("repeated HelloRetryRequest"))
+            }
+            self.retry = true
+            self.retry_transcript()?
+            self.append_transcript(message)?
+            if hello.retry_group != 0 {
+                if hello.retry_group != P256 {
+                    return Result.Err(
+                        native_error("HelloRetryRequest requested an already shared or unsupported group"),
+                    )
+                }
+                self.keys.clear()
+                self.keys.push(Ephemeral.new(P256)?)
+            }
+            let second = build_client_hello(
+                self.random.as_slice(),
+                self.session.as_slice(),
+                self.sni.as_str(),
+                self.config.alpn.as_slice(),
+                self.keys.as_slice(),
+                hello.cookie.as_slice(),
+            )?
+            return self.send_handshake(second.as_slice(), false)
+        }
+        let peer = match hello.share {
+            Option.Some(value) => value,
+            Option.None => return Result.Err(native_error("missing ServerHello key share")),
+        }
+        let mut shared = List<u8>.new()
+        for key in self.keys.as_slice() {
+            if key.share.group == peer.group {
+                shared = key.agree(&peer)?
+                break
+            }
+        }
+        if shared.is_empty() {
+            return Result.Err(native_error("unoffered server key share"))
+        }
+        self.append_transcript(message)?
+        let result = self.establish_handshake(shared.as_slice())
+        wipe_list(&mut shared)
+        result?
+        self.phase = Phase.Extensions
+        Result.Ok(())
+    }
+
+    priv fn authenticate_chain(&mut self, body: [u8]): Result<(), TlsError> {
+        self.peer = parse_certificate(body)?
+        if self.peer.is_empty() {
+            return Result.Err(TlsError.CertificateInvalid("missing peer certificate".to_string()))
+        }
+        if self.config.server || self.config.verify {
+            let host: Option<str> = if self.config.server { Option.None } else { Option.Some(self.host.as_str()) }
+            native_verify_peer(self.peer.as_slice(), &self.config.trust, host, !self.config.server)?
+        }
+        Result.Ok(())
+    }
+
+    priv fn client_flight(&mut self): Result<(), TlsError> {
+        if self.requested_cert {
+            let cert = build_certificate(self.config.chain.as_slice())?
+            self.send_handshake(cert.as_slice(), false)?
+            if !self.config.chain.is_empty() {
+                let proof = match self.config.key.as_ref() {
+                    Option.Some(key) => build_certificate_verify(
+                        self.suite,
+                        false,
+                        key,
+                        self.signatures.as_slice(),
+                        self.transcript.as_slice(),
+                    )?,
+                    Option.None => return Result.Err(native_error("client identity unavailable")),
+                }
+                self.send_handshake(proof.as_slice(), false)?
+            }
+        }
+        let finished = build_finished(self.suite, self.client_hs.as_slice(), self.transcript.as_slice())?
+        self.send_handshake(finished.as_slice(), false)?
+        self.ready()
+    }
+
+    priv fn receive_handshake(&mut self, message: [u8]): Result<(), TlsError> {
+        let kind = message[0]
+        let body = message[4..message.len()]
+        match self.phase {
+            Phase.ClientHello if kind == 1 => return self.server_hello(message, body),
+            Phase.ServerHello if kind == 2 => return self.client_hello_response(message, body),
+            Phase.Extensions if kind == 8 => {
+                self.alpn = parse_encrypted_extensions(body, self.sni.as_str(), self.config.alpn.as_slice())?
+                self.phase = Phase.ServerCertificate
+            }
+            Phase.ServerCertificate if kind == 13 && !self.requested_cert => {
+                self.signatures = parse_certificate_request(body)?
+                self.requested_cert = true
+            }
+            Phase.ServerCertificate if kind == 11 => {
+                self.authenticate_chain(body)?
+                self.phase = Phase.ServerVerify
+            }
+            Phase.ServerVerify if kind == 15 => {
+                verify_certificate_verify(self.suite, true, &self.peer[0], self.transcript.as_slice(), body)?
+                self.phase = Phase.ServerFinished
+            }
+            Phase.ServerFinished if kind == 20 => {
+                verify_finished(self.suite, self.server_hs.as_slice(), self.transcript.as_slice(), body)?
+                self.append_transcript(message)?
+                self.establish_app()?
+                return self.client_flight()
+            }
+            Phase.ClientCertificate if kind == 11 => {
+                self.authenticate_chain(body)?
+                self.phase = Phase.ClientVerify
+            }
+            Phase.ClientVerify if kind == 15 => {
+                verify_certificate_verify(self.suite, false, &self.peer[0], self.transcript.as_slice(), body)?
+                self.phase = Phase.ClientFinished
+            }
+            Phase.ClientFinished if kind == 20 => {
+                verify_finished(self.suite, self.client_hs.as_slice(), self.transcript.as_slice(), body)?
+                return self.ready()
+            }
+            _ => return Result.Err(native_error("unexpected handshake message")),
+        }
+        self.append_transcript(message)
+    }
+
+    priv fn queue_handshake(&mut self, data: [u8]): Result<(), TlsError> {
+        if data.is_empty() || data.len() > MAX_HANDSHAKE - self.pending.len() {
+            return Result.Err(native_error("invalid handshake fragment length"))
+        }
+        self.pending.extend_from_slice(data)
+        Result.Ok(())
+    }
+
+    priv fn next_message(&mut self): Result<Option<List<u8>>, TlsError> {
+        if self.pending.len() < 4 {
+            return Result.Ok(Option.None)
+        }
+        let n = ((self.pending[1] as usize) << 16) | ((self.pending[2] as usize) << 8) | self.pending[3] as usize
+        if n > MAX_HANDSHAKE - 4 {
+            return Result.Err(native_error("handshake message exceeds limit"))
+        }
+        if self.pending.len() < n + 4 {
+            return Result.Ok(Option.None)
+        }
+        let message = self.pending[0..(n + 4)].to_list()
+        let _ = self.pending.drain(0..(n + 4))
+        Result.Ok(Option.Some(message))
+    }
+
+    priv fn alert(&mut self, data: [u8]): Result<Step, TlsError> {
+        if data.len() != 2 || !self.pending.is_empty() {
+            return Result.Err(native_error("invalid alert or incomplete handshake fragment"))
+        }
+        if data[1] == 0 {
+            self.peer_closed = true
+            if self.phase != Phase.Ready {
+                return Result.Err(TlsError.UnexpectedEof)
+            }
+            return Result.Ok(Step.Eof)
+        }
+        self.phase = Phase.Failed
+        Result.Err(TlsError.Protocol(format("peer TLS alert {}", data[1])))
+    }
+
+    priv fn handshake_inner(&mut self): Result<Step, TlsError> {
+        if self.phase == Phase.Failed {
+            return Result.Err(TlsError.Closed)
+        }
+        if self.phase == Phase.Start {
+            self.start_client()?
+            return Result.Ok(Step.NeedInput)
+        }
+        loop {
+            if self.phase == Phase.Ready {
+                if !self.pending.is_empty() {
+                    return Result.Err(native_error("trailing handshake bytes at key transition"))
+                }
+                return Result.Ok(Step.Done)
+            }
+            if let Option.Some(message) = self.next_message()? {
+                let old = self.phase
+                if (
+                    old == Phase.ServerHello
+                        || old == Phase.ClientHello
+                        || old == Phase.ServerFinished
+                        || old == Phase.ClientFinished
+                )
+                    && !self.pending.is_empty() {
+                    return Result.Err(native_error("handshake bytes across key transition"))
+                }
+                self.receive_handshake(message.as_slice())?
+                continue
+            }
+            let (kind, data) = match self.record()? {
+                Option.Some(item) => item,
+                Option.None => return Result.Ok(Step.NeedInput),
+            }
+            match kind {
+                20 => {}
+                21 => return self.alert(data.as_slice()),
+                22 => self.queue_handshake(data.as_slice())?,
+                _ => return Result.Err(native_error("application data before authentication")),
+            }
+        }
+    }
+
+    priv fn fail(&mut self, why: TlsError): TlsError {
+        if self.phase != Phase.Failed {
+            let alert: [u8; 2] = [2, if why.is_verification() { 42 } else { 40 }]
+            let _ = self.send_record(21, alert[0..2], false)
+        }
+        self.phase = Phase.Failed
+        self.incoming.clear()
+        self.pending.clear()
+        wipe_list(&mut self.app)
+        self.app.clear()
+        self.read_key = Option.None
+        self.write_key = Option.None
+        self.keys.clear()
+        wipe_list(&mut self.client_hs)
+        wipe_list(&mut self.server_hs)
+        wipe_list(&mut self.master)
+        wipe_list(&mut self.client_app)
+        wipe_list(&mut self.server_app)
+        why
+    }
+
+    priv fn handshake(&mut self): Result<Step, TlsError> {
+        match self.handshake_inner() {
+            Result.Ok(step) => Result.Ok(step),
+            Result.Err(why) => {
+                let why = match why {
+                    TlsError.Protocol(message) => TlsError.Handshake(message),
+                    other => other,
+                }
+                Result.Err(self.fail(why))
+            }
+        }
+    }
+
+    priv fn update_write(&mut self, request: u8): Result<(), TlsError> {
+        let body: [u8; 1] = [request]
+        let message = handshake_message(24, body[0..1])?
+        self.send_record(22, message.as_slice(), false)?
+        let old = mem.replace(&mut self.write_key, Option.None)
+        match old {
+            Option.Some(key) => self.write_key = Option.Some(key.update()?),
+            Option.None => return Result.Err(native_error("missing write key")),
+        }
+        Result.Ok(())
+    }
+
+    priv fn post_handshake(&mut self, message: [u8]): Result<(), TlsError> {
+        if message[0] == 4 && !self.config.server {
+            // Validate and discard NewSessionTicket; never reuse it or enable early data.
+            let mut r = WireReader.new(message[4..message.len()])
+            let _ = r.bytes(8)?
+            let _ = r.vec8()?
+            if r.vec16()?.is_empty() {
+                return Result.Err(native_error("empty session ticket"))
+            }
+            let _ = r.vec16()?
+            r.done()?
+            return Result.Ok(())
+        }
+        if message[0] != 24 || message.len() != 5 || message[4] > 1 || !self.pending.is_empty() {
+            return Result.Err(native_error("invalid post-handshake message"))
+        }
+        let old = mem.replace(&mut self.read_key, Option.None)
+        match old {
+            Option.Some(key) => self.read_key = Option.Some(key.update()?),
+            Option.None => return Result.Err(native_error("missing read key")),
+        }
+        if message[4] == 1 {
+            self.update_write(0)?
+        }
+        Result.Ok(())
+    }
+
+    priv fn read_inner(&mut self, out: &mut List<u8>, max: usize): Result<Step, TlsError> {
+        if self.phase != Phase.Ready {
+            return Result.Err(TlsError.Closed)
+        }
+        if max == 0 {
+            return Result.Ok(Step.Data(0))
+        }
+        loop {
+            if !self.app.is_empty() {
+                let n = max.min(self.app.len())
+                out.extend_from_slice(self.app[0..n])
+                let _ = self.app.drain(0..n)
+                return Result.Ok(Step.Data(n))
+            }
+            if self.peer_closed {
+                return Result.Ok(Step.Eof)
+            }
+            if let Option.Some(message) = self.next_message()? {
+                self.post_handshake(message.as_slice())?
+                continue
+            }
+            let (kind, data) = match self.record()? {
+                Option.Some(item) => item,
+                Option.None => return Result.Ok(Step.NeedInput),
+            }
+            match kind {
+                21 => return self.alert(data.as_slice()),
+                22 => self.queue_handshake(data.as_slice())?,
+                23 if self.pending.is_empty() => self.app = data,
+                _ => return Result.Err(native_error("invalid application record")),
+            }
+        }
+    }
+
+    priv fn read(&mut self, out: &mut List<u8>, max: usize): Result<Step, TlsError> {
+        match self.read_inner(out, max) {
+            Result.Ok(step) => Result.Ok(step),
+            Result.Err(why) => Result.Err(self.fail(why)),
+        }
+    }
+
+    priv fn write_inner(&mut self, data: [u8]): Result<Step, TlsError> {
+        if self.phase != Phase.Ready || self.closed || self.peer_closed {
+            return Result.Err(TlsError.Closed)
+        }
+        let n = data.len().min(MAX_PLAIN)
+        if n == 0 {
+            return Result.Ok(Step.Data(0))
+        }
+        if let Option.Some(key) = self.write_key.as_ref() {
+            if key.sequence >= MAX_RECORDS - 1 {
+                self.update_write(0)?
+            }
+        }
+        self.send_record(23, data[0..n], false)?
+        Result.Ok(Step.Data(n))
+    }
+
+    priv fn write(&mut self, data: [u8]): Result<Step, TlsError> {
+        match self.write_inner(data) {
+            Result.Ok(step) => Result.Ok(step),
+            Result.Err(why) => Result.Err(self.fail(why)),
+        }
+    }
+
+    priv fn shutdown(&mut self) {
+        if !self.closed && self.phase == Phase.Ready {
+            let alert: [u8; 2] = [1, 0]
+            let _ = self.send_record(21, alert[0..2], false)
+            self.closed = true
+        }
+    }
+}
+
+NativeEngine : Drop {
+    fn drop(&mut self) {
+        wipe_list(&mut self.client_hs)
+        wipe_list(&mut self.server_hs)
+        wipe_list(&mut self.master)
+        wipe_list(&mut self.client_app)
+        wipe_list(&mut self.server_app)
+        wipe_list(&mut self.app)
+    }
+}
+
+// Exercise the actual state-machine over deliberately fragmented wire data.
+// No shared secret/config shortcut: both peers negotiate and authenticate.
+use native_config.{FIXTURE_CHAIN, FIXTURE_ROOT, FIXTURE_SERVER_KEY}
+priv fn native_fixture_pair(host: str): Result<(NativeEngine, NativeEngine), TlsError> {
+    let mut client = NativeConfig.new(false)
+    client.trust = x509.TrustStore.from_pem(FIXTURE_ROOT).unwrap()
+    client.alpn.push("h2".to_string())
+    client.alpn.push("http/1.1".to_string())
+    let mut server = NativeConfig.new(true)
+    server.chain = x509.certificates_from_pem(FIXTURE_CHAIN).unwrap()
+    server.key = Option.Some(x509.PrivateKey.from_pem(FIXTURE_SERVER_KEY).unwrap())
+    server.alpn.push("http/1.1".to_string())
+    let mut c = NativeEngine.new(client)?
+    c.set_server_name(host, true)?
+    Result.Ok((c, NativeEngine.new(server)?))
+}
+
+priv fn move_fragmented(source: &mut NativeEngine, target: &mut NativeEngine): Result<(), TlsError> {
+    let mut wire = List<u8>.new()
+    let _ = source.drain(&mut wire)
+    let mut offset: usize = 0
+    while offset < wire.len() {
+        let end = (offset + 7).min(wire.len())
+        target.feed(wire[offset..end])?
+        offset = end
+    }
+    Result.Ok(())
+}
+
+priv fn native_fixture_connect(client: &mut NativeEngine, server: &mut NativeEngine): Result<(), TlsError> {
+    for _ in 0..16 {
+        let _ = client.handshake()?
+        move_fragmented(client, server)?
+        let _ = server.handshake()?
+        move_fragmented(server, client)?
+        if client.phase == Phase.Ready && server.phase == Phase.Ready {
+            return Result.Ok(())
+        }
+    }
+    Result.Err(native_error("fixture handshake did not finish"))
+}
+
+test "native full handshake fragmented records ALPN bidirectional data key update close and wrong hostname" {
+    let (mut client, mut server) = native_fixture_pair("localhost")?
+    native_fixture_connect(&mut client, &mut server)?
+    assert_eq(client.alpn.clone().unwrap().as_str(), "http/1.1")?
+    assert_eq(server.sni.as_str(), "localhost")?
+    assert_eq(client.peer.len(), 2)?
+    let _ = client.write("request".as_bytes())?
+    move_fragmented(&mut client, &mut server)?
+    let mut received = List<u8>.new()
+    let _ = server.read(&mut received, 3)?
+    let _ = server.read(&mut received, 64)?
+    assert_eq(encoding.from_utf8(received.as_slice()).unwrap().as_str(), "request")?
+    server.update_write(1)?
+    let _ = server.write("response".as_bytes())?
+    move_fragmented(&mut server, &mut client)?
+    received.clear()
+    let _ = client.read(&mut received, 64)?
+    assert_eq(encoding.from_utf8(received.as_slice()).unwrap().as_str(), "response")?
+    let _ = client.write("updated".as_bytes())?
+    move_fragmented(&mut client, &mut server)?
+    received.clear()
+    let _ = server.read(&mut received, 64)?
+    assert_eq(encoding.from_utf8(received.as_slice()).unwrap().as_str(), "updated")?
+    server.shutdown()
+    move_fragmented(&mut server, &mut client)?
+    match client.read(&mut received, 64)? {
+        Step.Eof => {}
+        _ => assert(false)?,
+    }
+    let (mut wrong, mut other) = native_fixture_pair("wrong.example")?
+    match native_fixture_connect(&mut wrong, &mut other) {
+        Result.Err(why) => assert(why.is_verification())?,
+        Result.Ok(_) => assert(false)?,
+    }
+}
+
+test "native tampered record never reaches application" {
+    let (mut client, mut server) = native_fixture_pair("localhost")?
+    native_fixture_connect(&mut client, &mut server)?
+    let _ = client.write("private data".as_bytes())?
+    let mut wire = List<u8>.new()
+    let _ = client.drain(&mut wire)
+    wire[wire.len() - 1] = wire[wire.len() - 1] ^ 1
+    server.feed(wire.as_slice())?
+    let mut received = List<u8>.new()
+    assert(server.read(&mut received, 64).is_err())?
+    assert(received.is_empty())?
+}
+
+test "native malformed pre-authentication records fail closed" {
+    let (_, mut server) = native_fixture_pair("localhost")?
+    let ccs: [u8; 6] = [20, 3, 3, 0, 1, 1]
+    server.feed(ccs[0..6])?
+    assert(server.handshake().is_err())?
+    assert(server.feed(ccs[0..6]).is_err())?
+    assert(server.handshake().is_err())?
+    assert(server.write("message".as_bytes()).is_err())?
+    let mut received = List<u8>.new()
+    assert(server.read(&mut received, 64).is_err())?
+    assert(received.is_empty())?
+    let (_, mut second) = native_fixture_pair("localhost")?
+    let fragment: [u8; 6] = [22, 3, 1, 0, 1, 1]
+    second.feed(fragment[0..6])?
+    let _ = second.handshake()?
+    second.feed(ccs[0..6])?
+    assert(second.handshake().is_err())?
+    assert(second.phase == Phase.Failed)?
+}
+
+test "native outgoing records remain bounded without draining" {
+    let (mut client, mut server) = native_fixture_pair("localhost")?
+    native_fixture_connect(&mut client, &mut server)?
+    let data = native_keys.zeros(MAX_PLAIN)
+    let mut rejected = false
+    for _ in 0..(MAX_OUTPUT / MAX_PLAIN + 2) {
+        if client.write(data.as_slice()).is_err() {
+            rejected = true
+            break
+        }
+    }
+    assert(rejected)?
+    assert(client.outgoing.len() <= MAX_OUTPUT)?
+    assert(client.phase == Phase.Failed)?
+    assert(client.write("again".as_bytes()).is_err())?
+}
+
+test "native HelloRetryRequest rejects changed ClientHello invariants" {
+    let (mut client, mut server) = native_fixture_pair("localhost")?
+    client.random = crypto.random_bytes(32)
+    client.session = crypto.random_bytes(32)
+    // An empty key_share vector triggers a server HelloRetryRequest.
+    let first = build_client_hello(
+        client.random.as_slice(),
+        client.session.as_slice(),
+        client.sni.as_str(),
+        client.config.alpn.as_slice(),
+        client.keys.as_slice(),
+        "".as_bytes(),
+    )?
+    server.server_hello(first.as_slice(), first[4..first.len()])?
+    assert(server.retry)?
+    client.keys.push(Ephemeral.new(server.retry_group)?)
+    let changed = build_client_hello(
+        client.random.as_slice(),
+        client.session.as_slice(),
+        "changed.example",
+        client.config.alpn.as_slice(),
+        client.keys.as_slice(),
+        "".as_bytes(),
+    )?
+    assert(server.server_hello(changed.as_slice(), changed[4..changed.len()]).is_err())?
+}
+
+test "native close notify cannot hide a truncated post handshake message" {
+    let (mut client, mut server) = native_fixture_pair("localhost")?
+    native_fixture_connect(&mut client, &mut server)?
+    let partial: [u8; 3] = [24, 0, 0]
+    server.send_record(22, partial[0..3], false)?
+    server.shutdown()
+    move_fragmented(&mut server, &mut client)?
+    let mut received = List<u8>.new()
+    assert(client.read(&mut received, 64).is_err())?
+    assert(client.phase == Phase.Failed)?
+    assert(received.is_empty())?
+}
+
+test "native rejects trailing plaintext handshake before changing keys" {
+    let (mut client, mut server) = native_fixture_pair("localhost")?
+    client.start_client()?
+    let mut wire = List<u8>.new()
+    let _ = client.drain(&mut wire)
+    let size = wire.len() - 5 + 1
+    wire[3] = (size >> 8) as u8
+    wire[4] = size as u8
+    wire.push(22)
+    server.feed(wire.as_slice())?
+    assert(server.handshake().is_err())?
+    let mut response = List<u8>.new()
+    let _ = server.drain(&mut response)
+    assert_eq(response.len(), 7)?
+    assert_eq(response[0], 21)?
+    assert(server.phase == Phase.Failed)?
+}

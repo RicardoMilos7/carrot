@@ -95,7 +95,7 @@ dependencies = []
 name = "http"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:d37a92f63e65b55557a7e764329429119e0a10a43e3a74aad1c27d5ad81a2669"
+checksum = "sha256:c411b2244a951ee281e06828d41ac80a48533659b9ca471cf3f1ae07b2cf7f5d"
 dependencies = ["proxy", "quic", "tls"]
 
 [[package]]
@@ -216,6 +216,11 @@ checksum = "sha256:71aaf66ba1005eafe616c20664be509aec6fa1a50890d024cc66171f4a936
 dependencies = []
 
 [[package]]
+name = "schannel_link"
+version = "0.1.0"
+dependencies = []
+
+[[package]]
 name = "simd"
 version = "0.1.0"
 source = "official"
@@ -247,8 +252,8 @@ dependencies = ["html", "json"]
 name = "tls"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:a0fc9bb1c1438f287b2007f7b9b8f04c71864f702d4e788d5279bf26baccd7ee"
-dependencies = ["openssl_link"]
+checksum = "sha256:4bf6885112c27b6346d07960c60dbd3aa6fdde9584d081373d154ca418776432"
+dependencies = ["crypto", "openssl_link", "schannel_link", "x509"]
 
 [[package]]
 name = "toml"
@@ -303,5 +308,5 @@ dependencies = []
 name = "x509"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:2dbfbd6eb7b2eb37dbb29fdd320b504d2daccab88b51e4af670bfe40fb4f4d35"
+checksum = "sha256:f874193e0fd7207e87cee445aca20149ce8cdd20f828ef8b386f7ac944fa0ad0"
 dependencies = ["charset", "crypto"]

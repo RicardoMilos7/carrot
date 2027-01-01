@@ -1,7 +1,7 @@
 # tls
 
-TLS on the platform's own stack: SChannel on Windows, OpenSSL 3 on Linux and macOS (issues #262, #322, #878; the behavior
-is `spec/tls.md`). Use it with `use tls`; no `carrot.toml` entry is needed.
+TLS using the platform's own stack by default (SChannel on Windows, OpenSSL 3 on Linux and macOS), or an optional pure-Carrot
+TLS 1.3 backend (issues #262, #322, #878, #884; the behavior is `spec/tls.md`). Use it with `use tls`; no dependency declaration is needed.
 
 > **This is an experiment, not a security claim.** The package has had no audit. Use a reviewed stack for anything you
 > care about.
@@ -10,7 +10,7 @@ is `spec/tls.md`). Use it with `use tls`; no `carrot.toml` entry is needed.
 
 ```
 Certificate, PrivateKey, TrustStore          loaded from PEM text, DER bytes, or files; freed when dropped
-ClientConfig, ServerConfig, TlsVersion       verification on by default; TLS 1.2 or later
+ClientConfig, ServerConfig, TlsVersion       verification on by default; TLS 1.2+ platform / TLS 1.3 native
 TlsStream                                    a Read and Write over a TcpStream; runs the handshake
 TlsError                                     every failure is a value, never a panic
 backend()                                    the TLS stack of this build, as text
@@ -27,7 +27,7 @@ backend()                                    the TLS stack of this build, as tex
 
 `tls.backend()` returns a `String` naming the stack the build uses: `SChannel` on Windows, and on Linux and macOS the
 text of the linked OpenSSL (it starts with `OpenSSL 3`, for example `OpenSSL 3.0.13 30 Jan 2024`). A build of the
-package itself with its `openssl` feature off returns `none`.
+package with `native_tls13` alone reports `Carrot TLS 1.3`. With both provider features off it reports `none`.
 
 Verification is on by default and cannot be turned off by accident: a client checks the server's chain against its trust
 store and the certificate's names against the `server_name` it passes to `connect` (a DNS name, or an IP address matched
@@ -97,21 +97,12 @@ fn main(): Result<()> {
 
 ## Not provided
 
-Server-side ALPN selection and SNI-based certificate selection (both are OpenSSL callbacks, and the C bridge cannot pass
-a Carrot function to C), encrypted private keys (a password callback), session resumption and tickets, 0-RTT,
-revocation checking, DTLS, and QUIC. A server speaks no ALPN, so `alpn_protocol()` is `Option.None` against it. See
-`spec/tls.md`, TLS8.
-
-## Decision: the platform's TLS stack
-
-Each platform uses its own TLS stack, reached through a hand-written binding (`spec/tls.md`, TLS1): SChannel on
-Windows, which ships with the system, and OpenSSL 3 on Linux and macOS (macOS moves to Secure Transport later). Native
-TLS written in Carrot is issue #884. It needs X.509, RSA and ECDSA verification, and a trust store, which `crypto` does
-not have (X.509 is issue #559).
+SNI-based certificate selection, encrypted private keys, session resumption, 0-RTT, revocation checking, DTLS, and QUIC.
+See `spec/tls.md` for current protocol capabilities and backend-specific limits.
 
 ## Installing OpenSSL
 
-Only Linux and macOS need OpenSSL. On Windows the package links SChannel and nothing has to be installed.
+Only the default Linux and macOS provider needs OpenSSL. On Windows the default provider links SChannel and nothing has to be installed.
 
 | Platform | Stack | Install | Build setting |
 | --- | --- | --- | --- |
@@ -126,5 +117,53 @@ flags.
 
 On Linux and macOS, `tls` links OpenSSL 3 through its `openssl` default feature, so a program that uses the package
 needs the OpenSSL libraries at link time. On Windows it links SChannel instead (`spec/tls.md`, TLS1a). A program that
-uses `tls` therefore always has a working backend; there is no declaration that turns it off. `spec/tls.md`, TLS7, has
-the rules and the tests.
+uses `tls` defaults to its platform provider unless explicitly configured otherwise. See `spec/tls.md`, TLS7, for details.
+
+## Select the pure-Carrot provider
+
+Carrot's ordinary bundled TLS package defaults to the existing platform provider:
+OpenSSL on Unix and SChannel on Windows. The opt-in Carrot implementation is TLS
+1.3 only. Select it for the whole application graph, including implicit `http`
+dependencies, in the application's `carrot.toml`:
+
+```toml
+[official-features.tls]
+default-features = false
+features = ["native_tls13"]
+```
+
+Then use the normal API (`use tls`). Native TLS does not silently fall back to the
+platform provider, and requesting both providers is an unsupported configuration.
+TLS 1.2 version requests are rejected by the native provider, not negotiated down.
+The default provider continues to support TLS 1.2 and TLS 1.3.
+
+### Trust and credentials
+
+The native backend uses Carrot's own X.509 and cryptographic primitives. Peer
+verification is enabled by default. Clients must supply a server name (DNS or IP)
+matched against the authenticated leaf certificate, and require a verified chain
+to an explicit trust root. The peer must also prove possession of its certificate
+key. Do not disable verification in production.
+
+On Linux, the default trust store is a bounded PEM certificate bundle from a
+known distribution path, or the explicitly selected `SSL_CERT_FILE`. If
+`SSL_CERT_FILE` is set, its content is authoritative: a missing, invalid, or empty
+file is an error rather than a fallback to broader trust. Directory-based
+`SSL_CERT_DIR` is unsupported. On other platforms, provide a PEM bundle explicitly
+or configure a `TrustStore`. The native backend does not claim to reproduce macOS
+Keychain or Windows certificate trust semantics; it fails closed in the absence of
+a configured trust store there.
+
+Certificate and key parsing supports bounded DER/PEM X.509 and unencrypted
+PKCS#8, PKCS#1 RSA, and SEC1 EC private keys. Only TLS 1.3 signature algorithms
+compatible with the actual key are accepted (ECDSA on supported named curves,
+Ed25519, RSAE-PSS); weak signature algorithms, unsupported key types and invalid
+certificate chains fail verification.
+
+The feature tests for this package can be run with:
+
+```sh
+carrot test packages/tls --no-default-features --features=native_tls13
+```
+
+See the TLS specification for backend protocol capabilities and verification limits.

@@ -251,6 +251,32 @@ or git package of the same name cannot be used together. Tests: the loader's uni
 (`official_packages_are_not_declared`), `carrot_test_driver check_packages`, `carrot_test_driver check_http` (the lockfile of a program
 that uses `http` pins `tls` too).
 
+**PKG66. Selecting official-package features.** The selected entry package may set the feature
+request of an implicit bundled dependency without declaring that dependency:
+
+```toml
+[official-features.tls]
+default-features = false
+features = ["native_tls13"]
+```
+
+The two keys have the same default-feature meaning as PKG25, and `features` accepts an
+array of feature identifiers. The named package and each named feature must exist in the
+compiler's official package installation. An explicit `default` cannot be requested with
+`default-features = false`. Unknown keys, duplicate keys and duplicate tables are errors.
+The override does not import a package; the lockfile still pins the potential graph (PKG33).
+Every active implicit edge into that official package receives the same request instead of
+the ordinary implicit default request, including edges from transitive dependencies.
+An explicit forwarded request outside that selection is an error, rather than silently
+discarding a dependency's requirement. A path or Git package with the selected name (or
+dependency alias), or a source patch of that package, conflicts with the selection and
+fails resolution. The feature expansion and optional dependency rules otherwise remain
+PKG28–PKG30. The tables belong to the selected entry package's manifest, not to a
+dependency or a virtual workspace root; those placements are configuration errors. Select them independently for workspace members.
+Without a selection, PKG15's defaults remain unchanged. The same package loader supplies
+builds, checks and editor package graphs. Tests: `official_feature_selection_is_root_scoped_and_transitive`,
+`official_feature_table_rejects_malformed_values`, `official_feature_selection_rejects_virtual_workspace_roots`.
+
 **PKG16. Where the official packages are.** The first of these that is a directory is the root; each of its
 subdirectories that has a `carrot.toml` is the official package of that name, and no later place is searched:
 
@@ -661,7 +687,7 @@ and its unknown-key shortcuts are gone: an unknown section, an unknown key, a se
 a value of the wrong type is an error naming the manifest line, with the closest known name as a suggestion
 (PKG58). The sections are `[package]`, `[dependencies]`, `[dev-dependencies]`, `[features]`, `[build]`, `[link]`,
 `[lint]`, `[lib]`, `[rust]`, `[rust.crates]`, `[fmt]`, `[test]`, `[workspace]`, `[workspace.package]`,
-`[workspace.dependencies]`, `[patch]` (PKG57), `[profile.<name>]` (and its `.package.<pkg>` form), the
+`[workspace.dependencies]`, `[patch]` (PKG57), `[official-features.<package>]` (PKG66), `[profile.<name>]` (and its `.package.<pkg>` form), the
 `[target.<platform>.<kind>]` tables of PKG25/PKG27/PKG34, `[target.windows.executable]` (PKG64), and the `[[bin]]` array. `[package]` has the keys
 `name`, `version`, `carrot-version`, `edition`, `instantiation-depth`, `license`, `authors`, `description`,
 `repository`, `homepage`, `readme`, `keywords`, `categories`, `include`, and `exclude`; `name`, `version`, `carrot-version`, `edition`, `license`, `description`,

@@ -16,7 +16,7 @@ The compiler ships database drivers as official packages. A `use` line loads one
 
 The SQL drivers share the `db` package: the `Connection` interface, `Value`, `Rows`, one error type, a
 connection pool, a parameterized query builder, reflection-based row decoding, and a schema-migration runner. The
-network drivers need no client library, and TLS uses the `tls` package (OpenSSL 3). The exact behavior is
+network drivers need no client library, and TLS uses the `tls` package (the default platform provider or the opt-in Carrot TLS 1.3 backend). The exact behavior is
 [`spec/databases.md`](https://github.com/RicardoMilos7/carrot/blob/main/spec/databases.md).
 
 ## One interface for SQL

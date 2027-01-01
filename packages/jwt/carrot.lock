@@ -39,5 +39,5 @@ dependencies = []
 name = "x509"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:2dbfbd6eb7b2eb37dbb29fdd320b504d2daccab88b51e4af670bfe40fb4f4d35"
+checksum = "sha256:f874193e0fd7207e87cee445aca20149ce8cdd20f828ef8b386f7ac944fa0ad0"
 dependencies = ["charset", "crypto"]

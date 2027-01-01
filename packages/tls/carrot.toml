@@ -5,14 +5,17 @@ version = "0.1.0"
 # Windows uses SChannel, Crypt32, and CNG (spec/tls.md, TLS1): the system libraries below are linked there, and the
 # OpenSSL libraries are not. Everywhere else the OpenSSL 3 libraries are linked by the optional `openssl_link` package
 # (spec/tls.md, TLS7); its dependency is declared for platforms other than Windows (PKG27). The `openssl` feature is on
-# by default; a build that turns it off links no OpenSSL, and every TLS call reports `TlsError.Unsupported`. The feature
-# has no effect on Windows.
+# by default; a build that turns it off links no OpenSSL or SChannel. Enable native_tls13 to use the pure
+# TLS 1.3 backend; if neither feature is enabled, TLS connections report Unsupported.
 [target.unix.dependencies]
 openssl_link = { path = "openssl_link", optional = true }
 
-[target.windows.link]
-libs = ["secur32", "crypt32", "ncrypt", "bcrypt"]
+# Keep the platform-provider link flags behind the same existing feature.
+# A native-only build must pass --no-default-features --features=native_tls13.
+[target.windows.dependencies]
+schannel_link = { path = "schannel_link", optional = true }
 
 [features]
 default = ["openssl"]
-openssl = ["dep:openssl_link"]
+openssl = ["dep:openssl_link", "dep:schannel_link"]
+native_tls13 = []

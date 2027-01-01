@@ -6,7 +6,7 @@ use crypto.{HashAlg, Hmac, hmac, random_bytes}
 // Batina 2015, a = -3), and a Montgomery ladder (constant time in the source; see spec/x509.md X16). Verification
 // uses variable-time Jacobian arithmetic.
 
-use bigint.{BigUint, MontCtx, ct_cswap_limbs, ct_mask}
+use bigint.{BigUint, MontCtx, ct_cswap_limbs, ct_is_zero_u32, ct_mask, ct_sub_assign}
 use errors.X509Error
 
 /// A named elliptic curve this package implements for ECDSA.
@@ -285,9 +285,10 @@ priv fn ct_point_add(ctx: &MontCtx, b_mont: [u32], a: &CtPoint, b: &CtPoint): Ct
     CtPoint { x: x3, y: y3, z: z3 }
 }
 
-// Constant-time scalar multiplication `k * base` returning affine `(x, y)`.
-priv fn ct_multiply_to_affine(c: &Params, k: &BigUint, base: &Point): (BigUint, BigUint) {
-    let ctx = MontCtx.new(&c.p.clone())
+// Constant-time scalar multiplication `k * base`. Both the scalar input and returned affine coordinates keep
+// exactly the public field width; no BigUint normalization runs on ECDH's secret scalar or shared point.
+// `base` is a validated affine point. The last result bit is zero only for the point at infinity.
+priv fn ct_multiply_fixed(c: &Params, ctx: &MontCtx, k_fixed: [u32], base: &Point): (List<u32>, List<u32>, u32) {
     let b_mont = ctx.to_mont(ctx.to_fixed(&c.b.clone()).as_slice())
     let mut r0 = CtPoint { x: ctx.zero(), y: ctx.one_mont.clone(), z: ctx.zero() }
     let mut r1 = CtPoint {
@@ -295,7 +296,6 @@ priv fn ct_multiply_to_affine(c: &Params, k: &BigUint, base: &Point): (BigUint, 
         y: ctx.to_mont(ctx.to_fixed(&base.y.clone()).as_slice()),
         z: ctx.one_mont.clone(),
     }
-    let k_fixed = ctx.to_fixed(k)
     let nbits = c.n.bits()
     let mut i = nbits
     while i > 0 {
@@ -305,16 +305,29 @@ priv fn ct_multiply_to_affine(c: &Params, k: &BigUint, base: &Point): (BigUint, 
         let word = if word_idx < k_fixed.len() { k_fixed[word_idx] } else { 0 }
         let mask = ct_mask((word >> bit_idx) & 1)
         ct_point_cswap(mask, &mut r0, &mut r1)
-        r1 = ct_point_add(&ctx.clone(), b_mont.as_slice(), &r0.clone(), &r1)
-        r0 = ct_point_add(&ctx.clone(), b_mont.as_slice(), &r0.clone(), &r0)
+        r1 = ct_point_add(ctx, b_mont.as_slice(), &r0.clone(), &r1)
+        r0 = ct_point_add(ctx, b_mont.as_slice(), &r0.clone(), &r0)
         ct_point_cswap(mask, &mut r0, &mut r1)
     }
+    let mut z_nonzero: u32 = 0
+    for limb in r0.z.as_slice() {
+        z_nonzero = z_nonzero | limb
+    }
+    let finite = 1 - ct_is_zero_u32(z_nonzero)
     let z_norm = ctx.from_mont(r0.z.as_slice())
     let zinv = ctx.mod_inv_prime(z_norm.as_slice())
     let zinv_mont = ctx.to_mont(zinv.as_slice())
     let x_limbs = ctx.from_mont(ctx.mont_mul(r0.x.as_slice(), zinv_mont.as_slice()).as_slice())
     let y_limbs = ctx.from_mont(ctx.mont_mul(r0.y.as_slice(), zinv_mont.as_slice()).as_slice())
-    (ctx.from_fixed(x_limbs.as_slice()), ctx.from_fixed(y_limbs.as_slice()))
+    (x_limbs, y_limbs, finite)
+}
+
+// The existing ECDSA callers continue to receive BigUint coordinates of the public scalar multiple.
+priv fn ct_multiply_to_affine(c: &Params, k: &BigUint, base: &Point): (BigUint, BigUint) {
+    let ctx = MontCtx.new(&c.p.clone())
+    let k_fixed = ctx.to_fixed(k)
+    let (x, y, _) = ct_multiply_fixed(c, &ctx, k_fixed.as_slice(), base)
+    (ctx.from_fixed(x.as_slice()), ctx.from_fixed(y.as_slice()))
 }
 
 priv fn multiply(c: &Params, k: &BigUint, a: &Point): Point {
@@ -422,6 +435,157 @@ priv fn ec_generate_secret(curve: Curve): List<u8> {
             return candidate
         }
     }
+}
+
+// ECDH accepts exactly 32 big-endian scalar bytes. Decode into a fixed eight-limb buffer without trimming high
+// zeroes, compare with the public subgroup order in a full-width subtraction, and expose only the validity bit.
+priv fn p256_scalar(c: &Params, ctx: &MontCtx, secret: [u8]): Result<List<u32>, X509Error> {
+    if secret.len() != 32 {
+        return Result.Err(X509Error.InvalidKey { what: "a P-256 private key must be 32 bytes".to_string() })
+    }
+    let mut scalar = ctx.zero()
+    let mut combined: u32 = 0
+    for i in 0..(8 as usize) {
+        let at = (7 - i) * 4
+        let word = u32.from_be_bytes([secret[at], secret[at + 1], secret[at + 2], secret[at + 3]])
+        scalar[i] = word
+        combined = combined | word
+    }
+    let order = ctx.to_fixed(&c.n)
+    let mut difference = scalar.clone()
+    let less = ct_sub_assign(&mut difference, order.as_slice())
+    // Best-effort clearing, not a promise of zeroization after compilation; validity is not secret.
+    for i in 0..(8 as usize) {
+        difference[i] = 0
+    }
+    let valid = less & (1 - ct_is_zero_u32(combined))
+    if valid != 1 {
+        for i in 0..(8 as usize) {
+            scalar[i] = 0
+        }
+        return Result.Err(X509Error.InvalidKey { what: "a P-256 private key must be in [1, n - 1]".to_string() })
+    }
+    Result.Ok(scalar)
+}
+
+// Serialize every limb, including leading zeroes, without normalizing the secret shared x-coordinate.
+priv fn p256_fixed_bytes(limbs: [u32]): List<u8> {
+    let mut out = List<u8>.with_capacity(32)
+    let mut i: usize = 8
+    while i > 0 {
+        i = i - 1
+        let bytes = limbs[i].to_be_bytes()
+        out.extend_from_slice(bytes[0..4])
+    }
+    out
+}
+
+/// Generates a uniformly distributed P-256 private scalar in `[1, n - 1]` using the OS entropy source.
+/// No reduction modulo the order (and thus no bias) is applied; invalid samples are rejected.
+///
+/// ```
+/// # use x509
+/// # use x509.{p256_generate_secret, p256_public_key}
+/// let secret = p256_generate_secret()
+/// assert_eq(p256_public_key(secret.as_slice()).unwrap().len(), 65)
+/// ```
+fn p256_generate_secret(): List<u8> {
+    let c = params(Curve.P256)
+    let ctx = MontCtx.new(&c.p)
+    loop {
+        let mut candidate = random_bytes(32)
+        match p256_scalar(&c, &ctx, candidate.as_slice()) {
+            Result.Ok(words) => {
+                let mut words = words
+                for i in 0..(8 as usize) {
+                    words[i] = 0
+                }
+                return candidate
+            }
+            Result.Err(_) => {
+                let mut view = candidate[0..32]
+                crypto.wipe(&mut view)
+            }
+        }
+    }
+}
+
+/// Returns the 65-byte uncompressed SEC 1 public key `04 || x || y` for a 32-byte P-256 private scalar.
+/// Invalid lengths, zero or scalars at least the subgroup order are rejected.
+///
+/// ```
+/// # use x509
+/// # use x509.{p256_public_key}
+/// let d = hex_decode("0000000000000000000000000000000000000000000000000000000000000001").unwrap()
+/// assert_eq(p256_public_key(d.as_slice()).unwrap().to_hex().as_str(), "046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2964fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5")
+/// ```
+fn p256_public_key(secret: [u8]): Result<List<u8>, X509Error> {
+    let c = params(Curve.P256)
+    let ctx = MontCtx.new(&c.p)
+    let mut scalar = p256_scalar(&c, &ctx, secret)?
+    let (x, y, finite) = ct_multiply_fixed(&c, &ctx, scalar.as_slice(), &c.g)
+    for i in 0..(8 as usize) {
+        scalar[i] = 0
+    }
+    if finite != 1 {
+        return Result.Err(X509Error.InvalidKey { what: "P-256 public key is the point at infinity".to_string() })
+    }
+    let mut out = List<u8>.with_capacity(65)
+    out.push(4)
+    out.extend_from_slice(p256_fixed_bytes(x.as_slice()).as_slice())
+    out.extend_from_slice(p256_fixed_bytes(y.as_slice()).as_slice())
+    Result.Ok(out)
+}
+
+/// P-256 ECDH (SP 800-56A ECC CDH primitive, cofactor one). `secret` is exactly 32 big-endian bytes and `peer` is a
+/// validated, 65-byte uncompressed SEC 1 public point; compressed, infinite, non-canonical and off-curve points are
+/// rejected. Returns the shared point's 32-byte big-endian x-coordinate, not a derived session key. Use protocol
+/// authentication and an appropriate KDF. Secret-dependent arithmetic has fixed-width and mask-based control flow
+/// in the source, with the compiler and security-audit limitations of `spec/x509.md` X16.
+///
+/// ```
+/// # use x509
+/// # use x509.{p256_ecdh, p256_public_key}
+/// let a = hex_decode("0000000000000000000000000000000000000000000000000000000000000001").unwrap()
+/// let b = hex_decode("0000000000000000000000000000000000000000000000000000000000000002").unwrap()
+/// let ap = p256_public_key(a.as_slice()).unwrap()
+/// let bp = p256_public_key(b.as_slice()).unwrap()
+/// let shared = p256_ecdh(a.as_slice(), bp.as_slice()).unwrap()
+/// assert_eq(shared.len(), 32)
+/// assert_eq(shared, p256_ecdh(b.as_slice(), ap.as_slice()).unwrap())
+/// ```
+fn p256_ecdh(secret: [u8], peer: [u8]): Result<List<u8>, X509Error> {
+    let c = params(Curve.P256)
+    // Peer data is public, so ordinary curve arithmetic can validate it. P-256's cofactor is one: every finite
+    // point satisfying the equation with canonical field coordinates is in the prime-order subgroup.
+    if peer.len() != 65 || peer[0] != 4 {
+        return Result.Err(
+            X509Error.InvalidKey { what: "a P-256 peer key must be a 65-byte uncompressed point".to_string() },
+        )
+    }
+    let qx = BigUint.from_bytes_be(peer[1..33])
+    let qy = BigUint.from_bytes_be(peer[33..65])
+    if !on_curve(&c, &qx, &qy) {
+        return Result.Err(
+            X509Error.InvalidKey { what: "a P-256 peer key must be a canonical point on the curve".to_string() },
+        )
+    }
+    let q = Point { x: qx, y: qy, z: BigUint.from_u64(1) }
+    let ctx = MontCtx.new(&c.p)
+    let mut scalar = p256_scalar(&c, &ctx, secret)?
+    let (mut x, mut y, finite) = ct_multiply_fixed(&c, &ctx, scalar.as_slice(), &q)
+    for i in 0..(8 as usize) {
+        scalar[i] = 0
+        y[i] = 0
+    }
+    if finite != 1 {
+        return Result.Err(X509Error.InvalidKey { what: "P-256 ECDH produced the point at infinity".to_string() })
+    }
+    let shared = p256_fixed_bytes(x.as_slice())
+    for i in 0..(8 as usize) {
+        x[i] = 0
+    }
+    Result.Ok(shared)
 }
 
 // The leftmost bits of a digest as an integer, as many as the order has (SEC 1, 4.1.3 step 5).
@@ -598,4 +762,128 @@ test "rfc 6979 p-521 sha-512" {
         "00617cce7cf5064806c467f678d3b4080d6f1cc50af26ca209417308281b68af282623eaa63e5b5c0723d8b8c37ff0777b1a20f8ccb1dccc43997f1ee0e44da4a67a",
     )?
     assert(ecdsa_verify_digest(Curve.P521, public.as_slice(), digest.as_slice(), r.as_slice(), s.as_slice()))?
+}
+
+// RFC 5903 section 8.1: public points and both directions of the published P-256 exchange.
+test "rfc 5903 p256 ecdh" {
+    let alice = hex_decode("c88f01f510d9ac3f70a292daa2316de544e9aab8afe84049c62a9c57862d1433").unwrap()
+    let bob = hex_decode("c6ef9c5d78ae012a011164acb397ce2088685d8f06bf9be0b283ab46476bee53").unwrap()
+    let ap = p256_public_key(alice.as_slice()).unwrap()
+    let bp = p256_public_key(bob.as_slice()).unwrap()
+    assert_eq(
+        ap.to_hex().as_str(),
+        "04dad0b65394221cf9b051e1feca5787d098dfe637fc90b9ef945d0c37725811805271a0461cdb8252d61f1c456fa3e59ab1f45b33accf5f58389e0577b8990bb3",
+    )?
+    assert_eq(
+        bp.to_hex().as_str(),
+        "04d12dfb5289c8d4f81208b70270398c342296970a0bccb74c736fc7554494bf6356fbf3ca366cc23e8157854c13c58d6aac23f046ada30f8353e74f33039872ab",
+    )?
+    let shared = p256_ecdh(alice.as_slice(), bp.as_slice()).unwrap()
+    assert_eq(shared.to_hex().as_str(), "d6840f6b42f6edafd13116e0e12565202fef8e9ece7dce03812464d04b9442de")?
+    assert_eq(p256_ecdh(bob.as_slice(), ap.as_slice()).unwrap(), shared)?
+}
+
+// Every P-256 case in NIST KAS_ECC_CDH_PrimitiveTest.txt (CAVP ECC CDH component vectors, 2012-11-19).
+// See tests/x509/p256-vectors.md for the exact download and digest. Split into bounded test groups for debug CI.
+priv fn check_p256_vectors(first: usize, stop: usize) {
+    let fixture = from_utf8(embed("p256_vectors.txt")).unwrap()
+    let mut checked: usize = 0
+    for line in fixture.lines() {
+        let fields: List<String> = line.split("|").collect()
+        let number = usize.parse(fields[0].as_str()).unwrap()
+        if number >= first && number < stop {
+            let secret = hex_decode(fields[1].as_str()).unwrap()
+            let peer = hex_decode(fields[2].as_str()).unwrap()
+            assert_eq(p256_public_key(secret.as_slice()).unwrap().to_hex().as_str(), fields[3].as_str())
+            let shared = p256_ecdh(secret.as_slice(), peer.as_slice()).unwrap()
+            assert_eq(shared.len(), 32)
+            assert_eq(shared.to_hex().as_str(), fields[4].as_str())
+            checked = checked + 1
+        }
+    }
+    assert_eq(checked, stop - first)
+}
+
+test "nist p256 ecdh 0-4" {
+    check_p256_vectors(0, 5)
+}
+test "nist p256 ecdh 5-9" {
+    check_p256_vectors(5, 10)
+}
+test "nist p256 ecdh 10-14" {
+    check_p256_vectors(10, 15)
+}
+test "nist p256 ecdh 15-19" {
+    check_p256_vectors(15, 20)
+}
+test "nist p256 ecdh 20-24" {
+    check_p256_vectors(20, 25)
+}
+
+test "p256 rejects invalid private scalars and malformed peer points" {
+    let one = hex_decode("0000000000000000000000000000000000000000000000000000000000000001").unwrap()
+    let g = p256_public_key(one.as_slice()).unwrap()
+    for invalid in [
+        "0000000000000000000000000000000000000000000000000000000000000000",
+        "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551",
+        "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632552",
+        "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "00000000000000000000000000000000000000000000000000000000000000",
+        "000000000000000000000000000000000000000000000000000000000000000001",
+        "",
+    ] {
+        let d = hex_decode(invalid).unwrap()
+        assert(p256_public_key(d.as_slice()).is_err())?
+        assert(p256_ecdh(d.as_slice(), g.as_slice()).is_err())?
+    }
+    for bad in ["", "00", "02", "036b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"] {
+        let p = hex_decode(bad).unwrap()
+        assert(p256_ecdh(one.as_slice(), p.as_slice()).is_err())?
+    }
+    let mut bad = g.clone()
+    bad[0] = 6
+    assert(p256_ecdh(one.as_slice(), bad.as_slice()).is_err())?
+    bad[0] = 4
+    bad[64] = bad[64] ^ 1
+    assert(p256_ecdh(one.as_slice(), bad.as_slice()).is_err())?
+    let prime = hex_decode("ffffffff00000001000000000000000000000000ffffffffffffffffffffffff").unwrap()
+    bad = g.clone()
+    for i in 0..(32 as usize) {
+        bad[i + 1] = prime[i]
+    }
+    assert(p256_ecdh(one.as_slice(), bad.as_slice()).is_err())?
+    bad = g.clone()
+    for i in 0..(32 as usize) {
+        bad[i + 33] = prime[i]
+    }
+    assert(p256_ecdh(one.as_slice(), bad.as_slice()).is_err())?
+    let mut zero = List<u8>.new()
+    zero.resize(65, 0)
+    zero[0] = 4
+    assert(p256_ecdh(one.as_slice(), zero.as_slice()).is_err())?
+    let max = hex_decode("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632550").unwrap()
+    let max_pub = p256_public_key(max.as_slice()).unwrap()
+    assert_eq(max_pub[1..33].to_list(), g[1..33].to_list())?
+    assert_eq(p256_ecdh(max.as_slice(), g.as_slice()).unwrap(), g[1..33].to_list())?
+}
+
+test "p256 entropy-generated keys agree" {
+    let a = p256_generate_secret()
+    let b = p256_generate_secret()
+    assert_eq(a.len(), 32)?
+    assert_eq(b.len(), 32)?
+    let ap = p256_public_key(a.as_slice()).unwrap()
+    let bp = p256_public_key(b.as_slice()).unwrap()
+    assert_eq(p256_ecdh(a.as_slice(), bp.as_slice()).unwrap(), p256_ecdh(b.as_slice(), ap.as_slice()).unwrap())?
+}
+
+// A deterministic independent OpenSSL witness where the shared x-coordinate starts with a whole zero byte,
+// not merely a zero high nibble: fixed-width serialization must not discard it.
+test "p256 ecdh retains leading zero coordinate bytes" {
+    let one = hex_decode("0000000000000000000000000000000000000000000000000000000000000001").unwrap()
+    let d = hex_decode("000000000000000000000000000000000000000000000000000000000000017b").unwrap()
+    let g = p256_public_key(one.as_slice()).unwrap()
+    let shared = p256_ecdh(d.as_slice(), g.as_slice()).unwrap()
+    assert_eq(shared.len(), 32)?
+    assert_eq(shared.to_hex().as_str(), "005543894af3d00ed7d740abdbd75c96b06877b787db5f70eea78b90a8d7c00a")?
 }

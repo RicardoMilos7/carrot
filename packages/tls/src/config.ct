@@ -1,5 +1,8 @@
 use certs.{Certificate, PrivateKey, TrustStore}
 use errors.TlsError
+priv use x509
+
+priv use native_config.{MAX_PEER_CHAIN, NATIVE_TLS13_VERSION, NativeConfig, native_key_strength, native_system_roots}
 // Client and server configuration (spec/tls.md, TLS3).
 //
 // A configuration owns an OpenSSL `SSL_CTX`, which every connection made with it shares (a connection keeps its own
@@ -73,16 +76,93 @@ TlsVersion {
     }
 }
 
+// Keep the pure configuration in a typed Heap. `ctx` is only a private,
+// stable alias used by the engine while it clones this owned configuration.
+priv fn native_context(server: bool): Result<Heap<NativeConfig>, TlsError> {
+    if features.openssl {
+        return Result.Err(
+            TlsError.Config(
+                "native_tls13 requires --no-default-features (system and native providers cannot be enabled together)".to_string(),
+            ),
+        )
+    }
+    Result.Ok(Heap.new(NativeConfig.new(server)))
+}
+
+priv fn native_apply_trust(trust: &TrustStore): Result<x509.TrustStore, TlsError> {
+    let mut store = if trust.use_system { native_system_roots()? } else { x509.TrustStore.new() }
+    for cert in trust.roots.iter() {
+        let owner = cert.native.as_ref().unwrap()
+        store.add((**owner).clone())
+    }
+    Result.Ok(store)
+}
+
+priv fn native_identity(config: &mut NativeConfig, chain: &List<Certificate>, key: &PrivateKey): Result<(), TlsError> {
+    if chain.is_empty() || chain.len() > MAX_PEER_CHAIN {
+        return Result.Err(TlsError.BadCertificate("invalid or excessive certificate chain".to_string()))
+    }
+    let mut copies = List<x509.Certificate>.new()
+    for cert in chain.iter() {
+        let owner = cert.native.as_ref().unwrap()
+        copies.push((**owner).clone())
+    }
+    let owner = key.native.as_ref().unwrap()
+    let public = (**owner).public_key()
+    native_key_strength(&public).map_err(|err| TlsError.BadKey(format("{}", err)))?
+    let leaf = copies[0].public_key().map_err(|err| TlsError.BadCertificate(format("{}", err)))?
+    if leaf != public {
+        return Result.Err(TlsError.KeyMismatch)
+    }
+    if let Option.Some(usage) = copies[0].key_usage.as_ref() {
+        if !usage.has(x509.KU_DIGITAL_SIGNATURE) {
+            return Result.Err(
+                TlsError.BadCertificate("certificate key usage does not allow digital signatures".to_string()),
+            )
+        }
+    }
+    config.chain = copies
+    config.key = Option.Some((**owner).clone())
+    Result.Ok(())
+}
+
+priv fn native_version(config: &mut NativeConfig, minimum: bool, version: TlsVersion): Result<(), TlsError> {
+    if version != TlsVersion.Tls13 {
+        return Result.Err(
+            TlsError.Unsupported(
+                "native_tls13 supports TLS 1.3 only; select the system provider for TLS 1.2".to_string(),
+            ),
+        )
+    }
+    if minimum {
+        config.min_version = NATIVE_TLS13_VERSION
+    } else {
+        config.max_version = NATIVE_TLS13_VERSION
+    }
+    Result.Ok(())
+}
+
+priv fn native_alpn(config: &mut NativeConfig, protocols: &List<String>): Result<(), TlsError> {
+    let wire = alpn_wire(protocols)?
+    if wire.len() > 65535 {
+        return Result.Err(TlsError.Config("too many ALPN protocols".to_string()))
+    }
+    // The historical stream reports a String, so this API already requires
+    // UTF-8. Store only after every entry and the aggregate fit the wire.
+    config.alpn = (*protocols).clone()
+    Result.Ok(())
+}
+
 /// A new context with TLS 1.2 as the lowest version. The library must be OpenSSL 3 or later.
 priv unsafe fn new_ctx(server: bool): Result<CPtr<SslCtx>, TlsError> {
-    if target.os == target.Os.Windows {
+    if target.os == target.Os.Windows && features.openssl && !features.native_tls13 {
         // On Windows the "context" is the configuration of schannel.ct.
         let cfg = config_new(server)
         if cfg.is_null() {
             return Result.Err(TlsError.Config("out of memory".to_string()))
         }
         Result.Ok(cfg as CPtr<SslCtx>)
-    } else if features.openssl {
+    } else if features.openssl && !features.native_tls13 {
         if (OpenSSL_version_num() >> 28) < 3 {
             return Result.Err(TlsError.Unsupported("the linked OpenSSL is older than 3.0".to_string()))
         }
@@ -102,7 +182,7 @@ priv unsafe fn new_ctx(server: bool): Result<CPtr<SslCtx>, TlsError> {
 
 /// Gives `ctx` the roots of `trust`.
 priv unsafe fn apply_trust(ctx: CPtr<SslCtx>, trust: &TrustStore): Result<(), TlsError> {
-    if target.os == target.Os.Windows {
+    if target.os == target.Os.Windows && features.openssl && !features.native_tls13 {
         let mut roots = List<CPtr<CertContext>>.new()
         for cert in trust.roots.iter() {
             roots.push(cert.handle as CPtr<CertContext>)
@@ -111,7 +191,7 @@ priv unsafe fn apply_trust(ctx: CPtr<SslCtx>, trust: &TrustStore): Result<(), Tl
             return Result.Err(TlsError.Config("cannot load the trust store".to_string()))
         }
         Result.Ok(())
-    } else if features.openssl {
+    } else if features.openssl && !features.native_tls13 {
         if trust.use_system {
             if SSL_CTX_set_default_verify_paths(ctx) != 1 {
                 clear_errors()
@@ -131,13 +211,13 @@ priv unsafe fn apply_trust(ctx: CPtr<SslCtx>, trust: &TrustStore): Result<(), Tl
 }
 
 priv unsafe fn set_version(ctx: CPtr<SslCtx>, command: i32, version: TlsVersion): Result<(), TlsError> {
-    if target.os == target.Os.Windows {
+    if target.os == target.Os.Windows && features.openssl && !features.native_tls13 {
         let code: u32 = if version.code() == TLS1_2_VERSION { 0 } else { 1 }
         if !config_set_version(ctx as CPtr<WinConfig>, command == SSL_CTRL_SET_MIN_PROTO_VERSION, code) {
             return Result.Err(TlsError.Config("the protocol version range is empty".to_string()))
         }
         Result.Ok(())
-    } else if features.openssl {
+    } else if features.openssl && !features.native_tls13 {
         if SSL_CTX_ctrl(ctx, command, version.code(), CPtr.null()) != 1 {
             clear_errors()
             return Result.Err(TlsError.Config("the protocol version range is empty".to_string()))
@@ -163,13 +243,13 @@ priv fn alpn_wire(protocols: &List<String>): Result<List<u8>, TlsError> {
 }
 
 priv unsafe fn set_alpn(ctx: CPtr<SslCtx>, protocols: &List<String>): Result<(), TlsError> {
-    if target.os == target.Os.Windows {
+    if target.os == target.Os.Windows && features.openssl && !features.native_tls13 {
         let wire = alpn_wire(protocols)?
         if !config_set_alpn(ctx as CPtr<WinConfig>, wire[0..wire.len()]) {
             return Result.Err(TlsError.Config("cannot set the ALPN protocols".to_string()))
         }
         Result.Ok(())
-    } else if features.openssl {
+    } else if features.openssl && !features.native_tls13 {
         let wire = alpn_wire(protocols)?
         if wire.len() == 0 {
             return Result.Ok(())
@@ -195,7 +275,7 @@ priv c fn select_alpn(
     client_length: u32,
     argument: CPtr<CVoid>,
 ): i32 {
-    if target.os != target.Os.Windows && features.openssl {
+    if target.os != target.Os.Windows && features.openssl && !features.native_tls13 {
         unsafe {
             let stored = argument as CPtr<u8>
             let length = ((*stored as u32) << 8) | (*(stored + 1) as u32)
@@ -213,13 +293,13 @@ priv c fn select_alpn(
 
 /// Installs a certificate chain (leaf first) and its key, and checks that they belong together.
 priv unsafe fn use_identity(ctx: CPtr<SslCtx>, chain: &List<Certificate>, key: &PrivateKey): Result<(), TlsError> {
-    if target.os == target.Os.Windows {
+    if target.os == target.Os.Windows && features.openssl && !features.native_tls13 {
         let mut contexts = List<CPtr<CertContext>>.new()
         for cert in chain.iter() {
             contexts.push(cert.handle as CPtr<CertContext>)
         }
         config_set_identity(ctx as CPtr<WinConfig>, &contexts, key.handle as CPtr<KeyBlock>)
-    } else if features.openssl {
+    } else if features.openssl && !features.native_tls13 {
         if chain.is_empty() {
             return Result.Err(TlsError.BadCertificate("the certificate chain is empty".to_string()))
         }
@@ -258,8 +338,9 @@ priv unsafe fn use_identity(ctx: CPtr<SslCtx>, chain: &List<Certificate>, key: &
 
 // ----- the client -----------------------------------------------------------------------------------------------
 
-/// How a client connection is set up. The defaults verify the server's certificate chain against the system's trust
-/// store and its name against the host connected to, require TLS 1.2 or later, and offer no ALPN protocol.
+/// How a client connection is set up. The defaults verify the server's chain against the configured trust store and
+/// its name against the host, and offer no ALPN protocol. The platform provider supports TLS 1.2 and later; the
+/// native provider supports TLS 1.3 only. Native trust uses the Linux PEM bundle or an explicitly configured store.
 ///
 /// WARNING: `insecure_skip_verify` turns verification off. A connection made with it is encrypted but talks to
 /// anyone. It exists to prove that verification is what rejects the connections in this package's tests.
@@ -268,11 +349,12 @@ priv unsafe fn use_identity(ctx: CPtr<SslCtx>, chain: &List<Certificate>, key: &
 /// # use tls
 /// # use tls.{ClientConfig, TlsVersion}
 /// let mut config = ClientConfig.new().unwrap()
-/// config.min_version(TlsVersion.Tls12).unwrap()
+/// config.min_version(TlsVersion.Tls13).unwrap()
 /// assert(!config.skips_verification())
 /// ```
 struct ClientConfig {
     priv ctx: CPtr<SslCtx>,
+    priv native: Option<Heap<NativeConfig>>,
     priv skip_verify: bool,
 }
 
@@ -280,7 +362,9 @@ unsafe ClientConfig : Send {}
 unsafe ClientConfig : Sync {}
 
 ClientConfig {
-    /// A configuration that trusts the system's authorities.
+    /// A configuration that trusts the provider's default authorities. For native TLS, supply a plain PEM CA file
+    /// with `SSL_CERT_FILE`, use the Linux distribution's exported bundle, or use `with_trust` explicitly. Native
+    /// TLS cannot reproduce the Windows or macOS platform trust store; absent a configured bundle it returns an error.
     ///
     /// ```
     /// # use tls
@@ -304,7 +388,13 @@ ClientConfig {
     /// assert(!config.skips_verification())
     /// ```
     fn with_trust(trust: &TrustStore): Result<ClientConfig, TlsError> {
-        if target.os == target.Os.Windows {
+        if features.native_tls13 {
+            let mut native = native_context(false)?
+            (*native).trust = native_apply_trust(trust)?
+            let ctx = unsafe { (&*native) as CPtr<NativeConfig> as CPtr<SslCtx> }
+            return unsafe { Result.Ok(ClientConfig { ctx, native: Option.Some(native), skip_verify: false }) }
+        }
+        if target.os == target.Os.Windows && features.openssl && !features.native_tls13 {
             unsafe {
                 let ctx = new_ctx(false)?
                 match apply_trust(ctx, trust) {
@@ -314,9 +404,9 @@ ClientConfig {
                         return Result.Err(failure)
                     }
                 }
-                Result.Ok(ClientConfig { ctx: ctx, skip_verify: false })
+                Result.Ok(ClientConfig { ctx: ctx, native: Option.None, skip_verify: false })
             }
-        } else if features.openssl {
+        } else if features.openssl && !features.native_tls13 {
             unsafe {
                 let ctx = new_ctx(false)?
                 SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, CPtr.null())
@@ -327,14 +417,15 @@ ClientConfig {
                         return Result.Err(failure)
                     }
                 }
-                Result.Ok(ClientConfig { ctx: ctx, skip_verify: false })
+                Result.Ok(ClientConfig { ctx: ctx, native: Option.None, skip_verify: false })
             }
         } else {
             Result.Err(no_openssl())
         }
     }
 
-    /// The lowest protocol version the client accepts (TLS 1.2 unless raised).
+    /// The lowest protocol version the client accepts (TLS 1.2 unless raised for the platform provider,
+    /// exactly TLS 1.3 for the native provider).
     ///
     /// ```
     /// # use tls
@@ -343,10 +434,14 @@ ClientConfig {
     /// config.min_version(TlsVersion.Tls13).unwrap()
     /// ```
     fn min_version(&mut self, version: TlsVersion): Result<(), TlsError> {
+        if features.native_tls13 {
+            let mut owner = self.native.as_mut().unwrap()
+            return native_version(&mut **owner, true, version)
+        }
         unsafe { set_version(self.ctx, SSL_CTRL_SET_MIN_PROTO_VERSION, version) }
     }
 
-    /// The highest protocol version the client offers.
+    /// The highest protocol version the client offers. The native provider accepts only TLS 1.3.
     ///
     /// ```
     /// # use tls
@@ -355,6 +450,10 @@ ClientConfig {
     /// config.max_version(TlsVersion.Tls13).unwrap()
     /// ```
     fn max_version(&mut self, version: TlsVersion): Result<(), TlsError> {
+        if features.native_tls13 {
+            let mut owner = self.native.as_mut().unwrap()
+            return native_version(&mut **owner, false, version)
+        }
         unsafe { set_version(self.ctx, SSL_CTRL_SET_MAX_PROTO_VERSION, version) }
     }
 
@@ -371,6 +470,10 @@ ClientConfig {
     /// config.alpn(&protocols).unwrap()
     /// ```
     fn alpn(&mut self, protocols: &List<String>): Result<(), TlsError> {
+        if features.native_tls13 {
+            let mut owner = self.native.as_mut().unwrap()
+            return native_alpn(&mut **owner, protocols)
+        }
         unsafe { set_alpn(self.ctx, protocols) }
     }
 
@@ -387,6 +490,10 @@ ClientConfig {
     /// config.client_certificate(&chain, &key).unwrap()
     /// ```
     fn client_certificate(&mut self, chain: &List<Certificate>, key: &PrivateKey): Result<(), TlsError> {
+        if features.native_tls13 {
+            let mut owner = self.native.as_mut().unwrap()
+            return native_identity(&mut **owner, chain, key)
+        }
         unsafe { use_identity(self.ctx, chain, key) }
     }
 
@@ -400,10 +507,16 @@ ClientConfig {
     /// assert(config.skips_verification())
     /// ```
     fn insecure_skip_verify(&mut self) {
-        if target.os == target.Os.Windows {
+        if features.native_tls13 {
+            let mut owner = self.native.as_mut().unwrap()
+            (**owner).verify = false
+            self.skip_verify = true
+            return
+        }
+        if target.os == target.Os.Windows && features.openssl && !features.native_tls13 {
             unsafe { (*(self.ctx as CPtr<WinConfig>)).mode = MODE_SKIP }
             self.skip_verify = true
-        } else if features.openssl {
+        } else if features.openssl && !features.native_tls13 {
             unsafe { SSL_CTX_set_verify(self.ctx, SSL_VERIFY_NONE, CPtr.null()) }
             self.skip_verify = true
         }
@@ -424,9 +537,9 @@ ClientConfig {
 
 ClientConfig : Drop {
     fn drop(&mut self) {
-        if target.os == target.Os.Windows {
+        if target.os == target.Os.Windows && features.openssl && !features.native_tls13 {
             unsafe { config_free(self.ctx as CPtr<WinConfig>) }
-        } else if features.openssl {
+        } else if features.openssl && !features.native_tls13 {
             unsafe {
                 if !self.ctx.is_null() {
                     SSL_CTX_free(self.ctx)
@@ -438,8 +551,9 @@ ClientConfig : Drop {
 
 // ----- the server -----------------------------------------------------------------------------------------------
 
-/// How a server connection is set up: one certificate chain and its key. A server speaks no ALPN and serves one
-/// certificate per configuration (spec/tls.md, TLS8: both need callbacks the C bridge cannot pass).
+/// How a server connection is set up: one certificate chain and its key, optional ALPN selection and optional
+/// mutual TLS. The server selects a configured application protocol offered by the client; it serves one
+/// certificate chain per configuration (spec/tls.md, TLS3, TLS8–TLS9).
 ///
 /// ```
 /// # use tls
@@ -452,6 +566,7 @@ ClientConfig : Drop {
 /// ```
 struct ServerConfig {
     priv ctx: CPtr<SslCtx>,
+    priv native: Option<Heap<NativeConfig>>,
     /// The protocols to choose from by ALPN, for OpenSSL's callback: their length (two bytes, big endian), then the
     /// wire form.
     priv protocols: List<u8>,
@@ -474,7 +589,13 @@ ServerConfig {
     /// let _config = ServerConfig.new(&chain, &key).unwrap()
     /// ```
     fn new(chain: &List<Certificate>, key: &PrivateKey): Result<ServerConfig, TlsError> {
-        if target.os == target.Os.Windows {
+        if features.native_tls13 {
+            let mut native = native_context(true)?
+            native_identity(&mut *native, chain, key)?
+            let ctx = unsafe { (&*native) as CPtr<NativeConfig> as CPtr<SslCtx> }
+            return unsafe { Result.Ok(ServerConfig { ctx, native: Option.Some(native), protocols: List<u8>.new() }) }
+        }
+        if target.os == target.Os.Windows && features.openssl && !features.native_tls13 {
             unsafe {
                 let ctx = new_ctx(true)?
                 match use_identity(ctx, chain, key) {
@@ -484,9 +605,9 @@ ServerConfig {
                         return Result.Err(failure)
                     }
                 }
-                Result.Ok(ServerConfig { ctx: ctx, protocols: List<u8>.new() })
+                Result.Ok(ServerConfig { ctx: ctx, native: Option.None, protocols: List<u8>.new() })
             }
-        } else if features.openssl {
+        } else if features.openssl && !features.native_tls13 {
             unsafe {
                 let ctx = new_ctx(true)?
                 match use_identity(ctx, chain, key) {
@@ -496,7 +617,7 @@ ServerConfig {
                         return Result.Err(failure)
                     }
                 }
-                Result.Ok(ServerConfig { ctx: ctx, protocols: List<u8>.new() })
+                Result.Ok(ServerConfig { ctx: ctx, native: Option.None, protocols: List<u8>.new() })
             }
         } else {
             Result.Err(no_openssl())
@@ -534,9 +655,13 @@ ServerConfig {
     /// }
     /// ```
     fn alpn(&mut self, protocols: &List<String>): Result<(), TlsError> {
-        if target.os == target.Os.Windows {
+        if features.native_tls13 {
+            let mut owner = self.native.as_mut().unwrap()
+            return native_alpn(&mut **owner, protocols)
+        }
+        if target.os == target.Os.Windows && features.openssl && !features.native_tls13 {
             unsafe { set_alpn(self.ctx, protocols) }
-        } else if features.openssl {
+        } else if features.openssl && !features.native_tls13 {
             let wire = alpn_wire(protocols)?
             if wire.len() > 65535 {
                 return Result.Err(TlsError.Config("too many ALPN protocols".to_string()))
@@ -555,7 +680,8 @@ ServerConfig {
         }
     }
 
-    /// The lowest protocol version the server accepts (TLS 1.2 unless raised).
+    /// The lowest protocol version the server accepts (TLS 1.2 unless raised for the platform provider,
+    /// exactly TLS 1.3 for the native provider).
     ///
     /// ```
     /// # use tls
@@ -566,10 +692,14 @@ ServerConfig {
     /// config.min_version(TlsVersion.Tls13).unwrap()
     /// ```
     fn min_version(&mut self, version: TlsVersion): Result<(), TlsError> {
+        if features.native_tls13 {
+            let mut owner = self.native.as_mut().unwrap()
+            return native_version(&mut **owner, true, version)
+        }
         unsafe { set_version(self.ctx, SSL_CTRL_SET_MIN_PROTO_VERSION, version) }
     }
 
-    /// The highest protocol version the server offers.
+    /// The highest protocol version the server offers. The native provider accepts only TLS 1.3.
     ///
     /// ```
     /// # use tls
@@ -580,6 +710,10 @@ ServerConfig {
     /// config.max_version(TlsVersion.Tls13).unwrap()
     /// ```
     fn max_version(&mut self, version: TlsVersion): Result<(), TlsError> {
+        if features.native_tls13 {
+            let mut owner = self.native.as_mut().unwrap()
+            return native_version(&mut **owner, false, version)
+        }
         unsafe { set_version(self.ctx, SSL_CTRL_SET_MAX_PROTO_VERSION, version) }
     }
 
@@ -596,13 +730,20 @@ ServerConfig {
     /// config.require_client_certificate(&roots).unwrap()
     /// ```
     fn require_client_certificate(&mut self, roots: &TrustStore): Result<(), TlsError> {
-        if target.os == target.Os.Windows {
+        if features.native_tls13 {
+            let store = native_apply_trust(roots)?
+            let mut owner = self.native.as_mut().unwrap()
+            (**owner).trust = store
+            (**owner).require_client_cert = true
+            return Result.Ok(())
+        }
+        if target.os == target.Os.Windows && features.openssl && !features.native_tls13 {
             unsafe {
                 apply_trust(self.ctx, roots)?
                 (*(self.ctx as CPtr<WinConfig>)).require_client = 1
             }
             Result.Ok(())
-        } else if features.openssl {
+        } else if features.openssl && !features.native_tls13 {
             unsafe {
                 apply_trust(self.ctx, roots)?
                 SSL_CTX_set_verify(self.ctx, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, CPtr.null())
@@ -616,9 +757,9 @@ ServerConfig {
 
 ServerConfig : Drop {
     fn drop(&mut self) {
-        if target.os == target.Os.Windows {
+        if target.os == target.Os.Windows && features.openssl && !features.native_tls13 {
             unsafe { config_free(self.ctx as CPtr<WinConfig>) }
-        } else if features.openssl {
+        } else if features.openssl && !features.native_tls13 {
             unsafe {
                 if !self.ctx.is_null() {
                     SSL_CTX_free(self.ctx)

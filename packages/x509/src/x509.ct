@@ -38,7 +38,7 @@ use der
 use der.{BitString, DateTime, DerReader, DerWriter, Oid, Tlv, context_tag, der_element}
 use des3
 use ec
-use ec.Curve
+use ec.{Curve, p256_ecdh, p256_generate_secret, p256_public_key}
 use errors
 use errors.X509Error
 use keys

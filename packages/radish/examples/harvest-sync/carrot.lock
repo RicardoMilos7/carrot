@@ -17,6 +17,13 @@ checksum = "sha256:fab88527ca81248de8919c8134581f63056a26146a5998d123392ae7903fc
 dependencies = ["linux", "macos", "windows"]
 
 [[package]]
+name = "charset"
+version = "0.1.0"
+source = "official"
+checksum = "sha256:05f766167b1d1d8af31526788048f909732f6233e6b793068512f094dcda03bc"
+dependencies = []
+
+[[package]]
 name = "collections"
 version = "0.1.0"
 source = "official"
@@ -95,7 +102,7 @@ dependencies = []
 name = "http"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:d37a92f63e65b55557a7e764329429119e0a10a43e3a74aad1c27d5ad81a2669"
+checksum = "sha256:c411b2244a951ee281e06828d41ac80a48533659b9ca471cf3f1ae07b2cf7f5d"
 dependencies = ["proxy", "quic", "tls"]
 
 [[package]]
@@ -181,6 +188,11 @@ checksum = "sha256:ce9fb10a0e8a58ffd29654d2ae7e897d82cf00249a113e2ddb2fabfcbfabb
 dependencies = ["appdirs", "audio", "collections", "datetime", "filelock", "fonts", "gpu", "graphics", "html", "i18n", "images", "javascript", "json", "markdown", "semver", "subprocess", "tempfile", "toml", "unicode", "url", "window", "windows"]
 
 [[package]]
+name = "schannel_link"
+version = "0.1.0"
+dependencies = []
+
+[[package]]
 name = "semver"
 version = "0.1.0"
 source = "official"
@@ -219,8 +231,8 @@ dependencies = ["linux", "macos", "windows"]
 name = "tls"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:a0fc9bb1c1438f287b2007f7b9b8f04c71864f702d4e788d5279bf26baccd7ee"
-dependencies = ["openssl_link"]
+checksum = "sha256:4bf6885112c27b6346d07960c60dbd3aa6fdde9584d081373d154ca418776432"
+dependencies = ["crypto", "openssl_link", "schannel_link", "x509"]
 
 [[package]]
 name = "toml"
@@ -263,6 +275,13 @@ version = "0.1.0"
 source = "official"
 checksum = "sha256:b64bf2c9f45543108be3ed902c25bc41700c59f818f05e67da5fdde2f08f0745"
 dependencies = []
+
+[[package]]
+name = "x509"
+version = "0.1.0"
+source = "official"
+checksum = "sha256:f874193e0fd7207e87cee445aca20149ce8cdd20f828ef8b386f7ac944fa0ad0"
+dependencies = ["charset", "crypto"]
 
 [[package]]
 name = "xml"
