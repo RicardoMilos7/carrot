@@ -814,5 +814,40 @@ fn c_bridge_probe(checker: &mut Checker, root: str, carrot: str, work: str, sani
                 )
             }
         }
+
+        let lifecycle_exe = format("{}/carrot-callback-lifecycle-{}.exe", work, optimized)
+        let mut lifecycle_args = List<String>.from(
+            [
+                "build".to_string(),
+                format("{}/tests/c_bridge/callback_lifecycle.ct", root),
+                "-o".to_string(),
+                lifecycle_exe.clone(),
+            ],
+        )
+        if optimized {
+            lifecycle_args.push("--release".to_string())
+        }
+        if sanitized {
+            lifecycle_args.push("--sanitize=thread".to_string())
+        }
+        let lifecycle_build = run_command(carrot, &lifecycle_args, root, &no_envs, "", 1800)
+        checker.check(
+            lifecycle_build.code == Option.Some(0),
+            format("C bridge: callback lifecycle build failed: {}", output44(&lifecycle_build)).as_str(),
+        )
+        if lifecycle_build.code == Option.Some(0) {
+            let ran = run_command(
+                lifecycle_exe.as_str(),
+                &List<String>.from([library.clone()]),
+                work,
+                &no_envs,
+                "",
+                180,
+            )
+            checker.check(
+                ran.code == Option.Some(0) && out44(&ran).trim() == "callback lifecycle ok",
+                format("C bridge: callback lifecycle probe failed: {}", output44(&ran)).as_str(),
+            )
+        }
     }
 }

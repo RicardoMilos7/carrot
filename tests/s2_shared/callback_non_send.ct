@@ -1,0 +1,15 @@
+//@ compile-fail
+use std.callback.{CallbackContract, register}
+use std.task
+
+fn main() {
+    // Even a registration with a Send state and handle cannot move its erased, potentially
+    // thread-affine stop operation to another task.
+    let registered = unsafe {
+        register(CallbackContract.StopJoins, 7, |_|: Result<i32, i32> { Result.Ok(1) }, |_: &mut i32| {})
+    }.unwrap()
+    let job = || {
+        let _ = registered
+    }
+    task.spawn(job).join() //~ E0280
+}

@@ -1,0 +1,14 @@
+//@ compile-fail
+use std.callback.{CallbackContract, register}
+
+struct RawState {
+    raw: CPtr<i32>,
+}
+
+fn main() {
+    // An unreviewed raw pointer is not thread-safe shared userdata.
+    let state = RawState { raw: unsafe { CPtr.null() } }
+    let _ = unsafe {
+        register(CallbackContract.StopJoins, state, |_|: Result<i32, i32> { Result.Ok(1) }, |_: &mut i32| {}) //~ E0280
+    }
+}

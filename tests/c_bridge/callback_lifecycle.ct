@@ -1,0 +1,180 @@
+// Reviewed asynchronous C callback lifecycle test (#1854).
+use std.atomic.AtomicUsize
+use std.callback.{CallbackContract, CallbackStartError, register, with_userdata}
+use std.dylib.Library
+use std.env
+use std.mem.drop
+use std.sync.Shared
+use std.thread.yield_now
+
+struct AsyncCounts {
+    starts: AtomicUsize,
+    entered: AtomicUsize,
+    completed: AtomicUsize,
+    stopped: AtomicUsize,
+    dropped: AtomicUsize,
+    handles_dropped: AtomicUsize,
+}
+
+AsyncCounts {
+    fn new(): AsyncCounts {
+        AsyncCounts {
+            starts: AtomicUsize.new(0),
+            entered: AtomicUsize.new(0),
+            completed: AtomicUsize.new(0),
+            stopped: AtomicUsize.new(0),
+            dropped: AtomicUsize.new(0),
+            handles_dropped: AtomicUsize.new(0),
+        }
+    }
+}
+
+struct OwnedCallbackState {
+    payload: String,
+    counts: Shared<AsyncCounts>,
+    expected: usize,
+}
+
+OwnedCallbackState : Drop {
+    fn drop(&mut self) {
+        assert_eq(self.counts.get().completed.load(), self.expected)
+        assert_eq(self.counts.get().dropped.fetch_add(1), 0)
+    }
+}
+
+type AsyncStopping = c fn(CPtr<CVoid>): i32
+type AsyncCallback = c fn(CPtr<CVoid>, AsyncStopping, CPtr<CVoid>, u32): ()
+type AsyncStart = c fn(AsyncCallback, CPtr<CVoid>, i32): CPtr<CVoid>
+type AsyncStop = c fn(CPtr<CVoid>): ()
+
+struct AsyncHandle {
+    raw: CPtr<CVoid>,
+    stop: AsyncStop,
+    counts: Shared<AsyncCounts>,
+}
+
+AsyncHandle : Drop {
+    fn drop(&mut self) {
+        unsafe { assert(self.raw.is_null()) }
+        assert_eq(self.counts.get().dropped.load(), 1)
+        assert_eq(self.counts.get().handles_dropped.fetch_add(1), 0)
+    }
+}
+
+fn stop_async_handle(handle: &mut AsyncHandle) {
+    let _ = handle.counts.get().stopped.fetch_add(1)
+    unsafe {
+        (handle.stop)(handle.raw)
+        handle.raw = CPtr.null()
+    }
+}
+
+c fn async_foreign_callback(userdata: CPtr<CVoid>, stopping: AsyncStopping, handle: CPtr<CVoid>, worker: u32) {
+    unsafe {
+        with_userdata(userdata, |state: &OwnedCallbackState| {
+            assert(worker < 2)
+            assert_eq(state.counts.get().dropped.load(), 0)
+            let _ = state.counts.get().entered.fetch_add(1)
+            // Both native workers must be inside the callback, and stay there until the
+            // provider's stop operation signals them. Only then may stop join and release.
+            while state.counts.get().entered.load() < 2 || stopping(handle) == 0 {
+                yield_now()
+            }
+            assert_eq(state.payload.as_str(), "owned concurrent userdata")
+            assert_eq(state.counts.get().dropped.load(), 0)
+            let _ = state.counts.get().completed.fetch_add(1)
+        })
+    }
+}
+
+fn test_callback_registration(library: &Library) {
+    unsafe {
+        let start = library.symbol("async_foreign_start").unwrap() as AsyncStart
+        let stop = library.symbol("async_foreign_stop_join").unwrap() as AsyncStop
+        // The provider's C contract says a successful start owns two worker registrations;
+        // stop signals and joins both, failure leaves no callbacks or retained userdata.
+        for explicit in [true, false] {
+            let counts = Shared.new(AsyncCounts.new())
+            let start_counts = counts.clone()
+            let stop_counts = counts.clone()
+            let mut registered = register(
+                CallbackContract.StopJoins,
+                OwnedCallbackState {
+                    payload: String.from("owned concurrent userdata"),
+                    counts: counts.clone(),
+                    expected: 2,
+                },
+                |raw|: Result<AsyncHandle, i32> {
+                    let _ = start_counts.get().starts.fetch_add(1)
+                    let handle = start(async_foreign_callback, raw, 0)
+                    if handle.is_null() {
+                        Result.Err(1)
+                    } else {
+                        Result.Ok(AsyncHandle { raw: handle, stop: stop, counts: stop_counts.clone() })
+                    }
+                },
+                |handle: &mut AsyncHandle| { stop_async_handle(handle) },
+            ).unwrap()
+            while counts.get().entered.load() < 2 {
+                yield_now()
+            }
+            assert(registered.is_active())
+            assert_eq(counts.get().completed.load(), 0)
+            assert_eq(counts.get().dropped.load(), 0)
+            if explicit {
+                assert(registered.stop())
+                assert(!registered.stop())
+                assert(!registered.is_active())
+                assert_eq(counts.get().dropped.load(), 1)
+            }
+            drop(registered)
+            assert_eq(counts.get().starts.load(), 1)
+            assert_eq(counts.get().entered.load(), 2)
+            assert_eq(counts.get().completed.load(), 2)
+            assert_eq(counts.get().stopped.load(), 1)
+            assert_eq(counts.get().dropped.load(), 1)
+            assert_eq(counts.get().handles_dropped.load(), 1)
+        }
+        // Unsupported contracts do not invoke start. Supported contracts retain their exact
+        // provider error if starting fails, still releasing the owned userdata once.
+        for contract in [CallbackContract.Unknown, CallbackContract.StopOnly, CallbackContract.StopJoins] {
+            let counts = Shared.new(AsyncCounts.new())
+            let start_counts = counts.clone()
+            let rejected = register(
+                contract,
+                OwnedCallbackState { payload: String.from("unused userdata"), counts: counts.clone(), expected: 0 },
+                |raw|: Result<AsyncHandle, i32> {
+                    let _ = start_counts.get().starts.fetch_add(1)
+                    let handle = start(async_foreign_callback, raw, 1)
+                    assert(handle.is_null())
+                    Result.Err(17)
+                },
+                |handle: &mut AsyncHandle| { stop_async_handle(handle) },
+            )
+            match rejected {
+                Result.Err(cause) => {
+                    let expected: CallbackStartError<i32> = if contract == CallbackContract.StopJoins {
+                        CallbackStartError.StartFailed(17)
+                    } else {
+                        CallbackStartError.Unsupported
+                    }
+                    assert_eq(cause, expected)
+                }
+                Result.Ok(_) => panic("unexpected registration success"),
+            }
+            assert_eq(counts.get().starts.load(), if contract == CallbackContract.StopJoins { 1 } else { 0 })
+            assert_eq(counts.get().entered.load(), 0)
+            assert_eq(counts.get().completed.load(), 0)
+            assert_eq(counts.get().stopped.load(), 0)
+            assert_eq(counts.get().dropped.load(), 1)
+            assert_eq(counts.get().handles_dropped.load(), 0)
+        }
+    }
+}
+
+fn main() {
+    let args = env.args()
+    let library = Library.open(args[1].as_str()).unwrap()
+    test_callback_registration(&library)
+    println("callback lifecycle ok")
+}
