@@ -559,7 +559,7 @@ test "hinting configuration preserves embedded masks and is fixed before cache o
 test "Carrot Sans draws missing scripts with system faces in the same line" {
     let font = Font.sans(20.0)
     let system = Font.system(20.0)
-    let samples = [('م', "سلام"), ('漢', "漢字"), ('क', "क्षि"), ('ก', "สวัสดี")]
+    let samples = [('م', "سلام"), ('漢', "漢字"), ('क', "क्षि"), ('ก', "สวัสดี"), ('א', "אב")]
     for (probe, word) in samples {
         if system.has_glyph(probe) {
             assert(font.has_glyph(probe))?
@@ -596,5 +596,21 @@ test "Carrot Sans draws missing scripts with system faces in the same line" {
     if system.has_glyph('क') {
         assert(font.has_glyph('क'))?
         assert_eq(font.shape("क्षि").glyphs.len(), 2)?
+    }
+}
+
+test "Carrot Sans draws Hebrew from a proportional system face instead of Carrot Mono" {
+    let system = Font.system(20.0)
+    if system.has_glyph('א') {
+        let font = Font.sans(20.0)
+        let run = font.shape("אב")
+        assert_eq(run.glyphs.len(), 2)?
+        assert_eq(run.glyphs[0].cluster, 2)?
+        assert_eq(run.glyphs[1].cluster, 0)?
+        for glyph in run.glyphs {
+            assert((glyph.id & 0x40000000) != 0)?
+            assert((glyph.id & 0x80000000) == 0)?
+            assert(!font.rasterize(glyph.id).coverage.is_empty())?
+        }
     }
 }

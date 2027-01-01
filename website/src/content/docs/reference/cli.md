@@ -538,8 +538,9 @@ Use `carrot build --profile <name> -v` to see the level used by each unit.
 Package builds reuse unchanged codegen unit objects under `target/carrot/<profile>/objects/`.
 A shared library also links cached dependency archives when the build settings allow it.
 With `-g`, Carrot keeps separate objects with debug information and relinks on every build
-so the debugger files match the output. Debug builds compile dependency code with source
-locations instead of using the ordinary archives.
+so the debugger files match the output. On macOS the `<output>.dSYM` bundle is written beside the
+output, including a shared library copied to `-o`, with its DWARF file named after the output.
+Debug builds compile dependency code with source locations instead of using the ordinary archives.
 
 A large release program is split into codegen units that compile in parallel. `codegen-units = 1` in a
 `[profile.<name>]` table keeps it whole, which gives the optimizer the most to work with and takes longer to build.

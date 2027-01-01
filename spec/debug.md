@@ -140,6 +140,10 @@ syntax, including `CustomListItems` for `List` and `Map`. The driver also passes
 incremental link (the default with `/DEBUG`) makes a function's address a jump thunk, and the frame table of DBG2
 matches return addresses against real function addresses.
 
+On macOS, `-g` writes `<output>.dSYM` beside the linked executable or shared library with the DWARF file inside
+named after the output. A shared library is linked under `target/carrot/<profile>/bin/` and copied to its output
+path; its `.dSYM` bundle moves beside that copy and renames the DWARF file to the copied library's name.
+
 ## `carrot debug` (issue #574)
 
 **DBG9 — the command.** `carrot debug <target> [-- args]` compiles the target in the selected profile (`dev` by

@@ -2031,7 +2031,7 @@ priv fn shape_text(face: &SfntFace, text: str, rtl: bool): ShapeResult {
 
     // Apply GPOS features.
     let ptags = script_features(face, TAG_GPOS, script)
-    apply_gpos(face, &mut glyphs, &ptags)
+    apply_gpos(face, &mut glyphs, &ptags, rtl)
 
     // Drop hidden default-ignorable glyphs and zero-advance joiner placeholders with no glyph.
     let mut visible = List<WorkGlyph>.new()
@@ -2831,10 +2831,7 @@ priv fn compute_syllables(raw: &List<RawGlyph>): List<u32> {
                 }
             } else if i > 0 && !is_combining(cp) && raw[i - 1].cp != 0x094D {
                 // a new consonant without a preceding virama starts a new syllable
-                // unless the previous character was a mark belonging to the previous syllable
-                if !is_combining(raw[i - 1].cp) {
-                    cur_start = i
-                }
+                cur_start = i
             }
         } else if is_combining(cp) && i > 0 {
             let mut k = cur_start
@@ -3038,6 +3035,15 @@ priv fn shape_indic(face: &SfntFace, glyphs: &mut List<WorkGlyph>, features: &Fe
     }
 }
 
+priv fn is_vertical_gsub_feature(tag: u32): bool {
+    tag == tag4(118, 101, 114, 116) // vert
+        || tag == tag4(118, 114, 116, 50) // vrt2
+        || tag == tag4(118, 107, 114, 110) // vkrn
+        || tag == tag4(118, 112, 97, 108) // vpal
+        || tag == tag4(118, 104, 97, 108) // vhal
+        || tag == tag4(118, 97, 108, 116) // valt
+}
+
 priv fn shape_generic(face: &SfntFace, glyphs: &mut List<WorkGlyph>, features: &FeatureTags) {
     let order = [
         tag4(99, 99, 109, 112), // ccmp
@@ -3065,7 +3071,8 @@ priv fn shape_generic(face: &SfntFace, glyphs: &mut List<WorkGlyph>, features: &
             }
             k += 1
         }
-        if !seen {
+        // Vertical-writing features would replace horizontal punctuation and kana forms.
+        if !seen && !is_vertical_gsub_feature(tag) {
             apply_feature(face, glyphs, features, tag)
         }
         i += 1
@@ -3128,7 +3135,7 @@ priv fn read_value(b: [u8], at: usize, format: u32): (ValueRec, usize) {
     (v, p)
 }
 
-priv fn apply_gpos(face: &SfntFace, glyphs: &mut List<WorkGlyph>, features: &FeatureTags) {
+priv fn apply_gpos(face: &SfntFace, glyphs: &mut List<WorkGlyph>, features: &FeatureTags, rtl: bool) {
     let order = [
         tag4(107, 101, 114, 110), // kern
         tag4(109, 97, 114, 107), // mark
@@ -3143,7 +3150,7 @@ priv fn apply_gpos(face: &SfntFace, glyphs: &mut List<WorkGlyph>, features: &Fea
         if let Option.Some(lookups) = feature_lookups(features, order[oi]) {
             let mut li: usize = 0
             while li < lookups.len() {
-                apply_gpos_lookup(face, glyphs, lookups[li])
+                apply_gpos_lookup(face, glyphs, lookups[li], rtl)
                 li += 1
             }
         }
@@ -3151,7 +3158,7 @@ priv fn apply_gpos(face: &SfntFace, glyphs: &mut List<WorkGlyph>, features: &Fea
     }
 }
 
-priv fn apply_gpos_lookup(face: &SfntFace, glyphs: &mut List<WorkGlyph>, lookup_index: u32) {
+priv fn apply_gpos_lookup(face: &SfntFace, glyphs: &mut List<WorkGlyph>, lookup_index: u32, rtl: bool) {
     let table = match face.table(TAG_GPOS) {
         Option.Some(t) => t,
         Option.None => return,
@@ -3178,7 +3185,7 @@ priv fn apply_gpos_lookup(face: &SfntFace, glyphs: &mut List<WorkGlyph>, lookup_
                 real_type = read_u16(b, sub + 2)
                 real_sub = sub + read_u32(b, sub + 4) as usize
             }
-            applied = apply_gpos_subtable(face, glyphs, i, real_type, real_sub)
+            applied = apply_gpos_subtable(face, glyphs, i, real_type, real_sub, rtl)
             if !applied {
                 si += 1
             }
@@ -3187,7 +3194,14 @@ priv fn apply_gpos_lookup(face: &SfntFace, glyphs: &mut List<WorkGlyph>, lookup_
     }
 }
 
-priv fn apply_gpos_subtable(face: &SfntFace, glyphs: &mut List<WorkGlyph>, at: usize, ltype: u32, sub: usize): bool {
+priv fn apply_gpos_subtable(
+    face: &SfntFace,
+    glyphs: &mut List<WorkGlyph>,
+    at: usize,
+    ltype: u32,
+    sub: usize,
+    rtl: bool,
+): bool {
     if at >= glyphs.len() {
         return false
     }
@@ -3208,9 +3222,9 @@ priv fn apply_gpos_subtable(face: &SfntFace, glyphs: &mut List<WorkGlyph>, at: u
             }
             read_value(b, sub + 8 + (cov as usize) * value_size(vf), vf)
         }
-        glyphs[at].x_adv += v.x_advance
-        glyphs[at].x_off += v.x_place
-        glyphs[at].y_off += v.y_place
+        glyphs[at].x_adv += face.scale_value(v.x_advance)
+        glyphs[at].x_off += face.scale_value(v.x_place)
+        glyphs[at].y_off += face.scale_value(v.y_place)
         true
     } else if ltype == 2 {
         if at + 1 >= glyphs.len() {
@@ -3274,24 +3288,24 @@ priv fn apply_gpos_subtable(face: &SfntFace, glyphs: &mut List<WorkGlyph>, at: u
             }
         }
         if found {
-            glyphs[at].x_adv += v1.x_advance
-            glyphs[at].x_off += v1.x_place
-            glyphs[at].y_off += v1.y_place
-            glyphs[at + 1].x_adv += v2.x_advance
-            glyphs[at + 1].x_off += v2.x_place
-            glyphs[at + 1].y_off += v2.y_place
+            glyphs[at].x_adv += face.scale_value(v1.x_advance)
+            glyphs[at].x_off += face.scale_value(v1.x_place)
+            glyphs[at].y_off += face.scale_value(v1.y_place)
+            glyphs[at + 1].x_adv += face.scale_value(v2.x_advance)
+            glyphs[at + 1].x_off += face.scale_value(v2.x_place)
+            glyphs[at + 1].y_off += face.scale_value(v2.y_place)
             true
         } else {
             false
         }
     } else if ltype == 4 {
-        apply_mark_base(face, glyphs, at, sub)
+        apply_mark_base(face, glyphs, at, sub, rtl)
     } else if ltype == 5 {
         // mark-to-ligature: treat ligature as base using its first anchor
         false
     } else if ltype == 6 {
         // mark-to-mark: attach to previous mark as base
-        apply_mark_base(face, glyphs, at, sub)
+        apply_mark_base(face, glyphs, at, sub, rtl)
     } else if ltype == 8 {
         // chain context positioning: run nested lookups at matched positions
         apply_gpos_context(face, glyphs, at, sub)
@@ -3300,7 +3314,7 @@ priv fn apply_gpos_subtable(face: &SfntFace, glyphs: &mut List<WorkGlyph>, at: u
     }
 }
 
-priv fn apply_mark_base(face: &SfntFace, glyphs: &mut List<WorkGlyph>, at: usize, sub: usize): bool {
+priv fn apply_mark_base(face: &SfntFace, glyphs: &mut List<WorkGlyph>, at: usize, sub: usize, rtl: bool): bool {
     let b = face.bytes.as_slice()
     let format = read_u16(b, sub)
     if format != 1 {
@@ -3344,21 +3358,35 @@ priv fn apply_mark_base(face: &SfntFace, glyphs: &mut List<WorkGlyph>, at: usize
                     found = true
                 }
             }
-            break
+        } else if glyphs[bi].mark {
+            // Other marks stand between a mark and its base.
+            continue
         }
+        break
     }
     if !found {
         return false
     }
-    // account for pen distance from base to mark
+    // Account for the pen distance from base to mark. RTL glyphs are reversed after positioning, so a base's
+    // advance extends to the visual right of its origin and the marks between them precede it visually.
     let mut pen_delta: i32 = 0
-    let mut k = bi
-    while k < at {
-        pen_delta += glyphs[k].x_adv
-        k += 1
+    if rtl {
+        let mut k = bi + 1
+        while k <= at {
+            pen_delta += glyphs[k].x_adv
+            k += 1
+        }
+    } else {
+        let mut k = bi
+        while k < at {
+            pen_delta -= glyphs[k].x_adv
+            k += 1
+        }
     }
-    glyphs[at].x_off = bx - mx - pen_delta
-    glyphs[at].y_off = by - my
+    let base_x_off = if glyphs[bi].mark { glyphs[bi].x_off } else { 0 }
+    let base_y_off = if glyphs[bi].mark { glyphs[bi].y_off } else { 0 }
+    glyphs[at].x_off = face.scale_value(bx - mx) + pen_delta + base_x_off
+    glyphs[at].y_off = face.scale_value(by - my) + base_y_off
     true
 }
 

@@ -3003,11 +3003,15 @@ fn compile_under_policy(
             // library take turns with it until each has its copy. A file system without locks builds as before.
             let _turn = library::staging_lock(&bin, &name).ok();
             write_library(&program, &sources, &loaded, &staged, options, &rust_libs, library.kind, Some(&libraries))?;
-            if staged != output
-                && let Err(e) = std::fs::copy(&staged, &output)
-            {
-                eprintln!("error: cannot write {}: {e}", output.display());
-                return Err(ExitCode::from(2));
+            if staged != output {
+                if let Err(e) = std::fs::copy(&staged, &output) {
+                    eprintln!("error: cannot write {}: {e}", output.display());
+                    return Err(ExitCode::from(2));
+                }
+                if let Err(e) = relocate_dsym(&staged, &output) {
+                    eprintln!("error: {e}");
+                    return Err(ExitCode::from(2));
+                }
             }
         }
         None => write_executable(
@@ -4320,12 +4324,17 @@ fn write_natvis(output: &Path) -> Result<(), String> {
     std::fs::write(&path, NATVIS).map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
+/// The dSYM bundle that belongs to `output`: `<output>.dSYM`.
+fn dsym_path(output: &Path) -> PathBuf {
+    let mut path = output.as_os_str().to_os_string();
+    path.push(".dSYM");
+    PathBuf::from(path)
+}
+
 /// ld64 keeps DWARF out of the executable and writes a debug map instead; `dsymutil` combines the object's DWARF
 /// into `<output>.dSYM`, which is where lldb and other Darwin debuggers read it from.
 fn write_dsym(output: &Path) -> Result<(), String> {
-    let mut dsym = output.as_os_str().to_os_string();
-    dsym.push(".dSYM");
-    let dsym = PathBuf::from(dsym);
+    let dsym = dsym_path(output);
     let out = Command::new("dsymutil").arg(output).arg("-o").arg(&dsym).output().map_err(|e| {
         format!(
             "cannot run `dsymutil`: {e}; source-level debug information on macOS needs the Xcode command-line tools"
@@ -4333,6 +4342,62 @@ fn write_dsym(output: &Path) -> Result<(), String> {
     })?;
     if !out.status.success() {
         return Err(format!("`dsymutil` failed for `{}`:\n{}", output.display(), String::from_utf8_lossy(&out.stderr)));
+    }
+    Ok(())
+}
+
+/// Moves the `.dSYM` bundle beside the staged library to `<output>.dSYM` and names the DWARF file inside it after
+/// `output`, because debuggers look up both the bundle and its DWARF file by the loaded image's name.
+fn relocate_dsym(staged: &Path, output: &Path) -> Result<(), String> {
+    let from = dsym_path(staged);
+    if !from.is_dir() {
+        return Ok(());
+    }
+    let to = dsym_path(output);
+    if from == to {
+        return Ok(());
+    }
+    if to.is_dir() {
+        std::fs::remove_dir_all(&to).map_err(|e| format!("cannot replace {}: {e}", to.display()))?;
+    } else if to.exists() {
+        std::fs::remove_file(&to).map_err(|e| format!("cannot replace {}: {e}", to.display()))?;
+    }
+    if std::fs::rename(&from, &to).is_err() {
+        if let Err(e) = copy_dir_all(&from, &to) {
+            let _ = std::fs::remove_dir_all(&to);
+            return Err(format!("cannot write {}: {e}", to.display()));
+        }
+        let _ = std::fs::remove_dir_all(&from);
+    }
+    let (Some(staged_name), Some(output_name)) = (staged.file_name(), output.file_name()) else {
+        return Ok(());
+    };
+    if staged_name == output_name {
+        return Ok(());
+    }
+    let dwarf = to.join("Contents").join("Resources").join("DWARF");
+    let source = dwarf.join(staged_name);
+    let target = dwarf.join(output_name);
+    if source.exists() {
+        if target.exists() {
+            std::fs::remove_file(&target).map_err(|e| format!("cannot replace {}: {e}", target.display()))?;
+        }
+        std::fs::rename(&source, &target).map_err(|e| format!("cannot rename {}: {e}", source.display()))?;
+    }
+    Ok(())
+}
+
+fn copy_dir_all(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let source = entry.path();
+        let target = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_dir_all(&source, &target)?;
+        } else {
+            std::fs::copy(&source, &target)?;
+        }
     }
     Ok(())
 }
@@ -4736,6 +4801,38 @@ mod tests {
             .filter(|entry| entry.file_name().to_string_lossy().contains(".carrot-tmp-"))
             .collect();
         assert!(leftovers.is_empty(), "temporary executables left behind: {leftovers:?}");
+    }
+
+    #[test]
+    fn a_staged_library_dsym_moves_beside_the_output_with_its_name() {
+        let dir = TempDir::new().unwrap();
+        let staged = dir.path.join("libgreet.dylib");
+        let output = dir.path.join("game.dylib");
+        let staged_bundle = dir.path.join("libgreet.dylib.dSYM");
+        let dwarf = staged_bundle.join("Contents").join("Resources").join("DWARF");
+        std::fs::create_dir_all(&dwarf).unwrap();
+        std::fs::write(dwarf.join("libgreet.dylib"), b"dwarf").unwrap();
+        std::fs::write(staged_bundle.join("Contents").join("Info.plist"), b"plist").unwrap();
+        // An earlier output bundle is replaced whole.
+        let old = dir.path.join("game.dylib.dSYM").join("Contents").join("Resources").join("DWARF");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("stale"), b"stale").unwrap();
+
+        relocate_dsym(&staged, &output).unwrap();
+
+        let bundle = dir.path.join("game.dylib.dSYM");
+        assert!(!staged_bundle.exists(), "the staged bundle must not be left in the target directory");
+        assert_eq!(
+            std::fs::read(bundle.join("Contents").join("Resources").join("DWARF").join("game.dylib")).unwrap(),
+            b"dwarf"
+        );
+        assert!(!bundle.join("Contents").join("Resources").join("DWARF").join("libgreet.dylib").exists());
+        assert!(!bundle.join("Contents").join("Resources").join("DWARF").join("stale").exists());
+        assert_eq!(std::fs::read(bundle.join("Contents").join("Info.plist")).unwrap(), b"plist");
+        // A build without a dSYM (other platforms, or no debug information) leaves nothing behind.
+        let other = dir.path.join("plain");
+        relocate_dsym(&other, &dir.path.join("out")).unwrap();
+        assert!(!dir.path.join("plain.dSYM").exists());
     }
 
     #[test]
