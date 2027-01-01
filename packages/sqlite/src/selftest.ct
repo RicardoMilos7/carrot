@@ -139,6 +139,41 @@ test "transactions commit and roll back" {
     assert_eq(left.int(0).unwrap(), 1)?
 }
 
+test "transaction helper rolls back SQLITE_BUSY commit and manual commit can still retry" {
+    let mut options = Options.new("commit-contention.db")
+    options.busy_timeout = Duration.zero()
+    let mut writer = options.open().unwrap()
+    writer.batch("PRAGMA journal_mode=DELETE; CREATE TABLE items (id INTEGER); INSERT INTO items VALUES (1)").unwrap()
+    let mut reader = options.open().unwrap()
+    // A read transaction holds a shared lock. The writer may obtain a reserved lock, but COMMIT must wait
+    // for the reader under rollback-journal mode. With busy_timeout=0 it fails deterministically and promptly.
+    reader.begin().unwrap()
+    let _ = reader.query("SELECT id FROM items", none().as_slice()).unwrap()
+    let result = db.transaction(&mut writer, |tx| {
+        tx.batch("INSERT INTO items VALUES (2)")?
+        db.ok(42)
+    })
+    let failure = result.unwrap_err()
+    assert_eq(failure.code().as_str(), "5")?
+    assert(!writer.in_transaction())?
+    assert(!writer.is_broken())?
+    assert_eq(reader.query_one("SELECT count(*) FROM items", none().as_slice()).unwrap().int(0).unwrap(), 1)?
+    reader.rollback().unwrap()
+    assert_eq(writer.query_one("SELECT count(*) FROM items", none().as_slice()).unwrap().int(0).unwrap(), 1)?
+
+    // The lower-level API must not inherit the helper's rollback policy: a manual busy commit can be retried.
+    reader.begin().unwrap()
+    let _ = reader.query("SELECT id FROM items", none().as_slice()).unwrap()
+    writer.begin().unwrap()
+    writer.batch("INSERT INTO items VALUES (3)").unwrap()
+    assert_eq(writer.commit().unwrap_err().code().as_str(), "5")?
+    assert(writer.in_transaction())?
+    reader.rollback().unwrap()
+    writer.commit().unwrap()
+    assert(!writer.in_transaction())?
+    assert_eq(writer.query_one("SELECT sum(id) FROM items", none().as_slice()).unwrap().int(0).unwrap(), 4)?
+}
+
 test "a file database is shared by two connections" {
     let path = "shared.db"
     let mut writer = open(path).unwrap()

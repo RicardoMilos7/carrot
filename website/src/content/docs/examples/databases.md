@@ -51,8 +51,15 @@ as `Text`, in the form the server prints them, so nothing is rounded.
 
 ## Transactions
 
-`db.transaction` begins a transaction, runs the closure, and commits when it returns `Ok`. It rolls back when the
-closure returns `Err`.
+`db.transaction` begins a transaction, runs the closure once, and commits when it returns `Ok`. On a closure or
+commit error, it attempts a rollback if the connection still reports an open transaction. A successful cleanup returns
+the original error. If rollback fails or the transaction's state or result is uncertain, it returns
+`DbError.TransactionUncertain`: the accompanying `TransactionFailure` provides the original typed error through
+`original_error()`, an optional rollback error through `cleanup_error()`, and a `reason()` explaining the uncertainty.
+
+Do not automatically retry on such an error, since the original commit could have succeeded. Check or discard the
+connection before reusing it. The helper never repeats the closure. For deliberate commit retries, such as a busy SQLite
+database, use the driver's manual `begin()`, `commit()` and `rollback()` calls instead.
 
 ```carrot
 use db.{Connection, Value}

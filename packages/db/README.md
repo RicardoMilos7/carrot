@@ -28,6 +28,10 @@ What it has:
 - `Value`: `Null`, `Bool`, `Int`, `Float`, `Text`, `Bytes`, and `Value.from` for the common types.
 - `Rows`, `Row` (by index or column name), and `ExecResult` (rows affected, last insert id).
 - `DbError`, one error type for every driver, with `code()`, `is_connection_failure()`, and `is_unique_violation()`.
+- `transaction` runs the callback once and rolls back a still-active transaction after a callback or commit error.
+  If cleanup fails or the result is uncertain, `DbError.TransactionUncertain` retains both the initial error and the
+  optional rollback error. Do not retry an uncertain commit automatically; use manual transaction calls when commit
+  retry is needed.
 - `Session`, `Connection`, and `Connector`: what a pool needs, the SQL interface, and how to open a connection.
 - `Pool` and `PoolConfig`: a generic pool with a size limit, an acquire timeout, idle and lifetime limits, a ping before
   reusing an idle connection, and `reset` (a rollback) when a connection comes back.

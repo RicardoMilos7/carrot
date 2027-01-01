@@ -63,9 +63,15 @@ statement belongs to the connection that prepared it in every one of these proto
 
 - **DB3.** Every driver reports `db.DbError`: `InvalidUrl`, `Connect` (the address and the reason), `Auth`, `Tls`,
   `Server` (the server's code and message), `Protocol`, `Io`, `Timeout`, `Closed`, `NoRows`, `NoColumn`,
-  `ColumnIndex`, `Type`, `Param`, `Unsupported`, and `PoolTimeout`. `code()` is the server's code as text (an
+  `ColumnIndex`, `Type`, `Param`, `Unsupported`, `PoolTimeout`, and `TransactionUncertain(TransactionFailure)`.
+  `TransactionFailure.original_error()` preserves the primary typed error; `cleanup_error()` is an optional
+  typed rollback error, and `reason()` explains why the helper could not confirm a clean transaction outcome.
+  `code()` is the server's code as text (an
   SQLSTATE for PostgreSQL, the error number for MySQL, SQL Server, and MongoDB, the extended result code for SQLite,
-  the first word of a Redis error). `is_connection_failure()` is true for `Connect`, `Io`, `Timeout`, and `Closed`.
+  the first word of a Redis error); for `TransactionUncertain`, it reports the primary error's code.
+  `is_connection_failure()` is true for `Connect`, `Io`, `Timeout`, `Closed`, `Protocol`, `Tls`, and
+  `TransactionUncertain`, which signals the caller must inspect or discard the connection rather than
+  blindly retry the operation.
   `is_unique_violation()` is true for PostgreSQL 23505, MySQL 1062, SQLite 2067 and 1555, SQL Server 2601 and 2627,
   and MongoDB 11000.
 
@@ -76,8 +82,15 @@ statement belongs to the connection that prepared it in every one of these proto
 - **DB5.** `Connection requires Session` is the SQL interface: `execute`, `query`, `batch` (several statements, no
   parameters), `in_transaction`, `begin`, `commit`, `rollback`, `query_one`, and `query_opt`. SQL is passed to the
   server unchanged, with the database's own parameters: `?` for SQLite and MySQL, `$1` for PostgreSQL, `@p1` for SQL
-  Server. `db.transaction(conn, body)` begins, runs `body`, and commits when it returns `Ok` or rolls back when it
-  returns `Err`. `Connector` opens a connection: `type Conn: Session` and `connect`. Each driver's configuration is a
+  Server. `db.transaction(conn, body)` begins, runs `body` once, and commits when it returns `Ok`. On a callback
+  or commit failure, it attempts one rollback if the connection is usable and still reports an open transaction.
+  A failed begin skips the callback and cleans up a transaction it started, never rolling back a transaction which
+  was already active before the failed begin. If the rollback succeeds and the connection is clean, the original
+  failure is returned. A rollback failure, broken connection, unexpected active/inactive state, or lost commit
+  acknowledgement is reported as `TransactionUncertain` (DB3): a rollback cannot prove the result of an
+  unacknowledged or already-ended commit. The callback is not retried. Callers must not end the transaction inside
+  the callback; those wanting commit retry (for example after SQLite's `SQLITE_BUSY`) should use the unchanged
+  lower-level `begin`, `commit` and `rollback` methods. `Connector` opens a connection: `type Conn: Session` and `connect`. Each driver's configuration is a
   `Connector`.
 
 ## The pool (DB6)

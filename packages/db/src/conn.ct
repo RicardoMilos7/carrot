@@ -1,6 +1,6 @@
 // The driver interface (spec/databases.md, DB4 and DB5).
 
-use errors.{DbError}
+use errors.{DbError, TransactionFailure}
 use row.{ExecResult, Row, Rows}
 use value.{Value}
 
@@ -101,8 +101,11 @@ interface Connector {
     fn connect(&self): Result<Self.Conn, DbError>
 }
 
-/// Runs `body` inside a transaction: `begin`, then `commit` when `body` returns `Ok`, and `rollback` when it returns
-/// `Err` (the error is passed on; a failed rollback does not hide it) (DB5).
+/// Runs `body` once inside a transaction: `begin`, then `commit` when `body` returns `Ok`. On a callback or commit
+/// error it attempts to roll back a still-active transaction; a failed begin also cleans up a transaction it started.
+/// A successful cleanup returns the original error. If cleanup fails, the connection is broken, or the transaction's
+/// outcome is unclear, `DbError.TransactionUncertain` retains the typed original error and any rollback error.
+/// Do not end the transaction inside the callback. Use manual `begin`/`commit`/`rollback` for commit retries (DB5).
 ///
 /// ```
 /// # use db.{Connection, DbError, Value}
@@ -115,15 +118,62 @@ interface Connector {
 /// }
 /// ```
 fn transaction<C: Connection, R, F: FnOnce(&mut C): Result<R, DbError>>(conn: &mut C, body: F): Result<R, DbError> {
-    conn.begin()?
-    match body(conn) {
-        Result.Ok(value) => {
-            conn.commit()?
-            Result.Ok(value)
+    let already_active = conn.in_transaction()
+    if let Result.Err(failure) = conn.begin() {
+        // A failed nested BEGIN does not give us ownership of the caller's existing transaction.
+        if already_active {
+            if conn.is_broken() || !conn.in_transaction() || failure.is_connection_failure() {
+                return Result.Err(uncertain(failure, Option.None, "begin failed on an existing transaction"))
+            }
+            return Result.Err(failure)
         }
-        Result.Err(failure) => {
-            let _ = conn.rollback()
-            Result.Err(failure)
+        return Result.Err(cleanup_transaction(conn, failure, false, false))
+    }
+    match body(conn) {
+        Result.Ok(value) => match conn.commit() {
+            Result.Ok(()) => Result.Ok(value),
+            Result.Err(failure) => Result.Err(cleanup_transaction(conn, failure, true, true)),
+        }
+        Result.Err(failure) => Result.Err(cleanup_transaction(conn, failure, true, false)),
+    }
+}
+
+priv fn uncertain(failure: DbError, rollback: Option<DbError>, reason: str): DbError {
+    DbError.TransactionUncertain(TransactionFailure.new(failure, rollback, reason))
+}
+
+// A broken connection's transaction flag is not authoritative, so do not issue more commands on it. If the
+// connection still reports an active transaction, rollback once. If it no longer reports one, there is nothing
+// to roll back and no basis for asserting that a preceding commit did not happen.
+priv fn cleanup_transaction<C: Connection>(
+    conn: &mut C,
+    failure: DbError,
+    was_started: bool,
+    commit_failed: bool,
+): DbError {
+    if conn.is_broken() {
+        return uncertain(failure, Option.None, "connection is broken; rollback was not attempted")
+    }
+    if !conn.in_transaction() {
+        if was_started || failure.is_connection_failure() {
+            return uncertain(failure, Option.None, "no active transaction after failure")
+        }
+        return failure
+    }
+    match conn.rollback() {
+        Result.Err(rollback) => uncertain(failure, Option.Some(rollback), "rollback failed"),
+        Result.Ok(()) => {
+            if conn.is_broken() || conn.in_transaction() {
+                return uncertain(failure, Option.None, "rollback returned success but the connection is not clean")
+            }
+            if commit_failed && failure.is_connection_failure() {
+                return uncertain(
+                    failure,
+                    Option.None,
+                    "commit acknowledgement was lost; rollback cannot prove the outcome",
+                )
+            }
+            failure
         }
     }
 }

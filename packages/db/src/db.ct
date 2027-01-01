@@ -37,7 +37,7 @@ use drift.{
     TableSchema,
 }
 use errors
-use errors.{DbError, io_error}
+use errors.{DbError, TransactionFailure, io_error}
 use migrate
 use migrate.{
     AppliedMigration,
