@@ -56,10 +56,15 @@ Basis ETC1S/UASTC requires the isolated native libktx worker or the optional bro
 Metadata can describe texture types that cannot be rasterized. No decoder
 silently generates missing mips or fetches a provider.
 
+**IP10. Static PNG headers.** The first chunk must be IHDR and it must occur exactly once. The valid bit depths
+are 1, 2, 4, 8 and 16 for grayscale, 1, 2, 4 and 8 for indexed color, and 8 and 16 for RGB, grayscale with
+alpha, and RGBA. Violations of these header rules return `ImageError.InvalidData` before scanline decoding.
+
 ## Verification
 
 `packages/images/src/pipeline_tests.ct` has known answers for the operations, compares every operation on the GPU with
 the CPU (skipped, and reported so, without a GPU), and checks the parameter errors. `tests.ct` covers the functions.
+`packages/images/src/png.ct` tests PNG header validation and the supported color-type and bit-depth combinations.
 
 ## Native Basis failures (#2340)
 
