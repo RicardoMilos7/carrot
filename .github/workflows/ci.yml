@@ -19,7 +19,46 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
+  # Every PR publishes decisions from its complete Git diff, not GitHub's truncated path-filter list.
+  # Other events retain full checks. No compiler is built merely to decide what changed.
+  changes:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      code: ${{ steps.plan.outputs.code }}
+      docs: ${{ steps.plan.outputs.docs }}
+      fuzz: ${{ steps.plan.outputs.fuzz }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Determine required jobs
+        id: plan
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: python3 .github/scripts/ci_plan.py changes
+
+  # Ordinary prose is checked without downloading LLVM or Rust. The README's checked examples, specs,
+  # skills and embedded diagnostic/lint references take the code path when affected.
+  docs:
+    needs: changes
+    if: needs.changes.outputs.docs == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check documentation links
+        run: python3 .github/scripts/ci_plan.py docs
+
   linux:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
     # Each OS runs many small parallel parts, so the slowest part sets the wall-clock time instead of the sum of
     # every step: `lint` (fmt, clippy, the directive and audit checks), `unit` (the Rust tests, docs, and
@@ -1112,7 +1151,8 @@ jobs:
   # This is the standard hosted ARM64 VM, the same label as the native Linux
   # ARM64 release build. Do not start a billable runner if the repo goes private.
   linux-arm64-native:
-    if: github.event.repository.visibility == 'public'
+    needs: changes
+    if: needs.changes.outputs.code == 'true' && github.event.repository.visibility == 'public'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 45
     permissions:
@@ -1178,6 +1218,8 @@ jobs:
   # toolchain (issues #16, #17, #18). Homebrew's LLVM is keg-only, so point inkwell at its prefix and
   # put its llvm-config on PATH for `--link-lib LLVM-C`.
   macos:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: macos-latest
     # Each OS runs many small parallel parts, so the slowest part sets the wall-clock time instead of the sum of
     # every step: `lint` (fmt, clippy, the directive and audit checks), `unit` (the Rust tests, docs, and
@@ -2071,6 +2113,8 @@ jobs:
           target/carrot_test_driver -v --release --repeat 20 s2_io/stress
 
   windows:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: windows-latest
     # Each OS runs many small parallel parts, so the slowest part sets the wall-clock time instead of the sum of
     # every step: `lint` (fmt, clippy, the directive and audit checks), `unit` (the Rust tests, docs, and
@@ -3060,10 +3104,12 @@ jobs:
 
   # Continuous fuzzing (issue #447). Every job replays the committed corpus through
   # `cargo test --workspace`, so a reintroduced panic fails a pull request. This job adds the longer
-  # deterministic session, which is too slow for every push; it runs on the weekly schedule or by hand.
+  # deterministic session, which is too slow for every push; it runs on the weekly schedule, by hand,
+  # or when the CI workflow changes (and on an indeterminate PR diff).
   # The same scheduled run also exercises the structured official-format targets with Clang's runtime.
   fuzz:
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    needs: changes
+    if: needs.changes.outputs.fuzz == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -3191,3 +3237,29 @@ jobs:
           name: fuzz-crashes
           path: fuzz-out/crashes
           if-no-files-found: ignore
+
+  # Always publish one stable required check, even when the OS matrix is not needed.
+  ci-ok:
+    if: always()
+    needs: [changes, docs, linux, linux-arm64-native, macos, windows, fuzz]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify required CI results
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          CODE_NEEDED: ${{ needs.changes.outputs.code }}
+          DOCS_NEEDED: ${{ needs.changes.outputs.docs }}
+          FUZZ_NEEDED: ${{ needs.changes.outputs.fuzz }}
+          PUBLIC_REPO: ${{ github.event.repository.visibility == 'public' }}
+          DOCS_RESULT: ${{ needs.docs.result }}
+          LINUX_RESULT: ${{ needs.linux.result }}
+          ARM_RESULT: ${{ needs.linux-arm64-native.result }}
+          MACOS_RESULT: ${{ needs.macos.result }}
+          WINDOWS_RESULT: ${{ needs.windows.result }}
+          FUZZ_RESULT: ${{ needs.fuzz.result }}
+        run: python3 .github/scripts/ci_plan.py verify-ci

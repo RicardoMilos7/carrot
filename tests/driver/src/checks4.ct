@@ -17,6 +17,7 @@ use harness.{
     run_command,
     split_words,
     text_lines,
+    which,
     workflow_job_block,
 }
 
@@ -292,14 +293,10 @@ fn check_bench_regression_ci(problems: &mut List<String>, job: str, block: str) 
 }
 
 fn check_fuzz_job(problems: &mut List<String>, block: str) {
-    let mut limited = false
-    for line in lines_of(block) {
-        if line.starts_with("    if:") && (line.contains("schedule") || line.contains("workflow_dispatch")) {
-            limited = true
-        }
-    }
-    if !limited {
-        problems.push("ci.yml: fuzz job: not limited to the schedule or a manual run".to_string())
+    // The planner keeps ordinary pushes/PRs off the long fuzz lane but runs it on schedule, manual runs,
+    // CI workflow edits and indeterminate diffs. The planner tests below exercise all of these paths.
+    if !has_exact_line(block, "    if: needs.changes.outputs.fuzz == 'true'") {
+        problems.push("ci.yml: fuzz job: not gated by the tested fuzz plan".to_string())
     }
     if !block.contains("cargo test -p carrot_fuzz") {
         problems.push("ci.yml: fuzz job: does not replay the corpus with cargo test -p carrot_fuzz".to_string())
@@ -403,6 +400,127 @@ fn walk_ct_files(directory: str): List<String> {
     out
 }
 
+// #1459: ensure the cheap PR classification and the stable result check are actually connected to every
+// existing matrix job. The offline Python tests cover the diff and result semantics independently of YAML.
+fn check_path_gates(problems: &mut List<String>, root: str, workflow: &String) {
+    let changes = workflow_job_block(workflow, "changes")
+    let docs = workflow_job_block(workflow, "docs")
+    let result = workflow_job_block(workflow, "ci-ok")
+    for line in [
+        "    runs-on: ubuntu-24.04",
+        "          fetch-depth: 0",
+        "          persist-credentials: false",
+        "        id: plan",
+        r#"      code: ${{ steps.plan.outputs.code }}"#,
+        r#"      docs: ${{ steps.plan.outputs.docs }}"#,
+        r#"      fuzz: ${{ steps.plan.outputs.fuzz }}"#,
+        r#"          PR_BASE: ${{ github.event.pull_request.base.sha }}"#,
+        r#"          PR_HEAD: ${{ github.event.pull_request.head.sha }}"#,
+        "        run: python3 .github/scripts/ci_plan.py changes",
+    ] {
+        if !has_exact_line(changes.as_str(), line) {
+            problems.push(format("ci.yml: changes job: missing {}", line))
+        }
+    }
+    for (job, gate) in [
+        ("docs", "    if: needs.changes.outputs.docs == 'true'"),
+        ("linux", "    if: needs.changes.outputs.code == 'true'"),
+        (
+            "linux-arm64-native",
+            "    if: needs.changes.outputs.code == 'true' && github.event.repository.visibility == 'public'",
+        ),
+        ("macos", "    if: needs.changes.outputs.code == 'true'"),
+        ("windows", "    if: needs.changes.outputs.code == 'true'"),
+        ("fuzz", "    if: needs.changes.outputs.fuzz == 'true'"),
+    ] {
+        let block = workflow_job_block(workflow, job)
+        if !has_exact_line(block.as_str(), "    needs: changes") || !has_exact_line(block.as_str(), gate) {
+            problems.push(format("ci.yml: {} job is not gated by the changes job", job))
+        }
+    }
+    if !has_exact_line(docs.as_str(), "        run: python3 .github/scripts/ci_plan.py docs")
+        || docs.contains("rustup toolchain install")
+        || docs.contains("cargo build")
+        || docs.contains("Install LLVM") {
+        problems.push(
+            "ci.yml: ordinary documentation checks must not install LLVM/Rust or build the compiler".to_string(),
+        )
+    }
+    for line in [
+        "    if: always()",
+        "    needs: [changes, docs, linux, linux-arm64-native, macos, windows, fuzz]",
+        r#"          CHANGES_RESULT: ${{ needs.changes.result }}"#,
+        r#"          CODE_NEEDED: ${{ needs.changes.outputs.code }}"#,
+        r#"          DOCS_NEEDED: ${{ needs.changes.outputs.docs }}"#,
+        r#"          FUZZ_NEEDED: ${{ needs.changes.outputs.fuzz }}"#,
+        r#"          PUBLIC_REPO: ${{ github.event.repository.visibility == 'public' }}"#,
+        r#"          DOCS_RESULT: ${{ needs.docs.result }}"#,
+        r#"          LINUX_RESULT: ${{ needs.linux.result }}"#,
+        r#"          ARM_RESULT: ${{ needs.linux-arm64-native.result }}"#,
+        r#"          MACOS_RESULT: ${{ needs.macos.result }}"#,
+        r#"          WINDOWS_RESULT: ${{ needs.windows.result }}"#,
+        r#"          FUZZ_RESULT: ${{ needs.fuzz.result }}"#,
+        "        run: python3 .github/scripts/ci_plan.py verify-ci",
+    ] {
+        if !has_exact_line(result.as_str(), line) {
+            problems.push(format("ci.yml: ci-ok job: missing {}", line))
+        }
+    }
+    let website = read_text(ci_join(root, ".github/workflows/website.yml").as_str())
+    let web_changes = workflow_job_block(&website, "changes")
+    let web_build = workflow_job_block(&website, "build")
+    let web_result = workflow_job_block(&website, "website-ok")
+    for spec in [
+        (&web_changes, "          fetch-depth: 0"),
+        (&web_changes, "          persist-credentials: false"),
+        (&web_changes, "        id: plan"),
+        (&web_changes, r#"      website: ${{ steps.plan.outputs.website }}"#),
+        (&web_changes, r#"          PR_BASE: ${{ github.event.pull_request.base.sha }}"#),
+        (&web_changes, r#"          PR_HEAD: ${{ github.event.pull_request.head.sha }}"#),
+        (&web_changes, "        run: python3 .github/scripts/ci_plan.py changes"),
+        (&web_build, "    needs: changes"),
+        (&web_build, "    if: needs.changes.outputs.website == 'true'"),
+        (&web_result, "    if: always()"),
+        (&web_result, "    needs: [changes, build, deploy]"),
+        (&web_result, r#"          CHANGES_RESULT: ${{ needs.changes.result }}"#),
+        (&web_result, r#"          WEBSITE_NEEDED: ${{ needs.changes.outputs.website }}"#),
+        (&web_result, r#"          BUILD_RESULT: ${{ needs.build.result }}"#),
+        (
+            &web_result,
+            r#"          PUBLISH_NEEDED: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}"#,
+        ),
+        (&web_result, r#"          DEPLOY_RESULT: ${{ needs.deploy.result }}"#),
+        (&web_result, "        run: python3 .github/scripts/ci_plan.py verify-website"),
+    ] {
+        if !has_exact_line(spec.0.as_str(), spec.1) {
+            problems.push(format("website.yml: missing path-aware gating: {}", spec.1))
+        }
+    }
+    for (name, text) in [("ci.yml", workflow.as_str()), ("website.yml", website.as_str())] {
+        let header = match text.find_str("\njobs:") {
+            Option.Some(at) => text.get(0, at).unwrap(),
+            Option.None => text,
+        }
+        if !has_exact_line(header, "  pull_request:") || header.contains("paths:") || header.contains("paths-ignore:") {
+            problems.push(format("{}: workflow-level path filtering would leave its stable PR check pending", name))
+        }
+    }
+    let mut python = which("python3")
+    if python.is_empty() {
+        python = which("python")
+    }
+    if python.is_empty() {
+        problems.push("check_ci: Python 3 is required to exercise the CI path planner".to_string())
+    } else {
+        let script = ci_join(root, "tests/test_ci_plan.py")
+        let args = List<String>.from(["-B".to_string(), script])
+        let tested = run_command(python.as_str(), &args, root, &List<String>.new(), "", 120)
+        if tested.code != Option.Some(0) {
+            problems.push(format("CI path planner regression tests failed:\n{}\n{}", tested.stdout, tested.stderr))
+        }
+    }
+}
+
 /// `check_ci`: the workflow still covers everything the project requires.
 fn check_ci(_args: &List<String>): i32 {
     let root = repo_root()
@@ -414,6 +532,7 @@ fn check_ci(_args: &List<String>): i32 {
         return 1
     }
     let text = read_text(workflow_path.as_str())
+    check_path_gates(&mut problems, root.as_str(), &text)
     let cargo_toml = read_text(ci_join(root.as_str(), "Cargo.toml").as_str())
     match cargo_toml.find_str("[profile.ci]") {
         Option.Some(at) => {
