@@ -1,14 +1,25 @@
 //! Built-in sfnt shaping checks against the original `shaping_fixture.ttf`.
 
-priv use fonts.Font
+priv use sfnt.{SfntFace, ShapeResult}
 
-priv fn fixture(): Font {
-    Font.from_bytes(embed("shaping_fixture.ttf"), 25.0).unwrap()
+priv fn fixture(): SfntFace {
+    SfntFace.open(embed("shaping_fixture.ttf"), 25 * 64, 0).unwrap()
+}
+
+// Position relative to the line start in 26.6 pixel units.
+priv fn glyph_x(run: &ShapeResult, at: usize): i32 {
+    let mut pen: i32 = 0
+    let mut i: usize = 0
+    while i < at {
+        pen += run.glyphs[i].dx
+        i += 1
+    }
+    pen + run.glyphs[at].x_offset
 }
 
 test "built-in shaper skips vertical features and keeps other active GSUB features" {
-    let font = fixture()
-    let run = font.shape("中，文。")
+    let face = fixture()
+    let run = face.shape("中，文。", false)
     assert_eq(run.glyphs.len(), 4)?
     // mset still applies, while vert must not replace horizontal punctuation.
     assert_eq(run.glyphs[0].id, 12)?
@@ -18,59 +29,61 @@ test "built-in shaper skips vertical features and keeps other active GSUB featur
 }
 
 test "built-in GPOS scales design units into 26.6 pixels" {
-    let font = fixture()
-    let kern = font.shape("AV")
-    assert_eq(kern.width, 22.5)?
-    assert_eq(kern.glyphs[0].advance, 10.0)?
-    assert_eq(kern.glyphs[1].x, 10.0)?
-    let mark = font.shape("A\u{301}")
-    assert_eq(mark.glyphs[1].x, 6.25)?
-    assert_eq(mark.glyphs[1].y, -12.5)?
-    assert_eq(font.shape("B\u{301}").glyphs[1].x, 7.5)?
+    let face = fixture()
+    let kern = face.shape("AV", false)
+    assert_eq(kern.width, 1440)?
+    assert_eq(kern.glyphs[0].dx, 640)?
+    assert_eq(kern.glyphs[0].x_offset, 0)?
+    assert_eq(kern.glyphs[1].dx, 800)?
+    let mark = face.shape("A\u{301}", false)
+    assert_eq(glyph_x(&mark, 1), 400)?
+    assert_eq(mark.glyphs[1].y_offset, 800)?
+    let other = face.shape("B\u{301}", false)
+    assert_eq(glyph_x(&other, 1), 480)?
 }
 
 test "mark attachment stops at an uncovered base and still crosses intervening marks" {
-    let font = fixture()
+    let face = fixture()
     // C is not in the base coverage, so the acute must not reach back to A.
-    let uncovered = font.shape("AC\u{301}")
-    assert_eq(uncovered.glyphs[2].x, 25.0)?
-    assert_eq(uncovered.glyphs[2].y, 0.0)?
+    let uncovered = face.shape("AC\u{301}", false)
+    assert_eq(glyph_x(&uncovered, 2), 1600)?
+    assert_eq(uncovered.glyphs[2].y_offset, 0)?
     // The acute stands between the diaeresis and A, and is skipped for both marks.
-    let stacked = font.shape("A\u{301}\u{308}")
-    assert_eq(stacked.glyphs[1].x, 6.25)?
-    assert_eq(stacked.glyphs[2].x, 6.25)?
-    assert_eq(stacked.glyphs[2].y, -12.5)?
+    let stacked = face.shape("A\u{301}\u{308}", false)
+    assert_eq(glyph_x(&stacked, 1), 400)?
+    assert_eq(glyph_x(&stacked, 2), 400)?
+    assert_eq(stacked.glyphs[2].y_offset, 800)?
 }
 
 test "mark to mark includes the offset of the mark underneath" {
-    let font = fixture()
-    let run = font.shape("A\u{301}\u{302}")
-    assert_eq(run.glyphs[1].x, 6.25)?
-    assert_eq(run.glyphs[1].y, -12.5)?
-    assert_eq(run.glyphs[2].x, 8.75)?
-    assert_eq(run.glyphs[2].y, -27.5)?
+    let face = fixture()
+    let run = face.shape("A\u{301}\u{302}", false)
+    assert_eq(glyph_x(&run, 1), 400)?
+    assert_eq(run.glyphs[1].y_offset, 800)?
+    assert_eq(glyph_x(&run, 2), 560)?
+    assert_eq(run.glyphs[2].y_offset, 1760)?
 }
 
 test "right to left marks are measured from the reversed visual origin" {
-    let font = fixture()
-    let run = font.shape("\u{633}\u{64E}")
-    assert_eq(run.width, 12.5)?
+    let face = fixture()
+    let run = face.shape("\u{633}\u{64E}", true)
+    assert_eq(run.width, 800)?
     assert_eq(run.glyphs[0].id, 21)?
-    assert_eq(run.glyphs[0].x, 7.5)?
-    assert_eq(run.glyphs[0].y, -10.0)?
+    assert_eq(glyph_x(&run, 0), 480)?
+    assert_eq(run.glyphs[0].y_offset, 640)?
     assert_eq(run.glyphs[1].id, 20)?
-    assert_eq(run.glyphs[1].x, 0.0)?
+    assert_eq(glyph_x(&run, 1), 0)?
 }
 
 test "Devanagari syllables restart at a consonant after a vowel sign" {
-    let font = fixture()
-    let split = font.shape("किति")
+    let face = fixture()
+    let split = face.shape("किति", false)
     assert_eq(split.glyphs.len(), 4)?
     assert_eq(split.glyphs[0].id, 15)?
     assert_eq(split.glyphs[1].id, 14)?
     assert_eq(split.glyphs[2].id, 15)?
     assert_eq(split.glyphs[3].id, 16)?
-    let word = font.shape("चिंतित")
+    let word = face.shape("चिंतित", false)
     assert_eq(word.glyphs.len(), 6)?
     assert_eq(word.glyphs[0].id, 15)?
     assert_eq(word.glyphs[1].id, 18)?
