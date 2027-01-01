@@ -1,5 +1,5 @@
 ---
-title: Use npm, PyPI, Rust, and Maven packages
+title: Use foreign packages
 description: Declare a foreign package, import its generated types, and reproduce the build offline.
 ---
 
@@ -31,7 +31,7 @@ Run it with `carrot run --locked --offline`. If the key and published package na
 
 **Choose the right JavaScript target.** Node and Bun can host native npm calls. A web app selects `wasm32-browser` in the CLI and the editor; it needs browser-compatible modules, not a Node HTTP server. The browser bridge checks values and uses per-instance handles for supported classes. Dispose of live objects when finished. Browser promises complete cooperatively. See [the Express example](https://github.com/RicardoMilos7/carrot/tree/main/examples/foreign-social/express) for the native path in both directions. WASI cannot host any of these registry bridges.
 
-## One manifest model, four runtimes
+## One manifest model, several runtimes
 
 | Registry table | Toolchain and useful starting point |
 | --- | --- |
@@ -39,6 +39,7 @@ Run it with `carrot run --locked --offline`. If the key and published package na
 | `[foreign.pypi]` | Pin a CPython version and choose the import module when it differs from the distribution. Carrot stages verified wheels privately; it doesn't install into system Python. Try [a real Python version object](https://github.com/RicardoMilos7/carrot/tree/main/examples/foreign-social/packaging). |
 | `[foreign.crates]` | Pin `[rust] toolchain`. Explicit `carrot add` generates native Rust bindings; a native build compiles the corresponding shim for selected features; there's no Rust shim for browser or WASI. See [the Rust walkthrough](/guide/rust-interop/). |
 | `[foreign.maven]` | Supply Maven coordinates and select classes on an installed JDK. Verified Kotlin 2.2.21 tooling can retain Kotlin parameter names and nullability. See [the Ktor project](https://github.com/RicardoMilos7/carrot/tree/main/examples/foreign-social/ktor). |
+| `[swift.packages]` | Pin `[swift] toolchain`, install bubblewrap on Linux, and declare a SwiftPM library by verified Git URL or local path. Explicit add and offline editor generation expose typed native methods. See [SwiftPM imports](/guide/language-interop/#add-a-swiftpm-library). |
 
 In the PyPI example, the distribution is named `packaging`; the public `Version` class lives in `packaging.version`:
 

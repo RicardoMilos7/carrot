@@ -1142,9 +1142,9 @@ fn lsp(args: &[String]) -> ExitCode {
         );
     }
     ExitCode::from(if daemon::enabled() {
-        carrot_lsp::serve_stdio_with_seed(daemon::seed)
+        carrot_lsp::serve_stdio_with_foreign_prepare(Some(daemon::seed), foreign::prepare_foreign_editor)
     } else {
-        carrot_lsp::serve_stdio()
+        carrot_lsp::serve_stdio_with_foreign_prepare(None, foreign::prepare_foreign_editor)
     } as u8)
 }
 
@@ -2448,7 +2448,7 @@ pub(crate) fn open_front_end_impl(
         loaded = report_error(load())?;
         phases.mark("foreign dependencies");
     }
-    if let Some(issue) = loaded.foreign.issues.first() {
+    if let Some(issue) = loaded.foreign.issues.iter().find(|issue| issue.code != "foreign-note") {
         let failure = build::Failure::new(Code::FOREIGN_DEPENDENCY, issue.message.clone()).with_manifest(
             issue.manifest.clone(),
             issue.line,

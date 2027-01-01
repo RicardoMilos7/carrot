@@ -224,6 +224,12 @@ enum Msg {
     Json(Json),
     Bad(String),
     Eof,
+    ForeignDone {
+        project: PathBuf,
+        target: String,
+        token: Option<String>,
+        outcome: Result<(), String>,
+    },
     /// A request's deferred work finished.
     Done {
         id: Json,
@@ -291,6 +297,24 @@ pub struct Server {
     pub workspace_symbols_cache: HashMap<String, crate::outline::WorkspaceFileSymbols>,
     /// Monotonic counter bumped whenever a package is touched, for LRU eviction of inactive packages.
     use_tick: u64,
+    foreign_running: bool,
+    foreign_attempts: HashMap<(PathBuf, String), ForeignStamp>,
+}
+
+/// The exact disk metadata that triggered an editor preparation. A failed attempt is not retried until
+/// a manifest, lock or index changed (or the user starts a new server).
+type ForeignStamp = Vec<Option<(u64, std::time::SystemTime)>>;
+fn foreign_stamp(project: &Path, target: &str) -> ForeignStamp {
+    [project.join("carrot.toml"), project.join(foreign_cache::LOCK), foreign_cache::index_path(project, target)]
+        .iter()
+        .map(|p| {
+            let m = std::fs::symlink_metadata(p).ok()?;
+            if !m.is_file() {
+                return None;
+            }
+            Some((m.len(), m.modified().ok()?))
+        })
+        .collect()
 }
 
 /// The files and folders a rename request is about: Carrot sources, and any folder (a module directory).
@@ -389,6 +413,8 @@ impl Server {
             shared_indexes: Rc::new(RefCell::new(HashMap::new())),
             workspace_symbols_cache: HashMap::new(),
             use_tick: 0,
+            foreign_running: false,
+            foreign_attempts: HashMap::new(),
         }
     }
 
@@ -426,6 +452,35 @@ impl Server {
                         Ok(result) => self.send(&rpc::response(id, result)),
                         Err(e) => self.send(&rpc::error_response(id, e.code, e.message)),
                     }
+                }
+                Msg::ForeignDone { project, target, token, outcome } => {
+                    self.foreign_running = false;
+                    self.progress_end(token, if outcome.is_ok() { "done" } else { "failed" });
+                    if let Err(message) = &outcome {
+                        self.log(format!("Foreign binding preparation failed: {message}"));
+                    }
+                    let roots: Vec<_> = self
+                        .packages
+                        .iter()
+                        .filter(|p| p.root == project || p.foreign.aliases.contains_key(&project))
+                        .map(|p| p.root.clone())
+                        .collect();
+                    for root in roots {
+                        if let Some(i) = self.load_package(&root) {
+                            if let Err(message) = &outcome {
+                                for issue in &mut self.packages[i].foreign.issues {
+                                    if issue.code == "foreign-cache"
+                                        && issue.manifest.parent() == Some(project.as_path())
+                                    {
+                                        issue.message =
+                                            format!("{} Foreign background preparation: {message}", issue.message);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let _ = target;
+                    self.maybe_prepare_foreign();
                 }
                 Msg::Eof => return if self.shutdown { 0 } else { 1 },
             }
@@ -905,7 +960,7 @@ impl Server {
         self.completion_docs.retain(|batch| batch.root != root);
         let texts: HashMap<String, String> = self.docs.iter().map(|(k, d)| (k.clone(), d.text.clone())).collect();
         let shared_indexes = self.shared_indexes.clone();
-        match Package::load(root, &texts, || self.project_config(root), shared_indexes) {
+        let result = match Package::load(root, &texts, || self.project_config(root), shared_indexes) {
             Ok(mut package) => {
                 self.broken.remove(root);
                 // A new database counts its revisions from the start again: publish its first analysis.
@@ -938,6 +993,68 @@ impl Server {
                 self.publish_broken(root);
                 None
             }
+        };
+        self.maybe_prepare_foreign();
+        result
+    }
+
+    /// Schedule one bounded static, offline preparation; the request thread never waits for the SDK.
+    fn maybe_prepare_foreign(&mut self) {
+        if self.shutdown || self.foreign_running || self.foreign_attempts.len() >= 256 {
+            return;
+        }
+        let Some(prepare) = crate::FOREIGN_PREPARE.with(|slot| slot.get()) else {
+            return;
+        };
+        let mut candidate = None;
+        for package in &self.packages {
+            // Resolve for the actual per-project configuration, not the global
+            // editor default: another open package may target WebAssembly.
+            let target = package.config.target.unwrap_or_else(Target::host).triple().to_owned();
+            if target != Target::host().triple() {
+                continue;
+            }
+            for issue in &package.foreign.issues {
+                if issue.code != "foreign-cache" {
+                    continue;
+                }
+                let Some(project) = issue.manifest.parent() else {
+                    continue;
+                };
+                if package.foreign.immutable.contains(project) {
+                    continue;
+                }
+                let key = (project.to_owned(), target.clone());
+                let stamp = foreign_stamp(project, &target);
+                if self.foreign_attempts.get(&key) == Some(&stamp) {
+                    continue;
+                }
+                let Ok(manifest) = carrot_query::package::parse_manifest(&issue.manifest) else {
+                    continue;
+                };
+                if manifest.foreign.iter().any(|d| {
+                    d.alias == issue.alias
+                        && d.kind == carrot_query::package::foreign::Kind::SwiftPm
+                        && d.active_on(&target)
+                }) {
+                    candidate = Some((key, stamp));
+                    break;
+                }
+            }
+            if candidate.is_some() {
+                break;
+            }
+        }
+        if let Some(((project, target), stamp)) = candidate {
+            self.foreign_attempts.insert((project.clone(), target.clone()), stamp);
+            self.foreign_running = true;
+            let token = self.progress_begin("carrot foreign", "Preparing offline bindings");
+            let tx = self.tx.clone();
+            std::thread::spawn(move || {
+                let outcome = std::panic::catch_unwind(|| prepare(&project, &target))
+                    .unwrap_or_else(|_| Err("Foreign preparation panicked".into()));
+                let _ = tx.send(Msg::ForeignDone { project, target, token, outcome });
+            });
         }
     }
 

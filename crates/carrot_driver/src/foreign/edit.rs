@@ -43,7 +43,7 @@ fn parse(argv: &[String], add: bool) -> Result<Option<Args>, String> {
         match opt {
             "-h" | "--help" if inline.is_none() => return Ok(None),
             "--foreign" if args.kind.is_none() => {
-                args.kind = Some(Kind::from_name(value()?).ok_or("expected npm, pypi, crates, or maven")?);
+                args.kind = Some(Kind::from_name(value()?).ok_or("expected npm, pypi, crates, maven, or swiftpm")?);
             }
             "--package" if add && args.package.is_none() => args.package = Some(value()?.into()),
             "--version" if add && args.version.is_none() => args.version = Some(value()?.into()),
@@ -94,7 +94,7 @@ fn parse(argv: &[String], add: bool) -> Result<Option<Args>, String> {
         return Err(format!("`{alias}` is not a Carrot module identifier"));
     }
     if args.kind.is_none() {
-        return Err("select a registry with --foreign npm|pypi|crates|maven".into());
+        return Err("select a registry with --foreign npm|pypi|crates|maven|swiftpm".into());
     }
     if add && args.version.is_none() {
         return Err("give a version requirement with --version".into());
@@ -203,10 +203,15 @@ pub(crate) fn run(argv: &[String], add: bool) -> ExitCode {
             && args.kind == Some(Kind::Crates)
             && target == Target::host()
             && manifest.foreign.iter().any(|d| d.alias == alias && d.active_on(target.triple()));
+        let explicit_native_swift = add
+            && args.kind == Some(Kind::SwiftPm)
+            && target == Target::host()
+            && manifest.foreign.iter().any(|d| d.alias == alias && d.active_on(target.triple()));
         let edit = Edit {
             before: &before,
             after: proposed.as_bytes(),
             trusted_rust_alias: explicit_native_rust.then_some(alias),
+            trusted_swift_alias: explicit_native_swift.then_some(alias),
         };
         let outcome = prepare_or_edit(&project, &manifest, target.triple(), mode, Some(edit), resolve_provider)?;
         if add && args.kind == Some(Kind::Crates) {

@@ -309,6 +309,15 @@ nearest-wins, exclusions, variant selection, and bounded XML. The opt-in
 [Ktor example](../examples/foreign-social/ktor/README.md) checks a real loopback
 HTTP server and records separate build timings.
 
+The SwiftPM integration gate uses a separately installed Swift 6.4.4 toolchain and
+bubblewrap on native Linux x86-64: `python3 tests/check_swiftpm_deps.py --swift /absolute/path/to/swift`.
+The Rust unit fixtures cover manifest restrictions, semantic version ranges, exact
+revision pins and an actual confined manifest. The driver fixture exercises
+local path and Git dependencies, transitive sources, cached locked/offline builds,
+real typed native calls, refused plugin/binary/unsafe settings, and background
+loading in a live LSP without a prior application build (FD1–FD7). The gate is
+opt-in; missing Swift is not reported as a successful runtime test.
+
 CI runs every finished milestone in both profiles, so a milestone is done only when its folder passes in debug and
 release. The release run skips tests marked `//@ debug-only`, and a debug run skips tests marked `//@ release-only`.
 The `carrot test` features themselves (attributes,

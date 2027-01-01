@@ -22,8 +22,10 @@ mod maven;
 mod npm;
 mod prepare_txn;
 mod pypi;
+mod swiftpm;
 use prepare_txn::{Change, ProjectPlan, Refresh, read_optional};
 
+#[derive(Clone, Copy)]
 pub(super) struct Context<'a> {
     pub project: &'a Path,
     /// Stable content namespace for this declaration and target beneath the project cache.
@@ -37,6 +39,7 @@ pub(super) struct Context<'a> {
     pub rust_toolchain: Option<&'a str>,
     /// Permits native Rust documentation/proc macro/build-script execution for this specific crate.
     pub generate_rust: bool,
+    pub generate_swift: bool,
     /// Permits native compilation of linkable adapters for an explicit build, not check/fetch/add.
     pub build: bool,
     pub release: bool,
@@ -58,6 +61,7 @@ pub(super) struct Prepared {
     pub origin: Option<String>,
     pub origins: Vec<Origin>,
     pub diagnostic_note: Option<String>,
+    pub warning_note: Option<String>,
     pub inputs: Vec<PathBuf>,
     pub link_libs: Vec<String>,
     pub link_workspaces: Vec<crate::TempDir>,
@@ -430,6 +434,7 @@ fn resolve_provider(dep: &Dependency, context: &Context<'_>) -> Result<Prepared,
         Kind::Pypi => pypi::prepare(dep, context),
         Kind::Crates => crates::prepare(dep, context),
         Kind::Maven => maven::prepare(dep, context),
+        Kind::SwiftPm => swiftpm::prepare(dep, context),
     }
 }
 
@@ -442,12 +447,43 @@ pub(super) fn prepare_project(
     prepare_with(project, manifest, target, mode, resolve_provider)
 }
 
+/// Prepare cached/local Swift source bindings without blocking the LSP request
+/// worker. The callback never executes a registry Rust build script and never
+/// links an application or shim. Swift manifest and module discovery are confined.
+pub(super) fn prepare_foreign_editor(project: &Path, target: &str) -> Result<(), String> {
+    let manifest = carrot_query::package::parse_manifest(&project.join("carrot.toml"))?;
+    if target != carrot_tir::target::Target::host().triple()
+        || !manifest.foreign.iter().any(|d| d.kind == Kind::SwiftPm && d.active_on(target))
+    {
+        return Err("no native SwiftPM declaration for this editor target".into());
+    }
+    let mode =
+        Mode { offline: true, locked: false, build: false, release: false, sync_native: false, immutable: false };
+    let provider = |dep: &Dependency, cx: &Context<'_>| {
+        if dep.kind == Kind::SwiftPm {
+            let native = Context { generate_swift: true, ..*cx };
+            return swiftpm::prepare(dep, &native);
+        }
+        resolve_provider(dep, cx)
+    };
+    let Some(plan) = stage_project(project, &manifest, target, mode, None, provider)? else {
+        return Ok(());
+    };
+    let native = carrot_pkg::resolve::plan_sync(
+        project,
+        None,
+        carrot_pkg::resolve::Mode { locked: false, offline: true, quiet: true },
+    )?;
+    prepare_txn::publish(vec![plan], Some(native)).map(|_| ())
+}
+
 #[derive(Clone, Copy)]
 struct Edit<'a> {
     before: &'a [u8],
     after: &'a [u8],
     /// Grant generation only for the crate selected by an explicit native `carrot add --foreign crates`.
     trusted_rust_alias: Option<&'a str>,
+    trusted_swift_alias: Option<&'a str>,
 }
 
 fn prepare_with(
@@ -596,6 +632,8 @@ fn stage_project(
             rust_toolchain: authoritative.rust.toolchain.as_deref(),
             generate_rust: dep.kind == Kind::Crates
                 && (mode.build || edit.is_some_and(|e| e.trusted_rust_alias == Some(dep.alias.as_str()))),
+            generate_swift: dep.kind == Kind::SwiftPm
+                && (mode.build || edit.is_some_and(|e| e.trusted_swift_alias == Some(dep.alias.as_str()))),
             build: mode.build,
             release: mode.release,
         };
@@ -634,6 +672,9 @@ fn stage_project(
         if let Some(note) = prepared.diagnostic_note {
             module.set("note", note.as_str());
             outcome.notes.push((path.clone(), dep.line, note));
+        }
+        if let Some(note) = prepared.warning_note {
+            module.set("warning", note.as_str());
         }
         if !prepared.origins.is_empty() {
             let origins = encode_origins(prepared.origins, &target_cache, &dep.alias).map_err(prefix)?;
@@ -828,6 +869,25 @@ pub(super) fn prepare_workspace(
                     ),
                 )
                 .with_manifest(path, dep.line, "native Rust build requested here")
+                .with_note(format!(
+                    "name `{}` in the entry package's [build] allow to grant native compilation",
+                    pkg.name
+                )));
+            }
+            if may_build
+                && i != workspace.entry_package
+                && !entry.build_allow.contains(&pkg.name)
+                && let Some(dep) =
+                    manifest.foreign.iter().find(|dep| dep.kind == Kind::SwiftPm && dep.active_on(target))
+            {
+                return Err(crate::build::Failure::new(
+                    Code::BUILD_CONFIG,
+                    format!(
+                        "native SwiftPM dependencies of Carrot dependency `{}` are not trusted by the entry package",
+                        pkg.name
+                    ),
+                )
+                .with_manifest(path, dep.line, "native SwiftPM build requested here")
                 .with_note(format!(
                     "name `{}` in the entry package's [build] allow to grant native compilation",
                     pkg.name
@@ -1252,7 +1312,14 @@ mod tests {
         let before = fs::read(&path).unwrap();
         let proposed = format!("{}\n[foreign.npm]\nkit = \"1\"\n", std::str::from_utf8(&before).unwrap());
         let next = carrot_query::package::parse_manifest_text(&proposed, &path).unwrap();
-        let edit = || Some(Edit { before: &before, after: proposed.as_bytes(), trusted_rust_alias: None });
+        let edit = || {
+            Some(Edit {
+                before: &before,
+                after: proposed.as_bytes(),
+                trusted_rust_alias: None,
+                trusted_swift_alias: None,
+            })
+        };
         let result = prepare_or_edit(&p.path, &next, LINUX, MODE, edit(), |_, _| Err("integrity mismatch".into()));
         assert!(result.err().unwrap().contains("integrity mismatch"));
         assert_eq!(fs::read(&path).unwrap(), before);
@@ -1262,7 +1329,12 @@ mod tests {
         assert!(p.path.join(LOCK).is_file());
 
         let removed = carrot_query::package::parse_manifest_text(std::str::from_utf8(&before).unwrap(), &path).unwrap();
-        let remove = Some(Edit { before: proposed.as_bytes(), after: &before, trusted_rust_alias: None });
+        let remove = Some(Edit {
+            before: proposed.as_bytes(),
+            after: &before,
+            trusted_rust_alias: None,
+            trusted_swift_alias: None,
+        });
         prepare_or_edit(&p.path, &removed, LINUX, MODE, remove, |_, _| unreachable!()).unwrap();
         assert_eq!(fs::read(path).unwrap(), before);
         assert!(read_lock(&fs::read(p.path.join(LOCK)).unwrap()).unwrap().is_empty());
@@ -1278,7 +1350,12 @@ mod tests {
             std::str::from_utf8(&before).unwrap()
         );
         let next = carrot_query::package::parse_manifest_text(&proposed, &path).unwrap();
-        let edit = Some(Edit { before: &before, after: proposed.as_bytes(), trusted_rust_alias: None });
+        let edit = Some(Edit {
+            before: &before,
+            after: proposed.as_bytes(),
+            trusted_rust_alias: None,
+            trusted_swift_alias: None,
+        });
         let result = prepare_or_edit(&p.path, &next, LINUX, Mode { sync_native: true, ..MODE }, edit, mock);
         assert!(result.err().unwrap().contains("no-such-package"));
         assert_eq!(fs::read(path).unwrap(), before);
@@ -1303,7 +1380,14 @@ mod tests {
         let index_before = fs::read(&index).unwrap();
         let after = format!("{}\nnew_crate = \"2\"\n", std::str::from_utf8(&before).unwrap());
         let next = carrot_query::package::parse_manifest_text(&after, &path).unwrap();
-        let edit = || Some(Edit { before: &before, after: after.as_bytes(), trusted_rust_alias: Some("new_crate") });
+        let edit = || {
+            Some(Edit {
+                before: &before,
+                after: after.as_bytes(),
+                trusted_rust_alias: Some("new_crate"),
+                trusted_swift_alias: None,
+            })
+        };
         let result = prepare_or_edit(&p.path, &next, target, MODE, edit(), |dep, cx| {
             assert!(!cx.build);
             assert_eq!(cx.generate_rust, dep.alias == "new_crate");

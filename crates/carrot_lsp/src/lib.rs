@@ -46,8 +46,9 @@ pub mod rpc {
 pub use edit::{TOKEN_MODIFIERS, TOKEN_TYPES};
 pub use server::serve;
 
-type SeedLookup = fn(&std::path::Path) -> Option<std::path::PathBuf>;
+pub type SeedLookup = fn(&std::path::Path) -> Option<std::path::PathBuf>;
 thread_local! {
+    static FOREIGN_PREPARE: std::cell::Cell<Option<ForeignPrepare>> = const { std::cell::Cell::new(None) };
     static SEED: std::cell::Cell<Option<SeedLookup>> = const { std::cell::Cell::new(None) };
 }
 
@@ -66,4 +67,15 @@ pub fn serve_stdio_with_seed(lookup: SeedLookup) -> i32 {
 /// Runs the server on the process's standard input and output. Returns the exit code.
 pub fn serve_stdio() -> i32 {
     serve(Box::new(std::io::stdin()), Box::new(std::io::stdout()))
+}
+
+/// Driver-provided static offline preparation. The standalone frontend never launches tools itself.
+pub type ForeignPrepare = fn(&std::path::Path, &str) -> Result<(), String>;
+pub fn serve_stdio_with_foreign_prepare(seed: Option<SeedLookup>, prepare: ForeignPrepare) -> i32 {
+    FOREIGN_PREPARE.with(|slot| {
+        let prior = slot.replace(Some(prepare));
+        let result = seed.map_or_else(serve_stdio, serve_stdio_with_seed);
+        slot.set(prior);
+        result
+    })
 }

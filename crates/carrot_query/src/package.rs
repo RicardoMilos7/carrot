@@ -900,6 +900,7 @@ fn implicit_uses_with(
             Kind::Pypi => &["python"],
             Kind::Maven => &["kotlin"],
             Kind::Crates => &[],
+            Kind::SwiftPm => &["json"],
         };
         used.extend(adapters.iter().map(|name| (*name).to_string()));
     }
@@ -2548,6 +2549,7 @@ pub fn parse_manifest_text(text: &str, path: &Path) -> Result<Manifest, String> 
     let mut lint: Vec<(String, String, usize)> = Vec::new();
     let mut lib: Vec<(String, String, usize)> = Vec::new();
     let mut rust = RustConfig::default();
+    let mut swift_toolchain: Option<String> = None;
     let mut foreign: Vec<foreign::Dependency> = Vec::new();
     // Each dependency name with the line it was declared on: a name is declared once per manifest (PKG25).
     let mut declared: Vec<(String, usize)> = Vec::new();
@@ -2614,6 +2616,9 @@ pub fn parse_manifest_text(text: &str, path: &Path) -> Result<Manifest, String> 
                     "foreign.pypi",
                     "foreign.crates",
                     "foreign.maven",
+                    "swift",
+                    "swift.packages",
+                    "foreign.swiftpm",
                     "fmt",
                     "test",
                     "workspace",
@@ -2943,6 +2948,18 @@ pub fn parse_manifest_text(text: &str, path: &Path) -> Result<Manifest, String> 
             }
             // The keys and values of `[lib]` are checked by the driver, which reports E0265 (`spec/library.md`).
             "lib" => lib.push((key.to_string(), value.to_string(), index + 1)),
+            "swift" => {
+                if key != "toolchain" || swift_toolchain.is_some() {
+                    return Err(format!("{}: [swift] requires one exact toolchain key", where_()));
+                }
+                let pin = parse_string(value).map_err(|e| format!("{}: {e}", where_()))?;
+                if !crate::semver::Version::parse(&pin)
+                    .is_ok_and(|v| v.pre.is_empty() && v.build.is_empty() && v.to_string() == pin)
+                {
+                    return Err(format!("{}: [swift] toolchain must be an exact major.minor.patch pin", where_()));
+                }
+                swift_toolchain = Some(pin);
+            }
             "rust" => match key {
                 "toolchain" => {
                     rust.toolchain = Some(parse_string(value).map_err(|e| format!("{}: {e}", where_()))?);
@@ -3075,6 +3092,16 @@ pub fn parse_manifest_text(text: &str, path: &Path) -> Result<Manifest, String> 
     if !is_ident(&name) {
         return Err(format!("{}: `{name}` is not a valid package name", path.display()));
     }
+    for dep in &mut foreign {
+        if dep.kind == foreign::Kind::SwiftPm {
+            let pin = swift_toolchain.as_ref().ok_or_else(|| {
+                format!("{}:{}: SwiftPM requires an exact [swift] toolchain pin", path.display(), dep.line)
+            })?;
+            if dep.options.insert("toolchain".into(), foreign::OptionValue::Text(pin.clone())).is_some() {
+                return Err(format!("{}:{}: pin Swift in [swift], not per package", path.display(), dep.line));
+            }
+        }
+    }
     let mut adapter_names = BTreeSet::new();
     for dep in &foreign {
         match dep.kind {
@@ -3082,6 +3109,7 @@ pub fn parse_manifest_text(text: &str, path: &Path) -> Result<Manifest, String> 
             foreign::Kind::Pypi => adapter_names.extend(["python"]),
             foreign::Kind::Maven => adapter_names.extend(["kotlin"]),
             foreign::Kind::Crates => {}
+            foreign::Kind::SwiftPm => adapter_names.extend(["json"]),
         }
     }
     for item in &foreign {
@@ -3167,6 +3195,7 @@ fn is_known_section(section: &str) -> bool {
             | "lib"
             | "rust"
             | "rust.crates"
+            | "swift"
             | "fmt"
             | "test"
             | "workspace"

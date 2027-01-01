@@ -686,7 +686,7 @@ non-yanked packages matching `<query>` by name or description. Tests: `crates/ca
 and its unknown-key shortcuts are gone: an unknown section, an unknown key, a second definition of a section, or
 a value of the wrong type is an error naming the manifest line, with the closest known name as a suggestion
 (PKG58). The sections are `[package]`, `[dependencies]`, `[dev-dependencies]`, `[features]`, `[build]`, `[link]`,
-`[lint]`, `[lib]`, `[rust]`, `[rust.crates]`, `[fmt]`, `[test]`, `[workspace]`, `[workspace.package]`,
+`[lint]`, `[lib]`, `[rust]`, `[rust.crates]`, `[swift]`, `[swift.packages]`, `[fmt]`, `[test]`, `[workspace]`, `[workspace.package]`,
 `[workspace.dependencies]`, `[patch]` (PKG57), `[official-features.<package>]` (PKG66), `[profile.<name>]` (and its `.package.<pkg>` form), the
 `[target.<platform>.<kind>]` tables of PKG25/PKG27/PKG34, `[target.windows.executable]` (PKG64), and the `[[bin]]` array. `[package]` has the keys
 `name`, `version`, `carrot-version`, `edition`, `instantiation-depth`, `license`, `authors`, `description`,
@@ -694,9 +694,9 @@ a value of the wrong type is an error naming the manifest line, with the closest
 `repository`, `homepage`, and `readme` are quoted strings, `instantiation-depth` a positive number
 (`spec/monomorphization.md`, MI3), the rest arrays of quoted strings. `[build]` has only
 `allow`, `[fmt]` only `exclude`, `[test]` only `tags`, `exclude-tags`, `parallel`, and `jobs`, `[rust]` only
-`toolchain`, `[link]` only `libs` (PKG34), `[workspace]` only `members`, `exclude`, and `default-members`, and
+`toolchain`, `[swift]` only an exact `toolchain` (FD7), `[link]` only `libs` (PKG34), `[workspace]` only `members`, `exclude`, and `default-members`, and
 `[[bin]]` only `name` and `path`. The tables whose keys are names in their own right - `[dependencies]` and its
-kin, `[features]`, `[lint]`, `[lib]`, and `[rust.crates]` - stay open in their keys and are validated for those
+kin, `[features]`, `[lint]`, `[lib]`, `[rust.crates]`, and `[swift.packages]` - stay open in their keys and are validated for those
 keys by their own rules, as before; `[lint]` reserves `allow = ["<dependency>", ...]` for custom-lint grants
 (`spec/lint.md`, LN48), and a dependency table's *value* keys are closed (PKG2, PKG25). `[workspace.package]`
 may hold only the inheritable keys (WS15). `edition` is left from the time the language had editions

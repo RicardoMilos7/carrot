@@ -1348,7 +1348,7 @@ fn add() -> Command {
         )
         .args([
             option("path", "dir", "A package directory, relative to the working directory"),
-            option("foreign", "registry", "Use a foreign registry: npm, pypi, crates, or maven"),
+            option("foreign", "registry", "Use a foreign registry: npm, pypi, crates, maven, or swiftpm"),
             option("package", "coordinate", "With --foreign: original package name or Maven coordinate (default: the alias)"),
             option("foreign-option", "key=value", "With --foreign: a registry option as a TOML key-value pair; may repeat")
                 .action(ArgAction::Append),
@@ -1397,7 +1397,7 @@ fn remove() -> Command {
         .arg(Arg::new("name").value_name("name").required(true).help("The name `use` reaches the dependency by"))
         .args([
             option("manifest-path", "path", "The carrot.toml to edit, or its directory (default: nearest package)"),
-            option("foreign", "registry", "Select the foreign dependency table: npm, pypi, crates, or maven"),
+            option("foreign", "registry", "Select the foreign dependency table: npm, pypi, crates, maven, or swiftpm"),
             option(
                 "target",
                 "platform|triple",
@@ -1478,7 +1478,7 @@ fn fetch() -> Command {
             flag("offline", "Use only previously cached foreign registry metadata and artifacts"),
         ])
         .after_help(
-            "Prepares [foreign.npm], [foreign.pypi], [foreign.crates], and [foreign.maven] dependencies. \
+            "Prepares [foreign.npm], [foreign.pypi], [foreign.crates], [foreign.maven], and [swift.packages] dependencies. \
              No foreign package build or install script is run.",
         )
 }

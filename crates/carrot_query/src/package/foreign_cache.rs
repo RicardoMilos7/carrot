@@ -223,6 +223,19 @@ pub fn load(dir: &Path, manifest: &Manifest, target: &str) -> Snapshot {
                 message: note.to_owned(),
             });
         }
+        if let Some(note) = entry
+            .get("warning")
+            .as_str()
+            .filter(|s| !s.is_empty() && s.len() <= 4096 && !s.chars().any(char::is_control))
+        {
+            snapshot.issues.push(Issue {
+                manifest: manifest_path.clone(),
+                alias: alias.to_string(),
+                line: requested[alias],
+                code: "foreign-note",
+                message: note.to_owned(),
+            });
+        }
         budget -= binding.source.len();
         snapshot.bindings.push(binding);
     }

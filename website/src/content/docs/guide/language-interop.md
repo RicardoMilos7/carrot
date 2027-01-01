@@ -161,6 +161,38 @@ modules and host APIs. For supported TypeScript classes, browser bindings
 keep instances separate per Wasm module and expose typed methods and
 explicit disposal.
 
+## Add a SwiftPM library
+
+On a native Linux host, install the exact pinned Swift SDK and bubblewrap (`bwrap`). A source package must expose a Swift library product without executable plugins, macros, binary targets or unsafe compiler flags. For a local package named `Fixture`:
+
+```toml
+[swift]
+toolchain = "6.4.4"
+
+[swift.packages]
+fixture = { path = "fixture", version = "path", product = "Fixture" }
+```
+
+With the pin already in your manifest, the same dependency can be declared with:
+
+```sh
+carrot add fixture --foreign swiftpm --version path \
+    --foreign-option 'path="fixture"' --foreign-option 'product="Fixture"'
+```
+
+A HTTPS Git project instead uses `url`, `package`, and an exact version or range. The add resolves and checks source snapshots, generates typed bindings from Swift symbol graphs, and publishes them for the editor. Commit `carrot.foreign.lock` and run `carrot run --locked --offline`. A copied native executable still requires its matching shim/runtime libraries. The Swift source and shim compile inside a restricted namespace without network access; library code runs only when the application calls it.
+
+For example, if the selected module exports `public func add(a: Int32, b: Int32) -> Int32`, the generated Carrot facade exposes a typed `Result<i32, SwiftError>`:
+
+```carrot fragment
+use fixture
+fn main() {
+    println("{}", fixture.add(20, 22).unwrap())
+}
+```
+
+Owned Swift classes and structs appear as opaque Carrot handles, constructors and method groups; strings, Data, arrays, optionals and simple enums cross the checked ABI. Unsupported generic, async, actor, tuple, closure and complex enum declarations are omitted rather than guessed. Linux native is the initial supported host. See the [complete verified Swift fixture](https://github.com/RicardoMilos7/carrot/tree/main/tests/swift/registry_fixture) and its [Carrot program](https://github.com/RicardoMilos7/carrot/blob/main/tests/swift/registry_fixture_program.ct) for a runnable example including transitive dependencies, owned values, arrays, errors and strings. The editor updates when verified metadata is published. A native driver LSP can generate missing bindings in the background from local or cached sources without blocking edits or executing library code. It refuses missing offline inputs rather than downloading them while typing.
+
 ## Serve a Carrot-backed feed over HTTP
 
 The [social-feed examples](https://github.com/RicardoMilos7/carrot/tree/main/examples/foreign-social)
@@ -179,8 +211,7 @@ The check generates the C# client, builds the Carrot runner and HTTP host,
 then sends real requests to `GET /posts` and `POST /posts`. The Swift variant
 uses Hummingbird and the same Carrot module; pass `swift` instead of `csharp`
 with a compatible Swift toolchain. These two examples call **into Carrot**
-through generated clients: they do not add a NuGet or SwiftPM registry to the
-Carrot package manager.
+through generated clients: they are separate examples from Carrot-to-library registry imports.
 
 [The FastAPI example](https://github.com/RicardoMilos7/carrot/blob/main/examples/foreign-social/check_fastapi.py)
 starts a real Uvicorn loopback server from the verified wheel graph and
