@@ -778,8 +778,24 @@ where
     }
 
     /// Redraw at most once per presentation opportunity. False means no presentation is necessary.
+    ///
+    /// ```
+    /// # use radish.{App, Element, Program, text}
+    /// # struct Model {}
+    /// # Model : App<i32> { fn view(&self): Element<i32> { text<i32>("Ready") } }
+    /// let mut program = Program<Model, i32>.new(Model {}, 80.0, 40.0)
+    /// assert(program.frame())
+    /// assert(!program.frame())
+    /// ```
     fn frame(&mut self): bool {
+        self.frame_rebuilds().0
+    }
+
+    // Observe actual view work, including messages polled from sources and a
+    // second rebuild after a focus request, rather than guessing before polling.
+    priv fn frame_rebuilds(&mut self): (bool, usize) {
         self.poll_sources(64)
+        let mut rebuilds: usize = 0
         // Explicit focus requests can close a transient panel without a
         // physical input event. Settle at most one follow-up rebuild, never
         // an unbounded reducer/view loop in a presentation opportunity.
@@ -792,6 +808,7 @@ where
             if rebuild {
                 self.tree.rebuild(self.model.view())
                 self.view_dirty = false
+                rebuilds += 1
             }
             if let Option.Some(pending) = self.focus_request.take() {
                 self.tree.apply_focus_request(pending.request)
@@ -800,11 +817,11 @@ where
             }
         }
         if !self.tree.dirty {
-            return false
+            return (false, rebuilds)
         }
         self.tree.dirty = false
         self.frames += 1
-        true
+        (true, rebuilds)
     }
 
     /// Install a description immediately. No reply is delivered until the

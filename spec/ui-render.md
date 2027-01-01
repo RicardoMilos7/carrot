@@ -188,7 +188,17 @@ and `repainted_area(scale)` describe the actual, non-overlapping redraw work.
 `drawn` counts each source command once even when it spans several regions.
 Renderer timing is host time for recording and rendering or submission, not a
 GPU timestamp. The runner's inspector samples the wider frame including model
-work and presentation. Software counters do not imply a GPU driver is present.
+work and presentation. `NativeRunner` records each completed software submission
+or GPU presentation once, including view rebuilds performed since the preceding
+successful submission (also across hidden, deferred, suspended, occluded or failed
+attempts). The card shows the previous successful frame; it reports awaiting
+presentation before one exists. A windowless `Driver` still reports headless
+rendering. Installing or removing a native inspector invalidates a single frame;
+observation never creates an idle repaint. Native submission counts do not measure
+monitor scanout; software counters do not imply a GPU driver is present.
+Regression coverage in `native_run.ct` includes scripted GPU/software outcomes,
+actual software submission via the in-memory window transport, asynchronous view
+rebuilds, hidden windows and no idle frame changes.
 
 ## Extension and test contracts
 

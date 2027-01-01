@@ -175,6 +175,18 @@ Panel {
 }
 
 Inspector {
+    // Format the actual visible footer from the shared observation. This
+    // also lets tests assert the distinction without OCR or wall-clock goldens.
+    priv fn frame_caption(&self, stats: RendererStats): String {
+        if self.frames > 0 {
+            let unit = if self.rebuilds == 1 { "rebuild" } else { "rebuilds" }
+            format("Frame {}    {:.2} ms    {} {}", self.frames, self.elapsed_us as f64 / 1000.0, self.rebuilds, unit)
+        } else {
+            let status = if self.live { "Awaiting presentation" } else { "Headless" }
+            format("{}    {} commands    {} drawn", status, stats.commands, stats.drawn)
+        }
+    }
+
     priv fn paint<M>(
         &self,
         frame: &mut DisplayList,
@@ -263,13 +275,7 @@ Inspector {
             card.draw(frame, atlas, 16.0, 204.0, "T switches to the widget tree.", DIM, 13.0)
         }
         frame.rect(x + 16.0, y + 242.0, width - 32.0, 1.0, 0.0, 0x634853ff)
-        let timing = if self.frames > 0 {
-            let unit = if self.rebuilds == 1 { "rebuild" } else { "rebuilds" }
-            format("Frame {}    {:.2} ms    {} {}", self.frames, self.elapsed_us as f64 / 1000.0, self.rebuilds, unit)
-        } else {
-            let status = if self.live { "Awaiting presentation" } else { "Headless" }
-            format("{}    {} commands    {} drawn", status, stats.commands, stats.drawn)
-        }
+        let timing = self.frame_caption(stats)
         let unit = if stats.damage_regions == 1 { "region" } else { "regions" }
         let damage = format("{} {}    {} px repainted", stats.damage_regions, unit, stats.repainted_pixels)
         card.draw(frame, atlas, 16.0, 251.0, timing.as_str(), VALUE, 13.0)

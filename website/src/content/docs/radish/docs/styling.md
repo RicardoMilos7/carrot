@@ -569,6 +569,19 @@ fn debug_window<A: App<M>, M: Clone>(app: Program<A, M>): Result<()> {
 }
 ```
 
+The explicitly selected native transport also supports `enable_inspector()`:
+
+```carrot
+use radish.{App, NativeRunner, Program, RenderMode}
+use window.BackendKind
+
+fn debug_native<A: App<M>, M: Clone>(app: Program<A, M>, backend: BackendKind): Result<()> {
+    let mut runner = NativeRunner<A, M>.open(app, "My app", backend, RenderMode.Auto)?
+    runner.enable_inspector()
+    runner.run()
+}
+```
+
 Move the pointer over a widget. The outline is its **visible** rectangle.
 Compare it with **Bounds**, the size and position the layout assigned
 before ancestor clipping. A short parent path identifies the widget in the
@@ -640,8 +653,14 @@ the desktop runner. To query an individual node without an overlay, use
 The card describes the **previous** frame, including the inspector's own
 drawing. On the desktop, frame time is UI-thread work, not time measured at
 the monitor. Rebuilds count view updates, not pointer moves used to inspect
-the view. A headless capture reports draw commands in place of desktop
-timing.
+the view. Native runners count actual view rebuilds, including rebuilds from
+responses delivered while stepping and work accumulated before a successful
+presentation. A live inspector says **Awaiting presentation** until a native
+software submission or GPU presentation succeeds. Deferred, timed out,
+suspended, occluded and failed attempts never increment the frame count. A
+windowless capture instead says **Headless** and reports draw commands in place
+of desktop timing. These measurements do not measure GPU execution or physical
+monitor scanout.
 
 Green outlines show the individual regions actually repainted by the
 software or GPU renderer. The pixel count excludes gaps between regions.
