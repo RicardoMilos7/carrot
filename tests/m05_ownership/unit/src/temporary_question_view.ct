@@ -1,0 +1,123 @@
+// Issue #2347: the hidden match implementing `?` must not shorten the
+// lifetime of the owner borrowed by a successful payload (DR5 and DR6).
+
+use droplog
+
+struct Row {
+    index: Option<usize>,
+}
+
+struct Snapshot {
+    id: i32,
+    rows: List<Row>,
+}
+
+Snapshot : Drop {
+    fn drop(&mut self) {
+        droplog.record(self.id)
+    }
+}
+
+Snapshot {
+    fn first(&self): Option<&Row> {
+        self.rows.first()
+    }
+
+    fn first_result(&self): Result<&Row, i32> {
+        match self.first() {
+            Option.Some(row) => Result.Ok(row),
+            Option.None => Result.Err(self.id),
+        }
+    }
+}
+
+fn snapshot(id: i32, present: bool): Snapshot {
+    let mut rows = List<Row>.new()
+    if present {
+        rows.push(Row { index: Option.Some(id as usize) })
+    }
+    Snapshot { id, rows }
+}
+
+fn read(row: &Row): Option<usize> {
+    // Refuse to read storage if the drop log detects the original bug.
+    if droplog.count() != 0 {
+        return Option.None
+    }
+    droplog.record(100)
+    row.index
+}
+
+fn tail(): Option<usize> {
+    read(snapshot(1, true).first()?)
+}
+
+fn bind(): Option<usize> {
+    let out = read(snapshot(2, true).first()?)
+    droplog.record(200)
+    out
+}
+
+fn explicit_return(): Option<usize> {
+    return read(snapshot(3, true).first()?)
+}
+
+fn field(): Option<usize> {
+    snapshot(4, true).first()?.index
+}
+
+fn result(present: bool): Result<Option<usize>, i32> {
+    Result.Ok(read(snapshot(5, present).first_result()?))
+}
+
+fn read_pair(a: &Row, b: &Row): Option<usize> {
+    if droplog.count() != 0 {
+        return Option.None
+    }
+    droplog.record(100)
+    Option.Some(a.index? + b.index?)
+}
+
+fn pair(present: bool): Option<usize> {
+    read_pair(snapshot(6, true).first()?, snapshot(7, present).first()?)
+}
+
+test "question view is alive through a tail call" {
+    assert_eq(tail().unwrap(), 1)?
+    assert_eq(droplog.text().as_str(), "100 1")?
+}
+
+test "question view is alive through a let initializer" {
+    assert_eq(bind().unwrap(), 2)?
+    assert_eq(droplog.text().as_str(), "100 2 200")?
+}
+
+test "question view is alive through an explicit return" {
+    assert_eq(explicit_return().unwrap(), 3)?
+    assert_eq(droplog.text().as_str(), "100 3")?
+}
+
+test "question view can project a field from a temporary collection" {
+    assert_eq(field().unwrap(), 4)?
+    assert_eq(droplog.text().as_str(), "4")?
+}
+
+test "result question view is alive through its consuming call" {
+    assert_eq(result(true).unwrap().unwrap(), 5)?
+    assert_eq(droplog.text().as_str(), "100 5")?
+}
+
+test "result question error drops its temporary once" {
+    assert_eq(result(false).unwrap_err(), 5)?
+    assert_eq(droplog.text().as_str(), "5")?
+}
+
+test "two question views drop in reverse creation order after the call" {
+    assert_eq(pair(true).unwrap(), 13)?
+    assert_eq(droplog.text().as_str(), "100 7 6")?
+}
+
+test "a later question failure cleans up earlier temporary views" {
+    assert(pair(false).is_none())?
+    assert_eq(droplog.text().as_str(), "7 6")?
+}

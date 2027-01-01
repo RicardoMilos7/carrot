@@ -1,0 +1,8 @@
+//@ compile-fail
+// The temporary owner lives through the expression, not a binding's later use (#2347).
+fn invalid(): Option<i32> {
+    let value = List<i32>.from([42]).first()? //~ E0123
+    Option.Some(*value)
+}
+
+fn main() {}

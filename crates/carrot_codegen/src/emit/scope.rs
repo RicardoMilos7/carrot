@@ -129,8 +129,18 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         let index = self.scopes.len() - 1;
         self.drop_scope(index)?;
         if scrutinee {
-            self.free_temps_from(self.temps.len() - 1)?;
-            self.temps.pop();
+            // A synthetic match (notably `?`) may return a view into a temporary
+            // created by its initializer. The hidden local has been dropped, but
+            // those backing owners still belong to the enclosing statement (DR5).
+            // On an early exit, leave() already cleans this frame at the outer
+            // scope level; transferring its live flags also handles later exits.
+            if b.tail.as_ref().is_some_and(|tail| tail.ty.is_second_class()) && self.temps.len() > 1 {
+                let owners = self.temps.pop().expect("a scrutinee frame is open");
+                self.temps.last_mut().expect("an enclosing statement is open").extend(owners);
+            } else {
+                self.free_temps_from(self.temps.len() - 1)?;
+                self.temps.pop();
+            }
         }
         // The block's locals are out of scope on every path that leaves it through here, so their debug
         // locations end too — moved, dropped, or plain out of scope (DBG4). Early exits keep their locations:

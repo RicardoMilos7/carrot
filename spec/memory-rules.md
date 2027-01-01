@@ -535,6 +535,9 @@ Tests: `m05_ownership/unit/src/move_and_reinit`, `m05_ownership/overwrite_drop_f
 order (DR7). `let _ = e` does not bind, so `e` is a temporary. `let _x = e` binds. The temporaries of a block's tail
 expression are dropped when that expression finishes, before the block's locals. The condition of a `while` is a
 statement of its own for this: its temporaries are dropped at the end of each evaluation of it.
+A successful `?` extracting a view does not introduce a statement boundary: the temporary owner of that view lives
+through the enclosing statement, including a consuming call or field projection. A view cannot escape that statement
+into a longer-lived binding (RT5); an early exit drops the owner as in DR6.
 Tests: `m05_ownership/unit/src/drop_temporaries`, `m05_ownership/unit/src/drop_block_tail`,
 `m05_ownership/unit/src/drop_discarded_tail`, `m05_ownership/unit/src/drop_params_and_let_underscore`,
 `m05_ownership/unit/src/move_temp_field`, `m05_ownership/move_temp_field_leaks`,

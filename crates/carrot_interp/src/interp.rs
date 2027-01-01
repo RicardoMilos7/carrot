@@ -1027,7 +1027,16 @@ impl<'p, 'c> Interp<'p, 'c> {
             Err(Unwind::Fault(f)) => Err(Unwind::Fault(f)),
             other => {
                 self.end_scope(mark, body_span(b))?;
-                self.end_temps(temps, body_span(b))?;
+                // As in native code, a synthetic match returning a view does
+                // not introduce a source-level statement boundary. Keep the
+                // initializer's backing owners until the enclosing statement,
+                // but clean them on any early exit from the hidden match.
+                let returns_view = other.is_ok()
+                    && b.binds_scrutinee(self.frame().locals)
+                    && b.tail.as_ref().is_some_and(|tail| tail.ty.is_second_class());
+                if !returns_view {
+                    self.end_temps(temps, body_span(b))?;
+                }
                 other
             }
         }
