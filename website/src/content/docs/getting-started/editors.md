@@ -24,6 +24,25 @@ Semantic highlighting updates with deltas when your editor supports them. The se
 response for missing or stale result IDs, so a small edit in a large file sends only the changed token data instead of
 the whole file's tokens. This reduces response size; it does not change how quickly the server analyzes the file.
 
+## Share project settings
+
+Put a `carrot-lsp.json` next to `carrot.toml` to share language-server settings across editors. For example:
+
+```json
+{
+  "features": ["desktop"],
+  "noDefaultFeatures": false,
+  "inlayHints": { "ownership": true },
+  "diagnostics": { "lints": true }
+}
+```
+
+Use feature names declared by your own package. A workspace root's file supplies defaults for its members, and a
+member's file overrides the workspace. Checked-in settings override editor settings only for the keys they contain;
+omitted keys retain the editor's values. Edits and removal refresh the affected package without restarting the editor
+when file watching is enabled. These are language-server analysis settings, not build flags. Set the executable path
+and analysis target in the editor itself, not the repository file.
+
 ## Visual Studio Code
 
 The repository has a VS Code extension in `editors/vscode`. It adds the Carrot language for `.ct` files, syntax

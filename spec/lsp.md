@@ -132,6 +132,18 @@ compiler error (issue #1087): `csv_has_no_false_e0003_on_result_variants`,
 | `allFeatures` | `false` | enable every declared feature and optional dependency (`--all-features`, PKG29) |
 | `target` | `""` | target analyzed by this server process; empty means the host, or choose a supported target such as `wasm32-browser` |
 
+A package can check in `carrot-lsp.json` beside its `carrot.toml`, using the same nested JSON keys as the table.
+A workspace root can set defaults for all its declared members; the member's own file overrides these keys. Layers
+are applied in order: built-in defaults, client settings, workspace file, member file. The project takes precedence
+for keys it explicitly sets (including empty feature lists and `false`). This avoids editor-provided default values
+silently hiding a checked-in setting. `path` and `target` are client-only: project files cannot select executable
+commands or change the process-global analysis target. Standalone source files have no project settings. Invalid JSON,
+duplicate keys, non-regular files and files over 64 KiB are ignored with a server log; unknown or incorrectly typed
+settings are ignored as for client settings. Feature selection remains editor analysis only, not a build default.
+The server watches `carrot-lsp.json` for creation, editing and deletion and reloads only affected package graphs;
+unsaved documents remain in memory. Clients without file watch events catch up on later document requests through
+the bounded file-metadata probe. The shortest active package's debounce is used when several packages are open.
+
 A change republishes the diagnostics and asks the client to refresh its inlay hints and lenses when it supports that.
 Changing `features`, `noDefaultFeatures`, or `allFeatures` reloads the open packages so optional dependencies and the
 generated `features` module reflect the new selection; standalone files outside any package ignore feature settings.

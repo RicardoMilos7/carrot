@@ -32,7 +32,7 @@ pub fn code_actions(server: &mut Server, params: &Json) -> Reply {
         .as_ref()
         .map(|a| a.diagnostics_of(&path).into_iter().cloned().collect())
         .unwrap_or_default();
-    if server.config.lints {
+    if server.packages[i].config.lints {
         diags.extend(
             crate::diagnostics::lint(&mut server.packages[i]).into_iter().filter(|d| Some(d.span.file) == file_id),
         );
@@ -524,10 +524,10 @@ fn lens(server: &Server, path: &str, lo: u32, hi: u32, title: &str, command: &st
 /// with tests (run them all). A lens's argument carries the exact command line, so the editor and the terminal
 /// agree.
 pub fn code_lenses(server: &mut Server, params: &Json) -> Reply {
-    if !server.config.code_lens {
+    let (i, path) = server.document(params, true)?;
+    if !server.packages[i].config.code_lens {
         return Ok(Json::Arr(Vec::new()));
     }
-    let (i, path) = server.document(params, true)?;
     let carrot = carrot_command(server);
     let root = server.packages[i].root.clone();
     let root_text = project::path_key(&root);
