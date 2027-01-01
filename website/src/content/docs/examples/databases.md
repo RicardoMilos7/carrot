@@ -80,6 +80,11 @@ This prints `moved: false` and `b has 0`: the second update breaks the `CHECK`, 
 `db.Pool` holds the connections of any driver: each driver's `Config` is a `Connector`. `get` lends a connection out,
 and dropping it returns the connection to the pool. A connection with an open transaction is rolled back first.
 
+`PoolConfig.acquire_timeout` limits the time spent waiting for a pool slot (30 seconds by default). An immediately
+available slot is tried even when the timeout is zero. Once the caller has queued, a slot returned at or after its
+deadline cannot be claimed by that caller: `get` reports `DbError.PoolTimeout`. Opening a connection or checking an
+idle connection with a ping uses the driver's own I/O timeouts, not this queue budget.
+
 ```carrot
 use db.{Connection, Pool, PoolConfig, Value}
 use postgres

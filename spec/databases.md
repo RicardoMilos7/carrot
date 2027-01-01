@@ -83,8 +83,11 @@ statement belongs to the connection that prepared it in every one of these proto
 ## The pool (DB6)
 
 - **DB6.** `Pool<K: Connector>` opens connections only when `get` finds none idle and fewer than `max_size` open, and
-  reuses the connection returned most recently (so the others age out when the load drops). `get` waits up to
-  `acquire_timeout` for a connection to come back, and then is `PoolTimeout`. Before lending an idle connection out it
+  reuses the connection returned most recently (so the others age out when the load drops). `get` tries an immediately
+  available slot even with a zero `acquire_timeout`. Once queued, it enforces a monotonic acquisition deadline from
+  entry, including when a slot becomes available during backoff; the backoff never exceeds the remaining budget.
+  Expiry returns `PoolTimeout` without claiming a slot. The queue deadline does not bound the connector's own
+  connect or ping I/O after claiming a slot; configure the connector's I/O timeouts separately. Before lending an idle connection out it
   closes one idle longer than `idle_timeout` or older than `max_lifetime`, and pings one idle longer than
   `test_after_idle` (closing it when the ping fails). A `PooledConn` derefs to the connection with `conn()`, is a
   `Connection` itself when the driver's client is, and goes back to the pool when dropped: `reset` first (an SQL
