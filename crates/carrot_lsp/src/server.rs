@@ -466,15 +466,13 @@ impl Server {
                         .map(|p| p.root.clone())
                         .collect();
                     for root in roots {
-                        if let Some(i) = self.load_package(&root) {
-                            if let Err(message) = &outcome {
-                                for issue in &mut self.packages[i].foreign.issues {
-                                    if issue.code == "foreign-cache"
-                                        && issue.manifest.parent() == Some(project.as_path())
-                                    {
-                                        issue.message =
-                                            format!("{} Foreign background preparation: {message}", issue.message);
-                                    }
+                        if let Some(i) = self.load_package(&root)
+                            && let Err(message) = &outcome
+                        {
+                            for issue in &mut self.packages[i].foreign.issues {
+                                if issue.code == "foreign-cache" && issue.manifest.parent() == Some(project.as_path()) {
+                                    issue.message =
+                                        format!("{} Foreign background preparation: {message}", issue.message);
                                 }
                             }
                         }

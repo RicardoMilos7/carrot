@@ -106,6 +106,9 @@ impl Fmt<'_> {
                 if self.at(&TokenKind::Mut) {
                     parts.push(self.tok_doc());
                     parts.push(space());
+                } else if self.at(&TokenKind::Amp) {
+                    // Like nested borrow expressions, reference prefixes must not become one `&&` token.
+                    parts.push(space());
                 }
                 parts.push(self.ty()?);
                 Ok(concat(parts))

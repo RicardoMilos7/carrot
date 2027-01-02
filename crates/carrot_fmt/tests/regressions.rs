@@ -285,3 +285,15 @@ fn partial_format_keeps_module_docs_before_valid_imports() {
     };
     assert_eq!(output.as_deref(), Some("//! Overview.\n\nuse a\nuse z\n\nfn  broken( {\n"));
 }
+
+#[test]
+fn nested_reference_types_keep_separate_ampersands() {
+    // The parser accepts two reference prefixes, but joining them produces the logical-and token.
+    for source in
+        ["fn f(x: & &i32) {}\n", "fn f(x: &/// nested reference\n&i32) {}\n", "fn f(x: & /* outer */ &mut i32) {}\n"]
+    {
+        let formatted = format(source);
+        assert!(formatted.contains('&'));
+        assert!(!formatted.contains("&&"), "{formatted}");
+    }
+}
