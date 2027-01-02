@@ -4210,6 +4210,35 @@ e = { git = \"https://example.com/mono.git\", tag = \"v2\", subdir = \"packages/
 
     #[test]
     fn official_roots_are_searched_in_order() {
+        // Test actual environment overrides in a fresh test process. Other package tests resolve
+        // official dependencies in parallel, so mutating CARROT_PACKAGES here would race their loads.
+        const CHILD_MODE: &str = "CARROT_TEST_OFFICIAL_ROOTS_MODE";
+        const CHILD_OK: &str = "official roots child assertions passed";
+        if let Ok(mode) = std::env::var(CHILD_MODE) {
+            match mode.as_str() {
+                "present" => {
+                    let root = PathBuf::from(std::env::var_os(PACKAGES_ENV).unwrap());
+                    assert_eq!(official_roots(), std::slice::from_ref(&root));
+                    assert_eq!(official_names(), ["json", "toml"]);
+                    assert_eq!(official_dir("toml").unwrap(), root.join("toml"));
+                }
+                "missing" => {
+                    let root = PathBuf::from(std::env::var_os(PACKAGES_ENV).unwrap());
+                    assert_eq!(official_roots(), std::slice::from_ref(&root));
+                    assert_eq!(official_names(), Vec::<String>::new());
+                    assert!(official_dir("json").unwrap_err().contains("found no packages directory"));
+                }
+                "fallback" => {
+                    let roots = official_roots();
+                    assert!(roots[0].ends_with("../packages") && roots[1].ends_with("packages"), "{roots:?}");
+                    #[cfg(debug_assertions)]
+                    assert!(roots.last().unwrap().ends_with("../../packages"), "{roots:?}");
+                }
+                _ => panic!("unknown official roots test mode {mode}"),
+            }
+            println!("{CHILD_OK}");
+            return;
+        }
         let temp = TempDir::new("official");
         let root = temp.0.join("packages");
         for name in ["toml", "json"] {
@@ -4228,21 +4257,27 @@ e = { git = \"https://example.com/mono.git\", tag = \"v2\", subdir = \"packages/
         fs::create_dir_all(&empty).unwrap();
         assert!(official_dir_in(&empty, "json").unwrap_err().contains("has no official packages"));
 
-        // The environment variable is the only place searched when it is set. Nothing else in this crate's tests
-        // reads it, so setting it here cannot disturb them.
-        // SAFETY: no other thread of these tests reads or writes the environment.
-        unsafe { std::env::set_var(PACKAGES_ENV, &root) };
-        assert_eq!(official_roots(), std::slice::from_ref(&root));
-        assert_eq!(official_names(), ["json", "toml"]);
-        assert_eq!(official_dir("toml").unwrap(), root.join("toml"));
-        unsafe { std::env::set_var(PACKAGES_ENV, temp.0.join("missing")) };
-        assert_eq!(official_names(), Vec::<String>::new());
-        assert!(official_dir("json").unwrap_err().contains("found no packages directory"));
-        unsafe { std::env::remove_var(PACKAGES_ENV) };
-        let roots = official_roots();
-        assert!(roots[0].ends_with("../packages") && roots[1].ends_with("packages"), "{roots:?}");
-        #[cfg(debug_assertions)]
-        assert!(roots.last().unwrap().ends_with("../../packages"), "{roots:?}");
+        let exe = std::env::current_exe().unwrap();
+        let missing = temp.0.join("missing");
+        for (mode, packages) in
+            [("present", Some(root.as_path())), ("missing", Some(missing.as_path())), ("fallback", None)]
+        {
+            let mut child = std::process::Command::new(&exe);
+            child.args(["--exact", "package::tests::official_roots_are_searched_in_order", "--nocapture"]);
+            child.env(CHILD_MODE, mode);
+            if let Some(packages) = packages {
+                child.env(PACKAGES_ENV, packages);
+            } else {
+                child.env_remove(PACKAGES_ENV);
+            }
+            let output = child.output().unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains(CHILD_OK),
+                "{mode}: {stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
     }
 
     #[test]
@@ -4611,7 +4646,9 @@ helper = []
         // No CLI-forwarded feature can secretly restore the platform provider.
         std::fs::write(app.join("src/main.ct"), "use http\nuse tls\nfn main() {}\n").unwrap();
         let conflict = FeatureRequest { items: vec!["tls/openssl".into()], ..Default::default() };
-        assert!(load_selected(&app, EntryMode::Build, &conflict).err().unwrap().contains("outside the root"));
+        let error =
+            load_selected(&app, EntryMode::Build, &conflict).err().expect("root override must reject the CLI request");
+        assert!(error.contains("outside the root"), "unexpected diagnostic: {error}");
 
         // The conventional default is unchanged when no override is given.
         std::fs::write(app.join("carrot.toml"), base).unwrap();

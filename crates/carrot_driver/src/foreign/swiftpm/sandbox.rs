@@ -3,18 +3,22 @@
 //! Manifest output is treated as untrusted data and the original scripts are never built.
 
 use carrot_lsp::json::Json;
+#[cfg(target_os = "linux")]
+use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::thread;
 use std::time::{Duration, Instant};
-use std::{fs, thread};
 
+#[cfg(target_os = "linux")]
 const OUTPUT_LIMIT: usize = 8 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
 pub(super) struct Toolchain {
     bin: PathBuf,
     lib: PathBuf,
+    #[cfg(target_os = "linux")]
     include: Option<PathBuf>,
     version: String,
 }
@@ -69,8 +73,15 @@ impl Toolchain {
         if !lib.join("swift").is_dir() || !bin.join("swift-symbolgraph-extract").is_file() {
             return Err("Swift toolchain does not contain its standard library and symbol graph extractor".into());
         }
+        #[cfg(target_os = "linux")]
         let include = root.join("include");
-        let toolchain = Self { bin, lib, include: include.is_dir().then_some(include), version: version.into() };
+        let toolchain = Self {
+            bin,
+            lib,
+            #[cfg(target_os = "linux")]
+            include: include.is_dir().then_some(include),
+            version: version.into(),
+        };
         for name in ["swift", "swiftc"] {
             let exe = toolchain.bin.join(name);
             let mut command = Command::new(&exe);
@@ -426,6 +437,14 @@ mod tests {
         for bad in ["6.4", "6.4.4+local", "6.4.4-dev", "^6.4.4", " 6.4.4 "] {
             assert!(!exact_version(bad), "{bad}");
         }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn unsupported_host_rejects_swiftpm_before_toolchain_lookup() {
+        let host = carrot_tir::target::Target::host();
+        let err = Toolchain::find(Some("6.4.4"), host.triple()).unwrap_err();
+        assert!(err.contains("confined native Linux host"), "{err}");
     }
 
     #[cfg(target_os = "linux")]

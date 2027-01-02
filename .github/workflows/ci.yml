@@ -2228,16 +2228,29 @@ jobs:
         shell: pwsh
         run: |
           $roots = @('C:\Program Files\OpenSSL', 'C:\Program Files\OpenSSL-Win64', 'C:\OpenSSL-Win64')
-          $findOpenSsl = {
-            $roots | Where-Object { Test-Path $_ } | ForEach-Object { Get-ChildItem $_ -Recurse -Filter libssl.lib -ErrorAction SilentlyContinue } | Where-Object { $_.FullName -match '\\x64\\MD\\|\\lib\\libssl\.lib$' } | Select-Object -First 1
-          }
-          $found = & $findOpenSsl
-          if ($found) {
-            $root = $found.DirectoryName -replace '\\lib(\\.*)?$', ''
-            if (-not (Get-ChildItem "$root\bin" -Filter 'libssl-3*.dll' -ErrorAction SilentlyContinue)) {
-              $found = $null
+          $hasOpenSsl3 = {
+            param($library)
+            if (-not $library) { return $false }
+            $root = $library.DirectoryName -replace '\\lib(\\.*)?$', ''
+            $exe = Join-Path $root 'bin\openssl.exe'
+            if (-not (Test-Path -LiteralPath $exe -PathType Leaf) -or
+                -not (Get-ChildItem "$root\bin" -Filter 'libssl-3*.dll' -ErrorAction SilentlyContinue)) {
+              return $false
+            }
+            try {
+              $version = & $exe version 2>$null
+              return ($LASTEXITCODE -eq 0 -and ($version -join "`n") -match '^OpenSSL 3\.')
+            } catch {
+              return $false
             }
           }
+          $findOpenSsl = {
+            $roots | Where-Object { Test-Path $_ } |
+              ForEach-Object { Get-ChildItem $_ -Recurse -Filter libssl.lib -ErrorAction SilentlyContinue } |
+              Where-Object { $_.FullName -match '\\x64\\MD\\|\\lib\\libssl\.lib$' } |
+              Where-Object { & $hasOpenSsl3 $_ } | Select-Object -First 1
+          }
+          $found = & $findOpenSsl
           if (-not $found) {
             # Chocolatey's openssl packages point at installers slproweb has removed, so install the current
             # OpenSSL 3.5 (LTS) MSI named by slproweb's published hash list, checking its SHA-256.
@@ -2274,11 +2287,14 @@ jobs:
             $install = Start-Process msiexec.exe -ArgumentList '/i', $msi, '/qn', '/norestart' -Wait -PassThru
             if ($install.ExitCode -ne 0) { throw "msiexec failed with exit code $($install.ExitCode)" }
             $found = & $findOpenSsl
-            if (-not $found) { throw 'libssl.lib was not found under any OpenSSL install directory' }
+            if (-not $found) { throw 'usable OpenSSL 3 CLI and libraries were not found' }
           }
           $lib = $found.DirectoryName
           $root = $lib -replace '\\lib(\\.*)?$', ''
           "LIB=$env:LIB;$lib" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          # Git Bash and Windows Path may expose a different openssl first. The Python interop oracle
+          # must use the same verified OpenSSL 3 installation, even when spawned by the Carrot test driver.
+          "OPENSSL=$(Join-Path $root 'bin\openssl.exe')" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
           "$root\bin" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
           Get-ChildItem "$root\bin" -Filter 'libssl-3*.dll'
 
