@@ -34,7 +34,7 @@ fn swift_build(
     timeout: Duration,
     cap: usize,
 ) -> Result<Vec<u8>, String> {
-    let args = args.iter().map(|arg| std::ffi::OsStr::new(arg)).collect::<Vec<_>>();
+    let args = args.iter().map(std::ffi::OsStr::new).collect::<Vec<_>>();
     swift.build(work, &args, timeout, cap)
 }
 

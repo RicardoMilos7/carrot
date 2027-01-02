@@ -534,15 +534,15 @@ fn parse_refs(bytes: &[u8]) -> Result<Vec<Candidate>, String> {
                 return Err(format!("ambiguous SwiftPM version tag {version} names two commits"));
             }
             tags.insert(version, next);
-        } else if let Some(branch) = name.strip_prefix("refs/heads/") {
-            if manifest::branch_name(branch).is_ok() {
-                branches.push(Candidate {
-                    label: format!("branch:{branch}"),
-                    version: None,
-                    commit: Some(commit.clone()),
-                    reference: Some(name.clone()),
-                });
-            }
+        } else if let Some(branch) = name.strip_prefix("refs/heads/")
+            && manifest::branch_name(branch).is_ok()
+        {
+            branches.push(Candidate {
+                label: format!("branch:{branch}"),
+                version: None,
+                commit: Some(commit.clone()),
+                reference: Some(name.clone()),
+            });
         }
     }
     let mut result = tags.into_values().rev().collect::<Vec<_>>();

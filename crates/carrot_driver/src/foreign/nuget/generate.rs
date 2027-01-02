@@ -234,16 +234,15 @@ pub(super) fn bindings(value: &Json, dotnet: &Path, host: &Path, root: &Path) ->
         for row in rows {
             let k = key(row, "fullName")?;
             let Some(shape) = shapes.get(&k) else { continue };
-            if shape.kind == "record"
-                && json_array(row, "fields", 128)?.iter().any(|f| {
+            let invalid = match shape.kind.as_str() {
+                "record" => json_array(row, "fields", 128)?.iter().any(|f| {
                     f.get("name").as_str().is_none_or(|n| !carrot_query::package::is_ident(n))
                         || ty(f.get("type"), &shapes, 0).is_none_or(|t| t.handle || t.void)
-                })
-            {
-                remove.push(k);
-            } else if shape.kind == "enum"
-                && array(row, "variants", 1024)?.iter().any(|n| !carrot_query::package::is_ident(n))
-            {
+                }),
+                "enum" => array(row, "variants", 1024)?.iter().any(|n| !carrot_query::package::is_ident(n)),
+                _ => false,
+            };
+            if invalid {
                 remove.push(k);
             }
         }
@@ -425,10 +424,9 @@ pub(super) fn bindings(value: &Json, dotnet: &Path, host: &Path, root: &Path) ->
         m.push_str("    }\n\n");
         if let Some(file) = row.get("docFile").as_str()
             && let Some(line) = row.get("docLine").as_u32().filter(|i| *i > 0)
+            && let Ok(path) = checked_path(file, root)
         {
-            if let Ok(path) = checked_path(file, root) {
-                origins.push(Origin { item: format!("{}.{}", owner.name, name), path, line, column: 1 });
-            }
+            origins.push(Origin { item: format!("{}.{}", owner.name, name), path, line, column: 1 });
         }
     }
     for (name, m) in methods {
