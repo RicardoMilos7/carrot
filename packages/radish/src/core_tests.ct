@@ -372,6 +372,22 @@ test "derived values, streams and joined commands are delivered on frame polls" 
     assert(p.subscriptions.is_empty())?
 }
 
+test "a live resize commits layout and leaves subscription messages for the normal frame" {
+    let mut p = Program<Counter, CounterMsg>.new(Counter { count: 0 }, 250.0, 100.0)
+    let stream = Channel<CounterMsg>.bounded(4)
+    let _ = p.subscribe(stream.clone())
+    let _ = p.frame()
+    assert(stream.send(CounterMsg.Plus).is_ok())?
+
+    p.tree.resize(420.0, 180.0)
+    assert(p.finish_frame())?
+    let bounds = p.tree.nodes[0].bounds
+    assert_eq((bounds.width, bounds.height), (420.0, 180.0))?
+    assert_eq(p.model.count, 0)?
+    assert(p.frame())?
+    assert_eq(p.model.count, 1)?
+}
+
 test "multiline text metrics, opt-in system fonts and disabling an active ancestor" {
     let mut scene = Tree<i32>.new(300.0, 120.0)
     scene.rebuild(column([text("first\nsecond"), button("go").on_press(1)]))

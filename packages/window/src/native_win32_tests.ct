@@ -529,11 +529,16 @@ test "native win32 tracked drag draws through the live hook and leaves no resize
             let move2 = (((last_target.y as usize) << 16) | ((last_target.x as usize) & 0xffff)) as isize
             let _ = cw_win32_proc(hwnd, WM_MOUSEMOVE, 0, move2)
             let last = cw_win32_client(window).unwrap()
-            let _ = cw_win32_proc(hwnd, WM_LBUTTONUP, 0, move2)
-            assert_eq(cw_win32_client(window).unwrap(), last)?
+            let mut origin = start
+            assert(ScreenToClient(hwnd, (&mut origin) as CPtr<POINT>) != 0)?
+            let back = (((origin.y as usize) << 16) | ((origin.x as usize) & 0xffff)) as isize
+            let _ = cw_win32_proc(hwnd, WM_MOUSEMOVE, 0, back)
+            assert_eq(cw_win32_client(window).unwrap(), before)?
+            let _ = cw_win32_proc(hwnd, WM_LBUTTONUP, 0, back)
             let count = (*seen).count
             assert(count >= 2)?
-            assert_eq((*seen).sizes[count - 1], last)?
+            assert_eq(last, (before.0 + 70, before.1 + 45))?
+            assert_eq((*seen).sizes[count - 1], before)?
             // The callback drew the sizes, so the ordinary event queue has no resize for them.
             assert(!drained(host).iter().any(|event| event.0 == CW_RESIZED))?
             cw_free_ptr(seen as CPtr<u8>)
