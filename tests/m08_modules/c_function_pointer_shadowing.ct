@@ -1,0 +1,33 @@
+//@ run
+//@ keep-run: C function pointers cross a native ABI boundary
+//> 42
+//> 43
+
+type Callback = c fn(i32): i32
+
+struct Table : C {
+    callback: Callback,
+}
+
+fn generic_callback<T>(value: T): T {
+    value
+}
+
+c fn increment(value: i32): i32 {
+    value + 1
+}
+
+fn main() {
+    unsafe {
+        let generic_callback: Callback = increment
+        let table = Table { callback: generic_callback }
+        println(table.callback(41).to_string())
+        let invoke = || {
+            unsafe {
+                let captured = Table { callback: generic_callback }
+                captured.callback(42)
+            }
+        }
+        println(invoke().to_string())
+    }
+}
