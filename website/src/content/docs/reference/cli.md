@@ -264,7 +264,7 @@ from `std.lint` with the same levels and suppressions as the built-in lints. See
 | --- | --- |
 | `new` | Create a new package in a new directory. |
 | `init` | Create a package in an existing directory. |
-| `add` | Add a path, git, or foreign registry dependency (`--foreign npm|pypi|crates|maven --version <req>`) to `carrot.toml`, for example `carrot add geo --path ../geo`; with `--git`, `--subdir <dir>` selects a monorepo subdirectory and `--branch`, `--tag`, or `--rev` pins the reference. `--dev`, `--target <platform>` (`windows`, `linux`, `macos`, `wasi`, `browser`, or `unix`), `--optional`, `--version <req>`, `--features <list>`, and `--no-default-features` choose the table and extras (with `--foreign`, `--target <platform>` selects `[target.<platform>.foreign.<registry>]` and `--target <triple>` prepares bindings for that build target). For a [crates.io dependency](/guide/rust-interop/#add-a-cratesio-dependency-from-the-terminal), pin `[rust] toolchain` first, then use `carrot add tnoodle --foreign crates --package tnoodle-rs --version "=0.1.1"`. On the native host this generates and publishes the selected crate's bindings for the editor immediately (Cargo build scripts and macros may execute); the application is not built or run. Official packages are not added: `use json` loads one. |
+| `add` | Add a path, git, or foreign registry dependency (`--foreign npm|pypi|crates|maven|swiftpm|nuget --version <req>`) to `carrot.toml`, for example `carrot add geo --path ../geo`; with `--git`, `--subdir <dir>` selects a monorepo subdirectory and `--branch`, `--tag`, or `--rev` pins the reference. `--dev`, `--target <platform>` (`windows`, `linux`, `macos`, `wasi`, `browser`, or `unix`), `--optional`, `--version <req>`, `--features <list>`, and `--no-default-features` choose the table and extras (with `--foreign`, `--target <platform>` selects `[target.<platform>.foreign.<registry>]` and `--target <triple>` prepares bindings for that build target). For a [crates.io dependency](/guide/rust-interop/#add-a-cratesio-dependency-from-the-terminal), pin `[rust] toolchain` first, then use `carrot add tnoodle --foreign crates --package tnoodle-rs --version "=0.1.1"`. On the native host this generates and publishes the selected crate's bindings for the editor immediately (Cargo build scripts and macros may execute); the application is not built or run. SwiftPM source packages on Linux use an exact `[swift] toolchain` plus `carrot add fixture --foreign swiftpm --version path --foreign-option 'path="fixture"'`; generation is confined and publishes typed bindings for the editor. A NuGet package uses `carrot add jsonnet --foreign nuget --package Newtonsoft.Json --version '[13.0.3]'` with an installed pinned .NET 8 SDK; static metadata generation and hash verification do not execute package code. Official packages are not added: `use json` loads one. |
 | `remove` | Remove a dependency's line from `carrot.toml` and update `carrot.lock`, for example `carrot remove geo`. |
 | `vendor` | Copy the git dependencies into `vendor/` for offline builds. |
 | `update` | Update one or all dependencies in `carrot.lock` within their requirements. |
@@ -417,6 +417,14 @@ component to Visual Studio.
 
 `CARROT_LD` names a linker, and `CARROT_LD=platform` goes back to the platform's own. `CARROT_CC` names the C compiler
 driver to link through (`cc` by default; Windows uses none unless you set it).
+
+## Debugging individual tests
+
+`carrot debug --test parser.parse .` selects an exact test path before considering longer paths.
+If no full path matches, a unique substring is accepted; ambiguous substrings list the matching
+qualified paths and indices without starting a debugger. Numeric selectors still name a zero-based
+index. Add `--test-exact` to require the literal path, including a numeric test name. Grouped test
+paths use the same qualifiers as `carrot test --list`. The editor's Debug test lens uses exact paths.
 
 ## All commands
 

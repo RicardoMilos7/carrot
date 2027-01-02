@@ -1,7 +1,7 @@
 {
   "name": "carrot",
   "displayName": "Carrot",
-  "description": "Carrot language support: the carrot lsp language server, the carrot dap debug adapter, syntax highlighting, and test lenses.",
+  "description": "Carrot language support: the carrot lsp language server, the carrot dap debug adapter, syntax highlighting, test lenses, and the Testing view.",
   "version": "0.1.0",
   "publisher": "carrot",
   "private": true,
@@ -153,6 +153,10 @@
                 "type": "string",
                 "description": "Debug this `test` block instead of `main`: its name (matched like `carrot test`'s filters) or its index."
               },
+              "testExact": {
+                "type": "boolean",
+                "description": "Interpret test as an exact full path (including numeric names), not an index or substring."
+              },
               "program": {
                 "type": "string",
                 "description": "An already-built executable to debug instead of a `target`."
@@ -230,7 +234,8 @@
   },
   "icon": "icon.png",
   "scripts": {
-    "test:grammar": "node test/c-interop-highlighting.cjs"
+    "test:grammar": "node test/c-interop-highlighting.cjs",
+    "test:testing": "node test/testing.cjs"
   },
   "devDependencies": {
     "vscode-textmate": "9.3.2",

@@ -36,11 +36,11 @@ priv fn push_u32_le(out: &mut List<u8>, v: u32) {
 /// assert_eq(gzip.decompress(packed.as_slice()).unwrap(), "gzip me".as_bytes().to_list())
 /// ```
 fn compress(data: [u8], level: u32 = 6): List<u8> {
-    let mut out = header(level)
     let mut enc = Deflater.sized(level, data.len())
+    enc.prefix(header(level))
     enc.feed(data)
     enc.finish()
-    enc.take_output(&mut out)
+    let mut out = enc.into_output()
     let mut check = Crc32.new()
     check.update(data)
     push_u32_le(&mut out, check.value())

@@ -402,3 +402,78 @@ fn feature_settings_can_be_changed_at_runtime() {
 
     assert_eq!(client.shutdown(), 0);
 }
+
+fn notify_project_config(client: &mut Client, path: &std::path::Path, kind: u32) {
+    client.notify(
+        "workspace/didChangeWatchedFiles",
+        Json::obj().with("changes", Json::Arr(vec![Json::obj().with("uri", uri(path)).with("type", kind)])),
+    );
+}
+
+#[test]
+fn project_config_loads_features_over_client_defaults_and_reloads_one_package() {
+    let app = feature_fixture("project-config-first");
+    let other = feature_fixture("project-config-second");
+    let config = app.join("carrot-lsp.json");
+    std::fs::write(&config, r#"{"features":["extra"],"inlayHints":{"types":false},"codeLens":{"enabled":false}}"#)
+        .unwrap();
+    let init =
+        Json::obj().with("features", Json::Arr(Vec::new())).with("diagnostics", Json::obj().with("lints", false));
+    let mut client = Client::with(&[&app, &other], default_caps(), init);
+    let (a, text) = client.open(&app.join("src/main.ct"));
+    let (b, _) = client.open(&other.join("src/main.ct"));
+    assert!(client.diagnostics(&a, |_| true).is_empty());
+    assert!(!client.diagnostics(&b, |_| true).is_empty());
+    let doc_a = Json::obj().with("textDocument", Json::obj().with("uri", a.as_str()));
+    let doc_b = Json::obj().with("textDocument", Json::obj().with("uri", b.as_str()));
+    assert!(client.call("textDocument/codeLens", doc_a.clone()).as_array().is_empty());
+    assert!(!client.call("textDocument/codeLens", doc_b).as_array().is_empty());
+    // Unsaved source stays open, and removing a project key restores the client default.
+    client.change(&a, 2, &format!("{text}\n// unsaved"));
+    std::fs::write(&config, r#"{"features":[],"codeLens":{"enabled":true}}"#).unwrap();
+    notify_project_config(&mut client, &config, 2);
+    assert!(
+        !client
+            .diagnostics(&a, |p| p.get("version").as_i64() == Some(2) && !p.get("diagnostics").as_array().is_empty())
+            .is_empty()
+    );
+    assert!(!client.call("textDocument/codeLens", doc_a.clone()).as_array().is_empty());
+    // Client config updates still apply to keys the project doesn't set, never override the checked-in features.
+    let settings = Json::obj().with("carrot", Json::obj().with("features", Json::Arr(vec![Json::from("extra")])));
+    client.notify("workspace/didChangeConfiguration", Json::obj().with("settings", settings));
+    assert!(client.diagnostics(&b, |p| p.get("diagnostics").as_array().is_empty()).is_empty());
+    std::fs::remove_file(&config).unwrap();
+    notify_project_config(&mut client, &config, 3);
+    assert!(client.diagnostics(&a, |p| p.get("diagnostics").as_array().is_empty()).is_empty());
+    assert_eq!(client.shutdown(), 0);
+}
+
+#[test]
+fn project_config_inherits_workspace_and_rejects_executable_settings() {
+    let app = feature_fixture("project-config-workspace");
+    let workspace = app.parent().unwrap();
+    std::fs::write(workspace.join("carrot.toml"), "[workspace]\nmembers = [\"app\", \"basedep\", \"optdep\"]\n")
+        .unwrap();
+    let inherited = workspace.join("carrot-lsp.json");
+    std::fs::write(&inherited, r#"{"features":["extra"],"diagnostics":{"lints":false},"formatting":{"enabled":false},"path":"untrusted-executable"}"#).unwrap();
+    let own = app.join("carrot-lsp.json");
+    std::fs::write(&own, r#"{"codeLens":{"enabled":true}}"#).unwrap();
+    let init = Json::obj().with("path", "trusted-client-carrot");
+    let mut client = Client::with(&[workspace], default_caps(), init);
+    let (a, _) = client.open(&app.join("src/main.ct"));
+    assert!(client.diagnostics(&a, |_| true).is_empty());
+    let doc = Json::obj().with("textDocument", Json::obj().with("uri", a.as_str()));
+    let lenses = client.call("textDocument/codeLens", doc.clone());
+    assert!(lenses.to_text().contains("trusted-client-carrot"));
+    assert!(!lenses.to_text().contains("untrusted-executable"));
+    assert!(client.call("textDocument/formatting", doc.clone()).is_null());
+    // A duplicate-key JSON file is rejected as a whole; fallback to client defaults is visible immediately.
+    std::fs::write(&inherited, r#"{"features":["extra"],"features":[]}"#).unwrap();
+    notify_project_config(&mut client, &inherited, 2);
+    client.wait_for("window/logMessage", |p| {
+        p.get("message").as_str().is_some_and(|s| s.contains("ignoring") && s.contains("carrot-lsp.json"))
+    });
+    assert!(!client.diagnostics(&a, |p| !p.get("diagnostics").as_array().is_empty()).is_empty());
+    assert!(!client.call("textDocument/formatting", doc).is_null());
+    assert_eq!(client.shutdown(), 0);
+}

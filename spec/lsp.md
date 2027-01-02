@@ -132,13 +132,26 @@ compiler error (issue #1087): `csv_has_no_false_e0003_on_result_variants`,
 | `allFeatures` | `false` | enable every declared feature and optional dependency (`--all-features`, PKG29) |
 | `target` | `""` | target analyzed by this server process; empty means the host, or choose a supported target such as `wasm32-browser` |
 
+A package can check in `carrot-lsp.json` beside its `carrot.toml`, using the same nested JSON keys as the table.
+A workspace root can set defaults for all its declared members; the member's own file overrides these keys. Layers
+are applied in order: built-in defaults, client settings, workspace file, member file. The project takes precedence
+for keys it explicitly sets (including empty feature lists and `false`). This avoids editor-provided default values
+silently hiding a checked-in setting. `path` and `target` are client-only: project files cannot select executable
+commands or change the process-global analysis target. Standalone source files have no project settings. Invalid JSON,
+duplicate keys, non-regular files and files over 64 KiB are ignored with a server log; unknown or incorrectly typed
+settings are ignored as for client settings. Feature selection remains editor analysis only, not a build default.
+The server watches `carrot-lsp.json` for creation, editing and deletion and reloads only affected package graphs;
+unsaved documents remain in memory. Clients without file watch events catch up on later document requests through
+the bounded file-metadata probe. The shortest active package's debounce is used when several packages are open.
+
 A change republishes the diagnostics and asks the client to refresh its inlay hints and lenses when it supports that.
 Changing `features`, `noDefaultFeatures`, or `allFeatures` reloads the open packages so optional dependencies and the
 generated `features` module reflect the new selection; standalone files outside any package ignore feature settings.
 Changing `target` likewise reloads live packages. Generated foreign dependency modules offer completion, hover,
 signature help, and navigation from the same verified snapshot the compiler reads. Definition can include an upstream
-declaration when a generated binding carries a verified source map. The server never resolves or installs foreign
-packages or runs generators. For a new dependency, `carrot add --foreign npm escape --package escape-string-regexp
+declaration when a generated binding carries a verified source map. The standalone server never installs foreign packages or executes their code. The normal driver schedules
+static offline SwiftPM or NuGet preparation for a stale native binding (FD7, NG4), in a single background worker with progress;
+a cache miss requiring network access needs an explicit `carrot fetch`. For a new dependency, `carrot add --foreign npm escape --package escape-string-regexp
 --version 5.0.0` updates the manifest and prepares its bindings together. For an existing manifest, refresh the local
 bindings with `carrot fetch` (using the same `--target`, if set). An explicit native
 `carrot add <alias> --foreign crates --version <req>` generates and publishes its verified Rust bindings before
@@ -147,7 +160,7 @@ on a cold cache or a `[rust.crates]` path dependency needs a trusted native `car
 it prefers a valid debug build and falls back to release. It verifies the module against the generated
 declaration, build key, manifest, pinned Rust toolchain, host and crate inputs. Missing or stale output is
 reported on the declaration. New unsaved modules under `src/` can use these bindings before the first save.
-The editor never starts Cargo or writes the generated module. Changes to the manifest, lockfile, binding index,
+The editor never starts Cargo or writes generated Rust modules. Changes to the manifest, lockfile, binding index,
 or config that selects a target directory refresh open packages. Workspace members keep their own generated
 bindings even when multiple members use the same Rust dependency alias.
 Clients that miss watch events (for example by excluding `target/`) catch up on later editor requests using bounded
@@ -842,6 +855,24 @@ Manual checklist (VS Code; repeat the relevant items in Zed, Neovim, and Helix):
 5. Format a file with a formatting mistake (and on save, when the editor formats on save).
 6. Click `▶ Run test` above a test; the result lens appears.
 7. Turn off `carrot.inlayHints.types`; the type hints go away without a restart.
+
+The VS Code **Testing view** (issue #1855) uses the existing version-1 JSON runner protocol in
+`spec/test-runner.md`. It resolves saved package-source test blocks on expansion or refresh with
+`carrot test <package> --lib --list --format json`; an item is identified by its package root and the reported
+package and full test path, with the reported source file and line as its location. Selected tests are run with
+`--lib --format json --verbose --exact` and literal full-path filters (an entire selected package can omit the
+filter); ignored, skipped and unselected tests are not reported as passing. Runner stderr is streamed, and
+captured stdout/stderr are attached to the test when its completion event arrives. The run is cancelled by
+terminating its owned process tree. Debug starts the existing `carrot dap` adapter with the exact full path,
+relays its output and stops only the session owned by that request. A debug session without a known ordinary
+exit verdict can be rerun through the runner. Multiple manifests are expanded separately; a virtual workspace
+with multiple packages can be expanded through its member roots. Doctests and integration targets are outside
+this milestone; the view discovers and runs in the native default test configuration and only in trusted workspaces.
+
+Additional manual checklist: expand a package in Testing, select a test with a similarly named neighbour, run it,
+click the source link, refresh after moving its declaration, debug it, and cancel a slow test. A headless regression
+`editors/vscode/test/testing.cjs` runs the real compiler and exercises the Testing and DAP client API boundary;
+`carrot_test_driver check_lsp` also invokes it.
 
 ## Tests and commands
 

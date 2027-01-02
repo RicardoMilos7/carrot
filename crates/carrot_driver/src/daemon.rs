@@ -254,7 +254,7 @@ impl Resident {
         // Never execute build scripts or foreign tools in a long-lived analysis process. Validate
         // the entry's library declaration too: the ordinary driver does so even for source-only checks.
         if !workspace.foreign.aliases.is_empty()
-            || !workspace.foreign.issues.is_empty()
+            || workspace.foreign.issues.iter().any(|issue| issue.code != "foreign-note")
             || crate::library::validate(&workspace.packages[workspace.entry_package]).is_err()
             || workspace.packages.iter().any(|p| crate::build::has_script(p) || crate::rust_build::has_crates(p))
         {

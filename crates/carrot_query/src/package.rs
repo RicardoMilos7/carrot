@@ -255,6 +255,7 @@ fn empty_manifest(name: &str) -> Manifest {
         keywords: Vec::new(),
         categories: Vec::new(),
         patches: Vec::new(),
+        official_features: BTreeMap::new(),
     }
 }
 
@@ -628,6 +629,7 @@ fn load_entry(
             keywords: Vec::new(),
             categories: Vec::new(),
             patches: Vec::new(),
+            official_features: BTreeMap::new(),
         };
         // A script has no `src/` to scan, so its own text says which official packages it imports (PKG15).
         let metadata = add_implicit_deps_in_text(&mut script_manifest, &text);
@@ -897,7 +899,9 @@ fn implicit_uses_with(
             Kind::Npm => &["javascript"],
             Kind::Pypi => &["python"],
             Kind::Maven => &["kotlin"],
+            Kind::Nuget => &["csharp"],
             Kind::Crates => &[],
+            Kind::SwiftPm => &["json"],
         };
         used.extend(adapters.iter().map(|name| (*name).to_string()));
     }
@@ -1123,6 +1127,8 @@ struct Loader {
     /// The `[patch]` overrides in force (PKG57): package name, the patch entry, and the directory of the manifest
     /// that defines it (the entry package's, or its workspace root's).
     patches: BTreeMap<String, (Dependency, PathBuf)>,
+    /// Root-only selected features of bundled official packages, applied to each implicit edge.
+    official_features: BTreeMap<String, OfficialFeatures>,
 }
 
 impl Loader {
@@ -1134,6 +1140,7 @@ impl Loader {
             lock,
             texts: HashMap::new(),
             patches: BTreeMap::new(),
+            official_features: BTreeMap::new(),
         }
     }
 
@@ -1143,14 +1150,33 @@ impl Loader {
         let manifest = parse_manifest(&manifest_path)?;
         manifest.check_compiler_version(&manifest_path)?;
         let own_patches = manifest.patches.clone();
+        self.official_features = manifest.official_features.clone();
+        for (name, selection) in &self.official_features {
+            let official = parse_manifest(&official_dir(name)?.join("carrot.toml"))?;
+            if selection.default_features == Some(false) && selection.features.iter().any(|name| name == "default") {
+                return Err(format!(
+                    "`[official-features.{name}]` cannot request `default` with `default-features = false`"
+                ));
+            }
+            for feature in &selection.features {
+                if official.feature(feature).is_none() {
+                    return Err(format!("official package `{name}` has no feature `{feature}`"));
+                }
+            }
+        }
         let id = self.add_node(dir.to_path_buf(), manifest_path, manifest)?;
         self.register_patches(&own_patches, dir)?;
         // A workspace root above the entry package may define patches of its own (PKG57).
-        if let Ok(Some(root_dir)) = workspace::root_of(dir)
+        if let Some(root_dir) = workspace::root_of(dir)?
             && root_dir != dir
         {
             let root_patches = manifest_patches(&root_dir.join("carrot.toml"))?;
             self.register_patches(&root_patches, &root_dir)?;
+        }
+        for name in self.official_features.keys() {
+            if self.patches.contains_key(name) {
+                return Err(format!("`[official-features.{name}]` conflicts with a source override in `[patch]`"));
+            }
         }
         Ok(id)
     }
@@ -1229,6 +1255,12 @@ impl Loader {
         let manifest_path = dir.join("carrot.toml");
         let manifest = parse_manifest(&manifest_path)?;
         manifest.check_compiler_version(&manifest_path)?;
+        if !manifest.official_features.is_empty() {
+            return Err(format!(
+                "{}: `[official-features]` is only allowed in the selected entry package",
+                manifest_path.display()
+            ));
+        }
         self.add_node(dir, manifest_path, manifest)
     }
 
@@ -1380,10 +1412,34 @@ impl Loader {
                 requested.extend(forwarded.iter().cloned());
             }
             let child = &mut self.nodes[id];
+            let mut default_features = dep.default_features;
+            if let Some(selection) = self.official_features.get(&child.manifest.name) {
+                if !matches!(dep.source, DepSource::Official) || self.patches.contains_key(&dep.name) {
+                    return Err(format!(
+                        "`[official-features.{}]` conflicts with a non-official dependency source",
+                        child.manifest.name
+                    ));
+                }
+                // Implicit official edges normally request defaults. Replace that request globally;
+                // do not silently override an explicit feature requirement.
+                if requested.iter().any(|name| !selection.features.contains(name)) {
+                    return Err(format!(
+                        "dependency `{}` requests features outside the root's `[official-features.{}]` selection",
+                        dep.name, child.manifest.name
+                    ));
+                }
+                default_features = selection.default_features.unwrap_or(true);
+                requested = selection.features.clone();
+            } else if self.official_features.contains_key(&dep.name) {
+                return Err(format!(
+                    "`[official-features.{}]` conflicts with a non-official dependency source",
+                    dep.name
+                ));
+            }
             for item in requested {
                 changed |= child.state.enabled.insert(item);
             }
-            if dep.default_features && child.manifest.feature("default").is_some() {
+            if default_features && child.manifest.feature("default").is_some() {
                 changed |= child.state.enabled.insert("default".to_string());
             }
             edges.push((dep.name.clone(), id));
@@ -1654,6 +1710,13 @@ pub struct TestConfig {
     pub jobs: Option<usize>,
 }
 
+/// The selected entry package's feature request for an implicitly loaded bundled package.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OfficialFeatures {
+    pub default_features: Option<bool>,
+    pub features: Vec<String>,
+}
+
 #[derive(Debug)]
 pub struct Manifest {
     pub name: String,
@@ -1721,6 +1784,8 @@ pub struct Manifest {
     /// The `[patch]` entries of this manifest (`spec/packages.md`, PKG57): sources that replace a dependency's
     /// package wherever the graph reaches it, keyed in `Dependency::name` by the package name being replaced.
     pub patches: Vec<Dependency>,
+    /// `[official-features.<package>]` requests, keyed by bundled package name.
+    pub official_features: BTreeMap<String, OfficialFeatures>,
 }
 
 impl Manifest {
@@ -2158,6 +2223,7 @@ fn check_edition(text: &str) -> Result<(), String> {
 pub(crate) fn parse_document(text: &str, path: &Path) -> Result<Document, String> {
     let mut doc = Document::default();
     let mut section = String::new();
+    let mut official_selection_line = None;
     for (line_number, raw) in logical_lines(text) {
         let line = strip_comment(&raw).trim();
         if line.is_empty() {
@@ -2169,6 +2235,9 @@ pub(crate) fn parse_document(text: &str, path: &Path) -> Result<Document, String
                 return Err(format!("{at}: a section header must end with `]`"));
             }
             section = line[1..line.len() - 1].trim().to_string();
+            if section.starts_with("official-features.") {
+                official_selection_line.get_or_insert(line_number);
+            }
             match section.as_str() {
                 "package" => doc.package_seen = true,
                 "workspace" => {
@@ -2263,6 +2332,15 @@ pub(crate) fn parse_document(text: &str, path: &Path) -> Result<Document, String
             }
             _ => {}
         }
+    }
+    if doc.workspace.is_some()
+        && !doc.package_seen
+        && let Some(line) = official_selection_line
+    {
+        return Err(format!(
+            "{}:{line}: a virtual workspace root cannot select `[official-features]`; put the selection in each entry package's manifest",
+            path.display()
+        ));
     }
     if doc.workspace.is_some() && !doc.package_seen && (doc.deps_seen || !doc.dep_inherits.is_empty()) {
         return Err(format!(
@@ -2472,6 +2550,7 @@ pub fn parse_manifest_text(text: &str, path: &Path) -> Result<Manifest, String> 
     let mut lint: Vec<(String, String, usize)> = Vec::new();
     let mut lib: Vec<(String, String, usize)> = Vec::new();
     let mut rust = RustConfig::default();
+    let mut swift_toolchain: Option<String> = None;
     let mut foreign: Vec<foreign::Dependency> = Vec::new();
     // Each dependency name with the line it was declared on: a name is declared once per manifest (PKG25).
     let mut declared: Vec<(String, usize)> = Vec::new();
@@ -2482,6 +2561,8 @@ pub fn parse_manifest_text(text: &str, path: &Path) -> Result<Manifest, String> 
     let mut test_cfg = TestConfig::default();
     let mut raw_bins: Vec<(Option<String>, Option<String>, usize)> = Vec::new();
     let mut patches: Vec<Dependency> = Vec::new();
+    let mut official_features = BTreeMap::<String, OfficialFeatures>::new();
+    let mut official_keys = BTreeSet::new();
     let mut instantiation_depth: Option<usize> = None;
     let mut description: Option<String> = None;
     let mut repository: Option<String> = None;
@@ -2536,6 +2617,10 @@ pub fn parse_manifest_text(text: &str, path: &Path) -> Result<Manifest, String> 
                     "foreign.pypi",
                     "foreign.crates",
                     "foreign.maven",
+                    "swift",
+                    "swift.packages",
+                    "foreign.swiftpm",
+                    "foreign.nuget",
                     "fmt",
                     "test",
                     "workspace",
@@ -2546,11 +2631,17 @@ pub fn parse_manifest_text(text: &str, path: &Path) -> Result<Manifest, String> 
                 ];
                 return Err(format!(
                     "{}: unknown section `[{section}]`{}: known sections are {}; `[profile.<name>]` and \
-                     `[target.<platform>.<kind>]` are also sections",
+                     `[target.<platform>.<kind>]` and `[official-features.<package>]` are also sections",
                     where_(),
                     suggestion_text(&section, KNOWN),
                     KNOWN.join(", ")
                 ));
+            }
+            if let Some(name) = section.strip_prefix("official-features.") {
+                if !is_ident(name) {
+                    return Err(format!("{}: invalid bundled package name `{name}` in `[{section}]`", where_()));
+                }
+                official_features.insert(name.to_string(), OfficialFeatures::default());
             }
             if section == "features" {
                 features_section = true;
@@ -2573,6 +2664,28 @@ pub fn parse_manifest_text(text: &str, path: &Path) -> Result<Manifest, String> 
             return Err(format!("{}: expected `key = value`", where_()));
         };
         let (key, value) = (key.trim(), value.trim());
+        if let Some(name) = section.strip_prefix("official-features.") {
+            if !official_keys.insert((name.to_string(), key.to_string())) {
+                return Err(format!("{}: duplicate key `{key}` in `[{section}]`", where_()));
+            }
+            let entry = official_features.get_mut(name).expect("section was parsed");
+            match key {
+                "default-features" => {
+                    entry.default_features = Some(parse_bool(value).map_err(|e| format!("{}: {e}", where_()))?)
+                }
+                "features" => {
+                    if !value.starts_with('[') {
+                        return Err(format!("{}: `features` must be an array", where_()));
+                    }
+                    entry.features = parse_string_array(value).map_err(|e| format!("{}: {e}", where_()))?;
+                    if entry.features.iter().any(|name| !features::is_feature_name(name)) {
+                        return Err(format!("{}: expected plain feature identifiers in `[{section}]`", where_()));
+                    }
+                }
+                _ => return Err(format!("{}: unknown key `{key}` in `[{section}]`", where_())),
+            }
+            continue;
+        }
         if let Some(table) = foreign::parse_section(&section) {
             let (target, kind) = table.map_err(|e| format!("{}: {e}", where_()))?;
             let item = foreign::parse(kind, target, key, value, index + 1).map_err(|e| format!("{}: {e}", where_()))?;
@@ -2837,6 +2950,18 @@ pub fn parse_manifest_text(text: &str, path: &Path) -> Result<Manifest, String> 
             }
             // The keys and values of `[lib]` are checked by the driver, which reports E0265 (`spec/library.md`).
             "lib" => lib.push((key.to_string(), value.to_string(), index + 1)),
+            "swift" => {
+                if key != "toolchain" || swift_toolchain.is_some() {
+                    return Err(format!("{}: [swift] requires one exact toolchain key", where_()));
+                }
+                let pin = parse_string(value).map_err(|e| format!("{}: {e}", where_()))?;
+                if !crate::semver::Version::parse(&pin)
+                    .is_ok_and(|v| v.pre.is_empty() && v.build.is_empty() && v.to_string() == pin)
+                {
+                    return Err(format!("{}: [swift] toolchain must be an exact major.minor.patch pin", where_()));
+                }
+                swift_toolchain = Some(pin);
+            }
             "rust" => match key {
                 "toolchain" => {
                     rust.toolchain = Some(parse_string(value).map_err(|e| format!("{}: {e}", where_()))?);
@@ -2969,13 +3094,25 @@ pub fn parse_manifest_text(text: &str, path: &Path) -> Result<Manifest, String> 
     if !is_ident(&name) {
         return Err(format!("{}: `{name}` is not a valid package name", path.display()));
     }
+    for dep in &mut foreign {
+        if dep.kind == foreign::Kind::SwiftPm {
+            let pin = swift_toolchain.as_ref().ok_or_else(|| {
+                format!("{}:{}: SwiftPM requires an exact [swift] toolchain pin", path.display(), dep.line)
+            })?;
+            if dep.options.insert("toolchain".into(), foreign::OptionValue::Text(pin.clone())).is_some() {
+                return Err(format!("{}:{}: pin Swift in [swift], not per package", path.display(), dep.line));
+            }
+        }
+    }
     let mut adapter_names = BTreeSet::new();
     for dep in &foreign {
         match dep.kind {
             foreign::Kind::Npm => adapter_names.extend(["browser", "javascript", "json"]),
             foreign::Kind::Pypi => adapter_names.extend(["python"]),
             foreign::Kind::Maven => adapter_names.extend(["kotlin"]),
+            foreign::Kind::Nuget => adapter_names.extend(["csharp"]),
             foreign::Kind::Crates => {}
+            foreign::Kind::SwiftPm => adapter_names.extend(["json"]),
         }
     }
     for item in &foreign {
@@ -3035,6 +3172,7 @@ pub fn parse_manifest_text(text: &str, path: &Path) -> Result<Manifest, String> 
         keywords,
         categories,
         patches,
+        official_features,
     };
     check_features(&manifest, path)?;
     Ok(manifest)
@@ -3060,13 +3198,15 @@ fn is_known_section(section: &str) -> bool {
             | "lib"
             | "rust"
             | "rust.crates"
+            | "swift"
             | "fmt"
             | "test"
             | "workspace"
             | "workspace.package"
             | "workspace.dependencies"
             | "patch"
-    ) || section.starts_with("profile.")
+    ) || section.starts_with("official-features.")
+        || section.starts_with("profile.")
         || section.starts_with("target.")
         || section.starts_with("tasks.")
         || foreign::Kind::from_section(section).is_some()
@@ -4070,6 +4210,35 @@ e = { git = \"https://example.com/mono.git\", tag = \"v2\", subdir = \"packages/
 
     #[test]
     fn official_roots_are_searched_in_order() {
+        // Test actual environment overrides in a fresh test process. Other package tests resolve
+        // official dependencies in parallel, so mutating CARROT_PACKAGES here would race their loads.
+        const CHILD_MODE: &str = "CARROT_TEST_OFFICIAL_ROOTS_MODE";
+        const CHILD_OK: &str = "official roots child assertions passed";
+        if let Ok(mode) = std::env::var(CHILD_MODE) {
+            match mode.as_str() {
+                "present" => {
+                    let root = PathBuf::from(std::env::var_os(PACKAGES_ENV).unwrap());
+                    assert_eq!(official_roots(), std::slice::from_ref(&root));
+                    assert_eq!(official_names(), ["json", "toml"]);
+                    assert_eq!(official_dir("toml").unwrap(), root.join("toml"));
+                }
+                "missing" => {
+                    let root = PathBuf::from(std::env::var_os(PACKAGES_ENV).unwrap());
+                    assert_eq!(official_roots(), std::slice::from_ref(&root));
+                    assert_eq!(official_names(), Vec::<String>::new());
+                    assert!(official_dir("json").unwrap_err().contains("found no packages directory"));
+                }
+                "fallback" => {
+                    let roots = official_roots();
+                    assert!(roots[0].ends_with("../packages") && roots[1].ends_with("packages"), "{roots:?}");
+                    #[cfg(debug_assertions)]
+                    assert!(roots.last().unwrap().ends_with("../../packages"), "{roots:?}");
+                }
+                _ => panic!("unknown official roots test mode {mode}"),
+            }
+            println!("{CHILD_OK}");
+            return;
+        }
         let temp = TempDir::new("official");
         let root = temp.0.join("packages");
         for name in ["toml", "json"] {
@@ -4088,21 +4257,27 @@ e = { git = \"https://example.com/mono.git\", tag = \"v2\", subdir = \"packages/
         fs::create_dir_all(&empty).unwrap();
         assert!(official_dir_in(&empty, "json").unwrap_err().contains("has no official packages"));
 
-        // The environment variable is the only place searched when it is set. Nothing else in this crate's tests
-        // reads it, so setting it here cannot disturb them.
-        // SAFETY: no other thread of these tests reads or writes the environment.
-        unsafe { std::env::set_var(PACKAGES_ENV, &root) };
-        assert_eq!(official_roots(), std::slice::from_ref(&root));
-        assert_eq!(official_names(), ["json", "toml"]);
-        assert_eq!(official_dir("toml").unwrap(), root.join("toml"));
-        unsafe { std::env::set_var(PACKAGES_ENV, temp.0.join("missing")) };
-        assert_eq!(official_names(), Vec::<String>::new());
-        assert!(official_dir("json").unwrap_err().contains("found no packages directory"));
-        unsafe { std::env::remove_var(PACKAGES_ENV) };
-        let roots = official_roots();
-        assert!(roots[0].ends_with("../packages") && roots[1].ends_with("packages"), "{roots:?}");
-        #[cfg(debug_assertions)]
-        assert!(roots.last().unwrap().ends_with("../../packages"), "{roots:?}");
+        let exe = std::env::current_exe().unwrap();
+        let missing = temp.0.join("missing");
+        for (mode, packages) in
+            [("present", Some(root.as_path())), ("missing", Some(missing.as_path())), ("fallback", None)]
+        {
+            let mut child = std::process::Command::new(&exe);
+            child.args(["--exact", "package::tests::official_roots_are_searched_in_order", "--nocapture"]);
+            child.env(CHILD_MODE, mode);
+            if let Some(packages) = packages {
+                child.env(PACKAGES_ENV, packages);
+            } else {
+                child.env_remove(PACKAGES_ENV);
+            }
+            let output = child.output().unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains(CHILD_OK),
+                "{mode}: {stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
     }
 
     #[test]
@@ -4448,6 +4623,84 @@ helper = []
         assert_eq!(names, ["app", "std"]);
         let test = load_selected(&app, EntryMode::Test, &FeatureRequest::default());
         assert!(test.err().expect("a test build reads the dev-dependency").contains("testkit"));
+    }
+
+    #[test]
+    fn official_feature_selection_is_root_scoped_and_transitive() {
+        let temp = TempDir::new("official_features");
+        let app = temp.0.join("app");
+        let child = temp.0.join("child");
+        let base = "[package]\nname = \"app\"\n[dependencies]\nchild = \"../child\"\n";
+        let selected = "[official-features.tls]\ndefault-features = false\nfeatures = [\"native_tls13\"]\n";
+        write_package(&app, &format!("{base}{selected}"), &[("main.ct", "use http\nfn main() {}\n")]);
+        write_package(&child, "[package]\nname = \"child\"\n", &[("lib.ct", "use tls\n")]);
+        let load = || load_selected(&app, EntryMode::Build, &FeatureRequest::default());
+        let build = load().unwrap();
+        let tls = build.packages.iter().find(|p| p.name == "tls").unwrap();
+        let generated = tls.modules.iter().find(|m| m.path == ["features"]).unwrap().text.as_deref().unwrap();
+        assert!(generated.contains("const native_tls13: bool = true"));
+        assert!(generated.contains("const openssl: bool = false"));
+        assert!(build.packages.iter().all(|p| !matches!(p.name.as_str(), "openssl_link" | "schannel_link")));
+        assert!(build.packages.iter().any(|p| p.name == "http"));
+
+        // No CLI-forwarded feature can secretly restore the platform provider.
+        std::fs::write(app.join("src/main.ct"), "use http\nuse tls\nfn main() {}\n").unwrap();
+        let conflict = FeatureRequest { items: vec!["tls/openssl".into()], ..Default::default() };
+        let error =
+            load_selected(&app, EntryMode::Build, &conflict).err().expect("root override must reject the CLI request");
+        assert!(error.contains("outside the root"), "unexpected diagnostic: {error}");
+
+        // The conventional default is unchanged when no override is given.
+        std::fs::write(app.join("carrot.toml"), base).unwrap();
+        let build = load().unwrap();
+        let tls = build.packages.iter().find(|p| p.name == "tls").unwrap();
+        let generated = tls.modules.iter().find(|m| m.path == ["features"]).unwrap().text.as_deref().unwrap();
+        assert!(generated.contains("const openssl: bool = true"));
+        assert!(generated.contains("const native_tls13: bool = false"));
+
+        for invalid in [
+            "[official-features.tls]\nfeatures = [\"nonexistent\"]\n",
+            "[official-features.tls]\ndefault-features = false\nfeatures = [\"default\"]\n",
+            "[official-features.not_bundled]\nfeatures = []\n",
+            "[official-features.tls]\nfeatures = []\n[patch]\ntls = \"../child\"\n",
+        ] {
+            std::fs::write(app.join("carrot.toml"), format!("{base}{invalid}")).unwrap();
+            assert!(load().is_err(), "{invalid}");
+        }
+
+        // A dependency cannot set global policy nor masquerade as an official package.
+        std::fs::write(app.join("carrot.toml"), format!("{base}{selected}")).unwrap();
+        std::fs::write(child.join("carrot.toml"), format!("[package]\nname = \"child\"\n{selected}")).unwrap();
+        assert!(load().err().unwrap().contains("only allowed in the selected entry package"));
+        std::fs::write(child.join("carrot.toml"), "[package]\nname = \"tls\"\n").unwrap();
+        assert!(load().err().unwrap().contains("non-official dependency source"));
+    }
+
+    #[test]
+    fn official_feature_selection_rejects_virtual_workspace_roots() {
+        let temp = TempDir::new("official_features_virtual");
+        let app = temp.0.join("app");
+        write_package(&app, "[package]\nname = \"app\"\n", &[("main.ct", "use tls\nfn main() {}\n")]);
+        std::fs::write(
+            temp.0.join("carrot.toml"),
+            "[workspace]\nmembers = [\"app\"]\n[official-features.tls]\ndefault-features = false\nfeatures = [\"native_tls13\"]\n",
+        ).unwrap();
+        let err = load_selected(&app, EntryMode::Build, &FeatureRequest::default()).err().unwrap();
+        assert!(err.contains("virtual workspace root cannot select"), "{err}");
+    }
+
+    #[test]
+    fn official_feature_table_rejects_malformed_values() {
+        for invalid in [
+            "[official-features.tls]\nfeatures = \"native_tls13\"\n",
+            "[official-features.tls]\nfeatures = [\"dep:openssl_link\"]\n",
+            "[official-features.tls]\ndefault-features = yes\n",
+            "[official-features.tls]\nextra = []\n",
+            "[official-features.tls]\nfeatures = []\nfeatures = []\n",
+            "[official-features.bad.name]\nfeatures = []\n",
+        ] {
+            assert!(manifest(&format!("[package]\nname = \"app\"\n{invalid}")).is_err());
+        }
     }
 
     #[test]

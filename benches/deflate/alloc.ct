@@ -1,0 +1,30 @@
+// `carrot test --release --metrics --format json alloc.ct`: compare one-shot requested allocation bytes and copies.
+// A compile-time fixture keeps input construction out of the allocation counts.
+use compress.{deflate, gzip, zlib}
+
+priv fn input(): [u8; 65536] {
+    let mut bytes: [u8; 65536] = [0; 65536]
+    let mut state: u32 = 1234567
+    for i in 0..(65536 as usize) {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223)
+        bytes[i] = (state >> 24) as u8
+    }
+    bytes
+}
+
+priv static INPUT: [u8; 65536] = input()
+
+test "deflate allocation probe" {
+    let packed = deflate.compress(INPUT[0..65536], 6)
+    assert(packed.len() >= 65536)?
+}
+
+test "gzip allocation probe" {
+    let packed = gzip.compress(INPUT[0..65536], 6)
+    assert(packed.len() >= 65536)?
+}
+
+test "zlib allocation probe" {
+    let packed = zlib.compress(INPUT[0..65536], 6)
+    assert(packed.len() >= 65536)?
+}

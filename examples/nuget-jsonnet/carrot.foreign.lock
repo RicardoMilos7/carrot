@@ -1,0 +1,32 @@
+{
+  "schema": 1,
+  "groups": [
+    {
+      "target": "x86_64-unknown-linux-gnu",
+      "kind": "nuget",
+      "alias": "jsonnet",
+      "config_sha256": "5687c0ef90b59692105a58e6577fce267350850aa44ec9217884a06fac09b6d7",
+      "artifacts": [
+        {
+          "package": "newtonsoft.json",
+          "version": "13.0.3",
+          "source": "https://api.nuget.org/v3-flatcontainer/newtonsoft.json/13.0.3/newtonsoft.json.13.0.3.nupkg",
+          "sha256": "872fc189e638ab1056555b03aaa38f68bcb54286e221aa646eb1129babf63c77",
+          "dependencies": [],
+          "nuget": {
+            "feed": "https://api.nuget.org/v3/index.json",
+            "sha512": "99b252bc77d1c5f5f7b51fd4ea7d5653e9961d7b3061cf9207f8643a9c7cc9965eebc84d6467f2989bb4723b1a244915cc232a78f894e8b748ca882a7c89fb92",
+            "reference_framework": "net6.0",
+            "runtime_framework": "net6.0",
+            "reference_assets": [
+              "lib/net6.0/Newtonsoft.Json.dll"
+            ],
+            "runtime_assets": [
+              "lib/net6.0/Newtonsoft.Json.dll"
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

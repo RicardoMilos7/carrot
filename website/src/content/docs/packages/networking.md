@@ -207,17 +207,42 @@ fn main(): Result<()> {
 
 ## Secure transport and authentication
 
-- [`tls`](/api/tls/index.html) — protect native connections using the platform TLS stack. Check the package API and
-  target documentation for the required system libraries.
+- [`tls`](/api/tls/index.html) — protect native connections using the default platform TLS stack, or select the
+  experimental pure-Carrot TLS 1.3 backend as described below.
 - [`crypto`](/api/crypto/index.html) — use established cryptographic operations such as hashing (SHA-2, SHA-3, BLAKE2b, BLAKE3), message
   authentication, and password storage (`crypto.password`: Argon2id, scrypt, bcrypt) through packaged APIs rather than
   implementing them in application code. The package is an experiment and has had no security audit.
 - [`x509`](/api/x509/index.html) — read certificates and keys, and validate certificate paths for integrations that
-  handle X.509 data.
+  handle X.509 data. Its `p256_generate_secret`, `p256_public_key` and `p256_ecdh` functions provide validated
+  P-256 ephemeral key agreement. The shared coordinate is not a session key or peer authentication; use an authenticated
+  protocol and a KDF. The pure-Carrot package has not been security-audited.
 - [`jwt`](/api/jwt/index.html) — work with signed tokens and keys. Apply your application's issuer, audience, and
   expiration policy when verifying a token.
 - [`oauth`](/api/oauth/index.html) — integrate an OAuth 2.0 or OpenID Connect provider using client flows instead of
   building a login protocol yourself.
+
+### Select the pure-Carrot TLS provider
+
+The default provider remains OpenSSL on Unix and SChannel on Windows. Set this
+in the application's `carrot.toml` to opt into the pure-Carrot TLS 1.3 provider
+for direct and transitive connections (including HTTPS clients and servers):
+
+```toml
+[official-features.tls]
+default-features = false
+features = ["native_tls13"]
+```
+
+The same `tls.ClientConfig`, `tls.ServerConfig`, and `tls.TlsStream` API
+applies. TLS 1.2 requests are rejected and there is no fallback to system TLS.
+The native provider uses the Linux distribution's exported PEM CA bundle, or
+an explicit `SSL_CERT_FILE`. On other platforms, provide a PEM bundle or a
+configured trust store through `ClientConfig.with_trust`. The native provider
+does not reproduce Windows or macOS platform trust-store policy, and does not
+silently broaden trust when the configured source fails. Keep verification on.
+The Carrot cryptography and TLS implementation has not received an independent
+security audit; use the existing default platform provider for security-sensitive
+deployments until it has.
 
 ## Call methods with JSON-RPC
 

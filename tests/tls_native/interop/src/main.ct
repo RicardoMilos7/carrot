@@ -1,0 +1,153 @@
+// Native-only public TlsStream fixture for the independent OpenSSL peer harness.
+use tls.{Certificate, ClientConfig, PrivateKey, ServerConfig, TlsError, TlsStream, TrustStore}
+
+const PAYLOAD_SIZE: usize = 70000
+
+fn payload(): List<u8> {
+    let mut bytes = List<u8>.new()
+    for i in 0..PAYLOAD_SIZE {
+        bytes.push(((i * 13 + 19) % 251) as u8)
+    }
+    bytes
+}
+
+fn receive_payload(stream: &mut TlsStream, expected: [u8]): Result<(), TlsError> {
+    let mut received = List<u8>.new()
+    while received.len() < expected.len() {
+        let max = (expected.len() - received.len()).min(5003)
+        let count = stream.recv(&mut received, max)?
+        if count == 0 {
+            return Result.Err(TlsError.UnexpectedEof)
+        }
+    }
+    assert(received.len() == expected.len())
+    for i in 0..expected.len() {
+        assert(received[i] == expected[i])
+    }
+    Result.Ok(())
+}
+
+fn identity(cert_dir: str, name: str): Result<(List<Certificate>, PrivateKey), TlsError> {
+    let chain = Certificate.load_chain_file(format("{}/{}.chain.pem", cert_dir, name).as_str())?
+    let key = PrivateKey.load_pem_file(format("{}/{}.key", cert_dir, name).as_str())?
+    Result.Ok((chain, key))
+}
+
+fn roots(cert_dir: str, mode: str): Result<TrustStore, TlsError> {
+    let mut trust = TrustStore.empty()
+    if mode == "root" {
+        trust.add_pem_file(format("{}/root.pem", cert_dir).as_str())?
+    }
+    Result.Ok(trust)
+}
+
+fn report(stream: &TlsStream) {
+    let alpn = stream.alpn_protocol() orelse "-".to_string()
+    let sni = stream.server_name() orelse "-".to_string()
+    let peer = match stream.peer_certificate() {
+        Option.Some(cert) => cert.fingerprint(),
+        Option.None => "-".to_string(),
+    }
+    println(
+        "NEGOTIATED version={} cipher={} alpn={} sni={} peer={}",
+        stream.tls_version(),
+        stream.cipher(),
+        alpn,
+        sni,
+        peer,
+    )
+}
+
+fn client(addr: str, cert_dir: str, host: str, identity_name: str, trust_mode: str, ending: str): Result<()> {
+    let trust = roots(cert_dir, trust_mode)?
+    let mut config = ClientConfig.with_trust(&trust)?
+    config.alpn(&List<String>.from(["http/1.1".to_string(), "h2".to_string()]))?
+    if identity_name != "none" {
+        let (chain, key) = identity(cert_dir, identity_name)?
+        config.client_certificate(&chain, &key)?
+    }
+    let mut tcp = TcpStream.connect(addr)?
+    tcp.set_read_timeout(Option.Some(Duration.from_secs(45)))
+    tcp.set_write_timeout(Option.Some(Duration.from_secs(45)))
+    let mut stream = TlsStream.connect(tcp, host, &config)?
+    report(&stream)
+    if ending == "http" {
+        // OpenSSL's CLI -www mode is an independent peer with a forced cipher suite.
+        stream.send_all("GET / HTTP/1.0\r\n\r\n".as_bytes())?
+        let mut reply = List<u8>.new()
+        loop {
+            let count = stream.recv(&mut reply, 4096)?
+            if count == 0 {
+                break
+            }
+            assert(reply.len() <= 262144)
+        }
+        assert(String.from_utf8_lossy(reply.as_slice()).starts_with("HTTP/1.0 200"))
+        stream.close()?
+        println("HTTP PAYLOAD OK {}", reply.len())
+        return Result.Ok(())
+    }
+    let data = payload()
+    stream.send_all(data.as_slice())?
+    receive_payload(&mut stream, data.as_slice())?
+    let mut extra = List<u8>.new()
+    if ending == "truncate" {
+        match stream.recv(&mut extra, 1) {
+            Result.Err(TlsError.UnexpectedEof) => println("TRUNCATED"),
+            _ => panic("transport truncated without an UnexpectedEof error"),
+        }
+        stream.abort()
+    } else {
+        assert(stream.recv(&mut extra, 1)? == 0)
+        assert(stream.recv(&mut extra, 1)? == 0)
+        stream.close()?
+        println("CLEAN EOF")
+    }
+    println("PAYLOAD OK {}", data.len())
+    Result.Ok(())
+}
+
+fn server(cert_dir: str, identity_name: str, auth: str): Result<()> {
+    let (chain, key) = identity(cert_dir, identity_name)?
+    let mut config = ServerConfig.new(&chain, &key)?
+    config.alpn(&List<String>.from(["h2".to_string(), "http/1.1".to_string()]))?
+    if auth == "require" {
+        let trust = roots(cert_dir, "root")?
+        config.require_client_certificate(&trust)?
+    }
+    let listener = TcpListener.bind("127.0.0.1:0")?
+    println("READY {}", listener.local_addr()?.port())
+    stdout().flush()?
+    let (tcp, _) = listener.accept()?
+    let mut tcp = tcp
+    tcp.set_read_timeout(Option.Some(Duration.from_secs(45)))
+    tcp.set_write_timeout(Option.Some(Duration.from_secs(45)))
+    let mut stream = TlsStream.accept(tcp, &config)?
+    report(&stream)
+    let data = payload()
+    receive_payload(&mut stream, data.as_slice())?
+    stream.send_all(data.as_slice())?
+    stream.close()?
+    println("PAYLOAD OK {}", data.len())
+    Result.Ok(())
+}
+
+fn main(): Result<()> {
+    assert(tls.backend() == "Carrot TLS 1.3")
+    let args = env.args()
+    assert(args.len() >= 2)
+    if args[1].as_str() == "client" {
+        assert(args.len() == 8)
+        client(
+            args[2].as_str(),
+            args[3].as_str(),
+            args[4].as_str(),
+            args[5].as_str(),
+            args[6].as_str(),
+            args[7].as_str(),
+        )
+    } else {
+        assert(args[1].as_str() == "server" && args.len() == 5)
+        server(args[2].as_str(), args[3].as_str(), args[4].as_str())
+    }
+}

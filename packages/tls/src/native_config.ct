@@ -1,0 +1,505 @@
+//! Internal pure TLS 1.3 identity and trust policy. Authentication never uses
+//! the TLS system provider; a missing trust bundle is an error, not empty trust
+//! substituted behind the caller's back.
+
+priv use std.encoding
+
+priv use crypto.HashAlg
+priv use x509
+
+priv use errors.TlsError
+
+priv const NATIVE_TLS13_VERSION: u16 = 0x0304
+priv const MAX_CERTIFICATE_BYTES: usize = 1024 * 1024
+priv const MAX_TRUST_BYTES: usize = 16 * 1024 * 1024
+priv const MAX_PEER_CHAIN: usize = 8
+
+priv struct NativeConfig : Clone {
+    server: bool,
+    min_version: u16,
+    max_version: u16,
+    verify: bool,
+    trust: x509.TrustStore,
+    chain: List<x509.Certificate>,
+    key: Option<x509.PrivateKey>,
+    alpn: List<String>,
+    require_client_cert: bool,
+}
+
+NativeConfig {
+    priv fn new(server: bool): NativeConfig {
+        NativeConfig {
+            server,
+            min_version: NATIVE_TLS13_VERSION,
+            max_version: NATIVE_TLS13_VERSION,
+            verify: true,
+            trust: x509.TrustStore.new(),
+            chain: List<x509.Certificate>.new(),
+            key: Option.None,
+            alpn: List<String>.new(),
+            require_client_cert: false,
+        }
+    }
+}
+
+priv fn native_bad_certificate(err: x509.X509Error): TlsError {
+    TlsError.BadCertificate(format("{}", err))
+}
+
+priv fn native_bad_key(err: x509.X509Error): TlsError {
+    TlsError.BadKey(format("{}", err))
+}
+
+priv fn native_verification_error(err: x509.X509Error): TlsError {
+    match err {
+        x509.X509Error.Hostname { name } => TlsError.HostnameMismatch(name),
+        other => TlsError.CertificateInvalid(format("{}", other)),
+    }
+}
+
+// Bounded reads of the local CA bundle. An explicit path is authoritative;
+// do not silently try unrelated trust sources when it is malformed or missing.
+priv fn native_read_pem(path: str, limit: usize): Result<String, TlsError> {
+    let meta = fs.metadata(path)?
+    if meta.kind != fs.FileKind.File || meta.size > limit as u64 {
+        return Result.Err(TlsError.Config("trust or identity file is not a bounded regular file".to_string()))
+    }
+    let mut file = fs.File.open(path)?
+    let mut bytes = List<u8>.new()
+    loop {
+        let cap = limit + 1 - bytes.len()
+        if cap == 0 {
+            return Result.Err(TlsError.Config("trust or identity file exceeds the byte limit".to_string()))
+        }
+        if file.read(&mut bytes, cap.min(65536))? == 0 {
+            break
+        }
+    }
+    encoding
+        .from_utf8(bytes.as_slice())
+        .map_err(|_| TlsError.Config("trust or identity file is not UTF-8 PEM".to_string()))
+}
+
+priv fn native_bundle(path: str): Result<x509.TrustStore, TlsError> {
+    let pem = native_read_pem(path, MAX_TRUST_BYTES)?
+    let blocks = x509.pem_decode(pem.as_str()).map_err(native_bad_certificate)?
+    let mut store = x509.TrustStore.new()
+    for block in blocks.as_slice() {
+        // OpenSSL TRUSTED CERTIFICATE blocks can contain auxiliary trust and
+        // distrust restrictions that this backend cannot faithfully interpret.
+        if block.label.as_str() != "CERTIFICATE" {
+            return Result.Err(
+                TlsError.Unsupported("native TLS requires plain CERTIFICATE trust blocks".to_string()),
+            )
+        }
+        if block.data.len() > MAX_CERTIFICATE_BYTES {
+            return Result.Err(TlsError.BadCertificate("trust certificate exceeds the byte limit".to_string()))
+        }
+        store.add(x509.Certificate.from_der(block.data.as_slice()).map_err(native_bad_certificate)?)
+    }
+    if store.len() == 0 {
+        return Result.Err(TlsError.Config("the system trust bundle contains no certificates".to_string()))
+    }
+    Result.Ok(store)
+}
+
+priv fn native_system_roots(): Result<x509.TrustStore, TlsError> {
+    if env.get_bytes("SSL_CERT_DIR").is_some() {
+        return Result.Err(TlsError.Unsupported("native TLS 1.3 requires a PEM CA file, not SSL_CERT_DIR".to_string()))
+    }
+    if let Option.Some(path) = env.get("SSL_CERT_FILE") {
+        return native_bundle(path.as_str())
+    }
+    if env.get_bytes("SSL_CERT_FILE").is_some() {
+        return Result.Err(TlsError.Config("SSL_CERT_FILE is not UTF-8".to_string()))
+    }
+    if target.os == target.Os.Linux {
+        for path in [
+            "/etc/ssl/certs/ca-certificates.crt", // Debian/Fedora-compatible trust export
+            "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+            "/etc/pki/tls/certs/ca-bundle.crt",
+            "/etc/ssl/ca-bundle.pem",
+            "/etc/ssl/cert.pem",
+        ] {
+            if fs.exists(path) {
+                return native_bundle(path)
+            }
+        }
+    }
+    Result.Err(
+        TlsError.Unsupported(
+            "native TLS 1.3 has no verified system PEM trust bundle; supply SSL_CERT_FILE or with_trust".to_string(),
+        ),
+    )
+}
+
+priv fn native_key_strength(key: &x509.PublicKey): Result<(), TlsError> {
+    if let x509.PublicKey.Rsa(rsa) = *key {
+        if rsa.bits() < 2048 || rsa.bits() > 8192 {
+            return Result.Err(TlsError.CertificateInvalid("native TLS requires 2048–8192-bit RSA keys".to_string()))
+        }
+    }
+    Result.Ok(())
+}
+
+// A trust anchor is selected by direct trust, not its self-signature. The
+// certificate path must nevertheless reject weak signatures below it. A leaf
+// exact-pinned by the caller still has its date, identity and usage checked.
+priv fn native_verify_peer(
+    chain: [x509.Certificate],
+    trust: &x509.TrustStore,
+    host: Option<str>,
+    server_certificate: bool,
+): Result<(), TlsError> {
+    if chain.is_empty() || chain.len() > MAX_PEER_CHAIN {
+        return Result.Err(TlsError.CertificateInvalid("missing or excessive peer certificate chain".to_string()))
+    }
+    if server_certificate && host.is_none_or(|name| name.is_empty()) {
+        return Result.Err(TlsError.Config("native TLS verification requires a server name".to_string()))
+    }
+    let leaf = &chain[0]
+    if let Option.Some(usage) = leaf.key_usage.as_ref() {
+        if !usage.has(x509.KU_DIGITAL_SIGNATURE) {
+            return Result.Err(
+                TlsError.CertificateInvalid("peer key usage does not allow digital signatures".to_string()),
+            )
+        }
+    }
+    // TLS's certificate message is ordered leaf-first. Refuse unrelated or
+    // cyclic extras instead of allowing attacker-controlled path permutations.
+    for i in 1..chain.len() {
+        if !chain[i].subject.matches(&chain[i - 1].issuer) {
+            return Result.Err(
+                TlsError.CertificateInvalid("peer certificate chain is not ordered leaf first".to_string()),
+            )
+        }
+        for j in 0..i {
+            if chain[j] == chain[i] {
+                return Result.Err(TlsError.CertificateInvalid("repeated peer certificate".to_string()))
+            }
+        }
+    }
+    let purpose = if server_certificate { x509.EKU_SERVER_AUTH } else { x509.EKU_CLIENT_AUTH }
+    let mut options = x509.VerifyOptions.new()
+    options.max_depth = MAX_PEER_CHAIN + 1
+    options.purpose = Option.Some(purpose.to_string())
+    if let Option.Some(name) = host {
+        options.hostname = Option.Some(name.to_string())
+    }
+    let path = x509.verify_chain(leaf, chain[1..chain.len()], trust, &options).map_err(native_verification_error)?
+    for i in 0..path.len() {
+        let cert = &path[i]
+        native_key_strength(&cert.public_key().map_err(native_verification_error)?)?
+        // TLS 1.3 does not negotiate SHA-1 or SHA-224 signatures.
+        if i + 1 < path.len()
+            && (
+                cert.signature_algorithm.hash() == Option.Some(HashAlg.Sha1)
+                    || cert.signature_algorithm.hash() == Option.Some(HashAlg.Sha224)
+            ) {
+            return Result.Err(TlsError.CertificateInvalid("legacy signature in peer certificate path".to_string()))
+        }
+        // Trust anchors (including exact-pinned leaves) may also restrict EKU.
+        if let Option.Some(usages) = cert.ext_key_usage.as_ref() {
+            if !usages.iter().any(|oid| oid.is(purpose) || oid.is("2.5.29.37.0")) {
+                return Result.Err(
+                    TlsError.CertificateInvalid("certificate extended key usage forbids peer purpose".to_string()),
+                )
+            }
+        }
+        // The X.509 validator processes path extensions. It trusts anchors
+        // directly, so enforce a known-critical-only boundary there too.
+        if i + 1 == path.len() {
+            if path.len() > 1 {
+                if let Option.Some(usage) = cert.key_usage.as_ref() {
+                    if !usage.has(x509.KU_KEY_CERT_SIGN) {
+                        return Result.Err(
+                            TlsError.CertificateInvalid("trust anchor may not sign certificates".to_string()),
+                        )
+                    }
+                }
+                if let Option.Some(bc) = cert.basic_constraints.as_ref() {
+                    if !bc.ca {
+                        return Result.Err(TlsError.CertificateInvalid("trust anchor is not a CA".to_string()))
+                    }
+                    if let Option.Some(limit) = bc.path_len {
+                        let mut intermediate_count: u64 = 0
+                        for j in 1..i {
+                            if !path[j].is_self_issued() {
+                                intermediate_count += 1
+                            }
+                        }
+                        if intermediate_count > limit {
+                            return Result.Err(
+                                TlsError.CertificateInvalid("trust anchor path length exceeded".to_string()),
+                            )
+                        }
+                    }
+                }
+            }
+            for ext in cert.extensions.iter() {
+                if ext.critical && !native_known_anchor_extension(ext.oid.as_str()) {
+                    return Result.Err(
+                        TlsError.CertificateInvalid("unsupported critical trust-anchor extension".to_string()),
+                    )
+                }
+            }
+        }
+    }
+    Result.Ok(())
+}
+
+priv fn native_known_anchor_extension(oid: str): bool {
+    oid == "2.5.29.19"
+        || oid == "2.5.29.15"
+        || oid == "2.5.29.37"
+        || oid == "2.5.29.17"
+        || oid == "2.5.29.30"
+        || oid == "2.5.29.14"
+        || oid == "2.5.29.35"
+}
+
+// TLS 1.3 CertificateVerify uses the exact scheme offered by the peer. In
+// particular, ECDSA's curve must match its hash and RSAE uses PSS with the
+// digest-sized salt (never the older PKCS#1 v1.5 handshake signature).
+priv fn native_signature_algorithm(key: &x509.PublicKey, scheme: u16): Result<x509.SignatureAlgorithm, TlsError> {
+    native_key_strength(key)?
+    match *key {
+        x509.PublicKey.Ed25519(_) if scheme == 0x0807 => return Result.Ok(x509.SignatureAlgorithm.Ed25519),
+        x509.PublicKey.Ec(ec) => {
+            let hash = match (ec.curve, scheme) {
+                (x509.Curve.P256, 0x0403) => HashAlg.Sha256,
+                (x509.Curve.P384, 0x0503) => HashAlg.Sha384,
+                (x509.Curve.P521, 0x0603) => HashAlg.Sha512,
+                _ => return Result.Err(
+                    TlsError.Handshake("TLS signature scheme does not match the EC certificate curve".to_string()),
+                ),
+            }
+            return Result.Ok(x509.SignatureAlgorithm.Ecdsa { hash })
+        }
+        x509.PublicKey.Rsa(_) => {
+            let hash = match scheme {
+                0x0804 => HashAlg.Sha256,
+                0x0805 => HashAlg.Sha384,
+                0x0806 => HashAlg.Sha512,
+                _ => return Result.Err(TlsError.Handshake("unsupported TLS RSA-PSS signature scheme".to_string())),
+            }
+            return Result.Ok(x509.SignatureAlgorithm.RsaPss { hash, salt_len: hash.output_len() })
+        }
+        _ => {}
+    }
+    Result.Err(TlsError.Handshake("TLS signature scheme does not match the peer key".to_string()))
+}
+
+priv fn native_verify_signature(key: &x509.PublicKey, scheme: u16, message: [u8], signature: [u8]): Result<
+    (),
+    TlsError,
+> {
+    let algorithm = native_signature_algorithm(key, scheme)?
+    key
+        .verify(algorithm, message, signature)
+        .map_err(|_| TlsError.Handshake("CertificateVerify signature failed".to_string()))
+}
+
+priv fn native_sign(key: &x509.PrivateKey, scheme: u16, message: [u8]): Result<List<u8>, TlsError> {
+    let algorithm = native_signature_algorithm(&key.public_key(), scheme)?
+    key.sign(algorithm, message).map_err(native_bad_key)
+}
+
+priv const FIXTURE_ROOT: str = embed("native_fixture/root.pem")
+priv const FIXTURE_CHAIN: str = embed("native_fixture/chain.pem")
+priv const FIXTURE_CLIENT: str = embed("native_fixture/client.pem")
+priv const FIXTURE_EXPIRED: str = embed("native_fixture/expired.pem")
+priv const FIXTURE_WRONG_HOST: str = embed("native_fixture/wrong_host.pem")
+priv const FIXTURE_RSA: str = embed("native_fixture/rsa.pem")
+priv const FIXTURE_RSA_KEY: str = embed("native_fixture/rsa.key")
+priv const FIXTURE_ED25519: str = embed("native_fixture/ed25519.pem")
+priv const FIXTURE_ED25519_KEY: str = embed("native_fixture/ed25519.key")
+priv const FIXTURE_SELF_SIGNED: str = embed("native_fixture/self_signed.pem")
+priv const FIXTURE_SELF_SIGNED_KEY: str = embed("native_fixture/self_signed.key")
+priv const FIXTURE_SERVER_KEY: str = embed("native_fixture/server.key")
+priv const FIXTURE_ENCRYPTED_KEY: str = embed("native_fixture/encrypted.key")
+
+// Real CA/leaf fixtures are independent of the pure X.509 implementation (they
+// were produced using the existing OpenSSL fixture generator).
+test "native certificate policy verifies trusted name, chain and client purpose but rejects missing and invalid identities" {
+    let trust = x509.TrustStore.from_pem(FIXTURE_ROOT).unwrap()
+    let chain = x509.certificates_from_pem(FIXTURE_CHAIN).unwrap()
+    native_verify_peer(chain.as_slice(), &trust, Option.Some("localhost"), true)?
+    native_verify_peer(chain.as_slice(), &trust, Option.Some("127.0.0.1"), true)?
+    assert(native_verify_peer(chain.as_slice(), &trust, Option.Some("wrong.example"), true).is_err())?
+    assert(native_verify_peer(chain.as_slice(), &trust, Option.None, true).is_err())?
+    assert(native_verify_peer(chain.as_slice(), &trust, Option.None, false).is_err())?
+    assert(native_verify_peer(chain.as_slice(), &x509.TrustStore.new(), Option.Some("localhost"), true).is_err())?
+    assert(native_verify_peer(chain[0..1], &trust, Option.Some("localhost"), true).is_err())?
+    let client = x509.certificates_from_pem(FIXTURE_CLIENT).unwrap()
+    native_verify_peer(client.as_slice(), &trust, Option.None, false)?
+    assert(native_verify_peer(client.as_slice(), &trust, Option.Some("carrot client"), true).is_err())?
+    let expired = x509.certificates_from_pem(FIXTURE_EXPIRED).unwrap()
+    assert(native_verify_peer(expired.as_slice(), &trust, Option.Some("localhost"), true).is_err())?
+    let wrong = x509.certificates_from_pem(FIXTURE_WRONG_HOST).unwrap()
+    assert(native_verify_peer(wrong.as_slice(), &trust, Option.Some("localhost"), true).is_err())?
+    let mut reversed = List<x509.Certificate>.new()
+    reversed.push(chain[1].clone())
+    reversed.push(chain[0].clone())
+    assert(native_verify_peer(reversed.as_slice(), &trust, Option.Some("localhost"), true).is_err())?
+    reversed = chain.clone()
+    reversed.push(chain[1].clone())
+    assert(native_verify_peer(reversed.as_slice(), &trust, Option.Some("localhost"), true).is_err())?
+}
+
+// A trust anchor that forbids issuing certificates is not equivalent to a
+// directly pinned leaf. Exercise both cases with real signatures.
+test "native certificate policy respects trust-anchor CA, usage and path length restrictions" {
+    let root_key = x509.PrivateKey.generate_ed25519()
+    let intermediate_key = x509.PrivateKey.generate_ed25519()
+    let leaf_key = x509.PrivateKey.generate_ed25519()
+    let mut root_builder = x509.CertificateBuilder.new(
+        x509.Name.parse("CN=Restricted Root").unwrap(),
+        root_key.public_key(),
+    )
+    root_builder.ca(Option.Some(0))
+    root_builder.key_usage([x509.KU_KEY_CERT_SIGN])
+    let root = root_builder.self_signed(&root_key).unwrap()
+    let mut intermediate_builder = x509.CertificateBuilder.new(
+        x509.Name.parse("CN=Intermediate").unwrap(),
+        intermediate_key.public_key(),
+    )
+    intermediate_builder.ca(Option.None)
+    intermediate_builder.key_usage([x509.KU_KEY_CERT_SIGN])
+    let intermediate = intermediate_builder.sign(&root, &root_key).unwrap()
+    let mut leaf_builder = x509.CertificateBuilder.new(x509.Name.parse("CN=leaf.test").unwrap(), leaf_key.public_key())
+    leaf_builder.end_entity()
+    leaf_builder.dns_name("leaf.test")
+    leaf_builder.key_usage([x509.KU_DIGITAL_SIGNATURE])
+    let leaf = leaf_builder.sign(&intermediate, &intermediate_key).unwrap()
+    let mut peer = List<x509.Certificate>.new()
+    peer.push(leaf.clone())
+    peer.push(intermediate)
+    let mut trust = x509.TrustStore.new()
+    trust.add(root.clone())
+    assert(native_verify_peer(peer.as_slice(), &trust, Option.Some("leaf.test"), true).is_err())?
+    root_builder.ca(Option.Some(1))
+    let permitted_root = root_builder.self_signed(&root_key).unwrap()
+    trust = x509.TrustStore.new()
+    trust.add(permitted_root)
+    native_verify_peer(peer.as_slice(), &trust, Option.Some("leaf.test"), true)?
+    root_builder.key_usage([x509.KU_DIGITAL_SIGNATURE])
+    trust = x509.TrustStore.new()
+    trust.add(root_builder.self_signed(&root_key).unwrap())
+    assert(native_verify_peer(peer.as_slice(), &trust, Option.Some("leaf.test"), true).is_err())?
+    root_builder.key_usage([x509.KU_KEY_CERT_SIGN])
+    root_builder.end_entity()
+    trust = x509.TrustStore.new()
+    trust.add(root_builder.self_signed(&root_key).unwrap())
+    assert(native_verify_peer(peer.as_slice(), &trust, Option.Some("leaf.test"), true).is_err())?
+    trust = x509.TrustStore.new()
+    trust.add(leaf)
+    native_verify_peer(peer[0..1], &trust, Option.Some("leaf.test"), true)?
+}
+
+test "native CertificateVerify only accepts the matching TLS 1.3 signature scheme" {
+    let fixtures = [
+        (FIXTURE_CHAIN, FIXTURE_SERVER_KEY, 0x0403 as u16),
+        (FIXTURE_RSA, FIXTURE_RSA_KEY, 0x0804 as u16),
+        (FIXTURE_ED25519, FIXTURE_ED25519_KEY, 0x0807 as u16),
+    ]
+    for (cert_pem, key_pem, scheme) in fixtures {
+        let cert = x509.certificates_from_pem(cert_pem).unwrap()
+        let public = cert[0].public_key().unwrap()
+        let key = x509.PrivateKey.from_pem(key_pem).unwrap()
+        assert_eq(public, key.public_key())?
+        let message = "CertificateVerify fixture".as_bytes()
+        let signature = native_sign(&key, scheme, message)?
+        native_verify_signature(&public, scheme, message, signature.as_slice())?
+        assert(
+            native_verify_signature(&public, scheme, "different transcript".as_bytes(), signature.as_slice()).is_err(),
+        )?
+        assert(native_verify_signature(&public, 0x0401, message, signature.as_slice()).is_err())?
+        assert(native_sign(&key, 0x0809, message).is_err())?
+    }
+}
+
+priv use certs.{Certificate, PrivateKey, TrustStore}
+priv use config.{ClientConfig, ServerConfig, TlsVersion}
+
+// This also exercises the public wrapper and typed configuration ownership in
+// native-only builds, without assuming that either socket endpoint exists.
+test "native certificate and configuration wrappers load fixture identities and reject TLS 1.2" {
+    if features.native_tls13 && !features.openssl {
+        let leaf = Certificate.from_pem(FIXTURE_CHAIN)?
+        assert_eq(leaf.subject().as_str(), "/CN=localhost")?
+        assert(leaf.issuer().contains("Carrot Test Intermediate"))?
+        let der = leaf.to_der()
+        let another = Certificate.from_der(der.as_slice())?
+        assert_eq(leaf.fingerprint(), another.fingerprint())?
+        assert_eq(leaf.duplicate().fingerprint(), another.fingerprint())?
+        let invalid = [1 as u8, 2, 3]
+        assert(Certificate.from_der(invalid[0..3]).is_err())?
+        assert(Certificate.chain_from_pem("-----BEGIN CERTIFICATE-----\nbad\n").is_err())?
+        assert(PrivateKey.from_pem(FIXTURE_ENCRYPTED_KEY).is_err())?
+        match Certificate.from_pem(FIXTURE_SERVER_KEY) {
+            Result.Err(TlsError.BadCertificate(message)) => assert_eq(
+                message.as_str(),
+                "no certificate found in the PEM text",
+            )?,
+            _ => assert(false)?,
+        }
+        let combined_identity = format("{}\n{}", FIXTURE_SERVER_KEY, FIXTURE_CHAIN)
+        assert_eq(Certificate.from_pem(combined_identity.as_str())?.fingerprint(), leaf.fingerprint())?
+        let mut trust = TrustStore.empty()
+        trust.add_pem(FIXTURE_ROOT)?
+        let mut client = ClientConfig.with_trust(&trust)?
+        assert(!client.skips_verification())?
+        assert(client.min_version(TlsVersion.Tls12).is_err())?
+        assert(client.max_version(TlsVersion.Tls12).is_err())?
+        client.min_version(TlsVersion.Tls13)?
+        let protocols = ["h2".to_string(), "http/1.1".to_string()].to_list()
+        client.alpn(&protocols)?
+        assert(client.alpn(&["".to_string()].to_list()).is_err())?
+        let mut server = ServerConfig.from_pem(FIXTURE_CHAIN, FIXTURE_SERVER_KEY)?
+        server.alpn(&protocols)?
+        server.require_client_certificate(&trust)?
+        assert(server.max_version(TlsVersion.Tls12).is_err())?
+        assert(ServerConfig.from_pem(FIXTURE_CHAIN, FIXTURE_SELF_SIGNED_KEY).is_err())?
+        let mut strict_trust = TrustStore.empty()
+        let mixed = format(
+            "{}\n-----BEGIN TRUSTED CERTIFICATE-----\nYQ==\n-----END TRUSTED CERTIFICATE-----\n",
+            FIXTURE_ROOT,
+        )
+        match strict_trust.add_pem(mixed.as_str()) {
+            Result.Err(TlsError.Unsupported(_)) => {}
+            _ => assert(false)?,
+        }
+        assert_eq(strict_trust.len(), 0)?
+        let _ = ServerConfig.from_pem(FIXTURE_SELF_SIGNED, FIXTURE_SELF_SIGNED_KEY)?
+        client.insecure_skip_verify()
+        assert(client.skips_verification())?
+    }
+}
+
+test "native trust bundle loading is authoritative and fails closed" {
+    // Each test executes in its isolated test process; use an explicitly set
+    // path rather than depend on the CI runner's OS trust installation.
+    let path = "native-tls-test-roots.pem"
+    fs.write(path, FIXTURE_ROOT.as_bytes())?
+    env.remove("SSL_CERT_DIR")?
+    env.set("SSL_CERT_FILE", path)?
+    let store = native_system_roots()?
+    assert_eq(store.len(), 1)?
+    env.set("SSL_CERT_DIR", "some-other-store")?
+    assert(native_system_roots().is_err())?
+    env.remove("SSL_CERT_DIR")?
+    fs.write(
+        path,
+        format(
+            "{}\n-----BEGIN TRUSTED CERTIFICATE-----\nYQ==\n-----END TRUSTED CERTIFICATE-----\n",
+            FIXTURE_ROOT,
+        ).as_bytes(),
+    )?
+    assert(native_system_roots().is_err())?
+    fs.write(path, "not PEM".as_bytes())?
+    assert(native_system_roots().is_err())?
+    fs.remove_file(path)?
+    assert(native_system_roots().is_err())?
+    env.remove("SSL_CERT_FILE")?
+}

@@ -990,6 +990,14 @@ fn failed_build(
     })
 }
 
+/// The documented package's path as a TOML basic string. Windows separators retain their existing forward-slash
+/// spelling; on POSIX a backslash is an ordinary filename character and must instead be escaped in the string.
+fn dependency_path_literal(path: &Path) -> String {
+    let text = path.display().to_string();
+    let text = if cfg!(windows) { text.replace('\\', "/") } else { text };
+    carrot_query::lockfile::quote(&text)
+}
+
 /// Writes a generated package: `carrot.toml` with the documented package as its dependency, and `modules`, each a
 /// name and its text, under `src`. A single-file target is copied into a package of the build directory first.
 fn write_package(dir: &Path, name: &str, example: &DocExample, modules: &[(String, String)]) -> Result<(), ExitCode> {
@@ -1010,11 +1018,7 @@ fn write_package(dir: &Path, name: &str, example: &DocExample, modules: &[(Strin
     let manifest = |dep: Option<(&str, &Path)>| -> String {
         let mut text = format!("[package]\nname = \"{name}\"\n");
         if let Some((dep, path)) = dep {
-            // Forward slashes only: a Windows path's backslashes would read as escapes in the manifest's strings.
-            text.push_str(&format!(
-                "\n[dependencies]\n{dep} = {{ path = \"{}\" }}\n",
-                path.display().to_string().replace('\\', "/")
-            ));
+            text.push_str(&format!("\n[dependencies]\n{dep} = {{ path = {} }}\n", dependency_path_literal(path)));
         }
         text
     };
@@ -1150,6 +1154,23 @@ mod tests {
             lines,
             fence,
             text: Arc::new(String::new()),
+        }
+    }
+
+    #[test]
+    fn dependency_paths_round_trip_through_manifest_string_parser() {
+        let plain = Path::new("ordinary/path");
+        let tricky = Path::new("checkout-\"é, #quote");
+        let backslash = Path::new(r"one\two");
+        let parse = |path| carrot_query::package::parse_string(&dependency_path_literal(path)).unwrap();
+        assert_eq!(parse(plain), "ordinary/path");
+        assert_eq!(parse(tricky), "checkout-\"é, #quote");
+        assert_eq!(parse(backslash), if cfg!(windows) { "one/two" } else { r"one\two" });
+        #[cfg(windows)]
+        {
+            assert_eq!(parse(Path::new(r"C:\work space\é")), "C:/work space/é");
+            assert_eq!(parse(Path::new(r"\\?\C:\work\é")), "//?/C:/work/é");
+            assert_eq!(parse(Path::new(r"\\server\share\é")), "//server/share/é");
         }
     }
 

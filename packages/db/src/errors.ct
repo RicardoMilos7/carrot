@@ -27,12 +27,93 @@ error enum DbError : Clone, Debug, Eq {
     Param(String) "bad parameter: {0}",
     Unsupported(String) "not supported: {0}",
     PoolTimeout { waited_ms: u64 } "timed out after {waited_ms} ms waiting for a pooled connection",
+    TransactionUncertain(TransactionFailure) "{0}",
+}
+
+// A list provides an indirection for recursive DbError values and preserves exact typed causes rather than
+// flattening server codes or losing the original failure when rollback also fails.
+/// A transaction failed and its original error cannot safely describe the outcome on its own. Inspect the
+/// original error, the optional cleanup error, and the reason. The connection must be checked or discarded
+/// before reuse; this does not assert that a transaction committed, rolled back, or can be retried.
+/// The original server error code remains available on the enclosing `DbError`.
+/// ```
+/// # use db.{DbError, TransactionFailure}
+/// let info = TransactionFailure.new(DbError.Closed, Option.None, "connection lost")
+/// assert_eq(*info.original_error(), DbError.Closed)
+/// assert(info.cleanup_error().is_none())
+/// ```
+struct TransactionFailure : Clone, Debug, Eq {
+    priv errors: List<DbError>,
+    priv detail: String,
+}
+
+TransactionFailure {
+    /// Preserves the original error and, if rollback failed, its error as a second typed cause.
+    /// ```
+    /// # use db.{DbError, TransactionFailure}
+    /// let info = TransactionFailure.new(DbError.NoRows, Option.Some(DbError.Closed), "rollback failed")
+    /// assert_eq(*info.original_error(), DbError.NoRows)
+    /// assert_eq(*info.cleanup_error().unwrap(), DbError.Closed)
+    /// ```
+    fn new(original: DbError, cleanup: Option<DbError>, reason: str): TransactionFailure {
+        let mut errors = List<DbError>.new()
+        errors.push(original)
+        if let Option.Some(failure) = cleanup {
+            errors.push(failure)
+        }
+        TransactionFailure { errors: errors, detail: reason.to_string() }
+    }
+
+    /// The error which caused the transaction helper to fail in the first place.
+    /// ```
+    /// # use db.{DbError, TransactionFailure}
+    /// let info = TransactionFailure.new(DbError.NoRows, Option.None, "not active")
+    /// assert_eq(*info.original_error(), DbError.NoRows)
+    /// ```
+    fn original_error(&self): &DbError {
+        &self.errors[0]
+    }
+
+    /// A failed rollback's error, or `None` if no rollback call failed.
+    /// ```
+    /// # use db.{DbError, TransactionFailure}
+    /// let info = TransactionFailure.new(DbError.Closed, Option.None, "connection lost")
+    /// assert(info.cleanup_error().is_none())
+    /// ```
+    fn cleanup_error(&self): Option<&DbError> {
+        self.errors.get(1)
+    }
+
+    /// Why the helper could not confirm a clean transaction outcome.
+    /// ```
+    /// # use db.{DbError, TransactionFailure}
+    /// let info = TransactionFailure.new(DbError.Closed, Option.None, "connection lost")
+    /// assert_eq(info.reason(), "connection lost")
+    /// ```
+    fn reason(&self): str {
+        self.detail.as_str()
+    }
+}
+
+TransactionFailure : Display {
+    fn fmt(&self, f: &mut Formatter) {
+        f.write_str(
+            format(
+                "transaction outcome uncertain: {}; original error: {}",
+                self.detail,
+                self.original_error(),
+            ).as_str(),
+        )
+        if let Option.Some(cleanup) = self.cleanup_error() {
+            f.write_str(format("; cleanup error: {}", cleanup).as_str())
+        }
+    }
 }
 
 DbError {
     /// Whether the connection that reported this can no longer be trusted: it could not be opened, the socket failed or
     /// timed out, the peer closed it, or the bytes did not follow the protocol. A pool drops such a connection
-    /// instead of reusing it (DB6).
+    /// instead of reusing it (DB6). A transaction with uncertain cleanup or outcome also needs inspection or disposal.
     ///
     /// ```
     /// # use db
@@ -47,13 +128,14 @@ DbError {
             DbError.Closed => true,
             DbError.Protocol(_) => true,
             DbError.Tls(_) => true,
+            DbError.TransactionUncertain(_) => true,
             // lint: allow(else_on_local_enum)
             else => false,
         }
     }
 
     /// The server's error code (a SQLSTATE such as `23505`, or the driver's own code), or `""` when the error did not
-    /// come from the server.
+    /// come from the server. For uncertain transaction failures, this is the original error's code, not rollback's.
     ///
     /// ```
     /// # use db
@@ -62,6 +144,7 @@ DbError {
     fn code(&self): String {
         match *self {
             DbError.Server { code, message: _ } => code.clone(),
+            DbError.TransactionUncertain(info) => info.original_error().code(),
             // lint: allow(else_on_local_enum)
             else => String.new(),
         }

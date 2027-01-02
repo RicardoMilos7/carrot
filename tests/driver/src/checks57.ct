@@ -1229,6 +1229,19 @@ fn check_lsp(_args: &List<String>): i32 {
 
     // --- The server itself ---
     let carrot = carrot_or_exit57(root.as_str())
+    // Testing view (#1855): the extension's real runner/discovery integration uses Node's built-ins only.
+    let testing = run_command(
+        "node",
+        &List<String>.from([format("{}/test/testing.cjs", editor), carrot.clone()]),
+        root.as_str(),
+        &List<String>.new(),
+        "",
+        1800,
+    )
+    checker.check(
+        testing.code == Option.Some(0),
+        format("VS Code Testing integration failed: {}\n{}", testing.stdout, testing.stderr).as_str(),
+    )
     {
         let usage = run_command(
             carrot.as_str(),

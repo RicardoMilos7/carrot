@@ -24,6 +24,25 @@ Semantic highlighting updates with deltas when your editor supports them. The se
 response for missing or stale result IDs, so a small edit in a large file sends only the changed token data instead of
 the whole file's tokens. This reduces response size; it does not change how quickly the server analyzes the file.
 
+## Share project settings
+
+Put a `carrot-lsp.json` next to `carrot.toml` to share language-server settings across editors. For example:
+
+```json
+{
+  "features": ["desktop"],
+  "noDefaultFeatures": false,
+  "inlayHints": { "ownership": true },
+  "diagnostics": { "lints": true }
+}
+```
+
+Use feature names declared by your own package. A workspace root's file supplies defaults for its members, and a
+member's file overrides the workspace. Checked-in settings override editor settings only for the keys they contain;
+omitted keys retain the editor's values. Edits and removal refresh the affected package without restarting the editor
+when file watching is enabled. These are language-server analysis settings, not build flags. Set the executable path
+and analysis target in the editor itself, not the repository file.
+
 ## Visual Studio Code
 
 The repository has a VS Code extension in `editors/vscode`. It adds the Carrot language for `.ct` files, syntax
@@ -44,6 +63,20 @@ The extension's settings include `carrot.inlayHints.types` and `carrot.inlayHint
 inferred types after `let` names and the parameter names before positional arguments, as well as `carrot.features`,
 `carrot.noDefaultFeatures`, and `carrot.allFeatures` to control which package features and optional dependencies the
 language server activates.
+
+### Testing view
+
+In a trusted workspace, open **Testing** (the beaker icon) and expand a Carrot package. Its source test blocks
+are listed by their full paths, with links to their declarations. Use **Refresh Tests** to discover saved
+changes. Run, rerun failures, or debug one test or a selection using the Testing view's built-in controls;
+Test Results shows the runner's status, durations, diagnostics, and captured output. Stop cancels the owned
+runner and its test processes or the selected debug session.
+
+The view uses the compiler's existing structured test discovery and reports, rather than scanning source text.
+It runs package-source tests with the native default test configuration; for doc tests, stand-alone integration
+suites, custom profiles, targets, or feature overrides, use [the command-line runner](../../guide/testing/).
+Debug uses `carrot dap`; a stopped debug session or a special expected-failure/panic test needs a normal run
+for its final test verdict. The view skips ignored tests when debugging.
 
 ## Zed
 

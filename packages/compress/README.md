@@ -34,6 +34,10 @@ the incremental `Crc32`, `Adler32`, `Xxh32`, and `Xxh64`.
 `flush` on the DEFLATE, gzip, zlib, Zstandard, and Brotli writers is a sync flush, so a server can compress
 server-sent events or a page chunk by chunk and the client can decode each chunk as it arrives.
 
+The DEFLATE, gzip and zlib one-shot encoders transfer their finished buffers without a second full-stream copy.
+The hash-chain search keeps the same level parameters and deterministic stream bytes. See the repository's
+`benches/deflate/README.md` for measured release throughput, output ratios and the reference zlib comparison.
+
 For HTTP, Brotli levels 4-6 give smaller bodies than gzip level 6 (about 85-99% of its size on HTML, JSON, and
 JavaScript samples) at a lower speed; levels 0-3 are the fast ones, 7-9 are for files compressed once.
 

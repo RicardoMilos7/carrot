@@ -1,0 +1,183 @@
+// Reviewed lifecycle adapters for asynchronous C callbacks (spec/tasks.md, FC7–FC10).
+// The only unsafe boundary is registering with a reviewed provider and decoding
+// its live userdata pointer. Regular Carrot code owns a guard, not C's pointer.
+use fmt.{Debug, Formatter}
+use marker.{Send, Sync}
+use mem.drop
+use sync.Shared
+
+/// The provider's documented lifecycle, not a property inferred from its C signature.
+/// A stop that only requests cancellation or has unspecified guarantees is not enough.
+///
+/// ```
+/// use std.callback.CallbackContract
+/// assert_ne(CallbackContract.StopJoins, CallbackContract.StopOnly)
+/// ```
+enum CallbackContract : Copy, Eq, Debug {
+    /// A successful start returns an exclusive registration; stop prevents new calls and joins all outstanding calls.
+    /// A failed start must also leave no outstanding calls or retained userdata.
+    StopJoins,
+    /// Stop requests cancellation but does not wait for outstanding callbacks.
+    StopOnly,
+    /// The provider does not document the necessary start/stop guarantees.
+    Unknown,
+}
+
+/// The reason a callback registration could not be made. A provider's start error is preserved.
+///
+/// ```
+/// use std.callback.CallbackStartError
+/// let refused: CallbackStartError<i32> = CallbackStartError.Unsupported
+/// assert_ne(refused, CallbackStartError.StartFailed(7))
+/// ```
+enum CallbackStartError<E> : Eq, Debug {
+    Unsupported,
+    StartFailed(E),
+}
+
+/// An exclusive registration owning its stable, thread-safe userdata and the typed provider handle.
+/// The provider is stopped and joined before either value is dropped. It cannot be sent to another
+/// thread or task, because the erased stop function has no `Send` guarantee. Dropping an active
+/// guard may block, just like explicitly stopping it. A Carrot task may migrate between OS
+/// threads; this guard does not pin it to the registering native thread.
+///
+/// ```
+/// use std.callback.{CallbackContract, register, with_userdata}
+/// let mut registered = unsafe {
+///     register(CallbackContract.StopJoins, 42, |raw|: Result<i32, i32> {
+///         with_userdata(raw, |state: &i32| { assert_eq(*state, 42) })
+///         Result.Ok(1)
+///     }, |handle: &mut i32| { assert_eq(*handle, 1) })
+/// }.unwrap()
+/// assert(registered.is_active())
+/// assert(registered.stop())
+/// ```
+struct CallbackRegistration<T: Send + Sync, H> {
+    priv state: Option<Shared<T>>,
+    priv handle: Option<H>,
+    priv stop_join: Option<FnOnce(&mut H): ()>,
+}
+
+CallbackRegistration<T, H> {
+    /// Whether this registration still owns a provider handle and has not been stopped.
+    ///
+    /// ```
+    /// use std.callback.{CallbackContract, register}
+    /// let mut registered = unsafe {
+    ///     register(CallbackContract.StopJoins, 0, |_|: Result<i32, i32> { Result.Ok(1) }, |_: &mut i32| {})
+    /// }.unwrap()
+    /// assert(registered.is_active())
+    /// registered.stop()
+    /// assert(!registered.is_active())
+    /// ```
+    fn is_active(&self): bool {
+        self.handle.is_some()
+    }
+
+    /// Calls the reviewed stop/join operation once, waits for it to return, then releases the
+    /// userdata and provider handle. Returns `true` for that transition, or `false` if already
+    /// stopped. Do not call this from the registration's own callback or while holding a lock
+    /// that an outstanding callback needs.
+    ///
+    /// ```
+    /// use std.callback.{CallbackContract, register}
+    /// let mut registered = unsafe {
+    ///     register(CallbackContract.StopJoins, 0, |_|: Result<i32, i32> { Result.Ok(1) }, |_: &mut i32| {})
+    /// }.unwrap()
+    /// assert(registered.stop())
+    /// assert(!registered.stop())
+    /// ```
+    fn stop(&mut self): bool {
+        if let Option.Some(handle) = self.handle.take() {
+            let mut handle = handle
+            let stop = self.stop_join.take().unwrap()
+            stop(&mut handle)
+            // The provider handle (which may own a loaded library) remains alive until userdata
+            // is dropped. The reviewed stop operation must have joined every callback already.
+            drop(self.state.take())
+            drop(handle)
+            true
+        } else {
+            false
+        }
+    }
+}
+
+CallbackRegistration<T, H> : Drop {
+    fn drop(&mut self) {
+        let _ = self.stop()
+    }
+}
+
+/// Makes a registration only for a reviewed joining provider. Other contracts return `Unsupported`
+/// without running either closure. The userdata is owned `Send + Sync` storage (not a borrowed view),
+/// pinned in a heap allocation before `start` runs, even if a callback begins inside `start` itself.
+/// A failed start error is preserved and the userdata is then dropped.
+///
+/// Safety: the adapter author must verify the provider's actual documented contract. On success,
+/// `start` must return the sole handle for the callbacks registered with this exact userdata type.
+/// The provider treats userdata as opaque: it never writes through it or passes it to unrelated code.
+/// On failure it must not retain the pointer and all started callbacks must have completed.
+/// `stop_join` must prevent future callbacks and join every in-flight call before returning, without
+/// transferring or freeing the userdata. If stopping may fail without quiescence, do not use this
+/// adapter. Its return type deliberately has no recoverable stop error. Safe callers may drop the
+/// guard, so this must be safe wherever the registering Carrot task may resume, without relying
+/// on user-held locks. A provider with native-thread affinity needs its own dispatch to that
+/// thread, or a wrapper guaranteeing registration and drop occur on a dedicated OS thread.
+/// Keep all needed native code loaded, including through userdata destruction; put such an owner
+/// in `H` or retain it outside the registration, not solely in the consumed stop closure.
+///
+/// ```
+/// use std.callback.{CallbackContract, register}
+/// let refused = unsafe {
+///     register(CallbackContract.Unknown, 7, |_|: Result<i32, i32> { panic("must not start") }, |_: &mut i32| {})
+/// }
+/// assert(refused.is_err())
+/// ```
+unsafe fn register<T: Send + Sync, H, E, F: FnOnce(CPtr<CVoid>): Result<H, E>>(
+    contract: CallbackContract,
+    state: T,
+    start: F,
+    stop_join: FnOnce(&mut H): (),
+): Result<CallbackRegistration<T, H>, CallbackStartError<E>> {
+    if contract != CallbackContract.StopJoins {
+        return Result.Err(CallbackStartError.Unsupported)
+    }
+    // Shared<T> both supplies a stable address and rejects non-owned view-containing T.
+    // No clone of this owner is passed to the provider: only its immutable userdata address.
+    let state = Shared.new(state)
+    let userdata = state.get() as CPtr<CVoid>
+    match start(userdata) {
+        Result.Ok(handle) => Result.Ok(CallbackRegistration {
+            state: Option.Some(state),
+            handle: Option.Some(handle),
+            stop_join: Option.Some(stop_join),
+        }),
+        Result.Err(cause) => Result.Err(CallbackStartError.StartFailed(cause)),
+    }
+}
+
+/// Runs a callback body with a shared view of the registration's userdata. Multiple foreign threads
+/// can borrow it at once; use atomics or mutexes for mutation. The view is only for the body, which
+/// returns unit. No owned value or mutable view is recovered from the pointer.
+///
+/// Safety: `userdata` must be the exact address provided to `start` for a still-live registration of
+/// this concrete `T`; the provider guarantees stop/join cannot complete while this callback runs.
+/// Calling it with an unrelated, stale or wrong-type pointer violates the contract (null panics).
+///
+/// ```
+/// use std.callback.{CallbackContract, register, with_userdata}
+/// let registered = unsafe {
+///     register(CallbackContract.StopJoins, String.from("owned"), |raw|: Result<(), i32> {
+///         with_userdata(raw, |state: &String| { assert_eq(state.as_str(), "owned") })
+///         Result.Ok(())
+///     }, |_: &mut ()| {})
+/// }.unwrap()
+/// assert(registered.is_active())
+/// ```
+unsafe fn with_userdata<T: Send + Sync, F: FnOnce(&T)>(userdata: CPtr<CVoid>, visit: F) {
+    if userdata.is_null() {
+        panic("null callback userdata")
+    }
+    visit(&*(userdata as CPtr<T>))
+}

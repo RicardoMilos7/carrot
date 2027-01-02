@@ -56,6 +56,36 @@ package directory, built with `-g` by the adapter) and optionally `test`:
 `carrot dap` needs `lldb-dap` (it ships with LLVM 23, whose `bin` directory is on `PATH` when `carrot` builds) and,
 for a `target`, the same `carrot` that runs the adapter.
 
+### Testing view
+
+Open the **Testing** view (the beaker icon) in a trusted workspace containing a `carrot.toml`. Expand a package to
+see its source-level `test` blocks. Each test links to its declaration; the package and exact test path keep its
+identity stable when lines move. **Refresh Tests** discovers saved changes with the compiler, and running a test
+refreshes stale discovery first. The Run and Debug profiles support a single test or a package, and selected
+and excluded tests keep their exact names even when they contain spaces, punctuation or numbers.
+
+Run results (including ignored, skipped, failed, and flaky tests) and captured stdout/stderr appear in Test
+Results. The Stop button cancels the owned runner and its processes; it does not stop another terminal's tests.
+Debug uses `carrot dap` and the same exact test path. The debugger's output and status are shown in Test Results;
+for tests with special verdict attributes, or when stopping a session without an exit code, run normally to
+obtain the runner's verdict. The Debug profile skips ignored tests.
+
+This view uses `carrot test <package> --lib --list --format json` for discovery, and the same runner with
+`--lib --format json --verbose --exact` for selected runs. It covers the package's ordinary source test blocks,
+using the native default test configuration. Doc examples and stand-alone integration targets are still run by
+`carrot test`, and cross-target/profile/feature overrides can still be supplied at the command line. Virtual
+multi-package workspace manifests can be expanded through their individual member packages. Discovery runs the
+compiler and may execute a package build script, so it is only enabled in trusted workspaces.
+
+Run the headless integration check against a built driver:
+
+```console
+node editors/vscode/test/testing.cjs /absolute/path/to/carrot
+```
+
+This uses the real driver and child processes behind a small VS Code API double. The manual real-editor check
+is to open Testing, expand a package, click Run and Debug on one test, then stop a running test/debug session.
+
 ## Zed
 
 `zed/` is the extension: the `Carrot` language for `.ct` files, highlighted by the tree-sitter grammar below (with

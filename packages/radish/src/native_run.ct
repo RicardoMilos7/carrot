@@ -26,6 +26,7 @@ priv use close_guard.{CloseEvent, CloseGuard, ClosePhase}
 priv use diagnostics.{DiagnosticHost, DiagnosticPhase, RunDiagnostic, notify_failure}
 priv use editor_menu.EditorMenuClipboard
 priv use events.Input
+priv use inspect_dev.Inspector
 priv use inspect_stats.{FrameSample, FrameStats}
 priv use native_access.NativeAccess
 priv use native_gamepad.{NativeGamepadEvent, NativeGamepadHook, native_gamepad_scope}
@@ -90,6 +91,13 @@ NativePacing {
 
 priv const NATIVE_PREEDIT: u32 = 64
 priv const NATIVE_CLIPBOARD: u32 = 256
+
+// Keep the transport outcome until the outer frame has completed. Rendering
+// commands or painting the back buffer alone are not a successful submission.
+priv enum NativeFrame {
+    Gpu(FrameStatus),
+    Software(NativePresent),
+}
 
 priv struct NativePipeline {
     surface: Surface,
@@ -282,7 +290,8 @@ where
             elapsed_ms: 0,
             pacing: NativePacing.new(),
             stats: FrameStats.new(),
-            pending_rebuilds: 0,
+            // Program.new builds a view before the first presentation.
+            pending_rebuilds: 1,
             started_presenting: visible && backend != BackendKind.Wayland,
             dirty: true,
             closed: false,
@@ -291,6 +300,20 @@ where
             close_message: Option.None,
             close_serial: 0,
         })
+    }
+
+    /// Install the local development inspector, or remove it with false.
+    /// The change requests one repaint; the inspector never starts a refresh timer.
+    ///
+    /// ```
+    /// use radish.{App, NativeRunner}
+    /// fn inspect<A: App<M>, M: Clone>(runner: &mut NativeRunner<A, M>) {
+    ///     runner.enable_inspector()
+    /// }
+    /// ```
+    fn enable_inspector(&mut self, enabled: bool = true) {
+        self.renderer.inspector = if enabled { Option.Some(Inspector.new()) } else { Option.None }
+        self.dirty = true
     }
 
     /// Re-arm GPU presentation after a driver or surface problem. Drop the
@@ -770,10 +793,8 @@ where
             return false
         }
         let start = Instant.now()
-        if self.program.view_dirty {
-            self.pending_rebuilds = self.pending_rebuilds.saturating_add(1)
-        }
-        let _ = self.program.finish_frame()
+        let (_, rebuilt) = self.program.finish_frame_rebuilds()
+        self.pending_rebuilds = self.pending_rebuilds.saturating_add(rebuilt)
         let _ = self.access.update(&self.program.tree, self.metrics.scale)
         self.update_editing()
         let now = self.started.elapsed().as_millis()
@@ -783,18 +804,46 @@ where
         shown
     }
 
+    priv fn rebuild_frame(&mut self): bool {
+        let (changed, rebuilt) = self.program.frame_rebuilds()
+        self.pending_rebuilds = self.pending_rebuilds.saturating_add(rebuilt)
+        changed
+    }
+
     priv fn show(&mut self, now: u64, start: Instant): Result<bool> {
         self.dirty = false
-        let shown = self.present(now)?
-        if shown {
-            self.stats.record(FrameSample {
-                elapsed: start.elapsed(),
-                rebuilt: self.pending_rebuilds,
-                damaged_area: self.renderer.stats.damaged_area(self.metrics.scale),
-            })
-            self.pending_rebuilds = 0
+        let result = self.present()
+        self.complete_presentation(result, now, start)
+    }
+
+    // Both native draw paths (regular steps and live resize) use this one
+    // acceptance boundary. Preserve pending view work across failed attempts.
+    priv fn complete_presentation(&mut self, result: Result<NativeFrame>, now: u64, start: Instant): Result<bool> {
+        let path = match result? {
+            NativeFrame.Gpu(FrameStatus.Presented) => Presentation.GpuSurface,
+            NativeFrame.Software(NativePresent.Submitted) => {
+                if let Option.Some(probe) = self.startup_probe.take() {
+                    let mut sample = probe
+                    sample.submit()
+                    self.startup_probe = Option.Some(sample)
+                }
+                Presentation.Software
+            }
+            NativeFrame.Gpu(FrameStatus.TimedOut) | NativeFrame.Software(NativePresent.Deferred) => {
+                self.defer_presentation(now)
+                return Result.Ok(false)
+            }
+            NativeFrame.Gpu(_) => return Result.Ok(false),
         }
-        Result.Ok(shown)
+        self.presentation = Option.Some(path)
+        self.pacing.reset()
+        self.stats.record(FrameSample {
+            elapsed: start.elapsed(),
+            rebuilt: self.pending_rebuilds,
+            damaged_area: self.renderer.stats.damaged_area(self.metrics.scale),
+        })
+        self.pending_rebuilds = 0
+        Result.Ok(true)
     }
 
     // Tell the input method where the text is.
@@ -970,20 +1019,11 @@ where
         Option.None
     }
 
-    priv fn present(&mut self, now: u64): Result<bool> {
+    priv fn present(&mut self): Result<NativeFrame> {
         self.renderer.inspect_frame(&self.stats)
         if self.mode != RenderMode.Software && self.fallback_reason.is_none() {
             match self.gpu_frame() {
-                Result.Ok(FrameStatus.Presented) => {
-                    self.presentation = Option.Some(Presentation.GpuSurface)
-                    self.pacing.reset()
-                    return Result.Ok(true)
-                }
-                Result.Ok(FrameStatus.TimedOut) => {
-                    self.defer_presentation(now)
-                    return Result.Ok(false)
-                }
-                Result.Ok(_) => return Result.Ok(false),
+                Result.Ok(status) => return Result.Ok(NativeFrame.Gpu(status)),
                 Result.Err(err) => {
                     if self.mode == RenderMode.Gpu {
                         return Result.Err(err)
@@ -1000,22 +1040,7 @@ where
             sample.paint()
             self.startup_probe = Option.Some(sample)
         }
-        match self.host.try_present_rgba(self.window, m.size, self.renderer.bytes())? {
-            NativePresent.Submitted => {
-                if let Option.Some(probe) = self.startup_probe.take() {
-                    let mut sample = probe
-                    sample.submit()
-                    self.startup_probe = Option.Some(sample)
-                }
-                self.presentation = Option.Some(Presentation.Software)
-                self.pacing.reset()
-                Result.Ok(true)
-            }
-            NativePresent.Deferred => {
-                self.defer_presentation(now)
-                Result.Ok(false)
-            }
-        }
+        Result.Ok(NativeFrame.Software(self.host.try_present_rgba(self.window, m.size, self.renderer.bytes())?))
     }
 
     /// Poll input and draw at most one frame. False means this window is closed.
@@ -1079,11 +1104,7 @@ where
             return Result.Ok(false)
         }
         let start = Instant.now()
-        let rebuild = self.program.view_dirty || self.program.frames == 0
-        let changed = self.program.frame()
-        if rebuild {
-            self.pending_rebuilds = self.pending_rebuilds.saturating_add(1)
-        }
+        let changed = self.rebuild_frame()
         self.model_close()?
         if self.closed {
             return Result.Ok(false)
@@ -1216,4 +1237,182 @@ test "native GPU presentation pacing resets a deferred retry without changing re
     assert(pacing.ready(0))?
     pacing.defer(200)
     assert_eq(pacing.after, 216)?
+}
+
+priv use app.{Effect, Poll, Source}
+priv use driver.Driver
+priv use tree.{Element, text}
+
+priv struct InspectorModel {
+    count: i32,
+}
+
+InspectorModel : App<i32> {
+    fn view(&self): Element<i32> {
+        text<i32>("Count: {self.count}")
+    }
+
+    fn update(&mut self, amount: i32) {
+        self.count += amount
+    }
+}
+
+priv struct InspectorReply {}
+
+InspectorReply : Source<i32> {
+    fn poll(&mut self): Poll<i32> {
+        Poll.Ready(1)
+    }
+}
+
+// NativeEventLoop's in-memory transport witnesses real calls to software
+// submission, but does not open or claim to present to a physical display.
+priv fn inspector_runner(): NativeRunner<InspectorModel, i32> {
+    let app = Program<InspectorModel, i32>.new(InspectorModel { count: 0 }, 600.0, 400.0)
+    NativeRunner<InspectorModel, i32>
+        .open_on(
+            app,
+            WindowConfig.new("Inspector", 600.0, 400.0),
+            NativeEventLoop.open_headless().unwrap(),
+            RenderMode.Software,
+        )
+        .unwrap()
+}
+
+test "native inspector software presentation counts rebuilds, including replies, but never invents idle frames" {
+    let mut runner = inspector_runner()
+    runner.enable_inspector()
+    assert(runner.step()?)?
+    assert_eq(runner.stats.frames, 1)?
+    assert_eq(runner.stats.rebuilds, 1)?
+    assert_eq(runner.host.headless_frames(runner.window).unwrap().0, 1)?
+    let awaiting = runner.renderer.inspector.unwrap()
+    assert(awaiting.frame_caption(runner.renderer.stats).starts_with("Awaiting presentation"))?
+    // No timer or dirty bit is set just because a sample has been recorded.
+    for _ in 0..5 {
+        assert(runner.step()?)?
+    }
+    assert_eq(runner.stats.frames, 1)?
+    assert_eq(runner.host.headless_frames(runner.window).unwrap().0, 1)?
+    // Polling a Source during frame() can mark the view dirty even when it
+    // was clean when the runner entered the frame.
+    let reply: any Source<i32> = InspectorReply {}
+    runner.program.submit(Effect<i32>.request("reply", reply))
+    assert(!runner.program.view_dirty)?
+    assert(runner.step()?)?
+    assert_eq(runner.program.model.count, 1)?
+    assert_eq(runner.stats.frames, 2)?
+    assert_eq(runner.stats.rebuilds, 2)?
+    assert_eq(runner.stats.last.unwrap().rebuilt, 1)?
+    let observed = runner.renderer.inspector.unwrap()
+    let caption = observed.frame_caption(runner.renderer.stats)
+    assert(caption.starts_with("Frame 1    "))?
+    assert(caption.as_str().ends_with("1 rebuild"))?
+    assert_eq(runner.host.headless_frames(runner.window).unwrap().0, 2)?
+    runner.set_visible(false)?
+    runner.program.send(2)
+    assert(runner.step()?)?
+    runner.program.send(3)
+    assert(runner.step()?)?
+    assert_eq(runner.stats.frames, 2)?
+    assert_eq(runner.pending_rebuilds, 2)?
+    runner.set_visible(true)?
+    assert(runner.step()?)?
+    assert_eq(runner.stats.frames, 3)?
+    assert_eq(runner.stats.rebuilds, 4)?
+    assert_eq(runner.stats.last.unwrap().rebuilt, 2)?
+    assert_eq(runner.host.headless_frames(runner.window).unwrap().0, 3)?
+    runner.enable_inspector(false)
+    assert(runner.step()?)?
+    let after = runner.stats.frames
+    assert(runner.step()?)?
+    assert_eq(runner.stats.frames, after)?
+    assert(runner.renderer.inspector.is_none())?
+}
+
+test "native live resize records actual rebuilds without consuming pending source replies" {
+    let mut runner = inspector_runner()
+    assert(runner.step()?)?
+    assert_eq(runner.stats.rebuilds, 1)?
+    runner.program.send(2)
+    let reply: any Source<i32> = InspectorReply {}
+    runner.program.submit(Effect<i32>.request("reply", reply))
+    let id = runner.window
+    assert(runner.draw_live(id))?
+    assert_eq(runner.program.model.count, 2)?
+    assert_eq(runner.stats.frames, 2)?
+    assert_eq(runner.stats.rebuilds, 2)?
+    assert_eq(runner.stats.last.unwrap().rebuilt, 1)?
+    assert(runner.step()?)?
+    assert_eq(runner.program.model.count, 3)?
+    assert_eq(runner.stats.frames, 3)?
+    assert_eq(runner.stats.rebuilds, 3)?
+    assert_eq(runner.stats.last.unwrap().rebuilt, 1)?
+}
+
+test "native inspector scripted transport outcomes count only completed software and GPU submissions" {
+    let mut runner = inspector_runner()
+    runner.enable_inspector()
+    let start = Instant.now()
+    let mut clock: u64 = 10
+    let outcomes = [
+        NativeFrame.Software(NativePresent.Deferred),
+        NativeFrame.Gpu(FrameStatus.TimedOut),
+        NativeFrame.Gpu(FrameStatus.Suspended),
+        NativeFrame.Gpu(FrameStatus.Occluded),
+    ]
+    for outcome in outcomes.into_iter() {
+        runner.program.send(1)
+        let _ = runner.rebuild_frame()
+        runner.renderer.inspect_frame(&runner.stats)
+        assert(!runner.complete_presentation(Result.Ok(outcome), clock, start)?)?
+        assert_eq(runner.stats.frames, 0)?
+        assert(runner.stats.last.is_none())?
+        assert(runner.presentation.is_none())?
+        assert(
+            runner.renderer.inspector
+                .as_ref()
+                .unwrap()
+                .frame_caption(runner.renderer.stats)
+                .starts_with("Awaiting presentation"),
+        )?
+        clock += 1000
+    }
+    // Failure, followed by a successful software fallback: neither failure
+    // nor four other unsuccessful attempts consumes the pending rebuilds.
+    let failed: Result<NativeFrame> = Result.Err(WindowError.BackendError("Presenter failed".to_string()))
+    let reported = runner.complete_presentation(failed, clock, start).err().unwrap()
+    assert(reported.is<WindowError>())?
+    assert_eq(runner.pending_rebuilds, 5)?
+    assert(runner.complete_presentation(Result.Ok(NativeFrame.Software(NativePresent.Submitted)), clock, start)?)?
+    assert_eq(runner.presentation, Option.Some(Presentation.Software))?
+    assert_eq(runner.stats.frames, 1)?
+    assert_eq(runner.stats.rebuilds, 5)?
+    assert_eq(runner.stats.last.unwrap().rebuilt, 5)?
+    let duration = runner.stats.last.unwrap().elapsed.as_nanos() / 1000
+    runner.renderer.inspect_frame(&runner.stats)
+    let observed = runner.renderer.inspector.unwrap()
+    assert_eq(observed.elapsed_us, duration)?
+    assert(observed.frame_caption(runner.renderer.stats).ends_with("5 rebuilds"))?
+    let now = clock + 1
+    assert(!runner.complete_presentation(Result.Ok(NativeFrame.Gpu(FrameStatus.TimedOut)), now, start)?)?
+    assert_eq(runner.presentation, Option.Some(Presentation.Software))?
+    assert_eq(runner.stats.frames, 1)?
+    assert_eq(runner.stats.last.unwrap().elapsed.as_nanos() / 1000, duration)?
+    assert(runner.complete_presentation(Result.Ok(NativeFrame.Gpu(FrameStatus.Presented)), clock + 20, start)?)?
+    assert_eq(runner.presentation, Option.Some(Presentation.GpuSurface))?
+    assert_eq(runner.stats.frames, 2)?
+    assert_eq(runner.stats.rebuilds, 5)?
+    assert_eq(runner.stats.last.unwrap().rebuilt, 0)?
+    runner.renderer.inspect_frame(&runner.stats)
+    assert(runner.renderer.inspector.unwrap().frame_caption(runner.renderer.stats).starts_with("Frame 2    "))?
+}
+
+test "a windowless inspector capture reports headless rather than awaiting a presentation" {
+    let mut driver = Driver<InspectorModel, i32>.new(InspectorModel { count: 0 }, 600.0, 400.0)
+    driver.renderer.inspector = Option.Some(Inspector.new())
+    let _ = driver.screenshot().unwrap()
+    let inspector = driver.renderer.inspector.unwrap()
+    assert(!inspector.live)?
+    assert(inspector.frame_caption(driver.renderer.stats).starts_with("Headless"))?
 }

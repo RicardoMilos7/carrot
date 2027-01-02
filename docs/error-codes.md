@@ -2476,7 +2476,7 @@ asynchronous timer result through the browser bridge.
 
 The target does not have the requested foreign runtime, or a foreign registry dependency cannot be
 resolved, verified, or bound. The diagnostic names the manifest declaration. A rejected download
-does not replace its lockfile pin (FD1–FD6).
+does not replace its lockfile pin (FD1–FD7). NuGet reports missing or mismatched .NET SDK, unsupported framework/assets, and invalid package hashes through this same diagnostic (NG1–NG4).
 
 <!-- error-example: E0316 target=app mode=wasm-wasi -->
 ```carrot
@@ -2493,6 +2493,11 @@ fn main() {} //~ E0316
 
 **How to fix:** use a supported host target, or repair the declaration and run `carrot fetch` to prepare
 its verified bindings. With `--offline`, use the cache populated by an earlier fetch of the same pins.
+
+For SwiftPM, pin the exact installed SDK in `[swift] toolchain`, use a supported native
+Linux target, and provide bubblewrap. Unsupported plugin, binary, macro, unsafe
+settings, missing offline sources, revision or source/manifest checksum drift,
+and incompatible/missing Swift tools all refuse preparation before execution.
 
 ## E0317: x86-64 CPU instruction on another target
 

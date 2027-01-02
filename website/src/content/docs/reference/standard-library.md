@@ -466,7 +466,7 @@ Use `recover` to resume at a delimiter after a failure. For expression grammars,
 implement `PrattGrammar` and give each infix operator left and right binding powers.
 
 C interoperability includes typed function pointers, by-value C records, unions, packed layouts,
-foreign-thread callbacks, and `std.dylib.Library`. See [the C bridge guide](../../guide/c-bridge/).
+foreign-thread callbacks, `std.callback` reviewed joining registrations, and `std.dylib.Library`. See [the C bridge guide](../../guide/c-bridge/).
 
 ## Edit an optional value in place
 

@@ -3364,7 +3364,8 @@ pub fn inlay_hints(server: &mut Server, params: &Json) -> Reply {
     let text = server.packages[i].text(&path).unwrap_or("").to_string();
     let index = LineIndex::new(&text, server.encoding);
     let (lo, hi) = index.offsets(params.get("range")).unwrap_or((0, text.len() as u32));
-    let (types, names) = (server.config.inlay_types, server.config.inlay_parameters);
+    let config = server.packages[i].config.clone();
+    let (types, names) = (config.inlay_types, config.inlay_parameters);
     let p = &mut server.packages[i];
     let Some(ix) = p.index(&path) else { return Ok(Json::Arr(Vec::new())) };
     let Some(analysis) = p.current() else { return Ok(Json::Arr(Vec::new())) };
@@ -3398,7 +3399,7 @@ pub fn inlay_hints(server: &mut Server, params: &Json) -> Reply {
             }
         }
     }
-    if server.config.inlay_ownership {
+    if config.inlay_ownership {
         // The ownership lens renders the events the memory checks recorded (`spec/check.md`, CK10); the server
         // computes nothing. A drop is shown at the closing brace it runs at, and a move at its use.
         for function in analysis.ownership_events(&path) {
@@ -3844,10 +3845,10 @@ fn format_options(server: &Server, i: usize) -> carrot_fmt::Options {
 }
 
 pub fn formatting(server: &mut Server, params: &Json, ranged: bool) -> Reply {
-    if !server.config.formatting {
+    let (i, path) = server.document(params, false)?;
+    if !server.packages[i].config.formatting {
         return Ok(Json::Null);
     }
-    let (i, path) = server.document(params, false)?;
     if server.is_foreign_source(&path) {
         return Ok(Json::Arr(Vec::new()));
     }
@@ -3900,10 +3901,10 @@ pub fn resolve_completion(server: &mut Server, params: &Json) -> Reply {
 /// rules of `carrot fmt` (`spec/lsp.md`, LS24). A file that does not parse yet is left alone, and nothing outside the
 /// target line changes (so the typed newline and intentional blank lines are always preserved).
 pub fn on_type_formatting(server: &mut Server, params: &Json) -> Reply {
-    if !server.config.formatting {
+    let (i, path) = server.document(params, false)?;
+    if !server.packages[i].config.formatting {
         return Ok(Json::Null);
     }
-    let (i, path) = server.document(params, false)?;
     if server.is_foreign_source(&path) {
         return Ok(Json::Arr(Vec::new()));
     }

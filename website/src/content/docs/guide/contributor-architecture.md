@@ -87,6 +87,24 @@ finishing a website edit, use Bun (not Node.js or npm) for all website tooling â
 building â€” and run `bun run check:examples` and `bun run check:links` from `website/`. See `AGENTS.md` for
 the area-specific checks and the definition of done.
 
+## Which CI jobs run on a pull request?
+
+CI checks the complete Git diff from the pull request's merge base, including deleted paths and both ends of a rename.
+Ordinary Markdown documentation (such as `docs/notes.md`) runs a small Python-only job that checks repository links and
+heading anchors. Website-only changes build and check the website and its runnable examples, without also starting the
+compiler's operating-system matrices. Compiler, library, test, tooling, and unknown paths run those matrices as usual.
+Changes covering several areas run their combined checks.
+
+Compiler-adjacent documentation retains compiler checks: the specs, agent skills, code trees, error/lint references,
+diagnostic schemas, and platform/release docs. The main README qualifies as prose-only only when the merge-base and
+head copies both have the same valid checked example, unchanged fenced commands, and required release/platform
+references. Changes or ambiguity in those regions, including a removed or renamed README, take the compiler path. A change to the CI workflow, or a diff that cannot be determined reliably, runs all checks. Main pushes retain the
+full regular matrix and benchmarks, while scheduled and manually dispatched runs include continuous fuzzing.
+
+The `ci-ok` and `website-ok` checks have stable names even when the expensive jobs are unnecessary. They require every
+needed job to succeed, and explicitly account for expected skips. The classification and status rules are covered by
+`python3 tests/test_ci_plan.py`, also run by `carrot_test_driver check_ci`.
+
 ## Further reading
 
 - [Conformance tests](https://github.com/RicardoMilos7/carrot/blob/main/tests/README.md)

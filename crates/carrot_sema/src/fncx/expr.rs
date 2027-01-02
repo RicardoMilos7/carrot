@@ -12,8 +12,12 @@ impl FnCx<'_> {
     /// Checks an expression, then enforces that a raw C pointer is only used inside `unsafe` (memory-rules.md,
     /// US; issue #74). `CPtr` types in signatures and `extern` declarations are not values and are not affected.
     pub(super) fn expr(&mut self, e: &ast::Expr, expect: Option<&Ty>) -> tir::Expr {
+        // The global generic is relevant only when normal name resolution would select it.
+        // A local or captured C pointer can legally shadow a generic function.
         if matches!(expect, Some(Ty::CPtr(t)) if matches!(**t, Ty::Fn { .. }))
             && let ast::ExprKind::Name { name, .. } = &e.kind
+            && self.lookup(&name.name).is_none()
+            && !self.captures_name(&name.name)
             && matches!(self.globals.value(self.module, &name.name), Some(crate::globals::Global::Generic(_)))
         {
             self.diags

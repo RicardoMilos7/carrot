@@ -14,10 +14,12 @@ on:
       - 'packages/javascript/**'
       - 'packages/python/**'
       - 'packages/kotlin/**'
+      - 'packages/csharp/**'
       - 'tests/check_foreign_dependency_flow.py'
       - 'tests/check_pypi_foreign.py'
       - 'tests/check_python_frontend_identity.py'
       - 'tests/check_jvm_deps.py'
+      - 'tests/check_nuget_deps.py'
       - 'tests/foreign/**'
       - 'examples/rust-tnoodle/**'
 permissions:
@@ -46,6 +48,9 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.428'
       - name: Install compiler prerequisites
         run: |
           bash .github/scripts/retry.sh sudo apt-get update
@@ -97,6 +102,7 @@ jobs:
           python3 tests/foreign/check_tnoodle.py --locked-example --carrot "$(pwd)/target/ci/carrot"
           python3 tests/foreign/check_public_crates.py --carrot "$(pwd)/target/ci/carrot"
           python3 tests/check_jvm_deps.py --carrot target/ci/carrot --jdk "$JAVA_HOME" --kotlinc "$CARROT_KOTLINC"
+          python3 tests/check_nuget_deps.py --carrot target/ci/carrot --dotnet "$(command -v dotnet)"
 
   native-registries:
     # Only public, standard hosted runners. Do not upload retained CI artifacts.

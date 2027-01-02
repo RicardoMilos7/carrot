@@ -608,6 +608,40 @@ fn check_x509(_args: &List<String>): i32 {
         format("`--locked` rejected the fresh lockfile: {}", head_text(err_of(&locked).as_str(), 300)).as_str(),
     )
 
+    // The ECDH component's NIST/RFC and malformed-key source tests run on every supported host above. When the
+    // independent OpenSSL executable is available, also compare real public points and shared secrets in both
+    // Carrot profiles against it. Python only prepares reference input and invokes the two implementations.
+    if which("openssl").len() == 0 {
+        println("openssl command-line tool not found: skipping independent P-256 ECDH parity")
+    } else {
+        let python3 = which("python3")
+        let python = if python3.len() > 0 { python3 } else { which("python") }
+        if python.len() == 0 {
+            checker.check(false, "P-256 ECDH parity needs Python when OpenSSL is present")
+        } else {
+            let parity = run_command(
+                python.as_str(),
+                &List<String>.from([
+                    format("{}/check_p256.py", fixtures),
+                    "--carrot".to_string(),
+                    carrot.clone(),
+                    "--packages".to_string(),
+                    packages.clone(),
+                ]),
+                root.as_str(),
+                &List<String>.new(),
+                "",
+                1800,
+            )
+            checker.check(
+                parity.code == Option.Some(0)
+                    && out_of(&parity).contains("dev: 38 public points and shared secrets match OpenSSL")
+                    && out_of(&parity).contains("release: 38 public points and shared secrets match OpenSSL"),
+                format("independent P-256 ECDH parity failed: {}", head_text(err_of(&parity).as_str(), 500)).as_str(),
+            )
+        }
+    }
+
     println("Checked the x509 package ({} checks)", checker.checks)
     if report_problems(&checker.problems, true) == 1 {
         return 1

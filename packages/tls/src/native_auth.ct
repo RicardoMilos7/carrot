@@ -1,0 +1,160 @@
+// TLS9: the certificate handshake messages and role-bound CertificateVerify.
+use crypto
+use x509
+
+use errors.TlsError
+use native_config.{native_sign, native_signature_algorithm, native_verify_signature}
+use native_hello.{CERT_SIG_SCHEMES, SIG_SCHEMES, decode_words, encode_words}
+use native_keys.{Suite, finished_data, native_error, put_u16}
+use native_wire.{WireReader, extension, handshake_message, parse_extensions, vector16, vector24}
+
+priv const MAX_CHAIN_BYTES: usize = 1048576
+
+priv fn build_certificate(chain: [x509.Certificate]): Result<List<u8>, TlsError> {
+    let mut list = List<u8>.new()
+    if chain.len() > 8 {
+        return Result.Err(native_error("excessive identity chain"))
+    }
+    for cert in chain {
+        let der = cert.to_der()
+        if der.len() > MAX_CHAIN_BYTES - list.len() {
+            return Result.Err(native_error("excessive identity certificate bytes"))
+        }
+        vector24(&mut list, der.as_slice())?
+        put_u16(&mut list, 0)
+        if list.len() > MAX_CHAIN_BYTES {
+            return Result.Err(native_error("excessive identity certificate bytes"))
+        }
+    }
+    let mut body = List<u8>.new()
+    body.push(0) // initial authentication, empty request context
+    vector24(&mut body, list.as_slice())?
+    handshake_message(11, body.as_slice())
+}
+
+priv fn parse_certificate(body: [u8]): Result<List<x509.Certificate>, TlsError> {
+    let mut r = WireReader.new(body)
+    if !r.vec8()?.is_empty() {
+        return Result.Err(native_error("unexpected certificate request context"))
+    }
+    let bytes = r.vec24()?
+    r.done()?
+    if bytes.len() > MAX_CHAIN_BYTES {
+        return Result.Err(native_error("excessive peer certificate chain"))
+    }
+    let mut reader = WireReader.new(bytes.as_slice())
+    let mut chain = List<x509.Certificate>.new()
+    while reader.left() > 0 {
+        if chain.len() >= 8 {
+            return Result.Err(native_error("too many peer certificates"))
+        }
+        let der = reader.vec24()?
+        let ext = reader.vec16()?
+        if !ext.is_empty() {
+            return Result.Err(native_error("unsolicited certificate extension"))
+        }
+        chain.push(
+            x509.Certificate.from_der(der.as_slice()).map_err(|why| TlsError.CertificateInvalid(format("{}", why)))?,
+        )
+    }
+    Result.Ok(chain)
+}
+
+priv fn signature_message(suite: Suite, server: bool, transcript: [u8]): List<u8> {
+    let mut message = List<u8>.new()
+    for _ in 0..64 {
+        message.push(32)
+    }
+    if server {
+        message.extend_from_slice("TLS 1.3, server CertificateVerify".as_bytes())
+    } else {
+        message.extend_from_slice("TLS 1.3, client CertificateVerify".as_bytes())
+    }
+    message.push(0)
+    message.extend_from_slice(suite.hash().digest(transcript).as_slice())
+    message
+}
+
+priv fn build_certificate_verify(
+    suite: Suite,
+    server: bool,
+    key: &x509.PrivateKey,
+    schemes: [u16],
+    transcript: [u8],
+): Result<List<u8>, TlsError> {
+    let public = key.public_key()
+    let message = signature_message(suite, server, transcript)
+    for scheme in schemes {
+        if native_signature_algorithm(&public, scheme).is_ok() {
+            let signature = native_sign(key, scheme, message.as_slice())?
+            let mut body = List<u8>.new()
+            put_u16(&mut body, scheme)
+            vector16(&mut body, signature.as_slice())?
+            return handshake_message(15, body.as_slice())
+        }
+    }
+    Result.Err(native_error("no mutually supported certificate signature scheme"))
+}
+
+priv fn verify_certificate_verify(
+    suite: Suite,
+    server: bool,
+    leaf: &x509.Certificate,
+    transcript: [u8],
+    body: [u8],
+): Result<(), TlsError> {
+    let mut r = WireReader.new(body)
+    let scheme = r.word()?
+    let signature = r.vec16()?
+    r.done()?
+    if !SIG_SCHEMES[0..7].contains(&scheme) {
+        return Result.Err(native_error("unsolicited certificate signature scheme"))
+    }
+    let public = leaf.public_key().map_err(|why| TlsError.CertificateInvalid(format("{}", why)))?
+    let message = signature_message(suite, server, transcript)
+    native_verify_signature(&public, scheme, message.as_slice(), signature.as_slice())
+}
+
+priv fn build_certificate_request(): Result<List<u8>, TlsError> {
+    let mut body = List<u8>.new()
+    body.push(0)
+    let mut exts = List<u8>.new()
+    extension(&mut exts, 13, encode_words(SIG_SCHEMES[0..7])?.as_slice())?
+    extension(&mut exts, 50, encode_words(CERT_SIG_SCHEMES[0..10])?.as_slice())?
+    vector16(&mut body, exts.as_slice())?
+    handshake_message(13, body.as_slice())
+}
+
+priv fn parse_certificate_request(body: [u8]): Result<List<u16>, TlsError> {
+    let mut r = WireReader.new(body)
+    if !r.vec8()?.is_empty() {
+        return Result.Err(native_error("nonempty certificate request context"))
+    }
+    let raw = r.vec16()?
+    r.done()?
+    let mut schemes = List<u16>.new()
+    for ext in parse_extensions(raw.as_slice())?.as_slice() {
+        if ext.id == 13 {
+            schemes = decode_words(ext.data.as_slice())?
+        } else if ext.id == 50 {
+            let _ = decode_words(ext.data.as_slice())?
+        }
+    }
+    if schemes.is_empty() {
+        return Result.Err(native_error("missing certificate request signature algorithms"))
+    }
+    Result.Ok(schemes)
+}
+
+priv fn build_finished(suite: Suite, traffic: [u8], transcript: [u8]): Result<List<u8>, TlsError> {
+    let data = finished_data(suite.hash(), traffic, transcript)?
+    handshake_message(20, data.as_slice())
+}
+
+priv fn verify_finished(suite: Suite, traffic: [u8], transcript: [u8], body: [u8]): Result<(), TlsError> {
+    let value = finished_data(suite.hash(), traffic, transcript)?
+    if !crypto.constant_time_eq(value.as_slice(), body) {
+        return Result.Err(native_error("Finished authentication failed"))
+    }
+    Result.Ok(())
+}

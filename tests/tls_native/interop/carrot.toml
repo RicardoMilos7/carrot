@@ -1,0 +1,6 @@
+[package]
+name = "tls_native_interop"
+version = "0.1.0"
+
+[dependencies]
+tls = { path = "../../../packages/tls", default-features = false, features = ["native_tls13"] }

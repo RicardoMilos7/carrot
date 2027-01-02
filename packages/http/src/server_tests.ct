@@ -620,18 +620,27 @@ test "upgrades and streams work over TLS" {
 }
 
 test "shutdown closes idle connections promptly" {
-    let server = start(quick().idle_timeout(Option.Some(Duration.from_secs(60))))
-    let mut idle = dial(server.addr.as_str())
-    idle.write_all("GET /a HTTP/1.1\r\nHost: t\r\n\r\n".as_bytes()).unwrap()
-    let mut got = List<u8>.new()
-    read_until(&mut idle, &mut got, "path=/a")
-    let mut fresh = dial(server.addr.as_str())
-    let started = Instant.now()
-    server.stop.shutdown()
-    assert_eq(idle.read(&mut got, 16).unwrap_or(99), 0)?
-    assert_eq(fresh.read(&mut got, 16).unwrap_or(99), 0)?
-    assert(started.elapsed() < Duration.from_secs(3))?
-    finish(server)
+    // One slot forces the fresh connection to remain in the kernel backlog; the usual limit lets it race
+    // the accept loop. Both must disconnect promptly, but a socket never accepted by the server can reset
+    // when the listener is dropped instead of receiving an orderly EOF.
+    for limit in [1 as usize, 10000 as usize] {
+        let server = start(quick().max_connections(limit).idle_timeout(Option.Some(Duration.from_secs(60))))
+        let mut idle = dial(server.addr.as_str())
+        idle.write_all("GET /a HTTP/1.1\r\nHost: t\r\n\r\n".as_bytes()).unwrap()
+        let mut got = List<u8>.new()
+        read_until(&mut idle, &mut got, "path=/a")
+        assert(text_of(&got).as_str().contains("path=/a"))?
+        let mut fresh = dial(server.addr.as_str())
+        let started = Instant.now()
+        server.stop.shutdown()
+        assert_eq(idle.read(&mut got, 16).unwrap_or(99), 0)?
+        match fresh.read(&mut got, 16) {
+            Result.Ok(n) => { assert_eq(n, 0)? }
+            Result.Err(err) => { assert_eq(err.kind(), IoErrorKind.ConnectionReset)? }
+        }
+        assert(started.elapsed() < Duration.from_secs(3))?
+        finish(server)
+    }
 }
 
 test "a request in progress finishes, and the drain deadline cuts a stuck one" {

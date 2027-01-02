@@ -156,12 +156,16 @@ automatically (DBG6, DBG7). `--break-on-panic` starts with the panic breakpoint 
 under gdb, `breakpoint set --name carrot_panic_begin` under lldb, `bp carrot_panic_begin` under cdb). Nothing
 about `carrot build` changes: the command only picks the profile, the `-g` flag, and where the executable goes.
 
-**DBG10 — `--test`.** `carrot debug --test <name> <target>` compiles the target the way `carrot test` does —
-test blocks declared, the test dispatcher emitted — resolves the name against the compiled test list exactly
-like the runner's filters (the first full path that contains `<name>`, or `--test <index>` for an explicit
-index), and starts the debugger on the dispatcher with the test index as the program argument, so the debugger
-stops inside the test's own code. Output capture and isolation are off: the test writes to the terminal the
-debugger owns.
+**DBG10 — `--test`.** `carrot debug --test <name> <target>` compiles the target's own test blocks in the
+selected debug profile and emits its test dispatcher. A numeric selector is a zero-based dispatcher index.
+Otherwise a full test path (including module and group qualifiers from `carrot test --list`) wins over any
+longer name that contains it; if there is no exact match, a unique substring is accepted. An ambiguous selector
+reports the qualified candidates and their indices and starts no debugger. A missing path and an out-of-range
+index have distinct errors. `--test-exact` limits selection to an exact path, including a test whose name is
+numeric; the editor's test lenses use this exact mode. A successful launch passes the selected index as the
+first program argument, so the debugger stops inside the test's own code. Output capture and isolation are off:
+the test writes to the terminal the debugger owns. This debugs the named target's `test` blocks, not separate
+doc-test or integration-test binaries.
 
 ## The Debug Adapter Protocol server (issue #576)
 
@@ -173,7 +177,10 @@ debugger engine. The adapter adds Carrot behavior at four points and forwards ev
 
 - *launch and attach* — a request may name `target` (a `.ct` file or package directory) instead of a built
   `program`, and the adapter compiles it with `-g` in the debug profile (in test mode when the request also
-  carries `test`: the name is resolved like `--test` and the index becomes the program's first argument). The
+  carries `test`: selection follows DBG10, and optional `testExact: true` requires a literal exact path). Test
+  builds return the index from the actual compiled dispatcher rather than from a separately filtered runner
+  listing. Ambiguity or another preparation failure returns a failed DAP response without forwarding the launch
+  request. The index becomes the program's first argument. The
   `preRunCommands` of the forwarded request import the lldb formatters (DBG7), so scopes, variables, and
   `evaluate` print through them.
 - *the panic filter* — the `initialize` response advertises the exception filter `panic` ("Carrot panic").

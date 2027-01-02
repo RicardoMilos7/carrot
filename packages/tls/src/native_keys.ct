@@ -1,0 +1,124 @@
+// TLS9/TLS10. TLS 1.3 key schedule (RFC 8446 §7); reuse crypto primitives.
+use crypto.{HashAlg, hkdf_expand, hkdf_extract, hmac, wipe}
+
+use errors.TlsError
+
+priv fn native_error(message: str): TlsError {
+    TlsError.Protocol(message.to_string())
+}
+
+priv fn put_u16(out: &mut List<u8>, value: u16) {
+    out.push((value >> 8) as u8)
+    out.push(value as u8)
+}
+
+priv fn zeros(n: usize): List<u8> {
+    let mut out = List<u8>.new()
+    for _ in 0..n {
+        out.push(0)
+    }
+    out
+}
+
+priv enum Suite : Copy, Clone, Eq {
+    Aes128,
+    Aes256,
+    ChaCha,
+}
+
+Suite {
+    priv fn hash(&self): HashAlg {
+        match *self {
+            Suite.Aes256 => HashAlg.Sha384,
+            _ => HashAlg.Sha256,
+        }
+    }
+
+    priv fn key_len(&self): usize {
+        match *self {
+            Suite.Aes128 => 16,
+            _ => 32,
+        }
+    }
+
+    priv fn id(&self): u16 {
+        match *self {
+            Suite.Aes128 => 0x1301,
+            Suite.Aes256 => 0x1302,
+            Suite.ChaCha => 0x1303,
+        }
+    }
+
+    priv fn from_id(id: u16): Option<Suite> {
+        match id {
+            0x1301 => Option.Some(Suite.Aes128),
+            0x1302 => Option.Some(Suite.Aes256),
+            0x1303 => Option.Some(Suite.ChaCha),
+            _ => Option.None,
+        }
+    }
+
+    priv fn name(&self): String {
+        match *self {
+            Suite.Aes128 => "TLS_AES_128_GCM_SHA256".to_string(),
+            Suite.Aes256 => "TLS_AES_256_GCM_SHA384".to_string(),
+            Suite.ChaCha => "TLS_CHACHA20_POLY1305_SHA256".to_string(),
+        }
+    }
+}
+
+priv fn expand_label(hash: HashAlg, secret: [u8], label: str, context: [u8], length: usize): Result<
+    List<u8>,
+    TlsError,
+> {
+    if length > 65535 || label.len() > 249 || context.len() > 255 {
+        return Result.Err(native_error("invalid HKDF label"))
+    }
+    let mut info = List<u8>.new()
+    put_u16(&mut info, length as u16)
+    info.push((6 + label.len()) as u8)
+    info.extend_from_slice("tls13 ".as_bytes())
+    info.extend_from_slice(label.as_bytes())
+    info.push(context.len() as u8)
+    info.extend_from_slice(context)
+    match hkdf_expand(hash, secret, info.as_slice(), length) {
+        Result.Ok(value) => Result.Ok(value),
+        Result.Err(_) => Result.Err(native_error("HKDF expansion failed")),
+    }
+}
+
+priv fn derive_secret(hash: HashAlg, secret: [u8], label: str, transcript: [u8]): Result<List<u8>, TlsError> {
+    let digest = hash.digest(transcript)
+    expand_label(hash, secret, label, digest.as_slice(), hash.output_len())
+}
+
+priv fn handshake_secret(hash: HashAlg, shared: [u8]): Result<List<u8>, TlsError> {
+    let zero = zeros(hash.output_len())
+    let mut early = hkdf_extract(hash, zero.as_slice(), zero.as_slice())
+    let mut derived = derive_secret(hash, early.as_slice(), "derived", "".as_bytes())?
+    let result = hkdf_extract(hash, derived.as_slice(), shared)
+    wipe_list(&mut early)
+    wipe_list(&mut derived)
+    Result.Ok(result)
+}
+
+priv fn master_secret(hash: HashAlg, handshake: [u8]): Result<List<u8>, TlsError> {
+    let zero = zeros(hash.output_len())
+    let mut derived = derive_secret(hash, handshake, "derived", "".as_bytes())?
+    let result = hkdf_extract(hash, derived.as_slice(), zero.as_slice())
+    wipe_list(&mut derived)
+    Result.Ok(result)
+}
+
+priv fn finished_data(hash: HashAlg, traffic: [u8], transcript: [u8]): Result<List<u8>, TlsError> {
+    let mut key = expand_label(hash, traffic, "finished", "".as_bytes(), hash.output_len())?
+    let digest = hash.digest(transcript)
+    let result = hmac(hash, key.as_slice(), digest.as_slice())
+    wipe_list(&mut key)
+    Result.Ok(result)
+}
+
+priv fn wipe_list(data: &mut List<u8>) {
+    let mut view = data[0..data.len()]
+    wipe(&mut view)
+}

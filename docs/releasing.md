@@ -123,10 +123,22 @@ whole-module and direct policies deliberately use distinct archive keys and may 
 
 The packager compiles the standard library and the official package bundle once each, in the release profile, without
 a test pass, and prints a line as each step starts and finishes: compiling, packaging the archive, compressing it
-(with the byte count and gzip level), and checking the checksums. Archives compress at gzip level 1: packaging stays
-fast and the archives are slightly larger than with the slow maximum-compression level. The packager explicitly
+(with the gzip level, and the final byte counts once written), and reporting the checksums. Archives compress at gzip
+level 1: packaging stays fast and the archives are slightly larger than with the slow maximum-compression level. The packager streams ustar
+headers, file contents and padding through a single raw-DEFLATE stream backed by fixed 64 KiB input and output buffers.
+Only entry metadata scales with the file count; file data and compressed output are not held in memory. It computes the
+gzip CRC-32 and ISIZE and the archive SHA-256 during writing, and publishes the completed archive by renaming a sibling
+temporary file. An input read error cannot replace a previous successful archive with partial data. The packager explicitly
 builds its archive seeds with LLVM: an eligible Cranelift dev executable can otherwise succeed without having
 produced the std or official native archives being packaged.
+
+To rehearse packaging memory use without compiling the entire release twice, run
+`cargo test --release -p carrot_release --no-run`, then run the test executable it prints directly with
+`--ignored --exact tests::release_sized_archive_memory_probe --nocapture`. Set `CARROT_RELEASE_PROBE_LIBRARIES` to
+8 and then 128 in separate processes to compare peak RSS (for example with `/usr/bin/time -v` on Linux). The fixture
+uses the actual `packages/` sources and synthetic 8 MiB library files; on a Linux x86-64 cloud host, a 100 MB tar and a
+1.1 GB tar each stayed below 9 MiB peak RSS. The larger probe also passed with a 64 MiB address-space cap
+(`MALLOC_ARENA_MAX=1` on glibc). This measures the archive writer, not the memory used to compile package libraries.
 
 The archive is uniform across platforms (`.tar.gz`, not `.zip`) so one packaging path and one installer shape cover
 all five. Its layout is:
@@ -188,9 +200,11 @@ A release build is made reproducible rather than merely repeatable:
   `--remap-path-prefix=<root>=/carrot` and `--remap-path-prefix=<target>=/carrot/target`, so two checkouts at
   different paths compile the same source text;
 - `SOURCE_DATE_EPOCH` is the commit time and pins `CARROT_GIT_COMMIT` through the same commit;
-- archive entries are sorted, every mtime is pinned to `SOURCE_DATE_EPOCH`, uid/gid are `0` (GNU tar) or
-  `0`/`root` (bsdtar), the tar format is `ustar`, and gzip is run with `-n`, so the archive has no timestamp or
-  builder identity;
+- archive entries are sorted, every mtime is pinned to `SOURCE_DATE_EPOCH`, and uid/gid are `0` with no owner or group
+  names. The tar format is `ustar`; a fixed gzip header records no timestamp, filename or builder identity.
+  Archive format revision 2 (#2179) replaces the one-shot (revision 1) miniz_oxide level-1 encoder feed with bounded
+  streaming. It preserves tar bytes and decompressed contents, but compressed bytes (and SHA-256 values) need not match
+  older revision 1 archives. Reproducibility compares two builds with the same format revision and pinned encoder;
 - compiling `std` and the official packages twice gives the same files: nothing in them records a time, a path, or the
   installation (the packages' files have portable names, CL19), and the compiler they are for is named by its SHA-256;
 - `target/release/carrot release --verify-reproducible` copies the tree to a second path, builds both copies into separate

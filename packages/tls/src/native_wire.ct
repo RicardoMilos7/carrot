@@ -1,0 +1,150 @@
+// TLS9/TLS10. Bounded TLS handshake vectors. All peer-supplied lengths are
+// checked before slicing; no reader method advances on truncated input.
+use errors.TlsError
+use native_keys.{native_error, put_u16}
+
+priv struct WireReader {
+    data: [u8],
+    offset: usize,
+}
+
+WireReader {
+    priv fn new(data: [u8]): WireReader {
+        WireReader { data: data, offset: 0 }
+    }
+
+    priv fn left(&self): usize {
+        self.data.len() - self.offset
+    }
+
+    priv fn done(&self): Result<(), TlsError> {
+        if self.left() != 0 {
+            return Result.Err(native_error("trailing bytes in TLS message"))
+        }
+        Result.Ok(())
+    }
+
+    priv fn byte(&mut self): Result<u8, TlsError> {
+        if self.left() < 1 {
+            return Result.Err(native_error("truncated TLS message"))
+        }
+        let value = self.data[self.offset]
+        self.offset = self.offset + 1
+        Result.Ok(value)
+    }
+
+    priv fn word(&mut self): Result<u16, TlsError> {
+        if self.left() < 2 {
+            return Result.Err(native_error("truncated TLS word"))
+        }
+        let value = ((self.data[self.offset] as u16) << 8) | self.data[self.offset + 1] as u16
+        self.offset = self.offset + 2
+        Result.Ok(value)
+    }
+
+    priv fn triple(&mut self): Result<usize, TlsError> {
+        if self.left() < 3 {
+            return Result.Err(native_error("truncated TLS uint24"))
+        }
+        let value =
+            ((self.data[self.offset] as usize) << 16) |
+            ((self.data[self.offset + 1] as usize) << 8) |
+            self.data[self.offset + 2] as usize
+        self.offset = self.offset + 3
+        Result.Ok(value)
+    }
+
+    // Owned buffers permit further parsing without borrow aliases of the reader.
+    priv fn bytes(&mut self, n: usize): Result<List<u8>, TlsError> {
+        if n > self.left() {
+            return Result.Err(native_error("truncated TLS vector"))
+        }
+        let value = self.data[self.offset..(self.offset + n)].to_list()
+        self.offset = self.offset + n
+        Result.Ok(value)
+    }
+
+    priv fn vec8(&mut self): Result<List<u8>, TlsError> {
+        let n = self.byte()?
+        self.bytes(n as usize)
+    }
+
+    priv fn vec16(&mut self): Result<List<u8>, TlsError> {
+        let n = self.word()?
+        self.bytes(n as usize)
+    }
+
+    priv fn vec24(&mut self): Result<List<u8>, TlsError> {
+        let n = self.triple()?
+        self.bytes(n)
+    }
+}
+
+priv fn put_u24(out: &mut List<u8>, n: usize) {
+    out.push((n >> 16) as u8)
+    out.push((n >> 8) as u8)
+    out.push(n as u8)
+}
+
+priv fn vector8(out: &mut List<u8>, data: [u8]): Result<(), TlsError> {
+    if data.len() > 255 {
+        return Result.Err(native_error("TLS vector exceeds uint8"))
+    }
+    out.push(data.len() as u8)
+    out.extend_from_slice(data)
+    Result.Ok(())
+}
+
+priv fn vector16(out: &mut List<u8>, data: [u8]): Result<(), TlsError> {
+    if data.len() > 65535 {
+        return Result.Err(native_error("TLS vector exceeds uint16"))
+    }
+    put_u16(out, data.len() as u16)
+    out.extend_from_slice(data)
+    Result.Ok(())
+}
+
+priv fn vector24(out: &mut List<u8>, data: [u8]): Result<(), TlsError> {
+    if data.len() > 0xffffff {
+        return Result.Err(native_error("TLS vector exceeds uint24"))
+    }
+    put_u24(out, data.len())
+    out.extend_from_slice(data)
+    Result.Ok(())
+}
+
+priv fn extension(out: &mut List<u8>, id: u16, data: [u8]): Result<(), TlsError> {
+    put_u16(out, id)
+    vector16(out, data)
+}
+
+priv struct Extension {
+    id: u16,
+    data: List<u8>,
+}
+
+priv fn parse_extensions(data: [u8]): Result<List<Extension>, TlsError> {
+    let mut r = WireReader.new(data)
+    let mut out = List<Extension>.new()
+    while r.left() > 0 {
+        let id = r.word()?
+        for ext in out.as_slice() {
+            if ext.id == id {
+                return Result.Err(native_error("duplicate TLS extension"))
+            }
+        }
+        if out.len() >= 128 {
+            return Result.Err(native_error("too many TLS extensions"))
+        }
+        let body = r.vec16()?
+        out.push(Extension { id: id, data: body })
+    }
+    Result.Ok(out)
+}
+
+priv fn handshake_message(kind: u8, body: [u8]): Result<List<u8>, TlsError> {
+    let mut out = List<u8>.new()
+    out.push(kind)
+    vector24(&mut out, body)?
+    Result.Ok(out)
+}

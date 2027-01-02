@@ -1,0 +1,23 @@
+// Time one-shot public encoders only (not input or output IO). The Python harness checks the stream with zlib.
+use std.fs
+use std.time.Instant
+
+use compress.{deflate, gzip, zlib}
+
+fn main() {
+    let args = env.args()
+    assert(args.len() == 5)
+    let level = u32.parse(args[2].as_str()).unwrap()
+    assert(level <= 9)
+    let data = fs.read(args[3].as_str()).unwrap()
+    let start = Instant.now()
+    let packed = match args[1].as_str() {
+        "deflate" => deflate.compress(data.as_slice(), level),
+        "gzip" => gzip.compress(data.as_slice(), level),
+        "zlib" => zlib.compress(data.as_slice(), level),
+        _ => panic("unknown format"),
+    }
+    let nanos = start.elapsed().as_nanos()
+    fs.write(args[4].as_str(), packed.as_slice()).unwrap()
+    println("{nanos},{packed.len()}")
+}

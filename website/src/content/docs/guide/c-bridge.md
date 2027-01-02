@@ -397,6 +397,63 @@ callback. The integration must preserve `Send` for ownership transfers,
 these properties. Reentrant callbacks must also preserve reference
 exclusivity, and locks are not recursive.
 
+### Own asynchronous registrations with a reviewed stop/join adapter
+
+When a provider documents that stopping a registration prevents every future
+callback and waits for every in-flight callback, use `std.callback.register`
+inside your unsafe binding wrapper. The caller gets a typed `CallbackRegistration`
+that owns the callback data and the native handle. Calling `stop()` once or dropping
+the guard invokes the stop/join operation before releasing the data. A second
+`stop()` returns `false` and does nothing. The guard stays on the registering
+Carrot task or thread; the callback body may run on any native thread. Since a
+Carrot task can migrate between OS threads, a provider that requires a particular
+native thread needs its own dispatcher or a dedicated non-migrating thread.
+
+Here is the lifecycle with a small stand-in provider; an actual adapter's `start`
+closure passes the pointer to the C registration function and its stop closure
+calls the documented C stop/join function. The state must own its data and be both
+`Send` and `Sync` (interior changes use atomics or mutexes). The actual exported
+`c fn` receives userdata, then invokes `with_userdata` in an unsafe block:
+
+```carrot
+use std.callback.{CallbackContract, register, with_userdata}
+
+fn main() {
+    let mut registration = unsafe {
+        register(CallbackContract.StopJoins, String.from("greeting"),
+            |raw|: Result<i32, i32> {
+                // The example provider calls once during registration.
+                with_userdata(raw, |state: &String| {
+                    assert_eq(state.as_str(), "greeting")
+                })
+                Result.Ok(7)
+            },
+            |handle: &mut i32| {
+                // A real provider adapter stops and joins its registration here.
+                assert_eq(*handle, 7)
+            })
+    }.unwrap()
+    assert(registration.is_active())
+    assert(registration.stop())
+    assert(!registration.stop())
+}
+```
+
+The `StopJoins` contract is an explicit unsafe assertion by the binding author,
+not a guess from the signature. A failed start must also leave no running or
+future callbacks and must not retain the pointer. The helper rejects `Unknown`
+and `StopOnly` before registration and preserves the provider's start error as
+`StartFailed(E)`. Providers whose stop may return while callbacks remain active
+cannot use this helper: use a provider-specific adapter with an actual join, or
+keep raw callbacks until a safe lifecycle can be established.
+
+Keep the library loaded through both stop and userdata destruction. If the typed
+handle owns that library, the helper drops the handle after userdata; do not rely
+only on the consumed stop closure to retain the library. Stopping may block; do
+not drop the guard from its own callback or under a lock needed by that callback.
+`with_userdata` is unsafe because it must receive the exact live pointer and type
+provided to `start`; it grants only a shared view within the callback body.
+
 Foreign-thread TLS persists across callbacks. Its owner drops retained values,
 or the integration calls `unsafe std.thread.foreign_thread_exit()` after the final
 callback and before the thread exits, with no active TLS borrows. Real-time

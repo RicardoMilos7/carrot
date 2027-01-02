@@ -32,9 +32,9 @@ certificate valid for 30 days and its key.
 
 > **This is an experiment, not a security claim.** Carrot is a personal, AI-assisted language experiment. This
 > package has had no audit. Private-key RSA and ECDSA operations are written in constant time in the source (without
-> compiler guarantees), while verification is variable time. It is checked against OpenSSL, which
+> compiler guarantees), as is the P-256 ECDH fixed-width arithmetic; verification is variable time. It is checked against OpenSSL, which
 > proves it reads and writes what OpenSSL does and reaches the same verdicts on the tested paths, not that it is safe
-> to protect anything you care about. Use the `tls` package (OpenSSL) or another reviewed library for real secrets.
+> to protect anything you care about. Use an independently reviewed TLS or cryptography library for real secrets.
 
 ## What it reads and writes
 
@@ -56,6 +56,11 @@ certificate valid for 30 days and its key.
 Keys: RSA (1024 bits and up; 2048/3072/4096 generated via `PrivateKey.generate_rsa`), ECDSA on P-256,
 P-384, and P-521 (compressed points read too), and Ed25519. Signatures: RSASSA-PKCS1-v1_5 and RSASSA-PSS with SHA-224 to SHA-512
 (SHA-1 verified, never made), ECDSA with deterministic nonces (RFC 6979), and Ed25519.
+
+P-256 ephemeral key agreement: `p256_generate_secret()` samples a valid 32-byte secret, `p256_public_key(secret)`
+returns its 65-byte uncompressed SEC 1 point, and `p256_ecdh(secret, peer)` returns the 32-byte shared x-coordinate.
+This primitive validates peer points and scalar ranges; use an authenticated protocol and KDF, never the raw shared
+coordinate as a session key. See `spec/x509.md` X16 for the source-only constant-time and audit limitations.
 
 Certificate extensions read and written: basicConstraints, keyUsage, extendedKeyUsage, subjectAltName (DNS, email,
 URI, IP, directory names), nameConstraints, subjectKeyIdentifier, and authorityKeyIdentifier. Any other extension is

@@ -3,6 +3,13 @@
 version = 1
 
 [[package]]
+name = "charset"
+version = "0.1.0"
+source = "official"
+checksum = "sha256:05f766167b1d1d8af31526788048f909732f6233e6b793068512f094dcda03bc"
+dependencies = []
+
+[[package]]
 name = "crypto"
 version = "0.1.0"
 source = "official"
@@ -13,7 +20,7 @@ dependencies = ["simd"]
 name = "db"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:3208ec288d799486fd3ca580f5746b64fcdad74f4521aef8c3e4fdca9c839e6c"
+checksum = "sha256:7638b88f4c5111fe5cac1c9d087104554b101504993c41fb92be5a468122c56c"
 dependencies = ["crypto"]
 
 [[package]]
@@ -41,6 +48,11 @@ version = "0.1.0"
 dependencies = []
 
 [[package]]
+name = "schannel_link"
+version = "0.1.0"
+dependencies = []
+
+[[package]]
 name = "simd"
 version = "0.1.0"
 source = "official"
@@ -51,5 +63,12 @@ dependencies = []
 name = "tls"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:a0fc9bb1c1438f287b2007f7b9b8f04c71864f702d4e788d5279bf26baccd7ee"
-dependencies = ["openssl_link"]
+checksum = "sha256:4bf6885112c27b6346d07960c60dbd3aa6fdde9584d081373d154ca418776432"
+dependencies = ["crypto", "openssl_link", "schannel_link", "x509"]
+
+[[package]]
+name = "x509"
+version = "0.1.0"
+source = "official"
+checksum = "sha256:f874193e0fd7207e87cee445aca20149ce8cdd20f828ef8b386f7ac944fa0ad0"
+dependencies = ["charset", "crypto"]

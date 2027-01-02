@@ -80,8 +80,15 @@ writes (`far.d64` holds a match 34,000 bytes back, which plain DEFLATE rejects) 
 
 `level` 0 writes stored blocks; 1-9 find matches with hash chains over the 32 KiB window, with zlib's search limits per
 level, greedily at 1-3 and lazily at 4-9, and write each block stored, with fixed codes, or with dynamic codes,
-whichever is smallest.
+whichever is smallest. The search compares the first two bytes and the bytes around the current best length,
+which a longer match must share; it reuses the query bytes across candidates and skips a search whose previous match
+cannot be beaten by the remaining input. The match limits, candidate order, ties and emitted bytes do not change.
+The one-shot raw, gzip and zlib writers transfer the completed output buffer rather than copying the whole compressed
+stream, with wrapper headers written into that buffer before encoding (#2178).
 The output is read by zlib (`carrot_test_driver check_compress` decodes every encoder's output with Python's `zlib`).
+The [DEFLATE benchmark](../benches/deflate/README.md) measures levels 1, 6 and 9 across text, source, binary and random
+inputs against the C zlib reference, checks deterministic complete streams and records throughput and ratios.
+`python benches/deflate/measure.py --carrot target/ci/carrot --smoke` runs a complete small matrix in CI.
 
 ## CMP7. zlib
 

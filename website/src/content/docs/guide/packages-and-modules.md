@@ -163,6 +163,26 @@ is not built, checked, or pinned in `carrot.lock`. Writing `json = true` in `car
 is an error that points you to `use json`. The [packages reference](https://github.com/RicardoMilos7/carrot/blob/main/spec/packages.md)
 describes how the compiler finds official packages and how `carrot.lock` pins them.
 
+
+#### Select features of an official dependency
+
+The application's manifest can select features of a bundled package without
+declaring a path or Git dependency. For example, to opt into the native Carrot
+TLS 1.3 backend across the entire dependency graph:
+
+```toml
+[official-features.tls]
+default-features = false
+features = ["native_tls13"]
+```
+
+The package is still loaded only when the application or another package
+imports it. The selected application's manifest controls the request at every
+implicit dependency edge; dependencies cannot override it. Unknown features and
+conflicts with patched or non-official sources are errors. See
+[secure transport](/packages/networking/#select-the-pure-carrot-tls-provider)
+for trust-store and version limitations.
+
 ## Git dependencies and reproducible builds
 
 Add a package from a Git repository with `carrot add`. Choose a branch, tag, or commit when needed:

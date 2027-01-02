@@ -18,6 +18,14 @@ priv struct Fake {
     broken: bool,
     tx: bool,
     pings_fail: bool,
+    begin_error: Option<DbError>,
+    begin_sets_tx_on_error: bool,
+    begin_ends_tx_on_error: bool,
+    commit_error: Option<DbError>,
+    commit_ends_tx_on_error: bool,
+    commit_breaks_connection: bool,
+    rollback_error: Option<DbError>,
+    rollback_leaves_active: bool,
 }
 
 Fake {
@@ -72,9 +80,30 @@ Fake : Connection {
     fn batch(&mut self, sql: str): Result<(), DbError> {
         self.note(sql)
         if sql == "BEGIN" {
+            if let Option.Some(failure) = self.begin_error {
+                if self.begin_sets_tx_on_error {
+                    self.tx = true
+                }
+                if self.begin_ends_tx_on_error {
+                    self.tx = false
+                }
+                return Result.Err(failure.clone())
+            }
             self.tx = true
-        } else if sql == "COMMIT" || sql == "ROLLBACK" {
+        } else if sql == "COMMIT" {
+            if let Option.Some(failure) = self.commit_error {
+                if self.commit_ends_tx_on_error {
+                    self.tx = false
+                }
+                self.broken = self.commit_breaks_connection
+                return Result.Err(failure.clone())
+            }
             self.tx = false
+        } else if sql == "ROLLBACK" {
+            if let Option.Some(failure) = self.rollback_error {
+                return Result.Err(failure.clone())
+            }
+            self.tx = self.rollback_leaves_active
         }
         Result.Ok(())
     }
@@ -111,7 +140,21 @@ FakeConnector : Connector {
         }
         let id = self.next.fetch_add(1)
         self.log.get().lock(|list| list.push(format("connect #{}", id)))
-        Result.Ok(Fake { id: id, log: self.log.clone(), broken: false, tx: false, pings_fail: self.pings_fail })
+        Result.Ok(Fake {
+            id: id,
+            log: self.log.clone(),
+            broken: false,
+            tx: false,
+            pings_fail: self.pings_fail,
+            begin_error: Option.None,
+            begin_sets_tx_on_error: false,
+            begin_ends_tx_on_error: false,
+            commit_error: Option.None,
+            commit_ends_tx_on_error: false,
+            commit_breaks_connection: false,
+            rollback_error: Option.None,
+            rollback_leaves_active: false,
+        })
     }
 }
 
@@ -295,6 +338,181 @@ test "transaction commits on Ok and rolls back on Err" {
         lines(&log).join(" | ").as_str(),
         "connect #1 | #1 BEGIN | #1 execute insert [Text(\"a\")] | #1 COMMIT | #1 BEGIN | #1 execute fail [] | #1 ROLLBACK",
     )?
+}
+
+priv fn rejected_commit(): DbError {
+    DbError.Server { code: "busy".to_string(), message: "commit failed".to_string() }
+}
+
+priv fn recorded_body(conn: &mut Fake): Result<i32, DbError> {
+    conn.note("body")
+    ok(42)
+}
+
+test "transaction begin failure skips callback and cleans only newly opened transactions" {
+    let connector = FakeConnector.new()
+    let log = connector.log.clone()
+    let mut conn = connector.connect().unwrap()
+    conn.begin_error = Option.Some(DbError.Param("begin failed".to_string()))
+    assert_eq(transaction(&mut conn, |tx| recorded_body(tx)).unwrap_err(), conn.begin_error.clone().unwrap())?
+    assert(!conn.in_transaction())?
+    assert_eq(lines(&log).join(" | ").as_str(), "connect #1 | #1 BEGIN")?
+
+    // Even a failed begin can leave a newly started transaction active.
+    conn.begin_sets_tx_on_error = true
+    assert_eq(transaction(&mut conn, |tx| recorded_body(tx)).unwrap_err(), conn.begin_error.clone().unwrap())?
+    assert(!conn.in_transaction())?
+    assert_eq(lines(&log).join(" | ").as_str(), "connect #1 | #1 BEGIN | #1 BEGIN | #1 ROLLBACK")?
+
+    // A prior transaction belongs to the caller, not to the helper's failed nested begin.
+    conn.tx = true
+    assert_eq(transaction(&mut conn, |tx| recorded_body(tx)).unwrap_err(), conn.begin_error.clone().unwrap())?
+    assert(conn.in_transaction())?
+    assert_eq(lines(&log).join(" | ").as_str(), "connect #1 | #1 BEGIN | #1 BEGIN | #1 ROLLBACK | #1 BEGIN")?
+
+    // If even the caller-owned transaction disappeared on error, its state is no longer known.
+    conn.begin_sets_tx_on_error = false
+    conn.begin_ends_tx_on_error = true
+    match transaction(&mut conn, |tx| recorded_body(tx)).unwrap_err() {
+        DbError.TransactionUncertain(info) => {
+            assert_eq(*info.original_error(), conn.begin_error.clone().unwrap())?
+            assert(info.cleanup_error().is_none())?
+        }
+        _ => panic("existing transaction disappeared without an uncertainty report"),
+    }
+    assert(!conn.in_transaction())?
+}
+
+test "transaction commit rejection rolls back exactly once and returns the original error" {
+    let connector = FakeConnector.new()
+    let log = connector.log.clone()
+    let mut conn = connector.connect().unwrap()
+    conn.commit_error = Option.Some(rejected_commit())
+    assert_eq(transaction(&mut conn, |tx| recorded_body(tx)).unwrap_err(), rejected_commit())?
+    assert(!conn.in_transaction())?
+    assert_eq(lines(&log).join(" | ").as_str(), "connect #1 | #1 BEGIN | #1 body | #1 COMMIT | #1 ROLLBACK")?
+}
+
+test "transaction commit and callback rollback failure preserve both typed errors" {
+    let connector = FakeConnector.new()
+    let log = connector.log.clone()
+    let mut conn = connector.connect().unwrap()
+    conn.commit_error = Option.Some(rejected_commit())
+    conn.rollback_error = Option.Some(DbError.Closed)
+    let failure = transaction(&mut conn, |tx| recorded_body(tx)).unwrap_err()
+    assert_eq(failure.code().as_str(), "busy")?
+    assert(failure.is_connection_failure())?
+    assert(failure.to_string().contains("commit failed"))?
+    assert(failure.to_string().contains("cleanup error: the connection is closed"))?
+    assert_eq(failure.clone(), failure)?
+    match failure {
+        DbError.TransactionUncertain(info) => {
+            assert_eq(*info.original_error(), rejected_commit())?
+            assert_eq(*info.cleanup_error().unwrap(), DbError.Closed)?
+        }
+        _ => panic("rollback failure disappeared"),
+    }
+    assert(conn.in_transaction())?
+    let mut callback_conn = connector.connect().unwrap()
+    callback_conn.rollback_error = Option.Some(DbError.Closed)
+    let failed = transaction(&mut callback_conn, |tx| {
+        tx.note("body")
+        Result<i32, DbError>.Err(DbError.NoRows)
+    }).unwrap_err()
+    match failed {
+        DbError.TransactionUncertain(info) => {
+            assert_eq(*info.original_error(), DbError.NoRows)?
+            assert_eq(*info.cleanup_error().unwrap(), DbError.Closed)?
+        }
+        _ => panic("callback cleanup failure disappeared"),
+    }
+    assert_eq(
+        lines(&log).join(" | ").as_str(),
+        "connect #1 | #1 BEGIN | #1 body | #1 COMMIT | #1 ROLLBACK | connect #2 | #2 BEGIN | #2 body | #2 ROLLBACK",
+    )?
+}
+
+test "transaction failed commit with no active transaction reports unknown outcome without rollback" {
+    let connector = FakeConnector.new()
+    let log = connector.log.clone()
+    let mut conn = connector.connect().unwrap()
+    conn.commit_error = Option.Some(rejected_commit())
+    conn.commit_ends_tx_on_error = true
+    match transaction(&mut conn, |tx| recorded_body(tx)).unwrap_err() {
+        DbError.TransactionUncertain(info) => {
+            assert_eq(*info.original_error(), rejected_commit())?
+            assert(info.cleanup_error().is_none())?
+            assert(info.reason().contains("no active transaction"))?
+        }
+        _ => panic("transaction outcome was falsely asserted"),
+    }
+    assert_eq(lines(&log).join(" | ").as_str(), "connect #1 | #1 BEGIN | #1 body | #1 COMMIT")?
+}
+
+test "transaction broken commit connection does not issue rollback" {
+    let connector = FakeConnector.new()
+    let log = connector.log.clone()
+    let mut conn = connector.connect().unwrap()
+    conn.commit_error = Option.Some(DbError.Io("lost reply".to_string()))
+    conn.commit_breaks_connection = true
+    match transaction(&mut conn, |tx| recorded_body(tx)).unwrap_err() {
+        DbError.TransactionUncertain(info) => {
+            assert_eq(*info.original_error(), DbError.Io("lost reply".to_string()))?
+            assert(info.cleanup_error().is_none())?
+            assert(info.reason().contains("broken"))?
+        }
+        _ => panic("broken state was ignored"),
+    }
+    assert_eq(lines(&log).join(" | ").as_str(), "connect #1 | #1 BEGIN | #1 body | #1 COMMIT")?
+}
+
+test "transaction callback that ended its transaction cannot be silently described as rolled back" {
+    let connector = FakeConnector.new()
+    let log = connector.log.clone()
+    let mut conn = connector.connect().unwrap()
+    let result = transaction(&mut conn, |tx| {
+        tx.commit()?
+        Result<i32, DbError>.Err(DbError.NoRows)
+    })
+    match result.unwrap_err() {
+        DbError.TransactionUncertain(info) => {
+            assert_eq(*info.original_error(), DbError.NoRows)?
+            assert(info.cleanup_error().is_none())?
+        }
+        _ => panic("already ended transaction was falsely described as rolled back"),
+    }
+    assert_eq(lines(&log).join(" | ").as_str(), "connect #1 | #1 BEGIN | #1 COMMIT")?
+}
+
+test "transaction rollback acknowledgement must leave the session clean" {
+    let connector = FakeConnector.new()
+    let mut conn = connector.connect().unwrap()
+    conn.commit_error = Option.Some(rejected_commit())
+    conn.rollback_leaves_active = true
+    match transaction(&mut conn, |tx| recorded_body(tx)).unwrap_err() {
+        DbError.TransactionUncertain(info) => {
+            assert_eq(*info.original_error(), rejected_commit())?
+            assert(info.cleanup_error().is_none())?
+            assert(info.reason().contains("not clean"))?
+        }
+        _ => panic("unclean session was ignored"),
+    }
+    assert(conn.in_transaction())?
+}
+
+test "transaction lost commit acknowledgement remains uncertain after rollback" {
+    let connector = FakeConnector.new()
+    let mut conn = connector.connect().unwrap()
+    conn.commit_error = Option.Some(DbError.Timeout("receiving commit reply".to_string()))
+    match transaction(&mut conn, |tx| recorded_body(tx)).unwrap_err() {
+        DbError.TransactionUncertain(info) => {
+            assert_eq(*info.original_error(), DbError.Timeout("receiving commit reply".to_string()))?
+            assert(info.cleanup_error().is_none())?
+            assert(info.reason().contains("cannot prove the outcome"))?
+        }
+        _ => panic("lost acknowledgement falsely asserted rollback"),
+    }
+    assert(!conn.in_transaction())?
 }
 
 test "pooled connections are shared by tasks" {

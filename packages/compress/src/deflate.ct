@@ -19,9 +19,7 @@ fn compress(data: [u8], level: u32 = 6): List<u8> {
     let mut enc = Deflater.sized(level, data.len())
     enc.feed(data)
     enc.finish()
-    let mut out = List<u8>.new()
-    enc.take_output(&mut out)
-    out
+    enc.into_output()
 }
 
 /// Decompresses a raw deflate stream. Bytes after the end of the stream are ignored.

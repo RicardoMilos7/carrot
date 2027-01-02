@@ -412,6 +412,49 @@ initialization, and scheduler operations. Preallocate state and use appropriate
 atomics or a preallocated nonblocking queue. This is a timing responsibility,
 not a compile-time guarantee.
 
+## FC7–FC10. Reviewed asynchronous callback registrations (issue #1854)
+
+FC7. `std.callback.register(contract, state, start, stop_join)` is an unsafe
+adapter constructor returning `Result<CallbackRegistration<T, H>, CallbackStartError<E>>`.
+The adapter author must review the provider's actual documented lifecycle.
+The only accepted `CallbackContract` is `StopJoins`; `StopOnly` and `Unknown`
+return `Unsupported` without calling `start` or `stop_join`. Bindgen never
+infers this contract from a C function signature. Raw callbacks remain available.
+
+FC8. `T: Send + Sync` is owned in a stable allocation (`Shared<T>` rejects
+view-containing values, E0120). `start` receives the raw, aligned userdata address
+and returns `Result<H, E>` with the exclusive native registration handle. The provider
+treats userdata as opaque and must not write through it. Callbacks
+may run synchronously inside `start` or on foreign threads before it returns.
+An `Err` is wrapped in `StartFailed(E)` and userdata is dropped; the reviewed start
+adapter must first guarantee that no callback is outstanding and the provider has
+not retained userdata, including on partial registration failure.
+
+FC9. `CallbackRegistration.stop(&mut self): bool` invokes `stop_join(&mut H)` once,
+returns `true` after it completes, and releases userdata before dropping the handle.
+The stop operation must prevent new callbacks and join every in-flight call before
+returning, including reentrant callbacks. The provider must never free Carrot's
+userdata. Providers whose stop may return without quiescence do not qualify. The
+registration is no longer active afterwards; subsequent stop calls return `false`.
+Dropping an active registration performs the same blocking stop/join operation.
+The guard is not `Send` or `Sync` (its erased stop closure has neither marker),
+and must not be stopped from its own callback or while holding a lock that a pending
+callback needs. This does not pin a Carrot task to an OS thread; a provider requiring
+native-thread affinity must be wrapped with an appropriate dispatch or used exclusively
+on a dedicated, non-migrating OS thread. Owners of native code needed through userdata destruction must
+live in `H` or outside the registration, not solely in the consumed stop closure.
+
+FC10. `unsafe std.callback.with_userdata(raw, |state: &T| { ... })` borrows the
+live, correctly typed userdata for a unit-returning callback body. No exclusive
+view is recovered and no owned storage is transferred. Use atomics or locks to
+mutate shared data; all FC1–FC6 rules still apply. The adapter author must guarantee
+that the pointer is the exact address of a live registration containing that
+concrete `T`, and that no stop can finish during its callback. A null pointer panics.
+The C fixture in `tests/c_bridge` runs two independent native worker threads,
+keeps both callbacks live until stop is requested, then checks stop/join, explicit
+and implicit teardown, exactly-once userdata destruction, unsupported contracts and
+start failure. `tests/s2_shared/callback_*` checks the compiler's marker constraints.
+
 ## Scoped wait budgets (#2017)
 
 `task.with_wait_timeout(duration, body)` sets an absolute monotonic deadline for blocking waits in the current

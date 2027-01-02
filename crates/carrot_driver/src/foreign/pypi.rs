@@ -504,6 +504,7 @@ pub(super) fn prepare(dep: &Dependency, cx: &Context<'_>) -> Result<Prepared, St
             source: c.source.clone(),
             sha256: c.hash.clone(),
             dependencies: state.edges.get(id).into_iter().flatten().cloned().collect(),
+            nuget: None,
         })
         .collect::<Vec<_>>();
     let graph_hash =

@@ -27,7 +27,7 @@ dependencies = []
 name = "compress"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:393ae8f8073e6513d9c9239e7f86f6c58b4be9cdc1e71413a7a8008e56c18cb6"
+checksum = "sha256:f5733c0d4c5ad5981511ff2085987f493caf883c370ed56c1762c4d4fd22a962"
 dependencies = []
 
 [[package]]
@@ -48,7 +48,7 @@ dependencies = []
 name = "db"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:3208ec288d799486fd3ca580f5746b64fcdad74f4521aef8c3e4fdca9c839e6c"
+checksum = "sha256:7638b88f4c5111fe5cac1c9d087104554b101504993c41fb92be5a468122c56c"
 dependencies = ["crypto"]
 
 [[package]]
@@ -151,7 +151,7 @@ dependencies = ["db", "images", "radish", "sqlite"]
 name = "radish"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:0ee2f3843c8546d70e6d170d6315ca47a2fcfb1e228d85cf6c227017a2555fe7"
+checksum = "sha256:1a23d37b1f833c9398df20432e1ccafe20eab6144d8a63c8cd81034f0c6da6bf"
 dependencies = ["appdirs", "audio", "collections", "datetime", "filelock", "fonts", "gpu", "graphics", "html", "i18n", "images", "javascript", "json", "markdown", "semver", "subprocess", "tempfile", "toml", "unicode", "url", "window", "windows"]
 
 [[package]]
@@ -172,7 +172,7 @@ dependencies = []
 name = "sqlite"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:ea8fc5513f4fe797a36fd6a6528226799183c7db433960d199bc63681fba1c0d"
+checksum = "sha256:b2e63bd92a5d78e53799355bbfca6f24c3c373c43fa6a6153cacbc0f2f5687d1"
 dependencies = ["db"]
 
 [[package]]
@@ -214,7 +214,7 @@ dependencies = ["json"]
 name = "window"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:23009c1a83a3c4a46f4a036245246723a1879955f332ac3be5cf3ad1984c5799"
+checksum = "sha256:aa85c22294b1d0545c69e6227a143c8559bdef492abba091b2d46391aaac83c3"
 dependencies = ["window_handles"]
 
 [[package]]

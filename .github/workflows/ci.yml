@@ -19,7 +19,46 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
+  # Every PR publishes decisions from its complete Git diff, not GitHub's truncated path-filter list.
+  # Other events retain full checks. No compiler is built merely to decide what changed.
+  changes:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      code: ${{ steps.plan.outputs.code }}
+      docs: ${{ steps.plan.outputs.docs }}
+      fuzz: ${{ steps.plan.outputs.fuzz }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Determine required jobs
+        id: plan
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: python3 .github/scripts/ci_plan.py changes
+
+  # Ordinary prose is checked without downloading LLVM or Rust. The README's checked examples, specs,
+  # skills and embedded diagnostic/lint references take the code path when affected.
+  docs:
+    needs: changes
+    if: needs.changes.outputs.docs == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check documentation links
+        run: python3 .github/scripts/ci_plan.py docs
+
   linux:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
     # Each OS runs many small parallel parts, so the slowest part sets the wall-clock time instead of the sum of
     # every step: `lint` (fmt, clippy, the directive and audit checks), `unit` (the Rust tests, docs, and
@@ -928,6 +967,9 @@ jobs:
       - name: Check the compress package
         if: matrix.part == 'tools-pkg-native'
         run: target/carrot_test_driver check_compress
+      - name: Smoke-test DEFLATE throughput and reference decoding
+        if: matrix.part == 'tools-pkg-native'
+        run: python benches/deflate/measure.py --carrot target/ci/carrot --smoke
       - name: Check the archive package
         if: matrix.part == 'tools-pkg-native'
         run: target/carrot_test_driver check_archive
@@ -975,6 +1017,9 @@ jobs:
       - name: Check the tls package
         if: matrix.part == 'tools-pkg-net'
         run: target/carrot_test_driver check_tls
+      - name: Check the provider-free TLS 1.3 and HTTPS backend
+        if: matrix.part == 'tools-pkg-net'
+        run: python tests/check_native_tls.py --carrot target/ci/carrot
       # The database packages (issue #269; spec/databases.md): each package's tests, the lockfile pin, and the live
       # tests against PostgreSQL, MySQL, SQL Server, Redis, and MongoDB in Docker containers this step starts.
       - name: Start the database servers
@@ -1112,7 +1157,8 @@ jobs:
   # This is the standard hosted ARM64 VM, the same label as the native Linux
   # ARM64 release build. Do not start a billable runner if the repo goes private.
   linux-arm64-native:
-    if: github.event.repository.visibility == 'public'
+    needs: changes
+    if: needs.changes.outputs.code == 'true' && github.event.repository.visibility == 'public'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 45
     permissions:
@@ -1178,6 +1224,8 @@ jobs:
   # toolchain (issues #16, #17, #18). Homebrew's LLVM is keg-only, so point inkwell at its prefix and
   # put its llvm-config on PATH for `--link-lib LLVM-C`.
   macos:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: macos-latest
     # Each OS runs many small parallel parts, so the slowest part sets the wall-clock time instead of the sum of
     # every step: `lint` (fmt, clippy, the directive and audit checks), `unit` (the Rust tests, docs, and
@@ -1241,6 +1289,8 @@ jobs:
         run: |
           brew install openssl@3
           echo "LIBRARY_PATH=$(brew --prefix openssl@3)/lib" >> "$GITHUB_ENV"
+          # Native TLS interop requires the OpenSSL 3 CLI, not the system LibreSSL.
+          echo "$(brew --prefix openssl@3)/bin" >> "$GITHUB_PATH"
 
       # rust-toolchain.toml pins the channel and the clippy/rustfmt components.
       - name: Install Rust (pinned in rust-toolchain.toml)
@@ -1908,6 +1958,9 @@ jobs:
       - name: Check the compress package
         if: matrix.part == 'tools-pkg-native'
         run: target/carrot_test_driver check_compress
+      - name: Smoke-test DEFLATE throughput and reference decoding
+        if: matrix.part == 'tools-pkg-native'
+        run: python benches/deflate/measure.py --carrot target/ci/carrot --smoke
       - name: Check the archive package
         if: matrix.part == 'tools-pkg-native'
         run: target/carrot_test_driver check_archive
@@ -1952,6 +2005,9 @@ jobs:
       - name: Check the tls package
         if: matrix.part == 'tools-pkg-net'
         run: target/carrot_test_driver check_tls
+      - name: Check the provider-free TLS 1.3 and HTTPS backend
+        if: matrix.part == 'tools-pkg-net'
+        run: python tests/check_native_tls.py --carrot target/ci/carrot
       # The database packages (issue #269; spec/databases.md); the live tests run on Linux, where Docker is.
       - name: Check the database packages
         if: matrix.part == 'tools-pkg-net'
@@ -2071,6 +2127,8 @@ jobs:
           target/carrot_test_driver -v --release --repeat 20 s2_io/stress
 
   windows:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: windows-latest
     # Each OS runs many small parallel parts, so the slowest part sets the wall-clock time instead of the sum of
     # every step: `lint` (fmt, clippy, the directive and audit checks), `unit` (the Rust tests, docs, and
@@ -2170,16 +2228,29 @@ jobs:
         shell: pwsh
         run: |
           $roots = @('C:\Program Files\OpenSSL', 'C:\Program Files\OpenSSL-Win64', 'C:\OpenSSL-Win64')
-          $findOpenSsl = {
-            $roots | Where-Object { Test-Path $_ } | ForEach-Object { Get-ChildItem $_ -Recurse -Filter libssl.lib -ErrorAction SilentlyContinue } | Where-Object { $_.FullName -match '\\x64\\MD\\|\\lib\\libssl\.lib$' } | Select-Object -First 1
-          }
-          $found = & $findOpenSsl
-          if ($found) {
-            $root = $found.DirectoryName -replace '\\lib(\\.*)?$', ''
-            if (-not (Get-ChildItem "$root\bin" -Filter 'libssl-3*.dll' -ErrorAction SilentlyContinue)) {
-              $found = $null
+          $hasOpenSsl3 = {
+            param($library)
+            if (-not $library) { return $false }
+            $root = $library.DirectoryName -replace '\\lib(\\.*)?$', ''
+            $exe = Join-Path $root 'bin\openssl.exe'
+            if (-not (Test-Path -LiteralPath $exe -PathType Leaf) -or
+                -not (Get-ChildItem "$root\bin" -Filter 'libssl-3*.dll' -ErrorAction SilentlyContinue)) {
+              return $false
+            }
+            try {
+              $version = & $exe version 2>$null
+              return ($LASTEXITCODE -eq 0 -and ($version -join "`n") -match '^OpenSSL 3\.')
+            } catch {
+              return $false
             }
           }
+          $findOpenSsl = {
+            $roots | Where-Object { Test-Path $_ } |
+              ForEach-Object { Get-ChildItem $_ -Recurse -Filter libssl.lib -ErrorAction SilentlyContinue } |
+              Where-Object { $_.FullName -match '\\x64\\MD\\|\\lib\\libssl\.lib$' } |
+              Where-Object { & $hasOpenSsl3 $_ } | Select-Object -First 1
+          }
+          $found = & $findOpenSsl
           if (-not $found) {
             # Chocolatey's openssl packages point at installers slproweb has removed, so install the current
             # OpenSSL 3.5 (LTS) MSI named by slproweb's published hash list, checking its SHA-256.
@@ -2216,11 +2287,14 @@ jobs:
             $install = Start-Process msiexec.exe -ArgumentList '/i', $msi, '/qn', '/norestart' -Wait -PassThru
             if ($install.ExitCode -ne 0) { throw "msiexec failed with exit code $($install.ExitCode)" }
             $found = & $findOpenSsl
-            if (-not $found) { throw 'libssl.lib was not found under any OpenSSL install directory' }
+            if (-not $found) { throw 'usable OpenSSL 3 CLI and libraries were not found' }
           }
           $lib = $found.DirectoryName
           $root = $lib -replace '\\lib(\\.*)?$', ''
           "LIB=$env:LIB;$lib" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          # Git Bash and Windows Path may expose a different openssl first. The Python interop oracle
+          # must use the same verified OpenSSL 3 installation, even when spawned by the Carrot test driver.
+          "OPENSSL=$(Join-Path $root 'bin\openssl.exe')" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
           "$root\bin" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
           Get-ChildItem "$root\bin" -Filter 'libssl-3*.dll'
 
@@ -2880,6 +2954,9 @@ jobs:
       - name: Check the compress package
         if: matrix.part == 'tools-pkg-native'
         run: target/carrot_test_driver check_compress
+      - name: Smoke-test DEFLATE throughput and reference decoding
+        if: matrix.part == 'tools-pkg-native'
+        run: python benches/deflate/measure.py --carrot target/ci/carrot.exe --smoke
       - name: Check the archive package
         if: matrix.part == 'tools-pkg-native'
         run: target/carrot_test_driver check_archive
@@ -2924,6 +3001,9 @@ jobs:
       - name: Check the tls package
         if: matrix.part == 'tools-pkg-net'
         run: target/carrot_test_driver check_tls
+      - name: Check the provider-free TLS 1.3 and HTTPS backend
+        if: matrix.part == 'tools-pkg-net'
+        run: python tests/check_native_tls.py --carrot target/ci/carrot
       # The database packages (issue #269; spec/databases.md); the live tests run on Linux, where Docker is.
       - name: Check the database packages
         if: matrix.part == 'tools-pkg-net'
@@ -3060,10 +3140,12 @@ jobs:
 
   # Continuous fuzzing (issue #447). Every job replays the committed corpus through
   # `cargo test --workspace`, so a reintroduced panic fails a pull request. This job adds the longer
-  # deterministic session, which is too slow for every push; it runs on the weekly schedule or by hand.
+  # deterministic session, which is too slow for every push; it runs on the weekly schedule, by hand,
+  # or when the CI workflow changes (and on an indeterminate PR diff).
   # The same scheduled run also exercises the structured official-format targets with Clang's runtime.
   fuzz:
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    needs: changes
+    if: needs.changes.outputs.fuzz == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -3191,3 +3273,29 @@ jobs:
           name: fuzz-crashes
           path: fuzz-out/crashes
           if-no-files-found: ignore
+
+  # Always publish one stable required check, even when the OS matrix is not needed.
+  ci-ok:
+    if: always()
+    needs: [changes, docs, linux, linux-arm64-native, macos, windows, fuzz]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify required CI results
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          CODE_NEEDED: ${{ needs.changes.outputs.code }}
+          DOCS_NEEDED: ${{ needs.changes.outputs.docs }}
+          FUZZ_NEEDED: ${{ needs.changes.outputs.fuzz }}
+          PUBLIC_REPO: ${{ github.event.repository.visibility == 'public' }}
+          DOCS_RESULT: ${{ needs.docs.result }}
+          LINUX_RESULT: ${{ needs.linux.result }}
+          ARM_RESULT: ${{ needs.linux-arm64-native.result }}
+          MACOS_RESULT: ${{ needs.macos.result }}
+          WINDOWS_RESULT: ${{ needs.windows.result }}
+          FUZZ_RESULT: ${{ needs.fuzz.result }}
+        run: python3 .github/scripts/ci_plan.py verify-ci

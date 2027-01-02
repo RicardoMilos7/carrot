@@ -1,0 +1,11 @@
+//@ compile-fail
+use std.callback.with_userdata
+
+fn main() {
+    // The address is only a stand-in for a registration's live userdata.
+    let value = String.from("owned")
+    let mut leaked: Option<&String> = Option.None
+    unsafe {
+        with_userdata((&value) as CPtr<CVoid>, |state: &String| { leaked = Option.Some(state) }) //~ E0123
+    }
+}

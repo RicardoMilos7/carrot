@@ -93,7 +93,7 @@ struct ForeignProbe {
 }
 
 impl ForeignProbe {
-    /// Capture these three stamps *before loading* any graph. An add command publishes the manifest, lock
+    /// Capture entry and configuration stamps *before loading* any graph. An add command publishes the manifest, lock
     /// and index separately; taking every timestamp after an incomplete read could permanently miss the
     /// publication when the client filters out target/ watcher events.
     fn entry_inputs(root: &Path) -> ProbeInputs {
@@ -104,6 +104,7 @@ impl ForeignProbe {
         let target = carrot_tir::target::current().triple();
         [root.join("carrot.toml"), root.join(LOCK), foreign_cache::index_path(root, target)]
             .into_iter()
+            .chain(project_config_paths(root))
             .map(|path| {
                 let stamp = FileStamp::read(&path);
                 (path, stamp)
@@ -195,6 +196,8 @@ fn pins(lock: Option<&Lockfile>, packages: &[PackageInfo]) -> Pins {
 pub struct Package {
     /// The package directory, or the file itself for a file outside every package.
     pub root: PathBuf,
+    /// Effective client and checked-in project settings for this package.
+    pub config: crate::server::Config,
     pub name: String,
     pub db: Db,
     /// The latest analysis, `None` before the first.
@@ -236,17 +239,21 @@ impl Package {
     pub fn load(
         root: &Path,
         texts: &HashMap<String, String>,
-        features: &package::FeatureRequest,
+        read_config: impl FnOnce() -> crate::server::Config,
         shared_indexes: SharedIndexes,
     ) -> Result<Package, String> {
+        // Snapshot config and foreign inputs before reading any of them, so even clients without watchers
+        // detect a concurrent publication during configuration or graph loading on the next probe.
+        let mut entry_inputs = ForeignProbe::entry_inputs(root);
+        let config = read_config();
+        let features = config.feature_request();
         // The open documents are the texts an editor shows, so the loader finds the official packages they import
         // even before the file is saved (`spec/packages.md`, PKG15).
         // Feature selection applies to package directories only; standalone files outside any package use defaults.
         let default_features = package::FeatureRequest::default();
-        let request = if root.is_dir() { features } else { &default_features };
+        let request = if root.is_dir() { &features } else { &default_features };
         // Read before the graph is: a lockfile replaced in between then differs from these pins, and its change
         // notification loads the package again.
-        let mut entry_inputs = ForeignProbe::entry_inputs(root);
         let lock = read_lock(root)?;
         let mut workspace = package::load_for_tests_with_texts_and_features(root, texts, request)?;
         // Some clients do not send watched-file notifications. The normal bounded disk probe
@@ -296,6 +303,7 @@ impl Package {
         }
         let mut package =
             Package::new(root, name, db, lint, shared_indexes, workspace.foreign, build_output, entry_inputs);
+        package.config = config;
         package.pins = pins(lock.as_ref(), &package.packages);
         Ok(package)
     }
@@ -316,6 +324,7 @@ impl Package {
         let foreign_probe = ForeignProbe::new(entry_inputs, &packages, &foreign, &build_output.inputs);
         Package {
             root: root.to_path_buf(),
+            config: crate::server::Config::default(),
             name,
             db,
             analysis: None,
@@ -654,6 +663,22 @@ fn canonical_or_nearest(path: &Path) -> PathBuf {
     path
 }
 
+/// Project configuration layers, in precedence order: workspace first, then the member.
+/// Standalone source files have no checked-in package configuration.
+pub fn project_config_paths(root: &Path) -> Vec<PathBuf> {
+    if !root.is_dir() {
+        return Vec::new();
+    }
+    let mut paths = Vec::new();
+    if let Ok(Some(workspace)) = workspace::root_of(root)
+        && workspace != root
+    {
+        paths.push(workspace.join("carrot-lsp.json"));
+    }
+    paths.push(root.join("carrot-lsp.json"));
+    paths
+}
+
 /// The root a file belongs to: the nearest directory above it with a `carrot.toml`, or the file itself.
 pub fn root_of(path: &Path) -> PathBuf {
     match package::manifest_dir(path) {
@@ -770,6 +795,27 @@ mod tests {
             ForeignProbe::new(ForeignProbe::entry_inputs(&root), &[], &Default::default(), &Default::default());
         current.checked -= FOREIGN_PROBE_INTERVAL;
         assert!(!current.changed(), "an unchanged snapshot must not reload the graph");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn project_configuration_written_during_load_is_not_hidden_by_fresh_stamps() {
+        let root = std::env::temp_dir().join(format!("carrot-lsp-config-probe-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("carrot.toml"), "[package]\nname = \"probe\"\nversion = \"0.1.0\"\n").unwrap();
+        std::fs::write(root.join("src/main.ct"), "fn main() {}\n").unwrap();
+        let mut package = Package::load(
+            &root,
+            &HashMap::new(),
+            || {
+                std::fs::write(root.join("carrot-lsp.json"), r#"{"codeLens":{"enabled":false}}"#).unwrap();
+                crate::server::Config::default()
+            },
+            SharedIndexes::default(),
+        )
+        .unwrap();
+        package.foreign_probe.checked -= FOREIGN_PROBE_INTERVAL;
+        assert!(package.foreign_inputs_changed(), "a config file appearing during load must be observed");
         std::fs::remove_dir_all(&root).unwrap();
     }
 

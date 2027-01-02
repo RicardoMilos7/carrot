@@ -9,7 +9,7 @@ language calling Carrot. The setups use local tools and do not install a
 runtime for you.
 
 **Which guide should I read?** Use [foreign packages](/guide/foreign-packages/)
-for npm, PyPI, crates.io, and Maven dependencies; [Rust interop](/guide/rust-interop/)
+for npm, PyPI, crates.io, Maven, NuGet, and SwiftPM dependencies; [Rust interop](/guide/rust-interop/)
 for local crates, native shims, and async calls; and [C interop](/guide/c-bridge/)
 for native libraries, headers, callbacks, and ownership.
 
@@ -17,8 +17,8 @@ for native libraries, headers, callbacks, and ownership.
 | --- | --- | --- |
 | [Python](https://github.com/RicardoMilos7/carrot/tree/main/packages/python) | A named function in a trusted local module using an explicit CPython executable. | A local CPython Limited API wheel; its shim copies the result and releases Carrot-owned storage. |
 | [JavaScript](https://github.com/RicardoMilos7/carrot/tree/main/packages/javascript) | A named ES module export under Node.js **or Bun**. | A Node-API addon and generated TypeScript declarations, importable by Node.js and Bun. |
-| [C#](https://github.com/RicardoMilos7/carrot/tree/main/packages/csharp) | An explicitly selected, built .NET console adapter. | `LibraryImport` for a C ABI, with `SafeHandle` for Carrot-owned resources. |
-| [Swift](https://github.com/RicardoMilos7/carrot/tree/main/packages/swift) | A compiled Swift library at an explicit path through a versioned C interface. | A SwiftPM modulemap, generated header, and `Result` wrapper; the package documents an XCFramework build for macOS. |
+| [C#](https://github.com/RicardoMilos7/carrot/tree/main/packages/csharp) | An explicitly selected .NET console adapter, or generated typed bindings from a NuGet package. | `LibraryImport` for a C ABI, with `SafeHandle` for Carrot-owned resources. |
+| [Swift](https://github.com/RicardoMilos7/carrot/tree/main/packages/swift) | A compiled Swift library through a versioned C interface, or generated bindings from SwiftPM source on native Linux. | A SwiftPM modulemap, generated header, and `Result` wrapper; the package documents an XCFramework build for macOS. |
 | [Kotlin/JVM](https://github.com/RicardoMilos7/carrot/tree/main/packages/kotlin) | A trusted, built Kotlin JAR through an explicit Java executable. | A JNI shim that wraps native lifetime in a closeable Kotlin session. |
 
 ## Start with one function
@@ -146,7 +146,8 @@ verified TypeScript source when the upstream declaration is available. The same
 manifest model works for [PyPI](https://github.com/RicardoMilos7/carrot/tree/main/packages/python),
 [crates.io](https://github.com/RicardoMilos7/carrot/tree/main/examples/foreign-social/axum),
 and [Maven](https://github.com/RicardoMilos7/carrot/tree/main/examples/foreign-social/ktor):
-the table changes to `foreign.pypi`, `foreign.crates`, or `foreign.maven`.
+the table changes to `foreign.pypi`, `foreign.crates`, or `foreign.maven`. NuGet
+uses `foreign.nuget` and an installed pinned .NET 8 SDK; SwiftPM uses `swift.packages` and its pinned Linux Swift SDK.
 Some ecosystems need an installed runtime or a trusted native build.
 
 Express servers run on **Node or Bun**, not in a browser. The
@@ -160,6 +161,59 @@ middleware object graph. Browser-target npm packages need browser-compatible
 modules and host APIs. For supported TypeScript classes, browser bindings
 keep instances separate per Wasm module and expose typed methods and
 explicit disposal.
+
+## Add a SwiftPM library
+
+On a native Linux host, install the exact pinned Swift SDK and bubblewrap (`bwrap`). A source package must expose a Swift library product without executable plugins, macros, binary targets or unsafe compiler flags. For a local package named `Fixture`:
+
+```toml
+[swift]
+toolchain = "6.4.4"
+
+[swift.packages]
+fixture = { path = "fixture", version = "path", product = "Fixture" }
+```
+
+With the pin already in your manifest, the same dependency can be declared with:
+
+```sh
+carrot add fixture --foreign swiftpm --version path \
+    --foreign-option 'path="fixture"' --foreign-option 'product="Fixture"'
+```
+
+A HTTPS Git project instead uses `url`, `package`, and an exact version or range. The add resolves and checks source snapshots, generates typed bindings from Swift symbol graphs, and publishes them for the editor. Commit `carrot.foreign.lock` and run `carrot run --locked --offline`. A copied native executable still requires its matching shim/runtime libraries. The Swift source and shim compile inside a restricted namespace without network access; library code runs only when the application calls it.
+
+For example, if the selected module exports `public func add(a: Int32, b: Int32) -> Int32`, the generated Carrot facade exposes a typed `Result<i32, SwiftError>`:
+
+```carrot fragment
+use fixture
+fn main() {
+    println("{}", fixture.add(20, 22).unwrap())
+}
+```
+
+Owned Swift classes and structs appear as opaque Carrot handles, constructors and method groups; strings, Data, arrays, optionals and simple enums cross the checked ABI. Unsupported generic, async, actor, tuple, closure and complex enum declarations are omitted rather than guessed. Linux native is the initial supported host. See the [complete verified Swift fixture](https://github.com/RicardoMilos7/carrot/tree/main/tests/swift/registry_fixture) and its [Carrot program](https://github.com/RicardoMilos7/carrot/blob/main/tests/swift/registry_fixture_program.ct) for a runnable example including transitive dependencies, owned values, arrays, errors and strings. The editor updates when verified metadata is published. A native driver LSP can generate missing bindings in the background from local or cached sources without blocking edits or executing library code. It refuses missing offline inputs rather than downloading them while typing.
+
+## Call .NET libraries from NuGet
+
+```sh
+carrot add jsonnet --foreign nuget --package Newtonsoft.Json --version '[13.0.3]' --foreign-option 'classes=["Newtonsoft.Json.JsonConvert"]'
+```
+
+`add` resolves and pins the NuGet graph, checks archive hashes, and generates typed
+bindings for the editor even before a build. On native desktop targets Carrot uses
+a local exact .NET 8 SDK (default `8.0.428`; point `CARROT_DOTNET` to the installed
+executable), and builds its own C# adapter when you build or run. It never imports
+package MSBuild targets or analyzers. `carrot fetch --locked --offline` reconstructs
+bindings from the verified cache. Static methods, record snapshots, enum values,
+collections, nullable values and opaque class handles are supported where
+representable. Open a generated module's `open_session` and pass the mutable session
+to the generated typed calls. Explicitly dispose of object handles or close the
+session. Unsupported async/generic/ref/out signatures are skipped with a diagnostic
+note. Review third-party code before running it: the bridge is not a sandbox.
+Run the [Newtonsoft.Json example](https://github.com/RicardoMilos7/carrot/tree/main/examples/nuget-jsonnet) to try actual generated overloads.
+See the [C# package documentation](https://github.com/RicardoMilos7/carrot/tree/main/packages/csharp)
+and [NuGet specification](https://github.com/RicardoMilos7/carrot/blob/main/spec/nuget-deps.md).
 
 ## Serve a Carrot-backed feed over HTTP
 
@@ -179,8 +233,7 @@ The check generates the C# client, builds the Carrot runner and HTTP host,
 then sends real requests to `GET /posts` and `POST /posts`. The Swift variant
 uses Hummingbird and the same Carrot module; pass `swift` instead of `csharp`
 with a compatible Swift toolchain. These two examples call **into Carrot**
-through generated clients: they do not add a NuGet or SwiftPM registry to the
-Carrot package manager.
+through generated clients: they are separate examples from Carrot-to-library registry imports.
 
 [The FastAPI example](https://github.com/RicardoMilos7/carrot/blob/main/examples/foreign-social/check_fastapi.py)
 starts a real Uvicorn loopback server from the verified wheel graph and

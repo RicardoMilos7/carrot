@@ -1,0 +1,19 @@
+// Independent test harness: each input record is a public test scalar and an uncompressed test point.
+use std.fs
+
+use x509.{p256_ecdh, p256_public_key}
+
+fn main() {
+    let args = env.args()
+    assert(args.len() == 2)
+    let bytes = fs.read(args[1].as_str()).unwrap()
+    let text = from_utf8(bytes.as_slice()).unwrap()
+    for line in text.lines() {
+        let fields: List<String> = line.split("|").collect()
+        let d = hex_decode(fields[0].as_str()).unwrap()
+        let q = hex_decode(fields[1].as_str()).unwrap()
+        let own = p256_public_key(d.as_slice()).unwrap()
+        let shared = p256_ecdh(d.as_slice(), q.as_slice()).unwrap()
+        println("{}|{}", own.to_hex(), shared.to_hex())
+    }
+}

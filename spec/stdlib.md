@@ -3324,6 +3324,9 @@ Casts to and from raw pointers require `unsafe`; they do not validate a signatur
 
 CF4. Pass callback state through a separate `CPtr<CVoid>` userdata argument;
 the callback casts it back inside `unsafe`. No closure environment crosses C.
+`std.callback` provides a typed ownership guard for providers whose documented
+stop operation joins every callback (FC7–FC10 in [`tasks.md`](tasks.md)); it
+does not change raw declarations or infer provider ownership contracts.
 
 CF5. The constant interpreter rejects indirect C calls with an explicit error.
 

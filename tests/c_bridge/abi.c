@@ -311,3 +311,97 @@ EXPORT double promoted(int tag, ...) {
 
 EXPORT struct Floats apply_floats(struct Floats (*callback)(struct Floats), struct Floats value) { return callback(value); }
 EXPORT struct Mixed apply_mixed(struct Mixed (*callback)(struct Mixed), struct Mixed value) { return callback(value); }
+
+// A provider whose documented contract prevents new invocations and joins every in-flight
+// callback before stop returns. Failed starts never publish the userdata to any worker.
+#include <stdlib.h>
+#ifndef _WIN32
+#include <stdatomic.h>
+#include <sched.h>
+#endif
+#ifdef _WIN32
+typedef volatile LONG CallbackFlag;
+static void callback_flag_init(CallbackFlag *flag, int value) { *flag = value; }
+static int callback_flag_load(CallbackFlag *flag) { return InterlockedCompareExchange(flag, 0, 0); }
+static void callback_flag_set(CallbackFlag *flag, int value) { InterlockedExchange(flag, value); }
+static void callback_yield(void) { Sleep(0); }
+typedef HANDLE CallbackThread;
+#else
+typedef _Atomic int CallbackFlag;
+static void callback_flag_init(CallbackFlag *flag, int value) { atomic_init(flag, value); }
+static int callback_flag_load(CallbackFlag *flag) { return atomic_load(flag); }
+static void callback_flag_set(CallbackFlag *flag, int value) { atomic_store(flag, value); }
+static void callback_yield(void) { sched_yield(); }
+typedef pthread_t CallbackThread;
+#endif
+struct AsyncForeign;
+struct AsyncWorker { struct AsyncForeign *owner; uint32_t worker; };
+typedef int (*AsyncStopping)(void *);
+typedef void (*AsyncCallback)(void *, AsyncStopping, void *, uint32_t);
+struct AsyncForeign {
+    AsyncCallback callback;
+    void *userdata;
+    CallbackFlag ready;
+    CallbackFlag stopping;
+    CallbackThread threads[2];
+    struct AsyncWorker workers[2];
+};
+static int async_foreign_stopping(void *p) {
+    struct AsyncForeign *f = (struct AsyncForeign *)p;
+    return callback_flag_load(&f->stopping);
+}
+#ifdef _WIN32
+static DWORD WINAPI async_foreign_main(void *p) {
+#else
+static void *async_foreign_main(void *p) {
+#endif
+    struct AsyncWorker *worker = (struct AsyncWorker *)p;
+    struct AsyncForeign *f = worker->owner;
+    int ready;
+    // No worker sees userdata until the full two-thread registration has succeeded.
+    while ((ready = callback_flag_load(&f->ready)) == 0) callback_yield();
+    if (ready > 0) f->callback(f->userdata, async_foreign_stopping, f, worker->worker);
+    return 0;
+}
+static void async_foreign_join(struct AsyncForeign *f, int count) {
+    for (int i = 0; i < count; ++i) {
+#ifdef _WIN32
+        if (WaitForSingleObject(f->threads[i], INFINITE) != WAIT_OBJECT_0) abort();
+        CloseHandle(f->threads[i]);
+#else
+        if (pthread_join(f->threads[i], NULL)) abort();
+#endif
+    }
+}
+EXPORT void *async_foreign_start(AsyncCallback callback, void *userdata, int fail) {
+    if (fail || !callback || !userdata) return NULL;
+    struct AsyncForeign *f = (struct AsyncForeign *)calloc(1, sizeof(*f));
+    if (!f) return NULL;
+    f->callback = callback;
+    f->userdata = userdata;
+    callback_flag_init(&f->ready, 0);
+    callback_flag_init(&f->stopping, 0);
+    for (int i = 0; i < 2; ++i) {
+        f->workers[i].owner = f;
+        f->workers[i].worker = (uint32_t)i;
+#ifdef _WIN32
+        f->threads[i] = CreateThread(NULL, 0, async_foreign_main, &f->workers[i], 0, NULL);
+        if (!f->threads[i]) {
+#else
+        if (pthread_create(&f->threads[i], NULL, async_foreign_main, &f->workers[i])) {
+#endif
+            callback_flag_set(&f->ready, -1);
+            async_foreign_join(f, i);
+            free(f);
+            return NULL;
+        }
+    }
+    callback_flag_set(&f->ready, 1);
+    return f;
+}
+EXPORT void async_foreign_stop_join(void *handle) {
+    struct AsyncForeign *f = (struct AsyncForeign *)handle;
+    callback_flag_set(&f->stopping, 1);
+    async_foreign_join(f, 2);
+    free(f);
+}

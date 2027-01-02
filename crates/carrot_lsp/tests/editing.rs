@@ -518,3 +518,25 @@ fn carrot_fmt_text(text: &str) -> String {
         carrot_fmt::UseGroups { std_modules: carrot_query::package::std_module_names(), dependencies: Vec::new() };
     carrot_fmt::format_source(text, &carrot_fmt::Options { groups }).expect("the fixture parses")
 }
+
+#[test]
+fn project_config_refreshes_hints_without_file_watch_notifications() {
+    let (root, mut client, uri, text) = open_geometry();
+    let params = doc(&uri).with("range", whole(&text));
+    assert!(!client.call("textDocument/inlayHint", params.clone()).as_array().is_empty());
+
+    // Clients that cannot watch arbitrary project files still pick up new configuration on a later request.
+    let config = root.join("carrot-lsp.json");
+    std::fs::write(&config, r#"{"inlayHints":{"types":false,"parameterNames":false}}"#).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(client.call("textDocument/inlayHint", params.clone()).as_array().is_empty());
+    assert!(client.server_requests.iter().any(|r| r.get("method").as_str() == Some("workspace/inlayHint/refresh")));
+
+    // Oversized files are rejected instead of partially applying their settings.
+    let oversized =
+        format!(r#"{{"inlayHints":{{"types":false,"parameterNames":false}},"padding":"{}"}}"#, "x".repeat(65536));
+    std::fs::write(&config, oversized).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(!client.call("textDocument/inlayHint", params).as_array().is_empty());
+    assert_eq!(client.shutdown(), 0);
+}

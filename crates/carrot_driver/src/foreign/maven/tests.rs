@@ -58,6 +58,7 @@ impl Fixture {
             previous,
             rust_toolchain: None,
             generate_rust: false,
+            generate_swift: false,
             build: false,
             release: false,
         }

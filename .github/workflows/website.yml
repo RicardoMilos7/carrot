@@ -10,16 +10,6 @@ on:
   push:
     branches: [main]
   pull_request:
-    paths:
-      - 'website/**'
-      - 'assets/**'
-      - 'docs/error-codes.md'
-      - 'docs/lints.md'
-      - 'tests/driver/**'
-      - 'editors/vscode/syntaxes/**'
-      - 'packages/**'
-      - 'std/**'
-      - '.github/workflows/website.yml'
   workflow_dispatch:
 
 # A new push to a pull request cancels the run for the commit it replaces; runs on main are never cancelled, so a
@@ -32,7 +22,27 @@ permissions:
   contents: read
 
 jobs:
+  # Run on every PR, then decide from the complete diff whether the site is affected. Workflow-level
+  # paths can miss changes beyond GitHub's 300-file list and leave required checks pending.
+  changes:
+    runs-on: ubuntu-24.04
+    outputs:
+      website: ${{ steps.plan.outputs.website }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Determine whether to build the website
+        id: plan
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: python3 .github/scripts/ci_plan.py changes
+
   build:
+    needs: changes
+    if: needs.changes.outputs.website == 'true'
     runs-on: ubuntu-24.04
     env:
       LLVM_SYS_231_PREFIX: /usr/lib/llvm-23
@@ -163,3 +173,21 @@ jobs:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
+
+  # Stable status even when a website build is unnecessary; main deployments must also succeed.
+  website-ok:
+    if: always()
+    needs: [changes, build, deploy]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify required website results
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          WEBSITE_NEEDED: ${{ needs.changes.outputs.website }}
+          BUILD_RESULT: ${{ needs.build.result }}
+          PUBLISH_NEEDED: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
+          DEPLOY_RESULT: ${{ needs.deploy.result }}
+        run: python3 .github/scripts/ci_plan.py verify-website

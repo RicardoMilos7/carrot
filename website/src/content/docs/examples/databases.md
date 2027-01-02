@@ -16,7 +16,7 @@ The compiler ships database drivers as official packages. A `use` line loads one
 
 The SQL drivers share the `db` package: the `Connection` interface, `Value`, `Rows`, one error type, a
 connection pool, a parameterized query builder, reflection-based row decoding, and a schema-migration runner. The
-network drivers need no client library, and TLS uses the `tls` package (OpenSSL 3). The exact behavior is
+network drivers need no client library, and TLS uses the `tls` package (the default platform provider or the opt-in Carrot TLS 1.3 backend). The exact behavior is
 [`spec/databases.md`](https://github.com/RicardoMilos7/carrot/blob/main/spec/databases.md).
 
 ## One interface for SQL
@@ -51,8 +51,15 @@ as `Text`, in the form the server prints them, so nothing is rounded.
 
 ## Transactions
 
-`db.transaction` begins a transaction, runs the closure, and commits when it returns `Ok`. It rolls back when the
-closure returns `Err`.
+`db.transaction` begins a transaction, runs the closure once, and commits when it returns `Ok`. On a closure or
+commit error, it attempts a rollback if the connection still reports an open transaction. A successful cleanup returns
+the original error. If rollback fails or the transaction's state or result is uncertain, it returns
+`DbError.TransactionUncertain`: the accompanying `TransactionFailure` provides the original typed error through
+`original_error()`, an optional rollback error through `cleanup_error()`, and a `reason()` explaining the uncertainty.
+
+Do not automatically retry on such an error, since the original commit could have succeeded. Check or discard the
+connection before reusing it. The helper never repeats the closure. For deliberate commit retries, such as a busy SQLite
+database, use the driver's manual `begin()`, `commit()` and `rollback()` calls instead.
 
 ```carrot
 use db.{Connection, Value}
@@ -79,6 +86,11 @@ This prints `moved: false` and `b has 0`: the second update breaks the `CHECK`, 
 
 `db.Pool` holds the connections of any driver: each driver's `Config` is a `Connector`. `get` lends a connection out,
 and dropping it returns the connection to the pool. A connection with an open transaction is rolled back first.
+
+`PoolConfig.acquire_timeout` limits the time spent waiting for a pool slot (30 seconds by default). An immediately
+available slot is tried even when the timeout is zero. Once the caller has queued, a slot returned at or after its
+deadline cannot be claimed by that caller: `get` reports `DbError.PoolTimeout`. Opening a connection or checking an
+idle connection with a ping uses the driver's own I/O timeouts, not this queue budget.
 
 ```carrot
 use db.{Connection, Pool, PoolConfig, Value}

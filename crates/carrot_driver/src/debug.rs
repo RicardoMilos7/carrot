@@ -25,6 +25,10 @@ pub(crate) struct Args {
     pub(crate) debugger: Option<String>,
     /// `--test <name | index>`: debug one test block.
     pub(crate) test: Option<String>,
+    /// Interpret the selector literally as a full path (used by the editor's test lenses).
+    pub(crate) test_exact: bool,
+    /// Internal DAP handoff: instead of starting a debugger, build this test binary and print its selected index.
+    prepare_test: Option<PathBuf>,
     /// `--break-on-panic`: start with a breakpoint on `carrot_panic_begin` (DBG1).
     pub(crate) break_on_panic: bool,
     /// `--symbolize`: resolve call-site locations in a panic trace against the target binary (issue #1856).
@@ -48,6 +52,8 @@ impl Default for Args {
             target: PathBuf::new(),
             debugger: None,
             test: None,
+            test_exact: false,
+            prepare_test: None,
             break_on_panic: false,
             symbolize: false,
             trace: None,
@@ -96,6 +102,19 @@ pub(crate) fn parse(args: &[String]) -> Result<Args, String> {
                     None => rest.next().cloned().ok_or("`--test` needs a test name or index")?,
                 };
                 parsed.test = Some(value);
+            }
+            "--test-exact" => {
+                if inline.is_some() {
+                    return Err("`--test-exact` takes no value".to_string());
+                }
+                parsed.test_exact = true;
+            }
+            "--prepare-test" => {
+                let value = match inline {
+                    Some(value) => value.to_string(),
+                    None => rest.next().cloned().ok_or("`--prepare-test` needs a binary path")?,
+                };
+                parsed.prepare_test = Some(PathBuf::from(value));
             }
             "--break-on-panic" => {
                 if inline.is_some() {
@@ -190,6 +209,14 @@ pub(crate) fn parse(args: &[String]) -> Result<Args, String> {
         }
     }
     parsed.target = target.ok_or("`carrot debug` needs a target: a `.ct` file or a package directory")?;
+    if parsed.test.is_none() && (parsed.test_exact || parsed.prepare_test.is_some()) {
+        return Err("`--test-exact` and `--prepare-test` require `--test`".to_string());
+    }
+    if parsed.prepare_test.is_some()
+        && (parsed.symbolize || parsed.debugger.is_some() || !parsed.program_args.is_empty())
+    {
+        return Err("`--prepare-test` cannot be combined with debugger, symbolization or program arguments".to_string());
+    }
     Ok(parsed)
 }
 
@@ -220,24 +247,40 @@ fn on_path(program: &str) -> bool {
     })
 }
 
-/// The test a `--test` value names, resolved like the runner's filters: `--test <index>` is the test at that
-/// position of the compiled list, and a name is the first test whose full path (`module.name`) contains it
-/// (`spec/debug.md`, DBG10; `spec/test-runner.md`).
-fn resolve_test(tests: &[carrot_tir::TestEntry], query: &str) -> Result<usize, String> {
-    let full = |test: &carrot_tir::TestEntry| {
-        if test.module.is_empty() { test.name.clone() } else { format!("{}.{}", test.module, test.name) }
-    };
-    if let Ok(index) = query.parse::<usize>() {
+/// Resolve against the actual dispatcher order (DBG10). Numeric selectors are indices unless a caller
+/// explicitly asks for a full path. Exact qualified paths take precedence over a unique substring.
+fn resolve_test(tests: &[carrot_tir::TestEntry], query: &str, exact: bool) -> Result<usize, String> {
+    if !exact && let Ok(index) = query.parse::<usize>() {
         return if index < tests.len() {
             Ok(index)
         } else {
             Err(format!("`--test {index}` is past the last test: this target has {} test(s)", tests.len()))
         };
     }
-    tests
-        .iter()
-        .position(|test| full(test).contains(query))
-        .ok_or_else(|| format!("no test path contains `{query}` (run `carrot test --list` to see them)"))
+    let paths: Vec<_> = tests.iter().map(carrot_tir::TestEntry::path).collect();
+    let mut matches: Vec<_> = paths.iter().enumerate().filter(|(_, path)| path.as_str() == query).collect();
+    if matches.is_empty() && !exact {
+        matches = paths.iter().enumerate().filter(|(_, path)| path.contains(query)).collect();
+    }
+    match matches.as_slice() {
+        [(index, _)] => Ok(*index),
+        [] => Err(if exact {
+            format!("no test path equals `{query}` (run `carrot test --list` to see them)")
+        } else {
+            format!("no test path contains `{query}` (run `carrot test --list` to see them)")
+        }),
+        _ => {
+            // Sort the displayed paths so the diagnostic does not depend on dispatcher enumeration. Include the
+            // index (also useful when two declarations have the same path) to provide an actionable escape hatch.
+            matches.sort_by(|(ai, ap), (bi, bp)| ap.cmp(bp).then(ai.cmp(bi)));
+            let candidates = matches
+                .iter()
+                .map(|(index, path)| format!("  `{path}` (index {index})"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            Err(format!("ambiguous test selector `{query}`; choose a full path or an explicit index:\n{candidates}"))
+        }
+    }
 }
 
 /// The debugger's argument list: the commands that load the printers and set the panic breakpoint, then the
@@ -350,7 +393,10 @@ pub(crate) fn run(words: &[String]) -> ExitCode {
         }
     };
     let stem = target.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "program".to_string());
-    let exe = dir.path.join(stem).with_extension(std::env::consts::EXE_EXTENSION);
+    let exe = args
+        .prepare_test
+        .clone()
+        .unwrap_or_else(|| dir.path.join(stem).with_extension(std::env::consts::EXE_EXTENSION));
     let options = CompileOptions {
         profile,
         debug: true,
@@ -388,8 +434,15 @@ pub(crate) fn run(words: &[String]) -> ExitCode {
     };
     let mut program_args = args.program_args.clone();
     if let Some(query) = &args.test {
-        match resolve_test(&built.tests, query) {
-            Ok(index) => program_args.insert(0, index.to_string()),
+        match resolve_test(&built.tests, query, args.test_exact) {
+            Ok(index) => {
+                // The DAP adapter consumes the index from this exact binary, never a filtered test-list ordinal.
+                if args.prepare_test.is_some() {
+                    println!("{index}");
+                    return ExitCode::SUCCESS;
+                }
+                program_args.insert(0, index.to_string());
+            }
             Err(message) => {
                 eprintln!("error: {message}");
                 return ExitCode::from(2);

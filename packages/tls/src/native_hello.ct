@@ -1,0 +1,475 @@
+// TLS9: the full-handshake hello encoding, strict version and extension parsing.
+use crypto
+use x509
+
+use errors.TlsError
+use native_keys.{Suite, native_error, put_u16, wipe_list}
+use native_wire.{WireReader, extension, handshake_message, parse_extensions, vector16, vector8}
+
+priv const X25519: u16 = 29
+priv const P256: u16 = 23
+priv const SIG_SCHEMES: [u16; 7] = [0x0804, 0x0805, 0x0806, 0x0403, 0x0503, 0x0603, 0x0807]
+// PKCS#1 v1.5 SHA-2 is permitted in certificates but never CertificateVerify.
+priv const CERT_SIG_SCHEMES: [u16; 10] = [
+    0x0804,
+    0x0805,
+    0x0806,
+    0x0403,
+    0x0503,
+    0x0603,
+    0x0807,
+    0x0401,
+    0x0501,
+    0x0601,
+]
+
+priv struct KeyShare {
+    group: u16,
+    public: List<u8>,
+}
+
+priv struct Ephemeral {
+    secret: List<u8>,
+    share: KeyShare,
+}
+
+Ephemeral {
+    priv fn new(group: u16): Result<Ephemeral, TlsError> {
+        if group == X25519 {
+            let secret = crypto.x25519_generate_secret()
+            let public = crypto.x25519_public_key(secret.as_slice()).map_err(|_| native_error("X25519 public key"))?
+            return Result.Ok(Ephemeral { secret: secret, share: KeyShare { group: group, public: public } })
+        }
+        if group == P256 {
+            let secret = x509.p256_generate_secret()
+            let public = x509.p256_public_key(secret.as_slice()).map_err(|_| native_error("P-256 public key"))?
+            return Result.Ok(Ephemeral { secret: secret, share: KeyShare { group: group, public: public } })
+        }
+        Result.Err(native_error("unsupported key share"))
+    }
+
+    priv fn agree(&self, peer: &KeyShare): Result<List<u8>, TlsError> {
+        if self.share.group != peer.group {
+            return Result.Err(native_error("key share group mismatch"))
+        }
+        if peer.group == X25519 {
+            return crypto
+                .x25519(self.secret.as_slice(), peer.public.as_slice())
+                .map_err(|_| native_error("invalid X25519 key share"))
+        }
+        if peer.group == P256 {
+            return x509
+                .p256_ecdh(self.secret.as_slice(), peer.public.as_slice())
+                .map_err(|_| native_error("invalid P-256 key share"))
+        }
+        Result.Err(native_error("unsupported peer key share"))
+    }
+}
+
+Ephemeral : Drop {
+    fn drop(&mut self) {
+        wipe_list(&mut self.secret)
+    }
+}
+
+priv fn encode_share(out: &mut List<u8>, share: &KeyShare): Result<(), TlsError> {
+    put_u16(out, share.group)
+    vector16(out, share.public.as_slice())
+}
+
+priv fn decode_share(r: &mut WireReader): Result<KeyShare, TlsError> {
+    let group = r.word()?
+    let public = r.vec16()?
+    if public.is_empty()
+        || (group == X25519 && public.len() != 32)
+        || (group == P256 && (public.len() != 65 || public[0] != 4)) {
+        return Result.Err(native_error("malformed key share"))
+    }
+    Result.Ok(KeyShare { group: group, public: public })
+}
+
+priv fn encode_words(words: [u16]): Result<List<u8>, TlsError> {
+    let mut body = List<u8>.new()
+    for word in words {
+        put_u16(&mut body, word)
+    }
+    let mut out = List<u8>.new()
+    vector16(&mut out, body.as_slice())?
+    Result.Ok(out)
+}
+
+priv fn decode_words(body: [u8]): Result<List<u16>, TlsError> {
+    let mut r = WireReader.new(body)
+    let data = r.vec16()?
+    r.done()?
+    let mut words = WireReader.new(data.as_slice())
+    let mut out = List<u16>.new()
+    if words.left() == 0 || words.left() > 512 {
+        return Result.Err(native_error("invalid TLS word list"))
+    }
+    while words.left() > 0 {
+        out.push(words.word()?)
+    }
+    Result.Ok(out)
+}
+
+priv fn encode_alpn(protocols: [String]): Result<List<u8>, TlsError> {
+    let mut data = List<u8>.new()
+    for name in protocols {
+        if name.is_empty() {
+            return Result.Err(native_error("empty ALPN name"))
+        }
+        vector8(&mut data, name.as_bytes())?
+    }
+    let mut out = List<u8>.new()
+    vector16(&mut out, data.as_slice())?
+    Result.Ok(out)
+}
+
+priv fn decode_alpn(body: [u8]): Result<List<String>, TlsError> {
+    let mut r = WireReader.new(body)
+    let data = r.vec16()?
+    r.done()?
+    let mut names = WireReader.new(data.as_slice())
+    let mut out = List<String>.new()
+    if names.left() == 0 {
+        return Result.Err(native_error("empty ALPN list"))
+    }
+    while names.left() > 0 {
+        let name = names.vec8()?
+        if name.is_empty() || out.len() >= 128 {
+            return Result.Err(native_error("invalid ALPN list"))
+        }
+        out.push(encoding.from_utf8(name.as_slice()).map_err(|_| native_error("non-UTF8 ALPN name"))?)
+    }
+    Result.Ok(out)
+}
+
+priv fn encode_sni(host: str): Result<List<u8>, TlsError> {
+    let mut name = List<u8>.new()
+    name.push(0)
+    vector16(&mut name, host.as_bytes())?
+    let mut out = List<u8>.new()
+    vector16(&mut out, name.as_slice())?
+    Result.Ok(out)
+}
+
+priv fn decode_sni(body: [u8]): Result<String, TlsError> {
+    let mut r = WireReader.new(body)
+    let data = r.vec16()?
+    r.done()?
+    let mut n = WireReader.new(data.as_slice())
+    if n.byte()? != 0 {
+        return Result.Err(native_error("unknown SNI name type"))
+    }
+    let name = n.vec16()?
+    n.done()?
+    if name.is_empty() || name.len() > 253 || name.contains(&0) {
+        return Result.Err(native_error("invalid SNI hostname"))
+    }
+    encoding.from_utf8(name.as_slice()).map_err(|_| native_error("invalid SNI hostname"))
+}
+
+priv fn build_client_hello(
+    random: [u8],
+    session: [u8],
+    host: str,
+    alpn: [String],
+    keys: [Ephemeral],
+    cookie: [u8],
+): Result<List<u8>, TlsError> {
+    let mut body = List<u8>.new()
+    put_u16(&mut body, 0x0303)
+    body.extend_from_slice(random)
+    vector8(&mut body, session)?
+    let offered: [u8; 10] = [0, 6, 0x13, 1, 0x13, 2, 0x13, 3, 1, 0]
+    body.extend_from_slice(offered[0..10])
+    let mut exts = List<u8>.new()
+    if !host.is_empty() {
+        extension(&mut exts, 0, encode_sni(host)?.as_slice())?
+    }
+    let versions: [u8; 3] = [2, 3, 4]
+    extension(&mut exts, 43, versions[0..3])?
+    let groups: [u16; 2] = [X25519, P256]
+    extension(&mut exts, 10, encode_words(groups[0..2])?.as_slice())?
+    extension(&mut exts, 13, encode_words(SIG_SCHEMES[0..7])?.as_slice())?
+    extension(&mut exts, 50, encode_words(CERT_SIG_SCHEMES[0..10])?.as_slice())?
+    if !alpn.is_empty() {
+        extension(&mut exts, 16, encode_alpn(alpn)?.as_slice())?
+    }
+    if !cookie.is_empty() {
+        let mut opaque = List<u8>.new()
+        vector16(&mut opaque, cookie)?
+        extension(&mut exts, 44, opaque.as_slice())?
+    }
+    let mut shares = List<u8>.new()
+    for key in keys {
+        encode_share(&mut shares, &key.share)?
+    }
+    let mut data = List<u8>.new()
+    vector16(&mut data, shares.as_slice())?
+    extension(&mut exts, 51, data.as_slice())?
+    vector16(&mut body, exts.as_slice())?
+    handshake_message(1, body.as_slice())
+}
+
+priv struct ClientHello {
+    session: List<u8>,
+    random: List<u8>,
+    suites: List<u16>,
+    groups: List<u16>,
+    shares: List<KeyShare>,
+    signatures: List<u16>,
+    host: String,
+    alpn: List<String>,
+    cookie: List<u8>,
+    retry_invariant: List<u8>,
+}
+
+priv fn parse_client_hello(body: [u8]): Result<ClientHello, TlsError> {
+    let mut r = WireReader.new(body)
+    if r.word()? != 0x0303 {
+        return Result.Err(native_error("legacy ClientHello version"))
+    }
+    let random = r.bytes(32)?
+    let session = r.vec8()?
+    if session.len() > 32 {
+        return Result.Err(native_error("legacy session ID length"))
+    }
+    let cipher_bytes = r.vec16()?
+    let mut cipher_reader = WireReader.new(cipher_bytes.as_slice())
+    let mut suites = List<u16>.new()
+    if cipher_reader.left() > 512 {
+        return Result.Err(native_error("too many cipher suites"))
+    }
+    while cipher_reader.left() > 0 {
+        suites.push(cipher_reader.word()?)
+    }
+    let compression = r.vec8()?
+    if compression.len() != 1 || compression[0] != 0 {
+        return Result.Err(native_error("invalid TLS1.3 compression methods"))
+    }
+    let mut retry_invariant = body[0..r.offset].to_list()
+    let ext_data = r.vec16()?
+    r.done()?
+    let exts = parse_extensions(ext_data.as_slice())?
+    let mut groups = List<u16>.new()
+    let mut shares = List<KeyShare>.new()
+    let mut signatures = List<u16>.new()
+    let mut host = String.new()
+    let mut alpn = List<String>.new()
+    let mut cookie = List<u8>.new()
+    let mut tls13 = false
+    for ext in exts.as_slice() {
+        // RFC8446 §4.1.2: only key_share, cookie, padding, early_data and
+        // PSK binder/ages may differ. Native never negotiates PSK/early data;
+        // it conservatively demands unchanged non-padding PSK data.
+        if ext.id != 51 && ext.id != 44 && ext.id != 21 {
+            extension(&mut retry_invariant, ext.id, ext.data.as_slice())?
+        }
+        match ext.id {
+            0 => host = decode_sni(ext.data.as_slice())?,
+            10 => groups = decode_words(ext.data.as_slice())?,
+            13 => signatures = decode_words(ext.data.as_slice())?,
+            16 => alpn = decode_alpn(ext.data.as_slice())?,
+            42 => return Result.Err(native_error("TLS early data unsupported")),
+            43 => {
+                let mut v = WireReader.new(ext.data.as_slice())
+                let raw = v.vec8()?
+                v.done()?
+                let mut versions = WireReader.new(raw.as_slice())
+                while versions.left() > 0 {
+                    tls13 = versions.word()? == 0x0304 || tls13
+                }
+            }
+            50 => {
+                let _ = decode_words(ext.data.as_slice())?
+            }
+            44 => {
+                let mut c = WireReader.new(ext.data.as_slice())
+                cookie = c.vec16()?
+                c.done()?
+            }
+            51 => {
+                let mut k = WireReader.new(ext.data.as_slice())
+                let raw = k.vec16()?
+                k.done()?
+                let mut keys = WireReader.new(raw.as_slice())
+                while keys.left() > 0 {
+                    let share = decode_share(&mut keys)?
+                    for existing in shares.as_slice() {
+                        if existing.group == share.group {
+                            return Result.Err(native_error("duplicate ClientHello key share"))
+                        }
+                    }
+                    if shares.len() >= 32 {
+                        return Result.Err(native_error("too many key shares"))
+                    }
+                    shares.push(share)
+                }
+            }
+            _ => {}
+        }
+    }
+    if !tls13 || groups.is_empty() || signatures.is_empty() || suites.is_empty() {
+        return Result.Err(native_error("TLS1.3 requires versions, groups, signatures and ciphers"))
+    }
+    for share in shares.as_slice() {
+        if !groups.contains(&share.group) {
+            return Result.Err(native_error("key share group not advertised"))
+        }
+    }
+    Result.Ok(ClientHello { session, random, suites, groups, shares, signatures, host, alpn, cookie, retry_invariant })
+}
+
+priv const HRR_RANDOM: [u8; 32] = [
+    0xcf,
+    0x21,
+    0xad,
+    0x74,
+    0xe5,
+    0x9a,
+    0x61,
+    0x11,
+    0xbe,
+    0x1d,
+    0x8c,
+    0x02,
+    0x1e,
+    0x65,
+    0xb8,
+    0x91,
+    0xc2,
+    0xa2,
+    0x11,
+    0x16,
+    0x7a,
+    0xbb,
+    0x8c,
+    0x5e,
+    0x07,
+    0x9e,
+    0x09,
+    0xe2,
+    0xc8,
+    0xa8,
+    0x33,
+    0x9c,
+]
+
+priv struct ServerHello {
+    suite: Suite,
+    session: List<u8>,
+    share: Option<KeyShare>,
+    retry_group: u16,
+    cookie: List<u8>,
+    retry: bool,
+}
+
+priv fn build_server_hello(suite: Suite, random: [u8], session: [u8], share: &KeyShare, retry: bool): Result<
+    List<u8>,
+    TlsError,
+> {
+    let mut body = List<u8>.new()
+    put_u16(&mut body, 0x0303)
+    body.extend_from_slice(random)
+    vector8(&mut body, session)?
+    put_u16(&mut body, suite.id())
+    body.push(0)
+    let mut exts = List<u8>.new()
+    let versions: [u8; 2] = [3, 4]
+    extension(&mut exts, 43, versions[0..2])?
+    let mut key = List<u8>.new()
+    if retry {
+        put_u16(&mut key, share.group)
+    } else {
+        encode_share(&mut key, share)?
+    }
+    extension(&mut exts, 51, key.as_slice())?
+    vector16(&mut body, exts.as_slice())?
+    handshake_message(2, body.as_slice())
+}
+
+priv fn parse_server_hello(body: [u8]): Result<ServerHello, TlsError> {
+    let mut r = WireReader.new(body)
+    if r.word()? != 0x0303 {
+        return Result.Err(native_error("legacy ServerHello version"))
+    }
+    let random = r.bytes(32)?
+    let retry = crypto.constant_time_eq(random.as_slice(), HRR_RANDOM[0..32])
+    let session = r.vec8()?
+    if session.len() > 32 {
+        return Result.Err(native_error("legacy session ID length"))
+    }
+    let suite = match Suite.from_id(r.word()?) {
+        Option.Some(v) => v,
+        Option.None => return Result.Err(native_error("unsupported TLS1.3 suite")),
+    }
+    if r.byte()? != 0 {
+        return Result.Err(native_error("ServerHello compression"))
+    }
+    let raw = r.vec16()?
+    r.done()?
+    let exts = parse_extensions(raw.as_slice())?
+    let mut tls13 = false
+    let mut share: Option<KeyShare> = Option.None
+    let mut retry_group: u16 = 0
+    let mut cookie = List<u8>.new()
+    for ext in exts.as_slice() {
+        let mut reader = WireReader.new(ext.data.as_slice())
+        match ext.id {
+            43 => tls13 = reader.word()? == 0x0304,
+            51 => {
+                if retry {
+                    retry_group = reader.word()?
+                } else {
+                    share = Option.Some(decode_share(&mut reader)?)
+                }
+            }
+            44 if retry => cookie = reader.vec16()?,
+            _ => return Result.Err(native_error("unexpected ServerHello extension")),
+        }
+        reader.done()?
+    }
+    if !tls13 || (!retry && share.is_none()) || (retry && retry_group == 0 && cookie.is_empty()) {
+        return Result.Err(native_error("incomplete TLS1.3 ServerHello"))
+    }
+    Result.Ok(ServerHello { suite, session, share, retry_group, cookie, retry })
+}
+
+priv fn build_encrypted_extensions(host: str, alpn: Option<String>): Result<List<u8>, TlsError> {
+    let mut exts = List<u8>.new()
+    if !host.is_empty() {
+        extension(&mut exts, 0, "".as_bytes())?
+    }
+    if let Option.Some(name) = alpn {
+        extension(&mut exts, 16, encode_alpn(List<String>.from([name]).as_slice())?.as_slice())?
+    }
+    let mut body = List<u8>.new()
+    vector16(&mut body, exts.as_slice())?
+    handshake_message(8, body.as_slice())
+}
+
+priv fn parse_encrypted_extensions(body: [u8], host: str, offered_alpn: [String]): Result<Option<String>, TlsError> {
+    let mut r = WireReader.new(body)
+    let raw = r.vec16()?
+    r.done()?
+    let mut chosen: Option<String> = Option.None
+    for ext in parse_extensions(raw.as_slice())?.as_slice() {
+        match ext.id {
+            0 if !host.is_empty() && ext.data.is_empty() => {}
+            16 => {
+                let names = decode_alpn(ext.data.as_slice())?
+                if names.len() != 1 || !offered_alpn.contains(&names[0]) {
+                    return Result.Err(native_error("ALPN selection not offered by client"))
+                }
+                chosen = Option.Some(names[0].clone())
+            }
+            10 => {
+                let _ = decode_words(ext.data.as_slice())?
+            }
+            _ => return Result.Err(native_error("unsupported encrypted extension")),
+        }
+    }
+    Result.Ok(chosen)
+}

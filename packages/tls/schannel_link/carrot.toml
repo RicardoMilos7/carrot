@@ -1,0 +1,7 @@
+[package]
+name = "schannel_link"
+version = "0.1.0"
+
+# These libraries are part of the existing Windows system-provider feature.
+[target.windows.link]
+libs = ["secur32", "crypt32", "ncrypt", "bcrypt"]

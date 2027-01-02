@@ -4,6 +4,18 @@ shared library from C# with .NET's source-generated P/Invoke. This example
 uses .NET 8 and does not install dependencies or require a network.
 The two directions have different boundaries: a process and a native C ABI.
 
+## NuGet dependencies
+
+Use the native desktop registry directly with `carrot add jsonnet --foreign nuget --package Newtonsoft.Json --version '[13.0.3]'`.
+The compiler requires the installed exact .NET 8 SDK (default 8.0.428), stages verified
+managed metadata and assets without running package build scripts, and generates
+Carrot API bindings before a build. On execution the generated helper uses a private
+persistent `Session`: open it with the module's `open_session`, pass it mutably to
+its methods, dispose owned handles and close it. Independent sessions can run
+concurrently. The bounded transport invalidates a timed-out session and returns typed
+errors; unlike the legacy one-shot `Module.invoke`, persistent handles keep managed
+state between calls. See [NG1–NG4](https://github.com/RicardoMilos7/carrot/blob/main/spec/nuget-deps.md) for precise support and cache rules.
+
 ## Typed methods in both directions
 
 ### Carrot → C#
