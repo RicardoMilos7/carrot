@@ -158,9 +158,11 @@ test "slow" { sleep(Duration.from_millis(30000)) }
     const entry = byName("same");
     const mod = byName("other.same");
     assert(entry && mod && entry.id !== mod.id);
-    assert.equal(entry.uri.fsPath, main);
+    // The CLI reports canonical source paths. A temporary or workspace directory may
+    // be reached through a symlink (macOS /var is /private/var). Check file identity.
+    assert.equal(fs.realpathSync(entry.uri.fsPath), fs.realpathSync(main));
     assert.equal(entry.range.start.line, 2);
-    assert.equal(mod.uri.fsPath, path.join(src, "other.ct"));
+    assert.equal(fs.realpathSync(mod.uri.fsPath), fs.realpathSync(path.join(src, "other.ct")));
     assert.equal(byName("ignored").description, "ignored");
 
     // Line insertion changes source range but not the stable item identity or object.

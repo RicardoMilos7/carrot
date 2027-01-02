@@ -14,7 +14,7 @@ persistent `Session`: open it with the module's `open_session`, pass it mutably 
 its methods, dispose owned handles and close it. Independent sessions can run
 concurrently. The bounded transport invalidates a timed-out session and returns typed
 errors; unlike the legacy one-shot `Module.invoke`, persistent handles keep managed
-state between calls. See [NG1–NG4](../../spec/nuget-deps.md) for precise support and cache rules.
+state between calls. See [NG1–NG4](https://github.com/RicardoMilos7/carrot/blob/main/spec/nuget-deps.md) for precise support and cache rules.
 
 ## Typed methods in both directions
 
