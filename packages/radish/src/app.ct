@@ -780,6 +780,12 @@ where
     /// Redraw at most once per presentation opportunity. False means no presentation is necessary.
     fn frame(&mut self): bool {
         self.poll_sources(64)
+        self.finish_frame()
+    }
+
+    // A native resize callback runs inside the platform poll. Settle geometry and the messages it generated
+    // here, and let the next normal loop turn drain subscriptions.
+    priv fn finish_frame(&mut self): bool {
         // Explicit focus requests can close a transient panel without a
         // physical input event. Settle at most one follow-up rebuild, never
         // an unbounded reducer/view loop in a presentation opportunity.

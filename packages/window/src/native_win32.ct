@@ -1875,20 +1875,28 @@ priv unsafe fn cw_win32_cancel_buttons(window: CPtr<CwWin32Window>) {
     }
 }
 
-/// Draw the window now while a resize drag runs (inside the system's loop or our tracked edge drag). Frames begin at
-/// least 16 ms apart; a size that comes sooner waits for the timer. False leaves the size to the application as an
-/// ordinary event.
+// Coalesce sizes against the last frame's start. Re-arming a Win32 timer moves its deadline, so later pointer
+// samples must leave an armed timer alone.
 priv unsafe fn cw_win32_live_size(window: CPtr<CwWin32Window>, due: bool): bool {
     let lp = (*window).lp
     if (*window).sizing == 0 || (*window).ready == 0 || (*window).destroying != 0 || (*lp).live.hook.is_null() {
         return false
     }
     let now = Instant.now().since_start().as_millis()
-    if !due && now - (*window).live_at < CW_WIN32_LIVE_FRAME_MS {
-        (*window).live_pending = 1
-        return SetTimer((*window).hwnd, CW_WIN32_LIVE_TIMER, CW_WIN32_LIVE_FRAME_MS as u32, CPtr.null()) != 0
+    let remaining = CW_WIN32_LIVE_FRAME_MS.saturating_sub(now - (*window).live_at)
+    if !due && remaining != 0 {
+        if (*window).live_pending == 0 {
+            if SetTimer((*window).hwnd, CW_WIN32_LIVE_TIMER, remaining as u32, CPtr.null()) == 0 {
+                return false
+            }
+            (*window).live_pending = 1
+        }
+        return true
     }
-    (*window).live_pending = 0
+    if (*window).live_pending != 0 {
+        let _ = KillTimer((*window).hwnd, CW_WIN32_LIVE_TIMER)
+        (*window).live_pending = 0
+    }
     (*window).live_at = now
     let drawn = cw_live_draw((&mut (*lp).live) as CPtr<CwLive>, (*window).token)
     (*window).live_drawn = if drawn { 1 } else { 0 }
@@ -2042,10 +2050,6 @@ priv unsafe fn cw_win32_manual_resize_move(window: CPtr<CwWin32Window>, client_x
         }
     }
     cw_win32_resize_cursor(code)
-    if left == base.left && top == base.top && right == base.right && bottom == base.bottom {
-        cw_win32_leave_dpi(lp, previous)
-        return 1
-    }
     let placed = SetWindowPos(
         (*window).hwnd,
         CPtr.null(),
@@ -2103,8 +2107,8 @@ priv unsafe fn cw_win32_queue_size(window: CPtr<CwWin32Window>) {
 
 /// Draw a size that is still waiting, or hand it to the application.
 priv unsafe fn cw_win32_live_flush(window: CPtr<CwWin32Window>) {
-    let _ = KillTimer((*window).hwnd, CW_WIN32_LIVE_TIMER)
     if (*window).live_pending != 0 {
+        let _ = KillTimer((*window).hwnd, CW_WIN32_LIVE_TIMER)
         (*window).live_pending = 0
         if !cw_win32_live_size(window, true) {
             cw_win32_queue_size(window)
@@ -5999,6 +6003,7 @@ priv c fn cw_win32_proc(hwnd: CPtr<u8>, message_in: u32, wparam_in: usize, lpara
             (*window).cursor_suspend |= CW_WIN32_SIZING_CURSOR
             (*window).sizing = 1
             (*window).live_drawn = 0
+            (*window).live_at = Instant.now().since_start().as_millis().saturating_sub(CW_WIN32_LIVE_FRAME_MS)
             let _ = cw_win32_unclip(window)
         } else if message == WM_EXITSIZEMOVE {
             (*window).cursor_suspend &= CW_WIN32_SIZING_CURSOR ^ 4294967295

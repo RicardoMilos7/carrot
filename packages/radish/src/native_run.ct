@@ -773,7 +773,7 @@ where
         if self.program.view_dirty {
             self.pending_rebuilds = self.pending_rebuilds.saturating_add(1)
         }
-        let _ = self.program.frame()
+        let _ = self.program.finish_frame()
         let _ = self.access.update(&self.program.tree, self.metrics.scale)
         self.update_editing()
         let now = self.started.elapsed().as_millis()
@@ -1139,6 +1139,7 @@ where
     }
 
     /// Drive the experimental runner until it is closed. Keep it on the process main thread.
+    /// On Win32 a queued native event wakes the loop immediately.
     ///
     /// ```
     /// use radish.{App, NativeRunner}
@@ -1147,8 +1148,14 @@ where
     /// }
     /// ```
     fn run(&mut self): Result<()> {
+        let win32 = self.host.backend() == BackendKind.Win32
         while self.step()? {
-            sleep(Duration.from_millis(self.program.next_delay_ms(16).max(1)))
+            let delay = self.program.next_delay_ms(16).max(1)
+            if win32 {
+                let _ = self.host.wait_events(delay as i32)
+            } else {
+                sleep(Duration.from_millis(delay))
+            }
         }
         Result.Ok(())
     }
