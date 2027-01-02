@@ -278,6 +278,13 @@ import `radish.control_window` for `windows.control_window(key, request)`.
 A headless pane has no desktop window and returns `UnsupportedPlatform`; a missing
 key returns `InvalidHandle`. You don't need these APIs for ordinary annotated apps.
 
+Radish's desktop runners lay out the UI as you drag a window edge. On Windows,
+rapid size changes share a pending frame without restarting its timer. The
+final size is laid out when you release the edge, including when you drag back
+to the starting size. Single-window runners handle subscription replies in
+their normal event loop so draining a busy source does not delay a live
+resize frame.
+
 When your own loop calls `radish.next_event`, handle `DesktopAction.Resize` by
 querying `metrics`, laying out and presenting as usual. On Windows the loop gets
 each size while the user is still dragging an edge or a resize hit region, so the

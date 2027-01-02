@@ -363,8 +363,11 @@ macOS AppKit follows the drag in a loop of its own inside one poll, so
 `poll_events_live` (and Radish's `next_event_live`) draws each size there.
 `poll_events_live` calls its callback for each new size while polling, so the
 window can be laid out and presented before the user lets go. On Windows calls
-begin at least 16 ms apart; sizes that arrive sooner are combined, and the last
-one is always drawn. A size the callback drew is not reported as an event too, so
+normally begin at least 16 ms apart. A size that arrives sooner schedules a
+frame for the remaining interval, subject to the Win32 timer resolution.
+Further sizes update the pending frame's geometry without postponing its timer.
+Ending the drag flushes any pending size immediately, including a return to the
+starting size. A size the callback drew is not reported as an event too, so
 nothing is drawn again at the end. The callback is not called from inside itself,
 and must not poll, or open or close a window. X11 and Wayland report every size as
 an ordinary event. A software frame is never scaled: if the window has another

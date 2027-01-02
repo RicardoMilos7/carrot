@@ -781,7 +781,7 @@ where
         self.output.surface_changed()
         self.apply_metrics(m)
         let rebuild = self.program.view_dirty
-        let _ = self.program.frame()
+        let _ = self.program.finish_frame()
         self.show(true, start, rebuild).is_ok() && self.output.presented()
     }
 

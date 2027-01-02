@@ -793,7 +793,8 @@ where
             return false
         }
         let start = Instant.now()
-        let _ = self.rebuild_frame()
+        let (_, rebuilt) = self.program.finish_frame_rebuilds()
+        self.pending_rebuilds = self.pending_rebuilds.saturating_add(rebuilt)
         let _ = self.access.update(&self.program.tree, self.metrics.scale)
         self.update_editing()
         let now = self.started.elapsed().as_millis()
@@ -1159,6 +1160,7 @@ where
     }
 
     /// Drive the experimental runner until it is closed. Keep it on the process main thread.
+    /// On Win32 a queued native event wakes the loop immediately.
     ///
     /// ```
     /// use radish.{App, NativeRunner}
@@ -1167,8 +1169,14 @@ where
     /// }
     /// ```
     fn run(&mut self): Result<()> {
+        let win32 = self.host.backend() == BackendKind.Win32
         while self.step()? {
-            sleep(Duration.from_millis(self.program.next_delay_ms(16).max(1)))
+            let delay = self.program.next_delay_ms(16).max(1)
+            if win32 {
+                let _ = self.host.wait_events(delay as i32)
+            } else {
+                sleep(Duration.from_millis(delay))
+            }
         }
         Result.Ok(())
     }
@@ -1320,6 +1328,26 @@ test "native inspector software presentation counts rebuilds, including replies,
     assert(runner.step()?)?
     assert_eq(runner.stats.frames, after)?
     assert(runner.renderer.inspector.is_none())?
+}
+
+test "native live resize records actual rebuilds without consuming pending source replies" {
+    let mut runner = inspector_runner()
+    assert(runner.step()?)?
+    assert_eq(runner.stats.rebuilds, 1)?
+    runner.program.send(2)
+    let reply: any Source<i32> = InspectorReply {}
+    runner.program.submit(Effect<i32>.request("reply", reply))
+    let id = runner.window
+    assert(runner.draw_live(id))?
+    assert_eq(runner.program.model.count, 2)?
+    assert_eq(runner.stats.frames, 2)?
+    assert_eq(runner.stats.rebuilds, 2)?
+    assert_eq(runner.stats.last.unwrap().rebuilt, 1)?
+    assert(runner.step()?)?
+    assert_eq(runner.program.model.count, 3)?
+    assert_eq(runner.stats.frames, 3)?
+    assert_eq(runner.stats.rebuilds, 3)?
+    assert_eq(runner.stats.last.unwrap().rebuilt, 1)?
 }
 
 test "native inspector scripted transport outcomes count only completed software and GPU submissions" {

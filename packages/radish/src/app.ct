@@ -795,6 +795,17 @@ where
     // second rebuild after a focus request, rather than guessing before polling.
     priv fn frame_rebuilds(&mut self): (bool, usize) {
         self.poll_sources(64)
+        self.finish_frame_rebuilds()
+    }
+
+    // A native resize callback runs inside the platform poll. Settle geometry and the messages it generated
+    // here, and let the next normal loop turn drain subscriptions.
+    priv fn finish_frame(&mut self): bool {
+        self.finish_frame_rebuilds().0
+    }
+
+    // Count actual view work in both ordinary frames and live resize callbacks, without polling sources here.
+    priv fn finish_frame_rebuilds(&mut self): (bool, usize) {
         let mut rebuilds: usize = 0
         // Explicit focus requests can close a transient panel without a
         // physical input event. Settle at most one follow-up rebuild, never
